@@ -238,7 +238,7 @@ export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
   }
 }
 
-export function* validateChunkTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
+function* validateChunkTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
   if (tree.chunkTreeValidated) {
     return;
   }
@@ -264,7 +264,7 @@ export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
   }
 }
 
-export function* validateFragmentTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
+function* validateFragmentTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
   if (tree.fragmentTreeValidated) {
     return;
   }

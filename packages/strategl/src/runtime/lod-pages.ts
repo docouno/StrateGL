@@ -9,7 +9,6 @@ import {
   treeNodeCount,
 } from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryTree } from '../layout/summary.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
@@ -46,7 +45,7 @@ export interface DetailPage {
   };
 }
 
-export const EMPTY_GROUND: readonly GroundPage[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_GROUND: readonly GroundPage[] = /* @__PURE__ */ Object.freeze([]);
 export const EMPTY_DETAIL: readonly DetailPage[] = /* @__PURE__ */ Object.freeze([]);
 
 type DetailPageAction<T> = (
@@ -75,14 +74,14 @@ export interface LazyGraphPages {
 export interface LodPages {
   readonly budget: number;
   readonly summary: SummaryPages;
-  readonly ground: readonly (readonly GroundPage[])[];
-  readonly detail: readonly DetailPage[][];
+  readonly ground: readonly (readonly GroundPage[] | undefined)[];
+  readonly detail: readonly (readonly DetailPage[] | undefined)[];
   readonly lazy?: LazyGraphPages;
 }
 
 export interface LodPageBuilder {
-  readonly ground: (readonly GroundPage[])[];
-  readonly detail: readonly DetailPage[][];
+  readonly ground: readonly (readonly GroundPage[] | undefined)[];
+  readonly detail: readonly (readonly DetailPage[] | undefined)[];
   addGround(
     part: number,
     id: string,
@@ -104,13 +103,11 @@ export interface LodPageBuilder {
 /** Every page has a single activation condition. Shared summary pages occur
  * only on ancestor paths, so they cannot coexist in a complete cut. */
 export function createLodPages(
-  model: SummaryTree,
   budget: number,
   register: (id: string, page: RenderChunk) => void,
   lazy?: LazyGraphPages,
 ): LodPageBuilder {
-  // Only explicit scenes enumerate every region's ground pages.
-  const ground = new Array<GroundPage[]>(lazy ? 0 : model.regions.length);
+  const ground: GroundPage[][] = [];
   const detail: DetailPage[][] = [];
   return {
     ground,
@@ -325,7 +322,7 @@ export function createLodFrame(
   type FieldState = ReturnType<typeof createField>;
   const fields = lazy
     ? new Array<FieldState | undefined>(regions.length)
-    : ground.map((pages) => (pages.length ? createField(pages) : undefined));
+    : ground.map((pages) => (pages?.length ? createField(pages) : undefined));
   function hasField(part: number): boolean {
     return lazy ? regions[part]!.kind === 'primary' : fields[part] !== undefined;
   }
@@ -366,7 +363,6 @@ export function createLodFrame(
       }
       if (child) {
         price.visibleIndices.length = count;
-        price.visible.length = 0;
         price.emitted = false;
       } else {
         price.visible.length = count;
@@ -380,8 +376,9 @@ export function createLodFrame(
           price.pass = -1;
           return price;
         }
-        price.visible.push(page);
+        price.visible[i] = page;
       }
+      price.visible.length = price.visibleIndices.length;
       price.emitted = true;
     }
     return price;
@@ -559,6 +556,9 @@ export function createLodFrame(
         }
       } else {
         lazy?.ensureSummaryBlocks(part, camera.mode);
+        if (!ready()) {
+          return 0;
+        }
         const tiles = summary.blocks[part] ?? EMPTY_BLOCKS;
         let tree = blockTrees?.[part];
         if (blockTrees && tree === undefined) {
@@ -639,7 +639,8 @@ export function createLodFrame(
     }
     let cost = 0;
     let kept = 0;
-    for (const id of ids) {
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
       const segments = lazy.priceGrid(id);
       if (segments) {
         ids[kept++] = id;
@@ -649,8 +650,14 @@ export function createLodFrame(
     ids.length = kept;
     return cost;
   }
+  let appendIntact: (() => boolean) | undefined;
   function ready() {
-    return isCurrent() && renderer.state === 'ready' && !renderer.contextLost;
+    return (
+      isCurrent() &&
+      (!appendIntact || appendIntact()) &&
+      renderer.state === 'ready' &&
+      !renderer.contextLost
+    );
   }
   let choice: Selection;
   let step: ReturnType<typeof transition.prepare>;
@@ -779,88 +786,104 @@ export function createLodFrame(
       activeCost = choice.cost;
       return views.prepare(camera, choice, shown);
     },
-    append(view: RegionView, out: string[]): number | null {
-      rowsB = 0;
-      const double = !!step?.weightB;
-      const a = !double || blend.active === 'a';
-      const main = a ? out : blend.chunksB;
-      const other = a ? blend.chunksB : out;
-      const lines = double ? blend.highlights : main;
-      if (double) {
-        lines.length = 0;
-        collect(a ? step!.b : step!.a, other, otherGrid);
+    append(view: RegionView, out: string[], intact?: () => boolean): number | null {
+      try {
+        appendIntact = intact;
         if (!ready()) {
           return null;
         }
-      }
-      collect(view, main, mainGrid);
-      if (!ready()) {
-        return null;
-      }
-      highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
-      // A lazy contour upload can fail or lose the context before draw().
-      if (!ready()) {
-        return null;
-      }
-      let count = total(main) + (double ? total(lines) : 0);
-      let secondary = double ? total(other) : 0;
-      if (!ready()) {
-        return null;
-      }
-      check(
-        count === activeCost && count <= budget && (!double || secondary <= otherCost),
-        'Inconsistent mandatory instance count',
-      );
-      for (const layer of OPTIONAL) {
-        if (layer === 'grid') {
-          if (frame.palette && frame.palette.hairline === null) {
-            continue;
+        rowsB = 0;
+        const double = !!step?.weightB;
+        const a = !double || blend.active === 'a';
+        const main = a ? out : blend.chunksB;
+        const other = a ? blend.chunksB : out;
+        const lines = double ? blend.highlights : main;
+        if (double) {
+          lines.length = 0;
+          collect(a ? step!.b : step!.a, other, otherGrid);
+          if (!ready()) {
+            return null;
           }
-          const cost = gridCost(mainGrid);
-          const extra = double ? gridCost(otherGrid) : 0;
-          if (
-            (cost > 0 || extra > 0) &&
-            count + cost <= budget &&
-            (!double || otherCost + extra <= budget)
-          ) {
-            if (lazy) {
-              for (const id of mainGrid) {
-                lazy.ensureGrid(id);
-              }
-              if (double) {
-                for (const id of otherGrid) {
-                  lazy.ensureGrid(id);
+        }
+        collect(view, main, mainGrid);
+        if (!ready()) {
+          return null;
+        }
+        highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
+        // A lazy contour upload can fail or lose the context before draw().
+        if (!ready()) {
+          return null;
+        }
+        let count = total(main) + (double ? total(lines) : 0);
+        let secondary = double ? total(other) : 0;
+        if (!ready()) {
+          return null;
+        }
+        check(
+          count === activeCost && count <= budget && (!double || secondary <= otherCost),
+          'Inconsistent mandatory instance count',
+        );
+        for (const layer of OPTIONAL) {
+          if (layer === 'grid') {
+            if (frame.palette && frame.palette.hairline === null) {
+              continue;
+            }
+            const cost = gridCost(mainGrid);
+            const extra = double ? gridCost(otherGrid) : 0;
+            if (
+              (cost > 0 || extra > 0) &&
+              count + cost <= budget &&
+              (!double || otherCost + extra <= budget)
+            ) {
+              if (lazy) {
+                for (let i = 0; i < mainGrid.length; i++) {
+                  lazy.ensureGrid(mainGrid[i]!);
+                }
+                if (double) {
+                  for (let i = 0; i < otherGrid.length; i++) {
+                    lazy.ensureGrid(otherGrid[i]!);
+                  }
+                }
+                if (!ready()) {
+                  return null;
                 }
               }
-              if (!ready()) {
-                return null;
+              if (cost) {
+                prepend(main, mainGrid);
+                count += cost;
+              }
+              if (extra) {
+                prepend(other, otherGrid);
+                secondary += extra;
               }
             }
-            if (cost) {
-              prepend(main, mainGrid);
-              count += cost;
-            }
-            if (extra) {
-              prepend(other, otherGrid);
-              secondary += extra;
-            }
+            continue;
           }
-          continue;
+          const start = lines.length;
+          highlights.appendLod(
+            view,
+            camera.mode,
+            visibleGround,
+            layer,
+            lines,
+            start,
+            budget - count,
+          );
+          if (!ready()) {
+            return null;
+          }
+          const cost = total(lines, start);
+          if (count + cost > budget) {
+            lines.length = start;
+          } else {
+            count += cost;
+          }
         }
-        const start = lines.length;
-        highlights.appendLod(view, camera.mode, visibleGround, layer, lines, start, budget - count);
-        if (!ready()) {
-          return null;
-        }
-        const cost = total(lines, start);
-        if (count + cost > budget) {
-          lines.length = start;
-        } else {
-          count += cost;
-        }
+        rowsB = a ? secondary : count;
+        return count + secondary;
+      } finally {
+        appendIntact = undefined;
       }
-      rowsB = a ? secondary : count;
-      return count + secondary;
     },
   };
 }

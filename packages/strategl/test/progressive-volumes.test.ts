@@ -101,7 +101,7 @@ it.each([
         lazy.ensureDetailPage(part, i, 'isometric', FULL, true, true);
       }
     }
-    const detail = binding.lod.detail.flat();
+    const detail = binding.lod.detail.flatMap((pages) => pages ?? []);
     const total = detail.reduce((sum, page) => sum + installed.get(page.full!.volume)!, 0);
     expect(total).toBe(nodes * boxes);
     for (const page of detail) {
@@ -177,7 +177,7 @@ it('uploads multi-material detail volume chunks through the precomputed-bounds f
     for (const [chunk] of validateSpy.mock.calls) {
       expect(chunk.volumes).toBeUndefined();
     }
-    const detail = binding.lod.detail.flat();
+    const detail = binding.lod.detail.flatMap((pages) => pages ?? []);
     expect(detail.length).toBeGreaterThan(0);
     let totalRows = 0;
     let sawMultiMaterial = false;

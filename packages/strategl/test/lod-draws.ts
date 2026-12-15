@@ -185,7 +185,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     const owners = new Set<string>();
     const { ground, summary } = binding.lod!;
     for (const [part, fields] of ground.entries()) {
-      for (const { id } of fields) {
+      for (const { id } of fields ?? []) {
         if (!submitted.has(id)) {
           continue;
         }

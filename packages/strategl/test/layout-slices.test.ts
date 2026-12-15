@@ -7,6 +7,7 @@ import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
 import { partitionSteps } from '../src/layout/summary-partition.js';
+import * as sort from '../src/layout/summary-sort.js';
 import { buildSummaryTreeSteps } from '../src/layout/summary-tree.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
@@ -202,6 +203,37 @@ it('bounds box reads while separating multi-cell footprints across a quadrant cu
       break;
     }
   }
+});
+
+it('pauses every 1024 chunks while sizing the column pools', () => {
+  const graph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'wide', containerId: 'root', footprint: [16 * 1100 - 2, 1] as const }],
+    landmarks: [],
+    edges: [],
+  };
+  const { columns } = drain(extractGraphColumns(graph, defaultPrismsHeightSpec()));
+  const plan = drain(planLayoutFromColumns(layoutShape(columns)));
+  const steps = packGraphColumns(plan, { ...columns, containerPorts: [] });
+  const { stableSort } = sort;
+  let reads = 0;
+  // Count chunk reads only after sorting, before the pools are filled.
+  vi.spyOn(sort, 'stableSort').mockImplementationOnce(function* (items, compare) {
+    const ordered = yield* stableSort(items, compare);
+    return new Proxy(ordered, {
+      get(target, key): unknown {
+        if (typeof key === 'string' && key !== 'length') {
+          reads++;
+        }
+        return Reflect.get(target, key);
+      },
+    });
+  });
+  while (!reads && !steps.next().done) {
+    // Skip placement, ground expansion and sorting.
+  }
+  expect(reads).toBe(1024);
+  expect(drain(steps).snapshot.chunks).toHaveLength(1100);
 });
 
 it('bounds parent walks, range checks and bounds propagation in a single deep chunk', () => {

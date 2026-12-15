@@ -254,7 +254,11 @@ function* finalizeChunkPools<T>(
   let totalGround = 0;
   let totalCorridors = 0;
   let totalEdges = 0;
-  for (const c of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    if (i && !(i % 1024)) {
+      yield;
+    }
+    const c = ordered[i]!;
     totalNodes += c.nodes.length;
     totalLandmarks += c.landmarks.length;
     totalGround += c.ground.length;

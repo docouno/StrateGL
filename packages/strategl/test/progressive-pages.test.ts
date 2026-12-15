@@ -51,7 +51,7 @@ it('leaves untouched regions without ground, detail or summary page arrays', () 
     register,
     register,
   );
-  const pages = createLodPages(model, 10_000, register).finish(lazy.summary);
+  const pages = createLodPages(10_000, register).finish(lazy.summary);
   expect(Object.keys(pages.ground)).toHaveLength(0);
   expect(Object.keys(pages.detail)).toHaveLength(0);
   expect(Object.keys(pages.summary.blocks)).toHaveLength(0);
@@ -104,7 +104,7 @@ it('pauses while preparing root ground and rolls back a partial upload for overv
   const retry = drain(prepareGraphScene(delivery, world, 'next', undefined, lod, backend));
   const ground = retry.lod.ground.flat();
   expect(ground).toHaveLength(total);
-  expect(ground.every(({ id }) => pages.has(id))).toBe(true);
+  expect(ground.every((page) => page && pages.has(page.id))).toBe(true);
 });
 
 it('stages only root ground for deep complete graphs and uploads child ground lazily on demand', () => {
@@ -144,6 +144,8 @@ it('stages only root ground for deep complete graphs and uploads child ground la
       drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
     ),
   );
+  expect(Object.keys(binding.lod.ground)).toEqual(['0']);
+  expect(Object.keys(binding.lod.detail)).toEqual([]);
   expect(binding.lod.ground[0]).toHaveLength(1);
   expect(groundPages).toEqual([binding.lod.ground[0]![0]!.id]);
   const lazy = binding.lod.lazy!;

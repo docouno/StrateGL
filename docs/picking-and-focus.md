@@ -57,7 +57,7 @@ A hidden selection stays selected without an overlay. `select()`, `getTarget()` 
 
 Before the first successful frame, there is no target, background click or active descendant. The first overview exposes only the root primary and its promoted node or landmark. For other IDs, `interaction.getTarget(id)` returns `null`, `engine.flyToEntity(id)` returns `false`, and `select`, `setFocus` and `setHover` reject the request. You can pick the root and peak, use Home and End, select with Enter and change the camera while placement continues.
 
-An object's `address` in `PickResult`, `InteractionTarget` and `HighlightTarget` is `RowAddress | null`. A promoted object in the initial overview has no detail row yet. Its ID, real owner, primary fragment index, bounds and silhouette are already final. Keyboard navigation and ARIA place it under the visible root. On a successful detail frame, the row becomes available without a second selection event. Read the current address with `getTarget(id)`. Store IDs within the current installation when you need stable references.
+An object's `address` in `PickResult`, `InteractionTarget` and `HighlightTarget` is `RowAddress | null`. A promoted object in the initial overview has no detail row yet. Its ID, real owner, primary fragment index and bounds are already final. Picking follows the displayed level of detail. Keyboard navigation and ARIA place it under the visible root. On a successful detail frame, the row becomes available without a second selection event. Read the current address with `getTarget(id)`. Store IDs within the current installation when you need stable references.
 
 ### Controlled graph interaction
 

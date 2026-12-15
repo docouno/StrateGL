@@ -42,14 +42,18 @@ export function forEachRow<T>(
 
 /** Rows, nested fields and batches share one cooperative slice. */
 export class ReadBudget {
-  remaining = 2048;
+  private left = 2048;
+
+  get remaining(): number {
+    return this.left;
+  }
 
   spent(cost = 1): boolean {
-    this.remaining -= cost;
-    if (this.remaining > 0) {
+    this.left -= cost;
+    if (this.left > 0) {
       return false;
     }
-    this.remaining = 2048;
+    this.left = 2048;
     return true;
   }
 }

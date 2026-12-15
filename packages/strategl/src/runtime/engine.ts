@@ -861,6 +861,45 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
   }
 
+  let frameMode: ViewMode;
+  let frameCenterU: number;
+  let frameCenterV: number;
+  let frameZoom: number;
+  let frameWidthCss: number;
+  let frameHeightCss: number;
+  let frameShape: number;
+  let frameInteraction: number;
+  let frameDebug: DebugFlags;
+  let framePatched = false;
+
+  function captureFrameView(): void {
+    frameMode = camera.mode;
+    frameCenterU = camera.centerU;
+    frameCenterV = camera.centerV;
+    frameZoom = camera.zoom;
+    frameWidthCss = camera.widthCss;
+    frameHeightCss = camera.heightCss;
+    frameShape = shapeRevision;
+    frameInteraction = presentation!.revision;
+    frameDebug = debug;
+    framePatched = false;
+  }
+
+  function frameViewIntact(): boolean {
+    return (
+      camera.mode === frameMode &&
+      camera.centerU === frameCenterU &&
+      camera.centerV === frameCenterV &&
+      camera.zoom === frameZoom &&
+      camera.widthCss === frameWidthCss &&
+      camera.heightCss === frameHeightCss &&
+      shapeRevision === frameShape &&
+      presentation?.revision === frameInteraction &&
+      debug === frameDebug &&
+      !framePatched
+    );
+  }
+
   function frame(now: number): void {
     frameQueued = false;
     const replacement = graphHost.pending;
@@ -920,6 +959,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         theme,
         monochrome,
       );
+      captureFrameView();
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
@@ -938,7 +978,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           camera,
           overlay!,
           presentation!,
-          !!replacement && shown && regions?.detail === 'summary',
+          !!replacement && shown && presented.mode === camera.mode && regions?.detail === 'summary',
           () => !disposed && (scene === binding || graphHost.pending?.binding === binding),
         );
         if (!replacement) {
@@ -948,6 +988,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           try {
             candidate = prepareOpening(binding, preparedLod, now);
             if (poseBeforeFit) {
+              captureFrameView();
               animated = false;
             }
           } catch (error) {
@@ -957,8 +998,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         } else {
           candidate = prepareCut(preparedLod, now, !!replacement);
         }
-        if (!frameReady()) {
+        if (!frameReady() || !frameViewIntact()) {
           continuous = false;
+          if (frameReady()) {
+            invalidate();
+          }
           return;
         }
         if (
@@ -987,21 +1031,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         detail = chooseDetail(directDetail, visible, pitch);
       }
-      const frameMode = camera.mode;
-      const frameCenterU = camera.centerU;
-      const frameCenterV = camera.centerV;
-      const frameZoom = camera.zoom;
-      const frameWidthCss = camera.widthCss;
-      const frameHeightCss = camera.heightCss;
-      const frameShape = shapeRevision;
-      const frameViewIntact = () =>
-        camera.mode === frameMode &&
-        camera.centerU === frameCenterU &&
-        camera.centerV === frameCenterV &&
-        camera.zoom === frameZoom &&
-        camera.widthCss === frameWidthCss &&
-        camera.heightCss === frameHeightCss &&
-        shapeRevision === frameShape;
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
         compositionChanged ||
@@ -1056,7 +1085,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (candidate) {
         let rows: number | null = null;
         renderer.batchSceneChunks(() => {
-          rows = preparedLod!.append(candidate!, drawIds);
+          rows = preparedLod!.append(
+            candidate!,
+            drawIds,
+            () => frameReady() && frameViewIntact() && presentation!.isPrepared(),
+          );
         }, true);
         if (rows === null || !frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -2114,6 +2147,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           value,
           preservePress(current),
         );
+        if (preparing && patch) {
+          framePatched = true;
+        }
         const changedSummary = changes.some(
           (change) =>
             regions?.level[change.regionIndex] === SUMMARY &&

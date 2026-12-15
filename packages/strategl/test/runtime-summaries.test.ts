@@ -369,7 +369,9 @@ it('draws all contact pages together with one footprint and the highest port bou
   for (const adaptive of [false, true]) {
     const { frame, binding } = prepare(scene, adaptive);
     if (adaptive) {
-      expect(binding.lod!.detail.flat().map(({ bounds }) => bounds.maxHeightZ)).toEqual([high]);
+      expect(
+        binding.lod!.detail.flatMap((pages) => pages ?? []).map(({ bounds }) => bounds.maxHeightZ),
+      ).toEqual([high]);
     }
     for (const mode of ['plan', 'isometric'] as const) {
       const camera = { ...whole, mode, zoom: 30 };

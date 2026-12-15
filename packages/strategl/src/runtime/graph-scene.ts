@@ -667,7 +667,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     ensureDetailPage,
   };
 
-  const lodBuilder = createLodPages(model, budget, stageRegister, lazy);
+  const lodBuilder = createLodPages(budget, stageRegister, lazy);
 
   // Stage ONLY root ground (without guides) + root summary for the active initialMode.
   const rootFragment = model.regions[model.root]!.fragment;

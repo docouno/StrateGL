@@ -210,12 +210,16 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
     () => true,
   );
   const index = getControllerTargetIndex(controller)!;
+  const chunks = new Set<string>();
   const overlays = new Map<string, RenderOverlay>();
   const writes: string[] = [];
   const highlights = createHighlights(
     {
       setChunk(id, chunk) {
-        if (!chunk) {
+        if (chunk) {
+          chunks.add(id);
+        } else {
+          chunks.delete(id);
           overlays.delete(id);
         }
       },
@@ -264,7 +268,18 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
     const rows = lines.reduce((total, batch) => total + batch.segments.length / 15, 0);
     return { rows, pages, lines };
   }
-  return { camera, cost, show, controller, presentation, index, highlights, writes, overlays };
+  return {
+    camera,
+    cost,
+    show,
+    controller,
+    presentation,
+    index,
+    highlights,
+    writes,
+    overlays,
+    chunks,
+  };
 }
 
 function elevatedNode() {
@@ -274,6 +289,163 @@ function elevatedNode() {
     placements: [{ ...scene.placements[0]!, heightEnvelope: 0.5 }, scene.placements[1]!],
   });
 }
+
+test.each(['sync', 'apply', 'appendLod'] as const)(
+  'drops the whole selection when an attribute getter clears it during %s',
+  (operation) => {
+    const snapshot = elevatedNode();
+    const { controller, highlights, show, chunks, overlays, writes } = highlightFixture(
+      snapshot,
+      operation === 'appendLod',
+    );
+    controller.select('b', 'add');
+    const targets = controller.getHighlights();
+    const node = snapshot.nodes[0]!;
+    const attributes = node.attributes;
+    const clear = vi.fn(() => {
+      controller.clearSelection();
+      highlights.sync(controller.getHighlights());
+      return attributes;
+    });
+    Object.defineProperty(node, 'attributes', { get: clear });
+    if (operation === 'appendLod') {
+      highlights.sync(targets);
+      expect(show(['a', 'b']).pages).toEqual([]);
+    } else {
+      // Clear before the second target would build any geometry.
+      highlights[operation]([...targets].sort((a, b) => a.id.localeCompare(b.id)));
+    }
+    expect(clear).toHaveBeenCalledOnce();
+    expect(writes).toEqual([]);
+    expect(overlays.size).toBe(0);
+    highlights.dispose();
+    expect(chunks.size).toBe(0);
+  },
+);
+
+test('does not revisit a target removed and reselected during LOD submission', () => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks } = highlightFixture(snapshot);
+  highlights.sync(controller.getHighlights());
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const read = vi
+    .fn(() => attributes)
+    .mockImplementationOnce(() => {
+      controller.clearSelection();
+      highlights.apply(['a']);
+      controller.select('a');
+      highlights.apply(controller.getHighlights());
+      return attributes;
+    });
+  Object.defineProperty(node, 'attributes', { get: read });
+  expect(show(['a']).pages).toEqual([]);
+  expect(read).toHaveBeenCalledOnce();
+  expect(show(['a']).pages).toHaveLength(1);
+  highlights.dispose();
+  expect(chunks.size).toBe(0);
+});
+
+test.each([false, true])('drops an outline removed during shape resolution (LOD=%s)', (lod) => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks, writes } = highlightFixture(snapshot, lod);
+  const remove = vi.fn(() => {
+    controller.select('a', 'remove');
+    highlights.apply(['a']);
+    return 1;
+  });
+  Object.defineProperty(snapshot.nodes[0]!.attributes, 'metric', { get: remove });
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    expect(show(['a']).pages).toEqual([]);
+  }
+  expect(remove).toHaveBeenCalledOnce();
+  expect(writes).toEqual([]);
+  highlights.dispose();
+  expect(chunks.size).toBe(0);
+});
+
+test('finishes a focused outline when a metric getter clears its selection', () => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, overlays, chunks } = highlightFixture(snapshot, false);
+  controller.setFocus('a');
+  Object.defineProperty(snapshot.nodes[0]!.attributes, 'metric', {
+    get: vi
+      .fn(() => 1)
+      .mockImplementationOnce(() => {
+        controller.clearSelection();
+        highlights.sync(controller.getHighlights());
+        return 1;
+      }),
+  });
+  highlights.sync(controller.getHighlights());
+  expect(controller.selection).toEqual([]);
+  expect(overlays.size).toBe(3);
+  for (const overlay of overlays.values()) {
+    expect(overlay.polylines[0]!.dash).toBeDefined();
+  }
+  highlights.dispose();
+  expect(chunks.size).toBe(0);
+});
+
+test.each([false, true])('keeps only the new role after a getter changes focus (LOD=%s)', (lod) => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks, overlays } = highlightFixture(snapshot, lod);
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const read = vi
+    .fn(() => attributes)
+    .mockImplementationOnce(() => {
+      controller.setFocus('a');
+      highlights.apply(controller.getHighlights());
+      return attributes;
+    });
+  Object.defineProperty(node, 'attributes', { get: read });
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    expect(show(['a']).pages).toEqual([]);
+    expect(show(['a']).lines).toHaveLength(1);
+  }
+  expect(overlays.size).toBeGreaterThan(0);
+  for (const overlay of overlays.values()) {
+    expect(overlay.polylines[0]!.dash).toBeDefined();
+  }
+  highlights.dispose();
+  expect(chunks.size).toBe(0);
+});
+
+test.each([false, true])('stops debug geometry when a getter disables it (LOD=%s)', (lod) => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks, overlays, writes } = highlightFixture(
+    snapshot,
+    lod,
+  );
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    show(['a']);
+  }
+  const retained = new Set(chunks);
+  writes.length = 0;
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const disable = vi.fn(() => {
+    highlights.setDebug({});
+    return attributes;
+  });
+  Object.defineProperty(node, 'attributes', {
+    get: lod ? vi.fn(() => disable()).mockReturnValueOnce(attributes) : disable,
+  });
+  highlights.setDebug({ footprint: true });
+  if (lod) {
+    expect(show(['a'], 'debug').pages).toEqual([]);
+  }
+  expect(disable).toHaveBeenCalledOnce();
+  expect(writes).toEqual([]);
+  expect(chunks).toEqual(retained);
+  highlights.dispose();
+  expect(overlays.size).toBe(0);
+  expect(chunks.size).toBe(0);
+});
 
 test('prices and renders a focused outline with continuous dashed prefix', () => {
   const snapshot = elevatedNode();

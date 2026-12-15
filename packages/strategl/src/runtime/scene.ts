@@ -48,7 +48,7 @@ import {
   type PlanRun,
   type Representation,
 } from './instances.js';
-import { createLodPages, EMPTY_GROUND, type LodPages } from './lod-pages.js';
+import { createLodPages, type LodPages } from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
 import { createPyramidView, type PyramidView } from './pyramid-view.js';
 import {
@@ -261,7 +261,7 @@ export function preparePyramidScene(
   const snapshot = createPyramidView(part, world);
   const { model, geometryRevision } = snapshot;
   const { register, resources } = prepareResources(world, true);
-  const pages = createLodPages(model, lod.maxInstances, register);
+  const pages = createLodPages(lod.maxInstances, register);
   const style = world.fieldStyle({ mode: 'isometric' });
   for (const [region, summary] of model.regions.entries()) {
     if (summary.kind !== 'primary') {
@@ -453,7 +453,7 @@ export function prepareScene(
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareDecorations = createDecorationBuilder(world);
-  const lodPages = model && createLodPages(model, budget!, register);
+  const lodPages = model && createLodPages(budget!, register);
   const draw: DrawChunk[] = [];
   for (const [chunkIndex, chunk] of snapshot.chunks.entries()) {
     const prefix = namespace + ':' + chunkIndex;
@@ -520,13 +520,6 @@ export function prepareScene(
   const summary =
     model &&
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
-
-  // Explicit scenes expose iterable ground pages even for regions without a field.
-  if (lodPages) {
-    for (let i = 0; i < lodPages.ground.length; i++) {
-      lodPages.ground[i] ??= EMPTY_GROUND;
-    }
-  }
 
   return {
     kind: 'explicit',

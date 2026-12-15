@@ -34,6 +34,7 @@ import {
 import {
   hasValidOrigin,
   readValidBounds,
+  type MutableBounds,
   type ValidatedTargetData,
 } from '../layout/validate-snapshot.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
@@ -90,8 +91,6 @@ const UNSET = 0xffff_ffff;
 const CHUNK_SIZE = 16;
 const MAX_NEAR_OVERHANG = 0x8000_0000;
 
-const cellBoundsScratch = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
-
 function validateCellHeader(
   cell: SummaryCell,
   fragment: {
@@ -100,6 +99,7 @@ function validateCellHeader(
     readonly spanU: number;
     readonly spanV: number;
   },
+  out: MutableBounds,
 ): void {
   check(
     hasPlainObject(cell) &&
@@ -112,43 +112,43 @@ function validateCellHeader(
       typedArrayLength(cell.runs) % RUN_STRIDE === 0,
     'Invalid summary grid cell',
   );
-  readValidBounds(cell.bounds, cellBoundsScratch, 'Invalid summary grid cell');
+  readValidBounds(cell.bounds, out, 'Invalid summary grid cell');
   const cellMinU = fragment.u + cell.u;
   const cellMinV = fragment.v + cell.v;
   const cellMaxU = cellMinU + cell.spanU;
   const cellMaxV = cellMinV + cell.spanV;
   const boundsMatchCell = cell.far
-    ? cellBoundsScratch.minU === cellMinU &&
-      cellBoundsScratch.minV === cellMinV &&
-      cellBoundsScratch.maxU === cellMaxU &&
-      cellBoundsScratch.maxV === cellMaxV
+    ? out.minU === cellMinU &&
+      out.minV === cellMinV &&
+      out.maxU === cellMaxU &&
+      out.maxV === cellMaxV
     : cell.spanU <= NEAR_GRID_STEP &&
       cell.spanV <= NEAR_GRID_STEP &&
-      cellBoundsScratch.minU <= cellMinU &&
-      cellBoundsScratch.minV <= cellMinV &&
-      cellBoundsScratch.maxU >= cellMaxU &&
-      cellBoundsScratch.maxV >= cellMaxV &&
-      cellMinU - cellBoundsScratch.minU <= MAX_NEAR_OVERHANG &&
-      cellBoundsScratch.maxU - cellMaxU <= MAX_NEAR_OVERHANG &&
-      cellMinV - cellBoundsScratch.minV <= MAX_NEAR_OVERHANG &&
-      cellBoundsScratch.maxV - cellMaxV <= MAX_NEAR_OVERHANG;
+      out.minU <= cellMinU &&
+      out.minV <= cellMinV &&
+      out.maxU >= cellMaxU &&
+      out.maxV >= cellMaxV &&
+      cellMinU - out.minU <= MAX_NEAR_OVERHANG &&
+      out.maxU - cellMaxU <= MAX_NEAR_OVERHANG &&
+      cellMinV - out.minV <= MAX_NEAR_OVERHANG &&
+      out.maxV - cellMaxV <= MAX_NEAR_OVERHANG;
   check(
-    cellBoundsScratch.minZ === 0 &&
-      fitsWorldOrigin(cellBoundsScratch.minU) &&
-      fitsWorldOrigin(cellBoundsScratch.minV) &&
-      fitsWorldOrigin(cellBoundsScratch.maxU) &&
-      fitsWorldOrigin(cellBoundsScratch.maxV) &&
-      fitsVolumeCoordinate(cellBoundsScratch.maxU - cellBoundsScratch.minU) &&
-      fitsVolumeCoordinate(cellBoundsScratch.maxV - cellBoundsScratch.minV) &&
-      fitsVolumeExtent(cellBoundsScratch.maxHeightZ) &&
+    out.minZ === 0 &&
+      fitsWorldOrigin(out.minU) &&
+      fitsWorldOrigin(out.minV) &&
+      fitsWorldOrigin(out.maxU) &&
+      fitsWorldOrigin(out.maxV) &&
+      fitsVolumeCoordinate(out.maxU - out.minU) &&
+      fitsVolumeCoordinate(out.maxV - out.minV) &&
+      fitsVolumeExtent(out.maxHeightZ) &&
       fitsVolumeExtent(cell.meanHeight) &&
-      cell.meanHeight <= upper(upper(cellBoundsScratch.maxHeightZ)) &&
+      cell.meanHeight <= upper(upper(out.maxHeightZ)) &&
       cell.u + cell.spanU <= fragment.spanU &&
       cell.v + cell.spanV <= fragment.spanV &&
-      cellBoundsScratch.minU >= fragment.u &&
-      cellBoundsScratch.minV >= fragment.v &&
-      cellBoundsScratch.maxU <= fragment.u + fragment.spanU &&
-      cellBoundsScratch.maxV <= fragment.v + fragment.spanV &&
+      out.minU >= fragment.u &&
+      out.minV >= fragment.v &&
+      out.maxU <= fragment.u + fragment.spanU &&
+      out.maxV <= fragment.v + fragment.spanV &&
       boundsMatchCell,
     'Invalid summary grid cell',
   );
@@ -165,7 +165,7 @@ function validateCellHeader(
     cell.blockCount,
     cell.blockHeight,
     cell.peakOffset,
-    cellBoundsScratch.maxHeightZ,
+    out.maxHeightZ,
     'Invalid summary grid cell',
   );
 }
@@ -723,6 +723,7 @@ export function* verifyWorkerDelivery(
   check(hasPlainObject(rootMaybe) && hasPlainObject(rootMaybe?.fragment), 'Invalid graph root');
   const root = rootMaybe!;
   const rootFragment = root.fragment;
+  const cellBoundsScratch = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   const rootBoundsCheck = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   readValidBounds(root.bounds, rootBoundsCheck, 'Invalid graph root');
   const rootExactBounds =
@@ -869,7 +870,7 @@ export function* verifyWorkerDelivery(
         yield;
       }
       const cell = cells[i]!;
-      validateCellHeader(cell, rootFragment);
+      validateCellHeader(cell, rootFragment, cellBoundsScratch);
       // Bound cell counts before running checksum/slot loops so a malformed payload cannot DoS/OOM.
       check(
         cell.count <= meta.count - cellCountSum &&
@@ -1206,7 +1207,7 @@ export function* verifyWorkerDelivery(
         yield;
       }
       const cell = cells[c]!;
-      validateCellHeader(cell, region.fragment);
+      validateCellHeader(cell, region.fragment, cellBoundsScratch);
       check(
         cell.count <= region.count - regionCellCount &&
           cellBoundsScratch.maxHeightZ <= regionBounds.maxHeightZ &&

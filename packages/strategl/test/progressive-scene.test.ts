@@ -28,6 +28,7 @@ import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import * as surface from '../src/runtime/surface-size.js';
+import * as transport from '../src/transport.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -495,6 +496,88 @@ it.each(['revokeGraph', 'setGraph'] as const)(
       expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
       expect(read).toHaveBeenCalledOnce();
       expect(pages.size).toBe(0);
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
+  'publishes the complete graph in the updated view after %s',
+  async (action) => {
+    const { host, requestFrame, pages } = graphSurface();
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    const [overview, complete] = Array.from(produceGraph(input, {})).filter((step) => !!step);
+    if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
+      throw new Error('Missing graph delivery');
+    }
+    const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+    const events: GraphState[] = [];
+    const engine = mount(host, {
+      graph: { input, version },
+      lod,
+      viewMode: action === 'panBy' ? 'isometric' : 'plan',
+      reducedMotion: action !== 'handoff',
+      onGraphState: (event) => events.push(event),
+    });
+    try {
+      await Promise.resolve();
+      const [request, owner] = run.mock.calls[0]!;
+      request.onOverview(overview);
+      await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+      requestFrame.mock.calls[0]![0]();
+      expect(engine.getStats().detail).toBe('summary');
+      owner.onComplete(complete, drain(buildTargetDataFromSnapshot(complete.snapshot, false)));
+      await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledTimes(2));
+      if (action === 'handoff') {
+        engine.setViewMode('isometric');
+      } else {
+        // Full isometric pages resolve attributes while pricing. Plan reads them on upload.
+        const node = complete.snapshot.nodes[0]!;
+        const attributes = node.attributes;
+        const before = engine.project(0, 0, 0, { x: 0, y: 0 });
+        const mutate = vi.fn(() => {
+          if (action === 'setViewMode') {
+            engine.setViewMode('isometric');
+          } else if (action === 'panBy') {
+            engine.panBy(20, 0);
+          } else if (action === 'setDebug') {
+            engine.setDebug({ origin: true });
+          } else {
+            engine.interaction.select('root');
+          }
+          return attributes;
+        });
+        Object.defineProperty(node, 'attributes', {
+          get: vi.fn(() => attributes).mockImplementationOnce(mutate),
+        });
+        expect(requestFrame.mock.calls[1]![0]).not.toThrow();
+        expect(mutate).toHaveBeenCalledOnce();
+        expect(events.map((event) => event.stage)).toEqual(['overview']);
+        expect(engine.getStats().frameId).toBe(1);
+        expect(requestFrame).toHaveBeenCalledTimes(3);
+        if (action === 'panBy') {
+          expect(engine.project(0, 0, 0, { x: 0, y: 0 }).x).toBeCloseTo(before.x + 20);
+        }
+      }
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(events.map((event) => event.stage)).toEqual(['overview', 'ready']);
+      expect(engine.getStats()).toMatchObject({
+        frameId: 2,
+        viewMode: action === 'select' || action === 'setDebug' ? 'plan' : 'isometric',
+        detail: 'full',
+        detailTransition: null,
+        idle: true,
+      });
+      if (action === 'select') {
+        expect(engine.interaction.selection).toEqual(['root']);
+        expect([...pages.keys()].some((id) => id.startsWith('highlight:'))).toBe(true);
+      }
     } finally {
       engine.dispose();
     }

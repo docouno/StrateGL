@@ -14,6 +14,7 @@ import { encodeEdges } from '../src/layout/edges.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
+import { cellStats, support } from '../src/layout/summary-grid.js';
 import { coverageChecksum } from '../src/progressive/checksum.js';
 import type { CompleteDelivery, VerifiedOverviewDelivery } from '../src/progressive/produce.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
@@ -525,6 +526,51 @@ it('pauses within a large cell and hashes its members independently of order', (
   const reversed = coverageChecksum(members.reverse(), root, 2, null);
   drain(reversed.cell(0, members.length, -1));
   expect(reversed.value()).toBe(checksum.value());
+});
+
+it('keeps near cell bounds isolated across concurrent delivery checks', () => {
+  const side = 65;
+  const graph = unitGraph(side * side);
+  const { overview, meta } = deliveries(graph);
+  const { root, members } = overview;
+  const peak = root.peak!;
+  const checksum = coverageChecksum(members, root.fragment, root.extent, peak);
+  // Force a single near cell large enough to pause during slot expansion.
+  const slots = Array.from(graph.nodes, (_, i) => {
+    const u = i % side;
+    const v = Math.floor(i / side);
+    checksum.slot(u, v, 1, 1);
+    return { u, v, spanU: 1, spanV: 1 };
+  });
+  const draft = { u: 0, v: 0, spanU: 8, spanV: 8, occupiedArea: 64, group: slots };
+  const cell = cellStats(
+    support(root.fragment, draft, slots, meta.maximum),
+    slots.map(() => peak.height),
+    peak.v * side + peak.u,
+  );
+  drain(checksum.cell(0, cell.count, cell.peakOffset));
+
+  function verify(maxU: number) {
+    const cells = [{ ...cell, bounds: { ...cell.bounds, maxU } }];
+    const region = { ...root, cells };
+    const overviewIndex = buildOverviewIndex([region]);
+    return verifyWorkerDelivery(
+      { ...overview, root: region, overviewIndex, coverageChecksum: checksum.value() },
+      graph,
+      {},
+      meta,
+    );
+  }
+
+  const valid = verify(side);
+  const narrow = verify(side - 1);
+  // Pause first in the member scan, then inside the same near run in both checks.
+  for (let i = 0; i < 2; i++) {
+    expect(valid.next().done).toBe(false);
+    expect(narrow.next().done).toBe(false);
+  }
+  expect(() => drain(valid)).not.toThrow();
+  expect(() => drain(narrow)).toThrow(/Invalid summary grid cell/);
 });
 
 it('detects overview run and member tampering via live coverageChecksum verification', () => {
