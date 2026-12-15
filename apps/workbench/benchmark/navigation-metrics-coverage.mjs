@@ -141,7 +141,7 @@ export function residentPages(root, mode, target) {
   };
 }
 
-export function checkCoverage(frame, side, geometry, root, owner, pin) {
+export function checkCoverage(frame, side, geometry, root, owner, target) {
   const { mode, pose } = frame;
   const flat = mode === 'plan';
   const camera = createViewportCamera({
@@ -210,7 +210,9 @@ export function checkCoverage(frame, side, geometry, root, owner, pin) {
         }
         const anchor = key(kind, x, y, w, h, z);
         assert.ok(!seen.has(anchor), 'Duplicate support ' + anchor + ' at ' + frame.frameId);
-        seen.set(anchor, id);
+        // A promoted peak covers the same footprint but cannot confirm
+        // an exact terminal row for a command.
+        seen.set(anchor, peak ? null : id);
       }
     }
     if (page) {
@@ -256,15 +258,16 @@ export function checkCoverage(frame, side, geometry, root, owner, pin) {
     seen.size,
     'Incomplete or overlapping coverage at frame ' + frame.frameId,
   );
-  if (!pin) {
+  if (!target) {
     return;
   }
-  const object = box(pin.object);
+  const object = box(target.object);
   if (flat) {
     object[4] = 0;
   }
-  const terminal = seen.get(key('object', ...object));
-  assert.ok(terminal, 'Pinned object is not on screen');
-  assert.ok(geometry.get(terminal).owner, 'Pinned object outside the selected branch');
-  return terminal;
+  if (visible(...object)) {
+    const anchor = key('object', ...object);
+    assert.ok(seen.has(anchor), 'Missing focused object at frame ' + frame.frameId);
+    return seen.get(anchor);
+  }
 }

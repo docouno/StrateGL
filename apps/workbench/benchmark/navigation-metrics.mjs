@@ -110,14 +110,14 @@ async function monitor(browser, client, provider) {
   };
 }
 
-function checkFrames(windows, profiles, trees, target) {
+function checkFrames(windows, profiles, trees, host) {
   // Retain physical buffer identity across phase boundaries. A replacement
   // with a fresh handle would otherwise escape a check for writes in place.
   const geometry = new Map();
   const selected = windows.find((w) => w.name === 'pin')?.installation;
   let owner;
   let pinned;
-  const proof = { sides: 0, pinned: null };
+  const proof = { sides: 0, focused: 0, pinned: null };
   const warm = new Map();
   let released = 0;
   let releasedRoot = false;
@@ -164,8 +164,15 @@ function checkFrames(windows, profiles, trees, target) {
         assert.ok(pending && reservedBytes && reservedRecords, 'Missing reservation at fetch');
       }
     }
+    const commands = new Set();
     for (const reveal of window.reveals) {
       assert.ok(Number.isFinite(reveal.elapsedMs), 'Missing keyboard submit timestamp');
+      if (reveal.result === 'focused') {
+        const frame = window.frames.find((f) => f.frameId === reveal.frameId);
+        assert.ok(frame?.cache, 'No presented map for the focused command');
+        assert.equal(frame.focusedId, reveal.id, 'Focused the wrong target');
+        commands.add(frame);
+      }
     }
 
     for (const frame of window.frames) {
@@ -174,11 +181,12 @@ function checkFrames(windows, profiles, trees, target) {
       if (cache) {
         const { maxInstances, root } = profiles.get(installation);
         const tree = trees[root.version.layout];
+        const { targets } = host[root.version.layout];
         if (
           previous?.installation !== installation ||
           previous.storage.generation !== frame.storage.generation
         ) {
-          owner = residentPages(tree, frame.mode, selected === installation ? target : null);
+          owner = residentPages(tree, frame.mode, selected === installation ? targets.A : null);
         } else if (released) {
           assert.ok(!releasedRoot, 'Deleted a page of the resident root');
           assert.ok(
@@ -198,10 +206,21 @@ function checkFrames(windows, profiles, trees, target) {
           (window.name === 'pin' || window.name === 'pinnedReturn') &&
           frame === window.frames.at(-1) &&
           !transition;
-        for (const view of views) {
-          const terminal = checkCoverage(frame, view, geometry, tree, owner, pin ? target : null);
+        // Only the active side supplies focus. Between commands a primary
+        // can take over, and the camera can leave a focused object behind.
+        const target = Object.values(targets).find((t) => t.id === frame.focusedId);
+        const activeIndex = transition?.active === 'b' ? 1 : 0;
+        for (const [i, view] of views.entries()) {
+          const focused = i === activeIndex ? target : null;
+          const terminal = checkCoverage(frame, view, geometry, tree, owner, focused);
           proof.sides++;
+          if (i === activeIndex && commands.has(frame)) {
+            assert.ok(terminal, 'Missing exact command target at frame ' + frame.frameId);
+            proof.focused++;
+          }
           if (pin) {
+            assert.equal(frame.focusedId, targets.A.id);
+            assert.ok(geometry.get(terminal)?.owner, 'Pinned object outside the selected branch');
             if (window.name === 'pin') {
               pinned = terminal;
             } else {
@@ -411,7 +430,7 @@ export async function startMeasurements({ browser, context, page, provider, dire
         directory + '/metrics.json.gz',
         gzipSync(JSON.stringify({ windows, requests, samples, events, trees })),
       );
-      const coverage = checkFrames(windows, profiles, trees, provider.host.initial.targets.A);
+      const coverage = checkFrames(windows, profiles, trees, provider.host);
       assert.ok(samples.every((s) => Number.isFinite(s.browserBytes.backingStorageSize)));
       return {
         method:

@@ -22,7 +22,14 @@ async function mapFixture() {
   const path = base + '/' + root.partId + '.bin';
   const data = await readFile('dist' + path);
   const part = openPyramidPart(Uint8Array.from(data).buffer, { kind: 'root', ref: root }, limits);
-  const ref = part.children.find((child) => child.summary.id === 'A')!.ref;
+  const entry = part.children.find((child) => child.summary.id === 'A')!;
+  const child = base + '/' + entry.ref.partId + '.bin';
+  const branch = openPyramidPart(
+    Uint8Array.from(await readFile('dist' + child)).buffer,
+    { kind: 'child', entry },
+    limits,
+  );
+  const leaf = branch.children.find((child) => child.summary.id === 'A1')!.ref;
   const overhead = descriptor(root.version);
   const cache = {
     maxBytes: root.byteLength + overhead.maxBytes,
@@ -30,7 +37,8 @@ async function mapFixture() {
   };
   return {
     path,
-    child: base + '/' + ref.partId + '.bin',
+    child,
+    leaf: base + '/' + leaf.partId + '.bin',
     limited: html.replace(json, JSON.stringify({ ...settings, cache })),
   };
 }
@@ -131,7 +139,7 @@ for (const mode of ['plan', 'isometric'] as const) {
   test(
     'recovers visible details and navigates to a cold ID by keyboard in ' + mode,
     async ({ page }) => {
-      const { path, child } = await mapFixture();
+      const { path, child, leaf } = await mapFixture();
       const reads: string[] = [];
       page.on('request', (request) => {
         if (request.resourceType() === 'fetch') {
@@ -176,6 +184,16 @@ for (const mode of ['plan', 'isometric'] as const) {
       await expect.poll(() => known('n13')).toBe(true);
       await settle();
       expect(await known('n1')).toBe(false);
+      // The command can move the camera away from A2 and cancel its fetch.
+      // Hold A1 until the independent sibling has actually been presented.
+      await page.route(
+        '**' + leaf,
+        async (route) => {
+          await page.waitForFunction(() => !!window.appTrace.readTarget?.('n10'));
+          await route.fallback();
+        },
+        { times: 1 },
+      );
       const input = page.getByLabel('Map ID');
       const surface = page.getByRole('application');
       for (let visit = 0; visit < 2; visit++) {
