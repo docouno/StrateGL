@@ -394,10 +394,10 @@ export function packScene(
     'Invalid geometryRevision',
   );
   check(isPlainObject(input), 'Expected a placed scene or graph layout');
-  const hasScene = Object.hasOwn(input, 'scene');
-  const hasLeaves = Object.hasOwn(input, 'leaves');
+  const hasScene = 'scene' in input;
+  const hasLeaves = 'leaves' in input;
   check(
-    hasScene === hasLeaves && hasScene === Object.hasOwn(input, 'portalLinks'),
+    hasScene === hasLeaves && hasScene === 'portalLinks' in input,
     'Expected a placed scene or graph layout',
   );
   const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);

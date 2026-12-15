@@ -520,6 +520,12 @@ test('publishes the latest request and keeps it only for the matching installati
     const plain = layout.packScene(shifted.scene);
     const unknown = rejected(() => engine.setEdgeHighlight('missing'));
     const invalid = rejected(() => engine.setEdgeHighlight(42 as unknown as string));
+    let invalidSource = false;
+    try {
+      engine.setScene(42 as unknown as SceneSnapshot, { routing: true });
+    } catch (error) {
+      invalidSource = error instanceof RangeError;
+    }
     const missingLeaves = rejected(() => engine.setScene(plain, { routing: true }));
     const nullOptions = rejected(() =>
       engine.setScene(next, null as unknown as Record<string, never>),
@@ -563,6 +569,7 @@ test('publishes the latest request and keeps it only for the matching installati
       scheduled,
       unknown,
       invalid,
+      invalidSource,
       missingLeaves,
       nullOptions,
       nonBooleanRouting,
@@ -586,6 +593,7 @@ test('publishes the latest request and keeps it only for the matching installati
     scheduled: 0,
     unknown: true,
     invalid: true,
+    invalidSource: true,
     missingLeaves: true,
     nullOptions: true,
     nonBooleanRouting: true,
@@ -881,6 +889,70 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
     idle: true,
     actual: loss.shown.actual - 4,
   });
+});
+
+test('keeps the latest edge command when an upload triggers another command', async ({ page }) => {
+  for (const action of ['blocked', 'leaves', 'clear', 'dispose', 'repeat'] as const) {
+    const fixture = await openEdges(page);
+    const result = await fixture.evaluate(({ sample }, action) => {
+      const { engine, gl, trace } = window.runtimeLab;
+      const live = () => trace.createdBuffers - trace.deletedBuffers;
+      const before = live();
+      const upload = gl.bufferData.bind(gl);
+      let fired = false;
+      let changes = 0;
+      let rejected = false;
+      Object.defineProperty(gl, 'bufferData', {
+        value: new Proxy(upload, {
+          apply(target, receiver, args) {
+            Reflect.apply(target, receiver, args);
+            if (action === 'repeat' && ++changes < 100) {
+              fired = true;
+              engine.setEdgeHighlight(
+                engine.highlightedEdgeId === 'objects' ? 'leaves' : 'objects',
+              );
+            } else if (!fired) {
+              fired = true;
+              if (action === 'dispose') {
+                engine.dispose();
+              } else {
+                engine.setEdgeHighlight(action === 'clear' ? null : action);
+              }
+            }
+          },
+        }),
+      });
+      try {
+        engine.setEdgeHighlight('objects');
+      } catch (error) {
+        if (action !== 'repeat' || !(error instanceof RangeError)) {
+          throw error;
+        }
+        rejected = true;
+      } finally {
+        Object.defineProperty(gl, 'bufferData', { value: upload });
+      }
+      const id = engine.highlightedEdgeId;
+      const frame = action === 'dispose' ? null : sample().edgeHighlight;
+      if (action !== 'dispose') {
+        engine.setEdgeHighlight(null);
+      }
+      const delta = live() - before;
+      engine.dispose();
+      return { fired, rejected, id, frame, delta, remaining: live() };
+    }, action);
+    const id = action === 'blocked' || action === 'leaves' ? action : null;
+    expect(result).toMatchObject({
+      fired: true,
+      rejected: action === 'repeat',
+      id,
+      frame: id && { edgeId: id, status: id === 'blocked' ? 'blocked' : 'shown' },
+      remaining: 0,
+    });
+    if (action !== 'dispose') {
+      expect(result.delta).toBe(0);
+    }
+  }
 });
 
 test('reuses scene buffers across requests and frees the active route on disposal', async ({

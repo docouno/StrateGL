@@ -1498,7 +1498,9 @@ export function createInteractionControllerWithLifetime(
     ...commands(false),
     get snapshot() {
       const { snapshot } = index;
-      return index.storage === 'snapshot' && isResident(snapshot) ? snapshot : null;
+      return index.storage === 'snapshot' && isResident(snapshot)
+        ? (index.source ?? snapshot)
+        : null;
     },
     get installation() {
       return installation;
@@ -1591,7 +1593,8 @@ export function createInteractionControllerWithLifetime(
     setScene(snapshot) {
       check(index.storage === 'snapshot', 'Cannot replace a pyramid controller snapshot');
       const owner = generation;
-      const next = snapshot === index.snapshot ? index : buildTargetIndex(snapshot);
+      const next =
+        snapshot === (index.source ?? index.snapshot) ? index : buildTargetIndex(snapshot);
       if (isCurrent(owner)) {
         presentation.setScene(next);
       }

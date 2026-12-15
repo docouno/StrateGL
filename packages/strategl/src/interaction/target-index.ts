@@ -57,6 +57,8 @@ interface TargetSlots extends Pick<
 export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   readonly storage: 'snapshot';
   readonly snapshot: TargetCatalog;
+  /** Original identity exposed by the standalone controller. */
+  readonly source?: SceneSnapshot;
   /** Present only in a compact catalog without addressable detail. */
   readonly peak?: SummaryPeak;
 }
@@ -170,9 +172,11 @@ export function buildTargetIndex(
 ): SnapshotTargets {
   return {
     storage: 'snapshot',
-    snapshot,
+    source: snapshot,
     view: undefined,
-    ...(validated ?? validateSceneSnapshot(snapshot, { targetsOnly: true })),
+    ...(validated
+      ? { snapshot, ...validated }
+      : validateSceneSnapshot(snapshot, { targetsOnly: true })),
   };
 }
 

@@ -484,7 +484,7 @@ export function attachRuntimeAccessibility(
     }
     const source = controller.snapshot;
     check(source !== null, 'Expected a snapshot for an external controller');
-    if (fallbackIndex?.snapshot === source) {
+    if (fallbackIndex?.storage === 'snapshot' && fallbackIndex.source === source) {
       return fallbackIndex;
     }
     const next = buildTargetIndex(source);
@@ -514,7 +514,8 @@ export function attachRuntimeAccessibility(
       return traversal;
     }
     const next = buildFocusTraversal(current);
-    if (!ownsView(owner, current.snapshot, shown)) {
+    const source = !owner && current.storage === 'snapshot' ? current.source : current.snapshot;
+    if (!ownsView(owner, source, shown)) {
       return undefined;
     }
     if (current === (index ?? fallbackIndex) && shown === targets) {

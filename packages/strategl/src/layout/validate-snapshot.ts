@@ -72,6 +72,7 @@ export interface ValidatedSnapshotStructure extends SpatialStructure {
   /** Stable geometry for an explicit installation. Numeric views still borrow their original buffers. */
   readonly captured?: SceneSnapshot;
   readonly sourceChunks?: readonly Chunk[];
+  readonly sourceRecords?: readonly PackedNode[];
   readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -525,6 +526,25 @@ function validateGround(
   }
 }
 
+// Keep live attributes without retaining the temporary validation maps.
+function captureEntity(
+  source: PackedNode,
+  id: string,
+  containerId: string,
+  ports: readonly Port[],
+  kind: string | undefined,
+): PackedNode {
+  return {
+    id,
+    containerId,
+    ports,
+    ...(kind !== undefined && { kind }),
+    get attributes() {
+      return source.attributes;
+    },
+  };
+}
+
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   options?: {
@@ -536,7 +556,7 @@ export function validateSceneSnapshot(
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   options: { readonly targetsOnly: true },
-): ValidatedTargetData;
+): ValidatedTargetData & { readonly snapshot: SceneSnapshot };
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   options: {
@@ -544,7 +564,7 @@ export function validateSceneSnapshot(
     readonly collectTargets?: boolean;
     readonly buildRouting?: boolean;
   } = {},
-): ValidatedSnapshotStructure | ValidatedTargetData {
+): ValidatedSnapshotStructure | (ValidatedTargetData & { readonly snapshot: SceneSnapshot }) {
   const targetsOnly = options.targetsOnly === true;
   const collectTargets = targetsOnly || options.collectTargets === true;
   const buildRouting = !targetsOnly && options.buildRouting === true;
@@ -572,12 +592,12 @@ export function validateSceneSnapshot(
     validateLeaves(rawLeaves);
     leaves = rawLeaves;
   }
-  const capture = collectTargets && !targetsOnly;
   const containers: SceneSnapshot['containers'][number][] = [];
   const fragments: PackedFragment[] = [];
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
   const chunks: Chunk[] = [];
+  const sourceRecords: PackedNode[] = [];
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -594,7 +614,7 @@ export function validateSceneSnapshot(
     }
     const parentId = raw.parentId;
     check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
-    if (capture) {
+    if (collectTargets) {
       containers.push({ id, parentId });
     }
     containerIds.push(id);
@@ -719,7 +739,7 @@ export function validateSceneSnapshot(
         portMap,
       });
     }
-    if (capture) {
+    if (collectTargets) {
       const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
       readValidBounds(raw.bounds, bounds, 'Invalid snapshot fragment bounds');
       fragments.push({
@@ -864,10 +884,13 @@ export function validateSceneSnapshot(
       outRoutePorts!.push(portMap);
     }
     const kind = landmark ? readId(raw.kind) : undefined;
-    if (capture) {
+    if (collectTargets) {
       // Only attributes remain live for copy-on-write edits. Reuse plain portless
       // records, which make up most of a large scene, when no accessor can drift.
       const source = raw as unknown as PackedNode;
+      if (!targetsOnly) {
+        sourceRecords.push(source);
+      }
       const stable =
         ports.length === 0 &&
         Object.getOwnPropertyDescriptor(raw, 'id')?.value === id &&
@@ -883,25 +906,11 @@ export function validateSceneSnapshot(
       } else {
         const capturedPorts = outPorts.get(outSlots.length - 1)?.ports ?? [];
         const owner = containers[containerSlot]!.id;
+        const record = captureEntity(source, id, owner, capturedPorts, kind);
         if (kind !== undefined) {
-          landmarks.push({
-            id,
-            containerId: owner,
-            kind,
-            ports: capturedPorts,
-            get attributes() {
-              return source.attributes;
-            },
-          });
+          landmarks.push(record as PackedLandmark);
         } else {
-          nodes.push({
-            id,
-            containerId: owner,
-            ports: capturedPorts,
-            get attributes() {
-              return source.attributes;
-            },
-          });
+          nodes.push(record);
         }
       }
     }
@@ -1041,7 +1050,7 @@ export function validateSceneSnapshot(
     const chunkNodeCount = typedArrayLength(cols.entityIndex);
     chunkNodeCounts[i] = chunkNodeCount;
     nodeCount += chunkNodeCount;
-    const capturedNodes = chunkNodeCount > 0 || capture ? { ...cols } : null;
+    const capturedNodes = chunkNodeCount > 0 || collectTargets ? { ...cols } : null;
     chunkNodes.push(chunkNodeCount > 0 ? capturedNodes : null);
     chunkOriginBuffers.push(originBuf);
     chunkNodeBuffers.push(captureTableBuffers(nodeShared, cols));
@@ -1051,9 +1060,9 @@ export function validateSceneSnapshot(
     const chunkLandmarkCount = typedArrayLength(cols.entityIndex);
     chunkLandmarkCounts[i] = chunkLandmarkCount;
     landmarkCount += chunkLandmarkCount;
-    const capturedLandmarks = chunkLandmarkCount > 0 || capture ? { ...cols } : null;
+    const capturedLandmarks = chunkLandmarkCount > 0 || collectTargets ? { ...cols } : null;
     chunkLandmarks.push(chunkLandmarkCount > 0 ? capturedLandmarks : null);
-    if (capture) {
+    if (collectTargets) {
       chunks.push({
         cellU,
         cellV,
@@ -1192,8 +1201,25 @@ export function validateSceneSnapshot(
           fragmentMaxChunk: targets.fragmentMaxChunk,
         }
       : undefined;
+  const captured: SceneSnapshot | undefined = collectTargets
+    ? {
+        schemaVersion,
+        geometryRevision,
+        origin: gridOrigin,
+        containers,
+        fragments,
+        nodes,
+        landmarks,
+        chunks,
+        leaves,
+        edges,
+        corridorIds,
+        corridorSpans,
+        edgeSpans,
+      }
+    : undefined;
   if (targetsOnly) {
-    return targetData!;
+    return { ...targetData!, snapshot: captured! };
   }
   let routing: RouteIndex | undefined;
   if (buildRouting) {
@@ -1290,23 +1316,10 @@ export function validateSceneSnapshot(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
     checkedBuffers,
-    ...(capture && {
+    ...(captured && {
       sourceChunks: chunkList as unknown as Chunk[],
-      captured: {
-        schemaVersion,
-        geometryRevision,
-        origin: gridOrigin,
-        containers,
-        fragments,
-        nodes,
-        landmarks,
-        chunks,
-        leaves,
-        edges,
-        corridorIds,
-        corridorSpans,
-        edgeSpans,
-      },
+      sourceRecords,
+      captured,
     }),
     ...(targetData ? { targets: targetData } : {}),
     ...(routing ? { routing } : {}),

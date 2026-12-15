@@ -1806,7 +1806,11 @@ it('validates own rows and reports invalid layout data consistently', () => {
   expect(() => buildSpatialIndex({ ...snapshot, nodes: inherited(snapshot.nodes) })).toThrow(
     RangeError,
   );
+  expect(() => openSnapshot({ ...snapshot, nodes: inherited(snapshot.nodes) })).toThrow(RangeError);
+  const links = layout.portalLinks.map((link) => ({ ...link, points: inherited(link.points) }));
+  expect(links.some((link) => link.points.length > 0)).toBe(true);
   for (const invalid of [
+    { ...layout, portalLinks: links },
     { ...layout, scene: { ...scene, nodes: inherited(scene.nodes) } },
     { ...layout, leaves: inherited(layout.leaves) },
     { ...layout, portalLinks: inherited(layout.portalLinks) },
@@ -1917,5 +1921,122 @@ it('prepares rows, contacts and detail from one set of validated geometry views'
     expect(binding.snapshot.chunks[0]!.nodes).toBe(binding.targets.chunkNodes[0]);
     expect(binding.snapshot.nodes[0]!.ports[0]!.v).toBe(0);
     expect(binding.snapshot.chunks[0]!.nodes.u).toBe(u);
+  }
+});
+
+it('checks structural layouts, input IDs and accent iterators consistently', () => {
+  class LayoutView {
+    get scene() {
+      return scene;
+    }
+    get leaves() {
+      return layout.leaves;
+    }
+    get portalLinks() {
+      return layout.portalLinks;
+    }
+  }
+  const view = Object.freeze(new LayoutView());
+  expect(createEdgeRouter(view).route('a-b').status).toBe('routed');
+  expect(packScene(view).leaves).toEqual(layout.leaves);
+  for (const field of ['node', 'entityId', 'fragmentId']) {
+    const candidate = structuredClone(layout);
+    const invalid = { toString: 'x' };
+    if (field === 'node') {
+      Object.assign(candidate.scene.nodes[0]!, { id: invalid });
+    } else {
+      Object.assign(candidate.scene.placements[0]!, { [field]: invalid });
+    }
+    expect(() => createEdgeRouter(candidate)).toThrow(RangeError);
+    expect(() => packScene(candidate)).toThrow(RangeError);
+  }
+  const accents = new Map([['root', '#00ff00']]);
+  let reads = 0;
+  Object.defineProperty(accents, Symbol.iterator, {
+    get() {
+      if (++reads > 1) {
+        throw new Error('Second iterator read');
+      }
+      return accents.entries.bind(accents);
+    },
+  });
+  const result = prepareScene(packScene(layout), world, 'accents', { containerAccents: accents });
+  expect(result.accents.get('root')).toBe('#00ff00');
+  expect(reads).toBe(1);
+});
+
+it('binds attribute edits to the installed record and chunk, and publishes without calling a setter', () => {
+  for (const mode of ['standalone', 'direct', 'lod']) {
+    const snapshot = packScene(layout);
+    const chunk = snapshot.chunks[0]!;
+    const record = snapshot.nodes[0]!;
+    const original = record.attributes;
+    const copies = structuredClone(snapshot);
+    let nested = 0;
+    Object.defineProperty(record, 'attributes', {
+      get: () => original,
+      set() {
+        nested++;
+        if (nested === 1) {
+          patch('inner');
+        }
+      },
+    });
+    let installed = false;
+    const source = {
+      ...snapshot,
+      get nodes() {
+        return installed ? copies.nodes : snapshot.nodes;
+      },
+      get chunks() {
+        return installed ? copies.chunks : snapshot.chunks;
+      },
+    };
+    const handle = mode === 'standalone' ? openSnapshot(source) : null;
+    const binding = handle
+      ? null
+      : prepareScene(source, world, 'patch', {
+          routing: true,
+          ...(mode === 'lod' && { lod: { maxInstances: 100 } }),
+        });
+    function patch(key: string) {
+      return handle
+        ? handle.patchAttribute('a', key, 1)
+        : binding!.patch({ patchInstances() {} }, 'a', key, 1).patch;
+    }
+    installed = true;
+    expect(patch('outer')?.attributeRevision).toBe(1);
+    expect(patch('tag')?.attributeRevision).toBe(2);
+    expect(chunk.attributeRevision).toBe(2);
+    expect(record.attributes).toEqual({ outer: 1, tag: 1 });
+    expect(nested).toBe(0);
+    expect(copies.chunks[0]!.attributeRevision).toBe(0);
+    expect(copies.nodes[0]!.attributes).toEqual({});
+    if (binding) {
+      expect(binding.snapshot.nodes[0]!.attributes).toBe(record.attributes);
+    }
+  }
+});
+
+it('rejects a candidate edited after resolving its first object', () => {
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    const snapshot = packScene(layout);
+    const editor = openSnapshot(snapshot);
+    const b = snapshot.nodes[1]!;
+    const { attributes } = b;
+    let reads = 0;
+    Object.defineProperty(b, 'attributes', {
+      get() {
+        if (++reads === 2) {
+          editor.patchAttribute('a', 'metric', 1);
+        }
+        return attributes;
+      },
+    });
+    expect(() =>
+      prepareScene(snapshot, world, 'candidate', { routing: true, ...(lod && { lod }) }),
+    ).toThrow(/Scene changed during preparation/);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(snapshot.chunks[0]!.attributeRevision).toBe(1);
   }
 });

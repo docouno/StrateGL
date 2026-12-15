@@ -83,7 +83,7 @@ import {
   chooseDetail,
   preparePyramidScene,
   prepareScene,
-  verifySnapshotBuffers,
+  assertSnapshotUnchanged,
   readSceneOptions,
   prepareExplicit,
   preparePages,
@@ -456,6 +456,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedEdge | undefined;
+  let uploadingEdge = false;
   let patchGeneration = 0;
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const sample: Mutable<FrameStats> = {
@@ -1451,18 +1452,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { previous, overlay, pending, pose, edge };
   }
 
-  // A graph or pyramid teardown can run host callbacks after validation.
-  function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
-    const { snapshot, sourceChunks, targets } = binding;
-    for (let i = 0; i < sourceChunks.length; i++) {
-      check(
-        sourceChunks[i]!.attributeRevision === snapshot.chunks[i]!.attributeRevision,
-        'Scene changed during preparation',
-      );
-    }
-    verifySnapshotBuffers(targets, 'Scene changed during preparation');
-  }
-
   function clearGraph(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
@@ -1639,8 +1628,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         highlights = targets ? undefined : nextHighlights;
         if (!changingPack) {
-          requested?.release(renderer);
+          const edge = requested;
           requested = undefined;
+          edge?.release(renderer);
         }
         previous?.release(renderer);
         if (changingPack) {
@@ -2227,12 +2217,34 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (preparing) {
           framePatched = true;
         }
-        renderer.batchSceneChunks(() => {
-          requested?.release(renderer);
-          requested = undefined;
-          next?.install(renderer);
-          requested = next;
-        });
+        const previous = requested;
+        requested = next;
+        // A nested command changes intent immediately. Finish the current GL
+        // upload before touching its buffers or installing the new request.
+        if (uploadingEdge) {
+          return;
+        }
+        uploadingEdge = true;
+        try {
+          renderer.batchSceneChunks(() => {
+            previous?.release(renderer);
+            for (let attempt = 0; requested && !disposed; attempt++) {
+              if (attempt === 8) {
+                requested = undefined;
+                invalidate();
+                throw new RangeError('Edge selection did not stabilize during upload');
+              }
+              const installing = requested;
+              installing.install(renderer);
+              if (requested === installing || disposed) {
+                break;
+              }
+              installing.release(renderer);
+            }
+          });
+        } finally {
+          uploadingEdge = false;
+        }
         invalidate();
       });
     },

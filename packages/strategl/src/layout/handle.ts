@@ -14,7 +14,8 @@ import {
 import { checkAttribute, readAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from './snapshot.js';
+import { readRow } from './validation.js';
+import { SNAPSHOT_VERSION, type Chunk, type PackedNode, type SceneSnapshot } from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
 import {
   hasValidOrigin,
@@ -68,11 +69,24 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
+interface EditRow extends RowAddress {
+  readonly owner: Chunk;
+  readonly record: PackedNode;
+  readonly entityIndex: number;
+}
+
+interface EditSource {
+  readonly targets: ValidatedTargetData;
+  readonly sourceChunks: readonly Chunk[];
+  readonly sourceRecords: readonly PackedNode[];
+}
+
 function buildSnapshotAddresses(
   snapshot: SceneSnapshot,
   checkedBuffers: ArrayBuffer[],
-): Map<string, RowAddress> {
-  const addresses = new Map<string, RowAddress>();
+): Map<string, EditRow> {
+  const addresses = new Map<string, EditRow>();
+  const { nodes, landmarks } = snapshot;
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
@@ -95,13 +109,19 @@ function buildSnapshotAddresses(
       }
       checkedBuffers.push(readAttachedArrayBuffer(typedArrayBuffer(ids)));
       const length = typedArrayLength(ids);
-      const entities = snapshot[kind];
+      const entities = kind === 'nodes' ? nodes : landmarks;
       for (let row = 0; row < length; row++) {
         const entityIndex = ids[row];
         if (entityIndex === undefined) {
           throw new RangeError('Cannot open a transferred snapshot');
         }
-        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
+        const record = readRow(entities, entityIndex, kind);
+        const id = record.id;
+        check(
+          typeof id === 'string' && id.length > 0 && !addresses.has(id),
+          'Invalid snapshot entity ID',
+        );
+        addresses.set(id, { chunk: index, kind, row, owner: chunk, record, entityIndex });
       }
     }
   });
@@ -112,7 +132,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   const editor = createSnapshotEditor(snapshot);
   return {
     patchAttribute(id, key, value) {
-      return editor.patchAttribute(id, key, value);
+      return editor.patchAttribute(id, key, value)?.patch ?? null;
     },
   };
 }
@@ -120,10 +140,10 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
 function addressLookup(
   snapshot: SceneSnapshot,
   chunkBuffers: ArrayBuffer[],
-  validated?: ValidatedTargetData,
-): (id: string) => RowAddress | undefined {
-  if (validated) {
-    const { slots, containerCount, nodeCount, entityChunks, entityRows } = validated;
+  source?: EditSource,
+): (id: string) => EditRow | undefined {
+  if (source) {
+    const { slots, containerCount, nodeCount, entityChunks, entityRows } = source.targets;
     return (id) => {
       const slot = slots.get(id);
       if (slot === undefined || slot < containerCount) {
@@ -134,6 +154,9 @@ function addressLookup(
         chunk: entityChunks[rank]!,
         kind: rank < nodeCount ? 'nodes' : 'landmarks',
         row: entityRows[rank]!,
+        entityIndex: rank < nodeCount ? rank : rank - nodeCount,
+        owner: source.sourceChunks[entityChunks[rank]!]!,
+        record: source.sourceRecords[rank]!,
       };
     };
   }
@@ -163,9 +186,10 @@ function defineAttribute(attrs: object, key: string, value: Scalar): void {
   });
 }
 
-export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: ValidatedTargetData) {
+export function createSnapshotEditor(snapshot: SceneSnapshot, source?: EditSource) {
   const chunkBuffers: ArrayBuffer[] = [];
-  const resolveAddress = addressLookup(snapshot, chunkBuffers, validated);
+  const resolveAddress = addressLookup(snapshot, chunkBuffers, source);
+  const validated = source?.targets;
   let owned: WeakSet<object> | undefined;
   return {
     patchAttribute(
@@ -173,13 +197,13 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       key: string,
       value: Scalar,
       isCurrent?: () => boolean,
-    ): AttributePatch | null {
+    ): { patch: AttributePatch; attributes: PackedNode['attributes'] } | null {
       const address = resolveAddress(id);
       if (!address) {
         throw new Error(`Unknown patch target: ${id}`);
       }
       checkAttribute(key, value);
-      const chunk = snapshot.chunks[address.chunk]!;
+      const { owner: chunk, record } = address;
       const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
       const current = readAttributeRevision(revision?.value);
       const origin = chunk.origin;
@@ -197,8 +221,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const record = snapshot[address.kind][entityIndex]!;
-      check(record?.id === id, 'Snapshot patch address changed');
+      check(entityIndex === address.entityIndex, 'Snapshot patch address changed');
       const attrs = record.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;
@@ -230,6 +253,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
           'Snapshot changed during attribute patch',
         );
       };
+      let published = attrs;
       if (owned?.has(attrs)) {
         verify();
         defineAttribute(attrs, key, value);
@@ -243,17 +267,30 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
           defineAttribute(nextAttrs, name, attrs[name]!);
         }
         defineAttribute(nextAttrs, key, value);
+        // Never invoke an attribute setter between the final check and revision commit.
+        const descriptor = Object.getOwnPropertyDescriptor(record, 'attributes');
+        check(
+          descriptor?.writable === true ||
+            (descriptor?.configurable === true && !('value' in descriptor)),
+          'Snapshot attributes must be writable',
+        );
         verify();
-        (record as { attributes: Record<string, Scalar> }).attributes = nextAttrs;
+        Object.defineProperty(record, 'attributes', { value: nextAttrs, writable: true });
+        published = nextAttrs;
         owned ??= new WeakSet<object>();
         owned.add(nextAttrs);
       }
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       return {
-        ...address,
-        key,
-        geometryRevision,
-        attributeRevision,
+        patch: {
+          chunk: address.chunk,
+          kind: address.kind,
+          row: address.row,
+          key,
+          geometryRevision,
+          attributeRevision,
+        },
+        attributes: published,
       };
     },
   };

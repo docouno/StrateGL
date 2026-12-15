@@ -17,6 +17,7 @@ export type PyramidState =
   | { readonly state: 'error'; readonly error: Error };
 
 export function isSource(scene: SceneSnapshot | PyramidScene): scene is PyramidScene {
+  check(typeof scene === 'object' && scene !== null, 'Expected a scene or map source');
   return !('schemaVersion' in scene) && 'source' in scene;
 }
 

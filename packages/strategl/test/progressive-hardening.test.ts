@@ -1155,7 +1155,7 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
   // 11. resolveVisibleFocus rejects mutated cyclic parentId chains without hanging.
   const cycScene = packScene(layoutGraph(threeGraph).scene);
   const cycIndex = buildTargetIndex(cycScene);
-  Object.assign(cycScene.containers[1]!, { parentId: 'b' });
+  Object.assign(cycIndex.snapshot.containers[1]!, { parentId: 'b' });
   expect(() =>
     resolveVisibleFocus(
       cycIndex,

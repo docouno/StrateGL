@@ -138,6 +138,45 @@ async function dispatchKey(page: Page, key: string, init: KeyModifiers = {}) {
   );
 }
 
+test('uses the installed coordinates and row identities for keyboard traversal and ARIA', async ({
+  page,
+}) => {
+  await mount(page);
+  await page.locator('#graph').focus();
+  for (const field of ['u', 'entityIndex'] as const) {
+    await page.evaluate(async (field) => {
+      const { packScene, layoutGraph } = await import('strategl/layout');
+      const snapshot = packScene(
+        layoutGraph(
+          {
+            containers: [{ id: 'root', parentId: null }],
+            nodes: [
+              { id: 'a', containerId: 'root' },
+              { id: 'b', containerId: 'root' },
+            ],
+            landmarks: [],
+            edges: [],
+          },
+          { minFreeSlots: 0, reserveRatio: 0 },
+        ),
+      );
+      const table = snapshot.chunks[0]!.nodes;
+      const column = table[field];
+      const swapped = column.slice().reverse();
+      let installed = false;
+      Object.defineProperty(table, field, { get: () => (installed ? swapped : column) });
+      window.focusFixture.controller.setScene(snapshot);
+      installed = true;
+    }, field);
+    await dispatchKey(page, 'Home');
+    await dispatchKey(page, ']');
+    expect(await current(page)).toMatchObject({ focus: 'a', label: 'Node a, in root' });
+    await dispatchKey(page, 'Enter');
+    expect(await page.evaluate(() => window.focusFixture.controller.selection)).toEqual(['a']);
+    await page.evaluate(() => window.focusFixture.controller.clearSelection());
+  }
+});
+
 test('virtualizes a 10,000-node graph and keeps camera and focus keys independent', async ({
   page,
 }) => {

@@ -7,7 +7,7 @@ import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { PyramidPart } from '../layout/pyramid.js';
-import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndexFromStructure, type SpatialIndex } from '../layout/spatial-index.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
 import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -149,6 +149,7 @@ interface ExplicitGeometry {
   readonly snapshot: SceneSnapshot;
   readonly source: SceneSnapshot;
   readonly sourceChunks: readonly Chunk[];
+  readonly sourceRecords: readonly PackedNode[];
   readonly targets: ValidatedTargetData;
   readonly routing: RouteIndex | undefined;
   readonly index: SpatialIndex;
@@ -386,13 +387,13 @@ export function copyContainerAccents(
   const accents = new Map<string, string>();
   if (containerAccents !== undefined) {
     check(
-      containerAccents !== null &&
-        typeof containerAccents === 'object' &&
-        typeof (containerAccents as unknown as Record<PropertyKey, unknown>)[Symbol.iterator] ===
-          'function',
+      containerAccents !== null && typeof containerAccents === 'object',
       'Invalid container accents',
     );
-    for (const entry of containerAccents as Iterable<unknown>) {
+    const iterator = containerAccents[Symbol.iterator];
+    check(typeof iterator === 'function', 'Invalid container accents');
+    const entries: Iterable<unknown> = { [Symbol.iterator]: () => iterator.call(containerAccents) };
+    for (const entry of entries) {
       check(entry !== null && typeof entry === 'object', 'Invalid container accent');
       const key = (entry as Record<number, unknown>)[0];
       const color = (entry as Record<number, unknown>)[1];
@@ -429,7 +430,7 @@ export function validateContainerAccents(
   check(!missing.size, 'Invalid container accent');
 }
 
-export function verifySnapshotBuffers(
+function verifySnapshotBuffers(
   validated: ValidatedTargetData,
   message = 'Invalid or detached snapshot chunk',
 ): void {
@@ -437,6 +438,18 @@ export function verifySnapshotBuffers(
   assertBuffersAttached(validated.chunkOriginBuffers, message);
   assertBuffersAttached(validated.chunkNodeBuffers, message);
   assertBuffersAttached(validated.chunkLandmarkBuffers, message);
+}
+
+// Recipe getters and graph teardown can edit a candidate before publication.
+export function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
+  const { snapshot, sourceChunks, targets } = binding;
+  for (let i = 0; i < sourceChunks.length; i++) {
+    check(
+      sourceChunks[i]!.attributeRevision === snapshot.chunks[i]!.attributeRevision,
+      'Scene changed during preparation',
+    );
+  }
+  verifySnapshotBuffers(targets, 'Scene changed during preparation');
 }
 
 interface ResolvedSceneOptions {
@@ -490,7 +503,7 @@ export function prepareExplicit(
   const snapshot = validated.captured!;
   const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
   validateContainerAccents(accents, snapshot.containers, targets);
-  return preparePages(
+  const binding = preparePages(
     {
       source,
       snapshot,
@@ -500,16 +513,29 @@ export function prepareExplicit(
       accents,
       index: drain(buildSpatialIndexFromStructure(validated)),
       sourceChunks: validated.sourceChunks!,
+      sourceRecords: validated.sourceRecords!,
     },
     world,
     namespace,
     budget,
   );
+  assertSnapshotUnchanged(binding);
+  return binding;
 }
 
 // A pack change replaces recipes and pages without reopening host geometry.
 export function preparePages(
-  { source, snapshot, targets, routing, bounds, accents, index, sourceChunks }: ExplicitGeometry,
+  {
+    source,
+    snapshot,
+    targets,
+    routing,
+    bounds,
+    accents,
+    index,
+    sourceChunks,
+    sourceRecords,
+  }: ExplicitGeometry,
   world: CompiledWorldPack,
   namespace: string,
   budget: number | undefined,
@@ -524,7 +550,7 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, targets);
+  const handle = createSnapshotEditor(source, { targets, sourceChunks, sourceRecords });
   const objectsById = new Map<string, ObjectEntry>();
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
@@ -639,6 +665,7 @@ export function preparePages(
     source,
     snapshot,
     sourceChunks,
+    sourceRecords,
     targets,
     routing,
     world,
@@ -684,13 +711,12 @@ export function preparePages(
           ? { ...attributes }
           : undefined;
       check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
-      const patch = handle.patchAttribute(id, key, value, isCurrent);
-      if (!patch) {
+      const result = handle.patchAttribute(id, key, value, isCurrent);
+      if (!result) {
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
-      (target.request as { attributes: typeof attributes }).attributes = entity(
-        target.rank,
-      ).attributes;
+      const { patch } = result;
+      (target.request as { attributes: typeof attributes }).attributes = result.attributes;
       if (previous) {
         press!.attributes.set(id, previous);
       }

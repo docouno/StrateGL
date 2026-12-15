@@ -471,6 +471,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
         checkId(kind, 'landmark.kind');
       }
       const { id, containerId } = node;
+      checkId(id, 'entity ID');
       if (!parents.has(containerId)) {
         throw new RangeError(`Unknown container for ${id}`);
       }
@@ -498,6 +499,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   const placements: SceneIndex['placements'] = new Map();
   forEachRow(scene.placements, 'placements', (p) => {
     const { entityId, fragmentId } = p;
+    checkId(entityId, 'placement.entityId');
+    checkId(fragmentId, 'placement.fragmentId');
     const containerId = objects.get(entityId);
     if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
       throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);

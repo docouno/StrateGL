@@ -401,7 +401,7 @@ it.each([100, 10_000])(
     armed = true;
     const change = handle.patchAttribute(`node-${nodeCount - 1}`, 'status', true);
     expect(change?.attributeRevision).toBe(1);
-    expect(reads).toEqual(['chunks', 'entityIndex', 'nodes']);
+    expect(reads).toEqual(['entityIndex']);
     expect(snapshot.nodes[nodeCount - 1]!.attributes.status).toBe(true);
   },
 );

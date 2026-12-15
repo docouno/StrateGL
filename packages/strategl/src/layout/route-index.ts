@@ -24,6 +24,7 @@ import {
   portNameSteps,
   readFootprint,
   readPortSteps,
+  readRow,
   unique,
   verticalExtent,
   type PortOwners,
@@ -133,7 +134,7 @@ function checkLink(
   const points = link.points;
   check(Array.isArray(points) && points.length === expected.points.length, 'Invalid portal points');
   for (let i = 0; i < expected.points.length; i++) {
-    const point = points[i] as unknown;
+    const point = readRow<unknown>(points, i, 'portal points');
     const target = expected.points[i]!;
     check(
       isPlainObject(point) && point.u === target.u && point.v === target.v,
@@ -558,6 +559,7 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
     if (landmark) {
       checkId((raw as unknown as Landmark).kind, 'landmark.kind');
     }
+    checkId(id, 'entity ID');
     check(parents.has(containerId), `Unknown container for ${id}`);
     const portList = addOwnerPorts(id, ports);
     readFootprint(footprint, id, size);
@@ -581,6 +583,8 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
   forEachDense(rawPlacements, 'placements', (raw) => {
     check(isPlainObject(raw), 'Invalid placement');
     const { entityId, fragmentId, u, v, baseZ, heightEnvelope } = raw as unknown as Placement;
+    checkId(entityId, 'placement.entityId');
+    checkId(fragmentId, 'placement.fragmentId');
     const spec = objectSpecs.get(entityId);
     check(
       spec !== undefined && fragmentOwners.get(fragmentId) === spec.containerId,
