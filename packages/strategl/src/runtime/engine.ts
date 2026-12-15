@@ -1518,10 +1518,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   } {
     const loading = request;
     const outgoing = navigation;
+    const releasePublished = presentation?.releasePublished;
     const pending = loading && {
       abort() {
         try {
           outgoing?.dispose();
+          // Revocation can interrupt the active descendant's description.
+          // The old ARIA tree is gone, so finish its pending cleanup now.
+          releasePublished?.();
         } finally {
           loading.abort('Pyramid installation ended');
         }
@@ -1990,17 +1994,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
                 setPyramidState(readyPyramid());
               }
             },
-            evict(partId) {
+            evict(partIds) {
               if (token === lifetime && scene?.storage === 'pyramid') {
                 const active = scene;
                 const renderer = backend!;
-                renderer.batchSceneChunks(() => active.evict(partId, renderer), true);
+                renderer.batchSceneChunks(() => {
+                  for (const id of partIds) {
+                    active.evict(id, renderer);
+                  }
+                }, true);
               }
             },
           });
           residentRevision = cache.revision;
           navigation = createPyramidNavigation(cache, {
-            inFrame: () => preparing,
+            publishing: () => preparing || !!presentation?.publishing,
             available: () =>
               token === lifetime &&
               presentedView() !== null &&
@@ -2009,6 +2017,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             begin() {
               if (token === lifetime) {
                 presentation!.beginReveal();
+              }
+            },
+            afterAccessibility(release) {
+              if (token === lifetime) {
+                presentation!.afterAccessibility(release);
+              } else {
+                release();
               }
             },
             focus(id) {

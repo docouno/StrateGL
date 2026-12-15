@@ -5,12 +5,13 @@ import {
   openPyramidPart,
   type LayoutGraph,
   type LayoutOptions,
+  type PyramidObject,
   type PyramidPart,
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createSelector } from '../src/runtime/selector.js';
-import { createViewportCamera } from '../src/viewport/camera.js';
+import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { drawPrepared } from './lod-draws.js';
@@ -336,8 +337,14 @@ it('retains the first visible summary above the ground and probes past an unaffo
   expect(final.cost).toBe(30);
 });
 
+function aimAtRoof(camera: ViewportCamera, roof: PyramidObject, pitch: number) {
+  const zoom = pitch / Math.sqrt(1.25);
+  const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
+  camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
+}
+
 function isolatedRoof() {
-  const { root, project, open } = delivery(
+  const { root, project, open, loaded } = delivery(
     {
       containers: [
         { id: 'R', parentId: null },
@@ -355,7 +362,8 @@ function isolatedRoof() {
     },
     { minFreeSlots: 0, reserveRatio: 0 },
   );
-  const b = open(open(root));
+  const parent = open(root);
+  const b = open(parent);
   const roof = b.objects.find((o) => o.id === 'B0')!;
   const peak = b.objects.find((o) => o.id === 'B49')!;
   const offset = 0.2 - Math.sqrt(1.5) * peak.height;
@@ -375,12 +383,16 @@ function isolatedRoof() {
     selection: [] as string[],
     selected: new Set<string>(),
   };
-  function aim(pitch: number) {
-    const zoom = pitch / Math.sqrt(1.25);
-    const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
-    camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
-  }
-  return { camera, interaction, aim, model: project(), partId: b.ref.partId };
+  return {
+    camera,
+    interaction,
+    aim: (pitch: number) => aimAtRoof(camera, roof, pitch),
+    model: project(),
+    partId: b.ref.partId,
+    parent,
+    loaded,
+    project,
+  };
 }
 
 it.each([55, 56])(
@@ -452,6 +464,94 @@ it('requires a fresh opening after an unpaid probe or a drop below the retention
   interaction.selected.clear();
   aim(5.5);
   expect(draw().view.targets.visible('B0')).toBe(false);
+});
+
+it.each([5.1, 5.1 - 1e-10])(
+  'rechecks the retained roof at %s CSS px while its parent is evicted',
+  (pitch) => {
+    const { camera, interaction, aim, model, partId, parent, loaded, project } = isolatedRoof();
+    const draw = model.replay(camera, 1, 55, { interaction });
+    aim(6);
+    expect(draw().view.targets.visible('B0')).toBe(true);
+    interaction.intent = { id: 'B0', revision: 1 };
+    interaction.focusOrigin = 'B0';
+    aim(5.5);
+    const refused = draw();
+    expect(refused.view.targets.unsupported).toBe(true);
+    expect(refused.lod.used).toEqual([]);
+
+    loaded.delete(partId);
+    loaded.delete(parent.ref.partId);
+    const absent = project().replay(camera, 1, 55, { interaction, history: refused.lod.history! });
+    aim(pitch);
+    expect(absent().lod.demand).toEqual([parent.ref.partId]);
+    aim(5);
+    absent(undefined, false);
+    interaction.intent = { id: null, revision: 2 };
+    interaction.focusOrigin = null;
+    aim(5.5);
+    const cleared = absent();
+    expect(cleared.view.targets.unsupported).toBe(true);
+    loaded.set(parent.ref.partId, parent);
+    const pending = project().replay(camera, 1, 55, {
+      interaction,
+      history: cleared.lod.history!,
+    })();
+    const retained = pitch >= 5.1;
+    expect(pending.lod.demand).toEqual(retained ? [partId] : []);
+    expect(pending.view.targets.unsupported).toBe(retained);
+
+    const options = { interaction, history: pending.lod.history! };
+    expect(model.replay(camera, 1, 49, options)().view.targets.unsupported).toBe(retained);
+    const restored = model.replay(camera, 1, 55, options)();
+    expect(restored.count).toBe(retained ? 50 : 0);
+    expect(restored.view.targets.visible('B0')).toBe(retained);
+    if (retained) {
+      const hit = pickScene(model.binding, camera, 320, 418, 'coarse', undefined, restored.view);
+      expect(hit).toMatchObject({
+        id: 'B0',
+        face: 'top',
+        address: { source: 'object', partId, row: 0 },
+      });
+    }
+  },
+);
+
+it('keeps the admitted path through a clipped technical group until its roof returns', () => {
+  const { root, open, project } = delivery(
+    {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: Array.from({ length: 4096 }, (_, i) => ({
+        id: 'B' + String(i).padStart(4, '0'),
+        containerId: 'R',
+        // The local and far peaks both miss the roof at the first corner.
+        heightEnvelope: i === 0 ? 28 : i === 3 ? 29 : i === 112 ? 30 : 23,
+        attributes: { metric: 0 },
+      })),
+      edges: [],
+      landmarks: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const sparse = project();
+  const group = open(root);
+  const terminal = open(open(group));
+  const roof = terminal.objects[0]!;
+  const full = project();
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
+  aimAtRoof(camera, roof, 6);
+  const shown = full.replay(camera, 1)();
+  expect(shown.view.targets.visible(roof.id)).toBe(true);
+  aimAtRoof(camera, roof, 5.5);
+  const refused = full.replay(camera, 1, 1, { history: shown.lod.history! })();
+  expect(refused.view.targets.unsupported).toBe(true);
+  const draw = sparse.replay(camera, 1, 32_000, { history: refused.lod.history! });
+  expect(draw().lod.demand).toEqual([group.ref.partId]);
+  const pending = draw();
+  expect(pending.lod.demand).toEqual([group.ref.partId]);
+  expect(pending.view.targets.unsupported).toBe(true);
+  const restored = full.replay(camera, 1, 32_000, { history: pending.lod.history! })();
+  expect(restored.view.targets.visible(roof.id)).toBe(true);
 });
 
 it('keeps the minimum roof price while the cache probes another branch at the same pose', () => {

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { AbortSignalLike } from 'strategl';
 import type { PyramidSource } from 'strategl/layout';
 import { layoutGraph } from 'strategl/layout';
 import {
@@ -200,6 +201,118 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     reads: 0,
   });
   expect(proof.after).toEqual(proof.before);
+});
+
+test('publishes the active descendant before abort and signal cleanup can reenter', async ({
+  page,
+}) => {
+  await pyramidPage(page, { initial: fullDelivery() });
+  await ready(page);
+  await page.getByRole('application').press('Home');
+  const proof = await page.evaluate(async () => {
+    const { engine, host, step, ticks } = window.runtimeLab;
+    const { interaction } = engine;
+    const navigation = engine.pyramid!;
+    const lab = window.pyramidLab;
+    const surface = host.querySelector('[role="application"]')!;
+    function active() {
+      const id = surface.getAttribute('aria-activedescendant');
+      return [interaction.focusedId, id && document.getElementById(id)?.getAttribute('aria-label')];
+    }
+    const snapshots: ReturnType<typeof active>[] = [];
+    for (let i = 0; i < 8; i++) {
+      await ticks(1);
+      const { idle, pyramid } = step(200);
+      if (idle && pyramid?.state === 'ready' && !pyramid.detail.pending) {
+        break;
+      }
+    }
+    const external = new AbortController();
+    const signal: AbortSignalLike = {
+      get aborted() {
+        return external.signal.aborted;
+      },
+      addEventListener: external.signal.addEventListener.bind(external.signal),
+      removeEventListener(type, listener) {
+        external.signal.removeEventListener(type, listener);
+        snapshots.push(active());
+        interaction.setFocus('R');
+      },
+    };
+    const pending = navigation.reveal('unlisted', { signal });
+    lab.locates.at(-1)!.signal.addEventListener('abort', () => snapshots.push(active()));
+    let another: Promise<string> | undefined;
+    lab.onDescribe = () => {
+      delete lab.onDescribe;
+      another = navigation.reveal('also-unlisted');
+    };
+    surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }));
+    surface.dispatchEvent(new KeyboardEvent('keyup', { key: 'End' }));
+    const cancelled = await pending;
+    const nested = await another;
+
+    const seeking = navigation.reveal('n13', { signal });
+    // The draw has already committed the command when its name is requested.
+    lab.onDescribe = () => {
+      delete lab.onDescribe;
+      external.abort();
+    };
+    await ticks(1);
+    step(200);
+    return {
+      cancelled,
+      nested,
+      result: await seeking,
+      aborted: external.signal.aborted,
+      snapshots,
+      final: active(),
+    };
+  });
+  expect(proof).toEqual({
+    cancelled: 'cancelled',
+    nested: 'cancelled',
+    result: 'focused',
+    aborted: true,
+    snapshots: [
+      ['n11', 'n11 in A2'],
+      ['R', 'R'],
+      ['n13', 'n13 in B'],
+    ],
+    final: ['R', 'R'],
+  });
+});
+
+test('revocation from a label formatter detaches the completed command before returning', async ({
+  page,
+}) => {
+  await pyramidPage(page, { initial: fullDelivery() });
+  await ready(page);
+  await page.getByRole('application').press('Home');
+  const proof = await page.evaluate(async () => {
+    const { engine, ticks, step } = window.runtimeLab;
+    const lab = window.pyramidLab;
+    const sequence: string[] = [];
+    const command = engine.pyramid!.reveal('n13', {
+      signal: {
+        aborted: false,
+        addEventListener() {},
+        removeEventListener() {
+          sequence.push('detached');
+        },
+      },
+    });
+    lab.onDescribe = () => {
+      delete lab.onDescribe;
+      engine.setScene(null);
+      sequence.push('revoked');
+    };
+    for (let i = 0; i < 8 && engine.pyramid; i++) {
+      await ticks(1);
+      step(200);
+    }
+    return { result: await command, sequence };
+  });
+  expect(proof).toEqual({ result: 'focused', sequence: ['detached', 'revoked'] });
 });
 
 test('cancels a terminal request at keyboard intent and again inside the first draw', async ({

@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { buildPyramidTargetIndex } from '../src/interaction/target-index.js';
 import {
   buildLayoutPyramid,
   layoutGraph,
@@ -417,6 +418,44 @@ function packets(graph: LayoutGraph) {
   }
   return { root, parts };
 }
+
+it('checks each summary and exact row at most once while opening siblings above ground', () => {
+  const graph = broad(32);
+  const { root, parts } = packets({
+    ...graph,
+    nodes: graph.nodes.map((node) => ({
+      ...node,
+      heightEnvelope: node.id === 'c31-0' ? 1000 : 1500,
+      attributes: { metric: Number(node.id === 'c31-0') },
+    })),
+  });
+  const base = preparePyramidScene(root, world, 'mounted', { maxInstances: 32_000 });
+  const { snapshot } = base.stage(parts);
+  let checks = 0;
+  const index = buildPyramidTargetIndex({
+    ...snapshot,
+    get silhouettes() {
+      checks++;
+      return snapshot.silhouettes;
+    },
+  });
+  // Only one rendered roof reaches the camera, despite every envelope intersecting.
+  const roof = snapshot.objects.find((o) => o.id === 'c31-0')!;
+  const offset = 0.2 - Math.sqrt(1.5) * roof.height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 1280,
+    heightCss: 720,
+    centerU: roof.u + offset,
+    centerV: roof.v + offset,
+    zoom: 6.1,
+  });
+  const selector = createSelector(index, snapshot.model);
+  const frame = selector.select(camera, 1000, { id: null, revision: 0 }, { cost: () => 1 });
+  expect(frame.level.filter((level) => level === COARSE)).toHaveLength(graph.nodes.length);
+  expect(checks).toBeGreaterThan(0);
+  expect(checks).toBeLessThanOrEqual(frame.visited + graph.nodes.length);
+});
 
 it.each(['plan', 'isometric'] as const)(
   'draws a complete %s cut from packet-local pages regardless of delivery order',

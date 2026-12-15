@@ -373,7 +373,7 @@ it('uses committed access order instead of arrival order and releases old branch
   runtime.commit([a], [], [], 4);
   runtime.commit([], [], [], 5);
   runtime.commit([], [c], [], 6);
-  expect(hooks.evict).toHaveBeenCalledExactlyOnceWith(b);
+  expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([b]);
   expect(runtime.parts.has(a)).toBe(true);
   expect(runtime.parts.has(b)).toBe(false);
   reads[2]!.succeed();
@@ -410,7 +410,7 @@ it.each(['A1', 'A0'])(
     expect(await reveal('B1').result).toBe('budget');
     runtime.select(['A']);
     const target = reveal('B1');
-    expect(hooks.evict).toHaveBeenCalledExactlyOnceWith(a);
+    expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([a]);
     reads[1]!.succeed();
     expect(await target.result).toMatchObject({ object: { id: 'B1' } });
     target.cancel();
@@ -613,20 +613,7 @@ it('detaches an ignored locate when the next command starts and rejects the late
 it.each(['maxBytes', 'maxRecords'] as const)(
   'checks a child against limits.%s even with enough cache',
   async (axis) => {
-    const graph: LayoutGraph = {
-      containers: [
-        { id: 'R', parentId: null },
-        { id: 'A', parentId: 'R' },
-      ],
-      nodes: Array.from({ length: 240 }, (_, i) => ({
-        id: 'n' + i,
-        containerId: 'A',
-        heightEnvelope: 1,
-        attributes: { label: 'row-' + i + '-'.repeat(100), size: i, value: i },
-      })),
-      landmarks: [],
-      edges: [],
-    };
+    const graph = leaves([80, 2, 2, 2]);
     const { runtime, reads, children, ids, root, reveal } = prepare(graph, 4, {}, (ref) => ({
       ...limits,
       [axis]: opening(ref)[axis],
@@ -635,10 +622,19 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     expect(axis === 'maxBytes' ? child.byteLength : child.recordCount).toBeGreaterThan(
       opening(root)[axis],
     );
-    runtime.commit([], ids, [], 1);
+    runtime.commit([], [child.partId], [], 1);
     expect(runtime.detail().budgetBlocked).toBe(1);
-    expect(await reveal('n7').result).toBe('budget');
+    expect(await reveal('A7').result).toBe('budget');
     expect(reads).toHaveLength(0);
+
+    // The packet refusal still counts when all visibility slots are busy.
+    for (let turn = 0; turn < 3; turn++) {
+      runtime.commit([], ids, [], 2);
+      expect(runtime.detail()).toMatchObject({ pending: 3, budgetBlocked: 1 });
+    }
+    expect(reads.map((read) => read.id)).not.toContain(child.partId);
+    runtime.commit([], ids.slice(1), [], 3);
+    expect(runtime.detail().budgetBlocked).toBe(0);
   },
 );
 
@@ -676,10 +672,11 @@ it('retains the path under an active request and evicts a child before its paren
   expect(runtime.detail().budgetBlocked).toBe(1);
   runtime.select([]);
   const second = reveal('two');
-  expect(hooks.evict.mock.calls).toEqual([[a1]]);
+  expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([a1]);
   reads[2]!.succeed();
   await settle();
-  expect(hooks.evict.mock.calls).toEqual([[a1], [a]]);
+  expect(hooks.evict).toHaveBeenCalledTimes(2);
+  expect(hooks.evict).toHaveBeenLastCalledWith([a]);
   reads[3]!.succeed();
   expect(await second.result).toMatchObject({ object: { id: 'two' } });
   second.cancel();
@@ -880,7 +877,7 @@ function roofMap(
   if (short) {
     cache[short]--;
   }
-  const { runtime, reads, reveal } = openCache(opened, packets, cache);
+  const { runtime, reads, reveal, hooks } = openCache(opened, packets, cache);
   const world = compileWorldPack(Prisms);
   const leaf = parts.get(paths[0]!.at(-1)!)!;
   const row = leaf.objects[0]!;
@@ -953,6 +950,9 @@ function roofMap(
     finish,
     pending,
     revealRow,
+    reveal,
+    hooks,
+    cache,
   };
 }
 
@@ -1233,6 +1233,104 @@ it.each([false, true])(
       expect(await target.result).toMatchObject({ object: { id: 'B0' } });
       target.cancel();
     }
+  },
+);
+
+it.each([
+  // Only C can pay for D alone. B and G are short on just one axis.
+  ['unequal byte costs', ['AB', 'AC', 'AG', 'D'], 'CBG', { B: 1, C: 2000, G: 1, D: 2000 }],
+  ['unequal record costs', ['AB', 'ACX', 'ACY', 'AG', 'DE', 'DF'], 'CBG', { B: 800, G: 800 }],
+  ['two required cancellations', ['AB', 'AC', 'AG', 'DE', 'DF'], 'CBG', {}],
+  ['a free slot but no spare capacity', ['AB', 'AC', 'D'], 'CB', {}],
+] as const)('admits a neighboring region with %s', async (_, paths, siblings, textSizes) => {
+  const { runtime, id, pending, reads, reply, cache } = roofMap([...paths], 'A' + siblings, {
+    textSizes,
+  });
+  runtime.commit([], [id('A')], [], 1);
+  await reply('A');
+  const stalled = [...siblings].map(id);
+  runtime.commit([id('A')], stalled, [], 1);
+  expect(pending()).toHaveLength(siblings.length);
+
+  const demand = [id('D'), ...stalled];
+  const commit = () => runtime.commit([id('A')], demand, [], 2);
+  commit();
+  const active = pending();
+  expect(active.map((read) => read.id)).toContain(id('D'));
+  expect(active.length).toBeGreaterThan(1);
+  const { residentBytes, reservedBytes, residentRecords, reservedRecords } = runtime.detail();
+  expect(residentBytes + reservedBytes).toBeLessThanOrEqual(cache.maxBytes);
+  expect(residentRecords + reservedRecords).toBeLessThanOrEqual(cache.maxRecords);
+  const count = reads.length;
+  for (let turn = 0; turn < 4; turn++) {
+    commit();
+  }
+  expect(reads).toHaveLength(count);
+  expect(pending()).toEqual(active);
+  await reply('D');
+  for (let turn = 0; turn < 4; turn++) {
+    runtime.commit([id('A'), id('D')], stalled, [], 2);
+  }
+  expect(runtime.parts.has(id('D'))).toBe(true);
+  expect(reads).toHaveLength(count);
+});
+
+it('counts a shared route as service without giving away its reservation', async () => {
+  const { runtime, id, pending, reply, revealRow } = roofMap(
+    ['AB', 'AC', 'AG', 'AH', 'D'],
+    'ABCGH',
+    { textSizes: { D: 1400 } },
+  );
+  runtime.commit([], [id('A')], [], 1);
+  await reply('A');
+  const route = revealRow();
+  const siblings = [...'BCGH'].map(id);
+  runtime.commit([id('A')], siblings, [], 2);
+  expect(pending()).toHaveLength(4);
+  const shared = pending().find((read) => read.id === id('B'))!;
+
+  runtime.commit([id('A')], [id('D'), ...siblings], [], 3);
+  expect(pending().map((read) => read.id)).toEqual([id('B'), id('D')]);
+  expect(shared.signal.aborted).toBe(false);
+  await reply('D');
+  await reply('B');
+  expect(await route.result).toMatchObject({ object: { id: 'B0' } });
+  route.cancel();
+});
+
+it.each([false, true])(
+  'shows the neighbor after route cancellation (reentrant %s)',
+  async (reentrant) => {
+    const { runtime, id, reply, pending, revealRow, reveal, hooks, camera, frame } = roofMap(
+      ['AB', 'AC', 'AG', 'D'],
+      'ABCGD',
+    );
+    runtime.commit([], [id('A')], [], 1);
+    await reply('A');
+    runtime.commit([id('A')], ['C', 'B', 'G'].map(id), [], 1);
+    // B shares a stalled read. D0 has no hint and still needs a lookup.
+    const target = reentrant ? reveal('D0') : revealRow();
+    if (reentrant) {
+      for (const { signal } of pending()) {
+        signal.addEventListener('abort', target.cancel, { once: true });
+      }
+    }
+    camera.setViewMode('plan');
+    camera.flyTo({ centerU: 5.5, centerV: 9, zoom: 10 }, 0);
+    hooks.changed.mockClear();
+    frame();
+    if (!reentrant) {
+      expect(runtime.detail().pending).toBe(4);
+      target.cancel();
+    }
+    expect(await target.result).toBe('cancelled');
+    // A static view only gets another frame if the cache requests one.
+    if (hooks.changed.mock.calls.length) {
+      frame();
+    }
+    expect(runtime.detail().pending).toBe(3);
+    await reply('D');
+    expect(frame().view.targets.visible('D0')).toBe(true);
   },
 );
 

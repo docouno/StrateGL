@@ -480,6 +480,10 @@ export interface InteractionPresentation {
   ): readonly (HighlightTarget | string)[] | null | false;
   isPrepared(): boolean;
   commit(): void;
+  readonly publishing: boolean;
+  /** Run even on teardown or a failed observer, after publishing any pending ARIA changes. */
+  afterAccessibility(release: () => void): void;
+  releasePublished(this: void): void;
   flush(): void;
 }
 
@@ -652,11 +656,13 @@ export function createInteractionControllerWithLifetime(
   const listeners = new Set<ListenerEntry>();
   const overlayListeners = new Set<HighlightListener>();
   const accessibilityListeners = new Set<AccessibilityListener>();
+  const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
   let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
+  let refreshingAccessibility = false;
   let highlightChanges: readonly (HighlightTarget | string)[] | null | undefined;
   let drainFailed = false;
   let drainError: unknown;
@@ -741,6 +747,14 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function releasePublished(): void {
+    // Aborting a request can itself move focus. Publish that move before
+    // another abort listener or subscriber is allowed to see the new state.
+    while (pendingReleases.length && (!dirtySubscribe || !isLive())) {
+      pendingReleases.shift()!();
+    }
+  }
+
   function drain(): void {
     if (draining) {
       return;
@@ -773,9 +787,12 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
+          refreshingAccessibility = true;
           for (const refresh of accessibilityListeners) {
             runDrained(refresh);
           }
+          refreshingAccessibility = false;
+          releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
           if (dirtySubscribe) {
@@ -814,6 +831,7 @@ export function createInteractionControllerWithLifetime(
       drainFailed = false;
       drainError = undefined;
       draining = false;
+      releasePublished();
     }
   }
 
@@ -1505,6 +1523,17 @@ export function createInteractionControllerWithLifetime(
         });
       }
     },
+    get publishing() {
+      return dirtySubscribe || refreshingAccessibility;
+    },
+    afterAccessibility(release) {
+      if (presentation.publishing) {
+        pendingReleases.push(release);
+      } else {
+        release();
+      }
+    },
+    releasePublished,
     flush: drain,
   };
 

@@ -949,10 +949,11 @@ async function focusTransfer(budget: number, accept: boolean) {
   await Promise.resolve();
   const resident = scene.stage(cache.parts);
   const nav = createPyramidNavigation(cache, {
-    inFrame: () => false,
+    publishing: () => presentation.publishing,
     available: () => true,
     begin: () => presentation.beginReveal(),
     focus: (id) => presentation.setReveal(id),
+    afterAccessibility: (release) => presentation.afterAccessibility(release),
     invalidate: vi.fn(),
   });
   const { installation } = nav;

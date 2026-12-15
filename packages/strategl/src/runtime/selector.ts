@@ -1,8 +1,10 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
+import type { Bounds } from '../layout/snapshot.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 import type { SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
+import type { PyramidView } from './pyramid-view.js';
 import {
   contains,
   intersects,
@@ -10,8 +12,8 @@ import {
   visibleContent,
   visibleFrontier,
   visibleGround,
-  visiblePyramidVolume,
   visibleRank,
+  visibleRegionVolume,
 } from './visibility.js';
 
 export interface Prices {
@@ -31,11 +33,21 @@ interface Focus {
   readonly revision: number;
 }
 
+// Evicting a carrier removes even the child's ordinal. Keep only the
+// admission order and the numbers needed to disqualify an absent step.
+interface MissingStep {
+  readonly carrierId: number;
+  readonly order: number;
+  readonly extent: number;
+  readonly bounds: Bounds;
+}
+
 export interface Selection {
   readonly level: Uint8Array;
   readonly active: readonly number[];
   /** Previously admitted steps still eligible while the only roof is unavailable. */
   readonly held: readonly number[];
+  readonly missing: ReadonlyMap<number, MissingStep>;
   readonly openOrder: Uint32Array;
   readonly fullOrder: Uint32Array;
   readonly focusRegion: number;
@@ -52,6 +64,7 @@ function buffer(size: number) {
     level: new Uint8Array(size),
     active: [] as number[],
     held: [] as number[],
+    missing: new Map<number, MissingStep>(),
     openOrder: new Uint32Array(size),
     fullOrder: new Uint32Array(size),
     focusRegion: -1,
@@ -67,10 +80,11 @@ function buffer(size: number) {
  * every dense ordinal on the focus path. */
 export function remapSelection(
   previous: Selection,
-  size: number,
-  remap: (i: number) => number,
-): Selection {
-  const mapped = buffer(size);
+  previousModel: RuntimeSummaryTree,
+  { model, regionByPart }: PyramidView,
+): { selection: Selection; remap: (i: number) => number } {
+  const remap = (i: number) => regionByPart.get(previousModel.regions[i]!.partId!) ?? -1;
+  const mapped = buffer(model.regions.length);
   mapped.focusRegion = previous.focusRegion < 0 ? -1 : remap(previous.focusRegion);
   mapped.focusRevision = previous.focusRevision;
   const shown = previous.active.length > 0;
@@ -82,9 +96,26 @@ export function remapSelection(
       mapped.level[i] = previous.level[old]!;
       mapped.openOrder[i] = previous.openOrder[old]!;
       mapped.fullOrder[i] = previous.fullOrder[old]!;
+    } else if (previous.openOrder[old]) {
+      const { partId, carrierId, extent, bounds } = previousModel.regions[old]!;
+      mapped.missing.set(partId!, {
+        carrierId: carrierId!,
+        order: previous.openOrder[old],
+        extent,
+        bounds: { ...bounds },
+      });
     }
   }
-  return mapped;
+  for (const [partId, step] of previous.missing) {
+    const i = regionByPart.get(partId);
+    if (i === undefined) {
+      mapped.missing.set(partId, step);
+    } else {
+      mapped.held.push(i);
+      mapped.openOrder[i] = step.order;
+    }
+  }
+  return { selection: mapped, remap };
 }
 
 export const OPEN_PITCH = 6;
@@ -359,6 +390,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const bandCost = new Float64Array(size);
   const delta = new Float64Array(size);
   const extra = new Float64Array(size);
+  const volumeDelta = new Int32Array(precomputed ? size : 0);
   const demand: number[] = [];
   const ancestors: number[] = [];
   let focusDeferred = false;
@@ -380,6 +412,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       openOrder[i] = fullOrder[i] = 0;
     }
     active.length = held.length = 0;
+    if (result.missing.size) {
+      result.missing.clear();
+    }
     result.cost = result.deferredExpansions = 0;
     result.requiredInstances = null;
     result.focusRevision = focus.revision;
@@ -398,6 +433,10 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     const focusObject = goal >= 0 && regions[goal]!.id !== focus.id;
     const margin = reserveMargin(camera);
     const minimumReserve = Math.ceil(budget / RESERVE_DENOMINATOR);
+    const aboveGround =
+      precomputed &&
+      camera.mode === 'isometric' &&
+      !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
     let order = 0;
     let rejected = 0;
 
@@ -422,15 +461,28 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     // Stay inside this branch and stop at physical container boundaries.
     function probeGroups(i: number) {
       const end = regions[i]!.end;
+      // These probes bypass offer() on their ancestors. Retain the eligible
+      // prefix only when we reach an unresolved frontier below it.
+      let confirmed = held.length;
+      if (!covered && previous?.openOrder[i]) {
+        held.push(i);
+      }
       for (let j = i + 1; j < end;) {
         const child = regions[j]!;
         if (child.kind !== 'primary' && intersects(camera, child.bounds)) {
           const pitch = camera.cellPitchCss(child.extent);
           const retained = previous?.openOrder[j];
           if (reaches(pitch, summaryThreshold(retained))) {
+            while (held.length > confirmed && regions[held[held.length - 1]!]!.end <= j) {
+              held.pop();
+            }
             if (child.unloaded) {
               prioritize(j, pitch, false, retained);
+              confirmed = held.length;
             } else {
+              if (!covered && retained) {
+                held.push(j);
+              }
               j++;
               continue;
             }
@@ -438,6 +490,18 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         }
         j = child.end;
       }
+      held.length = confirmed;
+    }
+
+    // Seed each region with its summary contribution. Its one offer replaces
+    // that value with the net change, reusable on retries and ancestor replay.
+    function summaryVolume(i: number): number {
+      const count = Number(
+        aboveGround &&
+          visibleRegionVolume(camera, index.snapshot, regions[i]!, SUMMARY, surfaceMargin),
+      );
+      volumeDelta[i] = count;
+      return count;
     }
 
     // Only the focus outline can depend on the rest of the candidate. Keep
@@ -472,6 +536,10 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       bandCost[i] = prices.cost(i, next, true);
       let change = localCost[i] - old;
       let withBand = bandCost[i] - wide;
+      if (aboveGround) {
+        const volume = visibleRegionVolume(camera, index.snapshot, part, next, surfaceMargin);
+        volumeDelta[i] = Number(volume) - volumeDelta[i]!;
+      }
       // One witness opens the whole cut. A sibling's block can bridge a gap
       // or rise above a short member even when no source row is in view.
       for (const j of part.children) {
@@ -480,6 +548,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         if (visible[j]) {
           localCost[j] = prices.cost(j, SUMMARY, false);
           change += localCost[j];
+          if (aboveGround) {
+            volumeDelta[i] = volumeDelta[i]! + summaryVolume(j);
+          }
         }
         if (visible[j] || inBand(j)) {
           bandCost[j] = prices.cost(j, SUMMARY, true);
@@ -505,12 +576,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     active.push(root);
     // Above the ground either cut can be the only one with a visible roof.
     // Price the eligible replacement even if an invisible root exceeds the limit.
-    const aboveGround =
-      precomputed &&
-      camera.mode === 'isometric' &&
-      !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
-    let covered =
-      !aboveGround || visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
+    let covered = aboveGround ? summaryVolume(root) : 1;
     localCost[root] = prices.cost(root, SUMMARY, false);
     const initial = prices.focusCost?.(level, root, inBand);
     let outline = initial?.cost ?? 0;
@@ -564,12 +630,16 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const prior = level[first]!;
       let change = delta[i]!;
       let extraBand = extra[i]!;
+      let nextCovered = covered + (aboveGround ? volumeDelta[i]! : 0);
       for (let k = ancestors.length - 1; k >= 0; k--) {
         const j = ancestors[k]!;
         level[j] = OPEN;
         showChildren(j);
         change += delta[j]!;
         extraBand += extra[j]!;
+        if (aboveGround) {
+          nextCovered += volumeDelta[j]!;
+        }
       }
       const stepStart = active.length;
       level[i] = replacement(region, prior);
@@ -582,8 +652,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
-      const empty =
-        aboveGround && !visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
+      const empty = nextCovered === 0;
       const exceeds = nextCost + hold > budget;
       if (!covered && !empty && exceeds) {
         refused = true;
@@ -609,7 +678,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         continue;
       }
 
-      covered = true;
+      covered = nextCovered;
       prices.accept?.(first);
       for (let k = ancestors.length - 1; k >= 0; k--) {
         openOrder[ancestors[k]!] = ++order;
@@ -639,6 +708,22 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       if (previous && (refused || demand.length)) {
         for (const i of held) {
           openOrder[i] = previous.openOrder[i]!;
+        }
+        if (precomputed && previous.missing.size) {
+          // Parents are offered before children. Each evicted suffix starts
+          // at a still-eligible frontier and can only shrink while absent.
+          for (const [partId, step] of previous.missing) {
+            const parent = index.snapshot.regionByPart.get(step.carrierId);
+            const kept =
+              parent === undefined ? result.missing.has(step.carrierId) : openOrder[parent];
+            if (
+              kept &&
+              reaches(camera.cellPitchCss(step.extent), CLOSE_PITCH) &&
+              intersects(camera, step.bounds)
+            ) {
+              result.missing.set(partId, step);
+            }
+          }
         }
       } else {
         held.length = 0;

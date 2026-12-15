@@ -270,13 +270,11 @@ function resumeHistory(
   transition: ReturnType<typeof createDetailTransition>,
 ) {
   check(index.storage === 'pyramid', 'Expected pyramid history');
-  const { model, regionByPart } = index.snapshot;
-  const remap = (i: number) => regionByPart.get(history.model.regions[i]!.partId!) ?? -1;
-  const restored = remapSelection(history.selection, model.regions.length, remap);
+  const { selection, remap } = remapSelection(history.selection, history.model, index.snapshot);
   if (history.transition) {
-    transition.restore(history.transition, restored, remap);
+    transition.restore(history.transition, selection, remap);
   }
-  return restored;
+  return selection;
 }
 
 /** All stages refer to the same resident pages. Price a proposed step locally,

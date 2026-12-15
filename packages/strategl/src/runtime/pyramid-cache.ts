@@ -32,7 +32,7 @@ interface Hooks {
   validate?(part: PyramidPart): void;
   changed(): void;
   error(): void;
-  evict(partId: number): void;
+  evict(partIds: readonly number[]): void;
 }
 
 export interface PyramidCache {
@@ -163,7 +163,7 @@ export function createPyramidCache(
     }
   }
 
-  function evict(part: PyramidPart): void {
+  function suspendProbes(part: PyramidPart): void {
     const id = part.ref.partId;
     let outcome: Probe = 'rejected';
     let children: Map<number, ProbeStep> | undefined;
@@ -203,8 +203,6 @@ export function createPyramidCache(
     // A settled subtree costs one negative result. On interruption keep
     // completed siblings until this frontier can finish the outstanding work.
     frontier.set(id, children && outcome !== 'rejected' ? { outcome, children } : { outcome });
-    hooks.evict(id);
-    hooks.changed();
   }
 
   function resume(part: PyramidPart): void {
@@ -329,6 +327,54 @@ export function createPyramidCache(
     return lowest;
   }
 
+  // At most three reservations can be cancelled. Enumerate only sets
+  // that keep every visible parent served. A shared command counts as
+  // service, but its own reservation cannot be taken by another view.
+  function replacements(): Attempt[][] {
+    const visible: Attempt[] = [];
+    for (const id of demand) {
+      const read = pending.get(id);
+      if (read) {
+        visible.push(read);
+      }
+    }
+    const sets: Attempt[][] = [[]];
+    for (const read of visible.reverse()) {
+      if (read.entry.ref.partId === route?.waiting) {
+        continue;
+      }
+      const siblings = visible.filter(
+        (other) => other !== read && other.entry.parentPartId === read.entry.parentPartId,
+      );
+      const count = sets.length;
+      for (let i = 0; i < count; i++) {
+        const prior = sets[i]!;
+        if (siblings.some((other) => !prior.includes(other))) {
+          sets.push([...prior, read]);
+        }
+      }
+    }
+    return sets.slice(1).sort((a, b) => a.length - b.length);
+  }
+
+  function fitsAfterRelease(
+    entry: PyramidEntry,
+    protection: Protection,
+    reads: Attempt[],
+  ): boolean {
+    const total = { ...protection.total };
+    for (const {
+      entry: { ref },
+    } of reads) {
+      total.bytes -= ref.byteLength;
+      total.records -= ref.recordCount;
+    }
+    return (
+      !stillBlocked(frontier.get(entry.ref.partId)?.outcome, total) &&
+      store.admission(entry, source.cache, { ...protection, total }) === 'ready'
+    );
+  }
+
   function fitsPacket({ ref }: PyramidEntry): boolean {
     return ref.byteLength <= source.limits.maxBytes && ref.recordCount <= source.limits.maxRecords;
   }
@@ -350,10 +396,7 @@ export function createPyramidCache(
     const id = ref.partId;
     // A provider can publish a bounded root whose descendants exceed the
     // consumer's independent per-packet budget. Never request such a packet.
-    if (!fitsPacket(entry)) {
-      if (!path) {
-        blocked.set(id, PACKET_LIMIT);
-      }
+    if (path && !fitsPacket(entry)) {
       return 'budget';
     }
     if (pending.has(id)) {
@@ -369,15 +412,24 @@ export function createPyramidCache(
       store.residentRecords + reservedRecords + ref.recordCount > source.cache.maxRecords
     ) {
       const charge = shared ? shared(entry.childCount > 0) : protect();
+      const evicted: number[] = [];
       const result = store.makeRoom(
         entry,
         source.cache,
         reservedBytes,
         reservedRecords,
         charge,
-        evict,
+        (part) => {
+          suspendProbes(part);
+          evicted.push(part.ref.partId);
+        },
       );
       if (result === 'ready') {
+        // Release all pages and check the GPU once before entering the supplier.
+        hooks.evict(evicted);
+        if (!disposed) {
+          hooks.changed();
+        }
         break;
       }
       if (shared) {
@@ -446,18 +498,23 @@ export function createPyramidCache(
     // First offer one request per parent, then fill remaining slots in LOD order.
     const parents = new Set<number>();
     for (const [id, { entry }] of pending) {
-      if (id !== route?.waiting) {
+      if (demand.has(id)) {
         parents.add(entry.parentPartId!);
       }
     }
-    let lowest: Attempt | undefined;
-    let replacement: Protection | undefined;
+    let options: Attempt[][] | undefined;
+    function resetCharges(): void {
+      charge = undefined;
+      held = undefined;
+      options = undefined;
+    }
+
     for (const first of [true, false]) {
       for (const id of demand) {
         const command = route?.waiting;
         const extra = command !== undefined && command !== null && pending.has(command) ? 1 : 0;
         const full = pending.size >= VISIBLE_READS + extra;
-        if (disposed || (full && (!first || parents.size !== 1))) {
+        if (disposed || (full && !first)) {
           return;
         }
         if (
@@ -470,43 +527,51 @@ export function createPyramidCache(
           continue;
         }
         const entry = store.entries.get(id);
-        if (!entry || (first && parents.has(entry.parentPartId!))) {
+        if (!entry) {
           continue;
         }
-        if (full) {
-          // A pan can introduce another parent while three old siblings
-          // still intersect. Preempt only if the new read can use the slot.
-          if (!fitsPacket(entry)) {
-            continue;
-          }
-          if (!replacement) {
-            lowest = lowestVisible()!;
-            replacement = protect();
-            // The other siblings still protect their parent's path.
-            replacement.total.bytes -= lowest.entry.ref.byteLength;
-            replacement.total.records -= lowest.entry.ref.recordCount;
-          }
-          if (
-            stillBlocked(frontier.get(id)?.outcome, replacement.total) ||
-            store.admission(entry, source.cache, replacement) !== 'ready'
-          ) {
-            continue;
-          }
-          abort(lowest!);
-          // An abort listener may have replaced the route or the view.
-          if (
-            disposed ||
-            route?.waiting !== command ||
-            !demand.has(id) ||
-            pending.size >= VISIBLE_READS + extra
-          ) {
-            return;
+        // Per-packet limits are known even when no slot is free.
+        if (!fitsPacket(entry)) {
+          blocked.set(id, PACKET_LIMIT);
+          continue;
+        }
+        if (first && parents.has(entry.parentPartId!)) {
+          continue;
+        }
+        let result = full ? undefined : admit(entry, undefined, shared);
+        if (first && result !== 'ready' && pending.size > parents.size) {
+          // A pan can introduce another parent after siblings have taken
+          // the slots or the remaining bytes/records. Cancel the smallest
+          // sufficient set, preferring lower LOD priority on ties.
+          const victims = (options ??= replacements()).find((reads) =>
+            fitsAfterRelease(entry, shared(entry.childCount > 0), reads),
+          );
+          if (victims) {
+            const currentRoute = route;
+            for (const read of victims) {
+              const count = pending.size;
+              abort(read);
+              // A host listener may take the released slot, end the
+              // command, or change the view. Resume from fresh demand.
+              if (
+                disposed ||
+                route !== currentRoute ||
+                route?.waiting !== command ||
+                !demand.has(id) ||
+                pending.size !== count - 1
+              ) {
+                if (!disposed) {
+                  hooks.changed();
+                }
+                return;
+              }
+            }
+            resetCharges();
+            result = admit(entry, undefined, shared);
           }
         }
-        const result = admit(entry, undefined, shared);
         if (result === 'ready') {
-          charge = undefined;
-          held = undefined;
+          resetCharges();
           parents.add(entry.parentPartId!);
         } else if (result === 'wait') {
           paused.add(entry.parentPartId!);
@@ -623,8 +688,8 @@ export function createPyramidCache(
     route = undefined;
     path.signal.removeEventListener('abort', path.cancel);
     path.finish(result);
-    const resume = blocked.size > 0;
     const id = path.waiting;
+    const resume = blocked.size > 0 || (id !== null && demand.has(id));
     if (id !== null && !demand.has(id)) {
       const attempt = pending.get(id);
       if (attempt) {
@@ -632,8 +697,8 @@ export function createPyramidCache(
       }
     } else if (pending.size > VISIBLE_READS) {
       // The command shared its fourth slot with the view. Hand the slot
-      // back to the next command without exceeding the visibility cap.
-      const lowest = lowestVisible();
+      // back without cutting off a neighbor when siblings share a parent.
+      const lowest = replacements()[0]?.[0] ?? lowestVisible();
       if (lowest) {
         abort(lowest);
       }

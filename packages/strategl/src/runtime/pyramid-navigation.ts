@@ -11,9 +11,10 @@ import { SLOT_PITCH } from '../layout/summary-partition.js';
 
 interface Host {
   available(): boolean;
-  inFrame(): boolean;
+  publishing(): boolean;
   begin(): void;
   focus(id: string | null): void;
+  afterAccessibility(release: () => void): void;
   invalidate(): void;
 }
 
@@ -21,6 +22,7 @@ interface Intent {
   readonly id: string;
   readonly work: AbortController;
   readonly complete: (result: PyramidRevealResult) => void;
+  unsubscribe?: () => void;
   target?: PyramidDestination;
   positioned?: boolean;
 }
@@ -102,7 +104,27 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
   let revision = 0;
   let revoked = false;
 
-  function finish(command: Intent, result: PyramidRevealResult) {
+  function complete(command: Intent, result: PyramidRevealResult, error?: Error) {
+    // The outcome is final before a label formatter can reenter. Only the
+    // observable cleanup waits for the corresponding active descendant.
+    command.complete(result);
+    if (error) {
+      const owner = revision;
+      host.afterAccessibility(() => {
+        if (!revoked && owner === revision) {
+          cache.failNavigation(error);
+        }
+      });
+    }
+    // A custom signal can move focus in removeEventListener. Give that
+    // change its own publication before aborting the supplier's request.
+    if (command.unsubscribe) {
+      host.afterAccessibility(command.unsubscribe);
+    }
+    host.afterAccessibility(() => command.work.abort('Pyramid navigation ended'));
+  }
+
+  function finish(command: Intent, result: PyramidRevealResult, error?: Error) {
     if (command !== intent) {
       return;
     }
@@ -110,9 +132,7 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
     if (!revoked) {
       host.focus(null);
     }
-    command.complete(result);
-    // Last, since abort callbacks may install a new source or start another command.
-    command.work.abort('Pyramid navigation ended');
+    complete(command, result, error);
   }
 
   function cancel(activation?: string | null) {
@@ -123,13 +143,7 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
   }
 
   function fail(command: Intent, error: unknown) {
-    if (intent === command) {
-      try {
-        cache.failNavigation(error instanceof Error ? error : new Error('Cannot reveal target'));
-      } finally {
-        finish(command, 'error');
-      }
-    }
+    finish(command, 'error', error instanceof Error ? error : new Error('Cannot reveal target'));
   }
 
   function retry() {
@@ -171,17 +185,20 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
       revision++;
       host.begin();
       if (previous) {
-        previous.complete('cancelled');
-        previous.work.abort('Superseded pyramid navigation');
+        complete(previous, 'cancelled');
       }
       const owned = command.work.signal;
       try {
-        listenForAbort(signal, () => finish(command, 'cancelled'), owned);
-        // A reentrant command must not evict packets used by an uncommitted frame.
-        if (host.inFrame()) {
+        const listener = listenForAbort(signal, () => finish(command, 'cancelled'), owned);
+        if (listener) {
+          command.unsubscribe = listener.release;
+        }
+        // A reentrant lookup can evict a frame's packets or abort the old
+        // route while its new active descendant is still being described.
+        if (host.publishing()) {
           await Promise.resolve();
         }
-        if (!owned.aborted) {
+        if (intent === command && !owned.aborted) {
           const value = await cache.resolve(id, hint, owned);
           if (intent === command) {
             if (typeof value === 'string') {
@@ -199,7 +216,7 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
       return promise;
     },
     retry() {
-      if (host.inFrame()) {
+      if (host.publishing()) {
         queueMicrotask(retry);
       } else {
         retry();

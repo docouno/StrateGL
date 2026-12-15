@@ -364,3 +364,55 @@ test('user intent cancels deferred focus even if the host declines selection', a
   }
   expect((await reads()).filter((id) => id === 'A')).toHaveLength(1);
 });
+
+test('checks WebGL once when one reservation evicts multiple drawn leaves', async ({ page }) => {
+  const owners = ['A', 'B', 'C'];
+  const initial = fullDelivery(
+    {
+      containers: [{ id: 'R', parentId: null }, ...owners.map((id) => ({ id, parentId: 'R' }))],
+      nodes: owners.flatMap((containerId) =>
+        Array.from({ length: containerId === 'C' ? 32 : 6 }, (_, i) => ({
+          id: containerId + i,
+          containerId,
+        })),
+      ),
+      landmarks: [],
+      edges: [],
+    },
+    version,
+    { gap: 400 },
+  );
+  // The cache can hold the two smaller leaves together or the large one alone.
+  const bytes = Math.max(
+    ...initial.parts
+      .filter(({ ref }) => ref.partId !== initial.root.partId)
+      .map(({ ref }) => ref.byteLength),
+  );
+  const cache = { ...initial.cache, maxBytes: initial.rootCache.maxBytes + bytes };
+  await pyramidPage(page, { initial, cache });
+  await ready(page);
+  await visit(page, 'A');
+  await visit(page, 'B');
+  expect(await visit(page, 'R')).toMatchObject({ resident: ['A4', 'B4'], evictions: 0 });
+  const result = await page.evaluate(
+    async (location) => {
+      const { engine, gl, ticks, step } = window.runtimeLab;
+      const getError = gl.getError.bind(gl);
+      let checks = 0;
+      gl.getError = () => {
+        checks++;
+        return getError();
+      };
+      const command = engine.pyramid!.reveal(location.id, { location });
+      gl.getError = getError;
+      const { pyramid } = engine.getStats();
+      const evictions = pyramid?.state === 'ready' && pyramid.detail.evictions;
+      await ticks(1);
+      step(200);
+      return { checks, evictions, result: await command };
+    },
+    initial.locations.find(({ id }) => id === 'C4')!,
+  );
+  expect(result).toEqual({ checks: 1, evictions: 2, result: 'focused' });
+  expect(await settle(page)).toMatchObject({ resident: ['C4'], focusedId: 'C4' });
+});
