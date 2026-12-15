@@ -44,6 +44,7 @@ export function coverageTree(store, limits, requests) {
       }
     }
     return {
+      partId: ref.partId,
       bounds,
       ground: kind === 'primary' ? box(fragment) : null,
       peak: peak && box(peak),
@@ -53,6 +54,29 @@ export function coverageTree(store, limits, requests) {
     };
   }
   return sent.has(store.result.root.partId) ? visit() : null;
+}
+
+// Replay in submission order. A reread after eviction invalidates the
+// previous delivery immediately. A failed or interrupted read has no delivery.
+export function packetAvailability(windows) {
+  const requests = windows.flatMap((w) => w.requests);
+  const deliveries = new Map(windows.flatMap((w) => w.deliveries.map((d) => [d.id, d.order])));
+  const readyAt = new Map();
+  let installation;
+  let next = 0;
+  return (frame) => {
+    if (installation !== frame.installation) {
+      installation = frame.installation;
+      readyAt.clear();
+    }
+    while (next < requests.length && requests[next].id <= frame.throughRead) {
+      const request = requests[next++];
+      if (request.installation === installation && request.partId !== null) {
+        readyAt.set(request.partId, deliveries.get(request.id));
+      }
+    }
+    return (partId) => (readyAt.get(partId) ?? Infinity) <= frame.throughRead;
+  };
 }
 
 // Keys combine world footprint and category. Round off only sub-pixel
@@ -99,15 +123,17 @@ export function residentPages(root, mode, target) {
     });
     return keys;
   }
-  pages.push({ region: root, keys: summary(root), permanent: true });
+  pages.push({ partId: root.partId, region: root, keys: summary(root), permanent: true });
   let packet = root;
   for (let depth = 0; ; depth++) {
     const permanent = packet === root;
+    const { partId } = packet;
     for (const region of packet.children ?? []) {
-      pages.push({ region, keys: summary(region), permanent });
+      pages.push({ partId, region, keys: summary(region), permanent });
     }
     if (packet.objects) {
       pages.push({
+        partId,
         keys: new Set(packet.objects.map((row) => support('object', ...row))),
         permanent,
       });
@@ -121,9 +147,9 @@ export function residentPages(root, mode, target) {
     packet = packet.children[index];
   }
   const uploaded = new Set();
-  return (anchors, kind) => {
+  return (anchors, kind, available) => {
     const matches = (keys) => anchors.every((anchor) => keys.has(anchor));
-    const owner = pages.find(({ keys }) => matches(keys));
+    const owner = pages.find(({ partId, keys }) => matches(keys) && available(partId));
     if (!owner) {
       return null;
     }
@@ -132,6 +158,7 @@ export function residentPages(root, mode, target) {
       // On wide maps two levels can draw identical tiles on opposite
       // sides. Allow a second handle only with a matching descendant.
       const shared = (node) =>
+        available(node.partId) &&
         node.children?.some((child) => matches(summary(child)) || shared(child));
       assert.ok(kind === 'block' && shared(owner.region), 'Reuploaded a resident page');
       return null;
@@ -141,8 +168,9 @@ export function residentPages(root, mode, target) {
   };
 }
 
-export function checkCoverage(frame, side, geometry, root, owner, target) {
+export function checkCoverage(frame, side, geometry, root, owner, target, available) {
   const { mode, pose } = frame;
+  assert.ok(available(root.partId), 'Missing root delivery at frame ' + frame.frameId);
   const flat = mode === 'plan';
   const camera = createViewportCamera({
     ...pose,
@@ -216,7 +244,7 @@ export function checkCoverage(frame, side, geometry, root, owner, target) {
       }
     }
     if (page) {
-      op.owner = owner(page, kind);
+      op.owner = owner(page, kind, available);
     }
   }
   assert.equal(total, side.instances);
@@ -230,7 +258,10 @@ export function checkCoverage(frame, side, geometry, root, owner, target) {
     if (!visible(u, v, w, h, z)) {
       return 0;
     }
-    return seen.has(key(kind, u, v, w, h, flat ? 0 : z)) ? 1 : -Infinity;
+    // An exact row can coincide with a promoted peak, especially on wide maps.
+    const peak = kind === 'peak';
+    const value = seen.get(key(peak ? 'object' : kind, u, v, w, h, flat ? 0 : z));
+    return value !== undefined && (value === null) === peak ? 1 : -Infinity;
   }
   function cover(region) {
     if (!camera.intersectsBounds(region.bounds)) {
@@ -240,9 +271,14 @@ export function checkCoverage(frame, side, geometry, root, owner, target) {
     if (field < 0) {
       return field;
     }
-    let summary = region.peak ? requireBox('object', ...region.peak) : 0;
+    let summary = region.peak ? requireBox('peak', ...region.peak) : 0;
     if (summary >= 0) {
       summary += blocks(region, flat, requireBox);
+    }
+    // The parent supplies this field and summary. Only a completed read
+    // of the region itself can supply its children or exact rows.
+    if (!available(region.partId)) {
+      return field + summary;
     }
     let expanded = -Infinity;
     if (region.children) {

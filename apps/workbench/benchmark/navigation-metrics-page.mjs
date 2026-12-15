@@ -6,12 +6,23 @@ export function observeNavigation() {
   performance.setResourceTimingBufferSize(8192);
 
   function batch() {
-    return { frames: [], writes: [], requests: [], aborts: [], reveals: [], profiles: [] };
+    return {
+      frames: [],
+      writes: [],
+      requests: [],
+      deliveries: [],
+      aborts: [],
+      reveals: [],
+      profiles: [],
+    };
   }
 
   let out = batch();
   let installation = 0;
-  let requestId = 0;
+  // Order fetches and completed reads against submissions even when their
+  // timestamps tie. The signal identifies one attempt across batch drains.
+  let readOrder = 0;
+  const attempts = new WeakMap();
   let readStats;
   let submitted;
   let lastFrame;
@@ -42,7 +53,10 @@ export function observeNavigation() {
         const profile = JSON.parse(document.querySelector('#precomputed-root').textContent);
         out.profiles.push({ installation: ++installation, ...profile });
       }
-      const id = ++requestId;
+      const id = ++readOrder;
+      if (match) {
+        attempts.set(options.signal, id);
+      }
       out.requests.push({
         id,
         installation,
@@ -261,6 +275,9 @@ export function observeNavigation() {
   window.__measureNavigation = (event) => {
     if (event.type === 'mount') {
       readStats = () => event.engine.getStats();
+    } else if (event.type === 'part' && !event.signal.aborted) {
+      const id = attempts.get(event.signal);
+      out.deliveries.push({ id, order: ++readOrder, atMs: performance.now() });
     } else if (event.type === 'reveal') {
       const atMs = performance.now();
       out.reveals.push({
@@ -294,6 +311,7 @@ export function observeNavigation() {
         cache: cache(stats),
         storage: window.glStorage(),
         throughWrite: out.writes.length,
+        throughRead: readOrder,
         views,
         overlay,
         weight,

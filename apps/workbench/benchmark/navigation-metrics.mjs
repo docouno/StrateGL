@@ -3,7 +3,11 @@ import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { distribution } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
-import { checkCoverage, residentPages } from './navigation-metrics-coverage.mjs';
+import {
+  checkCoverage,
+  packetAvailability,
+  residentPages,
+} from './navigation-metrics-coverage.mjs';
 import { observeNavigation } from './navigation-metrics-page.mjs';
 import { memoryWindow } from './pyramid-trace.ts';
 
@@ -114,6 +118,7 @@ function checkFrames(windows, profiles, trees, host) {
   // Retain physical buffer identity across phase boundaries. A replacement
   // with a fresh handle would otherwise escape a check for writes in place.
   const geometry = new Map();
+  const packets = packetAvailability(windows);
   const selected = windows.find((w) => w.name === 'pin')?.installation;
   let owner;
   let pinned;
@@ -180,6 +185,7 @@ function checkFrames(windows, profiles, trees, host) {
       const { installation, cache, views, transition, overlay, weight, submitted } = frame;
       if (cache) {
         const { maxInstances, root } = profiles.get(installation);
+        const available = packets(frame);
         const tree = trees[root.version.layout];
         const { targets } = host[root.version.layout];
         if (
@@ -212,7 +218,7 @@ function checkFrames(windows, profiles, trees, host) {
         const activeIndex = transition?.active === 'b' ? 1 : 0;
         for (const [i, view] of views.entries()) {
           const focused = i === activeIndex ? target : null;
-          const terminal = checkCoverage(frame, view, geometry, tree, owner, focused);
+          const terminal = checkCoverage(frame, view, geometry, tree, owner, focused, available);
           proof.sides++;
           if (i === activeIndex && commands.has(frame)) {
             assert.ok(terminal, 'Missing exact command target at frame ' + frame.frameId);

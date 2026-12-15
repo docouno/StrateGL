@@ -57,6 +57,7 @@ export function precomputedScene() {
       if (data.byteLength !== ref.byteLength) {
         throw new Error('Truncated map part');
       }
+      window.__observeWorkbench?.({ type: 'part', signal });
       return data.buffer;
     },
     async locate(id, signal) {

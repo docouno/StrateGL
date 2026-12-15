@@ -52,6 +52,8 @@ it('reports a missing ID instead of parsing the preview server HTML shell', asyn
 
 it('rejects oversize headers, decoded bodies and truncated parts', async () => {
   const { fetch, source, signal } = setup();
+  const observe = vi.fn();
+  vi.stubGlobal('__observeWorkbench', observe);
   fetch.mockResolvedValueOnce(new Response('abc', { headers: { 'content-length': '4' } }));
   await expect(source.loadPart(source.root, signal)).rejects.toThrow('Invalid map response length');
   fetch.mockResolvedValueOnce(new Response('abcd'));
@@ -60,4 +62,10 @@ it('rejects oversize headers, decoded bodies and truncated parts', async () => {
   await expect(source.loadPart(source.root, signal)).rejects.toThrow('Truncated map part');
   fetch.mockResolvedValueOnce(new Response(' '.repeat(30) + 'null'));
   await expect(source.locate('a', signal)).rejects.toThrow('Oversized map response');
+  expect(observe).not.toHaveBeenCalled();
+
+  const retry = new AbortController().signal;
+  fetch.mockResolvedValueOnce(new Response('abc'));
+  await source.loadPart(source.root, retry);
+  expect(observe).toHaveBeenCalledExactlyOnceWith({ type: 'part', signal: retry });
 });

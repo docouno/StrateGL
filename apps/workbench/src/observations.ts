@@ -16,6 +16,7 @@ import type { ScenePreset } from './settings.js';
 export type WorkbenchObservation =
   | { type: 'selection'; event: SelectionChangeEvent }
   | { type: 'reveal'; id: string; result: PyramidRevealResult }
+  | { type: 'part'; signal: AbortSignal }
   | { type: 'mount'; engine: Engine }
   | {
       type: 'graph';
