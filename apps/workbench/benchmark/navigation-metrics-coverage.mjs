@@ -105,76 +105,65 @@ function blocks(region, flat, visit) {
 // offscreen rows, once its first draw supplies the world-space origin.
 export function residentPages(root, mode, target, geometry) {
   const flat = mode === 'plan';
-  const pages = [];
-  function support(kind, u, v, w, h, z) {
-    return key(kind, u, v, w, h, flat ? 0 : z);
+  const pinned = new Set(target?.steps.map(({ ref }) => ref.partId));
+  const supports = new Map();
+  function index(packet) {
+    const owner = { packet, buffers: new Map() };
+    return (kind, u, v, w, h, z) => {
+      const anchor = key(kind, u, v, w, h, flat ? 0 : z);
+      const owners = supports.get(anchor);
+      if (owners) {
+        owners.push(owner);
+      } else {
+        supports.set(anchor, [owner]);
+      }
+      return 1;
+    };
   }
-  function summary(region) {
-    const keys = new Set();
+  function visit(region, packet) {
+    const add = index(packet);
     if (region.ground) {
-      keys.add(support('ground', ...region.ground));
+      add('ground', ...region.ground);
     }
     if (region.peak) {
-      keys.add(support('peak', ...region.peak));
+      add('peak', ...region.peak);
     }
-    blocks(region, flat, (...args) => {
-      keys.add(support(...args));
-      return 1;
-    });
-    return keys;
-  }
-  pages.push({ partId: root.partId, region: root, keys: summary(root), permanent: true });
-  let packet = root;
-  for (let depth = 0; ; depth++) {
-    const permanent = packet === root;
-    const { partId } = packet;
-    for (const region of packet.children ?? []) {
-      pages.push({ partId, region, keys: summary(region), permanent });
-    }
-    if (packet.objects) {
-      pages.push({
-        partId,
-        keys: new Set(packet.objects.map((row) => support('object', ...row))),
-        permanent,
-      });
-      break;
-    }
-    if (!target) {
-      break;
-    }
-    const next = target.steps[depth + 1].ref.partId;
-    const index = target.steps[depth].children.findIndex(({ ref }) => ref.partId === next);
-    packet = packet.children[index];
-  }
-  const uploaded = new Set();
-  const lastTerminal = new Map();
-  return (anchors, kind, available, id) => {
-    // Exact rows have a unique terminal even outside the protected path.
-    // A row can return under a new handle only after the previous release.
-    if (kind === 'object') {
-      for (const anchor of anchors) {
-        const previous = lastTerminal.get(anchor);
-        assert.ok(!geometry.has(previous), 'Reuploaded a resident object page');
-        lastTerminal.set(anchor, id);
+    blocks(region, flat, add);
+    if (region.objects) {
+      const exact = index(region);
+      for (const row of region.objects) {
+        exact('object', ...row);
       }
     }
-    const matches = (keys) => anchors.every((anchor) => keys.has(anchor));
-    const owner = pages.find(({ partId, keys }) => matches(keys) && available(partId));
-    if (!owner) {
-      return null;
+    for (const child of region.children ?? []) {
+      visit(child, region);
     }
-    const signature = anchors.join(';');
-    if (uploaded.has(signature)) {
-      // On wide maps two levels can draw identical tiles on opposite
-      // sides. Allow a second handle only with a matching descendant.
-      const shared = (node) =>
-        available(node.partId) &&
-        node.children?.some((child) => matches(summary(child)) || shared(child));
-      assert.ok(kind === 'block' && shared(owner.region), 'Reuploaded a resident page');
-      return null;
+  }
+  visit(root, root);
+
+  // Levels can share individual supports or even entire pages. In both
+  // cases the number of live buffers cannot exceed the delivered owners.
+  return (anchors, kind, available, id) => {
+    const candidates = anchors.map((anchor) =>
+      (supports.get(anchor) ?? []).filter(({ packet }) => available(packet.partId)),
+    );
+    const matches = candidates[0].filter((owner) =>
+      candidates.every((owners) => owners.includes(owner)),
+    );
+    assert.ok(matches.length, 'No delivered packet for ' + kind + ' buffer ' + id);
+    function claim(identity, owners) {
+      const owner = owners.find(({ buffers }) => !geometry.has(buffers.get(identity)));
+      assert.ok(owner, 'Reuploaded a resident ' + kind + ' page in buffer ' + id);
+      owner.buffers.set(identity, id);
+      return owner.packet;
     }
-    uploaded.add(signature);
-    return owner;
+    const packet = claim(anchors.toSorted().join(';'), matches);
+    if (anchors.length > 1) {
+      anchors.forEach((anchor, i) => claim(anchor, candidates[i]));
+    }
+    // Only the root and selected path are protected against eviction.
+    const permanent = packet === root;
+    return permanent || pinned.has(packet.partId) ? { permanent } : null;
   };
 }
 
@@ -236,14 +225,12 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
     const peak = handle.object && count === 1 && anchors[0] === 0 && anchors[1] === 0;
     const pageKind = peak ? 'peak' : kind;
     const page = op.owner === undefined ? [] : null;
-    if (pageKind === 'object') {
-      op.originU ??= u;
-      op.originV ??= v;
-      assert.ok(
-        Math.abs(op.originU - u) < 1e-5 && Math.abs(op.originV - v) < 1e-5,
-        'Moved a resident object page',
-      );
-    }
+    op.originU ??= u;
+    op.originV ??= v;
+    assert.ok(
+      Math.abs(op.originU - u) < 1e-5 && Math.abs(op.originV - v) < 1e-5,
+      'Moved a resident ' + pageKind + ' page',
+    );
     for (let j = 0; j < anchors.length; j += stride) {
       for (let k = 0; k < copies; k++) {
         const x = u + anchors[j] + 2 * k;
