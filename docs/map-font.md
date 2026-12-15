@@ -1,6 +1,6 @@
 # Map font
 
-Map labels use the upright [Noto Sans 2.015](https://github.com/google/fonts/tree/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans) Regular instance (weight 400, width 100). The embedded atlas and measurements are derived font data under the [SIL Open Font License 1.1](../packages/strategl/src/labels/OFL.txt). Copyright 2022 The Noto Project Authors. The package includes the notice and license in `dist/OFL.txt`. Retain them when redistributing the embedded data.
+Map labels use the upright [Noto Sans 2.015](https://github.com/google/fonts/tree/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans) Regular instance (weight 400, width 100). The embedded atlas and measurements are derived font data under the [SIL Open Font License 1.1](../packages/strategl/src/labels/OFL.txt). Copyright 2022 The Noto Project Authors. The package and the production Workbench both include the notice and license in `dist/OFL.txt`. The package metadata lists both MIT for the code and OFL-1.1 for the font data. Retain them when redistributing the embedded data.
 
 The root module includes the data even when a mounted scene has no labels. The 232 × 232 atlas is stored as base64 RGB. The first draw that needs it decodes a shared 215,296-byte RGBA array. Each renderer uploads its own linear RGBA8 copy with no mipmaps. Measurement initializes 21,470 bytes of shared tables (95 × 9 float32 values and 95 × 95 signed 16-bit pair adjustments). These counts exclude the encoded module, temporary storage, per-label geometry and runtime overhead.
 
