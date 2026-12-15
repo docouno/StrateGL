@@ -52,9 +52,7 @@ export type GraphDelivery = OverviewDelivery | CompleteDelivery;
 export type VerifiedGraphDelivery = VerifiedOverviewDelivery | CompleteDelivery;
 
 /** Worker-produced delivery prior to main-thread source attachment (omits input strings & edges). */
-export interface ColumnarOverview extends Omit<VerifiedOverviewDelivery, 'peak'> {
-  readonly peak: null;
-}
+export type ColumnarOverview = Omit<VerifiedOverviewDelivery, 'peak'>;
 
 export interface ColumnarComplete extends CompleteDelivery {
   readonly fragmentOwners: Uint32Array<ArrayBuffer>;
@@ -481,7 +479,6 @@ function* prepareOverviewFromColumns(
     return {
       phase: 'overview',
       root,
-      peak: null,
       members: far.members,
       coverageChecksum: far.checksumValue,
       overviewIndex: yield* buildOverviewIndexSteps([root]),
@@ -657,7 +654,6 @@ function* prepareOverviewFromColumns(
   return {
     phase: 'overview',
     root,
-    peak: null,
     members,
     coverageChecksum: checksum.value(),
     overviewIndex: yield* buildOverviewIndexSteps([root]),

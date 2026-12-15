@@ -323,6 +323,42 @@ test.each(['sync', 'apply', 'appendLod'] as const)(
   },
 );
 
+test.each(['apply', 'setDebug'] as const)(
+  'writes each footprint once when a getter patches the same target during %s',
+  (phase) => {
+    const snapshot = elevatedNode();
+    const { controller, highlights, overlays, writes, chunks } = highlightFixture(snapshot, false);
+    if (phase === 'apply') {
+      highlights.setDebug({ footprint: true });
+    } else {
+      highlights.apply(controller.getHighlights());
+      writes.length = 0;
+    }
+    const node = snapshot.nodes[0]!;
+    const attributes = node.attributes;
+    const patch = vi.fn(() => {
+      highlights.patch('a');
+      return attributes;
+    });
+    Object.defineProperty(node, 'attributes', {
+      get: vi.fn(() => attributes).mockImplementationOnce(patch),
+    });
+    if (phase === 'apply') {
+      highlights.apply(controller.getHighlights());
+    } else {
+      highlights.setDebug({ footprint: true });
+    }
+    expect(patch).toHaveBeenCalledOnce();
+    // Two footprints and three selection contours.
+    expect(overlays.size).toBe(5);
+    expect(writes).toHaveLength(phase === 'apply' ? 5 : 2);
+    highlights.setDebug({});
+    expect(overlays.size).toBe(3);
+    highlights.dispose();
+    expect(chunks.size).toBe(0);
+  },
+);
+
 test('builds debug ports for a later target patched during batched apply', () => {
   const snapshot = elevatedNode();
   const { controller, highlights, overlays } = highlightFixture(snapshot, false);
@@ -541,6 +577,47 @@ test.each([false, true])('stops debug geometry when a getter disables it (LOD=%s
   highlights.dispose();
   expect(overlays.size).toBe(0);
   expect(chunks.size).toBe(0);
+});
+
+test('skips over-budget ports when a getter changes debug flags during LOD submission', () => {
+  const scene = sampleScene();
+  const ports = Array.from({ length: 10 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: i / 10,
+    z: 0,
+  }));
+  const snapshot = packScene({
+    ...scene,
+    nodes: [...scene.nodes, { id: 'b', containerId: 'root', ports }],
+    landmarks: [],
+    edges: [],
+    routes: [],
+  });
+  const { controller, highlights, show, chunks, writes } = highlightFixture(snapshot);
+  highlights.sync([...controller.getHighlights()].sort((a, b) => a.id.localeCompare(b.id)));
+  highlights.setDebug({ footprint: true });
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const change = vi.fn(() => {
+    highlights.setDebug({ ports: true });
+    return attributes;
+  });
+  // Price both footprints before switching to ports on the first write.
+  Object.defineProperty(node, 'attributes', {
+    get: vi
+      .fn(() => attributes)
+      .mockReturnValueOnce(attributes)
+      .mockImplementationOnce(change),
+  });
+  for (let frame = 0; frame < 2; frame++) {
+    expect(show(['a', 'b'], 'debug', 8).pages).toEqual([]);
+    expect(change).toHaveBeenCalledOnce();
+    expect(chunks.size).toBe(0);
+    expect(writes).toEqual([]);
+  }
+  highlights.dispose();
 });
 
 test('prices and renders a focused outline with continuous dashed prefix', () => {

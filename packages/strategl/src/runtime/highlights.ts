@@ -151,6 +151,7 @@ export function createHighlights(
   let debug = initialDebug;
   let nextPageId = 0;
   let revision = 0;
+  let debugRevision = 0;
   let disposed = false;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
@@ -446,28 +447,41 @@ export function createHighlights(
     }
   }
 
+  function hasDebugMode(entry: Entry, mode: ViewMode): boolean {
+    for (const { page } of entry.decorations) {
+      if (page.variant === mode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function writeDebug(entry: Entry, mode: ViewMode): void {
     if (disposed) {
       return;
     }
     const target = entry.target;
-    if (target.kind === 'container') {
+    if (target.kind === 'container' || hasDebugMode(entry, mode)) {
       return;
     }
-    for (const { page } of entry.decorations) {
-      if (page.variant === mode) {
-        return;
-      }
-    }
     const activeDebug = debug;
+    const beforeDebug = debugRevision;
     const object = placement(target);
-    if (!liveEntry(target.id, entry, target) || debug !== activeDebug) {
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
       return;
     }
     const { chunk, kind, row, anchor: origin } = object;
     const segments = { outline: [] as number[], contact: [] as number[] };
     appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, activeDebug);
-    if (!liveEntry(target.id, entry, target) || debug !== activeDebug) {
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
       return;
     }
     if (segments.outline.length > 0) {
@@ -485,9 +499,9 @@ export function createHighlights(
   function prepareDebug(entry: Entry): void {
     if (!lod && (debug.footprint || debug.ports || debug.origin)) {
       const { target } = entry;
-      const flags = debug;
+      const beforeDebug = debugRevision;
       writeDebug(entry, 'plan');
-      if (debug === flags && liveEntry(target.id, entry, target)) {
+      if (debugRevision === beforeDebug && liveEntry(target.id, entry, target)) {
         writeDebug(entry, 'isometric');
       }
     }
@@ -662,8 +676,9 @@ export function createHighlights(
         return offset + entry.debugRows;
       }
       const activeDebug = debug;
+      const beforeDebug = debugRevision;
       const rows = gridDebugRows(placement(target), field.contact.radiusWorld, activeDebug);
-      if (entry && liveEntry(target.id, entry, target) && debug === activeDebug) {
+      if (entry && liveEntry(target.id, entry, target) && debugRevision === beforeDebug) {
         entry.debugRows = rows;
       }
       return offset + rows;
@@ -778,13 +793,18 @@ export function createHighlights(
     }
     // Iterate the smaller set. A collapsed region can hide a large selection.
     const before = revision;
+    const beforeDebug = debugRevision;
     const { slots } = view.targets;
     if (slots.length < targets.size) {
       for (let i = 0; i < slots.length; i++) {
         const target = targets.get(idAtSlot(snapshot, slots[i]!));
         if (target) {
           offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
-          if (disposed || revision !== before) {
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
             break;
           }
         }
@@ -793,7 +813,11 @@ export function createHighlights(
       for (const target of targets.values()) {
         if (view.targets.visible(target.id)) {
           offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
-          if (disposed || revision !== before) {
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
             break;
           }
         }
@@ -866,8 +890,9 @@ export function createHighlights(
         return;
       }
       debug = flags;
+      const current = ++debugRevision;
       for (const entry of entries.values()) {
-        if (disposed || debug !== flags) {
+        if (disposed || debugRevision !== current) {
           return;
         }
         if (entries.get(entry.target.id) !== entry) {
@@ -907,21 +932,31 @@ export function createHighlights(
     appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
       const start = offset;
       const before = revision;
-      const flags = debug;
+      const beforeDebug = debugRevision;
       if (!disposed && remaining > 0) {
         const fits =
           layer !== 'debug' ||
           ((debug.ports || debug.footprint || debug.origin) &&
             visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
-        if (fits && !disposed && before === revision && flags === debug) {
+        if (
+          fits &&
+          !disposed &&
+          before === revision &&
+          (layer !== 'debug' || beforeDebug === debugRevision)
+        ) {
           offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
-          if (!disposed && revision === before && dirty.size) {
+          if (
+            !disposed &&
+            revision === before &&
+            (layer !== 'debug' || debugRevision === beforeDebug) &&
+            dirty.size
+          ) {
             flush();
           }
         }
       }
       // A later getter can also release pages already appended for earlier targets.
-      if (disposed || before !== revision || (layer === 'debug' && flags !== debug)) {
+      if (disposed || before !== revision || (layer === 'debug' && beforeDebug !== debugRevision)) {
         if (out.length > start) {
           out.length = start;
         }

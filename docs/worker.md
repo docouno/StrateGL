@@ -62,7 +62,7 @@ StrateGL builds private numeric columns and transfers their backing buffers once
 | Callback | Meaning |
 | --- | --- |
 | `onStart(execution, reason?)` | Execution starts on `worker` or `main`. Switching to the main thread issues another notification with a reason. |
-| `onOverview(result)` | The root, its promoted object and matching overview index are available. |
+| `onOverview(result)` | The root, its promoted object (when the graph has nodes or landmarks; otherwise `null`) and matching overview index are available. |
 | `onComplete(result)` | The snapshot, spatial index, summary tree and overview index are available. |
 | `onError(reason)` | The run failed. No further results will arrive. |
 

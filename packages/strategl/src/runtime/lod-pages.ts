@@ -80,7 +80,6 @@ export interface LodPages {
 }
 
 export interface LodPageBuilder {
-  readonly ground: readonly (readonly GroundPage[] | undefined)[];
   readonly detail: readonly (readonly DetailPage[] | undefined)[];
   addGround(
     part: number,
@@ -110,7 +109,6 @@ export function createLodPages(
   const ground: GroundPage[][] = [];
   const detail: DetailPage[][] = [];
   return {
-    ground,
     detail,
     addGround(
       part: number,
