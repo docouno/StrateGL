@@ -154,7 +154,12 @@ export function trackStorage(inspectLabels = false) {
       if (kind === 0) {
         glyphs++;
       } else if (kind === 2) {
-        pointers.push({ x: data[i] + data[i + 2] / 2, y: data[i + 1] + (data[i + 5] * 2) / 3 });
+        const radius = data[i + 2] / 2;
+        const height = data[i + 5];
+        pointers.push({
+          x: data[i] + radius,
+          y: data[i + 1] + height - Math.sign(height) * radius,
+        });
       }
     }
   });

@@ -77,7 +77,7 @@ async function replay(page: Page, mode: ViewMode, labels: readonly MapLabel[], d
 async function corridorProof(page: Page, mode: ViewMode, labels: readonly MapLabel[]) {
   const result = await page.evaluate(
     ({ mode, labels }) => {
-      const { engine, area, trace, resetTrace, step } = window.runtimeLab;
+      const { engine, area, pixel, trace, resetTrace, step } = window.runtimeLab;
       const iso = mode === 'isometric';
       function capture(id?: string) {
         engine.setLabels(labels.filter((name) => name.id === id));
@@ -85,6 +85,10 @@ async function corridorProof(page: Page, mode: ViewMode, labels: readonly MapLab
         const stats = step();
         return {
           pixels: area(560, 280, 160, 160),
+          // Probe every physical row, including the join with the plaque.
+          join: Array.from({ length: 10 * stats.dpr }, (_, i) =>
+            pixel(640, 360 - (i + 0.5) / stats.dpr),
+          ),
           draw: trace.labelDraws.slice(),
           volumes: trace.indexedOrders.slice(),
           uploads: stats.chunkUploads,
@@ -143,8 +147,8 @@ async function corridorProof(page: Page, mode: ViewMode, labels: readonly MapLab
         raised: {
           rows: named.draw.map((draw) => draw.instances),
           afterVolumes: named.draw[0]!.order > Math.max(...named.volumes),
-          pointer: Array.from({ length: 9 }, (_, i) =>
-            fallback.some((p) => Math.abs(p.x) < 2 && p.y === -i),
+          pointer: named.join.every((color, i) =>
+            color.some((value, j) => value !== tall.join[i]![j]),
           ),
           above: fallback.filter((p) => p.y < -10).length,
         },
@@ -171,7 +175,7 @@ async function corridorProof(page: Page, mode: ViewMode, labels: readonly MapLab
     expect(result.raised).toMatchObject({
       rows: [12],
       afterVolumes: true,
-      pointer: Array(9).fill(true),
+      pointer: true,
     });
     expect(result.raised.above).toBeGreaterThan(600);
   } else {

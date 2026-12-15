@@ -227,7 +227,9 @@ export function prepareLabels(
       const y0 = sign > 0 ? top : edge;
       const y1 = sign > 0 ? edge : bottom;
       centerY = (y0 + y1) / 2;
-      quad(data, row++, x - 4, edge, 8, 0, 0, sign * 12, 2);
+      // Extend one CSS pixel under the plaque to meet its inset edge.
+      // Keep the tip four pixels from the far end of the pointer quad.
+      quad(data, row++, x - 4, edge - sign, 8, 0, 0, sign * 13, 2);
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
     writeGlyphs(metrics, glyphs);
