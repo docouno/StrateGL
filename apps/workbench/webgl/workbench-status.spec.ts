@@ -93,11 +93,12 @@ test('exposes an unavailable WebGL 2 context as a startup error', async ({ page 
     } as typeof original;
   });
   await page.setViewportSize({ width: 360, height: 720 });
-  await page.goto('https://workbench.test/?scene=prisms-100&drawer=controls');
+  await page.goto('https://workbench.test/?scene=labels-sparse&drawer=controls');
   const alert = page.getByRole('alert');
   await expect(alert).toContainText(/WebGL/i);
   expect(await exposedAtCenter(alert)).toBe(true);
   await expect(hud(page)).toContainText('FAILED');
+  await expect(page.getByRole('checkbox', { name: 'Labels' })).toBeDisabled();
   expect(await exposedAtCenter(hud(page))).toBe(true);
   await expect(page.getByText('IDLE 0 FPS', { exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(0);

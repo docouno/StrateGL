@@ -64,6 +64,7 @@ export function Controls({
           <label className="label-toggle">
             <input
               type="checkbox"
+              disabled={failed}
               checked={settings.labels}
               onChange={(e) => onChange({ labels: e.target.checked })}
             />
