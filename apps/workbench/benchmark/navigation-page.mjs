@@ -113,17 +113,13 @@ export async function pageDriver(page, provider, mode, directory) {
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
 
   async function idle(pending = 0) {
-    await page.waitForFunction(
-      (count) => {
-        const stats = window.journey.engine?.getStats();
-        if (stats?.state === 'failed' || stats?.pyramid?.state === 'error') {
-          throw new Error(stats.error?.message ?? stats.pyramid.error?.message);
-        }
-        return stats?.idle && stats.pyramid?.detail?.pending === count;
-      },
-      pending,
-      { timeout: 90000 },
-    );
+    await page.waitForFunction((count) => {
+      const stats = window.journey.engine?.getStats();
+      if (stats?.state === 'failed' || stats?.pyramid?.state === 'error') {
+        throw new Error(stats.error?.message ?? stats.pyramid.error?.message);
+      }
+      return stats?.idle && stats.pyramid?.detail?.pending === count;
+    }, pending);
     return page.evaluate(() => window.journey.engine.getStats());
   }
 

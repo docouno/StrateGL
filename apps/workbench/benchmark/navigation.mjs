@@ -254,7 +254,7 @@ async function depth({ ui, page, provider, mode, trips }) {
     if (i > 1) {
       await provider.release(steps[i - 1].ref.partId);
     }
-    const pose = center(mode, peak, 3.2 + 0.4 * i);
+    const pose = center(mode, peak, 6 + 0.5 * i);
     await ui.fly(pose, 1);
     await page.waitForFunction(
       (partId) => window.journey.reads.some((r) => r.partId === partId),
@@ -435,6 +435,9 @@ async function trial(browser, provider, mode, directory, run) {
     reducedMotion: 'no-preference',
   });
   const page = await context.newPage();
+  // Capturing the compositor on software GL can outlast the default
+  // Playwright timeout. The report retains the full measured intervals.
+  page.setDefaultTimeout(180_000);
   const faults = [];
   page.on('pageerror', (error) => faults.push(error.message));
   await provider.resetRequests();
