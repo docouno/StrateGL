@@ -99,7 +99,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
     const ranks: number[] = [];
     const detailChunks = new Uint8Array(snapshot.chunks.length);
     return {
-      ...overview,
+      // A spread here can leave the first getter (and its packet) reachable
+      // from V8's cached object shape after the scene has been released.
+      model: overview.model,
+      index: overview.index,
+      silhouettes: overview.silhouettes,
       get partRanges() {
         return (partRanges ??= buildPartRanges(overview.index));
       },
