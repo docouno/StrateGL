@@ -740,9 +740,12 @@ export function createHighlights(
       } else {
         variant = 'coarse';
       }
+      const costBefore = revision;
       if (
         layer === 'hover' &&
-        (contourCost(target.id, variant) > remaining || !liveEntry(target.id, entry, target))
+        (contourCost(target.id, variant) > remaining ||
+          revision !== costBefore ||
+          !liveEntry(target.id, entry, target))
       ) {
         return offset;
       }
@@ -823,7 +826,14 @@ export function createHighlights(
       if (entry && entry.target.kind !== 'container') {
         entry.patchRevision = revision;
         if (!lod) {
-          updateObject(entry, entry.target);
+          const target = entry.target;
+          const before = revision;
+          if (!entry.contours.length) {
+            prepareDebug(entry);
+          }
+          if (liveEntry(id, entry, target) && entry.patchRevision === before) {
+            updateObject(entry, target);
+          }
         } else {
           const keep =
             displayed && dominantRole(entry.target) !== 'hovered' && entry.isoShapes.has(displayed)

@@ -348,7 +348,7 @@ function classify(cell) {
   if (!qualified || report.flags?.length || report.webgl2 !== 'enabled') {
     reasons.push('Unconfirmed integrated laptop GPU or display.');
   }
-  for (const { stats, surface } of time.page.frames) {
+  for (const { stats, surface } of [...time.page.frames, ...memory.page.frames]) {
     const renderer = stats.gpuRenderer;
     if (
       !renderer ||

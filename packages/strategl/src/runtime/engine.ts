@@ -874,6 +874,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let framePreviews: number;
   let frameTheme: WorldTheme;
   let frameMonochrome: boolean;
+  let frameReduced: boolean;
   let framePatched = false;
 
   function captureFrameView(): void {
@@ -889,6 +890,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     framePreviews = previewRevision;
     frameTheme = theme;
     frameMonochrome = monochrome;
+    frameReduced = reduce;
     framePatched = false;
   }
 
@@ -906,6 +908,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       previewRevision === framePreviews &&
       theme === frameTheme &&
       monochrome === frameMonochrome &&
+      reduce === frameReduced &&
       !framePatched
     );
   }

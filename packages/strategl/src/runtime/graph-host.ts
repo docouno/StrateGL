@@ -183,6 +183,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
           ? host.getPrewarmView(delivery.model.regions[delivery.model.root]!.bounds)
           : undefined,
         host.isDisposed,
+        signal,
       ),
       (binding) => {
         // A tiny final delivery may overtake an overview that is still uploading.

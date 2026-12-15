@@ -1346,3 +1346,39 @@ it('rejects delivery.phase getter TOCTOU and strips internal wire fields from pu
   expect(await toctouRun.done).toMatch(/Unexpected layout response/);
   expect(phaseReads).toBe(2);
 });
+
+it.each(['version', 'layout'] as const)(
+  'skips creating a worker when reading %s aborts the transport',
+  (field) => {
+    const factory = vi.fn(() => {
+      throw new Error('should not spawn worker');
+    });
+    const onError = vi.fn();
+    const transport = createWorkerTransport(factory);
+    let layoutReads = 0;
+    const request: Parameters<typeof transport.run>[0] = {
+      input,
+      get version() {
+        if (field === 'version') {
+          transport.dispose();
+        }
+        return version;
+      },
+      get layout() {
+        layoutReads++;
+        if (field === 'layout') {
+          transport.dispose();
+        }
+        return {};
+      },
+      onStart: () => {},
+      onOverview: () => {},
+      onComplete: () => {},
+      onError,
+    };
+    transport.run(request);
+    expect(factory).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(layoutReads).toBe(field === 'version' ? 0 : 1);
+  },
+);

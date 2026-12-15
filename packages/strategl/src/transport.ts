@@ -466,9 +466,15 @@ export function runTransport(
   signal.addEventListener('abort', closeWorker, { once: true });
   try {
     version = copyVersion(request.version);
+    if (signal.aborted) {
+      return;
+    }
     layout = captureLayout(request.layout);
   } catch (error) {
     fail(error);
+    return;
+  }
+  if (signal.aborted) {
     return;
   }
 

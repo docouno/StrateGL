@@ -106,6 +106,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   validated?: ValidatedTargetData,
   prewarmView?: PrewarmView,
   isDisposed?: () => boolean,
+  signal?: AbortSignal,
 ): Generator<void | Wait, OverviewBinding | ProgressiveSceneBinding> {
   const budget = lod.maxInstances;
   checkLodBudget(budget);
@@ -127,6 +128,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   const installedIds = new Set<string>();
   let released = false;
   const dead = () => released || Boolean(isDisposed?.());
+  const stopped = () => dead() || Boolean(signal?.aborted);
 
   function buildChunkData(chunk: RenderChunk): ChunkData {
     checkRevision(chunk.geometryRevision);
@@ -710,7 +712,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   // For complete deliveries with a known viewport, cooperatively pre-stage the
   // visible summary frontier that will be drawn on the first ready frame so handoff
   // does not stall requestAnimationFrame with synchronous uploads.
-  if (delivery.phase === 'complete' && prewarmView && prewarmView.pitchCss > 0) {
+  if (!stopped() && delivery.phase === 'complete' && prewarmView && prewarmView.pitchCss > 0) {
     const PREWARM_CAP = 16_000;
     const MAX_REJECTED = 64;
     const { camera: viewCamera, pitchCss } = prewarmView;
@@ -730,7 +732,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     let stagedTiles = 0;
     let visited = 0;
     let rejected = 0;
-    while (stack.length > 0 && staged.size < PREWARM_CAP && stagedInstances < budget) {
+    while (
+      !stopped() &&
+      stack.length > 0 &&
+      staged.size < PREWARM_CAP &&
+      stagedInstances < budget
+    ) {
       if (visited && visited % 16 === 0) {
         yield;
       }
@@ -831,10 +838,16 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   let published = false;
   try {
     while (!next.done) {
+      if (stopped()) {
+        return binding;
+      }
       const wait = beforeBatch?.();
       if (wait) {
         yield wait;
         continue;
+      }
+      if (stopped()) {
+        return binding;
       }
       backend.batchSceneChunks(() => {
         let remainingRows = VOLUME_ROWS_PER_BATCH;
@@ -851,7 +864,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           installedIds.add(id);
           backend.installSceneChunk(id, chunk);
           next = entries.next();
-          if (remainingRows <= 0 || backend.state === 'failed' || backend.state === 'disposed') {
+          if (
+            remainingRows <= 0 ||
+            stopped() ||
+            backend.state === 'failed' ||
+            backend.state === 'disposed'
+          ) {
             break;
           }
         }
@@ -862,13 +880,21 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       );
       yield;
     }
+    if (stopped()) {
+      return binding;
+    }
     staged.clear();
     published = true;
     return binding;
   } finally {
     if (!published) {
       released = true;
-      if (!isDisposed?.() && backend.state !== 'failed' && backend.state !== 'disposed') {
+      if (
+        installedIds.size &&
+        !isDisposed?.() &&
+        backend.state !== 'failed' &&
+        backend.state !== 'disposed'
+      ) {
         backend.batchSceneChunks(() => release(backend));
       }
     }

@@ -357,7 +357,7 @@ function deliveries(options: LayoutOptions = {}) {
   if (first?.phase !== 'overview' || second?.phase !== 'complete') {
     throw new Error('Missing graph delivery');
   }
-  return { first, second };
+  return { input, first, second };
 }
 
 function renderer() {
@@ -437,9 +437,18 @@ function graphSurface() {
     apply();
     return before - base.pages.size;
   });
+  const install = vi.spyOn(base, 'installSceneChunk');
+  const count = (ids: readonly string[]) =>
+    ids.reduce((sum, id) => sum + base.instanceCount(id), 0);
   let rows = 0;
-  const draw = vi.fn(({ chunks }: RenderFrame) => {
-    rows = chunks.reduce((sum, id) => sum + base.instanceCount(id), 0);
+  const draw = vi.fn(({ chunks }: RenderFrame, blend?: webgl.DetailBlend) => {
+    rows = count(chunks);
+    if (blend) {
+      const highlights = count(blend.highlights);
+      const secondary = count(blend.chunksB);
+      rows += secondary + highlights;
+      blend.submittedB = secondary + (blend.active === 'b' ? highlights : 0);
+    }
     return true;
   });
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
@@ -460,8 +469,44 @@ function graphSurface() {
       return rows;
     },
   });
-  return { host, requestFrame, batch, draw, pages: base.pages };
+  return { host, requestFrame, batch, install, draw, pages: base.pages };
 }
+
+it.each(['dispose', 'revokeGraph'] as const)(
+  'stops prewarming and uploading when the root peak calls %s',
+  async (action) => {
+    const { host, batch, install } = graphSurface();
+    const { input, second } = deliveries();
+    const targets = drain(buildTargetDataFromSnapshot(second.snapshot, false));
+    const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+    const engine = mount(host, { graph: { input, version }, lod });
+    try {
+      await Promise.resolve();
+      const reads: string[] = [];
+      const root = second.model.regions[second.model.root]!.peak!;
+      for (const entity of [...second.snapshot.nodes, ...second.snapshot.landmarks]) {
+        const attributes = entity.attributes;
+        Object.defineProperty(entity, 'attributes', {
+          get() {
+            reads.push(entity.id);
+            if (entity.id === root.id) {
+              engine[action]();
+              // Exclude the engine's own synchronous teardown batch.
+              batch.mockClear();
+            }
+            return attributes;
+          },
+        });
+      }
+      run.mock.calls[0]![1].onComplete(second, targets);
+      await vi.waitFor(() => expect(reads).toEqual([root.id]));
+      expect(install).not.toHaveBeenCalled();
+      expect(batch).not.toHaveBeenCalled();
+    } finally {
+      engine.dispose();
+    }
+  },
+);
 
 it.each(['revokeGraph', 'setGraph'] as const)(
   'abandons the frame when a detail attribute calls %s during upload',
@@ -558,6 +603,8 @@ const frameChanges = [
   'setDebug',
   'setPreviews',
   'setTheme',
+  'setMonochrome',
+  'setReducedMotion',
   'handoff',
 ] as const;
 
@@ -580,8 +627,8 @@ it.each(frameChanges)(
     const engine = mount(host, {
       graph: { input, version },
       lod,
-      viewMode: action === 'panBy' ? 'isometric' : 'plan',
-      reducedMotion: action !== 'handoff',
+      viewMode: action === 'panBy' || action === 'setReducedMotion' ? 'isometric' : 'plan',
+      reducedMotion: action !== 'handoff' && action !== 'setReducedMotion',
       onGraphState: (event) => events.push(event),
     });
     try {
@@ -620,7 +667,11 @@ it.each(frameChanges)(
           } else if (action === 'setPreviews') {
             engine.setPreviews([]);
           } else if (action === 'setTheme') {
-            engine.setTheme('light', true);
+            engine.setTheme('light', false);
+          } else if (action === 'setMonochrome') {
+            engine.setTheme('dark', true);
+          } else if (action === 'setReducedMotion') {
+            engine.setReducedMotion(true);
           } else {
             engine.interaction.select('root');
           }
@@ -645,11 +696,15 @@ it.each(frameChanges)(
       if (action === 'setPreviews') {
         expect(submitted.views).toHaveLength(0);
       } else if (action === 'setTheme') {
-        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'light', true).palette);
+        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'light', false).palette);
+      } else if (action === 'setMonochrome') {
+        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'dark', true).palette);
       }
       expect(engine.getStats()).toMatchObject({
         frameId: 2,
-        viewMode: ['setViewMode', 'panBy', 'handoff'].includes(action) ? 'isometric' : 'plan',
+        viewMode: ['setViewMode', 'panBy', 'setReducedMotion', 'handoff'].includes(action)
+          ? 'isometric'
+          : 'plan',
         detail: 'full',
         detailTransition: null,
         idle: true,
@@ -663,6 +718,55 @@ it.each(frameChanges)(
     }
   },
 );
+
+it('discards a blended frame when a getter enables reduced motion mid-transition', async () => {
+  const { host, requestFrame, draw } = graphSurface();
+  let now = 0;
+  Object.assign(host.ownerDocument.defaultView!, { performance: { now: () => now } });
+  const { input, first, second } = deliveries();
+  const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+  const engine = mount(host, {
+    graph: { input, version },
+    lod,
+    viewMode: 'plan',
+    reducedMotion: false,
+  });
+  try {
+    await Promise.resolve();
+    const [request, owner] = run.mock.calls[0]!;
+    request.onOverview(first);
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    requestFrame.mock.calls[0]![0]();
+    owner.onComplete(second, drain(buildTargetDataFromSnapshot(second.snapshot, false)));
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledTimes(2));
+    requestFrame.mock.calls[1]![0]();
+    now = 30;
+    requestFrame.mock.calls[2]![0]();
+    const transition = engine.getStats().detailTransition;
+    expect(transition).not.toBeNull();
+
+    engine.interaction.select('tower');
+    const peak = second.snapshot.landmarks[0]!;
+    const attributes = peak.attributes;
+    const reduce = vi.fn(() => {
+      engine.setReducedMotion(true);
+      return attributes;
+    });
+    Object.defineProperty(peak, 'attributes', {
+      get: vi.fn(() => attributes).mockImplementationOnce(reduce),
+    });
+    now = 60;
+    requestFrame.mock.calls[3]![0]();
+    expect(reduce).toHaveBeenCalledOnce();
+    expect(draw).toHaveBeenCalledTimes(3);
+    expect(engine.getStats()).toMatchObject({ frameId: 3, detailTransition: transition });
+    requestFrame.mock.calls[4]![0]();
+    expect(draw).toHaveBeenCalledTimes(4);
+    expect(engine.getStats()).toMatchObject({ frameId: 4, detailTransition: null, idle: true });
+  } finally {
+    engine.dispose();
+  }
+});
 
 it('fits the ground below an extreme port during prewarm and first paint', async () => {
   const input: LayoutGraph = {

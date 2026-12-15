@@ -252,6 +252,7 @@ export interface SlotGroup {
 }
 
 export interface AssignScratch {
+  steps: number;
   readonly links: Float64Array;
   readonly degree: Float64Array;
   readonly visit: Uint8Array;
@@ -262,6 +263,7 @@ const MAX_SCRATCH_SLOTS = 16;
 
 export function createAssignScratch(): AssignScratch {
   return {
+    steps: 0,
     links: new Float64Array(MAX_SCRATCH_SLOTS * MAX_SCRATCH_SLOTS),
     degree: new Float64Array(MAX_SCRATCH_SLOTS),
     visit: new Uint8Array(MAX_SCRATCH_SLOTS),
@@ -287,7 +289,7 @@ export function* assignSlots(
     const rank = members[i]!;
     const end = offsets[rank + 1]!;
     for (let p = offsets[rank]!; p < end; p++) {
-      if (p && (p & 8191) === 0) {
+      if ((++scratch.steps & 8191) === 0) {
         yield;
       }
       const j = members.indexOf(peers[p]!);

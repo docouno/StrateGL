@@ -323,6 +323,28 @@ test.each(['sync', 'apply', 'appendLod'] as const)(
   },
 );
 
+test('builds debug ports for a later target patched during batched apply', () => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, overlays } = highlightFixture(snapshot, false);
+  controller.select('b', 'add');
+  highlights.setDebug({ ports: true });
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const patch = vi.fn(() => {
+    highlights.patch('b');
+    return attributes;
+  });
+  Object.defineProperty(node, 'attributes', {
+    get: vi.fn(() => attributes).mockImplementationOnce(patch),
+  });
+  highlights.apply([...controller.getHighlights()].sort((a, b) => a.id.localeCompare(b.id)));
+  expect(patch).toHaveBeenCalledOnce();
+  // Only b has a port, with one cross in each view mode.
+  const ports = [...overlays.values()].filter(({ polylines }) => polylines[0]!.color === 'contact');
+  expect(ports).toHaveLength(2);
+  highlights.dispose();
+});
+
 test.each([false, true])(
   'honors container changes during perimeter reads (reselect=%s)',
   (reselect) => {
@@ -680,6 +702,30 @@ test('defers hover without spending its budget on uploads or suppressing diagnos
   expect(show(['a'], 'debug', 4).rows).toBe(4);
   expect(show(['a'], 'hover', full).rows).toBe(full);
   expect(show(['a'], 'hover', full - 1).rows).toBe(0);
+  highlights.dispose();
+});
+
+test('does not stage an over-budget hover when a patch interrupts contour pricing', () => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks, writes } = highlightFixture(snapshot);
+  controller.clearSelection();
+  controller.setHover('a');
+  highlights.sync(controller.getHighlights());
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  const patch = vi.fn(() => {
+    highlights.patch('other');
+    return attributes;
+  });
+  Object.defineProperty(node, 'attributes', {
+    get: vi.fn(() => attributes).mockImplementationOnce(patch),
+  });
+  for (let frame = 0; frame < 2; frame++) {
+    expect(show(['a'], 'hover', 1).pages).toEqual([]);
+    expect(chunks.size).toBe(0);
+    expect(writes).toEqual([]);
+  }
+  expect(patch).toHaveBeenCalledOnce();
   highlights.dispose();
 });
 

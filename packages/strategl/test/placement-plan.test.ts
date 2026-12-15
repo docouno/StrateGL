@@ -95,6 +95,31 @@ it('solves a weighted peak group early without disturbing deferred sibling group
   expect([peakPlacement.u, peakPlacement.v]).toEqual([peakGroup.slots[0], peakGroup.slots[1]]);
 });
 
+it('yields every 8192 adjacency visits across short, unaligned slot assignments', () => {
+  const group: SlotGroup = {
+    fragmentId: 'p:root',
+    fragmentIndex: 0,
+    members: [1],
+    slots: new Float64Array([0, 0]),
+    spanU: 1,
+    spanV: 1,
+  };
+  const links = {
+    offsets: new Uint32Array([0, 7, 8]),
+    peers: new Uint32Array(8),
+    weights: new Float64Array(8).fill(1),
+  };
+  const scratch = createAssignScratch();
+  const yields: number[] = [];
+  for (let call = 1; call <= 16_385; call++) {
+    const steps = assignSlots(group, links, scratch);
+    while (!steps.next().done) {
+      yields.push(call);
+    }
+  }
+  expect(yields).toEqual([8192, 16_384]);
+});
+
 it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd snake row, and rank tie-break', () => {
   // 1. Inverse-distance weighting on a 2x2 cell (visit order: 0 -> 1 -> 3 -> 2):
   // n3 (deg 15) takes (0,0), n2 (10/2) takes (2,0). At (2,2), n1 has weight 3 at dist 2 (1.5)
