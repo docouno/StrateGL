@@ -67,15 +67,22 @@ function fixture() {
   return { text, ctx, canvas, bdi, ownerDocument, reads, reserve, out };
 }
 
-function roads(count: number, name: (i: number) => string = () => '北京', step = 0, shift = 0) {
-  const { text, reads, ctx, canvas } = fixture();
-  const corridors = Array.from({ length: count }, (_, i) => ({
-    id: 'r' + i,
+function corridor(id: string, u: number, v: number, halfLength: number) {
+  return {
+    id,
     points: [
-      { u: i ? shift : 0, v: i * step },
-      { u: 32 + (i ? shift : 0), v: i * step },
+      { u: u - halfLength, v },
+      { u: u + halfLength, v },
     ],
-  }));
+  };
+}
+
+function roadScene(
+  corridors: ReturnType<typeof corridor>[],
+  name: (i: number) => string,
+  camera: ReturnType<typeof createViewportCamera>,
+) {
+  const { text, reads, ctx, canvas } = fixture();
   const snapshot = packScene({
     origin: { u: 0, v: 0 },
     containers: [],
@@ -98,21 +105,11 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
     snapshot,
   );
   const labels = prepareLabels(input, scene)!;
-  const camera = createViewportCamera({
-    mode: 'plan',
-    centerU: 16,
-    centerV: ((count - 1) * step) / 2,
-    widthCss: 400,
-    heightCss: 200,
-    zoom: 1,
-  });
   const chunks = snapshot.chunks.map((_, i) => i);
-  function paint(gap: number, centerU = 16) {
-    // At two texels per CSS pixel, the 50-texel line spans 25 CSS pixels.
-    camera.flyTo({ centerU, centerV: ((count - 1) * step) / 2, zoom: (12.5 + gap) / 16 }, 0);
+  function draw(light: boolean) {
     const batch = labels.prepare(
       { visitPages() {} },
-      { camera, background: [0, 0, 0, 1], chunks: [] },
+      { camera, background: light ? [1, 1, 1, 1] : [0, 0, 0, 1], chunks: [] },
       { masks: [], maskCount: 0 },
       chunks,
       'full',
@@ -124,8 +121,63 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
     text.release();
     return [batch.groundCount, batch.screenCount];
   }
-  return { text, ctx, canvas, reads, paint };
+  return { text, ctx, canvas, reads, draw };
 }
+
+function roads(count: number, name: (i: number) => string = () => '北京', step = 0, shift = 0) {
+  const corridors = Array.from({ length: count }, (_, i) =>
+    corridor('r' + i, 16 + (i ? shift : 0), i * step, 16),
+  );
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 16,
+    centerV: ((count - 1) * step) / 2,
+    widthCss: 400,
+    heightCss: 200,
+    zoom: 1,
+  });
+  const scene = roadScene(corridors, name, camera);
+  function paint(gap: number, centerU = 16) {
+    // At two texels per CSS pixel, the 50-texel line spans 25 CSS pixels.
+    camera.flyTo({ centerU, centerV: ((count - 1) * step) / 2, zoom: (12.5 + gap) / 16 }, 0);
+    return scene.draw(false);
+  }
+  return { ...scene, paint };
+}
+
+it.each(['probe', 'read'])(
+  'keeps the ground position on a failed quota retry during %s',
+  (failure) => {
+    const camera = createViewportCamera({
+      mode: 'isometric',
+      widthCss: 400,
+      heightCss: 330,
+      centerU: 0,
+      centerV: 0,
+      zoom: 32,
+    });
+    const wide = 'é'.repeat(11);
+    const { text, ctx, draw } = roadScene(
+      [corridor('a', -13.625, -2.125, 0.5), corridor('b', 3.75, -3.625, 8)],
+      (i) => (i ? wide : 'AB'),
+      camera,
+    );
+    expect(draw(false)).toEqual([1, 0]);
+    // The left plaque enters. The retained ground box exceeds the quota,
+    // but a fresh screen box fits. Switching ink needs a new tile.
+    camera.panBy(4, 0);
+    ctx.lost = failure === 'probe';
+    ctx.fail = failure === 'read' ? wide : '';
+    expect(draw(true)).toEqual([0, 4]);
+    ctx.fail = '';
+    ctx.lost = false;
+    // Remove the plaque. Only the retention margin fits at the right edge.
+    camera.panBy(0, -40);
+    expect(draw(true)).toEqual([1, 0]);
+    expect(draw(true)).toEqual([1, 0]);
+    text.dispose();
+  },
+);
 
 it('shares a measurement across separate visible anchors at each revision', () => {
   const { text, reads, paint } = roads(3, undefined, 16);

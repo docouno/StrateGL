@@ -281,10 +281,12 @@ export function prepareLabels(
 
   // Owners of a name share the result of a failed read for this preparation.
   // Capacity can only shrink while accepted entries are pinned.
-  function defer(owner: Owner, previous: Position | undefined): void {
+  function defer(owner: Owner): void {
     owner.dynamic!.deferredAt = attempt;
-    if (previous) {
-      remember(owner, previous);
+    // A fresh quota probe may have forgotten its preferred side. A failed
+    // reservation must retain the position of the last successful draw.
+    if (owner.shown) {
+      remember(owner, owner.shown);
     }
   }
 
@@ -330,7 +332,7 @@ export function prepareLabels(
             metrics = owner.metrics ??= measureLabel(owner.label.text);
           } else if (dynamic) {
             if (entry.deferredAt === attempt) {
-              defer(owner, owner.shown);
+              defer(owner);
               continue;
             }
             const revision = dynamic.revision;
@@ -352,7 +354,7 @@ export function prepareLabels(
                 return batches;
               }
               if (value === null) {
-                defer(owner, owner.shown);
+                defer(owner);
                 continue;
               }
               entry.value = value;
@@ -386,7 +388,7 @@ export function prepareLabels(
                 return batches;
               }
               if (exact === null) {
-                defer(owner, previous);
+                defer(owner);
                 break;
               }
               metrics = entry!.value = exact;
@@ -400,7 +402,7 @@ export function prepareLabels(
               if (dynamic?.cancelled) {
                 return batches;
               }
-              defer(owner, previous);
+              defer(owner);
               break;
             }
             if (overQuota) {
