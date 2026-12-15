@@ -1,6 +1,7 @@
+import { writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import type { MapLabel } from 'strategl';
-import { expectSeparated, stride } from './labels-geometry.js';
+import { expectSeparated, labelBounds, stride } from './labels-geometry.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
 test.beforeEach(async ({ page }) => {
@@ -23,7 +24,7 @@ test('keeps names with their owners across reorder, collision and reveal', async
       kind: 'node',
       id,
       priority: 2 - index,
-      text: index === 0 ? 'MIRROR' : 'WIDE',
+      text: index === 0 ? 'とうきょう駅' : '東京車站',
     }));
     return [0, 1, 2].map((stage) => {
       const swap = stage === 2;
@@ -43,10 +44,12 @@ test('keeps names with their owners across reorder, collision and reveal', async
       engine.flyTo({ centerU: offset + 16, centerV: -offset + 4, zoom: 40 }, 0);
       step();
       const background = area(200, 340, 240, 60);
-      function show(labels: MapLabel[], right: boolean) {
+      function show(labels: MapLabel[]) {
         engine.setLabels(labels);
         resetTrace();
         const stats = step();
+        const pointer = trace.labelDraws[0]!.rows;
+        const x = pointer[0]! + pointer[2]! / 2;
         const image = area(200, 340, 240, 60);
         const mask: number[] = [];
         for (let i = 0; i < image.length; i += 4) {
@@ -55,29 +58,59 @@ test('keeps names with their owners across reorder, collision and reveal', async
             image[i + 1] !== background[i + 1] ||
             image[i + 2] !== background[i + 2]
           ) {
-            mask.push(i / 4 - (right ? 140 : 100));
+            mask.push(i / 4 - (x - 200));
           }
         }
         return {
+          x,
           mask,
+          ink: btoa(String.fromCharCode(...area(x - 60, 350, 120, 45))),
           rows: trace.labelDraws.map((draw) => draw.instances),
           uploads: stats.chunkUploads,
         };
       }
-      const winner = show([names[0]!], swap);
-      const both = show(stage ? names.slice().reverse() : names, swap);
-      const revealed = show([names[1]!], !swap);
-      return { winner, both, revealed };
+      const winner = show([names[0]!]);
+      const equal = show([names[0]!, { ...names[1]!, text: names[0]!.text }]);
+      const both = show(stage ? names.slice().reverse() : names);
+      const promoted = show([names[0]!, { ...names[1]!, priority: 3 }]);
+      const revealed = show([names[1]!]);
+      // The translucent plate reveals the background at this specific anchor.
+      // Capture both spellings there before moving the owners across the seam.
+      const opposite = stage === 0 && {
+        winner: show([{ ...names[1]!, text: names[0]!.text }]),
+        revealed: show([{ ...names[0]!, text: names[1]!.text }]),
+      };
+      return { winner, equal, both, promoted, revealed, swap, opposite };
     });
   });
   const first = cases[0]!;
   expect(first.winner.mask.length).toBeGreaterThan(500);
   expect(first.revealed.mask.length).toBeGreaterThan(300);
   expect(first.revealed.mask).not.toEqual(first.winner.mask);
-  for (const { winner, both, revealed } of cases) {
+  if (!first.opposite) {
+    throw new Error('Missing cross-anchor reference');
+  }
+  expect(first.winner.ink).not.toEqual(first.opposite.revealed.ink);
+  expect(first.revealed.ink).not.toEqual(first.opposite.winner.ink);
+  for (const { winner, equal, both, promoted, revealed, swap } of cases) {
+    expect(equal).toEqual(winner);
     expect(both).toEqual(winner);
-    expect(winner).toEqual({ mask: first.winner.mask, rows: [8], uploads: 0 });
-    expect(revealed).toEqual({ mask: first.revealed.mask, rows: [6], uploads: 0 });
+    expect(promoted).toEqual(revealed);
+    const reference = swap ? first.opposite : first;
+    expect(winner).toEqual({
+      x: swap ? 340 : 300,
+      mask: first.winner.mask,
+      ink: reference.winner.ink,
+      rows: [8],
+      uploads: 0,
+    });
+    expect(revealed).toEqual({
+      x: swap ? 300 : 340,
+      mask: first.revealed.mask,
+      ink: reference.revealed.ink,
+      rows: [6],
+      uploads: 0,
+    });
   }
 });
 
@@ -89,7 +122,7 @@ test('limits coverage even when all individual names fit without collisions', as
       kind: 'node',
       id,
       priority: -i,
-      text: 'Row ' + String.fromCharCode(65 + i),
+      text: '👩‍🚀 ' + String.fromCharCode(65 + i),
     }));
     engine.setScene(
       layout.packScene({
@@ -109,19 +142,39 @@ test('limits coverage even when all individual names fit without collisions', as
       step();
       return trace.labelDraws.flatMap((draw) => draw.rows);
     }
+    const capture = () => window.runtimeLab.canvas.toDataURL().split(',')[1]!;
+    show([]);
+    const off = capture();
     const singles = names.map((name) => show([name]));
     const all = show(names.reverse());
-    return { singles, all };
+    return { singles, all, off, on: capture() };
   });
 
+  for (const state of ['off', 'on'] as const) {
+    await writeFile(
+      test.info().outputPath('area-' + state + '.png'),
+      Buffer.from(proof[state], 'base64'),
+    );
+  }
   for (const rows of proof.singles) {
-    expect(rows.length).toBe(6 * stride);
+    expect(rows.length).toBe(3 * stride);
+    expect(rows[2 * stride + 10]).toBe(4);
   }
   expectSeparated(proof.singles, 4);
-  const visible = proof.all.length / (6 * stride);
+  const visible = proof.all.length / (3 * stride);
   expect(visible).toBeGreaterThan(3);
   expect(visible).toBeLessThan(proof.singles.length);
-  expect(proof.all).toEqual(proof.singles.slice(0, visible).flat());
+  // A released run may return at different UVs. Compare every CSS corner.
+  const geometry = (rows: number[]) => rows.filter((_, i) => i % stride < 6);
+  expect(geometry(proof.all)).toEqual(geometry(proof.singles.slice(0, visible).flat()));
+  const area = (count: number) =>
+    proof.singles.slice(0, count).reduce((sum, rows) => {
+      const { x0, x1, y0, y1 } = labelBounds(rows);
+      return sum + (x1 - x0 + 4) * (y1 - y0 + 4);
+    }, 0);
+  const quota = 640 * 420 * 0.06 * 0.98;
+  expect(area(visible)).toBeLessThanOrEqual(quota);
+  expect(area(visible + 1)).toBeGreaterThan(quota);
 });
 
 test('protects ground glyphs from contact rings, diagnostic strokes and neighboring pages', async ({
@@ -263,4 +316,83 @@ test('detects an interior obstruction with both ends and the midpoint clear', as
   expect(last).toBeGreaterThan(first!);
   expect(last).toBeLessThan(35);
   expect(result.rows).toEqual([[8], [10]]);
+});
+
+test.describe('multilingual bounds at DPR 2', () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  test('moves the entire word when a volume touches only its last ink', async ({ page }) => {
+    const result = await page.evaluate(() => {
+      const { engine, layout, scene, resetTrace, trace, area, step } = window.runtimeLab;
+      const input = scene(0, 1);
+      const id = input.nodes[0]!.id;
+      function sample(u: number, blocked: boolean) {
+        engine.setScene(
+          layout.packScene({
+            ...input,
+            fragments: [{ ...input.fragments[0]!, spanU: 32 }],
+            placements: [{ ...input.placements[0]!, u, v: blocked ? 7.5 : 13.5 }],
+            corridors: [
+              {
+                id,
+                points: [
+                  { u: 6, v: 8 },
+                  { u: 26, v: 8 },
+                ],
+              },
+            ],
+          }),
+        );
+        engine.flyTo({ centerU: 16, centerV: 8, zoom: 16 }, 0);
+        step();
+        const pixels = () => area(200, 190, 240, 40);
+        const background = pixels();
+        const signs: MapLabel[] = [{ id, kind: 'corridor', text: 'Gate 12 محطة', priority: 1 }];
+        if (!blocked) {
+          // A node and a corridor may independently own text at the same ID.
+          signs.push({ id, kind: 'node', text: '北京', priority: 2 });
+        }
+        engine.setLabels(signs);
+        resetTrace();
+        const { dpr } = step();
+        return {
+          dpr,
+          background,
+          named: pixels(),
+          rows: trace.labelDraws.map(({ rows }) => rows),
+        };
+      }
+      const clear = sample(16, false);
+      const visible: number[] = [];
+      for (let i = 0; i < clear.named.length; i++) {
+        if (clear.named[i] !== clear.background[i]) {
+          visible.push(i);
+        }
+      }
+      const x = (i: number) => 200 + (Math.floor(i / 4) % 240);
+      const end = Math.max(...visible.map(x));
+      const blocked = sample(16 + (end - 320 - 7) / 16, true);
+      const hits = visible.filter((i) => clear.background[i] !== blocked.background[i]).map(x);
+      return {
+        dpr: clear.dpr,
+        end,
+        start: Math.min(...hits),
+        last: Math.max(...hits),
+        clear: clear.rows,
+        blocked: blocked.rows,
+      };
+    });
+    expect(result.dpr).toBe(2);
+    expect(result.end).toBeGreaterThan(345);
+    expect(result.start).toBeGreaterThan(result.end - 12);
+    expect(result.last).toBe(result.end);
+    expect(result.clear.map((rows) => rows.length / stride)).toEqual([1, 4]);
+    expect(result.clear[0]![10]).toBe(4);
+    expect(result.clear[1]![stride * 2 + 10]).toBe(3);
+    expectSeparated(result.clear, 2);
+    expect(result.blocked.map((rows) => rows.length / stride)).toEqual([3]);
+    const [pointer] = result.blocked;
+    expect(pointer![0]! + pointer![2]! / 2).toBe(320);
+    expect(pointer![stride * 2 + 10]).toBe(4);
+  });
 });

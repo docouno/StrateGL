@@ -1,16 +1,44 @@
 import type { MapLabel } from 'strategl';
 import type { Node, PlacedScene, Placement, SpatialFragment } from 'strategl/layout';
+import type { Settings } from './settings.js';
 
-export const regionNames: readonly MapLabel[] = [
-  { kind: 'container', id: 'P', text: 'Harbor', priority: 10 },
-  { kind: 'container', id: 'L', text: 'Bay', priority: 9 },
-  { kind: 'container', id: 'R', text: 'Hill', priority: 8 },
-  { kind: 'node', id: 'l0', text: 'Mill', priority: 7 },
-  { kind: 'node', id: 'r0', text: 'Fort', priority: 6 },
-  { kind: 'node', id: 'l1', text: 'Yard', priority: 5 },
-  { kind: 'node', id: 'r1', text: 'Gate', priority: 4 },
-  { kind: 'node', id: 'l60', text: 'Pier', priority: 3 },
-  { kind: 'node', id: 'r60', text: 'Park', priority: 2 },
+type Destination = Omit<MapLabel, 'text'> & Record<Settings['names'], string>;
+
+function dictionaries(destinations: readonly Destination[]) {
+  function labels(names: Settings['names']): MapLabel[] {
+    return destinations.map((target) => {
+      const { id, kind, priority } = target;
+      return { id, kind, priority, text: target[names] };
+    });
+  }
+  return { base: labels('base'), multilingual: labels('multilingual') };
+}
+
+export const regionNames = dictionaries([
+  { kind: 'container', id: 'P', base: 'Harbor', multilingual: 'Київ 7', priority: 10 },
+  { kind: 'container', id: 'L', base: 'Bay', multilingual: '北京', priority: 9 },
+  { kind: 'container', id: 'R', base: 'Hill', multilingual: 'لا', priority: 8 },
+  { kind: 'node', id: 'l0', base: 'Mill', multilingual: 'Ёж', priority: 7 },
+  { kind: 'node', id: 'r0', base: 'Fort', multilingual: '👩‍🚀', priority: 6 },
+  { kind: 'node', id: 'l1', base: 'Yard', multilingual: '東京駅', priority: 5 },
+  { kind: 'node', id: 'r1', base: 'Gate', multilingual: 'Gate 12 محطة', priority: 4 },
+  { kind: 'node', id: 'l60', base: 'Pier', multilingual: '서울', priority: 3 },
+  { kind: 'node', id: 'r60', base: 'Park', multilingual: 'Ґанок', priority: 2 },
+]);
+
+const berths = [
+  'Ўскраіна',
+  'とうきょう',
+  '👩‍🚀',
+  '12 • محطة A',
+  'A\u0301',
+  '北京',
+  '  محطة A 12  ',
+  '👩🏽‍🚀',
+  'سلام',
+  '東京',
+  'لا',
+  'Київ',
 ];
 
 function region(id: string, u: number, v: number, spanU: number, spanV: number): SpatialFragment {
@@ -35,12 +63,18 @@ export function streetMap(dense: boolean) {
     region('marina', 10, 9.5, 13, 7.5),
     region('park', 25, -1, 6, 18),
   ];
-  const labels: MapLabel[] = [
-    { kind: 'corridor', id: 'bay', text: 'Bay Springs', priority: 100 },
-    { kind: 'corridor', id: 'pier', text: 'Pier Way', priority: 99 },
-    { kind: 'landmark', id: 'hall', text: 'Town Hall', priority: 95 },
-    { kind: 'container', id: 'quay', text: 'West Quay', priority: 90 },
-    { kind: 'node', id: 'gardens', text: 'Gardens', priority: 85 },
+  const labels: Destination[] = [
+    {
+      kind: 'corridor',
+      id: 'bay',
+      base: 'Bay Springs',
+      multilingual: 'Gate 12 محطة',
+      priority: 100,
+    },
+    { kind: 'corridor', id: 'pier', base: 'Pier Way', multilingual: '東京駅', priority: 99 },
+    { kind: 'landmark', id: 'hall', base: 'Town Hall', multilingual: 'Gate 👩‍🚀 2', priority: 95 },
+    { kind: 'container', id: 'quay', base: 'West Quay', multilingual: 'Київ 7', priority: 90 },
+    { kind: 'node', id: 'gardens', base: 'Gardens', multilingual: '서울', priority: 85 },
   ];
   const nodes: Node[] = [];
   const placements: Placement[] = [
@@ -68,8 +102,8 @@ export function streetMap(dense: boolean) {
 
   if (dense) {
     labels.push(
-      { kind: 'node', id: 'juniper', text: 'Juniper', priority: 80 },
-      { kind: 'node', id: 'birch', text: 'Birch', priority: 79 },
+      { kind: 'node', id: 'juniper', base: 'Juniper', multilingual: 'محطة A 12', priority: 80 },
+      { kind: 'node', id: 'birch', base: 'Birch', multilingual: 'Ґанок', priority: 79 },
     );
   }
   // Space the minor destinations out independently of the conflicting pair.
@@ -82,7 +116,13 @@ export function streetMap(dense: boolean) {
         const id = 'plot-' + i;
         node(id, area, u, v, (i % 6) / 5);
         if (dense) {
-          labels.push({ kind: 'node', id, text: 'Berth ' + (i + 1), priority: (i * 17) % 53 });
+          labels.push({
+            kind: 'node',
+            id,
+            base: 'Berth ' + (i + 1),
+            multilingual: berths[i % berths.length]!,
+            priority: (i * 17) % 53,
+          });
         }
       }
     }
@@ -142,5 +182,5 @@ export function streetMap(dense: boolean) {
       },
     ],
   };
-  return { placed, labels };
+  return { placed, labels: dictionaries(labels) };
 }

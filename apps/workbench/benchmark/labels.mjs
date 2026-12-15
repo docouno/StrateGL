@@ -1,9 +1,12 @@
-import { writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { argv, env } from 'node:process';
 import { chromium } from '@playwright/test';
 import { buildDigest } from './driver.ts';
 import { serveBuild } from './serve-build.mjs';
 import { trackStorage } from './gl-memory.mjs';
+import { trackLabelMemory, checkMemory, checkMsdf } from './label-memory.mjs';
+import { stress, verifyStress } from './label-stress.mjs';
 
 function observe() {
   const trace = (window.trace = { frames: [], requests: 0 });
@@ -17,7 +20,14 @@ function observe() {
       window.readStats = event.readStats;
     } else if (event.type === 'scene') {
       const { preset, maxInstances, labels, nodes } = event;
-      trace.scene = { preset, maxInstances, names: labels.length, nodes };
+      trace.scene = {
+        preset,
+        maxInstances,
+        names: labels.length,
+        labels,
+        nodes,
+        codeUnits: labels.reduce((sum, label) => sum + label.text.length, 0),
+      };
     } else if (event.type === 'frame') {
       const { origin, unit, stats, submittedAtMs } = event;
       const pitch = Math.hypot(unit.x - origin.x, unit.y - origin.y);
@@ -29,7 +39,7 @@ function observe() {
   };
 }
 
-async function exercise() {
+async function exercise(loadFont) {
   const { scene, frames } = window.trace;
   const canvas = document.querySelector('canvas');
   const viewport = {
@@ -38,6 +48,8 @@ async function exercise() {
     backingWidth: canvas.width,
     backingHeight: canvas.height,
     dpr: devicePixelRatio,
+    family: getComputedStyle(canvas.parentElement).fontFamily,
+    language: document.documentElement.lang,
   };
   const last = () => frames.at(-1);
   const base = last().pitch;
@@ -141,6 +153,25 @@ async function exercise() {
   const hide = await toggle(0);
   const offAgain = await cycle();
   const show = await toggle(1);
+  let font;
+  if (loadFont) {
+    // The Workbench stack starts with Inter. Supply a known local face for
+    // this family after the last quiet interval, outside the paired bursts.
+    const start = frames.length;
+    const face = new FontFace('Inter', 'url(/late.ttf)', { display: 'swap' });
+    document.fonts.add(face);
+    const requested = performance.now();
+    await face.load();
+    const ready = performance.now();
+    const idle = await waitIdle(start);
+    font = {
+      loadMs: ready - requested,
+      firstSubmissionMs: frames[start].submittedAtMs - ready,
+      cpuPrepMs: frames[start].stats.cpuFramePrepMs,
+      idle,
+      frames: frames.slice(start),
+    };
+  }
   return {
     scene,
     viewport,
@@ -156,6 +187,8 @@ async function exercise() {
     hide,
     offAgain,
     show,
+    font,
+    cpu: window.labelMemory?.report(),
   };
 }
 
@@ -178,7 +211,7 @@ function timing(...runs) {
 
 function uploads(frames) {
   const totals = {};
-  for (const kind of ['geometry', 'labels', 'msdf', 'material', 'target']) {
+  for (const kind of ['geometry', 'labels', 'msdf', 'sdf', 'runs', 'material', 'target']) {
     totals[kind] = { calls: 0, bytes: 0, allocated: 0 };
   }
   for (const { gl } of frames) {
@@ -194,9 +227,46 @@ function uploads(frames) {
   return totals;
 }
 
-function check(run, baseline, replay) {
+// The camera trace is deterministic, but the same input can land on a
+// different side of a transition under instrumentation. Compare only like
+// views, retaining command order because placement has hysteresis.
+function compareSubmissions(measured, replay) {
+  const compared = {};
+  for (const phase of ['off', 'offAgain', 'on', 'onAgain']) {
+    let count = 0;
+    for (let i = 0; i < measured.inputs.length; i++) {
+      const { stats: a } = measured[phase].frames[i];
+      const { stats: b, gl } = replay[phase].frames[i];
+      const mix = a.detailTransition;
+      if (
+        mix?.active !== b.detailTransition?.active ||
+        a.detail !== b.detail ||
+        a.visibleInstances !== b.visibleInstances
+      ) {
+        continue;
+      }
+      if (
+        a.submittedInstances !== gl.instances ||
+        (mix && mix.submittedA !== b.detailTransition.submittedA)
+      ) {
+        throw new Error('Timed submission differs from replay in ' + phase + ' at command ' + i);
+      }
+      count++;
+    }
+    if (!count) {
+      throw new Error('No matching submissions in ' + phase);
+    }
+    compared[phase] = count;
+  }
+  return compared;
+}
+
+function check(run, baseline, replay, multilingual) {
   const { scene, inputs, cold, offWarm, off, first, onWarm, on, onAgain, hide, offAgain, show } =
     run;
+  if (scene.labels.some(({ text }) => text === 'Київ 7') !== multilingual) {
+    throw new Error('Unexpected dictionary');
+  }
   const max = scene.maxInstances ?? Infinity;
   for (const cycle of [offWarm, off, onWarm, on, onAgain, offAgain]) {
     const { initial, commands, frames } = cycle;
@@ -233,9 +303,10 @@ function check(run, baseline, replay) {
     hide: hide.frames,
     offAgain: offAgain.frames,
     show: show.frames,
+    ...(run.font && { font: run.font.frames }),
   };
   for (const [phase, frames] of Object.entries(phases)) {
-    const active = ['first', 'onWarm', 'on', 'onAgain', 'show'].includes(phase);
+    const active = ['first', 'onWarm', 'on', 'onAgain', 'show', 'font'].includes(phase);
     for (const { stats, gl } of frames) {
       const { detailTransition: mix, submittedInstances: total } = stats;
       if (
@@ -244,9 +315,22 @@ function check(run, baseline, replay) {
           ? mix.submittedA + mix.submittedB !== total ||
             Math.max(mix.submittedA, mix.submittedB) > max
           : total > max) ||
-        (replay && (gl.instances !== total || Boolean(gl.glyphs) !== active))
+        (replay &&
+          (gl.instances !== total ||
+            Boolean(gl.glyphs) !== active ||
+            gl.counts.pointers !== gl.counts.plaques))
       ) {
         throw new Error('Invalid submission in ' + phase);
+      }
+      if (replay && mix) {
+        const overlay = total - gl.blend.a - gl.blend.b;
+        if (
+          gl.ground ||
+          overlay < gl.glyphs + 2 * gl.pointers.length ||
+          gl.blend.a + (mix.active === 'a' ? overlay : 0) !== mix.submittedA
+        ) {
+          throw new Error('Unaccounted blended overlay in ' + phase);
+        }
       }
       if (
         phase !== 'cold' &&
@@ -261,8 +345,8 @@ function check(run, baseline, replay) {
     const t = (totals[phase] = uploads(frames));
     if (
       (phase !== 'cold' && (t.geometry.calls || t.material.calls)) ||
-      t.msdf.calls !== Number(phase === 'first') ||
-      (!active && t.labels.calls)
+      (!active && (t.labels.calls || t.msdf.calls || t.sdf.calls || t.runs.calls)) ||
+      (!multilingual && (t.sdf.allocated || t.runs.allocated))
     ) {
       throw new Error('Unexpected GL transfer in ' + phase);
     }
@@ -271,8 +355,45 @@ function check(run, baseline, replay) {
     if (!totals.cold.geometry.bytes || !totals.on.labels.bytes || on.storage.generation) {
       throw new Error('Incomplete GL replay');
     }
+    const seen = new Set();
+    for (const [phase, frames] of Object.entries(phases)) {
+      if (phase === 'hide') {
+        for (const entry of seen) {
+          if (entry.startsWith('runs/')) {
+            seen.delete(entry);
+          }
+        }
+      }
+      for (const { gl } of frames) {
+        for (const write of gl.writes) {
+          if (write.kind === 'msdf') {
+            checkMsdf(write, run.cpu, 0);
+          }
+          if (write.hash === undefined) {
+            continue;
+          }
+          // No evictions at these sizes. A new pose may reveal a new key.
+          // Hiding the entire set revokes run data, leaving shared glyphs.
+          const key = write.kind + '/' + write.hash;
+          if (seen.has(key)) {
+            throw new Error('Duplicate atlas transfer ' + key + ' in ' + phase);
+          }
+          seen.add(key);
+        }
+      }
+    }
+    const calls = (kind) =>
+      Object.values(totals).reduce((sum, phase) => sum + phase[kind].calls, 0);
+    if (
+      calls('msdf') !== 1 ||
+      Boolean(calls('sdf')) !== multilingual ||
+      Boolean(calls('runs')) !== multilingual ||
+      (run.font && !totals.font.runs.calls)
+    ) {
+      throw new Error('Missing or repeated atlas uploads: ' + JSON.stringify(totals));
+    }
     if (scene.preset === 'labels-dense' && on.initial.stats.viewMode === 'isometric') {
-      // The midpoint of Bay Springs is (16,8). Check a live pointer tip there.
+      // The central corridor midpoint is (16,8). Check a live pointer tip there.
       const anchored = on.frames.some(({ origin, pitch, gl }) => {
         const scale = pitch / Math.sqrt(1.25);
         return gl.pointers.some(
@@ -280,7 +401,7 @@ function check(run, baseline, replay) {
         );
       });
       if (!anchored) {
-        throw new Error('Missing anchored fallback at Bay Springs');
+        throw new Error('Missing anchored fallback at the central corridor');
       }
     }
     return totals;
@@ -288,6 +409,11 @@ function check(run, baseline, replay) {
 }
 
 const assets = new Map();
+const localFont = await readFile('/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf');
+const fontSha = createHash('sha256').update(localFont).digest('hex');
+if (fontSha !== '395fa5ab8d40c8eba390ced528744ea75a7f69aabf3e68b6f925ca0e39a27370') {
+  throw new Error('Unexpected delayed font');
+}
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader'] });
 const report = {
   source: {
@@ -295,12 +421,15 @@ const report = {
     tree: env.BENCHMARK_TREE,
     dirty: env.BENCHMARK_DIRTY !== '0',
   },
+  command: 'make benchmark-labels',
+  image: env.PLAYWRIGHT_IMAGE,
+  fontSha,
   browser: browser.version(),
   startedAt: new Date().toISOString(),
   cases: [],
   failures: [],
 };
-async function trial(scene, mode, replay) {
+async function trial(scene, mode, replay, multilingual) {
   const page = await browser.newPage({
     viewport: { width: 800, height: 500 },
     deviceScaleFactor: 1,
@@ -308,46 +437,52 @@ async function trial(scene, mode, replay) {
   page.on('pageerror', (error) => report.failures.push(error.message));
   try {
     await serveBuild(page, assets);
+    await page.route('https://workbench.test/late.ttf', (route) =>
+      route.fulfill({ contentType: 'font/ttf', body: localFont }),
+    );
     await page.addInitScript(observe);
     if (replay) {
+      await page.addInitScript(trackLabelMemory);
       await page.addInitScript(trackStorage, true);
     }
     const motion = scene === 'labels-dense' ? 'reduce' : 'allow';
     await page.goto(
-      `https://workbench.test/?scene=${scene}&mode=${mode}&motion=${motion}&debug=none&labels=0`,
+      `https://workbench.test/?scene=${scene}&mode=${mode}&motion=${motion}&debug=none&labels=0` +
+        (multilingual ? '&names=multilingual' : ''),
     );
     await page.waitForFunction(() => window.trace.frames.length && window.readStats().idle);
-    return await page.evaluate(exercise);
+    return await page.evaluate(exercise, multilingual && scene === 'labels-dense');
   } finally {
     await page.close();
   }
 }
 
 try {
-  for (const scene of ['labels-dense', 'labels-regions']) {
-    for (const mode of ['plan', 'isometric']) {
-      const item = { scene, mode };
-      report.cases.push(item);
-      const measured = (item.measured = await trial(scene, mode, false));
-      check(measured, measured.off, false);
-      const off = timing(measured.off, measured.offAgain);
-      const on = timing(measured.on, measured.onAgain);
-      const delta = {};
-      for (const key of ['frameMs', 'cpuPrepMs']) {
-        delta[key] = { p50: on[key].p50 - off[key].p50, p95: on[key].p95 - off[key].p95 };
+  report.stress = await stress(browser, report.failures);
+  report.stress.summary = verifyStress(report.stress);
+  console.log('Atlas stress', report.stress.summary);
+  for (const multilingual of [true, false]) {
+    for (const scene of ['labels-dense', 'labels-regions']) {
+      for (const mode of ['plan', 'isometric']) {
+        const item = { scene, mode, names: multilingual ? 'multilingual' : 'base' };
+        report.cases.push(item);
+        const measured = (item.measured = await trial(scene, mode, false, multilingual));
+        const reference = report.cases.find((c) => c.scene === scene && c.mode === mode).measured
+          .off;
+        check(measured, reference, false, multilingual);
+        const off = timing(measured.off, measured.offAgain);
+        const on = timing(measured.on, measured.onAgain);
+        const delta = {};
+        for (const key of ['frameMs', 'cpuPrepMs']) {
+          delta[key] = { p50: on[key].p50 - off[key].p50, p95: on[key].p95 - off[key].p95 };
+        }
+        item.summary = { off, on, delta };
+        const replay = (item.replay = await trial(scene, mode, true, multilingual));
+        item.uploads = check(replay, measured.off, true, multilingual);
+        item.compared = compareSubmissions(measured, replay);
+        item.font = checkMemory(replay.cpu, replay.show.frames.at(-1).gl, multilingual);
+        console.log(scene, mode, item.names, item.summary, item.font, item.uploads.on);
       }
-      item.summary = { off, on, delta };
-      const replay = (item.replay = await trial(scene, mode, true));
-      item.uploads = check(replay, measured.off, true);
-      const atlas = item.uploads.first.msdf;
-      item.font = {
-        format: 'RGBA8',
-        peakTextureBytes: atlas.allocated,
-        cpuPixelBytes: atlas.bytes,
-        cpuGlyphBytes: 95 * 9 * Float32Array.BYTES_PER_ELEMENT,
-        cpuPairBytes: 95 * 95 * Int16Array.BYTES_PER_ELEMENT,
-      };
-      console.log(scene, mode, item.summary, item.font, item.uploads.on);
     }
   }
 } catch (error) {

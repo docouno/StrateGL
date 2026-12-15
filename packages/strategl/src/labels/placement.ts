@@ -1,11 +1,13 @@
 import type { RenderView } from '../render/backend.js';
-import { LABEL_STRIDE, type LabelBatches } from '../render/label-batch.js';
+import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-batch.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { ExplicitSceneBinding } from '../runtime/scene.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
+import { measureLabel, writeGlyphs, type Glyph } from './font.js';
+import type { DynamicText } from './dynamic-text.js';
+import { drawable, type LabelMetrics } from './raster.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
 import { bindOwners, type LabelInput, type Owner, type Owners, type Position } from './owners.js';
@@ -58,7 +60,7 @@ interface Masks {
   readonly maskCount: number;
 }
 
-interface Accepted {
+interface Placement {
   owner: Owner;
   position: Position;
 }
@@ -72,6 +74,8 @@ interface Labels extends Owners {
     detail: AssemblyDetail,
     view: RegionView | undefined,
     budget: number,
+    dynamic?: DynamicText,
+    canSubmit?: () => boolean,
   ): LabelBatches;
   commit(): void;
 }
@@ -88,6 +92,10 @@ export function prepareLabels(
   const grid = createGrid();
   const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
+    lightInk: false,
+    msdf: false,
+    sdf: undefined,
+    runs: undefined,
     ground: new Float32Array(),
     groundCount: 0,
     screen: new Float32Array(),
@@ -95,15 +103,16 @@ export function prepareLabels(
   };
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
   const glyphs: Glyph[] = [];
-  let shown: Accepted[] = [];
+  let shown: Placement[] = [];
   for (const owner of binding.owners) {
     if (owner.shown) {
       shown.push({ owner, position: owner.shown });
     }
   }
   let shownCount = shown.length;
-  let pending: Accepted[] = [];
+  let pending: Placement[] = [];
   let count = 0;
+  let attempt = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
   const viewport = { width: 0, height: 0, iso: false, scale: 0 };
@@ -179,13 +188,19 @@ export function prepareLabels(
     canScreen: boolean,
     renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
     frame: RenderView,
-  ): Position | undefined {
+    canSubmit: (() => boolean) | undefined,
+  ): Position | undefined | false {
     const { kind } = owner.label;
     const em = kind === 'container' ? 18 : 16;
     if (kind === 'corridor') {
       const gap = GAP + (previous === 'ground' ? 0 : ENTER);
       if (ground(owner, metrics, em, gap)) {
         if (!prepared) {
+          // A canvas callback may have removed highlight or scene pages
+          // since the draw list was built. Validate once before reading it.
+          if (canSubmit && !canSubmit()) {
+            return false;
+          }
           prepared = true;
           occlusion!.prepare(renderer, frame);
         }
@@ -232,7 +247,7 @@ export function prepareLabels(
       quad(data, row++, x - 4, edge - sign, 8, 0, 0, sign * 13, 2);
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
-    writeGlyphs(metrics, glyphs);
+
     for (let i = 0; i < metrics.count; i++) {
       const g = glyphs[i]!;
       const w = g.right - g.left;
@@ -246,7 +261,7 @@ export function prepareLabels(
         w * uy,
         h * vx,
         h * vy,
-        0,
+        metrics.kind,
         g.u0,
         g.v0,
         g.u1,
@@ -254,19 +269,39 @@ export function prepareLabels(
       );
     }
     grid.add(box, count);
+    remember(owner, pos);
+  }
+
+  function remember(owner: Owner, pos: Position): void {
     const item = (pending[count] ??= { owner, position: pos });
     item.owner = owner;
     item.position = pos;
     count++;
   }
 
+  // Owners of a name share the result of a failed read for this preparation.
+  // Capacity can only shrink while accepted entries are pinned.
+  function defer(owner: Owner): void {
+    owner.dynamic!.deferredAt = attempt;
+    // A fresh quota probe may have forgotten its preferred side. A failed
+    // reservation must retain the position of the last successful draw.
+    if (owner.shown) {
+      remember(owner, owner.shown);
+    }
+  }
+
   return {
     ...binding,
-    prepare(renderer, frame, previews, chunks, detail, view, budget) {
+    prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
+      batches.msdf = false;
+      batches.sdf = batches.runs = undefined;
+      batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
+      attempt++;
+      dynamic?.begin(batches.lightInk);
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       const minimum = view ? 3 : 1;
-      if (budget < minimum) {
+      if (budget < minimum || dynamic?.cancelled) {
         return batches;
       }
       const { camera } = frame;
@@ -291,22 +326,86 @@ export function prepareLabels(
           }
           const rank = binding.visible[i]!;
           const owner = binding.owners[rank]!;
-          if (owner.metrics === undefined) {
-            owner.metrics = measureLabel(owner.label.text) ?? null;
+          let metrics: LabelMetrics | undefined;
+          const entry = owner.dynamic;
+          if (!entry) {
+            metrics = owner.metrics ??= measureLabel(owner.label.text);
+          } else if (dynamic) {
+            if (entry.deferredAt === attempt) {
+              defer(owner);
+              continue;
+            }
+            const revision = dynamic.revision;
+            if (entry.revision !== revision) {
+              // Every candidate, including the pointer, covers the anchor.
+              // An occupied point rules out all sides before shaping.
+              box.left = box.right = owner.x;
+              box.top = box.bottom = owner.y;
+              if (!fits(owner.shown ? GAP : GAP + ENTER)) {
+                continue;
+              }
+              const { text, kind } = owner.label;
+              // A canvas callback may rebind the same name. Only publish a
+              // new revision after its matching measurement is available.
+              const value = drawable(text)
+                ? dynamic.measure(text, kind === 'container' ? 18 : 16, 'bounds')
+                : undefined;
+              if (dynamic.cancelled) {
+                return batches;
+              }
+              if (value === null) {
+                defer(owner);
+                continue;
+              }
+              entry.value = value;
+              entry.revision = revision;
+            }
+            metrics = entry.value;
           }
-          const metrics = owner.metrics;
-          if (!metrics || used + metrics.count > budget) {
-            continue;
-          }
-          const canScreen = used + metrics.count + 2 <= budget;
           let previous = owner.shown;
-          for (;;) {
-            const position = choose(owner, metrics, previous, canScreen, renderer, frame);
+          while (metrics && used + metrics.count <= budget) {
+            const canScreen = used + metrics.count + 2 <= budget;
+            const position = choose(
+              owner,
+              metrics,
+              previous,
+              canScreen,
+              renderer,
+              frame,
+              canSubmit,
+            );
+            if (position === false) {
+              return batches;
+            }
             if (!position) {
               break;
             }
+            if (metrics.kind !== 0 && metrics.needsComparison) {
+              // Splitting may only enlarge the whole run's bounds. Defer
+              // pixel reads until that minimum box has somewhere to fit.
+              const exact = dynamic!.measure(metrics.text, metrics.em / 2, 'shape');
+              if (dynamic!.cancelled) {
+                return batches;
+              }
+              if (exact === null) {
+                defer(owner);
+                break;
+              }
+              metrics = entry!.value = exact;
+              continue;
+            }
             const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
-            if (count && next > quota * (previous ? 1 : 0.98)) {
+            const overQuota = used > 0 && next > quota * (previous ? 1 : 0.98);
+            // An unavailable name cannot set the area cutoff for the rest.
+            // Above quota only check capacity, without producing pixels.
+            if (metrics.kind !== 0 && !dynamic?.reserve(metrics, overQuota ? null : glyphs)) {
+              if (dynamic?.cancelled) {
+                return batches;
+              }
+              defer(owner);
+              break;
+            }
+            if (overQuota) {
               if (!previous) {
                 return batches;
               }
@@ -314,6 +413,14 @@ export function prepareLabels(
               // Test fresh entry now so a redraw cannot change the cutoff.
               previous = undefined;
               continue;
+            }
+            if (metrics.kind === 0) {
+              batches.msdf = true;
+              writeGlyphs(metrics, glyphs);
+            } else if (metrics.kind === 3) {
+              batches.sdf = dynamic!.sdf;
+            } else {
+              batches.runs = dynamic!.runs;
             }
             area = next;
             emit(owner, metrics, position);

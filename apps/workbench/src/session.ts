@@ -1,17 +1,11 @@
-import {
-  mount,
-  type SceneOptions,
-  type GraphState,
-  type PyramidState,
-  type RenderBackendState,
-} from 'strategl';
+import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
-import { fitScene, prepareSource, type SpecimenSource } from './scenes.js';
+import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
-function sceneOptions(options: SceneOptions, { labels }: Settings) {
-  return !labels && options.labels ? { ...options, labels: [] } : options;
+function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
+  return labels ? { ...options, labels: settings.labels ? labels[settings.names] : [] } : options;
 }
 
 function reducedMotion({ motion }: Settings) {
@@ -42,7 +36,7 @@ export function openSession(
       ? { graph: prepared.graph, ...prepared.options }
       : prepared.kind === 'precomputed'
         ? { scene: prepared.source, ...prepared.options }
-        : { scene: prepared.snapshot, ...sceneOptions(prepared.options, initial) }),
+        : { scene: prepared.snapshot, ...sceneOptions(prepared, initial) }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -135,7 +129,7 @@ export function openSession(
   hud.attach(engine, host);
   onState(engine.getStats().state);
   if (prepared.kind === 'placed') {
-    observeScene(initial.scene, prepared);
+    observeScene(initial, prepared);
   }
   resetView(initial);
   let applied = initial;
@@ -169,8 +163,12 @@ export function openSession(
       }
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
+      const replace = changed || action === 'reopen';
+      const hasLabels = prepared?.kind === 'placed' && prepared.labels;
+      const renamed = hasLabels && applied.names !== settings.names;
+      const toggled = hasLabels && applied.labels !== settings.labels;
       const wasPrecomputed = prepared?.kind === 'precomputed';
-      if (changed || action === 'reopen') {
+      if (replace) {
         const next = prepareSource(settings.scene, ++grant);
         // Local presets have independent IDs. Switching sources or graphs already clears interaction.
         if (prepared?.kind === 'placed' && next.kind === 'placed') {
@@ -180,7 +178,7 @@ export function openSession(
         }
         prepared = next;
       }
-      if (prepared && (changed || restoreScene || action === 'reopen')) {
+      if (prepared && (replace || restoreScene)) {
         graphStage = null;
         onGraph(null);
         onMapState?.(prepared.kind === 'precomputed' ? 'loading' : null);
@@ -193,7 +191,7 @@ export function openSession(
           engine.setScene(prepared.source, prepared.options);
         } else {
           try {
-            engine.setScene(prepared.snapshot, sceneOptions(prepared.options, settings));
+            engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
           } catch (error) {
             if (engine.getStats().state !== 'failed') {
               throw error;
@@ -207,14 +205,15 @@ export function openSession(
             hud.clearFrame();
           }
           sceneFrameId = engine.getStats().frameId;
-          observeScene(settings.scene, prepared);
+          observeScene(settings, prepared);
         }
-      } else if (
-        prepared?.kind === 'placed' &&
-        applied.labels !== settings.labels &&
-        prepared.options.labels
-      ) {
-        engine.setLabels(settings.labels ? prepared.options.labels : []);
+      } else if (prepared?.kind === 'placed' && prepared.labels) {
+        if (toggled || (settings.labels && renamed)) {
+          engine.setLabels(settings.labels ? prepared.labels[settings.names] : []);
+        }
+        if (renamed) {
+          observeScene(settings, prepared);
+        }
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);
@@ -240,7 +239,11 @@ export function openSession(
             { paddingCss: 8, durationMs: 0 },
           );
         }
-      } else if (changed || action !== 'change') {
+      } else if (
+        replace ||
+        restoreScene ||
+        (action === 'navigate' && (!(renamed || toggled) || applied.mode !== settings.mode))
+      ) {
         resetView(settings);
       }
       applied = settings;

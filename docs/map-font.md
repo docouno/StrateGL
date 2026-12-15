@@ -1,10 +1,33 @@
 # Map font
 
-Map labels use the upright [Noto Sans 2.015](https://github.com/google/fonts/tree/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans) Regular instance (weight 400, width 100). The embedded atlas and measurements are derived font data under the [SIL Open Font License 1.1](../packages/strategl/src/labels/OFL.txt). Copyright 2022 The Noto Project Authors. The package and the production Workbench both include the notice and license in `dist/OFL.txt`. The package metadata lists both MIT for the code and OFL-1.1 for the font data. Retain them when redistributing the embedded data.
+## Embedded MSDF
 
-The root module includes the data even when a mounted scene has no labels. The 232 × 232 atlas is stored as base64 RGB. The first draw that needs it decodes a shared 215,296-byte RGBA array. Each renderer uploads its own linear RGBA8 copy with no mipmaps. Measurement initializes 21,470 bytes of shared tables (95 × 9 float32 values and 95 × 95 signed 16-bit pair adjustments). These counts exclude the encoded module, temporary storage, per-label geometry and runtime overhead.
+Labels consisting entirely of U+0020–007E, U+0400–045F and U+0490–0491 use the upright [Noto Sans 2.015](https://github.com/google/fonts/tree/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans) Regular instance (weight 400, width 100). This includes printable ASCII, basic Cyrillic and names mixing the two scripts. The embedded atlas and measurements are derived font data under the [SIL Open Font License 1.1](../packages/strategl/src/labels/OFL.txt). Copyright 2022 The Noto Project Authors. The package and the production Workbench both include the notice and license in `dist/OFL.txt`. The package metadata lists both MIT for the code and OFL-1.1 for the font data. Retain them when redistributing the embedded data.
 
-The atlas covers U+0020 through U+007E. A space advances the pen without a quad. A single unsupported character suppresses the entire visual label. The coordinates start at the top left. The generator normalizes UVs and centers the vertical span of all glyph quads on the line, placing the baseline 0.25 em below center. Each string's horizontal extent includes both the pen advance and the full quads. Pair adjustments come from the same font's GPOS data. The engine retains the measured bounds and glyph count per name. Only accepted names expand into individual glyphs, reusing storage sized for the longest visible line.
+A space advances the pen without a quad. The line includes both the advance and the full glyph fields, with normalized UVs from the top left. Its nominal height is 31/24 em. Tall accents such as those in U+0400 extend the bounds symmetrically while the baseline stays 0.25 em below center. The engine retains measured bounds and a glyph count per name. Only accepted names expand into glyphs, reusing storage sized for the longest visible line.
+
+The root module includes the encoded data even when a mounted scene has no labels. The generated TypeScript file occupies 497,096 bytes (183,011 bytes with GNU `gzip -9 -n`). Its 336 × 336 atlas is stored as base64 RGB. The first draw that needs it decodes a shared 451,584-byte RGBA array using a temporary 338,688-byte binary string. Each renderer uploads its own linear RGBA8 copy with no mipmaps. Measurement initializes 81,446 bytes of shared tables (193 × 9 float32 values and 193 × 193 signed 16-bit adjustments). A 15,328-byte temporary array stores the 1,916 nonzero pairs as 32-bit indices and deltas. These counts exclude per-label geometry and runtime overhead.
+
+## Host fonts and text shaping
+
+Set the map container’s CSS `font-family` before mounting. The first dynamic measurement captures the computed family list of the mounted surface, falling back to `sans-serif`. The library uses normal weight and style. The host supplies coverage through its own fonts and the system, including color emoji. The library ships no font loader. Rendering can differ between machines. A successful font load does not guarantee that the face covers every character.
+
+Dynamic names use a detached canvas from the surface document only for measuring and rasterizing text. The engine draws the scene in WebGL. It uses two texels per CSS pixel at every device pixel ratio. Titles use 36 texels per em, other labels use 32. The protected rectangle includes pen advance, actual ink on either side of the baseline, overhangs and the halo. A transparent border isolates each raster from its neighbors.
+
+- Simple Han, kana and Hangul syllables (U+4E00–9FFF, U+3041–3096, U+30A1–30FA and U+AC00–D7A3) can share monochrome signed distance fields by character and size. For multiple characters the engine compares the advances, ink extents and rendered mask with the whole line. A difference of more than one texel in the measurements or a different mask selects whole-line rendering.
+- Other dynamic names are shaped as one line. The first strong character sets direction as in HTML `dir=auto`, with left-to-right as the default. The browser handles joining, bidirectional ordering, combining marks, variation selectors and emoji sequences. The RGBA page preserves intrinsic colors and stores premultiplied linear channels. It distinguishes exact strings, sizes and ink colors. Light and dark themes share the same memory allowance.
+
+Owners with the same dynamic name and size share measurements per font revision. They retain separate anchors and placement history. The engine first checks whether the bounds of the whole line can fit. Only then does it compare masks for a possible split and recheck placement using the final bounds and glyph count. If the browser cannot create a 2D context or reports its loss, the engine can still draw cached glyphs. A temporary read failure affects all owners of that run or glyph at that size in the current frame. The engine retries on the next requested frame.
+
+A pending face may initially use a system fallback. When a face in the captured stack succeeds or fails, the next frame remeasures current dynamic names as needed and rechecks placement. A frame also checks for replacement, removal or changes to the descriptors of loaded faces, including their Unicode ranges, even if the document’s font count stays the same. Even equal widths can yield different pixels. Only changed pixels require new transfers for resident entries. The engine does not track arbitrary changes to container CSS after capturing the stack.
+
+## Admission and memory limits
+
+Each engine allocates pages on demand. The GPU limits are 1 MiB for the base atlas, 1 MiB for a 1024 × 1024 R8 page and 4 MiB for a 1024 × 1024 RGBA8 page. A glyph occupies one 64 × 64 cell. A shaped line takes adjacent cells within one row. Each dynamic page holds at most 256 entries. A frame pins all the entries needed for its accepted names across both passes. Before reading any missing glyph or run pixels, the engine checks whether the entire name can fit alongside the pinned entries. Other entries are evicted in least-recently-used order. Removing the last owner of a string releases its run entries. Individual characters can stay cached. After context loss the engine repopulates GPU pages from the current demand.
+
+The limit for dynamic text is 1,024 UTF-16 code units per name and one row including borders. If the context is unavailable, the raster is empty or unsafe, or the whole name cannot fit, the engine omits the visual name. There is no truncation, wrapping or scaling to fit. Supply accessible names separately via [the engine API](engine.md#map-labels).
+
+The 8 MiB CPU limit counts the shared decoded base once per engine, both dynamic page mirrors, one 1024 × 64 canvas, temporary image reads, the base decoder, a reusable R8 workspace for staging a complete word and the distance transform buffers. It describes logical storage and excludes browser font memory, garbage awaiting collection and driver allocations. Keys reference at most 262,144 UTF-16 code units for runs. The installed label list and scalar metrics scale with the number of owners. Each submitted instance uses 44 bytes before capacity rounding. See the [benchmark procedure](label-benchmark.md) for measurements and eviction checks.
 
 ## Reproducing the asset
 
@@ -22,13 +45,16 @@ cmake --build build -j2
 curl -fLsS 'https://raw.githubusercontent.com/google/fonts/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans/NotoSans%5Bwdth,wght%5D.ttf' -o NotoSans.ttf
 PATH="$PWD/build/bin:$PATH" python3 "$root/packages/strategl/tools/map-font.py"
 sha256sum NotoSans.ttf atlas.rgb font-data.ts
+gzip -9 -n -c font-data.ts | wc -c
 cmp font-data.ts "$root/packages/strategl/src/labels/font-data.ts"
 ```
 
 [The generator](../packages/strategl/tools/map-font.py) uses a tight square pack at 24 texels per em with a six-texel distance range, zero inner and one texel of outer padding, vertical pixel alignment, seed zero and one thread. A change to the input, metrics or packing warrants a new visual inspection.
 
+The generator checks nominal glyph IDs, advances, coverage and ink inside each field. HarfBuzz extracts GPOS kerning with localized substitutions disabled. Cyrillic pairs and adjacent punctuation use the Cyrillic script. Other pairs use Latin, except for letters from different scripts, which receive no adjustment. The generator rejects substitutions and position changes that cannot be represented by a change in the first glyph's advance.
+
 | File | SHA-256 |
 | --- | --- |
 | `NotoSans.ttf` | `bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d` |
-| `atlas.rgb` | `41822ddeec2d1638c3e3ac60d490134272ef316fc8e9d7d112698b9a92cd74cd` |
-| `font-data.ts` | `f2cb54d5a71069083bc2ded37f8735fbc7ee0ab3999f0321f81f3b1166cfab78` |
+| `atlas.rgb` | `5f3fb02d8e35bee4296891999049d6ce749a5049c19335e137e4bf19ca004d05` |
+| `font-data.ts` | `e3fb2f6c725c02f6a28c0bb101ce8cab38c1626e6c50926dba9eda49bee347d5` |
