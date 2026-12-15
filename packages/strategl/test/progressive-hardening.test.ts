@@ -591,9 +591,12 @@ it('exposes clean v1 API types for workerFactory, opaque GraphSnapshot, and inst
   const opts: Pick<EngineOptions, 'workerFactory'> = {};
   expect(opts.workerFactory).toBeUndefined();
   const installation: GraphInstallation = Object.freeze({}) as GraphInstallation;
-  const hoverEventCheck = (e: HoverChangeEvent): GraphInstallation | PyramidNavigation | undefined => e.installation;
-  const selectionEventCheck = (e: SelectionChangeEvent): GraphInstallation | PyramidNavigation | undefined =>
-    e.installation;
+  const hoverEventCheck = (
+    e: HoverChangeEvent,
+  ): GraphInstallation | PyramidNavigation | undefined => e.installation;
+  const selectionEventCheck = (
+    e: SelectionChangeEvent,
+  ): GraphInstallation | PyramidNavigation | undefined => e.installation;
   const snapshotCheck = (s: GraphSnapshot): GraphSnapshot['format'] => s.format;
   expect(typeof hoverEventCheck).toBe('function');
   expect(typeof selectionEventCheck).toBe('function');

@@ -11,6 +11,7 @@ import {
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import type { RenderBackend } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
+import { worldPalette } from '../src/runtime/appearance.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -60,8 +61,11 @@ it.each(['plan', 'isometric'] as const)(
       zoom: mode === 'plan' ? 0.55 : 1,
     });
     const start = local.replay(camera, 1)();
+    expect(remote.replay(camera, 1, 1)().choice.requiredInstances).toBeGreaterThan(1);
+    expect(remote.pages.size).toBe(0);
     const draw = remote.replay(camera, 2);
     const first = draw();
+    expect(new Set(remote.pages.keys())).toEqual(new Set(first.ids));
     expect(remote.decode(camera, first)).toEqual(local.decode(camera, start));
     expect([...first.choice.level]).toEqual([OPEN, SUMMARY, SUMMARY]);
     expect(remote.groundAt(first.ids, u + 7.5, v + 19.5)).toEqual(new Set(['R', 'A']));
@@ -104,6 +108,7 @@ it.each(['plan', 'isometric'] as const)(
     camera.fitBounds(remote.binding.bounds, { durationMs: 0 });
     const draw = remote.replay(camera, 1);
     const exact = draw(0);
+    expect(new Set(remote.pages.keys())).toEqual(new Set(exact.ids));
     expect(exact.choice.level[0]).toBe(COARSE);
     expect(exact.view.visibleInstances).toBe(36);
     expect(exact.blend).toBeUndefined();
@@ -111,6 +116,9 @@ it.each(['plan', 'isometric'] as const)(
     draw(1);
     const outgoing = draw(91);
     expect(outgoing.blend).toMatchObject({ weightB: 0.5, active: 'a' });
+    expect(new Set(remote.pages.keys())).toEqual(
+      new Set([...outgoing.ids, ...outgoing.blend!.chunksB]),
+    );
     expect(outgoing.view.visibleInstances).toBe(36);
     expect(draw(92).view.visibleInstances).toBe(1);
     expect(draw(200).view.detail).toBe('summary');
@@ -171,11 +179,13 @@ it('keeps an empty root selectable and charges a constant field cost', () => {
 });
 
 it.each([
-  [16_777_215, 1],
-  [16_777_217, 1],
-  [1, 16_777_215],
-  [1, 16_777_217],
-] as const)('keeps the field and outline aligned around a %i by %i site', (w, h) => {
+  [1, 1, 1],
+  [16_777_215, 1, 2],
+  [16_777_217, 1, 2],
+  [1, 16_777_215, 2],
+  [1, 16_777_217, 2],
+  // Both axes cannot require a split within the Uint32 ground chunk limit.
+] as const)('keeps the field and outline aligned around a %i by %i site', (w, h, rectangles) => {
   const remote = prepare(
     { ...flat(0), nodes: [{ id: 'n', containerId: 'R', footprint: [w, h] }] },
     { ...layout, minFreeSlots: 0 },
@@ -189,14 +199,22 @@ it.each([
     centerV: maxV - 0.5,
     zoom: 1024,
   });
-  const { ids, count } = remote.replay(camera, 2, 6)();
-  expect(count).toBe(6);
-  expect(remote.replay(camera, 2, 5)().choice.requiredInstances).toBe(6);
+  const field = remote.binding.lod.ground[0]![0]!;
+  const { deferred } = remote.binding.lod;
+  const { palette } = worldPalette(world, 'plan', 'dark', false);
+  const price = rectangles + 4;
+  expect(deferred!.price(field.id, { ...palette, outline: [0, 0, 0, 0] })).toBe(rectangles);
+  expect(deferred!.price(field.id, palette)).toBe(price);
+  expect(remote.replay(camera, 2, price - 1)().choice.requiredInstances).toBe(price);
+  expect(remote.pages.size).toBe(0);
+  const { ids, count } = remote.replay(camera, 2, price)();
+  expect(count).toBe(price);
+  expect(deferred!.price(field.id, palette)).toBeUndefined();
+  expect(remote.replay(camera, 2, price - 1)().choice.requiredInstances).toBe(price);
   expect(remote.groundAt(ids, minU + 0.5, minV + 0.5)).toEqual(new Set(['R']));
   expect(remote.groundAt(ids, maxU - 0.5, maxV - 0.5)).toEqual(new Set(['R']));
   expect(remote.groundAt(ids, maxU + 0.5, maxV - 0.5).size).toBe(0);
   expect(remote.groundAt(ids, maxU - 0.5, maxV + 0.5).size).toBe(0);
-  const field = remote.binding.lod.ground[0]![0]!;
   const edges = field.perimeter!;
   expect(edges).toHaveLength(4 * SEGMENT_STRIDE);
   expect(field.originU + edges[0]!).toBe(minU);
@@ -265,13 +283,17 @@ it('anchors wide terminal objects individually when the terminal spans more than
     mode: 'plan',
     widthCss: 640,
     heightCss: 480,
-    centerU: minU + 10,
+    centerU: minU + 100,
     centerV: minV + 1,
     zoom: 16,
   });
   const drawn = remote.replay(camera, 2)();
   expect(drawn.choice.level[0]).toBe(COARSE);
   expect(drawn.count).toBeGreaterThan(0);
+  expect(new Set(remote.pages.keys())).toEqual(new Set(drawn.ids));
+  expect(remote.binding.lod.detail[0]!.filter((page) => remote.pages.has(page.plan))).toHaveLength(
+    1,
+  );
 });
 
 it('keeps the root open when zooming inside unloaded direct or group children with peak offscreen', () => {
@@ -459,18 +481,29 @@ it('stages additions, rolls back and evicts a subtree without re-registering a m
   const neighbor = base.stage(small);
   neighbor.install(backend);
   neighbor.commit(renderer);
-  const before = new Map(pages);
+  expect(pages.size).toBe(0);
   const bIndex = neighbor.snapshot.regionByPart.get(firstLeaf)!;
   const terminal = neighbor.lod.detail[bIndex]![0]!;
+  neighbor.lod.deferred!.ensure([terminal.plan], () => true);
+  const before = new Map(pages);
+  expect(before.size).toBe(1);
 
   const rejected = neighbor.stage(parts);
   rejected.install(backend);
+  expect(pages).toEqual(before);
+  const aIndex = rejected.snapshot.regionByPart.get(a.children[0]!.ref.partId)!;
+  const add = rejected.lod.detail[aIndex]![0]!;
+  rejected.lod.deferred!.ensure([add.plan, add.coarse], () => pages.size === before.size);
   expect(pages.size).toBeGreaterThan(before.size);
+  expect(pages.has(add.coarse)).toBe(false);
   rejected.rollback(renderer);
   expect(pages).toEqual(before);
+  expect(rejected.lod.deferred!.price(add.coarse, undefined)).toBeUndefined();
 
   const full = neighbor.stage(parts);
   full.install(backend);
+  full.lod.deferred!.ensure([add.plan, terminal.plan], () => true);
+  expect(pages.has(add.plan)).toBe(true);
   full.commit(renderer);
   const moved = full.snapshot.regionByPart.get(firstLeaf)!;
   expect(moved).not.toBe(bIndex);
@@ -485,6 +518,7 @@ it('stages additions, rolls back and evicts a subtree without re-registering a m
     full.evict(packet.ref.partId, renderer);
   }
   expect(pages.size).toBe(before.size);
+  expect(full.lod.deferred!.price(add.coarse, undefined)).toBeUndefined();
   for (const [id, chunk] of before) {
     expect(pages.get(id)).toBe(chunk);
   }

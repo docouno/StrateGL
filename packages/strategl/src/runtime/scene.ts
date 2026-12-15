@@ -11,8 +11,11 @@ import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
+  GROUND_STRIDE,
+  INSTANCE_STRIDE,
   prepareAtlas,
   prepareTemplate,
+  SEGMENT_STRIDE,
   validateChunk,
   validateInstancePatches,
   type ChunkData,
@@ -48,7 +51,13 @@ import {
   type PlanRun,
   type Representation,
 } from './instances.js';
-import { createLodPages, type DetailPage, type GroundPage, type LodPages } from './lod-pages.js';
+import {
+  createLodPages,
+  type DeferredPages,
+  type DetailPage,
+  type GroundPage,
+  type LodPages,
+} from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
 import { visitPyramidRows } from './pyramid-residency.js';
 import { createPyramidView, type PyramidView } from './pyramid-view.js';
@@ -303,10 +312,30 @@ function prepareTerminal(
 
 interface PacketPages extends Pick<
   ReturnType<typeof prepareResources>,
-  'resources' | 'register' | 'registrations'
+  'register' | 'registrations'
 > {
   readonly summaries: Map<number, { page: PyramidSummaryPage; ground?: GroundPage }>;
   terminal?: DetailPage[];
+}
+
+// Immutable pyramid pages have no overlays. Count packed instances, including
+// multi-copy block templates, and leave the field outline to the live palette.
+function pendingPage(chunk: ChunkData) {
+  let count = 0;
+  let outline = 0;
+  for (const batch of chunk.source.ground ?? []) {
+    count += batch.rectangles.length / GROUND_STRIDE;
+  }
+  for (const { geometry, bounds } of chunk.source.volumes ?? []) {
+    for (let i = 3; i < geometry.length; i += INSTANCE_STRIDE) {
+      count += Number(!bounds || geometry[i] !== 0);
+    }
+  }
+  for (const line of chunk.source.polylines ?? []) {
+    check(line.color === 'outline', 'Unexpected pyramid line style');
+    outline += line.segments.length / SEGMENT_STRIDE;
+  }
+  return { chunk, count, outline };
 }
 
 /** A packet owns its children's summaries and fields, or its own terminal.
@@ -319,14 +348,44 @@ export function preparePyramidScene(
   lod: { readonly maxInstances: number },
 ): PyramidBinding {
   const installed = new Map<number, PacketPages>();
+  const pending = new Map<string, ReturnType<typeof pendingPage>>();
   const style = world.fieldStyle({ mode: 'isometric' });
+  let renderer: Pick<OwnedWebGL2Backend, 'installSceneChunk'> | undefined;
   let disposed = false;
+
+  // Only a page collected for a submitted cut leaves pending. From then on
+  // the backend owns its price and restores it on context recovery.
+  const deferred: DeferredPages = {
+    price(id, palette) {
+      const page = pending.get(id);
+      return page && page.count + (palette?.outline[3] === 0 ? 0 : page.outline);
+    },
+    ensure(ids, ready) {
+      if (!pending.size || !renderer) {
+        return;
+      }
+      for (const id of ids) {
+        const page = pending.get(id);
+        if (page) {
+          pending.delete(id);
+          renderer.installSceneChunk(id, page.chunk);
+          if (!ready() || !pending.size) {
+            return;
+          }
+        }
+      }
+    },
+  };
 
   function remove(id: number, backend: RenderBackend) {
     const packet = installed.get(id);
     if (packet) {
       installed.delete(id);
-      packet.resources.release(backend);
+      for (const key of packet.registrations.keys()) {
+        if (!pending.delete(key)) {
+          backend.setChunk(key, null);
+        }
+      }
       packet.registrations.clear();
     }
   }
@@ -395,7 +454,7 @@ export function preparePyramidScene(
       world,
       bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
       accents: new Map(),
-      lod: { budget: lod.maxInstances, summary, ground, detail },
+      lod: { budget: lod.maxInstances, summary, ground, detail, deferred },
       overview: summary.overview,
       validate(packet) {
         const inherited = packet.summary.peak?.id;
@@ -409,12 +468,18 @@ export function preparePyramidScene(
         return project(createPyramidView(part, world, resident, snapshot));
       },
       install(backend) {
+        if (disposed) {
+          return;
+        }
+        renderer = backend;
         for (const [id, packet] of added) {
-          if (disposed || installed.has(id)) {
+          if (installed.has(id)) {
             continue;
           }
           installed.set(id, packet);
-          packet.resources.install(backend);
+          for (const [key, { chunk }] of packet.registrations) {
+            pending.set(key, pendingPage(chunk));
+          }
         }
       },
       commit(backend) {
@@ -439,6 +504,7 @@ export function preparePyramidScene(
       },
       release(backend) {
         disposed = true;
+        renderer = undefined;
         for (const id of installed.keys()) {
           remove(id, backend);
         }

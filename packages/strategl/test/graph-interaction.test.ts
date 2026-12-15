@@ -394,8 +394,10 @@ it('clears a pending return, accessibility and queued events synchronously durin
 });
 
 it('exposes controller.installation and includes installation on selection and hover events', () => {
-  const selectionEvents: { installation: SelectionChangeEvent['installation']; ids: readonly string[] }[] =
-    [];
+  const selectionEvents: {
+    installation: SelectionChangeEvent['installation'];
+    ids: readonly string[];
+  }[] = [];
   const hoverEvents: { installation: HoverChangeEvent['installation']; id: string | null }[] = [];
   const { controller, presentation, installation, stage } = fixture({
     onSelectionChange(event) {

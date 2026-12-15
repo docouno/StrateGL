@@ -2015,7 +2015,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             },
             evict(partId) {
               if (token === lifetime && scene?.storage === 'pyramid') {
-                scene.evict(partId, backend!);
+                const active = scene;
+                const renderer = backend!;
+                renderer.batchSceneChunks(() => active.evict(partId, renderer), true);
               }
             },
           });

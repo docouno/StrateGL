@@ -42,7 +42,9 @@ const source = {
     const idBytes = 4 + 2 * id.length;
     assert.ok(idBytes <= limits.maxBytes);
     const terminal = locations.get(id);
-    if (terminal === undefined) {return null;}
+    if (terminal === undefined) {
+      return null;
+    }
     assert.ok(idBytes + versionBytes + 4 <= limits.maxBytes && limits.maxRecords >= 7);
     return { version: root.version, id, terminal };
   },

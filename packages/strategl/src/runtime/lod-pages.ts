@@ -83,12 +83,18 @@ export interface LazyGraphPages {
   readonly ensureDetailPage: DetailPageAction<void>;
 }
 
+export interface DeferredPages {
+  price(id: string, palette: RenderFrame['palette']): number | undefined;
+  ensure(ids: readonly string[], ready: () => boolean): void;
+}
+
 export interface LodPages {
   readonly budget: number;
   readonly summary: SummaryPages;
   readonly ground: readonly (readonly GroundPage[] | undefined)[];
   readonly detail: readonly (readonly DetailPage[] | undefined)[];
   readonly lazy?: LazyGraphPages;
+  readonly deferred?: DeferredPages;
 }
 
 export interface LodPageBuilder {
@@ -271,7 +277,7 @@ export function createLodFrame(
   isCurrent: () => boolean = () => true,
   history?: LodHistory,
 ) {
-  const { summary, ground, detail, budget, lazy } = pages;
+  const { summary, ground, detail, budget, lazy, deferred } = pages;
   const model: RuntimeSummaryTree = summary.overview.model;
   const { regions } = model;
   const selector = createSelector(index, model);
@@ -393,6 +399,9 @@ export function createLodFrame(
   function hasField(part: number): boolean {
     return lazy ? regions[part]!.kind === 'primary' : fields[part] !== undefined;
   }
+  function pageCost(id: string): number {
+    return deferred?.price(id, frame.palette) ?? renderer.instanceCount(id, frame);
+  }
   function field(part: number, needPages = false): FieldState {
     const child = part !== model.root ? lazy : undefined;
     const surfaces = ground[part] ?? EMPTY_GROUND;
@@ -412,7 +421,7 @@ export function createLodFrame(
           continue;
         }
         const built = child ? child.getGroundTile(part, idx) : surfaces[idx]!;
-        const cost = built ? renderer.instanceCount(built.id, frame) : entry!.count;
+        const cost = built ? pageCost(built.id) : entry!.count;
         const perimeter = built
           ? (built.perimeter?.length ?? 0) / SEGMENT_STRIDE
           : entry!.perimeter;
@@ -600,7 +609,7 @@ export function createLodFrame(
       out.push(id);
       return 0;
     }
-    return renderer.instanceCount(id, frame);
+    return pageCost(id);
   }
   function visit(
     part: number,
@@ -637,7 +646,7 @@ export function createLodFrame(
         } else if (lazy) {
           count += 1;
         } else {
-          count += renderer.instanceCount(summary.peakPage(part, camera.mode), frame);
+          count += pageCost(summary.peakPage(part, camera.mode));
         }
       }
       if (lazy && !out) {
@@ -821,6 +830,7 @@ export function createLodFrame(
     for (const id of blocks) {
       out.push(id);
     }
+    deferred?.ensure(out, ready);
   }
 
   function prepend(out: string[], grid: string[]) {
