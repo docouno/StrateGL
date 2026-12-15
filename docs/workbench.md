@@ -88,7 +88,7 @@ Each group builds the same production app and checks the same declaration and br
 | `make test-webgl group=workbench` | All other files starting with `workbench-`, including visual regressions |
 | `make test-webgl group=engine` | All remaining test files |
 
-Use `make test-webgl group=workbench WEBGL_OPTIONS='--grep @snapshot'` to focus on visual comparisons, or `make test-webgl snapshot_options='runtime-pyramid workbench-precomputed'` to select files locally. Add `WEBGL_OPTIONS=--list` to inspect the selection without running tests.
+Use `make test-webgl WEBGL_OPTIONS='--grep @snapshot'` for visual comparisons across all groups. Preview them with `make test-webgl WEBGL_OPTIONS='--grep @snapshot --list'`. To focus on specific files locally, run `make test-webgl snapshot_options='runtime-pyramid workbench-precomputed'`.
 
 In CI the Workbench job checks that the three groups cover the full suite exactly once. Each browser job compares its execution report with full discovery on that runner. A missing, skipped, repeated or unexpected test fails the job. CI rejects focused tests, custom filters and snapshot updates.
 
