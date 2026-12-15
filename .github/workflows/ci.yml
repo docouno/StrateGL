@@ -23,10 +23,12 @@ jobs:
           version: v5.6.0
       - run: make setup
       - run: make doctor
-      - run: make check
-      - run: make test
-      - run: make build
-      - run: make package package=strategl
+      - name: Check, test, build and package the workspace
+        # Share the library build across targets. A package selector would
+        # also narrow check, test and build to the library.
+        run: |
+          make check test build package
+          test -s packages/strategl/release/package-receipt.json
 
   engine: &browser
     runs-on: ubuntu-24.04

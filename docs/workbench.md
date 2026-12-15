@@ -80,7 +80,7 @@ Invalid and repeated parameters fall back to their individual defaults.
 
 Run `make test` for deterministic fixtures, URL parsing, metric boundaries and the public-import check. Run `make test-webgl` for library and app browser tests. After the pinned image and dependencies are available, the browser suite runs offline with SwiftShader and read-only baselines. It checks real input and projection changes, camera-only buffer writes, context recovery, idle rendering and specimen pixels.
 
-Each group builds the same production app and checks the same declaration and browser types. Playwright discovers new tests under `apps/workbench/webgl` automatically. Only the file name determines the group, even in nested directories.
+Each group builds the same production app. Local runs check declarations and browser types for any selection. In CI the `workbench` job runs these shared checks once. Playwright discovers new tests under `apps/workbench/webgl` automatically. Only the file name determines the group, even in nested directories.
 
 | Local command | Test files |
 | --- | --- |
