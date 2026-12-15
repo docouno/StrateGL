@@ -10,19 +10,61 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  quality:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+      - &compose
+        uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
         with:
           version: v5.6.0
       - run: make setup
       - run: make doctor
-      - run: make check
-      - run: make test
-      - run: make build
-      - run: make test-webgl
-      - run: make package package=strategl
+      - name: Check, test, build and package the workspace
+        # Share the library build across targets. A package selector would
+        # also narrow check, test and build to the library.
+        run: |
+          make check test build package
+          test -s packages/strategl/release/package-receipt.json
+
+  engine: &browser
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *compose
+      - run: make setup
+      - run: make test-webgl group="$GITHUB_JOB"
+
+  workbench: *browser
+  benchmark: *browser
+
+  verify:
+    needs: [quality, engine, workbench, benchmark]
+    # Report failed or incomplete dependencies even during cancellation.
+    # After four successes, let GitHub cancel the running check.
+    if: >-
+      !cancelled() ||
+      needs.quality.result != 'success' ||
+      needs.engine.result != 'success' ||
+      needs.workbench.result != 'success' ||
+      needs.benchmark.result != 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all four results
+        if: always()
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          ENGINE: ${{ needs.engine.result }}
+          WORKBENCH: ${{ needs.workbench.result }}
+          BENCHMARK: ${{ needs.benchmark.result }}
+        run: |
+          test "$QUALITY" = success
+          test "$ENGINE" = success
+          test "$WORKBENCH" = success
+          test "$BENCHMARK" = success
+      - name: Reject workflow cancellation
+        if: cancelled()
+        run: exit 1
