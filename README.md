@@ -2,8 +2,10 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, packs scenes and builds spatial indexes, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, packs scenes and builds spatial indexes, and `strategl/worker` runs the [progressive layout worker](docs/worker.md) with automatic main-thread fallback.
 - [`apps/workbench`](apps/workbench) is a full-screen visual workbench for exploring Prisms scenes, inspecting the specimen catalog, and measuring the public engine.
+
+To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-graph), pass `graph` and an instance budget to `mount`. Try `/?scene=progressive-mixed` or `/?scene=progressive-100k&mode=plan` in Workbench.
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
 
@@ -37,6 +39,8 @@ Run the packaging command from a clean Git checkout. It writes the npm tarball a
 ## Browser verification
 
 After `make setup`, run `make test-webgl`. It builds the Workbench and library, then runs the engine suites and the visual regressions against the production app in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`. See the [Workbench guide](docs/workbench.md) for snapshot updates and the hardware benchmark.
+
+Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). The hardware timing gate requires a separate target laptop run.
 
 Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
 

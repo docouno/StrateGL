@@ -1,17 +1,24 @@
+import { isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
 import type { ChannelMapping, Footprint, Scalar } from '../layout/model.js';
 import type { PackedAttributes } from '../layout/snapshot.js';
 import type { VolumeTemplate } from '../render/backend.js';
-import { fitsVolumeExtent } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { accentColor, checkedView, compileAppearance, tintColor } from './appearance.js';
 import { compileMaterials } from './atlas.js';
+import {
+  bindVariants,
+  checkedEnvelope,
+  readChannels,
+  resourceId,
+  type HeightSpec,
+  type VariantHeightRule,
+} from './heights.js';
 import {
   ASSEMBLY_ORIGIN,
   boxTemplate,
   copyFootprint,
   copyPorts,
   enclosingBox,
-  normalizedBox,
   scalePoint,
 } from './geometry.js';
 import type {
@@ -40,6 +47,7 @@ import {
   forEachDense,
   formatValue,
   isPlainObject,
+  normalizedBox,
   normZero,
   own,
 } from './validate.js';
@@ -81,6 +89,16 @@ export type SilhouetteResolver = (
 ) => void;
 
 const fastSilhouettes = new WeakMap<CompiledWorldPack, SilhouetteResolver>();
+const compiledHeightSpecs = new WeakMap<CompiledWorldPack, HeightSpec>();
+const compiledWorldPacks = new WeakMap<CompiledWorldPack, WorldPack>();
+
+export function getHeightSpec(world: CompiledWorldPack): HeightSpec {
+  return compiledHeightSpecs.get(world)!;
+}
+
+export function getWorldPackSnapshot(world: CompiledWorldPack): WorldPack {
+  return compiledWorldPacks.get(world)!;
+}
 
 interface AttributeEdit {
   readonly key: string;
@@ -106,10 +124,18 @@ interface AssemblyRenderData {
 export const OUTLINE_TINT: AssemblyTint = [-2, 0, 0];
 const DEFAULT_ACCENT_TINT: AssemblyTint = [-1, 0, 0];
 
+interface AssemblyOutline {
+  readonly stage: string;
+  readonly height: number;
+  readonly flat: boolean;
+  readonly silhouette: AssemblySilhouette;
+}
+
 const renderResolvers = new WeakMap<
   CompiledWorldPack,
   {
     resolve(request: AssemblyRequest, edit?: AttributeEdit): AssemblyRenderData;
+    outline(request: AssemblyRequest): AssemblyOutline;
     accent(theme: WorldTheme, monochrome: boolean): AssemblyTint;
     fieldStyle(
       mode: ViewMode,
@@ -145,6 +171,13 @@ export function resolveAssemblyRender(
   edit?: AttributeEdit,
 ): AssemblyRenderData {
   return renderResolvers.get(world)!.resolve(request, edit);
+}
+
+export function resolveAssemblyOutline(
+  world: CompiledWorldPack,
+  request: AssemblyRequest,
+): AssemblyOutline {
+  return renderResolvers.get(world)!.outline(request);
 }
 
 function scaledSilhouette(boxes: readonly AssemblyBox[], scale: AssemblyScale): AssemblySilhouette {
@@ -212,32 +245,283 @@ interface CompiledVariant extends AssemblyVariantRef {
 
 const FLAT_TEMPLATE = 'rectangle';
 
-function resourceId(...parts: readonly string[]): string {
-  return parts.map((part) => part.replace(/[%/]/g, (ch) => (ch === '%' ? '%25' : '%2F'))).join('/');
-}
-
 function finiteAttribute(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-function checkedEnvelope(value: unknown, context: string): number {
-  if (
-    typeof value !== 'number' ||
-    !Number.isFinite(value) ||
-    value < 0 ||
-    !fitsVolumeExtent(value)
-  ) {
-    throw new RangeError(`Invalid height envelope in ${context}`);
+const canonicalPacks = new WeakSet<WorldPack>();
+
+function copyVariantRef(raw: unknown, context: string): AssemblyVariantRef {
+  check(isPlainObject(raw), `Unknown variant in ${context}`);
+  const assembly = own(raw, 'assembly');
+  const variant = own(raw, 'variant');
+  check(
+    typeof assembly === 'string' && typeof variant === 'string',
+    `Unknown variant in ${context}`,
+  );
+  return { assembly, variant };
+}
+
+function copyColor(raw: unknown, context: string): readonly [number, number, number, number] {
+  check(
+    Array.isArray(raw) &&
+      raw.length === 4 &&
+      Object.hasOwn(raw, 0) &&
+      Object.hasOwn(raw, 1) &&
+      Object.hasOwn(raw, 2) &&
+      Object.hasOwn(raw, 3),
+    `Invalid color in ${context}`,
+  );
+  const color: readonly unknown[] = raw;
+  return [color[0] as number, color[1] as number, color[2] as number, color[3] as number];
+}
+
+function copyPoint(raw: unknown, context: string): readonly [number, number, number] {
+  check(
+    Array.isArray(raw) &&
+      raw.length === 3 &&
+      Object.hasOwn(raw, 0) &&
+      Object.hasOwn(raw, 1) &&
+      Object.hasOwn(raw, 2),
+    `Invalid point in ${context}`,
+  );
+  const point: readonly unknown[] = raw;
+  return [point[0] as number, point[1] as number, point[2] as number];
+}
+
+function copyPalette(raw: unknown, context: string) {
+  const palette = checkObject(raw, context);
+  return {
+    background: copyColor(own(palette, 'background'), `${context}.background`),
+    field: copyColor(own(palette, 'field'), `${context}.field`),
+    outline: copyColor(own(palette, 'outline'), `${context}.outline`),
+    hairline: copyColor(own(palette, 'hairline'), `${context}.hairline`),
+    contact: copyColor(own(palette, 'contact'), `${context}.contact`),
+    accent: copyColor(own(palette, 'accent'), `${context}.accent`),
+  };
+}
+
+/**
+ * Snapshot only declared WorldPack fields via own() so extra host properties/methods are ignored,
+ * non-enumerable declared fields are included, and post-mount host mutations cannot drift.
+ */
+export function snapshotWorldPack(rawPack: WorldPack): WorldPack {
+  if (canonicalPacks.has(rawPack)) {
+    return rawPack;
   }
-  if (!fitsVolumeExtent(normZero(Math.fround(value)))) {
-    throw new RangeError(`Invalid height envelope in ${context}`);
+  const pack = checkObject(rawPack, 'WorldPack');
+  const id = own(pack, 'id');
+  check(typeof id === 'string', 'Invalid WorldPack id');
+
+  const rawMaterials = checkObject(own(pack, 'materials'), 'WorldPack.materials');
+  const rawTiles = own(rawMaterials, 'tiles');
+  const tiles: {
+    id: string;
+    tintSource: 'accent' | 'outline';
+    albedo: Uint8Array;
+    masks: Uint8Array;
+  }[] = [];
+  forEachDense(rawTiles, 'WorldPack.materials.tiles', (rawTile, index) => {
+    const tile = checkObject(rawTile, `WorldPack.materials.tiles[${index}]`);
+    const albedo = own(tile, 'albedo');
+    const masks = own(tile, 'masks');
+    check(
+      isTypedArray(albedo, 'Uint8Array') &&
+        isAttachedArrayBuffer(typedArrayBuffer(albedo)) &&
+        isTypedArray(masks, 'Uint8Array') &&
+        isAttachedArrayBuffer(typedArrayBuffer(masks)),
+      `Invalid tile bytes at ${index}`,
+    );
+    const rawTint = own(tile, 'tintSource');
+    tiles.push({
+      id: own(tile, 'id') as string,
+      tintSource: (rawTint === undefined ? 'accent' : rawTint) as 'accent' | 'outline',
+      albedo: new Uint8Array(albedo),
+      masks: new Uint8Array(masks),
+    });
+  });
+
+  const rawPalettes = checkObject(own(pack, 'palettes'), 'WorldPack.palettes');
+  const palettes = {
+    dark: copyPalette(own(rawPalettes, 'dark'), 'WorldPack.palettes.dark'),
+    light: copyPalette(own(rawPalettes, 'light'), 'WorldPack.palettes.light'),
+  };
+
+  const rawField = checkObject(own(pack, 'field'), 'WorldPack.field');
+  const rawHairline = checkObject(own(rawField, 'hairline'), 'WorldPack.field.hairline');
+  const rawModes = own(rawHairline, 'modes');
+  const modes: ('isometric' | 'plan')[] = [];
+  forEachDense(rawModes, 'WorldPack.field.hairline.modes', (m) => {
+    modes.push(m as 'isometric' | 'plan');
+  });
+  const rawContact = checkObject(own(rawField, 'contact'), 'WorldPack.field.contact');
+  const field = {
+    outlineWidthCss: own(rawField, 'outlineWidthCss') as number,
+    hairline: {
+      widthCss: own(rawHairline, 'widthCss') as number,
+      minCellPitchCss: own(rawHairline, 'minCellPitchCss') as number,
+      modes,
+    },
+    contact: {
+      widthCss: own(rawContact, 'widthCss') as number,
+      radiusWorld: own(rawContact, 'radiusWorld') as number,
+    },
+  };
+
+  const assemblies: WorldPack['assemblies'][number][] = [];
+  forEachDense(own(pack, 'assemblies'), 'WorldPack.assemblies', (rawAssembly, aIndex) => {
+    const assembly = checkObject(rawAssembly, `WorldPack.assemblies[${aIndex}]`);
+    const variants: WorldPack['assemblies'][number]['variants'][number][] = [];
+    forEachDense(
+      own(assembly, 'variants'),
+      `WorldPack.assemblies[${aIndex}].variants`,
+      (rawVariant, vIndex) => {
+        const variant = checkObject(rawVariant, `variant ${vIndex}`);
+        const sizes: {
+          footprint: readonly [number, number];
+          heightEnvelope: number;
+          ports: readonly {
+            id: string;
+            side: 'uMin' | 'uMax' | 'vMin' | 'vMax';
+            u: number;
+            v: number;
+            z: number;
+          }[];
+        }[] = [];
+        forEachDense(own(variant, 'sizes'), 'variant.sizes', (rawSize, sIndex) => {
+          const size = checkObject(rawSize, `size ${sIndex}`);
+          const rawFp = own(size, 'footprint');
+          check(
+            Array.isArray(rawFp) &&
+              rawFp.length === 2 &&
+              Object.hasOwn(rawFp, 0) &&
+              Object.hasOwn(rawFp, 1),
+            'Invalid size footprint',
+          );
+          const fp: readonly unknown[] = rawFp;
+          const ports: {
+            id: string;
+            side: 'uMin' | 'uMax' | 'vMin' | 'vMax';
+            u: number;
+            v: number;
+            z: number;
+          }[] = [];
+          const rawPorts = own(size, 'ports');
+          if (rawPorts !== undefined) {
+            forEachDense(rawPorts, 'size.ports', (rawPort, pIndex) => {
+              const port = checkObject(rawPort, `port ${pIndex}`);
+              ports.push({
+                id: own(port, 'id') as string,
+                side: own(port, 'side') as 'uMin' | 'uMax' | 'vMin' | 'vMax',
+                u: own(port, 'u') as number,
+                v: own(port, 'v') as number,
+                z: own(port, 'z') as number,
+              });
+            });
+          }
+          sizes.push({
+            footprint: [fp[0] as number, fp[1] as number],
+            heightEnvelope: own(size, 'heightEnvelope') as number,
+            ports,
+          });
+        });
+
+        const stages: {
+          id: string;
+          threshold: number;
+          boxes: readonly {
+            min: readonly [number, number, number];
+            max: readonly [number, number, number];
+            material: string;
+          }[];
+        }[] = [];
+        forEachDense(own(variant, 'stages'), 'variant.stages', (rawStage, stIndex) => {
+          const stage = checkObject(rawStage, `stage ${stIndex}`);
+          const boxes: {
+            min: readonly [number, number, number];
+            max: readonly [number, number, number];
+            material: string;
+          }[] = [];
+          forEachDense(own(stage, 'boxes'), 'stage.boxes', (rawBox, bIndex) => {
+            const box = checkObject(rawBox, `box ${bIndex}`);
+            boxes.push({
+              min: copyPoint(own(box, 'min'), 'box.min'),
+              max: copyPoint(own(box, 'max'), 'box.max'),
+              material: own(box, 'material') as string,
+            });
+          });
+          stages.push({
+            id: own(stage, 'id') as string,
+            threshold: own(stage, 'threshold') as number,
+            boxes,
+          });
+        });
+
+        const channels: { attribute: string; channel: ChannelMapping['channel'] }[] = [];
+        const rawChannels = own(variant, 'channels');
+        if (rawChannels !== undefined) {
+          forEachDense(rawChannels, 'variant.channels', (rawMapping, cIndex) => {
+            const mapping = checkObject(rawMapping, `channel ${cIndex}`);
+            channels.push({
+              attribute: own(mapping, 'attribute') as string,
+              channel: own(mapping, 'channel') as ChannelMapping['channel'],
+            });
+          });
+        }
+
+        variants.push({
+          id: own(variant, 'id') as string,
+          sizes,
+          stages,
+          channels,
+          coarseMaterial: own(variant, 'coarseMaterial') as string,
+          planMaterial: own(variant, 'planMaterial') as string,
+        });
+      },
+    );
+    assemblies.push({
+      id: own(assembly, 'id') as string,
+      variants,
+    });
+  });
+
+  const landmarks: Record<string, AssemblyVariantRef> = Object.create(null) as Record<
+    string,
+    AssemblyVariantRef
+  >;
+  const rawLandmarks = own(pack, 'landmarks');
+  if (rawLandmarks !== undefined) {
+    check(isPlainObject(rawLandmarks), 'Invalid WorldPack.landmarks');
+    for (const kind of Object.keys(rawLandmarks).sort()) {
+      landmarks[kind] = copyVariantRef(rawLandmarks[kind], `WorldPack.landmarks.${kind}`);
+    }
   }
-  return normZero(value);
+
+  const snapshot: WorldPack = {
+    id,
+    materials: {
+      tileWidth: own(rawMaterials, 'tileWidth') as number,
+      tileHeight: own(rawMaterials, 'tileHeight') as number,
+      tiles,
+    },
+    palettes,
+    field,
+    assemblies,
+    node: copyVariantRef(own(pack, 'node'), 'node in WorldPack'),
+    landmarkFallback: copyVariantRef(
+      own(pack, 'landmarkFallback'),
+      'landmark fallback in WorldPack',
+    ),
+    landmarks,
+  };
+  canonicalPacks.add(snapshot);
+  return snapshot;
 }
 
 /** Compile the shared render resources and resolve instances independently of a backend. */
 export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
-  const pack = checkObject(rawPack, 'WorldPack');
+  const snapshot = snapshotWorldPack(rawPack);
+  const pack = checkObject(snapshot, 'WorldPack');
   const id = addId(new Set(), own(pack, 'id'), 'WorldPack');
   const label = `pack "${id}"`;
   const appearance = compileAppearance(pack, id);
@@ -273,8 +557,6 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       ),
     ],
   ]);
-  const variants = new Map<string, CompiledVariant>();
-  const assemblyIds = new Set<string>();
 
   function compileStage(
     stage: Record<string, unknown>,
@@ -328,8 +610,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
   function compileVariant(
     source: Record<string, unknown>,
     ref: AssemblyVariantRef,
+    context: string,
   ): CompiledVariant {
-    const context = `variant "${ref.assembly}/${ref.variant}"`;
     const coarseMaterial = checkMaterial(own(source, 'coarseMaterial'), context);
     const planMaterial = checkMaterial(own(source, 'planMaterial'), context);
     const rawSizes = own(source, 'sizes');
@@ -354,9 +636,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       const key = `${footprint[0]}×${footprint[1]}`;
       addId(sizeIds, key, context);
       const specimenLabel = `specimen "${ref.assembly}/${ref.variant}/${key}"`;
-      const heightEnvelope = checkedEnvelope(own(size, 'heightEnvelope'), specimenLabel);
-      const envelope = normZero(Math.fround(heightEnvelope));
+      const rawEnvelope = own(size, 'heightEnvelope');
+      const envelope = checkedEnvelope(rawEnvelope, specimenLabel);
       check(envelope > 0, `Invalid height envelope in ${specimenLabel}`);
+      const heightEnvelope = normZero(rawEnvelope as number);
       const rawPorts = own(size, 'ports');
       check(
         rawPorts === undefined || Array.isArray(rawPorts),
@@ -391,31 +674,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       );
     });
 
-    const rawChannels = own(source, 'channels');
-    check(
-      rawChannels === undefined || Array.isArray(rawChannels),
-      `Invalid channels in ${context}`,
-    );
-    const channels = new Map<ChannelMapping['channel'], string>();
-    if (rawChannels !== undefined) {
-      forEachDense(rawChannels, `${context} channels`, (rawMapping, index) => {
-        const mapping = checkObject(rawMapping, `${context} channel ${index}`);
-        const attribute = own(mapping, 'attribute');
-        const channel = own(mapping, 'channel');
-        check(
-          typeof attribute === 'string' &&
-            attribute.length > 0 &&
-            (channel === 'stage' ||
-              channel === 'height' ||
-              channel === 'color' ||
-              channel === 'indicator') &&
-            !channels.has(channel),
-          `Invalid or duplicate channel "${formatValue(channel)}" in ${context}`,
-        );
-        channels.set(channel, attribute);
-      });
-    }
-
+    const channels = readChannels(source, context);
     return {
       ...ref,
       label: `placement of "${ref.assembly}/${ref.variant}"`,
@@ -431,60 +690,11 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     };
   }
 
-  const rawAssemblies = own(pack, 'assemblies');
-  check(
-    Array.isArray(rawAssemblies) && rawAssemblies.length > 0,
-    `Expected assemblies in ${label}`,
+  const { variants, node, fallback, landmarks, landmark } = bindVariants(
+    pack,
+    label,
+    compileVariant,
   );
-  forEachDense(rawAssemblies, `assemblies in ${label}`, (rawAssembly, index) => {
-    const assembly = checkObject(rawAssembly, `assembly ${index} in ${label}`);
-    const assemblyId = addId(assemblyIds, own(assembly, 'id'), label);
-    const rawVariants = own(assembly, 'variants');
-    check(
-      Array.isArray(rawVariants) && rawVariants.length > 0,
-      `Expected variants in assembly "${assemblyId}"`,
-    );
-    const variantIds = new Set<string>();
-    forEachDense(rawVariants, `variants in assembly "${assemblyId}"`, (rawVariant, vIndex) => {
-      const source = checkObject(rawVariant, `variant ${vIndex} in assembly "${assemblyId}"`);
-      const variantId = addId(variantIds, own(source, 'id'), `assembly "${assemblyId}"`);
-      const variant = compileVariant(source, { assembly: assemblyId, variant: variantId });
-      variants.set(resourceId(variant.assembly, variant.variant), variant);
-    });
-  });
-
-  function target(rawRef: unknown, context: string): CompiledVariant {
-    if (!isPlainObject(rawRef)) {
-      throw new RangeError(`Unknown variant for ${context}`);
-    }
-    const assembly = own(rawRef, 'assembly');
-    const variant = own(rawRef, 'variant');
-    const resolved =
-      typeof assembly === 'string' && typeof variant === 'string'
-        ? variants.get(resourceId(assembly, variant))
-        : undefined;
-    check(
-      resolved !== undefined,
-      `Unknown variant "${formatValue(assembly)}/${formatValue(variant)}" for ${context}`,
-    );
-    return resolved;
-  }
-
-  const node = target(own(pack, 'node'), 'node');
-  const fallback = target(own(pack, 'landmarkFallback'), 'landmark fallback');
-  const rawLandmarks = own(pack, 'landmarks');
-  check(
-    rawLandmarks === undefined || isPlainObject(rawLandmarks),
-    `Invalid landmarks map in ${label}`,
-  );
-  const landmarks = new Map<string, CompiledVariant>();
-  if (rawLandmarks !== undefined) {
-    for (const kind of Object.keys(rawLandmarks)) {
-      check(kind.length > 0, `Invalid landmark kind in ${label}`);
-      landmarks.set(kind, target(rawLandmarks[kind], `landmark "${kind}"`));
-    }
-  }
-
   const specimens: AssemblySpecimen[] = [];
   const catalog = new Map<
     string,
@@ -549,8 +759,42 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     fieldStyle: appearance.fieldStyle,
     resolve,
   });
+  function toHeightRule(v: CompiledVariant): VariantHeightRule {
+    return {
+      stageAttr: v.stageAttr,
+      heightAttr: v.heightAttr,
+      stages: v.stages.map((s) => ({ threshold: s.threshold, maxZ: s.shell.max[2] })),
+    };
+  }
+  const landmarkHeightRules: Record<string, VariantHeightRule> = Object.create(null) as Record<
+    string,
+    VariantHeightRule
+  >;
+  for (const [kind, v] of landmarks) {
+    landmarkHeightRules[kind] = toHeightRule(v);
+  }
+  compiledHeightSpecs.set(compiled, {
+    id,
+    node: toHeightRule(node),
+    fallback: toHeightRule(fallback),
+    landmarks: landmarkHeightRules,
+  });
+  compiledWorldPacks.set(compiled, snapshot);
   fastSilhouettes.set(compiled, resolveSilhouette);
   renderResolvers.set(compiled, {
+    outline(request) {
+      const { stage, footprint, height, detail } = resolvePlacement(request);
+      const flat = height === 0;
+      const boxes = detail === 'coarse' ? stage.coarseBoxes : stage.boxes;
+      return {
+        stage: stage.id,
+        height,
+        flat,
+        silhouette: flat
+          ? { type: 'rectangle', footprint }
+          : scaledSilhouette(boxes, [footprint[0], footprint[1], height]),
+      };
+    },
     resolve(request, edit) {
       const { variant, stage, footprint, height, color, emissive } = resolvePlacement(
         request,
@@ -628,7 +872,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       if (typeof landmarkKind !== 'string' || landmarkKind.length === 0) {
         throw new RangeError(`Invalid landmark kind "${formatValue(landmarkKind)}"`);
       }
-      variant = landmarks.get(landmarkKind) ?? fallback;
+      variant = landmark(landmarkKind);
     }
     // The picker already validated both spans and the Float32 height column.
     const stage = selectStage(variant, rawAttributes);
@@ -649,7 +893,12 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     if (key === undefined) {
       return undefined;
     }
-    return edit?.key === key ? edit.value : attributes && own(attributes, key);
+    if (edit?.key === key) {
+      return edit.value;
+    }
+    return attributes && Object.prototype.propertyIsEnumerable.call(attributes, key)
+      ? attributes[key]
+      : undefined;
   }
 
   function resolvePlacement(rawRequest: AssemblyRequest, edit?: AttributeEdit) {
@@ -702,12 +951,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
         if (typeof kind !== 'string' || kind.length === 0) {
           throw new RangeError(`Invalid landmark kind "${formatValue(kind)}"`);
         }
-        variant = landmarks.get(kind) ?? fallback;
+        variant = landmark(kind);
       }
       footprint = copyFootprint(own(rawSource, 'footprint'), variant.label);
-      envelope = normZero(
-        Math.fround(checkedEnvelope(own(rawSource, 'heightEnvelope'), variant.label)),
-      );
+      envelope = checkedEnvelope(own(rawSource, 'heightEnvelope'), variant.label);
     } else {
       throw new RangeError(`Invalid assembly source type "${formatValue(sourceType)}"`);
     }

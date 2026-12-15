@@ -16,24 +16,52 @@ it('identifies measured content independently of request order or Git state', ()
 
 const timeout = Object.assign(new Error('no response'), { name: 'TimeoutError' });
 
-it('leaves time for a complete diagnostic on a slow GPU', async () => {
-  const waitFor = vi.fn().mockResolvedValue(undefined);
-  const click = vi.fn();
+it('waits for the run to finish before checking for the report', async () => {
+  const download = { waitFor: vi.fn() };
+  const cancel = { waitFor: vi.fn(), click: vi.fn() };
   const onFailure = vi.fn();
-  await waitForReport({ waitFor }, { click }, onFailure);
-  expect(waitFor).toHaveBeenCalledWith({ timeout: 90 * 60_000 });
-  expect(click).not.toHaveBeenCalled();
+  await waitForReport(download, cancel, onFailure);
+  expect(cancel.waitFor).toHaveBeenCalledWith({ state: 'detached', timeout: 90 * 60_000 });
+  expect(download.waitFor).toHaveBeenCalledWith({ timeout: 1_000 });
+  expect(cancel.click).not.toHaveBeenCalled();
   expect(onFailure).not.toHaveBeenCalled();
 });
 
 it('cancels a stalled transport and waits for the partial report', async () => {
-  const download = { waitFor: vi.fn().mockRejectedValueOnce(timeout).mockResolvedValue(undefined) };
-  const cancel = { click: vi.fn().mockResolvedValue(undefined) };
+  const download = { waitFor: vi.fn() };
+  const cancel = {
+    waitFor: vi.fn().mockRejectedValue(timeout),
+    click: vi.fn().mockResolvedValue(undefined),
+  };
   const onFailure = vi.fn();
   await waitForReport(download, cancel, onFailure);
-  expect(cancel.click).toHaveBeenCalledOnce();
   expect(onFailure).toHaveBeenCalledOnce();
-  expect(download.waitFor).toHaveBeenCalledTimes(2);
+  expect(cancel.click).toHaveBeenCalledWith({ timeout: 15_000 });
+  expect(download.waitFor).toHaveBeenCalledWith({ timeout: 30_000 });
+});
+
+it('reports the local diagnostic as soon as a run ends without a report', async () => {
+  const download = { waitFor: vi.fn().mockRejectedValue(timeout) };
+  const cancel = { waitFor: vi.fn(), click: vi.fn() };
+  const diagnostic = 'Failed to load the benchmark module';
+  await expect(
+    waitForReport(download, cancel, vi.fn(), () => Promise.resolve(diagnostic)),
+  ).rejects.toThrow(diagnostic);
+  expect(download.waitFor).toHaveBeenCalledExactlyOnceWith({ timeout: 1_000 });
+  expect(cancel.click).not.toHaveBeenCalled();
+});
+
+it.each(['run', 'report'])('propagates page closure while waiting for the %s', async (stage) => {
+  const error = new Error('Page closed');
+  const download = { waitFor: vi.fn() };
+  const cancel = { waitFor: vi.fn(), click: vi.fn() };
+  const readDiagnostic = vi.fn();
+  const closed = stage === 'run' ? cancel : download;
+  closed.waitFor.mockRejectedValue(error);
+  await expect(waitForReport(download, cancel, vi.fn(), readDiagnostic)).rejects.toBe(error);
+  expect(cancel.click).not.toHaveBeenCalled();
+  expect(readDiagnostic).not.toHaveBeenCalled();
+  expect(download.waitFor).toHaveBeenCalledTimes(stage === 'run' ? 0 : 1);
 });
 
 it.each([

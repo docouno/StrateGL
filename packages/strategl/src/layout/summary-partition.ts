@@ -1,5 +1,6 @@
 import type { Box } from './graph.js';
 import type { Bounds } from './snapshot.js';
+import { stableSort } from './summary-sort.js';
 
 export const SUMMARY_TILE_SIZE = 16;
 export const MAX_PRIMARY_CHILDREN = 8;
@@ -34,11 +35,12 @@ function boxConflict(boxes: readonly Bounds[]): boolean {
 
 /** Find the most balanced unobstructed cut in O(n) from pre-sorted axis orders,
  * preferring the first shelf on ties. */
-function freeLane<T>(
+function* freeLane<T>(
   byV: T[],
   byU: T[],
   box: (item: T) => Box,
-): { firstV: T[]; firstU: T[]; secondV: T[]; secondU: T[] } | null {
+  spent: () => boolean,
+): Generator<void, { firstV: T[]; firstU: T[]; secondV: T[]; secondU: T[] } | null> {
   let balance = Infinity;
   let axis: 'u' | 'v' = 'v';
   let cut = 0;
@@ -57,6 +59,9 @@ function freeLane<T>(
     if (nextEnd > endV) {
       endV = nextEnd;
     }
+    if (spent()) {
+      yield;
+    }
   }
 
   let endU = -Infinity;
@@ -71,6 +76,9 @@ function freeLane<T>(
     const nextEnd = current.u + current.spanU;
     if (nextEnd > endU) {
       endU = nextEnd;
+    }
+    if (spent()) {
+      yield;
     }
   }
 
@@ -87,6 +95,9 @@ function freeLane<T>(
     } else {
       secondV.push(item);
     }
+    if (spent()) {
+      yield;
+    }
   }
   const firstU: T[] = [];
   const secondU: T[] = [];
@@ -97,11 +108,18 @@ function freeLane<T>(
     } else {
       secondU.push(item);
     }
+    if (spent()) {
+      yield;
+    }
   }
   return { firstV, firstU, secondV, secondU };
 }
 
-function isSortedByV<T>(items: readonly T[], box: (item: T) => Box): boolean {
+function* isSortedByV<T>(
+  items: readonly T[],
+  box: (item: T) => Box,
+  spent: () => boolean,
+): Generator<void, boolean> {
   let prev = -Infinity;
   for (let i = 0; i < items.length; i++) {
     const v = box(items[i]!).v;
@@ -109,6 +127,9 @@ function isSortedByV<T>(items: readonly T[], box: (item: T) => Box): boolean {
       return false;
     }
     prev = v;
+    if (spent()) {
+      yield;
+    }
   }
   return true;
 }
@@ -120,7 +141,7 @@ interface Tile {
 }
 
 /** Occupied squares by lower corner. A protruding rectangle always travels whole. */
-export function partition<T, Part extends Tile & { bounds: Bounds }>(
+export function* partitionSteps<T, Part extends Tile & { bounds: Bounds }>(
   origin: Box,
   entries: T[],
   capacity: number,
@@ -128,16 +149,27 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
   leaf: (items: T[]) => Part,
   join: (parts: Part[]) => Part,
   keepExact: (part: Part) => void,
-): Part {
+): Generator<void, Part> {
   if (entries.length <= capacity) {
     return leaf(entries);
   }
 
+  let work = 0;
+  function spent(): boolean {
+    if (++work < 4096) {
+      return false;
+    }
+    work = 0;
+    return true;
+  }
+
   // A shelf layout is always separable. Pre-sorting by v and u once reduces
   // binary separation from O(n log^2 n) to O(n log n) while preserving (v, u, ID) order.
-  function separate(items: T[]): Part | null {
-    const byV = isSortedByV(items, box) ? items : items.slice().sort((a, b) => box(a).v - box(b).v);
-    const byU = items.slice().sort((a, b) => box(a).u - box(b).u);
+  function* separate(items: T[]): Generator<void, Part | null> {
+    const byV = (yield* isSortedByV(items, box, spent))
+      ? items
+      : yield* stableSort(items.slice(), (a, b) => box(a).v - box(b).v);
+    const byU = yield* stableSort(items.slice(), (a, b) => box(a).u - box(b).u);
     const stack: ({ byV: T[]; byU: T[] } | null)[] = [{ byV, byU }];
     const parts: Part[] = [];
     while (stack.length) {
@@ -146,10 +178,12 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
         const second = parts.pop()!;
         const first = parts.pop()!;
         parts.push(join([first, second]));
+        work++;
       } else if (current.byV.length <= capacity) {
         parts.push(leaf(current.byV));
+        work += current.byV.length;
       } else {
-        const halves = freeLane(current.byV, current.byU, box);
+        const halves = yield* freeLane(current.byV, current.byU, box, spent);
         if (!halves) {
           return null;
         }
@@ -159,11 +193,15 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
           { byV: halves.firstV, byU: halves.firstU },
         );
       }
+      if (work >= 4096) {
+        work = 0;
+        yield;
+      }
     }
     return parts[0]!;
   }
 
-  function square(items: T[], level: number, tileU: number, tileV: number): Part {
+  function* square(items: T[], level: number, tileU: number, tileV: number): Generator<void, Part> {
     if (items.length === 1 && capacity === MAX_PRIMARY_CHILDREN) {
       return leaf(items);
     }
@@ -217,6 +255,9 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
             b.maxV = endV;
           }
         }
+        if (spent()) {
+          yield;
+        }
       }
       const occupiedBounds: Bounds[] = [];
       let single = -1;
@@ -227,7 +268,7 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
         }
       }
       if (occupiedBounds.length === 1) {
-        return square(
+        return yield* square(
           quadrants[single]!,
           level - 1,
           2 * tileU + (single % 2),
@@ -236,7 +277,7 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
       }
       // Check quadrant AABB overlap BEFORE recursing to avoid O(N log^3 N) throwaway builds.
       if (boxConflict(occupiedBounds)) {
-        const split = separate(items);
+        const split = yield* separate(items);
         if (split) {
           split.level = level;
           split.tileU = tileU;
@@ -248,13 +289,19 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
       for (let i = 0; i < 4; i++) {
         const quadrant = quadrants[i]!;
         if (quadrant.length) {
-          parts.push(square(quadrant, level - 1, 2 * tileU + (i % 2), 2 * tileV + (i >> 1)));
+          parts.push(yield* square(quadrant, level - 1, 2 * tileU + (i % 2), 2 * tileV + (i >> 1)));
         }
       }
     } else {
       // A 16x16 square holds at most 256 distinct integer lower corners.
       for (let i = 0; i < items.length; i += capacity) {
-        parts.push(leaf(items.slice(i, i + capacity)));
+        if (work >= 4096) {
+          work = 0;
+          yield;
+        }
+        const batch = items.slice(i, i + capacity);
+        work += batch.length;
+        parts.push(leaf(batch));
       }
       while (parts.length > capacity) {
         const next: Part[] = [];
@@ -262,6 +309,11 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
           const group = parts.slice(i, i + capacity);
           crosses ||= conflict(group);
           next.push(group.length === 1 ? group[0]! : join(group));
+          work += group.length;
+          if (work >= 4096) {
+            work = 0;
+            yield;
+          }
         }
         parts = next;
       }
@@ -269,7 +321,7 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
 
     let result: Part;
     if (unseparable || crosses || conflict(parts)) {
-      const split = unseparable ? null : separate(items);
+      const split = unseparable ? null : yield* separate(items);
       if (split) {
         result = split;
       } else {
@@ -287,5 +339,5 @@ export function partition<T, Part extends Tile & { bounds: Bounds }>(
 
   const size = Math.max(origin.spanU, origin.spanV);
   const level = Math.max(0, Math.ceil(Math.log2(size / SUMMARY_TILE_SIZE)));
-  return square(entries, level, 0, 0);
+  return yield* square(entries, level, 0, 0);
 }

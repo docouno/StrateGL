@@ -1,8 +1,10 @@
 import { check } from '../guards.js';
 import {
-  compileHeightResolver,
-  defaultPrismsHeightResolver,
-  type HeightResolver,
+  checkedEnvelope,
+  defaultPrismsHeightSpec,
+  extractHeightSpec,
+  resolveSpecHeight,
+  type HeightSpec,
 } from '../world/heights.js';
 import { leafOf, placeGraph, portalLink, primaryOf } from './layout-graph.js';
 import type { LayoutGraph, LayoutLeaf, LayoutOptions, Point, PortalLink } from './model.js';
@@ -25,8 +27,8 @@ const NO_ATTRIBUTES = Object.freeze({});
 const NO_OBJECTS: readonly PyramidObject[] = Object.freeze([]);
 
 /** Retain the placed entities and their physical anchors, without packing chunks or routes. */
-function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightResolver) {
-  const { order, containers, nodes, landmarks } = placeGraph(graph, layout, false);
+function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightSpec) {
+  const { order, containers, nodes, landmarks } = placeGraph(graph, layout);
   const fragments = new Array<PackedFragment>(order.length);
   const leaves = new Array<LayoutLeaf | null>(order.length);
   const parents = new Int32Array(order.length).fill(-1);
@@ -45,13 +47,13 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Hei
     for (const port of group.container.ports ?? []) {
       maxHeightZ = Math.max(maxHeightZ, port.z);
     }
-    direct[i] = group.items.map((item) => {
+    direct[i] = group.items!.map((item) => {
       const { rank, id, fragmentId, u, v, spanU, spanV } = item;
       const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length]!;
       const { containerId, attributes = NO_ATTRIBUTES, ports = NO_PORTS } = mark ?? nodes[rank]!;
-      const heightEnvelope = Math.fround(item.heightEnvelope);
+      const heightEnvelope = checkedEnvelope(item.heightEnvelope, 'placement', true);
       maxHeightZ = Math.max(maxHeightZ, item.heightEnvelope, heightEnvelope);
-      const actualHeight = world.height(mark?.kind, heightEnvelope, attributes);
+      const actualHeight = resolveSpecHeight(world, mark?.kind, heightEnvelope, attributes);
       const object: PyramidObject = {
         id,
         rank,
@@ -80,7 +82,7 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Hei
   return { leaves, parents, fragments, direct, containers, nodes, landmarks, objects };
 }
 
-function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightResolver) {
+function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightSpec) {
   const placed = place(graph, layout, world);
   const { leaves, parents, fragments, direct, objects } = placed;
   const { order } = buildSummaryTree(placed, direct);
@@ -150,8 +152,7 @@ export function buildLayoutPyramid(
   const version = snapshotPyramidVersion(options.version);
   const limits = snapshotPyramidLimits(options.limits);
   const { worldPack } = options;
-  const world =
-    worldPack === undefined ? defaultPrismsHeightResolver() : compileHeightResolver(worldPack);
+  const world = worldPack === undefined ? defaultPrismsHeightSpec() : extractHeightSpec(worldPack);
   const { leaves, parents, fragments, order, members, starts, rowCounts, terminal } = prepare(
     graph,
     options.layout,

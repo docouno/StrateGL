@@ -8,6 +8,8 @@ type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
 
 interface AppTrace {
   readStats?: () => EngineStats;
+  readTarget?: Extract<WorkbenchObservation, { type: 'mount' }>['readTarget'];
+  graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
   frames: Frame[];
   states: RenderBackendState[];
   scene: Scene | null;
@@ -38,6 +40,7 @@ declare global {
 // Installed before any application code. All counters belong to this page.
 function observeApp(): void {
   const trace: AppTrace = {
+    graph: [],
     frames: [],
     states: [],
     scene: null,
@@ -62,6 +65,14 @@ function observeApp(): void {
     switch (event.type) {
       case 'mount':
         trace.readStats = event.readStats;
+        trace.readTarget = event.readTarget;
+        break;
+      case 'graph':
+        if (event.stage === 'loading' || event.stage === 'revoked') {
+          trace.lastHit = null;
+          trace.scene = null;
+        }
+        trace.graph.push(event);
         break;
       case 'frame':
         trace.frames.push(event);
@@ -171,7 +182,7 @@ export const test = base.extend({
     await page.route('https://workbench.test/**', async (route) => {
       const path = new URL(route.request().url()).pathname;
       const mime =
-        path === '/' ? 'text/html' : path.endsWith('.js') ? 'text/javascript' : 'text/css';
+        path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
       if (path === '/assets/precomputed.bin') {
         await route.fulfill({
           contentType: 'application/octet-stream',
@@ -179,7 +190,7 @@ export const test = base.extend({
         });
         return;
       }
-      if (path !== '/' && !/^\/assets\/[\w.-]+\.(js|css)$/.test(path)) {
+      if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {
         await route.fulfill({ status: 404, body: 'Unknown asset' });
         return;
       }

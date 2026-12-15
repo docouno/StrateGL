@@ -12,6 +12,14 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Progressive opening
+
+Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
+
+Choose **Progressive · Flat 100k** or open `/?scene=progressive-100k`. This uses the same edge-free input and 32,000-instance limit as **LOD · Flat 100k**. Workbench supplies its own module Worker using `installLayoutWorker` from `strategl/worker`. Both progressive presets hand the input directly to the engine. A startup failure switches execution to the main thread.
+
+Pan or zoom while the graph opens. The **Assets** tab displays a status message while loading or overviewing and shows the specimen catalog once detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
+
 ## Precomputed overview
 
 Open `/?scene=precomputed&mode=plan` or choose **Precomputed map · Overview only**. Vite builds the 36-object map in Node. The page carries the root descriptor and loads only `/assets/precomputed.bin`. Zoom, switch projection and change the theme with the network panel open. No detail files are served. The performance panel reports loading, readiness or failure.
@@ -42,7 +50,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

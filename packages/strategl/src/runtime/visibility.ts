@@ -288,6 +288,23 @@ export function visibleRank(
   rank: number,
   margin = 0,
 ): boolean {
+  const peak = index.peak;
+  if (peak) {
+    const { centerU, centerV } = camera;
+    return (
+      rank === peak.rank &&
+      intersectsLocal(
+        camera,
+        margin,
+        peak.u - centerU,
+        peak.v - centerV,
+        0,
+        peak.u + peak.spanU - centerU,
+        peak.v + peak.spanV - centerV,
+        peak.heightEnvelope,
+      )
+    );
+  }
   const chunk = index.snapshot.chunks[index.entityChunks[rank]!]!;
   const columns = rank < index.nodeCount ? chunk.nodes : chunk.landmarks;
   return rowVisible(camera, chunk, columns, index.entityRows[rank]!, margin);

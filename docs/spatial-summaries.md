@@ -39,6 +39,16 @@ Supply either a local snapshot or a [precomputed overview](precomputed-maps.md).
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and routed edges throw before replacing the current scene.
 
+## Progressive opening
+
+When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object (when the graph has nodes or landmarks; otherwise `null`) and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak, if any, are the only interaction targets at this stage. When present, the peak already has its final ID, owner, primary fragment and footprint, with detail address `null`.
+
+Both deliveries normally group progressive primary fields (root and child primaries) and near summary blocks into 64 × 64 world-unit render pages. On very large extents, the adaptive `groundTileStep` increases ground and grid tiles beyond 64 × 64 world units to bound the tile count. Far summary blocks batch up to 64 occupied far cells per page (or 1 per page when a region exceeds the Float32 volume extent cap). This reduces setup work, draw calls, and GPU buffer allocations while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Explicitly placed scenes keep their smaller pages.
+
+For progressive graphs, the engine stages the root ground (without guides) and root summary for the active projection eagerly in sliced batches, and for complete deliveries cooperatively pre-stages the visible initial summary frontier (matching the viewport frustum and opening pitch threshold) up to a fixed cap so the first `ready` frame avoids synchronous GPU upload stalls. Offscreen or deeper child ground, guides, alternate-projection summaries and terminal Coarse/Full detail pages build and upload lazily on demand as the camera or LOD selector requests them, while budget pricing evaluates candidate detail costs without allocating GPU buffers. On a successful handoff to `ready`, the peak acquires its detail address and the last displayed root becomes the starting level for a transition toward the current camera's choice. If detail is ready before the first draw, the engine can show that choice immediately. A valid initial graph snapshot also starts with the full hierarchy available.
+
+The engine borrows input records for the lifetime of the graph. Keep them immutable until replacement, revocation or disposal. To change attributes or layout, supply a new graph version through `setGraph`. The in-place attribute edits below apply to explicitly placed scenes.
+
 ## Choosing detail
 
 The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Coarse objects can then acquire Full geometry and decoration together. A single frame can contain all three levels. A proposed replacement that exceeds the limit leaves the previous representation in place.
@@ -71,7 +81,7 @@ The limit counts actual main-view instance rows, including complete intersecting
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 
-When coverage costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. For a precomputed map, an expanded roof can remain visible above the last overview block. When only the expansion is visible, the minimum includes any reserve needed to admit it. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
+When coverage costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. For a precomputed map, an expanded roof can remain visible above the last overview block. When only the expansion is visible, the minimum includes any reserve needed to admit it. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, reinstall the source or increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
 
 ## What the overview preserves
 
@@ -101,11 +111,11 @@ Run `make test-webgl` for the [neighbor comparison](../apps/workbench/webgl/runt
 | Same scene, A1, A2 and B | 2.4 | 54 / 58 | 3 | 0 |
 | Same scene, Coarse | 5 | 74 / 74 | 36 | 0 |
 | Same scene, Full | 11.25 | 218 / 290 | 36 | 0 |
-| Two neighbors, limit 154 | 2 | 88 / 92 | 2 | 0 |
-| One open, no highlights | 4 | 128 / 130 | 65 | 1 |
-| One open, left selection visible | 4 | 132 / 136 | 65 | 1 |
-| Focus on R, left selection hidden | 4 | 136 / 138 | 65 | 1 |
-| Three neighbors, all three levels, limits 494 / 634 | 10 | 472 / 612 | 129 | 2 |
+| Two neighbors, limit 154 | 2 | 92 / 96 | 2 | 0 |
+| One open, no highlights | 4 | 130 / 132 | 65 | 1 |
+| One open, left selection visible | 4 | 134 / 138 | 65 | 1 |
+| Focus on R, left selection hidden | 4 | 138 / 140 | 65 | 1 |
+| Three neighbors, all three levels, limits 494 / 634 | 10 | 474 / 614 | 129 | 2 |
 | 100k, direct rendering | 0.8 | 101,932 / 101,932 | 100,000 | 0 |
 | 100k, limit 32,000 | 0.8 | 2,174 / 2,174 | 1 | 0 |
 
@@ -113,7 +123,7 @@ The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 c
 
 ## Worker probe
 
-Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once using the [public pyramid format](precomputed-maps.md). A single client opens the root, follows B, then A and then B again. Each reply transfers one independent buffer. The original overview remains usable. The receiver builds zero indexes.
+Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once using the [public pyramid format](precomputed-maps.md). A single client opens the root, follows B, then A and then B again. Each reply transfers one independent buffer. The original overview remains usable. The receiver builds zero indexes. The [mounted graph](#progressive-opening) uses the same summary and placement model, delivering the root overview and the complete hierarchy in two deliveries.
 
 | Part | Bytes including index | Records | Index bytes |
 | --- | ---: | ---: | ---: |
@@ -121,4 +131,4 @@ Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixt
 | B with 24 exact objects | 6,236 | 207 | 1,732 |
 | A with A1 and A2 summaries | 3,392 | 125 | 424 |
 
-The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
+The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n21. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.

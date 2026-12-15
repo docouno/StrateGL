@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import type { RenderBackendState } from 'strategl';
+import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
-import { runBenchmark } from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type WorkbenchSession } from './session.js';
+import { openSession, type MapState, type WorkbenchSession } from './session.js';
 import { parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function visibleDrawer({ drawer }: Settings, failed: boolean) {
+  return failed && drawer === 'assets' ? 'closed' : drawer;
 }
 
 function writeLocation(settings: Settings) {
@@ -21,20 +24,41 @@ function writeLocation(settings: Settings) {
   );
 }
 
-export function Workbench() {
+const importBenchmark = () => import('./benchmark.js');
+
+async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const cancelled = new Promise<null>((resolve) => {
+    signal.onabort = () => resolve(null);
+  });
+  try {
+    return await Promise.race([load(), cancelled]);
+  } finally {
+    signal.onabort = null;
+  }
+}
+
+export function Workbench({
+  loadBenchmark = importBenchmark,
+}: {
+  loadBenchmark?: typeof importBenchmark;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
+  const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
-  const [mapReady, setMapReady] = useState(false);
+  const failed = backend === 'failed';
+  const [graph, setGraph] = useState<GraphState | null>(null);
+  const [mapState, setMapState] = useState<MapState>(null);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const [hud] = useState(() => new PerfMonitor());
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
-  const [report, setReport] = useState<{ url: string; summary: string } | null>(null);
+  const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -46,10 +70,11 @@ export function Workbench() {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setMapReady);
+        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapState);
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
+        setBackend('failed');
         setError(errorMessage(failure));
       }
     });
@@ -63,7 +88,7 @@ export function Workbench() {
 
   useEffect(
     () => () => {
-      if (report) {
+      if (report?.url) {
         URL.revokeObjectURL(report.url);
       }
     },
@@ -83,6 +108,11 @@ export function Workbench() {
     },
     [session],
   );
+
+  const returnFocus = useCallback(() => {
+    const target = failed ? controlsButton.current : session?.surface;
+    target?.focus({ preventScroll: true });
+  }, [failed, session]);
 
   useEffect(() => {
     function restoreLocation() {
@@ -109,14 +139,14 @@ export function Workbench() {
       ) {
         return;
       }
-      const drawer = latest.current.drawer;
+      const drawer = visibleDrawer(latest.current, failed);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
       }
       event.preventDefault();
-      change({ drawer: drawer === 'closed' ? 'assets' : 'closed' });
+      change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
       if (drawer !== 'closed') {
-        session?.surface.focus({ preventScroll: true });
+        returnFocus();
       }
     }
     // D can open the drawer while the graph keeps DOM focus. Give the
@@ -135,7 +165,7 @@ export function Workbench() {
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, session]);
+  }, [change, failed, returnFocus, session]);
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -166,52 +196,76 @@ export function Workbench() {
       return;
     }
     const controller = new AbortController();
+    const initial = latest.current;
+    let started = false;
+    let nextReport: typeof report = null;
     measurement.current = controller;
-    hud.setQuiet(true);
     flushSync(() => {
       setRunning(true);
       setReport(null);
     });
     cancel.current?.focus({ preventScroll: true });
     try {
-      const result = await runBenchmark({ ...session, signal: controller.signal });
+      const module = await waitForBenchmark(loadBenchmark, controller.signal);
+      if (!module || controller.signal.aborted) {
+        return;
+      }
+      started = true;
+      hud.setQuiet(true);
+      const result = await module.runBenchmark({ ...session, signal: controller.signal });
       if (measurement.current !== controller) {
         return;
       }
       const url = URL.createObjectURL(
         new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json' }),
       );
-      setReport({
+      nextReport = {
         url,
         summary:
           result.status === 'invalid'
             ? 'Invalid run · ' + result.reasons.join(', ')
             : 'Diagnostic run complete',
-      });
+      };
     } catch (failure) {
-      if (measurement.current === controller) {
-        setError(errorMessage(failure));
+      if (measurement.current === controller && !controller.signal.aborted) {
+        const message = started ? 'Benchmark failed' : 'Could not load benchmark';
+        nextReport = { summary: message + ' · ' + errorMessage(failure) };
       }
     } finally {
       if (measurement.current === controller) {
         measurement.current = null;
         try {
-          session.apply(latest.current, 'restore');
+          if (started) {
+            session.apply(latest.current, 'restore');
+          } else if (latest.current !== initial) {
+            session.apply(latest.current, 'navigate');
+          }
         } catch (failure) {
           setError(errorMessage(failure));
-        } finally {
-          hud.setQuiet(false);
-          flushSync(() => setRunning(false));
-          runButton.current?.focus({ preventScroll: true });
         }
+        if (started) {
+          hud.setQuiet(false);
+        }
+        flushSync(() => {
+          setReport(nextReport);
+          setRunning(false);
+        });
+        const run =
+          session.engine.getStats().state === 'ready' && !runButton.current?.disabled
+            ? runButton.current
+            : null;
+        (run ?? controlsButton.current)?.focus({ preventScroll: true });
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapReady;
-  const drawer = running ? 'closed' : settings.drawer;
+  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const mapLoading =
+    !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+  const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench">
-      <div className="graph-host" ref={host} inert={running} />
+      <div className="graph-host" ref={host} inert={running || failed} />
       <h1 className="brand">
         <span className="brand-symbol" aria-hidden="true">
           ◇
@@ -235,6 +289,8 @@ export function Workbench() {
             {(['assets', 'controls'] as const).map((tab) => (
               <button
                 key={tab}
+                ref={tab === 'controls' ? controlsButton : undefined}
+                disabled={failed && tab === 'assets'}
                 aria-expanded={drawer === tab}
                 onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
               >
@@ -247,29 +303,66 @@ export function Workbench() {
                 aria-label="Close panel"
                 onClick={() => {
                   change({ drawer: 'closed' });
-                  session?.surface.focus({ preventScroll: true });
+                  returnFocus();
                 }}
               >
                 ×
               </button>
             )}
           </nav>
-          {drawer === 'assets' && session && available && (
-            <Assets
-              engine={session.engine}
-              scene={session.scene}
-              surface={session.surface}
-              settings={settings}
-              onChange={change}
-              onFocusEntity={focusEntity}
-            />
-          )}
+          {drawer === 'assets' &&
+            session &&
+            (settings.scene === 'precomputed' ? (
+              available ? (
+                <Assets
+                  engine={session.engine}
+                  scene={null}
+                  surface={session.surface}
+                  settings={settings}
+                  onChange={change}
+                  onFocusEntity={focusEntity}
+                />
+              ) : (
+                <div className="controls-scroll">
+                  <p className="assets-wait">
+                    {mapLoading
+                      ? 'Specimens will appear when the precomputed overview is ready.'
+                      : 'Precomputed overview is unavailable.'}
+                  </p>
+                </div>
+              )
+            ) : session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
+              <Assets
+                engine={session.engine}
+                scene={session.specimenSource}
+                surface={session.surface}
+                settings={settings}
+                onChange={change}
+                onFocusEntity={focusEntity}
+              />
+            ) : (
+              <div className="controls-scroll">
+                <p className="assets-wait">
+                  {(session.isGraph && !graph) ||
+                  graph?.stage === 'overview' ||
+                  graph?.stage === 'loading'
+                    ? 'Specimens will appear when the graph is ready.'
+                    : 'Reopen the graph in Controls to inspect specimens.'}
+                </p>
+              </div>
+            ))}
           {drawer === 'controls' && (
             <div className="controls-scroll">
               <Controls
                 settings={settings}
                 runButton={runButton}
-                ready={backend === 'ready' && available}
+                backend={backend}
+                available={available}
+                mapLoading={mapLoading}
+                isGraph={session?.isGraph ?? false}
+                graph={graph}
+                onRevoke={() => session?.revoke()}
+                onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}
                 onRun={() => {
                   benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
@@ -281,11 +374,11 @@ export function Workbench() {
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} />
-      {error && (
+      <PerfHud monitor={hud} graph={running ? null : graph} />
+      {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
-          <span>{error}</span>
+          <span>{message}</span>
         </div>
       )}
     </main>

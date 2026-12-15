@@ -53,6 +53,45 @@ export function upper(value: number): number {
   return Number.isFinite(value) ? value + Math.abs(value) * ROUNDOFF : value;
 }
 
+export function includesPoint(
+  minU: number,
+  minV: number,
+  maxU: number,
+  maxV: number,
+  uLo: number,
+  uHi: number,
+  vLo: number,
+  vHi: number,
+): boolean {
+  return lower(minU) <= uHi && uLo <= upper(maxU) && lower(minV) <= vHi && vLo <= upper(maxV);
+}
+
+/** Highest possible isometric hit, or -Infinity for a disjoint ray. */
+export function sweptExit(
+  minU: number,
+  minV: number,
+  minZ: number,
+  maxU: number,
+  maxV: number,
+  maxZ: number,
+  uLo: number,
+  uHi: number,
+  vLo: number,
+  vHi: number,
+): number {
+  // Both axes have the same positive slope. Intersect their widened intervals
+  // before division, then clip to the vertical range of the box.
+  const exit = Math.min(
+    upper(maxZ),
+    upper(Math.min(upper(maxU) - uLo, upper(maxV) - vLo) / ISO_HEIGHT),
+  );
+  if (exit < lower(minZ)) {
+    return -Infinity;
+  }
+  const enter = lower(Math.max(lower(minU) - uHi, lower(minV) - vHi) / ISO_HEIGHT);
+  return enter <= exit ? exit : -Infinity;
+}
+
 export function intersects(
   mode: ViewMode,
   pose: { centerU: number; centerV: number; planZoom: number },

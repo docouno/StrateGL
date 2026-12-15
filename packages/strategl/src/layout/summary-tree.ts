@@ -2,28 +2,32 @@ import { check } from '../guards.js';
 import type { Box } from './graph.js';
 import type { Container, Port } from './model.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
+import { drain } from './steps.js';
+import { checkDisjointSteps, checkGridBox } from './summary-grid.js';
 import {
   MAX_PRIMARY_CHILDREN,
   MAX_ROWS,
   SLOT_PITCH,
   overlaps,
-  partition,
+  partitionSteps,
 } from './summary-partition.js';
+import { stableSort } from './summary-sort.js';
 import type { SummaryRegion } from './summary.js';
-import { checkDisjoint, checkGridBox } from './summary-grid.js';
 import { readValidBounds } from './validate-snapshot.js';
 
-interface Source {
+export interface SummarySource {
   readonly fragments: readonly PackedFragment[];
   readonly containers: readonly Container[];
   readonly nodes: readonly { readonly ports?: readonly Port[] }[];
   readonly landmarks: readonly { readonly ports?: readonly Port[] }[];
 }
 
-interface Row extends Box {
+/** Only ports above a rounded envelope need an extra bound during subdivision. */
+export interface SummaryRow extends Box {
   readonly rank: number;
   readonly id: string;
   readonly heightEnvelope: number;
+  readonly maxPortZ?: number;
 }
 
 interface Part {
@@ -59,7 +63,7 @@ function union(children: Part[], culling = false): Bounds {
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
 }
 
-function rowBounds(source: Source, rows: Row[]): Bounds {
+function rowBounds(source: SummarySource, rows: SummaryRow[]): Bounds {
   let minU = Infinity;
   let minV = Infinity;
   let maxU = -Infinity;
@@ -70,10 +74,17 @@ function rowBounds(source: Source, rows: Row[]): Bounds {
     minV = Math.min(minV, row.v);
     maxU = Math.max(maxU, row.u + row.spanU);
     maxV = Math.max(maxV, row.v + row.spanV);
-    maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-    const item = source.nodes[row.rank] ?? source.landmarks[row.rank - source.nodes.length]!;
-    for (const port of item.ports ?? []) {
-      maxHeightZ = Math.max(maxHeightZ, port.z);
+    if (row.maxPortZ !== undefined) {
+      maxHeightZ = Math.max(maxHeightZ, row.maxPortZ);
+    } else {
+      maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
+      const item = source.nodes[row.rank] ?? source.landmarks[row.rank - source.nodes.length];
+      const ports = item?.ports;
+      if (ports) {
+        for (let i = 0; i < ports.length; i++) {
+          maxHeightZ = Math.max(maxHeightZ, ports[i]!.z);
+        }
+      }
     }
   }
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
@@ -92,7 +103,7 @@ function maxExtent(children: Part[], fragments: readonly PackedFragment[]): numb
   return extent;
 }
 
-function checkPrimary(fragment: PackedFragment): void {
+function checkedPrimaryHeight(fragment: PackedFragment): number {
   checkGridBox(fragment);
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
@@ -104,9 +115,7 @@ function checkPrimary(fragment: PackedFragment): void {
       bounds.maxV >= fragment.v + fragment.spanV,
     'Summary bounds exclude the primary fragment',
   );
-  for (const port of fragment.ports ?? []) {
-    check(port.z <= bounds.maxHeightZ, 'Summary bounds exclude a port');
-  }
+  return bounds.maxHeightZ;
 }
 
 function byId(a: string, b: string): number {
@@ -124,27 +133,32 @@ function keepExact(part: Part): void {
   }
 }
 
-function subdivide(source: Source, owner: Part, rows: Row[]): void {
+function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Generator<void> {
   const { fragments } = source;
   const { children, fragmentIndex } = owner;
   const fragment = fragments[fragmentIndex]!;
-  rows.sort((a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
-  if (!children.length && rows.length <= MAX_ROWS) {
-    checkDisjoint(rows);
-    owner.rows = rows.map((row) => row.rank);
-    owner.extent = rows.length ? SLOT_PITCH : 0;
+  const sortedRows = yield* stableSort(rows, (a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
+  if (!children.length && sortedRows.length <= MAX_ROWS) {
+    yield* checkDisjointSteps(sortedRows, []);
+    owner.rows = sortedRows.map((row) => row.rank);
+    owner.extent = sortedRows.length ? SLOT_PITCH : 0;
     return;
   }
   const primary = (part: Part) => fragments[part.fragmentIndex]!;
-  const descendants = children.map(primary);
-  for (const child of descendants) {
+  const descendants: PackedFragment[] = [];
+  for (const part of children) {
+    const child = primary(part);
     checkGridBox(child, fragment);
     check(
       child.bounds.maxHeightZ <= fragment.bounds.maxHeightZ,
       'Summary bounds exclude a descendant',
     );
+    descendants.push(child);
+    if (descendants.length % 2048 === 0) {
+      yield;
+    }
   }
-  checkDisjoint([...rows, ...descendants]);
+  yield* checkDisjointSteps(sortedRows, descendants);
 
   function branch(kind: 'group' | 'direct', items: Part[]): Part {
     const result: Part = {
@@ -166,7 +180,7 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
   }
   const group = (items: Part[]) => branch('group', items);
   const groupChildren = (items: Part[]) =>
-    partition(
+    partitionSteps(
       fragment,
       items,
       MAX_PRIMARY_CHILDREN,
@@ -175,38 +189,60 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
       group,
       keepExact,
     );
-  children.sort((a, b) => {
-    const x = primary(a);
-    const y = primary(b);
-    return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
-  });
-  if (children.length > MAX_PRIMARY_CHILDREN) {
-    if (!rows.length) {
-      owner.children = groupChildren(children).children;
+  const sortedChildren =
+    children.length > 1
+      ? yield* stableSort(children, (a, b) => {
+          const x = primary(a);
+          const y = primary(b);
+          return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
+        })
+      : children;
+  if (sortedChildren !== children) {
+    owner.children = sortedChildren;
+  }
+  if (sortedChildren.length > MAX_PRIMARY_CHILDREN) {
+    if (!sortedRows.length) {
+      owner.children = (yield* groupChildren(sortedChildren)).children;
     } else {
       // Preserve the shelf and the space to either side of the direct leaf.
       // Its first occupied row and leftmost item have a one-unit inset.
-      const top = rows[0]!.v - 1;
-      const left = rows.reduce((u, row) => Math.min(u, row.u - 1), Infinity);
+      const top = sortedRows[0]!.v - 1;
+      let left = Infinity;
+      for (let i = 0; i < sortedRows.length; i++) {
+        left = Math.min(left, sortedRows[i]!.u - 1);
+        if ((i + 1) % 4096 === 0) {
+          yield;
+        }
+      }
       const sides: Part[][] = [[], [], [], []];
-      for (const child of children) {
+      let scanned = 0;
+      for (const child of sortedChildren) {
         const { u, v } = primary(child);
         sides[v < top ? 0 : v > top ? 3 : u < left ? 1 : 2]!.push(child);
+        if (++scanned % 4096 === 0) {
+          yield;
+        }
       }
-      owner.children = sides.filter((side) => side.length).map(groupChildren);
+      const grouped: Part[] = [];
+      for (const side of sides) {
+        if (side.length) {
+          grouped.push(yield* groupChildren(side));
+        }
+      }
+      owner.children = grouped;
     }
   }
-  if (rows.length) {
-    const direct = partition(
+  if (sortedRows.length) {
+    const direct = yield* partitionSteps(
       fragment,
-      rows,
+      sortedRows,
       MAX_ROWS,
       (row) => row,
       (items): Part => ({
         kind: 'direct',
         fragmentIndex,
         children: [],
-        rows: items.map((item) => item.rank),
+        rows: items.map((row) => row.rank),
         level: 0,
         tileU: 0,
         tileV: 0,
@@ -217,7 +253,7 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
       (items) => branch('direct', items),
       keepExact,
     );
-    if (children.length) {
+    if (sortedChildren.length) {
       owner.children.push(direct);
       // A hand-placed scene can surround an unrelated primary with direct rows.
       for (const a of owner.children) {
@@ -232,17 +268,31 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
   owner.extent = maxExtent(owner.children, fragments);
 }
 
-interface SummaryTree {
+interface SummaryTreeParts {
   order: (Omit<Part, 'children'> & { children: number[]; parent: number })[];
-  regionByFragment: Int32Array;
-  regionByRank: Int32Array;
+  regionByFragment: Int32Array<ArrayBuffer>;
+  regionByRank: Int32Array<ArrayBuffer>;
 }
 
-export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
+export function* buildSummaryTreeSteps(
+  source: SummarySource,
+  direct: SummaryRow[][],
+): Generator<void, SummaryTreeParts> {
   const { fragments } = source;
   const byId = new Map<string, Part>();
-  const parts: Part[] = fragments.map((fragment, fragmentIndex) => {
-    checkPrimary(fragment);
+  const parts: Part[] = [];
+  let scanned = 0;
+  for (const [fragmentIndex, fragment] of fragments.entries()) {
+    if (++scanned % 1024 === 0) {
+      yield;
+    }
+    const maxHeightZ = checkedPrimaryHeight(fragment);
+    for (const port of fragment.ports ?? []) {
+      if (++scanned % 1024 === 0) {
+        yield;
+      }
+      check(port.z <= maxHeightZ, 'Summary bounds exclude a port');
+    }
     const part: Part = {
       kind: 'primary',
       fragmentIndex,
@@ -266,10 +316,13 @@ export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
       part.bounds = { ...bounds, minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
     }
     byId.set(fragment.logicalContainerId, part);
-    return part;
-  });
+    parts.push(part);
+  }
   let root: Part | undefined;
-  for (const { id, parentId } of source.containers) {
+  for (const [index, { id, parentId }] of source.containers.entries()) {
+    if (index && index % 2048 === 0) {
+      yield;
+    }
     const part = byId.get(id)!;
     check(
       fragments[part.fragmentIndex]!.spatialHostId === (parentId ?? id),
@@ -283,16 +336,28 @@ export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
     }
   }
   check(root !== undefined, 'Missing summary root');
+  let visited = 0;
   for (const owner of parts) {
-    subdivide(source, owner, direct[owner.fragmentIndex]!);
+    const rows = direct[owner.fragmentIndex] ?? [];
+    visited += 1 + owner.children.length + rows.length;
+    if (visited >= 1024) {
+      visited = 0;
+      yield;
+    }
+    yield* subdivide(source, owner, rows);
   }
-  const order: SummaryTree['order'] = [];
+  const order: SummaryTreeParts['order'] = [];
   const regionByFragment = new Int32Array(fragments.length);
   const regionByRank = new Int32Array(source.nodes.length + source.landmarks.length);
   let primaryCount = 0;
   const pending = [{ part: root, parent: -1 }];
   while (pending.length) {
     const { part, parent } = pending.pop()!;
+    visited += 1 + part.rows.length + part.children.length;
+    if (visited >= 2048) {
+      visited = 0;
+      yield;
+    }
     const index = order.length;
     order.push({ ...part, children: [], parent });
     if (parent >= 0) {
@@ -311,4 +376,8 @@ export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
   }
   check(primaryCount === fragments.length, 'Invalid summary hierarchy');
   return { order, regionByFragment, regionByRank };
+}
+
+export function buildSummaryTree(source: SummarySource, direct: SummaryRow[][]): SummaryTreeParts {
+  return drain(buildSummaryTreeSteps(source, direct));
 }

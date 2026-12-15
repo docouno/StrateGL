@@ -7,7 +7,11 @@ import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import type { RegionView } from '../src/runtime/region-view.js';
-import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
+import {
+  prepareScene,
+  type ExplicitSceneBinding,
+  type PyramidBinding,
+} from '../src/runtime/scene.js';
 import type { Selection } from '../src/runtime/selector.js';
 import { summaryTemplates } from '../src/runtime/summary-pages.js';
 import type { ViewportCamera } from '../src/viewport/camera.js';
@@ -58,7 +62,7 @@ export function drawProbe(snapshot: SceneSnapshot) {
 
 // Decode only pages actually admitted to the main view. The flat fixture uses
 // unit footprints, with larger far supports covering multiple placements.
-export function drawPrepared<T extends SceneBinding>(binding: T) {
+export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(binding: T) {
   const { snapshot, world } = binding;
   const index =
     binding.storage === 'pyramid'
@@ -181,7 +185,7 @@ export function drawPrepared<T extends SceneBinding>(binding: T) {
     const owners = new Set<string>();
     const { ground, summary } = binding.lod!;
     for (const [part, fields] of ground.entries()) {
-      for (const { id } of fields) {
+      for (const { id } of fields ?? []) {
         if (!submitted.has(id)) {
           continue;
         }

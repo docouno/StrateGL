@@ -3,12 +3,18 @@ import type {
   HighlightTarget,
   InteractionTarget,
 } from '../interaction/controller.js';
-import { idAtSlot, targetFor, type TargetIndex } from '../interaction/target-index.js';
+import {
+  idAtSlot,
+  targetFor,
+  type TargetIndex,
+  type TargetSnapshot,
+} from '../interaction/target-index.js';
 import type { RowAddress } from '../layout/handle.js';
-import { isPyramidView, type SceneData } from './pyramid-view.js';
+import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
+import { resolveAssemblyOutline } from '../world/compile.js';
 import type {
   AssemblyDetail,
   AssemblySilhouette,
@@ -17,11 +23,19 @@ import type {
   WorldFieldStyle,
 } from '../world/types.js';
 import { appendFragmentPerimeter } from './ground.js';
-import { addPolyline, appendObjectDecor, footprintPath, type DebugFlags } from './lines.js';
+import {
+  addPolyline,
+  appendObjectDecor,
+  footprintPath,
+  gridDebugRows,
+  type DebugFlags,
+} from './lines.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
+// Grid footprints have positive, integer sides.
+const PLAN_EDGES = 4;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
 
 type Layer = (typeof LAYERS)[number];
@@ -46,6 +60,7 @@ interface GroundPiece {
 interface Page {
   readonly id: ResourceId;
   readonly chunk: number;
+  readonly origin: ArrayLike<number>;
   readonly slots: Map<number, ArrayLike<number>>;
   readonly siblings: Map<string, Page>;
   readonly group: string;
@@ -62,9 +77,11 @@ interface Piece {
 
 interface Entry {
   target: HighlightTarget;
+  patchRevision: number;
   readonly contours: Piece[];
   ground?: Map<GroundContour, ResourceId>;
   readonly decorations: Piece[];
+  debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
 
@@ -78,7 +95,7 @@ interface IsoShape {
 export interface RuntimeHighlights {
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
-  patch(id: string): void;
+  patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
   append(
     chunk: number,
@@ -95,6 +112,7 @@ export interface RuntimeHighlights {
     layer: LodLayer,
     out: ResourceId[],
     offset: number,
+    remaining?: number,
   ): number;
   dispose(): void;
 }
@@ -124,7 +142,7 @@ function dominantRole(target: HighlightTarget): HighlightRole {
 
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
-  snapshot: SceneData,
+  snapshot: TargetSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
@@ -132,12 +150,17 @@ export function createHighlights(
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
+  let revision = 0;
+  let debugRevision = 0;
+  let disposed = false;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
+  const liveEntry = (id: string, entry: Entry, target: HighlightTarget): boolean =>
+    !disposed && entries.get(id) === entry && entry.target === target;
   // Hidden selections need no GPU resources until they first enter a view.
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
-  const chunkPages = snapshot.chunks.map(() => new Map<string, Map<string, Page>>());
+  const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
@@ -154,13 +177,14 @@ export function createHighlights(
 
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
     if (!piece.segments) {
-      piece.segments = [];
+      const segments: number[] = [];
       appendFragmentPerimeter(
-        piece.segments,
+        segments,
         direct!.origin,
         direct!.chunks[piece.chunk]!,
         direct!.fragments[fragmentIndex]!,
       );
+      piece.segments = segments;
     }
     return piece.segments;
   }
@@ -172,8 +196,13 @@ export function createHighlights(
     variant: Variant,
     layer: Layer,
     segments: ArrayLike<number>,
+    origin: ArrayLike<number>,
   ): Piece {
-    const groups = chunkPages[chunk]!;
+    let groups = chunkPages.get(chunk);
+    if (!groups) {
+      groups = new Map();
+      chunkPages.set(chunk, groups);
+    }
     const group = variant + layer;
     let siblings = groups.get(group);
     if (!siblings) {
@@ -188,6 +217,7 @@ export function createHighlights(
       page = {
         id: namespace + nextPageId++,
         chunk,
+        origin,
         key,
         group,
         layer,
@@ -211,25 +241,53 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function flush(): void {
+  function removeShape(entry: Entry, detail: AssemblyDetail): void {
+    const shape = entry.isoShapes.get(detail);
+    if (shape) {
+      const { piece } = shape;
+      piece.page.slots.delete(piece.row);
+      dirty.add(piece.page);
+      entry.contours.splice(entry.contours.indexOf(piece), 1);
+      entry.isoShapes.delete(detail);
+    }
+  }
+
+  function flush(fromDispose = false): void {
+    if (disposed && !fromDispose) {
+      dirty.clear();
+      return;
+    }
     for (const page of dirty) {
+      if (disposed && !fromDispose) {
+        break;
+      }
       if (page.slots.size === 0) {
         if (page.revision > 0) {
           backend.setChunk(page.id, null);
+          if (disposed && !fromDispose) {
+            break;
+          }
         }
         page.siblings.delete(page.key);
         if (page.siblings.size === 0) {
-          chunkPages[page.chunk]!.delete(page.group);
+          const groups = chunkPages.get(page.chunk)!;
+          groups.delete(page.group);
+          if (!groups.size) {
+            chunkPages.delete(page.chunk);
+          }
         }
         continue;
       }
       if (page.revision === 0) {
-        const source = snapshot.chunks[page.chunk]!;
         backend.setChunk(page.id, {
-          originU: source.origin[0]!,
-          originV: source.origin[1]!,
+          originU: page.origin[0]!,
+          originV: page.origin[1]!,
           geometryRevision: 0,
         });
+        if (disposed && !fromDispose) {
+          backend.setChunk(page.id, null);
+          break;
+        }
       }
       let length = 0;
       for (const slot of page.slots.values()) {
@@ -248,13 +306,16 @@ export function createHighlights(
         dynamic: true,
         polylines: [{ ...stroke(field, page.layer), segments }],
       });
+      if (disposed && !fromDispose) {
+        break;
+      }
     }
     dirty.clear();
   }
 
   type HighlightObject = Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>;
 
-  function localRow(target: HighlightObject): RowAddress {
+  function localRow(target: HighlightObject): RowAddress | null {
     if (target.storage === 'snapshot') {
       return target.address;
     }
@@ -266,27 +327,35 @@ export function createHighlights(
   }
 
   function placement(target: HighlightObject) {
-    const { chunk, kind, row } = localRow(target);
-    const owner = snapshot.chunks[chunk]!;
-    const columns = owner[kind];
-    const entity = snapshot[kind][columns.entityIndex[row]!]!;
-    const footprint = [columns.spanU[row]!, columns.spanV[row]!] as const;
-    const heightEnvelope = columns.heightEnvelope[row]!;
+    // A promoted object has its own local overlay page, anchored at its
+    // physical corner. It never needs a row or a chunk from the final scene.
+    const { bounds } = target;
+    const address = localRow(target);
+    const kind = target.kind === 'node' ? 'nodes' : 'landmarks';
+    const owner = address ? snapshot.chunks[address.chunk]! : null;
+    const columns = owner?.[kind];
+    const row = address?.row ?? 0;
+    const entity = snapshot[kind][columns ? columns.entityIndex[row]! : 0]!;
+    const footprint = columns
+      ? ([columns.spanU[row]!, columns.spanV[row]!] as const)
+      : ([bounds.maxU - bounds.minU, bounds.maxV - bounds.minV] as const);
+    const heightEnvelope = columns ? columns.heightEnvelope[row]! : bounds.maxHeightZ;
     const source: AssemblySource =
       target.kind === 'node'
         ? { type: 'node', footprint, heightEnvelope }
         : { type: 'landmark', kind: target.landmarkKind, footprint, heightEnvelope };
     return {
-      chunk,
-      kind,
-      row,
       source,
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
-      u: columns.u[row]!,
-      v: columns.v[row]!,
-      z: columns.baseZ[row]!,
+      chunk: address?.chunk ?? -1,
+      anchor: owner?.origin ?? [bounds.minU, bounds.minV],
+      kind,
+      row,
+      u: columns?.u[row] ?? 0,
+      v: columns?.v[row] ?? 0,
+      z: columns?.baseZ[row] ?? 0,
     };
   }
 
@@ -308,22 +377,58 @@ export function createHighlights(
     return segments;
   }
 
-  function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
+  function resolveIso(object: ReturnType<typeof placement>, detail: AssemblyDetail) {
+    return resolveAssemblyOutline(world, {
+      source: object.source,
+      attributes: object.attributes,
+      view: { mode: 'isometric' },
+      detail,
+    });
+  }
+
+  function updateObject(
+    entry: Entry,
+    target: Exclude<HighlightTarget, { kind: 'container' }>,
+    requested?: 'plan' | AssemblyDetail,
+  ): void {
+    const before = revision;
+    if (disposed) {
+      return;
+    }
     const object = placement(target);
-    const { chunk, kind, row } = object;
+    // Direct contours have no lazy retry when an unrelated target changes.
+    if (
+      !liveEntry(target.id, entry, target) ||
+      (lod ? revision !== before : entry.patchRevision > before)
+    ) {
+      return;
+    }
+    const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
     const role = dominantRole(target);
+    if (!entry.contours.length) {
+      const segments: number[] = [];
+      addPolyline(
+        segments,
+        footprintPath(u, v, 0, footprint[0], footprint[1]),
+        true,
+        role === 'focused' ? 'plan' : undefined,
+      );
+      entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
+    }
     for (const detail of ['full', 'coarse'] as const) {
-      if (pyramid && detail === 'full') {
+      if (disposed) {
+        return;
+      }
+      if ((pyramid && detail === 'full') || (requested && requested !== detail)) {
         continue;
       }
-      const { stage, scale, silhouette } = world.resolve({
-        source: object.source,
-        attributes: object.attributes,
-        view: { mode: 'isometric' },
-        detail,
-      });
-      const height = scale[2];
-      const flat = silhouette.type === 'rectangle';
+      const { stage, height, flat, silhouette } = resolveIso(object, detail);
+      if (
+        !liveEntry(target.id, entry, target) ||
+        (lod ? revision !== before : entry.patchRevision > before)
+      ) {
+        return;
+      }
       const previous = entry.isoShapes.get(detail);
       if (previous?.stage === stage && previous.height === height && previous.flat === flat) {
         continue;
@@ -335,29 +440,69 @@ export function createHighlights(
         piece.page.slots.set(piece.row, segments);
         dirty.add(piece.page);
       } else {
-        piece = write(chunk, kind, row, detail, role, segments);
+        piece = write(chunk, kind, row, detail, role, segments, origin);
         entry.contours.push(piece);
       }
       entry.isoShapes.set(detail, { stage, height, flat, piece });
     }
   }
 
-  function updateDebug(entry: Entry): void {
-    remove(entry.decorations);
-    const target = entry.target;
-    if (target.kind === 'container' || !(debug.footprint || debug.ports || debug.origin)) {
+  function hasDebugMode(entry: Entry, mode: ViewMode): boolean {
+    for (const { page } of entry.decorations) {
+      if (page.variant === mode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function writeDebug(entry: Entry, mode: ViewMode): void {
+    if (disposed) {
       return;
     }
+    const target = entry.target;
+    if (target.kind === 'container' || hasDebugMode(entry, mode)) {
+      return;
+    }
+    const activeDebug = debug;
+    const beforeDebug = debugRevision;
     const object = placement(target);
-    const { chunk, kind, row } = object;
-    for (const mode of ['plan', 'isometric'] as const) {
-      const segments = { outline: [] as number[], contact: [] as number[] };
-      appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
-      if (segments.outline.length > 0) {
-        entry.decorations.push(write(chunk, kind, row, mode, 'debugOutline', segments.outline));
-      }
-      if (segments.contact.length > 0) {
-        entry.decorations.push(write(chunk, kind, row, mode, 'debugContact', segments.contact));
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
+      return;
+    }
+    const { chunk, kind, row, anchor: origin } = object;
+    const segments = { outline: [] as number[], contact: [] as number[] };
+    appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, activeDebug);
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
+      return;
+    }
+    if (segments.outline.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
+      );
+    }
+    if (segments.contact.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugContact', segments.contact, origin),
+      );
+    }
+  }
+
+  function prepareDebug(entry: Entry): void {
+    if (!lod && (debug.footprint || debug.ports || debug.origin)) {
+      const { target } = entry;
+      const beforeDebug = debugRevision;
+      writeDebug(entry, 'plan');
+      if (debugRevision === beforeDebug && liveEntry(target.id, entry, target)) {
+        writeDebug(entry, 'isometric');
       }
     }
   }
@@ -375,7 +520,10 @@ export function createHighlights(
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
     if (entry && dominantRole(entry.target) === dominantRole(target)) {
-      entry.target = target;
+      // Keep an in-progress direct build live when only a secondary role changes.
+      if (lod) {
+        entry.target = target;
+      }
       return entry;
     }
     if (entry) {
@@ -384,46 +532,77 @@ export function createHighlights(
       releaseGround(entry);
       entry.target = target;
     } else {
-      entry = { target, contours: [], decorations: [], isoShapes: new Map() };
+      entry = {
+        target,
+        patchRevision: 0,
+        contours: [],
+        decorations: [],
+        debugRows: undefined,
+        isoShapes: new Map(),
+      };
       entries.set(target.id, entry);
       forgetEstimate(target.id);
-      updateDebug(entry);
+    }
+    return entry;
+  }
+
+  function build(entry: Entry, target: HighlightTarget): void {
+    prepareDebug(entry);
+    if (!liveEntry(target.id, entry, target)) {
+      return;
     }
     const role = dominantRole(target);
     if (target.kind === 'container') {
       if (target.storage !== 'snapshot' || !fragmentRows) {
-        return entry;
+        return;
       }
       for (const fragmentIndex of target.fragmentIndices) {
         for (const piece of fragmentRows[fragmentIndex]!) {
           const segments = perimeter(piece, fragmentIndex);
+          const origin = snapshot.chunks[piece.chunk]!.origin;
+          if (!liveEntry(target.id, entry, target)) {
+            return;
+          }
           if (segments.length > 0) {
             entry.contours.push(
-              write(piece.chunk, 'ground', piece.row, 'container', role, segments),
+              write(piece.chunk, 'ground', piece.row, 'container', role, segments, origin),
             );
           }
         }
       }
     } else {
-      const { chunk, kind, row, u, v, footprint } = placement(target);
-      const segments: number[] = [];
-      addPolyline(
-        segments,
-        footprintPath(u, v, 0, footprint[0], footprint[1]),
-        true,
-        role === 'focused' ? 'plan' : undefined,
-      );
-      entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
-      updateIso(entry, target);
+      updateObject(entry, target);
     }
-    return entry;
   }
 
-  function register(target: HighlightTarget): void {
-    targets?.set(target.id, target);
-    if (!targets || entries.has(target.id)) {
-      upsert(target);
+  function apply(changes: readonly (HighlightTarget | string)[]): void {
+    revision++;
+    // Register the whole batch before a geometry getter can change the selection.
+    for (const change of changes) {
+      if (disposed) {
+        return;
+      }
+      if (typeof change === 'string') {
+        drop(change);
+      } else {
+        targets?.set(change.id, change);
+        if (!lod || entries.has(change.id)) {
+          upsert(change);
+        }
+      }
     }
+    if (!lod) {
+      for (const target of changes) {
+        if (typeof target === 'string') {
+          continue;
+        }
+        const entry = entries.get(target.id);
+        if (entry && !entry.contours.length && liveEntry(target.id, entry, target)) {
+          build(entry, target);
+        }
+      }
+    }
+    flush();
   }
 
   function forgetEstimate(id: string): void {
@@ -443,15 +622,67 @@ export function createHighlights(
     }
   }
 
-  function appendTarget(
+  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+    if (disposed) {
+      return 0;
+    }
+    if (detail === 'plan') {
+      return PLAN_EDGES;
+    }
+    const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
+    if (piece) {
+      return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
+    }
+    const costs = estimates[detail];
+    let count = costs.get(id);
+    if (count === undefined) {
+      const target = targets?.get(id) ?? (index && targetFor(index, id));
+      if (!target || target.kind === 'container') {
+        throw new Error('Expected an object highlight');
+      }
+      const before = revision;
+      const object = placement(target);
+      if (disposed || revision !== before) {
+        return 0;
+      }
+      const { silhouette } = resolveIso(object, detail);
+      count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
+      if (!disposed && revision === before) {
+        costs.set(id, count);
+      }
+    }
+    return count;
+  }
+
+  function visitTarget(
     target: HighlightTarget,
     view: LodView,
     mode: ViewMode,
     visibleGround: VisibleGround,
     layer: LodLayer,
-    out: ResourceId[],
+    out: ResourceId[] | undefined,
     offset: number,
+    remaining: number,
   ): number {
+    if (disposed) {
+      return offset;
+    }
+    if (!out) {
+      if (target.kind === 'container') {
+        return offset;
+      }
+      const entry = entries.get(target.id);
+      if (entry?.debugRows !== undefined) {
+        return offset + entry.debugRows;
+      }
+      const activeDebug = debug;
+      const beforeDebug = debugRevision;
+      const rows = gridDebugRows(placement(target), field.contact.radiusWorld, activeDebug);
+      if (entry && liveEntry(target.id, entry, target) && debugRevision === beforeDebug) {
+        entry.debugRows = rows;
+      }
+      return offset + rows;
+    }
     if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
       return offset;
     }
@@ -464,8 +695,20 @@ export function createHighlights(
       // no object rows. Retain the contour by the resident page identity.
       const fragment =
         target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
+      const visible = visibleGround(fragment);
+      if (!liveEntry(target.id, entry, target)) {
+        return offset;
+      }
+      if (layer === 'hover') {
+        for (const { perimeter } of visible) {
+          remaining -= (perimeter?.length ?? 0) / SEGMENT_STRIDE;
+          if (remaining < 0) {
+            return offset;
+          }
+        }
+      }
       const pages = (entry.ground ??= new Map<GroundContour, ResourceId>());
-      for (const piece of visibleGround(fragment)) {
+      for (const piece of visible) {
         const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
@@ -474,10 +717,18 @@ export function createHighlights(
         if (id === undefined) {
           id = namespace + nextPageId++;
           backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(id, null);
+            return offset;
+          }
           backend.setOverlay(id, {
             revision: 1,
             polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
           });
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(id, null);
+            return offset;
+          }
           pages.set(piece, id);
         }
         out[offset++] = id;
@@ -485,16 +736,40 @@ export function createHighlights(
       return offset;
     }
     let variant: Variant = mode;
-    if (layer !== 'debug' && mode === 'isometric') {
-      if (target.storage === 'pyramid') {
+    if (layer === 'debug') {
+      if (entry.debugRows === 0) {
+        return offset;
+      }
+      writeDebug(entry, mode);
+    } else {
+      if (mode === 'plan') {
+        variant = 'plan';
+      } else if (target.storage === 'pyramid') {
         variant = view.detailAt(pyramid!.ranks.get(target.id)!)!;
-      } else {
+      } else if (target.address) {
         const { chunk, kind, row } = target.address;
         const rank =
           snapshot.chunks[chunk]![kind].entityIndex[row]! +
           (kind === 'landmarks' ? snapshot.nodes.length : 0);
         variant = view.detailAt(rank)!;
+      } else {
+        variant = 'coarse';
       }
+      const costBefore = revision;
+      if (
+        layer === 'hover' &&
+        (contourCost(target.id, variant) > remaining ||
+          revision !== costBefore ||
+          !liveEntry(target.id, entry, target))
+      ) {
+        return offset;
+      }
+      if (!entry.contours.length || (variant !== 'plan' && !entry.isoShapes.has(variant))) {
+        updateObject(entry, target, variant);
+      }
+    }
+    if (!liveEntry(target.id, entry, target)) {
+      return offset;
     }
     for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
       if (page.variant === variant) {
@@ -504,47 +779,137 @@ export function createHighlights(
     return offset;
   }
 
+  function visitLod(
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    layer: LodLayer,
+    out: ResourceId[] | undefined,
+    offset: number,
+    remaining = Infinity,
+  ): number {
+    if (!targets?.size) {
+      return offset;
+    }
+    // Iterate the smaller set. A collapsed region can hide a large selection.
+    const before = revision;
+    const beforeDebug = debugRevision;
+    const { slots } = view.targets;
+    if (slots.length < targets.size) {
+      for (let i = 0; i < slots.length; i++) {
+        const target = targets.get(idAtSlot(snapshot, slots[i]!));
+        if (target) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
+            break;
+          }
+        }
+      }
+    } else {
+      for (const target of targets.values()) {
+        if (view.targets.visible(target.id)) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
+            break;
+          }
+        }
+      }
+    }
+    return offset;
+  }
+
   return {
     sync(incoming: readonly HighlightTarget[]): void {
+      if (disposed) {
+        return;
+      }
       const next = new Set(incoming.map((target) => target.id));
       for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
           drop(id);
         }
       }
-      for (const target of incoming) {
-        register(target);
-      }
-      flush();
+      apply(incoming);
     },
-    apply(changes: readonly (HighlightTarget | string)[]): void {
-      for (const change of changes) {
-        if (typeof change === 'string') {
-          drop(change);
-        } else {
-          register(change);
-        }
+    apply,
+    patch(id, displayed): void {
+      if (disposed) {
+        return;
       }
-      flush();
-    },
-    patch(id) {
+      revision++;
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
-        updateIso(entry, entry.target);
+        entry.patchRevision = revision;
+        if (!lod) {
+          const target = entry.target;
+          const before = revision;
+          if (!entry.contours.length) {
+            prepareDebug(entry);
+          }
+          if (liveEntry(id, entry, target) && entry.patchRevision === before) {
+            updateObject(entry, target);
+          }
+        } else {
+          const keep =
+            displayed && dominantRole(entry.target) !== 'hovered' && entry.isoShapes.has(displayed)
+              ? displayed
+              : undefined;
+          for (const detail of entry.isoShapes.keys()) {
+            if (detail !== keep) {
+              removeShape(entry, detail);
+            }
+          }
+          if (keep) {
+            const target = entry.target;
+            const before = revision;
+            updateObject(entry, target, keep);
+            if (
+              !disposed &&
+              entries.get(id) === entry &&
+              entry.patchRevision === before &&
+              (entry.target !== target || revision !== before)
+            ) {
+              removeShape(entry, keep);
+            }
+          }
+        }
         flush();
       }
     },
     setDebug(flags: DebugFlags): void {
+      if (disposed) {
+        return;
+      }
       debug = flags;
+      const current = ++debugRevision;
       for (const entry of entries.values()) {
-        updateDebug(entry);
+        if (disposed || debugRevision !== current) {
+          return;
+        }
+        if (entries.get(entry.target.id) !== entry) {
+          continue;
+        }
+        remove(entry.decorations);
+        entry.debugRows = undefined;
+        prepareDebug(entry);
       }
       flush();
     },
     append(chunk, mode, detail, out, offset) {
-      const groups = chunkPages[chunk]!;
-      if (groups.size === 0) {
+      if (disposed) {
+        return offset;
+      }
+      const groups = chunkPages.get(chunk);
+      if (!groups) {
         return offset;
       }
       const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
@@ -562,72 +927,55 @@ export function createHighlights(
       return offset;
     },
     objectCost(id, detail, mode, index) {
-      // The pack's outline is opaque. Focus only adds dashes, never segments.
-      if (mode === 'plan') {
-        // Grid footprints have positive, integer sides.
-        return 4;
-      }
-      const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
-      if (piece) {
-        return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
-      }
-      const costs = estimates[detail];
-      let count = costs.get(id);
-      if (count === undefined) {
-        // The target may be a pending focus return or a selection in a
-        // deferred branch. Resolve its contour without touching the backend.
-        const target = targets?.get(id) ?? targetFor(index, id)!;
-        if (target.kind === 'container') {
-          throw new Error('Expected an object highlight');
-        }
-        const object = placement(target);
-        const { silhouette } = world.resolve({
-          source: object.source,
-          attributes: object.attributes,
-          view: { mode: 'isometric' },
-          detail,
-        });
-        count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-        costs.set(id, count);
-      }
-      return count;
+      return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
-    appendLod(view, mode, visibleGround, layer, out, offset) {
-      if (
-        !targets?.size ||
-        (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
-      ) {
-        return offset;
-      }
-      // Iterate the smaller set. A collapsed region can hide a large selection.
-      const { slots } = view.targets;
-      if (slots.length < targets.size) {
-        for (let i = 0; i < slots.length; i++) {
-          const target = targets.get(idAtSlot(snapshot, slots[i]!));
-          if (target) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+    appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
+      const start = offset;
+      const before = revision;
+      const beforeDebug = debugRevision;
+      if (!disposed && remaining > 0) {
+        const fits =
+          layer !== 'debug' ||
+          ((debug.ports || debug.footprint || debug.origin) &&
+            visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
+        if (
+          fits &&
+          !disposed &&
+          before === revision &&
+          (layer !== 'debug' || beforeDebug === debugRevision)
+        ) {
+          offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            !disposed &&
+            revision === before &&
+            (layer !== 'debug' || debugRevision === beforeDebug) &&
+            dirty.size
+          ) {
+            flush();
           }
         }
-      } else {
-        for (const target of targets.values()) {
-          if (view.targets.visible(target.id)) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-          }
-        }
       }
-      if (dirty.size) {
-        flush();
+      // A later getter can also release pages already appended for earlier targets.
+      if (disposed || before !== revision || (layer === 'debug' && beforeDebug !== debugRevision)) {
+        if (out.length > start) {
+          out.length = start;
+        }
+        return start;
       }
       return offset;
     },
     dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
       for (const id of entries.keys()) {
         drop(id);
       }
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush();
+      flush(true);
     },
   };
 }

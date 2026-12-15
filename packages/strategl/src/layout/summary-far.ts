@@ -3,6 +3,15 @@ import { SPATIAL_NODE_SIZE as FANOUT } from './packed-tree.js';
 import type { PackedFragment } from './snapshot.js';
 import type { CellEdit, GridMember, SummaryCell, SummaryItem } from './summary-grid.js';
 
+export type ItemPeakComparator = (candidate: SummaryItem, current: SummaryItem) => boolean;
+
+export function defaultBetterItem(candidate: SummaryItem, current: SummaryItem): boolean {
+  return (
+    candidate.height > current.height ||
+    (candidate.height === current.height && candidate.id < current.id)
+  );
+}
+
 /** A vote follows the center; geometry and fallback height follow every intersection. */
 class Totals {
   count = 0;
@@ -58,13 +67,13 @@ class Aggregate {
   winner: SummaryItem | null = null;
   maxHeight = 0;
 
-  private promote(item: SummaryItem): boolean {
+  private promote(item: SummaryItem, better: ItemPeakComparator): boolean {
     const { winner } = this;
     if (!winner) {
       this.winner = item;
       return true;
     }
-    if (item.height > winner.height || (item.height === winner.height && item.id < winner.id)) {
+    if (better(item, winner)) {
       this.winner = item;
       this.rest.copyFrom(this.all);
       return true;
@@ -72,31 +81,36 @@ class Aggregate {
     return false;
   }
 
-  add(item: SummaryItem, cell: Box): void {
+  add(item: SummaryItem, cell: Box, better: ItemPeakComparator): void {
     const x = item.u - cell.u + item.spanU / 2;
     const y = item.v - cell.v + item.spanV / 2;
     const center = x >= 0 && x < cell.spanU && y >= 0 && y < cell.spanV;
     if (center) {
       this.maxHeight = Math.max(this.maxHeight, item.height);
     }
-    if (!this.promote(item)) {
+    if (!this.promote(item, better)) {
       this.rest.add(item, center);
     }
     this.all.add(item, center);
   }
 
-  merge(child: Aggregate): void {
-    this.rest.merge(this.promote(child.winner!) ? child.rest : child.all);
+  merge(child: Aggregate, better: ItemPeakComparator): void {
+    this.rest.merge(this.promote(child.winner!, better) ? child.rest : child.all);
     this.all.merge(child.all);
     this.maxHeight = Math.max(this.maxHeight, child.maxHeight);
   }
 }
 
-function cut(
+export function cutFarRuns(
   fragment: PackedFragment,
   cell: Box,
-  area: Totals,
-  peak: SummaryItem | null,
+  area: {
+    readonly minU: number;
+    readonly minV: number;
+    readonly maxU: number;
+    readonly maxV: number;
+  },
+  peak: Box | null,
 ): Float64Array<ArrayBuffer> {
   const x = Math.max(cell.u, area.minU);
   const y = Math.max(cell.v, area.minV);
@@ -127,7 +141,7 @@ function cut(
   return new Float64Array(runs);
 }
 
-interface Bucket extends Box {
+export interface FarBucket extends Box {
   occupiedArea: number;
   maxHeightZ: number;
   members: GridMember[];
@@ -136,13 +150,14 @@ interface Bucket extends Box {
 
 function measured(
   fragment: PackedFragment,
-  bucket: Bucket,
+  bucket: FarBucket,
   aggregate: Aggregate,
   peak: SummaryItem,
 ): SummaryCell {
   const { u, v, spanU, spanV, maxHeightZ, occupiedArea } = bucket;
   const { count, heightSum } = aggregate.all;
-  const promoted = aggregate.winner!.id === peak.id;
+  const winner = aggregate.winner!;
+  const promoted = winner === peak || (peak.id !== '' && winner.id === peak.id);
   const residual = promoted ? aggregate.rest : aggregate.all;
   const votes = residual.count || residual.intersections;
   const sum = residual.count ? residual.heightSum : residual.intersectionSum;
@@ -159,40 +174,47 @@ function measured(
     heightSum,
     meanHeight: count ? heightSum / count : 0,
     maxHeight: aggregate.maxHeight,
-    runs: cut(fragment, bucket, residual, promoted ? peak : null),
+    runs: cutFarRuns(fragment, bucket, residual, promoted ? peak : null),
     blockCount: residual.intersections,
     blockHeight: votes ? sum / votes : 0,
     peakOffset: -1,
   };
 }
 
-function reduce(children: Aggregate[], start: number, index?: number, next?: Aggregate): Aggregate {
+function reduce(
+  children: Aggregate[],
+  start: number,
+  better: ItemPeakComparator,
+  index?: number,
+  next?: Aggregate,
+): Aggregate {
   const result = new Aggregate();
   for (let i = start; i < Math.min(start + FANOUT, children.length); i++) {
-    result.merge(i === index ? next! : children[i]!);
+    result.merge(i === index ? next! : children[i]!, better);
   }
   return result;
 }
 
 // Release completed groups on the immutable host while retaining the same
 // summation order as the editable tree. One partial group per level suffices.
-function flush(levels: Aggregate[][]): void {
+function flush(levels: Aggregate[][], better: ItemPeakComparator): void {
   for (let i = 0; levels[i]!.length === FANOUT; i++) {
     const current = levels[i]!;
     const parent = (levels[i + 1] ??= []);
-    parent.push(reduce(current, 0));
+    parent.push(reduce(current, 0, better));
     current.length = 0;
   }
 }
 
 function accumulateBucket(
-  slots: (Bucket | undefined)[],
+  slots: (FarBucket | undefined)[],
   columns: number,
   originU: number,
   originV: number,
   grid: Box & { step: number },
   item: SummaryItem,
   member: GridMember | null,
+  better: ItemPeakComparator,
 ): void {
   const { step } = grid;
   const endU = item.u + item.spanU;
@@ -227,11 +249,11 @@ function accumulateBucket(
         current = new Aggregate();
         level.push(current);
       }
-      current.add(item, bucket);
+      current.add(item, bucket, better);
       if (member) {
         bucket.members.push(member);
       } else if (current.all.intersections === FANOUT) {
-        flush(bucket.levels);
+        flush(bucket.levels, better);
       }
     }
   }
@@ -239,11 +261,12 @@ function accumulateBucket(
 
 function finalizeBuckets(
   fragment: PackedFragment,
-  slots: (Bucket | undefined)[],
+  slots: (FarBucket | undefined)[],
   peak: SummaryItem,
   editable: boolean,
-): { cells: SummaryCell[]; buckets: Bucket[] } {
-  const buckets: Bucket[] = [];
+  better: ItemPeakComparator,
+): { cells: SummaryCell[]; buckets: FarBucket[] } {
+  const buckets: FarBucket[] = [];
   for (let i = 0; i < slots.length; i++) {
     const bucket = slots[i];
     if (bucket) {
@@ -265,7 +288,7 @@ function finalizeBuckets(
       }
       const parents = (levels[i + 1] ??= []);
       for (let start = 0; start < level.length; start += FANOUT) {
-        parents.push(reduce(level, start));
+        parents.push(reduce(level, start, better));
       }
     }
   });
@@ -285,37 +308,51 @@ export function buildFarGridStatic(
   const originV = fragment.v + grid.v;
   const columns = Math.ceil(grid.spanU / grid.step);
   const rows = Math.ceil(grid.spanV / grid.step);
-  const slots = new Array<Bucket | undefined>(columns * rows);
+  const slots = new Array<FarBucket | undefined>(columns * rows);
   for (let i = start; i < end; i++) {
-    accumulateBucket(slots, columns, originU, originV, grid, items[i]!, null);
+    accumulateBucket(slots, columns, originU, originV, grid, items[i]!, null, defaultBetterItem);
   }
-  return finalizeBuckets(fragment, slots, peak, false).cells;
+  return finalizeBuckets(fragment, slots, peak, false, defaultBetterItem).cells;
 }
 
-/** Editable local model retains source members and reductions for incremental path copies. */
-export function buildFarGrid(
+/** Cooperative variant used by both editable local scenes and immutable progressive builds. */
+export function* buildFarGridSteps(
   fragment: PackedFragment,
   grid: Box & { step: number },
   members: readonly GridMember[],
   start: number,
   end: number,
   peak: SummaryItem,
-): { cells: SummaryCell[]; buckets: Bucket[] } {
+  editable: boolean,
+  better: ItemPeakComparator = defaultBetterItem,
+): Generator<void, { cells: SummaryCell[]; buckets: FarBucket[] }> {
   const originU = fragment.u + grid.u;
   const originV = fragment.v + grid.v;
   const columns = Math.ceil(grid.spanU / grid.step);
   const rows = Math.ceil(grid.spanV / grid.step);
-  const slots = new Array<Bucket | undefined>(columns * rows);
+  const slots = new Array<FarBucket | undefined>(columns * rows);
   for (let i = start; i < end; i++) {
+    if (i > start && (i - start) % 4096 === 0) {
+      yield;
+    }
     const member = members[i]!;
-    accumulateBucket(slots, columns, originU, originV, grid, member.peak, member);
+    accumulateBucket(
+      slots,
+      columns,
+      originU,
+      originV,
+      grid,
+      member.peak,
+      editable ? member : null,
+      better,
+    );
   }
-  return finalizeBuckets(fragment, slots, peak, true);
+  return finalizeBuckets(fragment, slots, peak, editable, better);
 }
 
 export function editFarGrid(
   fragment: PackedFragment,
-  buckets: readonly Bucket[],
+  buckets: readonly FarBucket[],
   member: GridMember,
   replacement: SummaryItem,
   previous: SummaryItem,
@@ -325,7 +362,7 @@ export function editFarGrid(
   const cells: number[] = [];
   const nextCells: SummaryCell[] = [];
   let visited = 0;
-  function intersects(bucket: Bucket, item: SummaryItem) {
+  function intersects(bucket: FarBucket, item: SummaryItem) {
     return (
       item.u < bucket.u + bucket.spanU &&
       item.u + item.spanU > bucket.u &&
@@ -347,7 +384,7 @@ export function editFarGrid(
     if (!levels.length) {
       value = new Aggregate();
       for (const row of members) {
-        value.add(row === member ? replacement : row.peak, bucket);
+        value.add(row === member ? replacement : row.peak, bucket, defaultBetterItem);
         visited++;
       }
     } else if (changed) {
@@ -365,14 +402,14 @@ export function editFarGrid(
       const start = at * FANOUT;
       value = new Aggregate();
       for (let i = start; i < Math.min(start + FANOUT, members.length); i++) {
-        value.add(i === lo ? replacement : members[i]!.peak, bucket);
+        value.add(i === lo ? replacement : members[i]!.peak, bucket, defaultBetterItem);
         visited++;
       }
       edits.push({ level: levels[0]!, index: at, value });
       for (let i = 1; i < levels.length; i++) {
         const siblings = levels[i - 1]!;
         const parent = Math.floor(at / FANOUT);
-        value = reduce(siblings, parent * FANOUT, at, value);
+        value = reduce(siblings, parent * FANOUT, defaultBetterItem, at, value);
         visited += Math.min(FANOUT, siblings.length - parent * FANOUT);
         at = parent;
         edits.push({ level: levels[i]!, index: at, value });

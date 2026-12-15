@@ -1,6 +1,67 @@
 # Engine runtime
 
-Import `mount` from `strategl`. Supply either a `SceneSnapshot` or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run this TypeScript example with a bundler such as Vite.
+Import `mount` from `strategl`. Supply an in-memory `graph`, a placed `SceneSnapshot`, or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run the TypeScript examples with a bundler such as Vite.
+
+## Opening an in-memory graph
+
+Choose exactly one source per mount. Use `graph` for [a hierarchy with no positions](graph-layout.md). A graph requires a positive safe integer `lod.maxInstances`. The client supplies immutable records and five nonempty host keys. Each key identifies the state that authorized this particular input.
+
+```ts
+import { mount, type GraphVersion, type LayoutGraph } from 'strategl';
+
+export function open(host: HTMLElement, input: LayoutGraph, version: GraphVersion) {
+  const options = { lod: { maxInstances: 64_000 } };
+  const engine = mount(host, {
+    ...options,
+    graph: { input, version },
+    onGraphState(event) {
+      if (event.stage === 'revoked') return;
+      if (event.reason) console.warn(event.execution, event.reason);
+      if (event.stage === 'overview' || event.stage === 'ready') {
+        console.info(event.stage, engine.getStats().frameId);
+      }
+    },
+  });
+  return {
+    replace(input: LayoutGraph, version: GraphVersion) {
+      engine.setGraph({ input, version }, options);
+    },
+    revoke() { engine.revokeGraph(); },
+    dispose() { engine.dispose(); },
+  };
+}
+```
+
+| Key | Change it when |
+| --- | --- |
+| `source` | Switching to another origin of graph records |
+| `view` | Changing the logical query or filter |
+| `data` | Changing any row, attribute, edge or table order |
+| `access` | Changing permissions or the authorized audience |
+| `layout` | Changing the layout algorithm, options or height mapping |
+
+The [layout worker](worker.md) starts after mount returns. You can already set the camera, theme or projection. These changes keep the same keys. The initial fit uses the first complete root bounds once the surface has room. Explicit motion cancels the fit. Until the first successful frame, there are no pick targets or background taps.
+
+Installing, replacing or revoking a graph cancels active camera flights.
+
+`setGraph(source, options)` returns the new `GraphInstallation` token directly; `engine.interaction.installation` exposes the active token (`null` for explicit snapshots and precomputed maps), and `onGraphState`, `onSelectionChange` and `onHoverChange` include it while a progressive graph is active. Pass `workerFactory` on `mount` to share a custom worker factory across graphs, or per-source on `GraphSource.workerFactory`. Keep the token with [controlled interaction proposals](picking-and-focus.md). A new installation always gets a fresh token, including retries with identical keys.
+
+- `loading` also reports a change of execution path. A rejected cache or unavailable worker supplies a diagnostic in `reason`.
+- `overview` publishes the root, its covered cells, promoted object (when the graph has nodes or landmarks) and matching CPU index. Pan and zoom continue to use that level while more positions are being assigned. An object without a resident detail row has `address: null`.
+- `ready` publishes the complete hierarchy with local detail available. It can replace the overview before the first frame. If background saving for `onSnapshot` fails (for example, when Web Crypto is unavailable), `onGraphState` emits another event with `stage: 'ready'` and a diagnostic `reason`. For one-time setup, handle only the first `ready` per installation or check `!event.reason`.
+- `cancelled` follows a work signal abort before completion. `failed` reports an error. An already published, authorized overview can remain usable. A worker lost after transfer needs new authorized input through `setGraph`. A terminal WebGL failure clears the view and requires a new mount.
+- `revokeGraph()` hides the canvas and clears both pending and displayed graph state synchronously. It keeps `engine.interaction` and its subscriptions alive for the next `setGraph`. The `revoked` event contains just the stage and installation token. Discard any host-side cached data, selection, names and pending work at the same time.
+- `setScene(null)` also clears the graph and detaches `engine.interaction`. After installing a new source, read the new interaction handle and subscribe again.
+
+The installed model determines readiness. Check `getStats().detail` and `requiredInstances` for actual coverage at the chosen pose and budget. Frame callbacks mark successful submission. Use the [opening benchmark](opening-benchmark.md) for time to display.
+
+Supply plain data records. Keep the entire input, including nested `attributes`, `ports` and `edges`, immutable until you replace the graph with `setGraph` or `setScene`, call `revokeGraph()` or call `dispose()`. Lazy detail pages and picking still read borrowed records after `ready`, after `onSnapshot` returns and after a restore from `initialSnapshot`. Do not invoke engine methods from property getters.
+
+Each `setGraph` supplies the whole source and options, including optional `containerAccents`. Use a fresh installation for changed data. Active graph installations reject `patchAttribute` and `setWorldPack`. To switch the graph's pack, call `revokeGraph()` followed by `setWorldPack(pack)` (or dispose and mount again) with the new declaration and layout key. Call `setScene` to replace the graph with a placed snapshot, a precomputed map, or `null` on the same surface. Context restoration and stale replies cannot reinstall a revoked graph.
+
+See [graph snapshots](spatial-snapshots.md#caching-a-completed-graph) for opt-in caching, [worker configuration](worker.md) for custom factories and [the functional matrix](opening-matrix.md) for the placement barrier.
+
+## Mounting a placed scene
 
 ```html
 <div id="graph" style="width: 100%; height: 480px"></div>
@@ -33,7 +94,7 @@ Use `engine.setScene({ source, limits }, { lod: { maxInstances: 32_000 }, worldP
 
 A new source or logical view starts fitted to the ground and visible heights at the first confirmed surface size. Other replacements keep the camera when the ground, the root summary or an eligible expansion stays in view. A visible overview block stays on screen if expansion would hide every surface. If only the expansion is visible and exceeds the budget, the engine reports the limit needed to retry at that pose. When no eligible surface is visible, the engine fits the map before submitting its first frame. A failed opening discards its automatic fit. An invisible port cannot push the ground off screen.
 
-Projection, light and dark themes work without another read. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. Supply attribute changes in a new publication. `patchAttribute` and `containerAccents` require a snapshot; `setWorldPack` works on snapshots and on a cleared idle engine.
+Projection, light and dark themes work without another read. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. Supply attribute changes in a new publication. `patchAttribute` requires a snapshot, `containerAccents` requires a snapshot or progressive graph, and `setWorldPack` works on snapshots and on a cleared idle engine.
 
 ## Local snapshots
 
@@ -55,9 +116,11 @@ When a requested frame is waiting for a resize measurement, the engine completes
 
 The same snapshot drives both projections. Full and Coarse geometry stay resident. In direct mode the renderer enters Coarse above 2,500 visible nodes and landmarks or below an 8 CSS px cell pitch. It returns to Full at 2,000 or fewer visible objects and a pitch of at least 10 CSS px. Coarse uses a box shell of at most 12 triangles in isometric view. Plan uses a footprint quad throughout. Full-detail footprint and port strokes are culled in retained pages with room for their visible stroke, including at the viewport edge.
 
+Finish edits before installing a placed scene. If a synchronous callback edits the snapshot while stopping the previous graph's worker, the outer `setScene` throws a `RangeError`, the edit remains in the snapshot, and the previous graph has already been withdrawn. Retry `setScene` with the updated snapshot.
+
 In a local snapshot a scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. A height change updates the affected cells, totals and promoted objects along the path from the terminal part to the root. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
 
-`getStats()` reads the last successful composite frame and the current backend state. It is safe to poll without starting the render loop.
+`getStats()` reads the last successful composite frame and the current backend state. A terminal backend failure preserves that frame's statistics even as the engine clears its targets. Replacing or revoking a graph clears its detail and instance counts immediately. Polling does not start the render loop.
 
 - `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
 - `cpuFramePrepMs` covers the successful frame's viewport check, camera updates, and submission preparation. It excludes GPU submission, earlier resize attempts and observer delivery, work done by setters outside the frame, and asynchronous context restore.

@@ -67,7 +67,7 @@ it.each(['plan', 'isometric'] as const)(
     expect(first.view.targets.visible('n0')).toBe(true);
     expect(first.view.targets.visible('A1')).toBe(false);
     expect(first.view.targets.visible('n1')).toBe(false);
-    expect(remote.binding.lod.ground.map((pages) => pages.length)).toEqual([1, 1, 1]);
+    expect(remote.binding.lod.ground.map((pages) => pages?.length ?? 0)).toEqual([1, 1, 1]);
     expect(remote.binding.lod.detail.flat()).toHaveLength(0);
 
     const budget = first.choice.cost - 1;

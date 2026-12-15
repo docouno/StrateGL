@@ -1,5 +1,6 @@
 import type { Attributes, Scalar } from './model.js';
 import type { PackedAttributes } from './snapshot.js';
+import type { ReadBudget } from './validation.js';
 
 /** Read an own scalar field from node attributes or optional edge metadata. */
 export function readAttribute(
@@ -8,7 +9,7 @@ export function readAttribute(
 ): Scalar | undefined {
   return attributes !== undefined &&
     Object.prototype.toString.call(attributes) === '[object Object]' &&
-    Object.hasOwn(attributes, key)
+    Object.prototype.propertyIsEnumerable.call(attributes, key)
     ? attributes[key]
     : undefined;
 }
@@ -45,23 +46,63 @@ export function checkAttribute(key: string, value: Scalar): void {
   checkScalar(key, value);
 }
 
-function checkScalar(key: string, value: Scalar): void {
+export function checkScalar(key: string, value: Scalar): void {
   if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) {
     throw new Error(`Invalid scalar for ${key}`);
   }
 }
 
-export function copyAttributes(input: Attributes = {}, metadata = false): Record<string, Scalar> {
+export function* validateAttributeSteps(
+  input: Attributes | PackedAttributes,
+  metadata: boolean,
+  budget?: ReadBudget,
+): Generator<void> {
   if (Object.prototype.toString.call(input) !== '[object Object]') {
     throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
-  const entries = Object.entries(input);
-  for (const [key, value] of entries) {
+  for (const key of Object.keys(input)) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const value = input[key]!;
     if (metadata) {
       checkScalar(key, value);
     } else {
       checkAttribute(key, value);
     }
   }
-  return Object.fromEntries(entries);
+}
+
+export function* copyAttributeSteps(
+  input: Attributes | PackedAttributes,
+  metadata: boolean,
+  budget?: ReadBudget,
+): Generator<void, Record<string, Scalar>> {
+  if (Object.prototype.toString.call(input) !== '[object Object]') {
+    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+  }
+  const copy: Record<string, Scalar> = {};
+  for (const key of Object.keys(input)) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const value = input[key]!;
+    if (metadata) {
+      checkScalar(key, value);
+    } else {
+      checkAttribute(key, value);
+    }
+    // Keep prototype names (including __proto__) as ordinary writable data.
+    if (key in copy) {
+      Object.defineProperty(copy, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      copy[key] = value;
+    }
+  }
+  return copy;
 }

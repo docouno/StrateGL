@@ -2,7 +2,7 @@ import { expect } from 'vitest';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import type { PlacedScene, SceneSnapshot } from '../src/layout.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
-import type { SummaryModel } from '../src/layout/summary.js';
+import type { SummaryTree, SummaryModel } from '../src/layout/summary.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { createSelector, type Selection } from '../src/runtime/selector.js';
 import type { Overview } from '../src/runtime/summary-pages.js';
@@ -196,7 +196,7 @@ function peak(rows: Member[]): Member | undefined {
   return best;
 }
 
-function matchParts(model: SummaryModel, part: Part, i: number): void {
+function matchParts(model: SummaryTree, part: Part, i: number): void {
   const region = model.regions[i]!;
   part.address = i;
   const { bounds, children } = region;
@@ -280,7 +280,7 @@ export function coverage(
   return { frame, rows };
 }
 
-function reference(scene: PlacedScene, model: SummaryModel, heights: readonly number[]) {
+function reference(scene: PlacedScene, model: SummaryTree, heights: readonly number[]) {
   const { rows, root } = sourceTree(scene, heights);
   matchParts(model, root, model.root);
   const slots = new Map([...scene.containers, ...rows].map(({ id }, slot) => [id, slot]));
@@ -487,9 +487,16 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
   return { rows, verify };
 }
 
+function isEditable(model: SummaryTree): model is SummaryModel {
+  return 'preparePatch' in model && typeof model.preparePatch === 'function';
+}
+
 export function checkFlatCoverage(scene: PlacedScene, snapshot: SceneSnapshot): SummaryModel {
   const { binding, index, replay, decode } = drawProbe(snapshot);
   const { model } = binding.overview!;
+  if (!isEditable(model)) {
+    throw new Error('Expected an editable scene');
+  }
   const heights = scene.placements.map(
     (p) => Math.fround(p.entityId === 'n0' ? 0.995 : 0.36) * p.heightEnvelope,
   );

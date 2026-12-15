@@ -3,7 +3,6 @@ import {
   createFrameLoop,
   createInteractionController,
   createViewportCamera,
-  type mount,
   pick,
   queryFrustumChunks,
   type AssemblyDetail,
@@ -13,10 +12,17 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type ControlledInteractionState,
+  type Engine,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type GraphInstallation,
+  type GraphSnapshot,
+  type GraphSource,
+  type GraphState,
+  type GraphVersion,
   type HighlightTarget,
   type LayoutGraph,
   type LayoutLeaf,
@@ -41,6 +47,8 @@ import {
 import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 // @ts-expect-error Graph layout is available only through the headless subpath.
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
+// @ts-expect-error Worker delivery payloads stay on the worker subpath.
+import type { CompleteDelivery as LeakedCompleteDelivery } from 'strategl';
 import {
   buildLayoutPyramid,
   buildSpatialIndex,
@@ -54,6 +62,14 @@ import {
   type SceneSnapshot,
   type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
+import {
+  createWorkerTransport,
+  installLayoutWorker,
+  type CompleteDelivery as WorkerCompletion,
+  type OverviewDelivery,
+  type WorkerRun,
+  type WorkerTransport,
+} from 'strategl/worker';
 
 declare const leakedGraph: LeakedGraphFunction;
 declare const input: LayoutGraph;
@@ -61,6 +77,24 @@ declare const options: LayoutOptions;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
 void [leakedGraph, leaves, packScene(layout.scene)];
+
+// All three entry points are importable with only the ECMAScript library.
+declare const version: GraphVersion;
+const graph: GraphSource = { input, version, layout: options };
+declare const progress: GraphState;
+if (progress.stage === 'failed') {
+  const reason: string = progress.reason;
+  void reason;
+}
+declare const cache: GraphSnapshot;
+declare const leakedDelivery: LeakedCompleteDelivery;
+declare const overview: Parameters<WorkerRun['onOverview']>[0];
+declare const completed: Parameters<WorkerRun['onComplete']>[0];
+const preview: OverviewDelivery = overview;
+const completion: WorkerCompletion = completed;
+const transport: WorkerTransport = createWorkerTransport();
+void [graph, cache, leakedDelivery, installLayoutWorker, preview, completion];
+transport.dispose();
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;
 void leakedLayoutFn;
@@ -97,19 +131,23 @@ queryFrustumChunks(index, cameraView, { out: [] });
 getTransferList(snapshot);
 getTransferList(index);
 
-declare const runtime: ReturnType<typeof mount>;
+declare const runtime: Engine;
 const frameId: number = runtime.getStats().frameId;
 void frameId;
 const result = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
 const resultAsUnion: PickResult = result;
 void resultAsUnion;
 const revision: number = result.geometryRevision;
-declare const version: PyramidVersion;
+declare const pyramidVersion: PyramidVersion;
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const parts = new Map<number, ArrayBuffer>();
-const root = buildLayoutPyramid(input, { version, limits, layout: options }, (ref, part) => {
-  parts.set(ref.partId, part);
-});
+const root = buildLayoutPyramid(
+  input,
+  { version: pyramidVersion, limits, layout: options },
+  (ref, part) => {
+    parts.set(ref.partId, part);
+  },
+);
 const part = openPyramidPart(parts.get(root.partId)!, { kind: 'root', ref: root }, limits);
 const indexInfo: PyramidIndexInfo = part.index;
 void [indexInfo.byteLength, indexInfo.leafCount, indexInfo.nodeCount, indexInfo.levelCount];
@@ -143,10 +181,12 @@ const face: PickFace | undefined =
 const controller = createInteractionController({
   snapshot,
   onHoverChange: (event: HoverChangeEvent) => {
-    void [event.previousId, event.previous, event.next, event.hit, event.source];
+    const token: GraphInstallation | undefined = event.installation;
+    void [event.previousId, event.previous, event.next, event.hit, event.source, token];
   },
   onSelectionChange: (event: SelectionChangeEvent) => {
-    void [event.previous, event.next, event.target, event.hit, event.mode, event.source];
+    const token: GraphInstallation | undefined = event.installation;
+    void [event.previous, event.next, event.target, event.hit, event.mode, event.source, token];
   },
   onBackgroundClick: (event: BackgroundClickEvent) => {
     void [event.worldPoint, event.previousSelection, event.clearRequested, event.source];
@@ -158,6 +198,11 @@ const controller = createInteractionController({
   },
 });
 controller.applyHoverHit(result);
+declare const installation: GraphInstallation;
+const proposal: ControlledInteractionState = { installation, selection: ['node'] };
+runtime.interaction.sync(proposal);
+// @ts-expect-error Standalone controllers cannot accept a graph installation.
+controller.sync(proposal);
 // @ts-expect-error Snapshot interaction controllers reject pyramid pick results.
 controller.applyHoverHit(pyramidHit);
 // @ts-expect-error Snapshot interaction controllers reject pyramid pick results.
@@ -206,4 +251,36 @@ if (item) {
       volumes: [batch],
     });
   }
+}
+
+export function cachedParts(value: GraphSnapshot) {
+  // @ts-expect-error GraphSnapshot payload is opaque to callers.
+  void value.result;
+  return [value.format, value.version] as const;
+}
+
+// Exported return-type probes catch TS4058 when unexported interfaces leak through public types.
+export function pickSnapshotProbe(query: Parameters<typeof pick>[0]) {
+  return pick(query);
+}
+export function pickDirectProbe() {
+  return pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
+}
+export function pickPyramidProbe() {
+  return pick({ part, camera: cameraView, world, xCss: 0, yCss: 0 });
+}
+export function targetProbe(id: string) {
+  return controller.getTarget(id);
+}
+export function highlightsProbe() {
+  return controller.getHighlights();
+}
+export function runtimeTargetProbe(id: string) {
+  return runtime.interaction.getTarget(id);
+}
+export function runtimeInteractionProbe() {
+  return runtime.interaction;
+}
+export function failedGraphStateProbe(state: GraphState) {
+  return state.stage === 'failed' ? state : null;
 }

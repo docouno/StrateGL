@@ -3,7 +3,12 @@ import { pick, pickScene, type PressGeometry } from '../src/interaction/pick.js'
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { layoutGraph } from '../src/layout/layout-graph.js';
-import { buildOverviewIndex, validateOverviewIndex } from '../src/layout/overview-index.js';
+import {
+  buildOverviewIndex,
+  buildOverviewIndexSteps,
+  validateOverviewIndex,
+  validateOverviewIndexSteps,
+} from '../src/layout/overview-index.js';
 import { packScene } from '../src/layout/pack.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
@@ -113,6 +118,42 @@ function setup() {
   };
   return { scene, overview, level, a, child, camera, at, hit, silhouettes };
 }
+
+it('pauses inside a single wide region during both overview build and validation', () => {
+  const { overview } = setup();
+  const root = overview.model.regions[0]!;
+  const cell = root.cells.find((entry) => entry.count > 0)!;
+  let reads = 0;
+  const watched = {
+    ...cell,
+    get bounds() {
+      reads++;
+      return cell.bounds;
+    },
+  };
+  const cells = Array.from({ length: 8193 }, () => watched);
+  const regions = [{ ...root, cells }];
+  const build = buildOverviewIndexSteps(regions);
+  let result = build.next();
+  let copying = false;
+  let packing = false;
+  while (!result.done) {
+    copying ||= reads > 0 && reads < cells.length;
+    packing ||= reads === cells.length;
+    result = build.next();
+  }
+  expect(copying && packing).toBe(true);
+  expect(result.value.refs.length).toBe((cells.length + 1) * 2);
+
+  reads = 0;
+  const check = validateOverviewIndexSteps(result.value, regions);
+  let matching = false;
+  while (!check.next().done) {
+    matching ||= reads > 0 && reads < cells.length;
+  }
+  expect(matching).toBe(true);
+  expect(reads).toBe(cells.length);
+});
 
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
   const { scene, level, a, child, camera, at, hit } = setup();

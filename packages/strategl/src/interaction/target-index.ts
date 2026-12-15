@@ -7,12 +7,16 @@ import {
 import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import { samePyramidVersion } from '../layout/pyramid-format.js';
-import {
-  assertPyramidAttached,
-  type SceneData,
-  type PyramidView,
-} from '../runtime/pyramid-view.js';
-import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type {
+  Bounds,
+  Chunk,
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from '../layout/snapshot.js';
+import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
+import { assertPyramidAttached, type PyramidView } from '../runtime/pyramid-view.js';
 import {
   hasValidOrigin,
   validateSceneSnapshot,
@@ -36,6 +40,22 @@ export interface TargetView {
   parent(slot: number): number;
 }
 
+export type TargetCatalog = Pick<
+  SceneSnapshot,
+  'origin' | 'geometryRevision' | 'containers' | 'fragments' | 'nodes' | 'landmarks' | 'chunks'
+>;
+
+export type TargetSnapshot = TargetCatalog | PyramidView;
+
+export interface OverviewTargetSource {
+  readonly root?: SummaryRegion;
+  readonly peak?: PackedNode | PackedLandmark | null;
+}
+
+export function isResident(catalog: TargetSnapshot): catalog is SceneSnapshot {
+  return 'schemaVersion' in catalog;
+}
+
 interface TargetSlots extends Pick<
   ValidatedTargetData,
   'slots' | 'containerCount' | 'nodeCount' | 'primaryFragments' | 'entityRows' | 'entityChunks'
@@ -46,17 +66,20 @@ interface TargetSlots extends Pick<
 
 export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   readonly storage: 'snapshot';
-  readonly snapshot: SceneSnapshot;
+  readonly snapshot: TargetCatalog;
+  /** Present only in a compact catalog without addressable detail. */
+  readonly peak?: SummaryPeak;
 }
 
 interface PyramidTargets extends TargetSlots {
   readonly storage: 'pyramid';
   readonly snapshot: PyramidView;
+  readonly peak?: undefined;
 }
 
 export type TargetIndex = SnapshotTargets | PyramidTargets;
 
-export function idAtSlot(snapshot: SceneData, slot: number): string {
+export function idAtSlot(snapshot: TargetSnapshot, slot: number): string {
   const rank = slot - snapshot.containers.length;
   const nodeCount = snapshot.nodes.length;
   return rank < 0
@@ -88,9 +111,15 @@ export function resolveVisibleFocus(
   view: TargetView | undefined,
   id: string | null,
 ): string | null {
+  let steps = 0;
   while (id !== null && view && !view.visible(id)) {
-    const slot = index.slots.get(id);
-    id = slot === undefined ? null : logicalParentId(index, slot);
+    check(++steps <= index.containerCount + 1, 'Cyclic container parent chain');
+    if (index.storage === 'snapshot' && index.peak?.id === id) {
+      id = idAtSlot(index.snapshot, 0);
+    } else {
+      const slot = index.slots.get(id);
+      id = slot === undefined ? null : logicalParentId(index, slot);
+    }
   }
   return id;
 }
@@ -145,12 +174,70 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (()
     Object.freeze(['selected', 'hovered', 'focused'] as const),
   ]))();
 
-export function buildTargetIndex(snapshot: SceneSnapshot): SnapshotTargets {
+export function buildTargetIndex(
+  snapshot: SceneSnapshot,
+  validated?: ValidatedTargetData,
+): SnapshotTargets {
   return {
     storage: 'snapshot',
     snapshot,
     view: undefined,
-    ...validateSceneSnapshot(snapshot, true),
+    ...(validated ?? validateSceneSnapshot(snapshot, true)),
+  };
+}
+
+/** Only an engine-owned delivery stays private from validation to installation. */
+export function buildGraphTargets(
+  snapshot: SceneSnapshot,
+  targets: ValidatedTargetData | undefined,
+): SnapshotTargets {
+  check(targets !== undefined, 'Missing validated graph targets');
+  return { storage: 'snapshot', snapshot, view: null, ...targets };
+}
+
+const EMPTY_ROWS = /* @__PURE__ */ new Uint32Array();
+
+/** Only the published primary and peak have slots. The physical rank and
+ * owning primary on the peak are independent of this compact display order. */
+export function buildOverviewTargets(delivery?: OverviewTargetSource): SnapshotTargets {
+  const root = delivery?.root;
+  const peak = root?.peak;
+  const object = delivery?.peak;
+  const slots = new Map<string, number>();
+  if (root) {
+    slots.set(root.id, 0);
+  }
+  if (peak) {
+    slots.set(peak.id, 1);
+  }
+  const nodes = object && !('kind' in object) ? [object] : [];
+  return {
+    storage: 'snapshot',
+    snapshot: {
+      origin: root ? { u: root.fragment.u, v: root.fragment.v } : { u: 0, v: 0 },
+      geometryRevision: 0,
+      containers: root ? [{ id: root.id, parentId: null }] : [],
+      fragments: root ? [root.fragment] : [],
+      nodes,
+      landmarks: object && 'kind' in object ? [object] : [],
+      chunks: [],
+    },
+    view: null,
+    ...(peak && { peak }),
+    slots,
+    containerCount: root ? 1 : 0,
+    nodeCount: nodes.length,
+    primaryFragments: root ? Uint32Array.of(0) : EMPTY_ROWS,
+    entityChunks: EMPTY_ROWS,
+    entityRows: EMPTY_ROWS,
+    chunkNodeCounts: EMPTY_ROWS,
+    chunkLandmarkCounts: EMPTY_ROWS,
+    chunkOriginBuffers: [],
+    chunkNodeBuffers: [],
+    chunkLandmarkBuffers: [],
+    fragmentEntityCounts: EMPTY_ROWS,
+    fragmentMinChunk: EMPTY_ROWS,
+    fragmentMaxChunk: EMPTY_ROWS,
   };
 }
 
@@ -245,6 +332,9 @@ function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean
 }
 
 function assertSlotAttached(index: TargetIndex, slot: number): void {
+  if (index.peak) {
+    return;
+  }
   assertTableAttached(
     index,
     index.entityChunks[slot - index.containerCount]!,
@@ -296,16 +386,20 @@ export function requireTarget(index: TargetIndex, id: string): void {
   }
 }
 
-function containerBounds(snapshot: SceneData, fragmentIndex: number): Bounds {
-  const f = snapshot.fragments[fragmentIndex]!;
+function containerBounds(f: PackedFragment): Bounds {
+  const { u: minU, v: minV, spanU, spanV } = f;
   return Object.freeze({
-    minU: f.u,
-    minV: f.v,
+    minU,
+    minV,
     minZ: 0,
-    maxU: f.u + f.spanU,
-    maxV: f.v + f.spanV,
+    maxU: minU + spanU,
+    maxV: minV + spanV,
     maxHeightZ: 0,
   });
+}
+
+function landmarkKind(snapshot: TargetCatalog, columns: ObjectColumns, row: number): string {
+  return snapshot.landmarks[columns.entityIndex[row]!]!.kind;
 }
 
 function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds {
@@ -324,6 +418,33 @@ function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds
   });
 }
 
+function peakBounds(peak: SummaryPeak): Bounds {
+  return Object.freeze({
+    minU: peak.u,
+    minV: peak.v,
+    minZ: 0,
+    maxU: peak.u + peak.spanU,
+    maxV: peak.v + peak.spanV,
+    maxHeightZ: peak.heightEnvelope,
+  });
+}
+
+function peakTarget(peak: SummaryPeak): InteractionTarget {
+  const { id, fragmentId, fragmentIndex, containerId, landmarkKind: kind } = peak;
+  const object = {
+    storage: 'snapshot' as const,
+    id,
+    fragmentId,
+    fragmentIndex,
+    containerId,
+    bounds: peakBounds(peak),
+    address: null,
+  };
+  return kind === undefined
+    ? Object.freeze({ kind: 'node' as const, ...object })
+    : Object.freeze({ kind: 'landmark' as const, ...object, landmarkKind: kind });
+}
+
 function pyramidTarget(index: PyramidTargets, slot: number, id: string) {
   const { snapshot } = index;
   const { version, partId } = snapshot.part.ref;
@@ -337,7 +458,7 @@ function pyramidTarget(index: PyramidTargets, slot: number, id: string) {
       id,
       parentId: snapshot.containers[slot]!.parentId,
       fragmentIds: Object.freeze([snapshot.fragments[fi]!.fragmentId]),
-      bounds: containerBounds(snapshot, fi),
+      bounds: containerBounds(snapshot.fragments[fi]!),
     };
   }
   const rank = slot - index.containerCount;
@@ -380,17 +501,22 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
   const { snapshot } = index;
   if (isContainerSlot(index, slot)) {
     const fi = index.primaryFragments[slot]!;
+    const container = snapshot.containers[slot]!;
+    const fragment = snapshot.fragments[fi]!;
     return Object.freeze({
       storage: 'snapshot',
       kind: 'container',
       id,
-      parentId: snapshot.containers[slot]!.parentId,
-      fragmentIds: Object.freeze([snapshot.fragments[fi]!.fragmentId]),
+      parentId: container.parentId,
+      fragmentIds: Object.freeze([fragment.fragmentId]),
       fragmentIndices: Object.freeze([fi]),
-      bounds: containerBounds(snapshot, fi),
+      bounds: containerBounds(fragment),
     });
   }
 
+  if (index.peak) {
+    return peakTarget(index.peak);
+  }
   assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
@@ -399,16 +525,17 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
   const chunk = snapshot.chunks[ci]!;
   const columns = chunk[kind];
   const fragmentIndex = columns.fragmentIndex[row]!;
-  const { logicalContainerId: containerId, fragmentId } = snapshot.fragments[fragmentIndex]!;
+  const fragment = snapshot.fragments[fragmentIndex]!;
+  const containerId = fragment.logicalContainerId;
+  const fragmentId = fragment.fragmentId;
   const address = Object.freeze({ chunk: ci, kind, row });
   const bounds = entityBounds(chunk, columns, row);
   if (kind === 'landmarks') {
-    const landmark = snapshot.landmarks[columns.entityIndex[row]!]!;
     return Object.freeze({
       storage: 'snapshot',
       kind: 'landmark',
       id,
-      landmarkKind: landmark.kind,
+      landmarkKind: landmarkKind(snapshot, columns, row),
       containerId,
       fragmentId,
       fragmentIndex,
@@ -434,7 +561,7 @@ export function validateHit(
   backgroundPointOut?: WorldPoint,
 ): string | null {
   check(isPlainObject(hit), 'Invalid pick result');
-  const worldPoint = hit.worldPoint;
+  const { worldPoint } = hit;
   check(isPlainObject(worldPoint), 'Invalid pick result');
   check(hit.storage === index.storage, 'Pick result belongs to another storage');
   if (index.storage === 'pyramid') {
@@ -461,7 +588,7 @@ export function validateHit(
       z >= 0,
     'Invalid pick world point',
   );
-  const kind = hit.kind;
+  const { kind } = hit;
   if (kind === 'background') {
     if (backgroundPointOut !== undefined) {
       backgroundPointOut.u = u as number;
@@ -485,11 +612,10 @@ export function validateHit(
   if (kind === 'container' && index.storage === 'snapshot') {
     const { snapshot } = index;
     const fi = hit.fragmentIndex;
-    check(
-      typeof fi === 'number' && Number.isInteger(fi) && fi >= 0 && fi < snapshot.fragments.length,
-      'Invalid pick fragment index',
-    );
-    const fragment = snapshot.fragments[fi];
+    check(typeof fi === 'number' && Number.isInteger(fi) && fi >= 0, 'Invalid pick fragment index');
+    const { fragments } = snapshot;
+    check(fi < fragments.length, 'Invalid pick fragment index');
+    const fragment = fragments[fi];
     check(
       isContainerSlot(index, slot) &&
         fragment !== undefined &&
@@ -502,14 +628,25 @@ export function validateHit(
   const nodeMatch = kind === 'node' && isNodeSlot(index, slot);
   const landmarkMatch =
     kind === 'landmark' && !isContainerSlot(index, slot) && !isNodeSlot(index, slot);
-  const address = hit.address;
-  const face = hit.face;
+  const { address, face } = hit;
   check(
     (nodeMatch || landmarkMatch) &&
-      isPlainObject(address) &&
       (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
+  if (index.storage === 'snapshot' && index.peak) {
+    const { fragmentIndex, fragmentId, containerId, landmarkKind: kindName } = index.peak;
+    check(
+      address === null &&
+        hit.fragmentIndex === fragmentIndex &&
+        hit.fragmentId === fragmentId &&
+        hit.containerId === containerId &&
+        (kind === 'node' || hit.landmarkKind === kindName),
+      'Pick result does not match the promoted object',
+    );
+    return id;
+  }
+  check(isPlainObject(address), 'Invalid pick entity, address, or face');
   const entityOffset = slot - index.containerCount;
   if (index.storage === 'pyramid') {
     const object = index.snapshot.objects[entityOffset]!;
@@ -531,7 +668,8 @@ export function validateHit(
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const table = entityTable(index, slot);
-  const columns = snapshot.chunks[ci]![table];
+  const chunk = snapshot.chunks[ci]!;
+  const columns = chunk[table];
   const fragmentIndex = columns.fragmentIndex[row]!;
   const fragment = snapshot.fragments[fragmentIndex]!;
   check(
@@ -541,7 +679,7 @@ export function validateHit(
       hit.fragmentIndex === fragmentIndex &&
       hit.fragmentId === fragment.fragmentId &&
       hit.containerId === fragment.logicalContainerId &&
-      (kind === 'node' || hit.landmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
+      (kind === 'node' || hit.landmarkKind === landmarkKind(snapshot, columns, row)),
     'Pick result does not match the scene entity',
   );
   return id;
@@ -568,7 +706,7 @@ function highlightFor(
         id,
         roles,
         fragmentIds: Object.freeze([snapshot.fragments[fi]!.fragmentId]),
-        bounds: containerBounds(snapshot, fi),
+        bounds: containerBounds(snapshot.fragments[fi]!),
       });
     }
     const rank = slot - index.containerCount;
@@ -617,8 +755,32 @@ function highlightFor(
       id,
       roles,
       fragmentIndices: Object.freeze([fi]),
-      bounds: containerBounds(index.snapshot, fi),
+      bounds: containerBounds(index.snapshot.fragments[fi]!),
     });
+  }
+  if (index.peak) {
+    const { fragmentIndex, landmarkKind: kind } = index.peak;
+    const bounds = peakBounds(index.peak);
+    return kind === undefined
+      ? Object.freeze({
+          storage: 'snapshot',
+          kind: 'node',
+          id,
+          roles,
+          fragmentIndex,
+          address: null,
+          bounds,
+        })
+      : Object.freeze({
+          storage: 'snapshot',
+          kind: 'landmark',
+          id,
+          landmarkKind: kind,
+          roles,
+          fragmentIndex,
+          address: null,
+          bounds,
+        });
   }
   if (checkAttached) {
     assertSlotAttached(index, slot);
@@ -643,12 +805,11 @@ function highlightFor(
       bounds,
     });
   }
-  const landmark = index.snapshot.landmarks[columns.entityIndex[row]!]!;
   return Object.freeze({
     storage: 'snapshot',
     kind: 'landmark',
     id,
-    landmarkKind: landmark.kind,
+    landmarkKind: landmarkKind(index.snapshot, columns, row),
     roles,
     fragmentIndex,
     address,
@@ -685,7 +846,7 @@ export function buildHighlights(
       mask |= 4;
       sawFocus = true;
     }
-    if (index.storage === 'pyramid' || isContainerSlot(index, slot)) {
+    if (index.storage === 'pyramid' || isContainerSlot(index, slot) || index.peak) {
       result.push(highlightFor(index, id, slot, mask, false));
       continue;
     }
@@ -748,7 +909,7 @@ export function patchHighlights(
     assertPyramidAttached(index.snapshot);
   } else if (selectionDelta !== undefined) {
     const deltaSlot = index.slots.get(selectionDelta.id);
-    if (deltaSlot !== undefined && !isContainerSlot(index, deltaSlot)) {
+    if (!index.peak && deltaSlot !== undefined && !isContainerSlot(index, deltaSlot)) {
       chunkKey = chunkTableKey(
         index.entityChunks[deltaSlot - index.containerCount]!,
         deltaSlot >= index.containerCount + index.nodeCount,
@@ -877,6 +1038,9 @@ function compareSlotToHighlight(index: TargetIndex, slot: number, item: Highligh
   if (item.kind === 'container') {
     return -1;
   }
+  if (item.address === null) {
+    return 0;
+  }
   const entityOffset = slot - index.containerCount;
   const isLandmark = slot >= index.containerCount + index.nodeCount ? 1 : 0;
   return (
@@ -965,9 +1129,9 @@ export function sameHighlights(
       }
       return (
         left.fragmentIndex === right.fragmentIndex &&
-        left.address.chunk === right.address.chunk &&
-        left.address.kind === right.address.kind &&
-        left.address.row === right.address.row &&
+        left.address?.chunk === right.address?.chunk &&
+        left.address?.kind === right.address?.kind &&
+        left.address?.row === right.address?.row &&
         (left.kind === 'node' ||
           (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
       );

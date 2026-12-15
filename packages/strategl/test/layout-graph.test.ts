@@ -166,6 +166,45 @@ it('checks container ports against final dimensions and permits unnamed containe
   expect(layoutGraph(graph)).toEqual(first);
 });
 
+it('retains the endpoint name that passed the port check', () => {
+  let reads = 0;
+  const graph = {
+    ...nested,
+    edges: [
+      {
+        ...nested.edges[0]!,
+        source: {
+          entityId: 'direct',
+          get portId() {
+            return ++reads === 1 ? 'entry' : 'missing';
+          },
+        },
+      },
+    ],
+  };
+  const { scene } = layoutGraph(graph);
+  expect(reads).toBe(1);
+  expect(packScene(scene).edges).toEqual(nested.edges);
+});
+
+it('uses the checked layout values throughout the tree', () => {
+  let uReads = 0;
+  let reserveReads = 0;
+  const actual = layoutGraph(nested, {
+    origin: {
+      get u() {
+        return ++uReads === 1 ? 7 : NaN;
+      },
+      v: -2,
+    },
+    get minFreeSlots() {
+      return ++reserveReads === 1 ? 100 : 0;
+    },
+  });
+  expect(actual).toEqual(layoutGraph(nested, { origin: { u: 7, v: -2 }, minFreeSlots: 100 }));
+  expect([uReads, reserveReads]).toEqual([1, 1]);
+});
+
 it('keeps 10,000 wrappers coincident and leaves the first branching profile unchanged', () => {
   const wrappers = Array.from({ length: 10000 }, (_, i) => ({
     id: 'w' + i,

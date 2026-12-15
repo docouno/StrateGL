@@ -45,7 +45,12 @@ interface RuntimeLab {
   readonly submissions: Submission[];
   readonly frames: ReturnType<Engine['getStats']>[];
   readonly states: { event: string; stats: ReturnType<Engine['getStats']> }[];
-  readonly faults: { noContext: boolean; noRendererInfo: boolean; failLink: boolean };
+  readonly faults: {
+    noContext: boolean;
+    noRendererInfo: boolean;
+    failLink: boolean;
+    holdPrograms: boolean;
+  };
   mount(this: void, options: MountOptions): Engine;
   pixel(this: void, xCss: number, yCss: number): number[];
   area(this: void, xCss: number, yCss: number, widthCss: number, heightCss: number): number[];
@@ -99,7 +104,12 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     if (manual) {
       Object.defineProperty(performance, 'now', { value: () => time });
     }
-    const faults = { noContext: false, noRendererInfo: false, failLink: false };
+    const faults = {
+      noContext: false,
+      noRendererInfo: false,
+      failLink: false,
+      holdPrograms: false,
+    };
     const trace: Trace = {
       writes: [],
       createdBuffers: 0,
@@ -241,7 +251,16 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
         trace.reads++;
         return next();
       });
+      const parallel = faults.holdPrograms;
+      if (parallel) {
+        wrap('getProgramParameter', ([, param], next) =>
+          param === 0x91b1 ? !faults.holdPrograms : next(),
+        );
+      }
       wrap('getExtension', ([name], next) => {
+        if (parallel && name === 'KHR_parallel_shader_compile') {
+          return { COMPLETION_STATUS_KHR: 0x91b1 };
+        }
         if (name === 'WEBGL_debug_renderer_info') {
           trace.rendererInfoQueries++;
           if (faults.noRendererInfo) {

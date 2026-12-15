@@ -51,7 +51,7 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   draw(frame: RenderFrame, blend?: DetailBlend): boolean;
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
-  batchSceneChunks(update: () => void): void;
+  batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
@@ -73,7 +73,7 @@ export function createWebGL2Backend(
   return createBackend(canvas, options, false).backend;
 }
 
-/** @experimental Spike #10 only. Transitions operate on opaque volumes in a single view. */
+/** @experimental Transitions operate on opaque volumes in a single view. */
 export interface ExperimentalLodBackend extends WebGL2Backend {
   drawTransition(frame: RenderFrame, transition: LodTransition): boolean;
 }
@@ -148,6 +148,7 @@ function createBackend(
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let viewNumber = 0;
   let batchingSceneChunks = false;
+  let batchedGpuOps = false;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let pendingChunkUploads = 0;
@@ -208,8 +209,13 @@ function createBackend(
     }
     releaseRenderer();
     clearDescriptors();
+    // Keep diagnostics after disposal without retaining the interrupted
+    // upload's generator and scene through a lazily captured stack.
     error =
-      cause instanceof WebGL2Error ? cause : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
+      cause instanceof WebGL2Error
+        ? new WebGL2Error(cause.code, cause.message, cause.program)
+        : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
+    error.stack = error.toString();
     transition('failed');
   }
 
@@ -228,9 +234,19 @@ function createBackend(
         }
       }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
+      if (token !== epoch) {
+        return;
+      }
       generation = new WebGLRenderer(context, ownsContext, experimentalLod);
+      if (token !== epoch) {
+        generation.dispose();
+        return;
+      }
       renderer = generation;
     } catch (cause) {
+      if (token !== epoch) {
+        return;
+      }
       // Keep factory callbacks asynchronous even when allocation fails.
       pollTimer = setTimeout(() => {
         if (token !== epoch) {
@@ -276,13 +292,20 @@ function createBackend(
         for (const [id, overlay] of overlays) {
           generation.setOverlay(id, overlay);
         }
+        if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+          return;
+        }
         generation.resources.check('Upload retained scene chunks');
       } catch (cause) {
         fail(cause);
         return;
       }
-      if (!context.isContextLost()) {
-        gpuRenderer = rendererName(context);
+      const name =
+        state === 'pending' && renderer === generation && !context.isContextLost()
+          ? rendererName(context)
+          : null;
+      if (state === 'pending' && renderer === generation && !context.isContextLost()) {
+        gpuRenderer = name;
         try {
           transition('ready');
         } finally {
@@ -323,7 +346,9 @@ function createBackend(
     if (state === 'ready' && renderer && !context.isContextLost()) {
       try {
         apply(renderer);
-        if (chunkOperation && !batchingSceneChunks) {
+        if (batchingSceneChunks) {
+          batchedGpuOps = true;
+        } else if (chunkOperation) {
           renderer.resources.check(chunkOperation);
         }
       } catch (cause) {
@@ -370,19 +395,28 @@ function createBackend(
   canvas.addEventListener('webglcontextrestored', onRestored);
   start();
 
-  function batchSceneChunks(update: () => void): void {
+  function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {
+      if (batchingSceneChunks && !onlyIfMutated) {
+        batchedGpuOps = true;
+      }
       update();
       return;
     }
     // WebGL retains errors until read. Check the synchronous replacement
-    // before notifying observers, without a round trip for each chunk.
+    // before notifying observers, without a round trip for each chunk,
+    // and allow per-frame lazy batches to skip gl.getError() when no GPU mutations occurred.
     batchingSceneChunks = true;
+    batchedGpuOps = false;
     try {
       update();
     } finally {
+      const checkNeeded = batchedGpuOps;
       batchingSceneChunks = false;
-      updateGpu((active) => active.resources.check('Replace scene chunks'));
+      batchedGpuOps = false;
+      if (!onlyIfMutated || checkNeeded) {
+        updateGpu((active) => active.resources.check('Replace scene chunks'));
+      }
     }
   }
 
@@ -414,7 +448,9 @@ function createBackend(
       return submittedInstances;
     },
     instanceCount(id, frame) {
-      return state === 'ready' ? renderer!.instanceCount(id, frame.palette) : 0;
+      return state === 'ready' && !context.isContextLost()
+        ? renderer!.instanceCount(id, frame.palette)
+        : 0;
     },
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);

@@ -6,11 +6,22 @@ import {
   mount,
   Prisms,
   type AccessibilityHandle,
+  type GraphInstallation,
+  type GraphOptions,
+  type GraphSnapshot,
+  type GraphSource,
+  type GraphState,
   type InteractionController,
   type PyramidSceneOptions,
   type ViewportNavigationHandle,
 } from 'strategl';
-import type { PyramidRef, PyramidSource, SceneSnapshot, WorldPack } from 'strategl/layout';
+import type {
+  LayoutGraph,
+  PyramidRef,
+  PyramidSource,
+  SceneSnapshot,
+  WorldPack,
+} from 'strategl/layout';
 
 const camera = createViewportCamera();
 const nav: ViewportNavigationHandle = attachViewportNavigation(
@@ -79,6 +90,49 @@ engine.setPreviews([
 engine.dispose();
 // @ts-expect-error The runtime mount target must be an HTML element.
 mount({}, { scene });
+
+declare const input: LayoutGraph;
+declare const initialSnapshot: GraphSnapshot;
+// @ts-expect-error GraphSnapshot payload is opaque to callers.
+void initialSnapshot.result;
+const workerFactory = () => new Worker('./layout.js', { type: 'module' });
+const graph: GraphSource = {
+  input,
+  version: initialSnapshot.version,
+  initialSnapshot,
+  signal: new AbortController().signal,
+  workerFactory,
+};
+const host = document.createElement('div');
+const options: GraphOptions = { lod: { maxInstances: 48_000 } };
+const live = mount(host, {
+  graph,
+  ...options,
+  workerFactory,
+  interaction: { selection: [] },
+  onGraphState(state: GraphState) {
+    const installation: GraphInstallation = state.installation;
+    if (state.stage === 'revoked') {
+      // @ts-expect-error A revocation does not disclose the previous graph.
+      void state.version;
+    } else if (state.stage === 'ready') {
+      live.interaction.sync({ installation, selection: [] });
+    }
+  },
+});
+const nextToken: GraphInstallation = live.setGraph(graph, options);
+void nextToken;
+live.revokeGraph();
+// @ts-expect-error A numeric attempt cannot identify a mounted installation.
+live.interaction.sync({ installation: 1, selection: [] });
+// @ts-expect-error A graph always needs an instance budget.
+live.setGraph(graph);
+// @ts-expect-error A graph always needs an instance budget, including at mount.
+mount(host, { graph });
+// @ts-expect-error Mount accepts exactly one source.
+mount(host, { scene, graph, ...options });
+// @ts-expect-error An empty source cannot produce a frame.
+mount(host, {});
 
 declare const root: PyramidRef;
 const source: PyramidSource = {

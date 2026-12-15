@@ -79,44 +79,6 @@ export function copyPorts(
   return Object.freeze(result);
 }
 
-export function normalizedBox(raw: unknown, context: string): AssemblyBox {
-  const box = checkObject(raw, context);
-  const min = own(box, 'min');
-  const max = own(box, 'max');
-  const material = own(box, 'material');
-  check(
-    Array.isArray(min) &&
-      min.length === 3 &&
-      Array.isArray(max) &&
-      max.length === 3 &&
-      typeof material === 'string',
-    `Invalid normalized box in ${context}`,
-  );
-  const low: [number, number, number] = [0, 0, 0];
-  const high: [number, number, number] = [0, 0, 0];
-  const maxValues: readonly unknown[] = max;
-  forEachDense(min, `${context}.min`, (value, i) => {
-    const upper = maxValues[i];
-    check(
-      Object.hasOwn(maxValues, i) &&
-        typeof value === 'number' &&
-        typeof upper === 'number' &&
-        Number.isFinite(value) &&
-        Number.isFinite(upper) &&
-        value >= 0 &&
-        value < upper &&
-        upper <= 1,
-      `Invalid normalized box in ${context}`,
-    );
-    const lo = normZero(Math.fround(value));
-    const hi = normZero(Math.fround(upper));
-    check(lo < hi, `Box collapses in Float32 in ${context}`);
-    low[i] = lo;
-    high[i] = hi;
-  });
-  return { min: low, max: high, material };
-}
-
 export function enclosingBox(boxes: readonly AssemblyBox[], material: string): AssemblyBox {
   const min: [number, number, number] = [1, 1, 1];
   const max: [number, number, number] = [0, 0, 0];

@@ -18,7 +18,7 @@ interface SegmentBuffer {
 type SegmentOutput = number[] | SegmentBuffer;
 
 export interface ObjectDecorSegments {
-  readonly outline: SegmentOutput;
+  readonly outline: SegmentOutput | undefined;
   readonly contact: SegmentOutput;
 }
 
@@ -135,6 +135,34 @@ const RING_POINTS = /* @__PURE__ */ Array.from({ length: 16 }, (_, index) => {
 });
 const FOOTPRINT_TICK_REACH = 0.18;
 const ORIGIN_CROSS_REACH = 0.21;
+const PORT_CROSS_SCALE = 0.45;
+
+/** Grid ticks and the origin cross always span distinct chunk-local points.
+ * A pack can choose a port radius too small for one or both arms to survive. */
+export function gridDebugRows(
+  object: ObjectDecorPlacement,
+  radiusWorld: number,
+  debug: DebugFlags,
+): number {
+  let rows = (debug.footprint ? 4 : 0) + (debug.origin ? 2 : 0);
+  if (!debug.ports) {
+    return rows;
+  }
+  const { u, v, footprint, ports } = object;
+  const reach = radiusWorld * PORT_CROSS_SCALE;
+  if (reach > Number.EPSILON * Math.max(u + footprint[0], v + footprint[1])) {
+    return rows + 2 * ports.length;
+  }
+  // Match addPolyline's samePoint test for a single axis.
+  for (let i = 0; i < ports.length; i++) {
+    const port = ports[i]!;
+    const x = u + port.u;
+    const y = v + port.v;
+    rows += Number(Math.fround(x + reach - (x - reach)) !== 0);
+    rows += Number(Math.fround(y + reach - (y - reach)) !== 0);
+  }
+  return rows;
+}
 
 export function objectDecorRadius(radiusWorld: number): number {
   return Math.max(radiusWorld, FOOTPRINT_TICK_REACH, ORIGIN_CROSS_REACH);
@@ -157,10 +185,10 @@ export function appendObjectDecor(
     origin,
   } = object;
   const z = mode === 'plan' ? 0 : object.z;
-  if (base) {
+  if (base && out.outline) {
     addPolyline(out.outline, footprintPath(u, v, z, spanU, spanV), true);
   }
-  if (debug?.footprint) {
+  if (debug?.footprint && out.outline) {
     const gap = 0.035;
     const reach = FOOTPRINT_TICK_REACH;
     const midU = u + spanU / 2;
@@ -183,7 +211,8 @@ export function appendObjectDecor(
     ]);
   }
   if (base || debug?.ports) {
-    for (const port of ports) {
+    for (let i = 0; i < ports.length; i++) {
+      const port = ports[i]!;
       const pu = u + port.u;
       const pv = v + port.v;
       const pz = mode === 'plan' ? 0 : z + port.z;
@@ -195,7 +224,7 @@ export function appendObjectDecor(
         );
       }
       if (debug?.ports) {
-        addCross(out.contact, pu, pv, pz, radiusWorld * 0.45);
+        addCross(out.contact, pu, pv, pz, radiusWorld * PORT_CROSS_SCALE);
       }
     }
   }
@@ -208,7 +237,9 @@ export function appendObjectDecor(
 /** Reserve the maximum number of whole segments. Collapsed vertices use fewer rows. */
 export function allocateObjectDecor(objects: number, ports: number): ObjectDecorSegments {
   return {
-    outline: { data: new Float64Array(objects * 4 * SEGMENT_STRIDE), length: 0 },
+    outline: objects
+      ? { data: new Float64Array(objects * 4 * SEGMENT_STRIDE), length: 0 }
+      : undefined,
     contact: { data: new Float64Array(ports * RING_POINTS.length * SEGMENT_STRIDE), length: 0 },
   };
 }
@@ -222,7 +253,7 @@ export function objectDecorBatches(
   field: WorldFieldStyle,
 ): PolylineBatch[] {
   const lines: PolylineBatch[] = [];
-  if (out.outline.length > 0) {
+  if (out.outline?.length) {
     lines.push({
       color: 'outline',
       widthUnit: 'css',

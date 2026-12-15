@@ -261,6 +261,8 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     specimens: [],
+    setGraph: vi.fn(),
+    revokeGraph: vi.fn(),
     patchAttribute: vi.fn(),
     setWorldPack: vi.fn(),
     flyTo: vi.fn(),
@@ -268,6 +270,7 @@ async function runSimulatedFrames(
     dispose: vi.fn(),
     zoomAt: (...args) => camera.zoomAt(...args),
     interaction: {
+      installation: null,
       getTarget: vi.fn(),
       select: vi.fn(),
       subscribe: vi.fn(),

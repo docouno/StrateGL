@@ -1,4 +1,5 @@
 import { check, isAttachedArrayBuffer } from '../guards.js';
+import type { TargetSnapshot } from '../interaction/target-index.js';
 import { createObjectColumns, objectColumns } from '../layout/columns.js';
 import type { Container } from '../layout/model.js';
 import type { PyramidAddress, PyramidObject, PyramidPart } from '../layout/pyramid.js';
@@ -11,7 +12,7 @@ import type {
   PackedNode,
   SceneSnapshot,
 } from '../layout/snapshot.js';
-import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
+import type { RuntimeSummaryRegion, RuntimeSummaryTree } from './selector.js';
 import {
   coarseSilhouette,
   getFastSilhouetteResolver,
@@ -33,7 +34,7 @@ type ObjectChunk = Pick<
 export interface PyramidPickView {
   readonly part: InternalPyramidPart;
   readonly world: CompiledWorldPack;
-  readonly model: SummaryTree;
+  readonly model: RuntimeSummaryTree;
   readonly objects: readonly PyramidObject[];
   readonly addresses: readonly PyramidAddress[];
   readonly silhouettes: readonly AssemblySilhouette[];
@@ -53,7 +54,7 @@ export interface PyramidView extends PyramidPickView {
 const views = new WeakMap<PyramidPart, PyramidPickView>();
 const known = new WeakSet<PyramidView>();
 
-export function isPyramidView(data: SceneData): data is PyramidView {
+export function isPyramidView(data: TargetSnapshot): data is PyramidView {
   return known.has(data as PyramidView);
 }
 
@@ -103,7 +104,7 @@ function collectRows(part: InternalPyramidPart) {
     );
   }
 
-  const regions = summaries.map((summary, i): SummaryRegion => {
+  const regions = summaries.map((summary, i): RuntimeSummaryRegion => {
     const peak = summary.peak;
     const rank = peak && ranks.get(peak.id)!;
     return {
@@ -129,7 +130,7 @@ function collectRows(part: InternalPyramidPart) {
       unloaded: i > 0,
     };
   });
-  const model: SummaryTree = {
+  const model: RuntimeSummaryTree = {
     regions,
     root: 0,
     regionByFragment: Int32Array.from(primaries),
@@ -158,10 +159,12 @@ export function createPyramidPickView(
   check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
   const rows = collectRows(part);
   const silhouettes = rows.objects.map((object) => {
-    const { silhouette } = resolve.call(world, {
-      ...request(object),
-      detail: 'coarse',
-    });
+    const { silhouette } = Reflect.apply(resolve, world, [
+      {
+        ...request(object),
+        detail: 'coarse',
+      },
+    ]);
     const height =
       silhouette.type === 'rectangle'
         ? 0

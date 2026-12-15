@@ -13,10 +13,17 @@ export default defineConfig({
       name: 'count-tree-builds',
       transform(code, id) {
         if (id.endsWith('/layout/packed-tree.ts')) {
-          return code.replace(
-            'export function packTree(',
-            'export function packTree(...args) { globalThis.treeBuilds = (globalThis.treeBuilds ?? 0) + 1; return build(...args); } function build(',
+          // Small trees finish inline in both paths. Larger trees always use the iterator.
+          const count = 'globalThis.treeBuilds = (globalThis.treeBuilds ?? 0) + 1;';
+          const small = code.replace(/function packSmallTree\([^)]*\)[^{]*\{/, '$& ' + count);
+          const counted = small.replace(
+            /export function\* packTreeSteps\([^)]*\)[^{]*\{/,
+            '$& if (leafCount > SPATIAL_NODE_SIZE) ' + count,
           );
+          if (small === code || counted === small) {
+            throw new Error('Transfer probe cannot find the tree builder');
+          }
+          return counted;
         }
       },
     },

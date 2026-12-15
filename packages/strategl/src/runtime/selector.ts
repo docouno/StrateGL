@@ -1,7 +1,7 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
-import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
+import type { SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import {
   contains,
@@ -60,7 +60,7 @@ function buffer(size: number) {
   };
 }
 
-const OPEN_PITCH = 6;
+export const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
 const RESERVE_DENOMINATOR = 50;
 
@@ -72,11 +72,22 @@ function reaches(pitch: number, threshold: number): boolean {
   return pitch >= threshold - 4 * Number.EPSILON * threshold;
 }
 
+export interface RuntimeSummaryRegion extends SummaryRegion {
+  /** True on frontier regions whose children/objects are not loaded in memory. */
+  readonly unloaded?: boolean;
+}
+
+export interface RuntimeSummaryTree extends SummaryTree {
+  readonly regions: readonly RuntimeSummaryRegion[];
+  /** True when terminals only supply Coarse pages (no Full detail pages). */
+  readonly coarseOnly?: boolean;
+}
+
 // Walk through technical parts only. A primary contributes its whole footprint,
 // even if only one corner intersects. A set of objects contributes one slot pitch.
 export function visibleExtent(
   index: TargetIndex,
-  regions: readonly SummaryRegion[],
+  regions: readonly RuntimeSummaryRegion[],
   root: number,
   camera: CameraView,
   retained?: Uint32Array,
@@ -161,7 +172,7 @@ function focusRegion(
   }
   const rank = slot - index.containerCount;
   if (rank >= 0) {
-    return visibleRank(index, camera, rank, 0) ? model.regionByRank[rank]! : -1;
+    return visibleRank(index, camera, index.peak?.rank ?? rank) ? model.regionByRank[rank]! : -1;
   }
   const { regions } = model;
   const primary = model.regionByFragment[index.primaryFragments[slot]!]!;
@@ -294,7 +305,7 @@ export interface Selector {
   ): Selection;
 }
 
-export function createSelector(index: TargetIndex, model: SummaryTree): Selector {
+export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): Selector {
   const { root, regions } = model;
   const precomputed = index.storage === 'pyramid';
   const size = regions.length;
@@ -418,10 +429,11 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       return hideRoot(cost);
     }
     prices.accept?.(root);
-    // A distant overview has no candidate to reserve space for. Avoid
-    // pricing every summary page a second time at the wider margin.
+    // The first delivery has the final extent but no replacement pages.
+    // A distant or unexpandable root has no candidate to reserve space for.
     let reserve = 0;
     if (
+      (regions[root]!.children.length > 0 || regions[root]!.rows.length > 0) &&
       reaches(
         camera.cellPitchCss(regions[root]!.extent),
         summaryThreshold(previous?.openOrder[root]),

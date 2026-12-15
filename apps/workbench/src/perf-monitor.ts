@@ -27,6 +27,7 @@ export class PerfMonitor {
   private source: Source | null = null;
   private inputs: AbortController | null = null;
   private quiet = false;
+  private clearedWhileQuiet = false;
   private readonly subscribers = new Set<() => void>();
   private readonly intervals: number[] = [];
   private previousAt: number | null = null;
@@ -112,6 +113,7 @@ export class PerfMonitor {
     this.inputs = null;
     this.source = null;
     this.quiet = false;
+    this.clearedWhileQuiet = false;
     this.state('disposed');
   }
 
@@ -119,17 +121,34 @@ export class PerfMonitor {
     this.endSeries();
     this.frameStats = null;
     this.maxInstances = null;
+    if (this.quiet) {
+      this.clearedWhileQuiet = true;
+    }
     const map = state === 'ready' ? this.source?.getStats().pyramid : null;
     this.publish(
       map?.state === 'loading' ? 'loading' : map?.state === 'error' ? 'unavailable' : state,
     );
   }
 
+  clearFrame(): void {
+    this.state(this.source?.getStats().state ?? 'pending');
+  }
+
   setQuiet(quiet: boolean): void {
     this.quiet = quiet;
+    if (quiet) {
+      this.clearedWhileQuiet = false;
+    }
     this.endSeries();
     if (this.source) {
       const stats = this.source.getStats();
+      if (!quiet && this.clearedWhileQuiet) {
+        this.clearedWhileQuiet = false;
+        this.frameStats = null;
+        this.maxInstances = null;
+        this.refresh(stats);
+        return;
+      }
       if (stats.state === 'ready' && stats.frameId > 0) {
         // Frames submitted while quiet belong to the unbounded benchmark.
         if (stats.frameId !== this.frameStats?.frameId) {

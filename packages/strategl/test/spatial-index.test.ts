@@ -18,8 +18,13 @@ import {
   type SceneSnapshot,
   type SpatialIndex,
 } from '../src/layout.js';
-import { groundColumns } from '../src/layout/columns.js';
-import { packTree, treeLevelCount, treeNodeCount } from '../src/layout/packed-tree.js';
+import { groundColumnPool } from '../src/layout/columns.js';
+import {
+  packTree,
+  packTreeSteps,
+  treeLevelCount,
+  treeNodeCount,
+} from '../src/layout/packed-tree.js';
 import { f64AddUp, froundUp } from '../src/layout/round-bounds.js';
 import { decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { sampleScene } from './scene-fixture.js';
@@ -67,6 +72,45 @@ const plan: CameraView = {
 };
 
 describe('spatial index', () => {
+  it('can pause inside key generation, radix sorting, leaf writes and parent reduction', () => {
+    const count = 8193;
+    const nodes = treeNodeCount(count);
+    const leaves = new Float64Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      leaves.set([i, i, i + 1, i + 1], i * 4);
+    }
+    const tree = {
+      dimensions: 2 as const,
+      boxes: new Float64Array(nodes * 4).fill(-1),
+      indices: new Uint32Array(nodes),
+      levels: new Uint32Array(treeLevelCount(count)),
+    };
+    const unset = 0xffffffff;
+    const keys = new Uint32Array(count).fill(unset);
+    const scratch = new Uint32Array(count).fill(unset);
+    const steps = packTreeSteps(tree, 0, 0, count, leaves, keys, scratch, new Uint32Array(256));
+    const pauses = new Set<string>();
+    while (!steps.next().done) {
+      if (keys[0] !== unset && keys[count - 1] === unset) {
+        pauses.add('keys');
+      }
+      if (scratch.some((row) => row !== unset) && scratch.includes(unset)) {
+        pauses.add('radix');
+      }
+      if (tree.boxes[0] !== -1 && tree.boxes[4 * (count - 1)] === -1) {
+        pauses.add('leaves');
+      }
+      if (tree.boxes[4 * count] !== -1 && tree.levels[1] === 0) {
+        pauses.add('parents');
+      }
+    }
+    expect([...pauses]).toEqual(['keys', 'radix', 'leaves', 'parents']);
+    expect(tree.levels.at(-1)).toBe(nodes);
+    expect(tree.boxes.includes(-1)).toBe(false);
+    const expected = Array.from({ length: count }, (_, i) => i).sort((a, b) => keys[a]! - keys[b]!);
+    expect([...tree.indices.subarray(0, count)]).toEqual(expected);
+  });
+
   it('transfers exactly one buffer via unified getTransferList and is byte-deterministic', () => {
     const snapshot = packScene(
       buildFlatScene({ nodeCount: 10_000, seed: 42, origin: { u: 1e6, v: -1e6 } }),
@@ -75,7 +119,11 @@ describe('spatial index', () => {
     const index = buildSpatialIndex(snapshot);
     const repeated = buildSpatialIndex(snapshot);
     const bytes = new Uint8Array(index.buffer).slice();
-    expect(new Uint8Array(repeated.buffer)).toEqual(bytes);
+    const expectSameBytes = (buffer: ArrayBuffer) => {
+      expect(buffer.byteLength).toBe(bytes.length);
+      expect(new Uint8Array(buffer).every((byte, i) => byte === bytes[i])).toBe(true);
+    };
+    expectSameBytes(repeated.buffer);
     const transfer = getTransferList(index);
     expect(transfer).toEqual([index.buffer]);
     expect(() => getTransferList(null as unknown as SpatialIndex)).toThrow(RangeError);
@@ -88,7 +136,7 @@ describe('spatial index', () => {
     expect(index.buffer.byteLength).toBe(0);
     expect(() => getTransferList(index)).toThrow(RangeError);
     expect(() => queryFrustumChunks(index, camera)).toThrow(RangeError);
-    expect(new Uint8Array(received.buffer)).toEqual(bytes);
+    expectSameBytes(received.buffer);
     expect(received.geometryRevision).toBe(Number.MAX_SAFE_INTEGER);
     expect(queryFrustumChunks(received, camera)).toEqual(hits);
   });
@@ -989,7 +1037,7 @@ describe('spatial index', () => {
         },
       ],
     }).chunks[0]!;
-    const emptyTables = { ...template, ground: groundColumns([]) };
+    const emptyTables = { ...template, ground: groundColumnPool(0).full };
     const extremeA: SceneSnapshot = {
       ...base,
       chunks: [

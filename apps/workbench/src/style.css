@@ -188,6 +188,19 @@ a:focus-visible {
   flex: 1;
   padding-inline: 5px;
 }
+.graph-actions {
+  margin-top: 12px;
+}
+.panel nav button:disabled,
+.controls button:disabled,
+.controls button[aria-disabled='true'] {
+  cursor: default;
+  opacity: 0.55;
+}
+.assets-wait {
+  margin: 18px;
+  color: var(--muted);
+}
 .controls p {
   margin: 10px 0;
   color: var(--muted);

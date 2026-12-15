@@ -1,5 +1,8 @@
 import { check, isPlainObject } from '../guards.js';
-import { validateAccessibilityOptions } from '../interaction/accessibility.js';
+import {
+  validateAccessibilityOptions,
+  type PreparedAccessibilityOptions,
+} from '../interaction/accessibility.js';
 import { validateInteractionOptions, type ActiveController } from '../interaction/controller.js';
 import type { EngineInteraction, EngineOptions } from './engine.js';
 import { checkLodBudget } from './scene.js';
@@ -31,6 +34,9 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
   }
 
   const api: EngineInteraction = {
+    get installation() {
+      return current?.installation ?? null;
+    },
     get selection() {
       return current?.selection ?? EMPTY_SELECTION;
     },
@@ -137,30 +143,49 @@ export function prepareInteractionSettings(
   readonly reset: NonNullable<EngineOptions['interaction']>;
 } {
   check(raw === undefined || isPlainObject(raw), 'Expected interaction controller options');
-  const initial = raw === undefined ? {} : { ...raw };
+  if (raw === undefined) {
+    return { initial: {}, reset: {} };
+  }
+  const parsed = validateInteractionOptions(raw, false);
   if (isPyramid) {
-    const parsed = validateInteractionOptions(initial);
     check(
       parsed.selection.length === 0 && parsed.hoveredId === null,
       'Expected empty initial pyramid interaction',
     );
   }
+  const callbacks: NonNullable<EngineOptions['interaction']> = {
+    ...(parsed.onHoverChange !== undefined && { onHoverChange: parsed.onHoverChange }),
+    ...(parsed.onSelectionChange !== undefined && { onSelectionChange: parsed.onSelectionChange }),
+    ...(parsed.onBackgroundClick !== undefined && { onBackgroundClick: parsed.onBackgroundClick }),
+    ...(parsed.onFocusChange !== undefined && { onFocusChange: parsed.onFocusChange }),
+  };
+  const initial: NonNullable<EngineOptions['interaction']> = {
+    ...callbacks,
+    ...(parsed.selectionControlled
+      ? { selection: parsed.selection }
+      : parsed.selection.length > 0
+        ? { defaultSelection: parsed.selection }
+        : {}),
+    ...(parsed.hoverControlled
+      ? { hover: parsed.hoveredId }
+      : parsed.hoveredId !== null
+        ? { defaultHover: parsed.hoveredId }
+        : {}),
+  };
   // Keep the ownership modes and callbacks, never the previous proposal.
   const reset: NonNullable<EngineOptions['interaction']> = {
-    ...initial,
-    ...(initial.selection !== undefined && { selection: [] }),
-    ...(initial.hover !== undefined && { hover: null }),
+    ...callbacks,
+    ...(parsed.selectionControlled && { selection: [] }),
+    ...(parsed.hoverControlled && { hover: null }),
   };
-  delete (reset as { defaultSelection?: unknown }).defaultSelection;
-  delete (reset as { defaultHover?: unknown }).defaultHover;
   return { initial, reset };
 }
 
 export function prepareAccessibilitySettings(
   raw: EngineOptions['accessibility'],
-): NonNullable<EngineOptions['accessibility']> {
-  check(raw === undefined || isPlainObject(raw), 'Expected accessibility options');
-  const settings = raw === undefined ? {} : { ...raw };
-  validateAccessibilityOptions(settings);
-  return settings;
+): PreparedAccessibilityOptions {
+  if (raw === undefined) {
+    return {};
+  }
+  return validateAccessibilityOptions(raw);
 }

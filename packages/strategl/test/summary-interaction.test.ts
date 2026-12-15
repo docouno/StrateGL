@@ -3,6 +3,7 @@ import {
   acceptsKeyboardInput,
   awaitingFocus,
   createInteractionControllerWithLifetime,
+  dispatchInput,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type ActiveController,
@@ -14,6 +15,7 @@ import {
 } from '../src/interaction/focus-traversal.js';
 import {
   buildTargetIndex,
+  isResident,
   idAtSlot,
   targetFor,
   type TargetIndex,
@@ -49,6 +51,9 @@ function overview(index: TargetIndex) {
     throw new Error('Expected resident fixture');
   }
   const snapshot = index.snapshot;
+  if (!isResident(snapshot)) {
+    throw new Error('Expected resident fixture');
+  }
   const model = buildSummaries(
     snapshot,
     ({ chunk, kind, row }) => snapshot.chunks[chunk]![kind].heightEnvelope[row]!,
@@ -142,7 +147,12 @@ function hit(controller: ActiveController, id: string) {
   };
 }
 
-function fixture(controlled = false, landmark = false, hasPresentation = () => true) {
+function fixture(
+  controlled = false,
+  landmark = false,
+  hasPresentation = () => true,
+  isHitCurrent = () => true,
+) {
   const focus = vi.fn<(event: FocusChangeEvent) => void>();
   const hover = vi.fn<(event: HoverChangeEvent) => void>();
   const selection = vi.fn();
@@ -150,14 +160,16 @@ function fixture(controlled = false, landmark = false, hasPresentation = () => t
   const { controller, presentation } = createInteractionControllerWithLifetime(
     {
       snapshot: snapshot(landmark),
-      ...(controlled && { selection: ['n2'], hover: 'n3' }),
-      onFocusChange: focus,
-      onHoverChange: hover,
-      onSelectionChange: selection,
+      interaction: {
+        ...(controlled && { selection: ['n2'], hover: 'n3' }),
+        onFocusChange: focus,
+        onHoverChange: hover,
+        onSelectionChange: selection,
+      },
       invalidate,
     },
     () => true,
-    undefined,
+    isHitCurrent,
     undefined,
     hasPresentation,
   );
@@ -213,6 +225,41 @@ function step(table: FocusTraversal, backwards = false) {
   }
   return result;
 }
+
+it.each(['applyClickHit', 'applyHoverHit'] as const)(
+  'reports a committed %s only once if a subscriber invalidates the hit',
+  (method) => {
+    let current = true;
+    const { controller, open, show, selection, hover } = fixture(
+      false,
+      false,
+      undefined,
+      () => current,
+    );
+    show(open);
+    controller.subscribe(() => {
+      current = false;
+    });
+    const target = hit(controller, 'n0');
+    expect(dispatchInput(controller, (input) => input[method](target))).toBeUndefined();
+    const event = method === 'applyClickHit' ? selection : hover;
+    expect(event.mock.calls).toMatchObject([[{ source: 'scene', hit: null }]]);
+  },
+);
+
+it('abandons a hover frame when focus changes after target preparation', () => {
+  const { controller, presentation, open, show, hover } = fixture();
+  show(open);
+  const target = hit(controller, 'n0');
+  presentation.prepare(open, target);
+  controller.setFocus('B');
+  presentation.commit();
+  presentation.flush();
+  expect(controller.focusedId).toBe('B');
+  expect(controller.hoveredId).toBeNull();
+  expect(controller.getHighlights()).toMatchObject([{ id: 'B', roles: ['focused'] }]);
+  expect(hover).not.toHaveBeenCalled();
+});
 
 it('skips resident hidden branches and updates accessible owners on both cold and warm paths', () => {
   const { index, controller, show, open, closed, root, partial } = fixture();
@@ -616,7 +663,7 @@ function pyramidFixture(graph = summaryGraph(), controlled = false) {
     maxInstances: 32_000,
   });
   const { controller, presentation } = createInteractionControllerWithLifetime(
-    { snapshot: scene.snapshot, ...(controlled && { selection: [], hover: null }) },
+    { interaction: controlled ? { selection: [], hover: null } : {}, snapshot: scene.snapshot },
     () => true,
   );
   const index = getControllerTargetIndex(controller)!;

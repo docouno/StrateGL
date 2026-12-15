@@ -241,8 +241,9 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
     },
     { origin: { u: -16, v: 0 } },
   );
-  // n7 ends at u=0. Repacking the same placement one unit over moves that
-  // edge from the end of one chunk to the interior of a different chunk.
+  // Repacking the same placement one unit over moves the edge at u=0
+  // from the end of one chunk to the interior of a different chunk.
+  expect(scene.placements[19]).toMatchObject({ entityId: 'n19', u: -1, v: 1 });
   const heights = scene.placements.map(() => Math.fround(0.36));
   for (const u of [-16, -15]) {
     const snapshot = packScene({ ...scene, origin: { u, v: 0 } });
@@ -259,7 +260,7 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
       const shown = draw();
       expect(frame(camera).view.visibleInstances).toBe(expected);
       expect(shown.view.visibleInstances).toBe(expected);
-      expect(shown.view.targets.visible('n7')).toBe(Boolean(expected));
+      expect(shown.view.targets.visible('n19')).toBe(Boolean(expected));
       expect(probe.decode(camera, shown).get(-1, 1).objects).toBe(expected);
     }
     const v = mode === 'plan' ? 1.5 : 1;
