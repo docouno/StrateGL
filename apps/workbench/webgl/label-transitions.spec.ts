@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import type { MapLabel } from 'strategl';
-import { stride } from './labels-geometry.js';
+import { expectSeparated, stride } from './labels-geometry.js';
 import { summaryPage } from './runtime-summaries-fixture.js';
 import { neighbors } from './summary-graph.js';
 
@@ -44,6 +44,7 @@ for (const mode of ['plan', 'isometric'] as const) {
             weight,
             side,
             pitch,
+            anchor,
             detailTransition,
             submittedInstances,
             visibleInstances,
@@ -86,6 +87,10 @@ for (const mode of ['plan', 'isometric'] as const) {
       const kinds = a ? [2, 1, 3, 3, 2, 1, 4] : [2, 1, 0, 0, 0, 0, 0, 2, 1, 4];
       const cost = kinds.length;
       expect(frame.rows.filter((_, j) => j % stride === 10)).toEqual(kinds);
+      expectSeparated([frame.rows.slice(0, -3 * stride), frame.rows.slice(-3 * stride)]);
+      expect(frame.rows[0]! + 4).toBeCloseTo(frame.anchor.x, 3);
+      // The pointer meets either the region floor or the four-unit peak.
+      expect(frame.rows[1]! + 9).toBeCloseTo(frame.anchor.y, 0);
       expect(frame.detail).toBe(a ? 'summary' : 'mixed');
       expect(frame.visibleInstances).toBe(a ? 2 : 65);
       expect(frame.labels).toEqual([{ order: frame.draws - 2, instances: cost }]);

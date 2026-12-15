@@ -28,12 +28,16 @@ function fixture() {
       last = text;
     },
     getImageData(_x: number, _y: number, width: number, height: number) {
-      if (last === this.fail) {throw new Error('Bad raster');}
+      if (last === this.fail) {
+        throw new Error('Bad raster');
+      }
       const data = new Uint8ClampedArray(width * height * 4);
       reads.push(data.byteLength);
       const pixel =
         last === this.clipped ? 0 : width * 12 + (this.substitute && last.length > 1 ? 14 : 12);
-      if (last !== this.empty) {data.set([255, 128, 64, 128], pixel * 4);}
+      if (last !== this.empty) {
+        data.set([255, 128, 64, 128], pixel * 4);
+      }
       return { data };
     },
   };
@@ -102,9 +106,13 @@ it('bounds unique CPU pixel stores across cold delivery, warm reuse and disposal
   const owned = () => {
     const buffers = new Set<ArrayBufferLike>();
     for (const obj of [text, text.sdf, text.runs, text['distance']]) {
-      if (!obj) {continue;}
+      if (!obj) {
+        continue;
+      }
       for (const field of Object.values(obj) as unknown[]) {
-        if (ArrayBuffer.isView(field)) {buffers.add(field.buffer);}
+        if (ArrayBuffer.isView(field)) {
+          buffers.add(field.buffer);
+        }
       }
     }
     return [...buffers].reduce(

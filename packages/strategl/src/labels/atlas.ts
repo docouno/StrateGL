@@ -69,16 +69,22 @@ export class Atlas implements LabelPage {
     // Bound the temporary index by the atlas, even for a million owners.
     const revoked = new Set<string>();
     for (const entry of this.slots) {
-      if (entry) {revoked.add(entry.key);}
+      if (entry) {
+        revoked.add(entry.key);
+      }
     }
     if (labels) {
       for (const label of labels) {
-        if (!revoked.size) {return;}
+        if (!revoked.size) {
+          return;
+        }
         revoked.delete(label.text);
       }
     }
     for (const entry of this.slots) {
-      if (entry && revoked.has(entry.key)) {this.remove(entry);}
+      if (entry && revoked.has(entry.key)) {
+        this.remove(entry);
+      }
     }
   }
 

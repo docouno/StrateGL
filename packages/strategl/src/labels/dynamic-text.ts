@@ -127,7 +127,9 @@ export class DynamicText {
         if (old?.revision === this.revision || pending.has(c)) {
           continue;
         }
-        if (!old) {missing++;}
+        if (!old) {
+          missing++;
+        }
         if (missing > atlas.availableGlyphs) {
           return false;
         }

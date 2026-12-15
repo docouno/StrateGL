@@ -309,32 +309,26 @@ for (const mode of ['plan', 'isometric'] as const) {
             } // Each plate starts with a pointer.
             groups.at(-1)!.push(...screen!.slice(j, j + stride));
           }
-          if (sample.time === 0) {
-            expect(groups.slice(0, 5).map(kinds)).toEqual([
-              ...(mode === 'plan'
-                ? [[4], [3, 3, 3]]
-                : [
-                    [3, 3, 3],
-                    [2, 1, 4],
-                  ]),
-              [2, 1, 4],
-              [2, 1, 0, 0, 0, 0, 0],
-              [2, 1, 3, 3],
-            ]);
-            // The hall and the street both have a single shaped quad. Check
-            // the pointer tips against the authored owners as well as kinds.
-            const [bay, next] = sample.pose;
-            const scale = next!.x - bay!.x;
-            const iso = mode === 'isometric';
-            const pointerX = (index: number) => groups[index]![0]! + 4;
-            if (iso) {
-              expect(pointerX(1)).toBeCloseTo(bay!.x, 3);
-            }
-            expect(pointerX(2)).toBeCloseTo(bay!.x + scale * (iso ? 8.5 : 4.5), 3);
-            expect(pointerX(3)).toBeCloseTo(bay!.x - scale * 11.5, 3);
-            expect(pointerX(4)).toBeCloseTo(bay!.x + scale * (iso ? 17.5 : 13), 3);
+          const iso = mode === 'isometric';
+          expect(groups.slice(0, 5).map(kinds)).toEqual([
+            iso ? [3, 3, 3] : [4],
+            iso ? [2, 1, 4] : [3, 3, 3],
+            [2, 1, 4],
+            [2, 1, 0, 0, 0, 0, 0],
+            [2, 1, 3, 3],
+          ]);
+          // The hall and the street both have a single shaped quad. Check
+          // the pointer tips against their owners throughout the flight.
+          const [bay, next] = sample.pose;
+          const scale = next!.x - bay!.x;
+          const pointerX = (index: number) => groups[index]![0]! + 4;
+          if (iso) {
+            expect(pointerX(1)).toBeCloseTo(bay!.x, 3);
           }
-          expect(groups.length).toBeGreaterThanOrEqual(density === 'dense' ? 8 : 4);
+          expect(pointerX(2)).toBeCloseTo(bay!.x + scale * (iso ? 8.5 : 4.5), 3);
+          expect(pointerX(3)).toBeCloseTo(bay!.x - scale * 11.5, 3);
+          expect(pointerX(4)).toBeCloseTo(bay!.x + scale * (iso ? 17.5 : 13), 3);
+          expect(groups.length).toBeGreaterThanOrEqual(density === 'dense' ? 8 : 5);
           expectSeparated(groups);
         }
         frames.push(on.map(({ rows, pose }) => ({ rows, pose })));
