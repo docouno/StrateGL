@@ -170,7 +170,7 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   }
 
   return {
-    isContextLost: () => ctx.isContextLost(),
+    isContextLost: () => ctx.isContextLost?.() === true,
     measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined {
       const simple = SIMPLE.test(text);
       const dir = simple ? 'ltr' : direction(text);

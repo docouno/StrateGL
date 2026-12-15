@@ -28,6 +28,7 @@ export class DynamicText {
   private staging: Uint8Array | undefined;
   private readonly missing: number[] = [];
   private readonly stamps: Stamp[] = [];
+  private readonly failedGlyphs = new Set<number>();
   private unavailable = false;
   cancelled = false;
   private lightInk = false;
@@ -46,6 +47,9 @@ export class DynamicText {
   begin(lightInk: boolean): void {
     this.cancelled = false;
     this.unavailable = false;
+    if (this.failedGlyphs.size) {
+      this.failedGlyphs.clear();
+    }
     this.fonts?.refresh();
     this.lightInk = lightInk;
   }
@@ -134,7 +138,7 @@ export class DynamicText {
         return false;
       }
       if (!out) {
-        return true;
+        return !!entry || this.validRaster();
       }
       if (entry) {
         this.runs!.touch(entry);
@@ -181,6 +185,11 @@ export class DynamicText {
         if (old?.revision === this.revision) {
           continue;
         }
+        // Different words can share a failed read. Check the entire
+        // word before rasterizing even its first missing character.
+        if (this.failedGlyphs.has(variant * 65536 + c)) {
+          return false;
+        }
         // Only the prefix belongs to this word. Reuse it even on a full
         // page, where an entire frame of rejected words can hit this path.
         let j = 0;
@@ -198,7 +207,7 @@ export class DynamicText {
         return false;
       }
       if (!out) {
-        return true;
+        return !count || this.validRaster();
       }
       const atlas = (this.sdf ??= new Atlas(1));
       for (let i = 0; i < count; i++) {
@@ -209,6 +218,7 @@ export class DynamicText {
             return false;
           }
         } catch {
+          this.failedGlyphs.add(variant * 65536 + missing[i]!);
           return false;
         }
         if (!glyph) {

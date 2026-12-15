@@ -178,6 +178,46 @@ it('retries a missing canvas once per requested frame without poisoning any name
   text.dispose();
 });
 
+it('uses a functioning canvas even when the host cannot report context loss', () => {
+  const { ctx, text, reserve } = fixture();
+  Reflect.deleteProperty(ctx, 'isContextLost');
+  for (const name of ['京', '北京', 'é', 'Á', '👩‍🚀', 'محطة A 12']) {
+    expect(reserve(name)).toBe(true);
+  }
+  text.dispose();
+});
+
+it.each(['京', 'é'])(
+  'checks a cold %s tile with cached bounds before applying the area limit',
+  (name) => {
+    const { ctx, text, paint } = roads(3, (i) => (i === 1 ? name.repeat(16) : 'I'), 10);
+    expect(paint(50)).toEqual([1, 0]);
+    ctx.lost = true;
+    expect(paint(90)).toEqual([2, 0]);
+    expect(paint(50)).toEqual([2, 0]);
+    expect(paint(50)).toEqual([2, 0]);
+    ctx.lost = false;
+    expect(paint(50)).toEqual([1, 0]);
+    text.dispose();
+  },
+);
+
+it('skips repeated prefixes when different names share a glyph that failed this frame', () => {
+  const { ctx, text, paint } = roads(1024, (i) => '北京' + String.fromCharCode(0x5100 + i));
+  const read = vi.spyOn(ctx, 'getImageData');
+  ctx.fail = '京';
+  expect(paint(5)).toEqual([0, 0]);
+  read.mockClear();
+  expect(paint(5)).toEqual([0, 0]);
+  expect(read).toHaveBeenCalledTimes(2);
+  ctx.fail = '';
+  read.mockClear();
+  expect(paint(5)).toEqual([0, 5]);
+  expect(paint(5)).toEqual([0, 5]);
+  expect(read).toHaveBeenCalledTimes(3);
+  text.dispose();
+});
+
 it.each(['京', '北京', 'é', 'محطة A 12'])(
   'discards a transparent read during context loss and restores text state for %s',
   (name) => {
@@ -354,6 +394,11 @@ it('rejects a complete CJK candidate on the last bad mask, preserving earlier pi
   expect(text.sdf!.get('北'.charCodeAt(0), 0)).toBeUndefined();
   expect(text.sdf!.tiles.map((t) => t.key)).toEqual(['中'.charCodeAt(0)]);
   ctx.fail = '';
+  expect(text.reserve(line, out)).toBe(false);
+  expect(text.reserve(text.measure('京', 18, 'shape')!, out)).toBe(true);
+  text.release();
+  text.begin(false);
+  expect(reserve('中')).toBe(true);
   expect(text.reserve(line, out)).toBe(true);
   expect(out[0]!.u0).toBe(out[2]!.u0);
   expect(text.sdf!.tiles).toHaveLength(3);
