@@ -34,6 +34,8 @@ interface Focus {
 export interface Selection {
   readonly level: Uint8Array;
   readonly active: readonly number[];
+  /** Previously admitted steps still eligible while the only roof is unavailable. */
+  readonly held: readonly number[];
   readonly openOrder: Uint32Array;
   readonly fullOrder: Uint32Array;
   readonly focusRegion: number;
@@ -49,6 +51,7 @@ function buffer(size: number) {
   return {
     level: new Uint8Array(size),
     active: [] as number[],
+    held: [] as number[],
     openOrder: new Uint32Array(size),
     fullOrder: new Uint32Array(size),
     focusRegion: -1,
@@ -70,10 +73,12 @@ export function remapSelection(
   const mapped = buffer(size);
   mapped.focusRegion = previous.focusRegion < 0 ? -1 : remap(previous.focusRegion);
   mapped.focusRevision = previous.focusRevision;
-  for (const old of previous.active) {
+  const shown = previous.active.length > 0;
+  const destination = shown ? mapped.active : mapped.held;
+  for (const old of shown ? previous.active : previous.held) {
     const i = remap(old);
     if (i >= 0) {
-      mapped.active.push(i);
+      destination.push(i);
       mapped.level[i] = previous.level[old]!;
       mapped.openOrder[i] = previous.openOrder[old]!;
       mapped.fullOrder[i] = previous.fullOrder[old]!;
@@ -216,8 +221,8 @@ function focusRegion(
   const old = previous?.focusRevision === focus.revision ? previous.focusRegion : -1;
   const pitch = camera.cellPitchCss(SLOT_PITCH);
   let i = primary;
-  // A budget refusal clears the admitted step, not the user's binding.
-  // Only offer() may decide whether that step can actually open again.
+  // Keep the user's binding through a budget refusal. Only offer() may
+  // decide whether that step can actually open again.
   if (
     old > primary &&
     old < owner.end &&
@@ -369,12 +374,12 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     previousRefusal?: Pick<Selection, 'requiredInstances'>,
   ): Selection {
     const result = previous === a ? b : a;
-    const { level, active, openOrder, fullOrder } = result;
-    for (const i of active) {
+    const { level, active, held, openOrder, fullOrder } = result;
+    for (const i of active.length ? active : held) {
       level[i] = HIDDEN;
       openOrder[i] = fullOrder[i] = 0;
     }
-    active.length = 0;
+    active.length = held.length = 0;
     result.cost = result.deferredExpansions = 0;
     result.requiredInstances = null;
     result.focusRevision = focus.revision;
@@ -402,6 +407,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
 
     function prioritize(i: number, pitch: number, full: boolean, retained?: number) {
       const part = regions[i]!;
+      if (!covered && retained) {
+        held.push(i);
+      }
       const focused = i <= goal && goal < part.end && (!full || focusObject);
       queue.priority[i] = focused ? 0 : retained || Infinity;
       queue.measure[i] = pitch;
@@ -625,8 +633,19 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     }
     if (!covered) {
       roofRefused = refused;
-      return hideRoot(required);
+      hideRoot(required);
+      // Reprice a retained roof when outlines change, even below the entry
+      // threshold. Probes alone cannot grant history or publish a target.
+      if (previous && (refused || demand.length)) {
+        for (const i of held) {
+          openOrder[i] = previous.openOrder[i]!;
+        }
+      } else {
+        held.length = 0;
+      }
+      return result;
     }
+    held.length = 0;
     for (let j = 0; j < rejected; j++) {
       if (queue.priority[deferred[j]!] === 0) {
         focusDeferred = true;

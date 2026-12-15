@@ -132,6 +132,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     budget = 32_000,
     options: {
       history?: LodHistory;
+      awaitingCoverage?: Parameters<typeof createLodFrame>[10];
       interaction?: Parameters<typeof createLodFrame>[6];
     } = {},
   ) {
@@ -162,6 +163,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
       false,
       undefined,
       options.history,
+      options.awaitingCoverage,
     );
     let last: Selection | undefined;
     let shown: RegionView | undefined;

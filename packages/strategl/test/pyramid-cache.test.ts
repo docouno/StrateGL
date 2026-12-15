@@ -526,6 +526,46 @@ it('prevents a fourth visible operation from crowding out the next command', asy
   next.cancel();
 });
 
+it('accepts a version with inherited properties from the address provider', async () => {
+  const { runtime, reads, locations, locate } = prepare();
+  const location = locations.get('B1')!;
+  locate.mockResolvedValueOnce({ ...location, version: Object.create(version) as typeof version });
+  const control = new AbortController();
+  const target = runtime.resolve('B1', undefined, control.signal);
+  await settle();
+  reads[0]!.succeed();
+  expect(await target).toMatchObject({ object: { id: 'B1' } });
+  control.abort();
+});
+
+it.each([true, false])('keeps observer errors outside a retry (hint %s)', async (hint) => {
+  const { runtime, reads, hooks, locations, ids } = prepare();
+  runtime.commit([], [ids[0]!], [], 1);
+  reads[0]!.fail();
+  await settle();
+  expect(runtime.detail().failed).toBe(1);
+
+  const error = new Error('Observer failed');
+  hooks.error.mockImplementation(() => {
+    throw error;
+  });
+  const report = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation(() => {});
+  const control = new AbortController();
+  try {
+    const target = runtime.resolve('A1', hint ? locations.get('A1') : undefined, control.signal);
+    await settle();
+    expect(reads[1]!.signal.aborted).toBe(false);
+    reads[1]!.succeed();
+    expect(await target).toMatchObject({ object: { id: 'A1' } });
+    expect(runtime.detail()).toMatchObject({ failed: 0, lastError: null });
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report.mock.calls[0]![0]).toThrow(error);
+  } finally {
+    report.mockRestore();
+    control.abort();
+  }
+});
+
 it('treats a synchronous supplier throw as a failed operation without stranding a route', async () => {
   const { runtime, ids, reveal } = prepare(leaves(), 8, {
     loadPart() {
@@ -775,22 +815,39 @@ it('clears a route-only error when that same part is read for visibility', async
   expect(runtime.detail().lastError).toBeNull();
 });
 
-function roofMap(paths = ['AB', 'C', 'D', 'EF'], budget = paths[0]!, short?: keyof PyramidLimits) {
+function roofMap(
+  paths = ['AB', 'C', 'D', 'EF'],
+  budget = paths[0]!,
+  {
+    short,
+    heights = [28, 23, 29],
+    maxInstances = 32_000,
+    textSizes = {},
+  }: {
+    short?: keyof PyramidLimits;
+    heights?: number[];
+    maxInstances?: number;
+    textSizes?: Record<string, number>;
+  } = {},
+) {
+  const parents = new Map<string, string>();
+  for (const path of paths) {
+    [...path].forEach((id, i) => parents.set(id, path[i - 1] ?? 'R'));
+  }
   const graph: LayoutGraph = {
     containers: [
       { id: 'R', parentId: null },
-      ...paths.flatMap((path) =>
-        [...path].map((id, i) => ({ id, parentId: i ? path[i - 1]! : 'R' })),
-      ),
+      ...Array.from(parents, ([id, parentId]) => ({ id, parentId })),
     ],
     nodes: paths.flatMap((path) => {
       const containerId = path.at(-1)!;
-      return [28, 23, 29].map((heightEnvelope, i) => ({
+      const size = textSizes[containerId] ?? 0;
+      return heights.map((heightEnvelope, i) => ({
         id: containerId + i,
         containerId,
         heightEnvelope,
         footprint: [1, 1] as const,
-        attributes: { metric: 0 },
+        attributes: { metric: 0, ...(i === 0 && size ? { text: 'x'.repeat(size) } : {}) },
       }));
     }),
     landmarks: [],
@@ -823,18 +880,31 @@ function roofMap(paths = ['AB', 'C', 'D', 'EF'], budget = paths[0]!, short?: key
   if (short) {
     cache[short]--;
   }
-  const { runtime, reads } = openCache(opened, packets, cache);
+  const { runtime, reads, reveal } = openCache(opened, packets, cache);
   const world = compileWorldPack(Prisms);
-  const row = parts.get(paths[0]!.at(-1)!)!.objects[0]!;
+  const leaf = parts.get(paths[0]!.at(-1)!)!;
+  const row = leaf.objects[0]!;
+  const revealRow = () => reveal(row.id, { id: row.id, version, terminal: leaf.firstTerminal });
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
   let history: LodHistory | undefined;
-  function frame(key = 1) {
-    const scene = preparePyramidScene(opened, world, 'test', { maxInstances: 32_000 });
+  function frame(dpr = 1) {
+    const scene = preparePyramidScene(opened, world, 'test', { maxInstances });
     const draw = drawPrepared(scene.stage(runtime.parts));
-    const result = draw.replay(camera, 1, 32_000, history ? { history } : {})();
-    history = result.lod.history;
-    runtime.commit(result.lod.used, result.lod.demand, [], key);
+    const result = draw.replay(camera, dpr, maxInstances, {
+      ...(history && { history }),
+      awaitingCoverage: runtime.awaitingCoverage,
+    })();
+    const { lod } = result;
+    history = lod.history;
+    runtime.commit(lod.used, lod.demand, [], lod.demandKey);
     return result;
+  }
+  function open() {
+    camera.fitBounds(
+      { ...opened.summary.bounds, maxHeightZ: opened.summary.peak!.height },
+      { paddingCss: 8, durationMs: 0 },
+    );
+    expect(frame().count).toBeGreaterThan(0);
   }
   function focus() {
     // Only the roof of the exact non-peak intersects this tiny frustum.
@@ -843,19 +913,55 @@ function roofMap(paths = ['AB', 'C', 'D', 'EF'], budget = paths[0]!, short?: key
   }
   const id = (name: string) => parts.get(name)!.ref.partId;
   const requests = () => reads.map((read) => names.get(read.id)).join('');
-  return { runtime, opened, reads, requests, camera, row, focus, frame, id };
+  const done = new Set<Read>();
+  const pending = () => reads.filter((read) => !done.has(read) && !read.signal.aborted);
+  async function reply(name: string, fail = false) {
+    const read = pending().find((item) => item.id === id(name));
+    if (!read) {
+      throw new Error(`Missing request for ${name} in ${requests()}`);
+    }
+    done.add(read);
+    if (fail) {
+      read.fail();
+    } else {
+      read.succeed();
+    }
+    await settle();
+  }
+  async function finish(dpr = 1, stalled = '') {
+    for (let turn = 0; turn < 16; turn++) {
+      const shown = frame(dpr);
+      const next = pending().find((read) => !stalled.includes(names.get(read.id)!));
+      if (!next) {
+        return shown;
+      }
+      await reply(names.get(next.id)!);
+    }
+    throw new Error(`Reads did not settle (${requests()})`);
+  }
+  return {
+    runtime,
+    reads,
+    requests,
+    camera,
+    row,
+    focus,
+    frame,
+    id,
+    open,
+    reply,
+    finish,
+    pending,
+    revealRow,
+  };
 }
 
 it.each([false, true])(
   'finishes the only visible roof before a competing probe can evict its parent (opening %s)',
   async (openingFrame) => {
-    const { runtime, opened, camera, focus, row, reads, requests, frame } = roofMap();
+    const { runtime, open, focus, row, reads, requests, frame } = roofMap();
     if (openingFrame) {
-      camera.fitBounds(
-        { ...opened.summary.bounds, maxHeightZ: opened.summary.peak!.height },
-        { paddingCss: 8, durationMs: 0 },
-      );
-      expect(frame(0).count).toBeGreaterThan(0);
+      open();
     }
     focus();
     frame();
@@ -945,29 +1051,28 @@ it.each(['retry', 'leave'])(
       failed: 1,
       lastError: { operation: 'part', partId: id('B') },
     });
-    const key = action === 'retry' ? 1 : 3;
     if (action === 'retry') {
       runtime.retry();
     } else {
       runtime.commit([], [], [], 2);
       expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
-      frame(key);
+      frame();
     }
     expect(requests()).toBe('ABEFA');
     expect(runtime.detail()).toMatchObject({ pending: 1, failed: 0, lastError: null });
     reads[4]!.succeed();
     await settle();
-    frame(key);
+    frame();
     reads[5]!.succeed();
     await settle();
-    expect(frame(key).view.targets.visible(row.id)).toBe(true);
+    expect(frame().view.targets.visible(row.id)).toBe(true);
   },
 );
 
 it.each(['maxBytes', 'maxRecords'] as const)(
   'parks both unaffordable prefixes at one unit below %s without polling',
   async (axis) => {
-    const { runtime, focus, frame, reads, requests } = roofMap(undefined, 'AB', axis);
+    const { runtime, focus, frame, reads, requests } = roofMap(undefined, 'AB', { short: axis });
     focus();
     for (let i = 0; i < 2; i++) {
       frame();
@@ -979,6 +1084,155 @@ it.each(['maxBytes', 'maxRecords'] as const)(
       expect(runtime.detail()).toMatchObject({ pending: 0, budgetBlocked: 2, failed: 0 });
     }
     expect(requests()).toBe('AE');
+  },
+);
+
+function roofEdge(maxInstances: number, overlap: number) {
+  const map = roofMap(undefined, 'AB', {
+    maxInstances,
+    heights: [28, ...Array<number>(13).fill(23), 29],
+  });
+  const { row, camera } = map;
+  const zoom = 8192;
+  const offset = (overlap * 2 - camera.heightCss) / zoom - Math.sqrt(1.5) * row.height;
+  camera.flyTo({ centerU: row.u + offset, centerV: row.v + offset, zoom }, 0);
+  return map;
+}
+
+it('restores background input once the last visible candidate is ruled out', async () => {
+  const { frame, finish, runtime } = roofEdge(20, -10);
+  expect(frame().view.targets.unsupported).toBe(true);
+  const sky = await finish();
+  expect(sky.count).toBe(0);
+  expect(sky.view.targets.unsupported).toBe(false);
+  expect(sky.lod.demand.length).toBeGreaterThan(0);
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, budgetBlocked: 0 });
+});
+
+it.each([12, 20])(
+  'rechecks the roof edge after a backing resize at a limit of %i',
+  async (maxInstances) => {
+    // Less than half a backing pixel at DPR 1, but visible at DPR 2.
+    const { row, finish, requests, frame } = roofEdge(maxInstances, 0.47);
+    const narrow = await finish();
+    expect(narrow.count).toBe(0);
+    expect(narrow.view.targets.unsupported).toBe(false);
+    const before = requests();
+    const wide = await finish(2);
+    expect(requests().length).toBeGreaterThan(before.length);
+    expect(wide.choice.requiredInstances).toBe(maxInstances === 12 ? 20 : null);
+    expect(wide.view.targets.unsupported).toBe(maxInstances === 12);
+    expect(wide.view.targets.visible(row.id)).toBe(maxInstances === 20);
+    expect(wide.count).toBe(maxInstances === 20 ? 20 : 0);
+    const after = requests();
+    frame(2);
+    expect(requests()).toBe(after);
+  },
+);
+
+async function competingRoofs(centerU: number, failC = false) {
+  // C fits beside A and D. The larger B must wait until D can be evicted.
+  const map = roofMap(['AB', 'AC', 'DE', 'DF'], 'ADC', {
+    heights: [100, 90, 101],
+    textSizes: { B: 300, E: 20, F: 20 },
+  });
+  map.open();
+  map.camera.flyTo({ centerU, centerV: centerU - 55, zoom: 10 }, 0);
+  map.frame();
+  await map.reply('A');
+  map.frame();
+  expect(map.runtime.detail().budgetBlocked).toBeGreaterThan(0);
+  await map.reply('C', failC);
+  map.frame();
+  await map.reply('D');
+  map.frame();
+  const readsFor = (name: string) => map.reads.filter((read) => read.id === map.id(name));
+  return { ...map, readsFor };
+}
+
+it('retains a visible sibling while its larger neighbor is over budget', async () => {
+  const { finish, runtime, readsFor } = await competingRoofs(-52);
+  expect((await finish()).view.targets.visible('C0')).toBe(true);
+  expect(readsFor('C')).toHaveLength(1);
+  expect(readsFor('B')).toHaveLength(0);
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0 });
+});
+
+it('finishes an untested sibling without repeating a rejected roof probe', async () => {
+  const { finish, runtime, readsFor } = await competingRoofs(-56);
+  expect((await finish()).count).toBe(0);
+  expect(readsFor('B')).toHaveLength(1);
+  expect(readsFor('C')).toHaveLength(1);
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, budgetBlocked: 0 });
+});
+
+it('finishes an untested sibling while preserving a failed roof for explicit retry', async () => {
+  const { camera, finish, runtime, readsFor, id } = await competingRoofs(-54, true);
+  const shown = await finish();
+  expect(shown.view.targets.visible('B0')).toBe(true);
+  expect(shown.view.targets.visible('C0')).toBe(false);
+  camera.flyTo({ centerU: -53, centerV: -108, zoom: 10 }, 0);
+  expect((await finish()).view.targets.visible('B0')).toBe(true);
+  expect(runtime.detail()).toMatchObject({
+    pending: 0,
+    failed: 1,
+    lastError: { operation: 'part', partId: id('C') },
+  });
+  expect(readsFor('C')).toHaveLength(1);
+  runtime.retry();
+  const retried = await finish();
+  expect(retried.view.targets.visible('B0')).toBe(true);
+  expect(retried.view.targets.visible('C0')).toBe(true);
+  expect(readsFor('B')).toHaveLength(1);
+  expect(readsFor('C')).toHaveLength(2);
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
+});
+
+it('drops an offscreen failure when switching to a plan view of its sibling', async () => {
+  const { camera, finish, runtime, frame, reads } = await competingRoofs(-54, true);
+  camera.setViewMode('plan');
+  camera.flyTo({ centerU: 4.5, centerV: 4.5, zoom: 256 }, 0);
+  expect((await finish()).view.targets.visible('B0')).toBe(true);
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
+  const count = reads.length;
+  runtime.retry();
+  frame();
+  expect(reads).toHaveLength(count);
+});
+
+it.each([false, true])(
+  'admits a new parent while three siblings stall after a pan (shared command %s)',
+  async (command) => {
+    const { camera, open, frame, reply, pending, id, revealRow, finish, runtime, reads } = roofMap(
+      ['AB', 'AC', 'AG', 'DE', 'DF'],
+      'ABCDEFG',
+    );
+    camera.setViewMode('plan');
+    open();
+    camera.flyTo({ centerU: 5.5, centerV: 12.5, zoom: 20 }, 0);
+    frame();
+    await reply('A');
+    frame();
+    const stalled = pending();
+    expect(new Set(stalled.map((read) => read.id))).toEqual(new Set(['B', 'C', 'G'].map(id)));
+    const target = command ? revealRow() : undefined;
+    camera.flyTo({ centerU: 5.5, centerV: 17, zoom: 10 }, 0);
+    frame();
+    expect(pending().map((read) => read.id)).toContain(id('D'));
+    expect(runtime.detail().pending).toBeLessThanOrEqual(command ? 4 : 3);
+    const count = reads.length;
+    for (let turn = 0; turn < 4; turn++) {
+      frame();
+    }
+    expect(reads).toHaveLength(count);
+    const shown = await finish(1, 'BCG');
+    expect(shown.view.targets.visible('E0')).toBe(true);
+    if (target) {
+      expect(stalled.find((read) => read.id === id('B'))!.signal.aborted).toBe(false);
+      await reply('B');
+      expect(await target.result).toMatchObject({ object: { id: 'B0' } });
+      target.cancel();
+    }
   },
 );
 

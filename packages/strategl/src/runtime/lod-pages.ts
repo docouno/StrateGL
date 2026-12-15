@@ -18,6 +18,7 @@ import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
 import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
+import type { PyramidCache } from './pyramid-cache.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import {
   createSelector,
@@ -239,10 +240,9 @@ function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
   };
 }
 
-// A probe can lose its only visible roof when the cache advances to a
-// sibling. Keep the minimum proven price for this view without pinning
-// the packet, its slots or the old projection.
-interface RoofRefusal extends CameraView {
+// The same view determines which probes may be repeated and which
+// refusal still explains a missing roof after its packet was evicted.
+interface ProbeView extends CameraView {
   readonly budget: number;
   readonly surfaceMargin: number;
   readonly stroke: number;
@@ -251,6 +251,9 @@ interface RoofRefusal extends CameraView {
   readonly focusOrigin: string | null;
   readonly reveal: string | null;
   readonly selection: readonly string[];
+  readonly revision: number;
+  readonly cost: number;
+  readonly refused: boolean;
   readonly requiredInstances: number | null;
 }
 
@@ -258,7 +261,7 @@ export interface LodHistory {
   readonly model: RuntimeSummaryTree;
   readonly selection: Selection;
   readonly transition: DetailHistory | undefined;
-  readonly refusal: RoofRefusal | undefined;
+  readonly probe: ProbeView | undefined;
 }
 
 function resumeHistory(
@@ -292,6 +295,7 @@ export function createLodFrame(
   fromOverview = false,
   isCurrent: () => boolean = () => true,
   history?: LodHistory,
+  awaitingCoverage?: PyramidCache['awaitingCoverage'],
 ) {
   const { summary, ground, detail, budget, lazy, deferred } = pages;
   const model: RuntimeSummaryTree = summary.overview.model;
@@ -301,8 +305,9 @@ export function createLodFrame(
   const blocks: string[] = [];
   const transition = createDetailTransition(index, model);
   let committed = history && resumeHistory(history, index, transition);
-  let refusal = history?.refusal;
-  let pendingRefusal: RoofRefusal | undefined;
+  let probe = history?.probe;
+  let demandKey = probe?.revision ?? 0;
+  let surfaceMargin = 0;
   if (!history && fromOverview) {
     // Rebind the successful summary by its identity in the new model.
     // Neither target slots nor part ordinals survive the handoff.
@@ -798,54 +803,66 @@ export function createLodFrame(
   let rowsB = 0;
   const used: number[] = [];
 
-  function priorRefusal(surfaceMargin: number): RoofRefusal | undefined {
-    return refusal &&
-      refusal.mode === camera.mode &&
-      refusal.centerU === camera.centerU &&
-      refusal.centerV === camera.centerV &&
-      refusal.zoom === camera.zoom &&
-      refusal.widthCss === camera.widthCss &&
-      refusal.heightCss === camera.heightCss &&
-      refusal.budget === budget &&
-      refusal.surfaceMargin === surfaceMargin &&
-      refusal.stroke === stroke &&
-      refusal.outline === (frame.palette?.outline[3] !== 0) &&
-      refusal.focusRevision === interaction.intent.revision &&
-      refusal.focusOrigin === interaction.focusOrigin &&
-      refusal.reveal === interaction.reveal &&
-      refusal.selection === interaction.selection
-      ? refusal
-      : undefined;
+  function sameView(view: ProbeView): boolean {
+    return (
+      view.mode === camera.mode &&
+      view.centerU === camera.centerU &&
+      view.centerV === camera.centerV &&
+      view.zoom === camera.zoom &&
+      view.widthCss === camera.widthCss &&
+      view.heightCss === camera.heightCss &&
+      view.budget === budget &&
+      view.surfaceMargin === surfaceMargin &&
+      view.stroke === stroke &&
+      view.outline === (frame.palette?.outline[3] !== 0) &&
+      view.focusRevision === interaction.intent.revision &&
+      view.focusOrigin === interaction.focusOrigin &&
+      view.reveal === interaction.reveal &&
+      view.selection === interaction.selection
+    );
   }
 
-  function nextRefusal(
-    prior: RoofRefusal | undefined,
-    surfaceMargin: number,
-  ): RoofRefusal | undefined {
-    if (!selector.roofRefused) {
-      return;
-    }
-    if (prior?.requiredInstances === choice.requiredInstances) {
-      return prior;
-    }
-    const { mode, centerU, centerV, zoom, widthCss, heightCss } = camera;
-    return {
-      mode,
-      centerU,
-      centerV,
-      zoom,
-      widthCss,
-      heightCss,
-      budget,
-      surfaceMargin,
-      stroke,
-      outline: frame.palette?.outline[3] !== 0,
-      focusRevision: interaction.intent.revision,
-      focusOrigin: interaction.focusOrigin,
-      reveal: interaction.reveal,
-      selection: interaction.selection,
-      requiredInstances: choice.requiredInstances,
-    };
+  // This storage belongs to the new projection. A staged replacement must
+  // never edit the previous frame's view before it has drawn successfully.
+  const snapshot = {
+    mode: camera.mode,
+    centerU: 0,
+    centerV: 0,
+    zoom: 0,
+    widthCss: 0,
+    heightCss: 0,
+    budget,
+    surfaceMargin: 0,
+    stroke: 0,
+    outline: false,
+    focusRevision: 0,
+    focusOrigin: null as string | null,
+    reveal: null as string | null,
+    selection: interaction.selection,
+    revision: 0,
+    cost: 0,
+    refused: false,
+    requiredInstances: null as number | null,
+  };
+  function commitView(): void {
+    snapshot.mode = camera.mode;
+    snapshot.centerU = camera.centerU;
+    snapshot.centerV = camera.centerV;
+    snapshot.zoom = camera.zoom;
+    snapshot.widthCss = camera.widthCss;
+    snapshot.heightCss = camera.heightCss;
+    snapshot.surfaceMargin = surfaceMargin;
+    snapshot.stroke = stroke;
+    snapshot.outline = frame.palette?.outline[3] !== 0;
+    snapshot.focusRevision = interaction.intent.revision;
+    snapshot.focusOrigin = interaction.focusOrigin;
+    snapshot.reveal = interaction.reveal;
+    snapshot.selection = interaction.selection;
+    snapshot.revision = demandKey;
+    snapshot.cost = choice.cost;
+    snapshot.refused = selector.roofRefused;
+    snapshot.requiredInstances = choice.requiredInstances;
+    probe = snapshot;
   }
 
   // An open part supplies all child summaries. A closed summary needs
@@ -916,7 +933,10 @@ export function createLodFrame(
 
   return {
     get history(): LodHistory | undefined {
-      return committed && { model, selection: committed, transition: transition.history, refusal };
+      return committed && { model, selection: committed, transition: transition.history, probe };
+    },
+    get demandKey(): number {
+      return demandKey;
     },
     get used(): readonly number[] {
       return used;
@@ -950,7 +970,9 @@ export function createLodFrame(
     },
     commit(): void {
       committed = choice;
-      refusal = pendingRefusal;
+      if (index.storage === 'pyramid') {
+        commitView();
+      }
       transition.commit(choice, step);
     },
     prepare(
@@ -964,8 +986,8 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
-      const surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
-      const prior = priorRefusal(surfaceMargin);
+      surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
+      const prior = probe && sameView(probe) ? probe : undefined;
       choice = selector.select(
         camera,
         budget,
@@ -973,9 +995,13 @@ export function createLodFrame(
         prices,
         previous ?? committed,
         surfaceMargin,
-        prior,
+        prior?.refused ? prior : undefined,
       );
-      pendingRefusal = nextRefusal(prior, surfaceMargin);
+      // A cheaper cut can admit an earlier refusal. The first visible
+      // roof can also make a previously empty sibling eligible.
+      demandKey =
+        (probe?.revision ?? 0) +
+        Number(!prior || choice.cost < prior.cost || (!prior.cost && choice.cost > 0));
       step = transition.prepare(camera, choice, now, reduced);
       if (
         step &&
@@ -1029,9 +1055,11 @@ export function createLodFrame(
       }
       activeCost = choice.cost;
       // Both an unanswered probe and a refused roof suspend background clicks.
-      const awaitingCoverage =
-        !choice.active.length && (selector.demand.length > 0 || selector.roofRefused);
-      return views.prepare(camera, choice, shown, awaitingCoverage);
+      const uncovered =
+        !choice.active.length &&
+        (selector.roofRefused ||
+          (awaitingCoverage?.(selector.demand, demandKey) ?? selector.demand.length > 0));
+      return views.prepare(camera, choice, shown, uncovered);
     },
     append(view: RegionView, out: string[], intact?: () => boolean): number | null {
       try {

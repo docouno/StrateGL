@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { pickScene } from '../src/interaction/pick.js';
 import {
   buildLayoutPyramid,
   openPyramidPart,
@@ -335,7 +336,7 @@ it('retains the first visible summary above the ground and probes past an unaffo
   expect(final.cost).toBe(30);
 });
 
-it('blocks input on a refused roof in the hysteresis band even without a retry price', () => {
+function isolatedRoof() {
   const { root, project, open } = delivery(
     {
       containers: [
@@ -357,33 +358,43 @@ it('blocks input on a refused roof in the hysteresis band even without a retry p
   const b = open(open(root));
   const roof = b.objects.find((o) => o.id === 'B0')!;
   const peak = b.objects.find((o) => o.id === 'B49')!;
-  const model = project();
-  for (const budget of [56, 55]) {
-    const offset = 0.2 - Math.sqrt(1.5) * peak.height;
-    const camera = createViewportCamera({
-      mode: 'isometric',
-      widthCss: 640,
-      heightCss: 420,
-      centerU: peak.u + offset,
-      centerV: peak.v + offset,
-      zoom: 8192,
-    });
-    const interaction = {
-      intent: { id: null, revision: 0 },
-      focusOrigin: null,
-      focusAncestors: [],
-      reveal: null,
-      selection: [] as string[],
-      selected: new Set<string>(),
-    };
+  const offset = 0.2 - Math.sqrt(1.5) * peak.height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: peak.u + offset,
+    centerV: peak.v + offset,
+    zoom: 8192,
+  });
+  const interaction = {
+    intent: { id: null as string | null, revision: 0 },
+    focusOrigin: null as string | null,
+    focusAncestors: ['A', 'R'],
+    reveal: null,
+    selection: [] as string[],
+    selected: new Set<string>(),
+  };
+  function aim(pitch: number) {
+    const zoom = pitch / Math.sqrt(1.25);
+    const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
+    camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
+  }
+  return { camera, interaction, aim, model: project(), partId: b.ref.partId };
+}
+
+it.each([55, 56])(
+  'reprices the retained roof after focus and selection clear at %i rows',
+  (budget) => {
+    const { camera, interaction, aim, model, partId } = isolatedRoof();
     const draw = model.replay(camera, 1, budget, { interaction });
     expect(draw().view.targets.visible('B49')).toBe(true);
     interaction.selection = ['B0'];
     interaction.selected.add('B0');
+    interaction.intent = { id: 'B', revision: 1 };
+    interaction.focusOrigin = 'B';
     draw();
-    const zoom = 5.5 / Math.sqrt(1.25);
-    const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
-    camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
+    aim(5.5);
     for (let i = 0; i < 2; i++) {
       const { choice, view, count, lod } = draw();
       expect(lod.demand).toEqual([]);
@@ -392,9 +403,55 @@ it('blocks input on a refused roof in the hysteresis band even without a retry p
       expect(view.targets.visible('B0')).toBe(budget === 56);
       expect(view.targets.unsupported).toBe(budget === 55);
     }
-    camera.flyTo({ centerU: -1000, centerV: -1000, zoom }, 0);
+
+    interaction.intent = { id: null, revision: 2 };
+    interaction.focusOrigin = null;
+    const withoutFocus = draw();
+    expect(withoutFocus.view.targets.unsupported).toBe(budget === 55);
+    expect(withoutFocus.count).toBe(budget === 56 ? 56 : 0);
+
+    interaction.selection = [];
+    interaction.selected.clear();
+    const resume = model.replay(camera, 1, budget, {
+      interaction,
+      history: withoutFocus.lod.history!,
+    });
+    const { count, view } = resume();
+    expect(count).toBe(50);
+    expect(view.targets.unsupported).toBe(false);
+    expect(pickScene(model.binding, camera, 320, 418, 'coarse', undefined, view)).toMatchObject({
+      id: 'B0',
+      face: 'top',
+      address: { source: 'object', partId, row: 0 },
+    });
+    camera.flyTo({ centerU: -1000, centerV: -1000, zoom: camera.zoom }, 0);
     expect(draw().view.targets.unsupported).toBe(false);
-  }
+  },
+);
+
+it('requires a fresh opening after an unpaid probe or a drop below the retention threshold', () => {
+  const { camera, interaction, aim, model } = isolatedRoof();
+  const draw = model.replay(camera, 1, 55, { interaction });
+  interaction.selection = ['B0'];
+  interaction.selected.add('B0');
+  aim(6);
+  expect(draw().choice.requiredInstances).toBe(58);
+  interaction.selection = [];
+  interaction.selected.clear();
+  aim(5.5);
+  expect(draw().view.targets.visible('B0')).toBe(false);
+  aim(6);
+  expect(draw().count).toBe(50);
+  interaction.selection = ['B0'];
+  interaction.selected.add('B0');
+  aim(5.1);
+  expect(draw().view.targets.unsupported).toBe(true);
+  aim(5.1 - 1e-10);
+  expect(draw().view.targets.unsupported).toBe(false);
+  interaction.selection = [];
+  interaction.selected.clear();
+  aim(5.5);
+  expect(draw().view.targets.visible('B0')).toBe(false);
 });
 
 it('keeps the minimum roof price while the cache probes another branch at the same pose', () => {

@@ -391,9 +391,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let residentRevision = 0;
   let staging: PyramidBinding | undefined;
   let stagedOverlay: ReturnType<typeof createHighlights> | undefined;
-  let demandRevision = 0;
-  let lastPrice = 0;
-  let lastIntent = 0;
   let controller: ActiveController | null = null;
   let interaction = createInteractionSlot(false);
   let presentation:
@@ -422,7 +419,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             onIntent: navigation.cancel,
             onSelection(ids: ReadonlySet<string>) {
               if (token === lifetime) {
-                demandRevision++;
                 cache?.select(ids);
               }
             },
@@ -973,16 +969,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       (scene === binding || graphHost.pending?.binding === binding || staging === binding);
   }
 
-  function publishDemand(current: PyramidCache, frame: ReturnType<typeof createLodFrame>): void {
-    const { intent, selected } = presentation!;
-    if (intent.revision !== lastIntent || frame.selection.cost < lastPrice) {
-      demandRevision++;
-    }
-    lastIntent = intent.revision;
-    lastPrice = frame.selection.cost;
-    current.commit(frame.used, frame.demand, selected, demandRevision);
-  }
-
   function frame(now: number): void {
     frameQueued = false;
     const replacement = graphHost.pending;
@@ -1094,6 +1080,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           !!replacement && shown && presented.mode === camera.mode && regions?.detail === 'summary',
           ownsLod(binding),
           nextMap ? lodFrame?.history : undefined,
+          cache?.awaitingCoverage,
         );
         if (!targets) {
           lodFrame = preparedLod;
@@ -1304,18 +1291,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       sample.chunkUploads = renderer.chunkUploads;
       sample.previewChunkUploads = renderer.previewChunkUploads;
       sample.attributeUploadBytes = renderer.attributeUploadBytes;
-      if (
-        cache &&
-        (!shown ||
-          presented.mode !== camera.mode ||
-          presented.zoom !== camera.zoom ||
-          presented.centerU !== camera.centerU ||
-          presented.centerV !== camera.centerV ||
-          presented.widthCss !== camera.widthCss ||
-          presented.heightCss !== camera.heightCss)
-      ) {
-        demandRevision++;
-      }
       presented.mode = camera.mode;
       presented.centerU = camera.centerU;
       presented.centerV = camera.centerV;
@@ -1416,7 +1391,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Publish input and accessibility before a supplier can observe a new view.
       if (cache && scene === binding && presentedView()) {
-        publishDemand(cache, lodFrame!);
+        const { used, demand, demandKey } = lodFrame!;
+        cache.commit(used, demand, presentation!.selected, demandKey);
       }
       if (failure) {
         throw failure.error;
@@ -1555,7 +1531,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     cache = undefined;
     navigation = undefined;
     staging = undefined;
-    residentRevision = lastPrice = 0;
+    residentRevision = 0;
     const previous = scene;
     scene = null;
     const overlay = highlights;

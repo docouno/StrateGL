@@ -171,17 +171,8 @@ export class PyramidResidency {
 
   /** A permanent refusal and a wait for a competing reservation have
    * different consequences for an interrupted visibility probe. */
-  makeRoom(
-    entry: PyramidEntry,
-    cache: PyramidLimits,
-    reservedBytes: number,
-    reservedRecords: number,
-    charge: Protection,
-    evict: (part: PyramidPart) => void,
-  ): Admission {
+  admission(entry: PyramidEntry, cache: PyramidLimits, charge: Protection): Admission {
     const { ref } = entry;
-    const maxBytes = cache.maxBytes - reservedBytes - ref.byteLength;
-    const maxRecords = cache.maxRecords - reservedRecords - ref.recordCount;
     let bytes = charge.fixed.bytes + ref.byteLength;
     let records = charge.fixed.records + ref.recordCount;
     let totalBytes = charge.total.bytes + ref.byteLength;
@@ -203,25 +194,65 @@ export class PyramidResidency {
       return 'wait';
     }
 
-    while (this.residentBytes > maxBytes || this.residentRecords > maxRecords) {
-      let victim: PyramidPart | undefined;
-      let oldest = Infinity;
-      for (const [id, part] of this.parts) {
-        const used = this.recent.get(id)!;
-        if (
-          used > oldest ||
-          (used === oldest && id > victim!.ref.partId) ||
-          id === entry.parentPartId ||
-          charge.pins.has(id) ||
-          part.children.some((child) => this.parts.has(child.ref.partId))
-        ) {
-          continue;
-        }
-        victim = part;
-        oldest = used;
+    return 'ready';
+  }
+
+  makeRoom(
+    entry: PyramidEntry,
+    cache: PyramidLimits,
+    reservedBytes: number,
+    reservedRecords: number,
+    charge: Protection,
+    evict: (part: PyramidPart) => void,
+  ): Admission {
+    const result = this.admission(entry, cache, charge);
+    if (result !== 'ready') {
+      return result;
+    }
+    const maxBytes = cache.maxBytes - reservedBytes - entry.ref.byteLength;
+    const maxRecords = cache.maxRecords - reservedRecords - entry.ref.recordCount;
+    // Build the LRU heap once. Removing a leaf can only expose its parent,
+    // whose bounded child list is cheap to check again.
+    const available = (candidate: PyramidPart) =>
+      candidate.ref.partId !== entry.parentPartId &&
+      !charge.pins.has(candidate.ref.partId) &&
+      !candidate.children.some((child) => this.parts.has(child.ref.partId));
+    const older = (a: number, b: number) =>
+      (this.recent.get(a)! - this.recent.get(b)! || a - b) < 0;
+    const heap: number[] = [];
+    for (const [id, candidate] of this.parts) {
+      if (available(candidate)) {
+        heap.push(id);
       }
-      this.remove(victim!);
-      evict(victim!);
+    }
+
+    function siftDown(at: number, id: number): void {
+      while (at * 2 + 1 < heap.length) {
+        let child = at * 2 + 1;
+        if (child + 1 < heap.length && older(heap[child + 1]!, heap[child]!)) {
+          child++;
+        }
+        if (!older(heap[child]!, id)) {
+          break;
+        }
+        heap[at] = heap[child]!;
+        at = child;
+      }
+      heap[at] = id;
+    }
+
+    for (let at = (heap.length >>> 1) - 1; at >= 0; at--) {
+      siftDown(at, heap[at]!);
+    }
+    while (this.residentBytes > maxBytes || this.residentRecords > maxRecords) {
+      const victim = this.parts.get(heap[0]!)!;
+      this.remove(victim);
+      const parent = this.parts.get(victim.parentPartId!)!;
+      const next = available(parent) ? parent.ref.partId : heap.pop()!;
+      if (heap.length) {
+        siftDown(0, next);
+      }
+      evict(victim);
     }
     return 'ready';
   }
