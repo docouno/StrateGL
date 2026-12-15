@@ -336,7 +336,9 @@ export function createLodFrame(
 
   // Only one path can change the focused outline. Advance the cursor with
   // accepted replacements, including when a promoted entity changes parent.
-  const next = new Int32Array(regions.length);
+  const path: number[] = [];
+  const fallback: number[] = [];
+  let deepest = 0;
   let origin: string | null = null;
   let rank = -1;
   let cursor = -1;
@@ -379,6 +381,7 @@ export function createLodFrame(
     if (id !== origin) {
       origin = id;
       rank = -1;
+      path.length = 0;
       const slot = id === null ? undefined : index.slots.get(id);
       if (slot !== undefined) {
         const row = slot - index.containerCount;
@@ -387,14 +390,14 @@ export function createLodFrame(
           rank < 0
             ? model.regionByFragment[index.primaryFragments[slot]!]!
             : model.regionByRank[row]!;
-        next[part] = -1;
         while (part !== model.root) {
-          const parent = regions[part]!.parent;
-          next[parent] = part;
-          part = parent;
+          path.push(part);
+          part = regions[part]!.parent;
         }
+        path.push(model.root);
       }
     }
+    deepest = path.length;
     focused = id !== null && index.slots.has(id) && rank >= 0 && visibleRank(index, camera, rank);
   }
 
@@ -494,8 +497,8 @@ export function createLodFrame(
     }
     return highlights.objectCost(id, level === FULL ? 'full' : 'coarse', camera.mode, index);
   }
-  const accepted = { cost: 0, reserve: 0, fallback: 0 };
-  const proposal = { cost: 0, reserve: 0, fallback: 0 };
+  const accepted = { cost: 0, reserve: 0 };
+  const proposal = { cost: 0, reserve: 0 };
   function focusOutline(id: string, state: number, margin: number): number {
     return interaction.selected.has(id) ? 0 : outline(id, state, margin);
   }
@@ -509,67 +512,83 @@ export function createLodFrame(
     );
   }
 
-  function presentsReveal(level: Uint8Array): boolean {
-    return (
-      revealRegion >= 0 && (revealObject ? level[revealRegion] === COARSE : !!level[revealRegion])
-    );
+  function presentsReveal(state: number | undefined): boolean {
+    return revealObject ? state === COARSE : !!state;
+  }
+
+  function focusedId(part: number, state: number): string {
+    return focused && presentsObject(part, state) ? origin! : regions[part]!.id;
   }
 
   function representative(level: Uint8Array, part: number): string | null {
-    if (presentsReveal(level)) {
+    if (presentsReveal(level[revealRegion])) {
       return reveal;
     }
-    if (origin === null || !index.slots.has(origin) || !level[part]) {
+    if (!path.length || !level[part]) {
       return null;
     }
-    return focused && presentsObject(part, level[part]) ? origin : regions[part]!.id;
+    return focusedId(part, level[part]);
   }
 
   function focusPart(cut: Cut) {
-    if (presentsReveal(cut.level)) {
+    if (presentsReveal(cut.level[revealRegion])) {
       return revealRegion;
     }
-    let i = model.root;
-    if (origin !== null && index.slots.has(origin)) {
-      while (next[i]! >= 0 && cut.level[next[i]!]) {
-        i = next[i]!;
-      }
+    let at = path.length - 1;
+    while (at > 0 && cut.level[path[at - 1]!]) {
+      at--;
     }
-    return i;
+    return path[at] ?? model.root;
   }
 
-  function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
+  function focusCost(
+    levelOf: (i: number) => number,
+    changed: number,
+    inBand: (i: number) => boolean,
+  ) {
     pending = cursor;
-    proposal.fallback = accepted.fallback;
-    if (presentsReveal(level)) {
-      const state = level[revealRegion]!;
-      proposal.cost = focusOutline(reveal!, state, 0);
-      proposal.reserve = focusOutline(reveal!, state, band) - proposal.cost;
+    const revealed = revealRegion >= 0 ? levelOf(revealRegion) : 0;
+    if (presentsReveal(revealed)) {
+      proposal.cost = focusOutline(reveal!, revealed, 0);
+      proposal.reserve = focusOutline(reveal!, revealed, band) - proposal.cost;
     } else if (origin === null || !index.slots.has(origin)) {
       proposal.cost = proposal.reserve = 0;
     } else if (changed !== cursor) {
       proposal.cost = accepted.cost;
       proposal.reserve = accepted.reserve;
     } else {
-      // One probe can jump through several unpresentable summaries.
-      // Keep every physical fallback on this path provisional until accept().
-      let child = next[cursor]!;
-      if (cursor === model.root) {
-        proposal.fallback = focusOutline(regions[cursor]!.id, level[cursor]!, band);
-      }
-      while (child >= 0 && level[child]) {
-        pending = child;
-        const owner = regions[pending]!;
-        if (owner.kind === 'primary') {
-          const perimeter = focusOutline(owner.id, level[pending]!, band);
-          proposal.fallback = intersects(camera, owner.bounds, -band)
+      // The path runs from the target to the root. Cache each physical
+      // fallback once, even if a series of probes cannot afford it.
+      while (deepest > 0 && levelOf(path[deepest - 1]!)) {
+        const part = path[--deepest]!;
+        const owner = regions[part]!;
+        const prior = part === model.root ? 0 : fallback[deepest + 1]!;
+        if (owner.kind === 'primary' || part === model.root) {
+          const perimeter = focusOutline(owner.id, SUMMARY, band);
+          fallback[deepest] = intersects(camera, owner.bounds, -band)
             ? perimeter
-            : Math.max(proposal.fallback, perimeter);
+            : Math.max(prior, perimeter);
+        } else {
+          fallback[deepest] = prior;
         }
-        child = next[pending]!;
       }
-      const state = level[pending]!;
-      const id = representative(level, pending)!;
+      // A sibling probe can expose a shorter prefix than the previous one.
+      let at = deepest;
+      if (!levelOf(path[at]!)) {
+        let end = path.length - 1;
+        while (at < end) {
+          const mid = (at + end) >>> 1;
+          if (levelOf(path[mid]!)) {
+            end = mid;
+          } else {
+            at = mid + 1;
+          }
+        }
+      }
+      pending = path[at]!;
+      const child = path[at - 1] ?? -1;
+      const state = levelOf(pending);
+      const id = focusedId(pending, state);
       const exact = rank >= 0 && id === origin;
       proposal.cost = focusOutline(id, state, 0);
       // At the edge the target can leave or return. Carry the largest
@@ -578,7 +597,7 @@ export function createLodFrame(
       let wide =
         exact && visibleRank(index, camera, rank, -band)
           ? proposal.cost
-          : Math.max(proposal.cost, proposal.fallback);
+          : Math.max(proposal.cost, fallback[at]!);
       // A child and then its peak can enter under an already open parent.
       const incoming = state === OPEN && child >= 0 && inBand(child);
       if (incoming) {
@@ -759,7 +778,6 @@ export function createLodFrame(
       cursor = pending;
       accepted.cost = proposal.cost;
       accepted.reserve = proposal.reserve;
-      accepted.fallback = proposal.fallback;
     },
   };
   function total(ids: readonly string[], start = 0): number {
@@ -1034,7 +1052,7 @@ export function createLodFrame(
       const activeCut = step ? (step.active === 'a' ? step.a : step.b) : choice;
       if (index.storage === 'pyramid') {
         focusId = representative(activeCut.level, focusPart(activeCut));
-        focusedReveal = presentsReveal(activeCut.level);
+        focusedReveal = presentsReveal(activeCut.level[revealRegion]);
         used.length = 0;
         retain(choice);
         if (step) {

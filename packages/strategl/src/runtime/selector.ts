@@ -21,7 +21,7 @@ export interface Prices {
   cost(region: number, level: number, band: boolean): number;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
-    level: Uint8Array,
+    levelOf: (i: number) => number,
     changed: number,
     inBand: (i: number) => boolean,
   ): { readonly cost: number; readonly reserve: number };
@@ -395,7 +395,10 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const delta = new Float64Array(size);
   const extra = new Float64Array(size);
   const volumeDelta = new Int32Array(precomputed ? size : 0);
-  const emptyAt = new Uint32Array(precomputed ? size : 0);
+  const probed = new Uint8Array(precomputed ? size : 0);
+  const waiting: number[] = [];
+  const prefix = new Uint32Array(precomputed ? size : 0);
+  const touched: number[] = [];
   const demand: number[] = [];
   const ancestors: number[] = [];
   let focusDeferred = false;
@@ -426,6 +429,11 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     result.focusRegion = -1;
     result.visited = 1;
     demand.length = 0;
+    waiting.length = 0;
+    for (const i of touched) {
+      prefix[i] = 0;
+    }
+    touched.length = 0;
     focusDeferred = false;
     roofRefused = false;
     queue.clear();
@@ -444,6 +452,52 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
     let order = 0;
     let rejected = 0;
+    let indexed = 0;
+
+    // A hidden probe's nearest active ancestor is its predecessor in preorder.
+    // Only a probe crossing an already accepted path needs this index. Append
+    // newly active regions to a Fenwick tree of prefix maxima on demand.
+    function firstStep(i: number): number {
+      if (level[i]) {
+        return i;
+      }
+      if (!order) {
+        return root;
+      }
+      while (indexed < active.length) {
+        const part = active[indexed++]!;
+        for (let j = part; j < size && prefix[j]! < part; j |= j + 1) {
+          if (!prefix[j]) {
+            touched.push(j);
+          }
+          prefix[j] = part;
+        }
+      }
+      for (let j = i; j > 0; j = (j & (j + 1)) - 1) {
+        const part = prefix[j];
+        if (part) {
+          return part;
+        }
+      }
+      return root;
+    }
+
+    let candidate = -1;
+    function onPath(i: number): boolean {
+      return i >= 0 && i <= candidate && candidate < regions[i]!.end;
+    }
+
+    // The proposed cut opens the path and exposes all its visible siblings.
+    // Only the focus outline needs to read it before admission.
+    function levelOf(i: number): number {
+      if (i === candidate) {
+        return replacement(regions[i]!, level[i]!);
+      }
+      if (onPath(i)) {
+        return OPEN;
+      }
+      return level[i] || (visible[i] && onPath(regions[i]!.parent) ? SUMMARY : HIDDEN);
+    }
 
     function inBand(i: number): boolean {
       return intersects(camera, regions[i]!.bounds, margin);
@@ -494,7 +548,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
 
     // Only the focus outline can depend on the rest of the candidate. Keep
     // both local price deltas across retries, including incoming neighbors.
-    function offer(i: number, parentCoverage = covered): void {
+    function offer(i: number, parent = -1): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
       if (full && model.coarseOnly) {
@@ -548,11 +602,30 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       delta[i] = change;
       extra[i] = withBand - change;
       if (aboveGround) {
-        // The parent may itself be a probe. Its coverage includes all
-        // required siblings and remains valid until another step succeeds.
-        emptyAt[i] = parentCoverage + volumeDelta[i]! === 0 ? order + 1 : 0;
+        probed[i] = 0;
+        // Prefix sums include required siblings and survive a different
+        // branch admitting some of these same ancestors first.
+        if (parent >= 0) {
+          delta[i] = delta[i] + delta[parent]!;
+          extra[i] = extra[i] + extra[parent]!;
+          volumeDelta[i] = volumeDelta[i]! + volumeDelta[parent]!;
+        }
       }
       prioritize(i, pitch, full, retained);
+    }
+
+    function offerChildren(i: number): void {
+      if (aboveGround) {
+        if (probed[i]) {
+          return;
+        }
+        probed[i] = 1;
+      }
+      for (const j of regions[i]!.children) {
+        if (visible[j]) {
+          offer(j, i);
+        }
+      }
     }
 
     function hideRoot(required: number | null): Selection {
@@ -601,7 +674,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     // Price the eligible replacement even if an invisible root exceeds the limit.
     let covered = aboveGround ? summaryVolume(root) : 1;
     localCost[root] = prices.cost(root, SUMMARY, false);
-    const initial = prices.focusCost?.(level, root, inBand);
+    const initial = prices.focusCost?.(levelOf, root, inBand);
     let outline = initial?.cost ?? 0;
     let focusReserve = initial?.reserve ?? 0;
     let cost = localCost[root] + outline;
@@ -640,45 +713,25 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         demand.push(region.partId!);
         continue;
       }
-      ancestors.length = 0;
-      let first = i;
-      let nextCovered = covered;
-      if (aboveGround && emptyAt[i] === order + 1) {
-        nextCovered = 0;
-      } else if (aboveGround) {
-        nextCovered += volumeDelta[i]!;
-        while (level[first] === HIDDEN) {
-          first = regions[first]!.parent;
-          ancestors.push(first);
-          nextCovered += volumeDelta[first]!;
-        }
+      // Another probe may have already opened this ancestor.
+      if (level[i] === OPEN) {
+        continue;
       }
-      // Probe through empty summaries in queue order. Only replay the
-      // complete path and price its focus when a roof can actually appear.
+      const first = firstStep(i);
+      const base = aboveGround && first !== root ? regions[first]!.parent : -1;
+      const nextCovered = aboveGround
+        ? covered + volumeDelta[i]! - (base < 0 ? 0 : volumeDelta[base]!)
+        : covered;
       if (!nextCovered) {
-        for (const j of region.children) {
-          if (visible[j]) {
-            offer(j, 0);
-          }
-        }
+        waiting.push(i);
+        offerChildren(i);
         continue;
       }
 
-      const start = active.length;
-      const prior = level[first]!;
-      let change = delta[i]!;
-      let extraBand = extra[i]!;
-      for (let k = ancestors.length - 1; k >= 0; k--) {
-        const j = ancestors[k]!;
-        level[j] = OPEN;
-        showChildren(j);
-        change += delta[j]!;
-        extraBand += extra[j]!;
-      }
-      const stepStart = active.length;
-      level[i] = replacement(region, prior);
-      showChildren(i);
-      const proposed = prices.focusCost?.(level, first, inBand);
+      const change = delta[i]! - (base < 0 ? 0 : delta[base]!);
+      const extraBand = extra[i]! - (base < 0 ? 0 : extra[base]!);
+      candidate = i;
+      const proposed = prices.focusCost?.(levelOf, first, inBand);
       const nextOutline = proposed?.cost ?? 0;
       const nextFocusReserve = proposed?.reserve ?? 0;
       const nextCost = cost + change + nextOutline - outline;
@@ -697,26 +750,43 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         }
       }
       if (exceeds) {
-        if (!covered && region.children.length) {
-          for (let k = stepStart; k < active.length; k++) {
-            offer(active[k]!, nextCovered);
-          }
+        if (!covered) {
+          waiting.push(i);
+          offerChildren(i);
         } else {
           deferred[rejected++] = i;
-        }
-        level[first] = prior;
-        while (active.length > start) {
-          level[active.pop()!] = HIDDEN;
         }
         continue;
       }
 
-      covered = nextCovered;
-      prices.accept?.(first);
-      for (let k = ancestors.length - 1; k >= 0; k--) {
-        openOrder[ancestors[k]!] = ++order;
+      // Materialize the path only once, after its complete price fits.
+      ancestors.length = 0;
+      for (let j = i; j !== first;) {
+        j = regions[j]!.parent;
+        ancestors.push(j);
       }
+      for (let k = ancestors.length - 1; k >= 0; k--) {
+        const j = ancestors[k]!;
+        level[j] = OPEN;
+        showChildren(j);
+        openOrder[j] = ++order;
+      }
+      const prior = level[i]!;
+      level[i] = replacement(region, prior);
+      showChildren(i);
       (prior === SUMMARY ? openOrder : fullOrder)[i] = ++order;
+      prices.accept?.(first);
+      // Another roof can make an empty replacement safe. Opening a shared
+      // ancestor may also move the only roof into an independent branch.
+      if (nextCovered > covered || first !== i) {
+        while (waiting.length) {
+          const j = waiting.pop()!;
+          if (level[j] !== OPEN) {
+            queue.push(j);
+          }
+        }
+      }
+      covered = nextCovered;
       if (nextCost < cost || nextReserve < reserve) {
         while (rejected) {
           queue.push(deferred[--rejected]!);
@@ -729,22 +799,20 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       if (level[i] === COARSE) {
         offer(i);
       }
-      for (let k = stepStart; k < active.length; k++) {
-        offer(active[k]!);
-      }
+      offerChildren(i);
     }
     if (!covered) {
       roofRefused = refused;
       return hideRoot(required);
     }
     for (let j = 0; j < rejected; j++) {
-      if (queue.priority[deferred[j]!] === 0) {
-        focusDeferred = true;
-        break;
+      const i = deferred[j]!;
+      if (level[i] !== OPEN) {
+        focusDeferred ||= queue.priority[i] === 0;
+        result.deferredExpansions++;
       }
     }
     result.cost = cost;
-    result.deferredExpansions = rejected;
     return result;
   }
 

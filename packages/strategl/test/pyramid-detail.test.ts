@@ -282,17 +282,17 @@ it('continues past invisible intermediate summaries to a late exact roof', () =>
   expect(outside.view.targets.unsupported).toBe(false);
 });
 
-it('retains the first visible summary above the ground and probes past an unaffordable one', () => {
-  const { root, project, open } = delivery(
+function roofBranches(a: number[], b: number[], depth = 1) {
+  const chain = Array.from({ length: depth }, (_, i) => ({
+    id: 'A' + i,
+    parentId: i ? 'A' + (i - 1) : 'R',
+  }));
+  return delivery(
     {
-      containers: [
-        { id: 'R', parentId: null },
-        { id: 'A', parentId: 'R' },
-        { id: 'B', parentId: 'R' },
-      ],
-      nodes: [28, 23, 20, 29].map((heightEnvelope, i) => ({
+      containers: [{ id: 'R', parentId: null }, ...chain, { id: 'B', parentId: 'R' }],
+      nodes: [...a, ...b].map((heightEnvelope, i) => ({
         id: 'n' + i,
-        containerId: i === 3 ? 'B' : 'A',
+        containerId: i < a.length ? chain.at(-1)!.id : 'B',
         heightEnvelope,
         footprint: [1, 1],
         attributes: { metric: 0 },
@@ -302,10 +302,55 @@ it('retains the first visible summary above the ground and probes past an unaffo
     },
     { minFreeSlots: 0, reserveRatio: 0 },
   );
-  const a = open(
-    root,
-    root.children.findIndex((entry) => entry.summary.id === 'A'),
+}
+
+it('retries a step that hid the only visible roof as soon as its sibling supplies one', () => {
+  const { root, project, loaded, open } = roofBranches(
+    [280, 230, 281],
+    [282, 279, 279, 279, 265, 265, 265, 265, 265, 279, 279, 279, 265],
   );
+  const cold = project();
+  const b = open(root, 0);
+  const onlyB = project();
+  const a = open(root, 1);
+  const both = project();
+  loaded.delete(b.ref.partId);
+  const onlyA = project();
+  const roof = a.objects.find((o) => o.id === 'n0')!;
+  const shift = 0.2 - Math.sqrt(1.5) * roof.height - 408 / 32;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: roof.u + shift - 4.1,
+    centerV: roof.v + shift + 4.1,
+    zoom: 32,
+  });
+  // B's block clips the corner. Only A's exact roof lets B drop its block.
+  for (const prior of [onlyB, cold, onlyA]) {
+    const before = prior.replay(camera, 1)();
+    const hit = pickScene(prior.binding, camera, 629, 415, 'coarse', undefined, before.view);
+    expect(hit).toMatchObject({ kind: 'container', id: 'B' });
+    const frame = both.replay(camera, 1, 32_000, { history: before.lod.history! })();
+    expect([...frame.view.level]).toEqual([OPEN, COARSE, COARSE]);
+    expect(frame.count).toBe(16);
+    for (const id of ['n8', 'n9', 'n10']) {
+      expect(frame.view.targets.visible(id)).toBe(true);
+    }
+    const after = pickScene(both.binding, camera, 629, 415, 'coarse', undefined, frame.view);
+    expect(after).toMatchObject({ kind: 'background' });
+  }
+});
+
+function repeatedPeak(depth: number) {
+  const { root, project, open } = roofBranches([28, 23, 20], [29], depth);
+  let a = open(
+    root,
+    root.children.findIndex((entry) => entry.summary.id === 'A0'),
+  );
+  while (a.children.length) {
+    a = open(a);
+  }
   const anchor = a.summary.peak!;
   const offset = 0.2 - Math.sqrt(1.5) * anchor.height;
   const camera = createViewportCamera({
@@ -317,9 +362,13 @@ it('retains the first visible summary above the ground and probes past an unaffo
     centerV: anchor.v + offset,
   });
   const probe = project();
-  const model = probe.binding.snapshot.model;
   const i = probe.binding.snapshot.regionByPart.get(a.ref.partId)!;
-  const selector = createSelector(probe.index, model);
+  return { probe, camera, i, anchor };
+}
+
+it('retains the first visible summary above the ground and probes past an unaffordable one', () => {
+  const { probe, camera, i } = repeatedPeak(1);
+  const selector = createSelector(probe.index, probe.binding.snapshot.model);
   const noFocus = { id: null, revision: 0 };
   const measure = (summary: number, exact: number) =>
     selector.select(camera, 50, noFocus, {
@@ -336,6 +385,51 @@ it('retains the first visible summary above the ground and probes past an unaffo
   expect(final.level[i]).toBe(COARSE);
   expect(final.cost).toBe(30);
 });
+
+it.each(['selection', 'focus'])(
+  'bounds path and outline work when every visible roof exceeds the budget with %s',
+  (mode) => {
+    const depth = 64;
+    const { probe, camera, anchor } = repeatedPeak(depth);
+    const warm = probe.replay(camera, 1, 8)();
+    expect(warm.count).toBe(3);
+    const selection = mode === 'selection' ? [anchor.id] : [];
+    const focusOrigin = mode === 'focus' ? anchor.id : null;
+    const interaction = {
+      intent: { id: focusOrigin, revision: 1 },
+      focusOrigin,
+      focusAncestors: [],
+      reveal: null,
+      selection,
+      selected: new Set(selection),
+    };
+    const options = { interaction, history: warm.lod.history! };
+    // Count both ancestor replay and the forward walk over focus fallbacks.
+    let reads = 0;
+    for (const region of probe.binding.snapshot.model.regions) {
+      for (const key of ['parent', 'kind'] as const) {
+        const value = region[key];
+        Object.defineProperty(region, key, {
+          get() {
+            reads++;
+            return value;
+          },
+        });
+      }
+    }
+    const refused = probe.replay(camera, 1, 8, options)();
+    expect(refused.choice.active).toEqual([]);
+    expect(refused.choice.visited).toBe(depth + 2);
+    expect(refused.choice.requiredInstances).toBe(10);
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThanOrEqual(16 * depth);
+    // A retained path pays for three objects and one six-segment outline.
+    const shown = probe.replay(camera, 1, 9, options)();
+    expect(shown.count).toBe(9);
+    expect(shown.lod.focusId).toBe(focusOrigin);
+    expect(shown.view.targets.visible(anchor.id)).toBe(true);
+  },
+);
 
 function aimAtRoof(camera: ViewportCamera, roof: PyramidObject, pitch: number, inset = 4) {
   const zoom = pitch / Math.sqrt(1.25);
