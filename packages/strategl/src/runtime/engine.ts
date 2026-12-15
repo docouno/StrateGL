@@ -2488,7 +2488,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     borrowed.add(snapshot);
   }
   try {
-    backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
+    backend = createOwnedWebGL2Backend(canvas, {
+      invalidate,
+      onStateChange: notifyState,
+      beforeSceneUpload() {
+        // The request may have changed while frames were suspended. Only the
+        // next frame should install new pages, including after context loss.
+        if (backend && residentEdge && residentEdge !== requested) {
+          residentEdge.release(backend);
+          residentEdge = undefined;
+        }
+      },
+    });
     previews = createPreviews(backend);
     registerPack(backend, world);
     container.append(surface);

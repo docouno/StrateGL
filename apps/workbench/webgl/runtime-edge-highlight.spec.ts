@@ -976,6 +976,49 @@ test('coalesces requests and applies commands issued during upload or drawing on
   }
 });
 
+for (const stage of ['queued', 'lost', 'pending'] as const) {
+  test(`skips stale route buffers on restore after clearing while ${stage}`, async ({ page }) => {
+    const fixture = await openEdges(page, 'plan', stage !== 'lost');
+    const initial = await fixture.evaluate(async ({ sample }, stage) => {
+      const { engine, canvas, gl, trace, ticks, resetTrace } = window.runtimeLab;
+      const buffers = trace.createdBuffers - trace.deletedBuffers;
+      engine.setEdgeHighlight('objects');
+      const shown = sample();
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      const lost = new Promise((done) =>
+        canvas.addEventListener('webglcontextlost', done, { once: true }),
+      );
+      if (stage === 'queued') {
+        engine.setEdgeHighlight(null);
+      }
+      ext.loseContext();
+      await lost;
+      if (stage === 'lost') {
+        engine.setEdgeHighlight(null);
+      } else if (stage === 'pending') {
+        canvas.addEventListener('webglcontextrestored', () => engine.setEdgeHighlight(null), {
+          once: true,
+        });
+      }
+      await ticks(2);
+      resetTrace();
+      ext.restoreContext();
+      return { buffers, shown };
+    }, stage);
+    expect(initial.shown.edgeHighlight?.status).toBe('shown');
+    await startFrames(page, initial.shown.frameId);
+    const restored = await page.evaluate(() => {
+      const { engine, trace } = window.runtimeLab;
+      return {
+        edge: engine.getStats().edgeHighlight,
+        created: trace.createdBuffers,
+        deleted: trace.deletedBuffers,
+      };
+    });
+    expect(restored).toEqual({ edge: null, created: initial.buffers, deleted: 0 });
+  });
+}
+
 test('accepts a new selection while retained pages are being restored', async ({ page }) => {
   const fixture = await openEdges(page);
   const initial = await fixture.evaluate(async ({ sample }) => {
