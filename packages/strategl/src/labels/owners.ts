@@ -12,7 +12,8 @@ import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { AssemblyDetail } from '../world/types.js';
-import type { LabelMetrics } from './font.js';
+import { isBaseText } from './font.js';
+import { drawable, type LabelMetrics } from './raster.js';
 
 export interface MapLabel {
   readonly kind: 'container' | 'node' | 'landmark' | 'corridor';
@@ -118,7 +119,9 @@ export interface Owner extends Anchor {
   object?: ObjectEntry;
   x: number;
   y: number;
-  metrics?: LabelMetrics | null;
+  readonly dynamic: boolean;
+  metricRevision: number;
+  metrics: LabelMetrics | null | undefined;
   shown: Position | undefined;
 }
 
@@ -198,12 +201,15 @@ export function bindOwners(
     check(!table.has(id), 'Duplicate map label');
     const prior = previous?.byKind[kind].get(id);
     const same = prior?.label.text === text ? prior : undefined;
+    const dynamic = same?.dynamic ?? !isBaseText(text);
     const base = {
       label,
       x: 0,
       y: 0,
       shown: same?.shown,
-      ...(same?.metrics && { metrics: same.metrics }),
+      dynamic,
+      metricRevision: same?.metricRevision ?? -1,
+      metrics: same?.metrics,
     };
     let owner: Owner;
     const rank = owners.length;
@@ -276,6 +282,7 @@ export function bindOwners(
   return {
     labels,
     byKind,
+    hasDynamic: owners.some((owner) => owner.dynamic && drawable(owner.label.text)),
     owners,
     visible,
     collect(
@@ -339,6 +346,7 @@ export function bindOwners(
 }
 
 export interface Owners {
+  readonly hasDynamic: boolean;
   readonly labels: readonly MapLabel[];
   readonly owners: readonly Owner[];
   readonly visible: readonly number[];

@@ -19,6 +19,7 @@ import {
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndex, getControllerTargetIndex } from '../interaction/target-index.js';
 import { copyLabels, readLabelInput, type MapLabel } from '../labels/owners.js';
+import { DynamicText } from '../labels/dynamic-text.js';
 import { prepareLabels } from '../labels/placement.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
@@ -313,7 +314,11 @@ function bindLabels(
   names: readonly MapLabel[],
   previous?: ExplicitSceneBinding,
 ) {
-  return prepareLabels(readLabelInput(names, scene.snapshot), scene, previous?.labels);
+  return prepareLabels(
+    readLabelInput(names, scene.snapshot),
+    scene,
+    previous?.source === scene.source ? previous.labels : undefined,
+  );
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -404,6 +409,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // A nested rename (even set then clear) supersedes pending names. It
   // does not invalidate camera commands or replace the scene geometry.
   let labelRevision = 0;
+  let dynamicText: DynamicText | undefined;
+  function fontChanged(): void {
+    if (!disposed && scene?.kind === 'explicit' && scene.labels?.hasDynamic) {
+      if (preparing) {
+        framePatched = true;
+      }
+      invalidate();
+    }
+  }
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -1224,6 +1238,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const blend = preparedLod?.blend;
       const labels = binding.kind === 'explicit' ? binding.labels : undefined;
+      const dynamic = labels?.hasDynamic
+        ? (dynamicText ??= new DynamicText(surface, fontChanged))
+        : undefined;
       const text = labels?.prepare(
         renderer,
         submission,
@@ -1232,6 +1249,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         detail,
         candidate,
         preparedLod?.remaining ?? Infinity,
+        dynamic,
       );
       if (text && expected !== undefined) {
         expected += text.screenCount;
@@ -1241,6 +1259,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const prepMs = clock.now() - prepStart;
       if (
         !frameReady() ||
+        !presentation!.isPrepared() ||
+        !frameViewIntact() ||
         !renderer.draw(submission, blend, text) ||
         !frameReady() ||
         !presentation!.isPrepared() ||
@@ -1270,6 +1290,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           fit = null;
         }
         scene = binding;
+        dynamicText?.retain(undefined);
         highlights = overlay;
         graphHost.consumePending();
       }
@@ -1395,6 +1416,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         throw error;
       }
     } finally {
+      dynamicText?.release();
       if (
         !committedFrame &&
         (stillCurrent() || (replacement && replacement === graphHost.pending))
@@ -1504,6 +1526,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     request = undefined;
     const previous = scene;
     scene = null;
+    dynamicText?.retain(undefined);
     const overlay = highlights;
     highlights = undefined;
     const pose = poseBeforeFit;
@@ -1653,6 +1676,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
     current.labels = next;
     labelRevision++;
+    dynamicText?.retain(next?.labels);
     if (preparing) {
       framePatched = true;
     }
@@ -1708,6 +1732,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       scene = next;
+      dynamicText?.retain(next.labels?.labels);
       world = next.world;
       lodFrame = undefined;
       if (changingPack) {
@@ -2111,6 +2136,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    dynamicText?.dispose();
+    dynamicText = undefined;
     lifetime++;
     generation++;
     notifyPyramid = undefined;

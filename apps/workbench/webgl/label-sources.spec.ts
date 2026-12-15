@@ -11,7 +11,7 @@ test('limits names to their snapshot across graph and pyramid installations', as
     const snapshot = layout.packScene(input);
     const graph = { input, version };
     const lod = { maxInstances: 32_000 };
-    const labels = [{ kind: 'node', id: 'test-0', text: 'Gate', priority: 1 }] as const;
+    const labels = [{ kind: 'node', id: 'test-0', text: 'Gate 👩‍🚀 2', priority: 1 }] as const;
     function rejected(change: () => void) {
       try {
         change();
@@ -37,7 +37,12 @@ test('limits names to their snapshot across graph and pyramid installations', as
         resetTrace();
         engine.panBy(1, 0);
         step();
-        return { invalidGraph, invalidMap, rows: trace.labelDraws.map((draw) => draw.instances) };
+        return {
+          invalidGraph,
+          invalidMap,
+          rows: trace.labelDraws.map((draw) => draw.instances),
+          uploads: trace.labelUploads,
+        };
       },
       open(source: 'graph' | 'pyramid') {
         resetTrace();
@@ -52,16 +57,22 @@ test('limits names to their snapshot across graph and pyramid installations', as
         const refused = rejected(() => engine.setLabels(labels));
         const draws = trace.labelDraws.length;
         engine.setScene(null);
-        return { refused, draws, cleared: rejected(() => engine.setLabels([])) };
+        return {
+          refused,
+          draws,
+          uploads: trace.labelUploads,
+          cleared: rejected(() => engine.setLabels([])),
+        };
       },
     };
   }, version);
 
-  expect(await fixture.evaluate((f) => f.draw('Gate'))).toEqual([6]);
+  expect(await fixture.evaluate((f) => f.draw('Gate 👩‍🚀 2'))).toEqual([3]);
   expect(await fixture.evaluate((f) => f.invalid())).toEqual({
     invalidGraph: true,
     invalidMap: true,
-    rows: [6],
+    rows: [3],
+    uploads: 0,
   });
   expect(await fixture.evaluate((f) => f.open('graph'))).toBe(true);
   await expect
@@ -76,15 +87,17 @@ test('limits names to their snapshot across graph and pyramid installations', as
   expect(await fixture.evaluate((f) => f.verify())).toEqual({
     refused: true,
     draws: 0,
+    uploads: 0,
     cleared: true,
   });
 
-  expect(await fixture.evaluate((f) => f.draw('Bay'))).toEqual([5]);
+  expect(await fixture.evaluate((f) => f.draw('東京駅'))).toEqual([5]);
   expect(await fixture.evaluate((f) => f.open('pyramid'))).toBe(true);
   await ready(page);
   expect(await fixture.evaluate((f) => f.verify())).toEqual({
     refused: true,
     draws: 0,
+    uploads: 0,
     cleared: true,
   });
   await fixture.dispose();

@@ -2,7 +2,7 @@ include .devkit/runtime/devkit.mk
 include apps/workbench/benchmark/pyramid.mk
 
 TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
-LABELS_ARTIFACTS_DIR ?= .artifacts/30-keep-map-labels-readable/benchmark
+LABELS_ARTIFACTS_DIR ?= .artifacts/31-render-multilingual-map-labels/benchmark
 DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
 BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
@@ -21,7 +21,7 @@ test-webgl update-workbench-snapshots:
 		results=$$(mktemp -d "$(abspath $(WEBGL_ARTIFACTS_DIR))/run.XXXXXXXX"); \
 		printf 'WebGL test results: %s\n' "$$results"; \
 		docker run --rm --init --network none --shm-size=256m \
-			--user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env PLAYWRIGHT_IMAGE="$(PLAYWRIGHT_IMAGE)" \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
@@ -94,6 +94,8 @@ benchmark-detail benchmark-labels:
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench,dst=/workspace/apps/workbench,readonly" \
 			--mount "type=bind,src=$$results,dst=/results" \
+			--env PLAYWRIGHT_IMAGE="$(PLAYWRIGHT_IMAGE)" \
+			--mount "type=bind,src=$(CURDIR)/packages/strategl/dist,dst=/workspace/packages/strategl/dist,readonly" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
 			node benchmark/$(patsubst benchmark-%,%,$@).mjs /results/report.json
 

@@ -1,8 +1,28 @@
 /** CSS origin, two CSS edge vectors, UV bounds (top down), element kind. */
 export const LABEL_STRIDE = 11;
 
+export const LABEL_ATLAS_SIZE = 1024;
+export const LABEL_CELL = 64;
+export const SDF_RANGE = 8;
+
+/** One glyph or shaped run, occupying consecutive cells within one row. */
+export interface LabelTile {
+  readonly slot: number;
+  readonly cells: number;
+  readonly version: number;
+}
+
+/** A CPU mirror with only the regions pinned for this submission. */
+export interface LabelPage {
+  readonly pixels: Uint8Array<ArrayBuffer>;
+  readonly tiles: readonly LabelTile[];
+}
+
 /** Counts are in quads. Storage is owned and reused by placement. */
 export interface LabelBatches {
+  readonly msdf: boolean;
+  readonly sdf: LabelPage | undefined;
+  readonly runs: LabelPage | undefined;
   readonly ground: Float32Array;
   readonly groundCount: number;
   readonly screen: Float32Array;

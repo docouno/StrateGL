@@ -1,4 +1,4 @@
-import { glyphTable, HALF_HEIGHT, kernPairs, RGB } from './font-data.js';
+import { GLYPH_COUNT, glyphIndex, glyphTable, kernPairs, RGB } from './font-data.js';
 
 export { FONT_HEIGHT, FONT_RANGE, FONT_WIDTH } from './font-data.js';
 
@@ -14,7 +14,8 @@ export interface Glyph {
 }
 
 /** All positions are in em from the label center, with positive y down. */
-export interface LabelMetrics {
+export interface BaseMetrics {
+  readonly kind: 0;
   readonly left: number;
   readonly top: number;
   readonly right: number;
@@ -24,12 +25,13 @@ export interface LabelMetrics {
   readonly center: number;
 }
 
-const FIRST = 32;
-const COUNT = 95;
 const STRIDE = 9;
+// At 24 texels per em the ordinary ascender and descender fields span 31
+// texels. Keep the baseline fixed and grow the box for actual overhangs.
+const MIN_HALF_HEIGHT = 31 / 48;
 
 function kerningTable() {
-  const values = new Int16Array(COUNT * COUNT);
+  const values = new Int16Array(GLYPH_COUNT * GLYPH_COUNT);
   const pairs = kernPairs();
   for (let i = 0; i < pairs.length; i += 2) {
     values[pairs[i]!] = pairs[i + 1]!;
@@ -56,10 +58,16 @@ export function fontPixels(): Uint8Array<ArrayBuffer> {
   return pixels;
 }
 
-export function measureLabel(text: string): LabelMetrics | undefined {
-  if (/[^ -~]/u.test(text)) {
-    return undefined;
+export function isBaseText(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (glyphIndex(text.charCodeAt(i)) < 0) {
+      return false;
+    }
   }
+  return true;
+}
+
+export function measureLabel(text: string): BaseMetrics | undefined {
   const table = (metrics ??= glyphTable());
   const pairs = (kerning ??= kerningTable());
   let count = 0;
@@ -67,10 +75,14 @@ export function measureLabel(text: string): LabelMetrics | undefined {
   let previous = -1;
   let left = 0;
   let right = 0;
+  let halfHeight = MIN_HALF_HEIGHT;
   for (let i = 0; i < text.length; i++) {
-    const index = text.charCodeAt(i) - FIRST;
+    const index = glyphIndex(text.charCodeAt(i));
+    if (index < 0) {
+      return undefined;
+    }
     if (previous >= 0) {
-      pen += pairs[previous * COUNT + index]! / 1000;
+      pen += pairs[previous * GLYPH_COUNT + index]! / 1000;
     }
     const offset = index * STRIDE;
     if (index !== 0) {
@@ -78,6 +90,7 @@ export function measureLabel(text: string): LabelMetrics | undefined {
       const x1 = pen + table[offset + 3]!;
       left = Math.min(left, x0);
       right = Math.max(right, x1);
+      halfHeight = Math.max(halfHeight, -table[offset + 2]!, table[offset + 4]!);
       count++;
     }
     pen += table[offset]!;
@@ -91,10 +104,11 @@ export function measureLabel(text: string): LabelMetrics | undefined {
   right = Math.max(right, pen);
   const center = (left + right) / 2;
   return {
+    kind: 0,
     left: left - center,
-    top: -HALF_HEIGHT,
+    top: -halfHeight,
     right: right - center,
-    bottom: HALF_HEIGHT,
+    bottom: halfHeight,
     text,
     count,
     center,
@@ -103,7 +117,7 @@ export function measureLabel(text: string): LabelMetrics | undefined {
 
 /** Expand only accepted names. The caller reuses the longest visible line's
  * storage. Only the first line.count entries are live. */
-export function writeGlyphs(line: LabelMetrics, out: Glyph[]): void {
+export function writeGlyphs(line: BaseMetrics, out: Glyph[]): void {
   const { text, center } = line;
   const table = metrics!;
   const pairs = kerning!;
@@ -111,9 +125,9 @@ export function writeGlyphs(line: LabelMetrics, out: Glyph[]): void {
   let previous = -1;
   let count = 0;
   for (let i = 0; i < text.length; i++) {
-    const index = text.charCodeAt(i) - FIRST;
+    const index = glyphIndex(text.charCodeAt(i));
     if (previous >= 0) {
-      pen += pairs[previous * COUNT + index]! / 1000;
+      pen += pairs[previous * GLYPH_COUNT + index]! / 1000;
     }
     const offset = index * STRIDE;
     if (index !== 0) {

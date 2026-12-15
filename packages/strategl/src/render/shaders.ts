@@ -1,12 +1,14 @@
 import { FONT_RANGE } from '../labels/font.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
+import { LABEL_ATLAS_SIZE, SDF_RANGE } from './label-batch.js';
 import type { ShaderSource } from './webgl-resources.js';
 
 export type ViewUniform =
   'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso' | 'u_clipScale' | 'u_clipOffset';
 
 export type GroundUniform = ViewUniform | 'u_color';
-export type LabelUniform = 'u_css' | 'u_scale' | 'u_field' | 'u_msdf' | 'u_ground';
+export type LabelUniform =
+  'u_css' | 'u_scale' | 'u_field' | 'u_msdf' | 'u_sdf' | 'u_runs' | 'u_ground';
 export type VolumeUniform =
   | ViewUniform
   | 'u_mask'
@@ -615,7 +617,7 @@ void main() {
 export function createLabelShaders(): ShaderSource<LabelUniform> {
   return {
     name: 'labels',
-    uniforms: ['u_css', 'u_scale', 'u_field', 'u_msdf', 'u_ground'],
+    uniforms: ['u_css', 'u_scale', 'u_field', 'u_msdf', 'u_sdf', 'u_runs', 'u_ground'],
     vertex:
       HEADER +
       `
@@ -629,6 +631,7 @@ out vec2 v_uv;
 out vec2 v_offset;
 flat out vec2 v_half;
 flat out float v_kind;
+flat out vec4 v_limits;
 void main() {
   vec2 corner = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
   vec2 pixel = a_origin + corner.x * a_x + corner.y * a_y;
@@ -637,12 +640,15 @@ void main() {
   v_half = 0.5 * vec2(length(a_x), length(a_y));
   v_offset = (2.0 * corner - 1.0) * v_half;
   v_kind = a_kind;
+  v_limits = a_uv + vec4(0.5, 0.5, -0.5, -0.5) / float(${LABEL_ATLAS_SIZE});
 }
 `,
     fragment:
       HEADER +
       `
 uniform highp sampler2D u_msdf;
+uniform highp sampler2D u_sdf;
+uniform highp sampler2D u_runs;
 uniform vec2 u_scale;
 uniform vec3 u_field;
 uniform bool u_ground;
@@ -650,21 +656,36 @@ in vec2 v_uv;
 in vec2 v_offset;
 flat in vec2 v_half;
 flat in float v_kind;
+flat in vec4 v_limits;
 out vec4 outColor;
+
+// Keep filtering and the ground halo inside this run, even beside a reused slot.
+vec4 runAt(vec2 offset) {
+  vec2 uv = clamp(v_uv + offset / float(${LABEL_ATLAS_SIZE}), v_limits.xy, v_limits.zw);
+  return textureLod(u_runs, uv, 0.0);
+}
+
 void main() {
-  vec3 msd = texture(u_msdf, v_uv).rgb;
-  float sd = max(min(msd.r, msd.g), min(max(msd.r, msd.g), msd.b)) - 0.5;
+  float sd = 0.0;
+  if (v_kind == 0.0) {
+    vec3 msd = textureLod(u_msdf, v_uv, 0.0).rgb;
+    sd = max(min(msd.r, msd.g), min(max(msd.r, msd.g), msd.b)) - 0.5;
+  } else if (v_kind == 3.0) {
+    sd = textureLod(u_sdf, clamp(v_uv, v_limits.xy, v_limits.zw), 0.0).r - 0.5;
+  }
   vec2 gradient = vec2(dFdx(sd), dFdy(sd));
   // Two taps straddling a thin stem can see the same distance. Use the
   // projected em normal as a lower bound when the local gradient collapses.
-  vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * float(textureSize(u_msdf, 0).y)
-    / float(${FONT_RANGE});
+  float scale = v_kind == 3.0
+    ? float(${LABEL_ATLAS_SIZE}) / float(${SDF_RANGE})
+    : float(textureSize(u_msdf, 0).y) / float(${FONT_RANGE});
+  vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * scale;
   bool dark = dot(u_field, vec3(0.2126, 0.7152, 0.0722)) < 0.18;
   vec3 ink = dark ? vec3(0.90) : vec3(0.009);
   vec3 paper = mix(u_field, dark ? vec3(0.008) : vec3(1.0), 0.6);
   float aa = 1.0 / min(u_scale.x, u_scale.y);
 
-  if (v_kind == 0.0) {
+  if (v_kind == 0.0 || v_kind == 3.0) {
     float width = clamp(max(length(gradient), 0.75 * length(normal)), 1.0 / 255.0, 1.0);
     float css = max(length(gradient * u_scale), 0.75 * length(normal * u_scale));
     // Linear blending optically thins dark ink on light paper. Keep both
@@ -676,6 +697,20 @@ void main() {
     float fill = clamp(0.5 + sd / width, 0.0, 1.0);
     float coverage = clamp(0.5 + (sd + halo) / width, 0.0, 1.0);
     outColor = vec4(ink * fill + paper * (coverage - fill), coverage);
+  } else if (v_kind == 4.0) {
+    vec4 run = runAt(vec2(0.0));
+    // Approximate 1 - (1 - coverage)^2.2 for dark ink on light paper.
+    // Scale all four channels to preserve the premultiplied hue.
+    if (!dark) run *= 2.0 - run.a;
+    if (u_ground) {
+      // Two texels per CSS pixel. Dilate alpha behind the premultiplied color.
+      float halo = max(runAt(vec2(-2.0, 0.0)).a, runAt(vec2(2.0, 0.0)).a);
+      halo = max(halo, max(runAt(vec2(0.0, -2.0)).a, runAt(vec2(0.0, 2.0)).a));
+      halo = max(halo, max(runAt(vec2(-1.5, -1.5)).a, runAt(vec2(1.5, 1.5)).a));
+      halo = max(halo, max(runAt(vec2(-1.5, 1.5)).a, runAt(vec2(1.5, -1.5)).a));
+      run += vec4(paper, 1.0) * (halo * (1.0 - run.a));
+    }
+    outColor = run;
   } else if (v_kind == 1.0) {
     vec2 q = abs(v_offset) - v_half + 5.5;
     float edge = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - 5.0;

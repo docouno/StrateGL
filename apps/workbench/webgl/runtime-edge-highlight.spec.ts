@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 import type { SceneSnapshot, ViewMode } from 'strategl';
 import { runtimePage, startFrames } from './runtime-fixture.js';
@@ -351,8 +352,8 @@ for (const mode of ['plan', 'isometric'] as const) {
     const result = await fixture.evaluate(({ scene, pose, sample }) => {
       const { engine, resetTrace, trace, api } = window.runtimeLab;
       const labels = [
-        { kind: 'node', id: 'a', text: 'Bay', priority: 2 },
-        { kind: 'container', id: 'C', text: 'Port', priority: 1 },
+        { kind: 'node', id: 'a', text: '東京駅', priority: 2 },
+        { kind: 'container', id: 'C', text: 'محطة A 12', priority: 1 },
       ] as const;
       function frame(ms = 0) {
         resetTrace();
@@ -387,11 +388,44 @@ for (const mode of ['plan', 'isometric'] as const) {
       const half = frame(90);
       const open = frame(45);
       frame(45);
+      // Inspect a settled view with the highlighted leg between the two named ends.
+      engine.setReducedMotion(true);
+      pose(32);
+      function capture(text?: string) {
+        engine.setLabels(text ? [labels[0], { kind: 'node', id: 'b', text, priority: 1 }] : []);
+        const stats = frame();
+        const { pixel, canvas } = window.runtimeLab;
+        // Sample the central two world units at one CSS pixel per step.
+        const leg = Array.from({ length: 65 }, (_, i) => {
+          const point = engine.project(0.5, 2 + i / 32, 0, { x: 0, y: 0 });
+          return pixel(point.x, point.y);
+        });
+        return { ...stats, leg, png: canvas.toDataURL().split(',')[1]! };
+      }
+      const off = capture();
+      const on = capture('👩‍🚀');
+      const dense = capture('Gate 👩‍🚀 2');
+      engine.setLabels(labels);
+      pose(4);
       engine.setWorldPack(api.Prisms);
       const changed = frame();
       engine.setScene(scene, { routing: true, labels, lod: { maxInstances: 100 } });
       const reset = engine.highlightedEdgeId;
-      return { route, both, cleared, reserved, recovered, summary, half, open, changed, reset };
+      return {
+        route,
+        both,
+        cleared,
+        reserved,
+        recovered,
+        summary,
+        half,
+        open,
+        changed,
+        reset,
+        off,
+        on,
+        dense,
+      };
     });
     const { route, both, reserved, recovered, summary, half, open, changed } = result;
     expect(result.cleared).toBeNull();
@@ -400,13 +434,30 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(both).toMatchObject({ rows: 5, edge: 'shown', actual: route.actual + 5 });
     expect(reserved).toMatchObject({ rows: 0, edge: 'shown', actual: route.actual });
     expect(recovered).toMatchObject({ rows: 5, actual: route.actual - 9 + 5 });
-    expect(summary).toMatchObject({ rows: 6, edge: 'hidden' });
-    expect(half).toMatchObject({ rows: 6, edge: 'hidden', active: 'a' });
+    expect(summary).toMatchObject({ rows: 3, edge: 'hidden' });
+    expect(half).toMatchObject({ rows: 3, edge: 'hidden', active: 'a' });
     expect(open).toMatchObject({ rows: 5, edge: 'shown', active: 'b' });
     expect(changed).toMatchObject({ rows: 5, edge: 'shown' });
     for (const frame of [route, both, reserved, recovered, summary, half, open, changed]) {
       expect(frame.submittedInstances).toBe(frame.actual);
     }
+    const { off, on, dense } = result;
+    for (const [name, sample] of Object.entries({ off, on, dense })) {
+      const rows = name === 'off' ? 0 : 8;
+      expect(sample).toMatchObject({
+        rows,
+        edge: 'shown',
+        center: accent,
+        actual: off.actual + rows,
+      });
+      expect(sample.submittedInstances).toBe(sample.actual);
+      expect(sample.leg).toEqual(Array(65).fill(accent));
+      await writeFile(
+        test.info().outputPath(`route-${name}.png`),
+        Buffer.from(sample.png, 'base64'),
+      );
+    }
+    expect(new Set([off.png, on.png, dense.png]).size).toBe(3);
     await fixture.dispose();
   });
 

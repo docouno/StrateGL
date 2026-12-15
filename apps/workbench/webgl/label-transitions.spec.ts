@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import type { MapLabel } from 'strategl';
+import { stride } from './labels-geometry.js';
 import { summaryPage } from './runtime-summaries-fixture.js';
 import { neighbors } from './summary-graph.js';
 
@@ -14,12 +15,12 @@ const regions = {
   pitch: 2.5,
 };
 const labels: MapLabel[] = [
-  { kind: 'container', id: 'L', text: 'Bay', priority: 2 },
-  { kind: 'node', id: 'l1', text: 'Jetty', priority: 3 },
-  { kind: 'container', id: 'R', text: 'Elm', priority: 1 },
+  { kind: 'container', id: 'L', text: '北京', priority: 2 },
+  { kind: 'node', id: 'l0', text: 'Київ 7', priority: 3 },
+  { kind: 'container', id: 'R', text: 'لا', priority: 1 },
   // These two targets remain addressable even when neither may have a label.
-  { kind: 'container', id: 'P', text: 'Parent', priority: 9 },
-  { kind: 'node', id: 'r0', text: 'Peak', priority: 8 },
+  { kind: 'container', id: 'P', text: 'Gate 12 محطة', priority: 9 },
+  { kind: 'node', id: 'r0', text: 'Gate 👩‍🚀 2', priority: 8 },
 ];
 
 for (const mode of ['plan', 'isometric'] as const) {
@@ -31,14 +32,14 @@ for (const mode of ['plan', 'isometric'] as const) {
       function run(input: 'off' | 'all' | 'owners') {
         engine.setLabels(input === 'all' ? labels : []);
         function frame(ms: number, weight: number, side: 'a' | 'b', pitch: number) {
-          const left = side === 'a' ? 'L' : 'l1';
+          const left = side === 'a' ? 'L' : 'l0';
           if (input === 'owners') {
             engine.setLabels(labels.filter(({ id }) => id === left || id === 'R'));
           }
           resetTrace();
           const { detailTransition, submittedInstances, visibleInstances, detail } = step(ms);
           const right = point('R');
-          const anchor = point(left, side === 'b' ? 1 : 0);
+          const anchor = point(left, side === 'b' ? 4 : 0);
           return {
             weight,
             side,
@@ -50,10 +51,11 @@ for (const mode of ['plan', 'isometric'] as const) {
             actual: submissions.at(-1)!.instances,
             draws: trace.draws,
             labels: trace.labelDraws.map(({ order, instances }) => ({ order, instances })),
+            rows: trace.labelDraws.flatMap(({ rows }) => rows),
             // Only the right half has unchanged geometry behind it in dimetry.
             neighbor: area(Math.round(right.x), Math.round(right.y) - 33, 16, 22),
             changing: area(Math.round(anchor.x) - 20, Math.round(anchor.y) - 36, 40, 26),
-            png: input === 'off' ? '' : canvas.toDataURL().split(',')[1]!,
+            png: canvas.toDataURL().split(',')[1]!,
           };
         }
         const frames = [];
@@ -80,8 +82,10 @@ for (const mode of ['plan', 'isometric'] as const) {
       const { weight, side, detailTransition, actual, pitch } = frame;
       const base = off[i]!;
       const a = side === 'a';
-      // Two plates, two pointers, Elm and either Bay or Jetty.
-      const cost = a ? 10 : 12;
+      // A shaped title stays on the right, while the left changes atlas and owner.
+      const kinds = a ? [2, 1, 3, 3, 2, 1, 4] : [2, 1, 0, 0, 0, 0, 0, 2, 1, 4];
+      const cost = kinds.length;
+      expect(frame.rows.filter((_, j) => j % stride === 10)).toEqual(kinds);
       expect(frame.detail).toBe(a ? 'summary' : 'mixed');
       expect(frame.visibleInstances).toBe(a ? 2 : 65);
       expect(frame.labels).toEqual([{ order: frame.draws - 2, instances: cost }]);
@@ -110,8 +114,9 @@ for (const mode of ['plan', 'isometric'] as const) {
       // The stationary neighbor's pixels must not fade with either scene.
       expect(frame.neighbor).toEqual(all.find((f) => f.pitch === pitch)!.neighbor);
       if (i >= all.length - 8) {
-        const path = test.info().outputPath(`reversal-${i}-${weight}-${side}.png`);
-        await writeFile(path, Buffer.from(frame.png, 'base64'));
+        const path = test.info().outputPath(`reversal-${i}-${weight}-${side}`);
+        await writeFile(path + '-on.png', Buffer.from(frame.png, 'base64'));
+        await writeFile(path + '-off.png', Buffer.from(base.png, 'base64'));
       }
     }
   });
@@ -134,7 +139,7 @@ test('retargets a pan from one region to the next and settles with reduced motio
       };
     }
     // r0 sits at the left edge after the pan. A named interior row fits in R.
-    engine.setLabels([...labels, { kind: 'node', id: 'r4', text: 'Yard', priority: 10 }]);
+    engine.setLabels([...labels, { kind: 'node', id: 'r4', text: '👩🏽‍🚀', priority: 10 }]);
     window.summaryLab.pose(6, 'P');
     step();
     const before = frame(45);
@@ -148,10 +153,10 @@ test('retargets a pan from one region to the next and settles with reduced motio
     return [before, clipped, opening, settled, frame()];
   }, labels);
   expect(frames).toMatchObject([
-    { detail: 'summary', active: 'a', names: [10] },
-    { detail: 'summary', names: [5] },
-    { detail: 'summary', active: 'a', names: [5] },
-    { detail: 'coarse', active: undefined, idle: true, names: [6] },
+    { detail: 'summary', active: 'a', names: [7] },
+    { detail: 'summary', names: [3] },
+    { detail: 'summary', active: 'a', names: [3] },
+    { detail: 'coarse', active: undefined, idle: true, names: [3] },
     { detail: 'empty', idle: true, names: [] },
   ]);
 });
@@ -178,7 +183,7 @@ test('charges only complete labels and never takes space from mandatory coverage
       resetTrace();
       engine.setScene(scene, {
         lod: { maxInstances: cost + extra },
-        labels: [{ kind: 'container', id: 'R', text: 'AB', priority: 1 }],
+        labels: [{ kind: 'container', id: 'R', text: '北京', priority: 1 }],
       });
       const { detail, requiredInstances, submittedInstances } = step();
       return {
@@ -226,8 +231,8 @@ test('preserves the accessible focus path when labels change at the midpoint', a
     const { engine, host, step, trace, resetTrace } = window.runtimeLab;
     const { pose } = window.summaryLab;
     const names: MapLabel[] = [
-      { kind: 'container', id: 'A', text: 'Bay', priority: 1 },
-      { kind: 'node', id: 'n3', text: 'Pier', priority: 2 },
+      { kind: 'container', id: 'A', text: '東京駅', priority: 1 },
+      { kind: 'node', id: 'n3', text: 'محطة A 12', priority: 2 },
     ];
     function read(ms: number) {
       resetTrace();
@@ -255,7 +260,7 @@ test('preserves the accessible focus path when labels change at the midpoint', a
     step();
     return [tie, off, parent, read(45), read(1)];
   });
-  const child = { id: 'n3', name: 'n3 in A1', focused: true, active: 'a', draws: [6] };
+  const child = { id: 'n3', name: 'n3 in A1', focused: true, active: 'a', draws: [3] };
   const parent = { id: 'A', name: 'A children 1', focused: true, active: 'b', draws: [5] };
   expect(frames).toEqual([child, { ...child, draws: [] }, parent, parent, child]);
 });
@@ -281,7 +286,7 @@ test('does not repeat an open parent title on its direct summary', async ({ page
     engine.setReducedMotion(true);
     engine.setLabels([
       { kind: 'container', id: 'R', text: 'Root', priority: 2 },
-      { kind: 'node', id: 'direct', text: 'Bay', priority: 1 },
+      { kind: 'node', id: 'direct', text: '東京駅', priority: 1 },
     ]);
     return [0.5, 2, 4].map((pitch) => {
       window.summaryLab.pose(pitch);

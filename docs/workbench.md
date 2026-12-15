@@ -54,7 +54,11 @@ Switching to a different scene preset clears focus, selection and hover so a reu
 
 Open `/?scene=labels-sparse&mode=plan&night=0` at 1280 × 720 CSS pixels. Follow Bay Springs across the middle of the scene and Pier Way up the vertical corridor. Change to isometric view. The tower now covers the end of Bay Springs, so a plaque points to the middle of the street. Toggle **Labels** under **Controls** without moving the camera. Try `scene=labels-dense` and check the outline of West Quay, the stepped Town Hall and its route to the landing as you zoom. Some minor names stay hidden even where they would fit.
 
-Open `/?scene=labels-regions&mode=plan&motion=allow`. Zoom into Bay and Hill and reverse mid-transition. The active side supplies the titles or object names. For a precise comparison, run `make test-webgl`. The output directories for the map comparisons contain matching off/on PNG files at DPR 1 and 2, at 0, 40, 80, 120 and 160 ms. The camera moves from (16, 8) to (16.5, 8.5) at zoom 24 to 34 in plan and 48 to 68 in isometric view. The reversal tests save the frames on both sides of the midpoint. Run [make benchmark-labels](label-benchmark.md) for paired timings, storage and transfers.
+Add `&names=multilingual` to any of the three label presets. The names change while the geometry, priorities and initial camera stay fixed. Open `/?scene=labels-dense&names=multilingual&mode=plan&night=0` and look for the connected Arabic text next to Gate 12, the three Japanese characters along the vertical street and the color astronaut over the hall. Check the marks above the Cyrillic letters at the quay. The dynamic labels use the fonts available to the page. See [map font coverage](map-font.md) if a character is missing on your machine.
+
+Open `/?scene=labels-regions&mode=plan&motion=allow&names=multilingual`. Zoom into the Chinese and Arabic region titles and reverse mid-transition. The active side supplies the titles or object names. Toggle **Labels** and reload to check the same dictionary with and without text.
+
+Run `make test-webgl` for matched comparisons. The multilingual map tests save off/on PNG pairs at DPR 1 and 2, at 0, 40, 80, 120 and 160 ms. The camera moves from (16, 8) to (16.5, 8.5) at zoom 24 to 34 in plan and 48 to 68 in isometric view. The reversal tests save both sides of the midpoint. The route tests capture the same highlighted edge with names off and on. Run [make benchmark-labels](label-benchmark.md) for paired timings, storage and transfers.
 
 ## Reproduce a view
 
@@ -68,6 +72,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
 | `labels` | `1` shows host names on label presets, `0` hides them | `1` |
+| `names` | `base` or `multilingual` on label presets | `base` |
 | `motion` | `system`, `reduce`, `allow` | `system` |
 | `preview` | `iso`, `plan`, `both` | `both` |
 | `previewTheme` | `inherit`, `dark`, `light` | `inherit` |

@@ -43,6 +43,7 @@ import {
   type VolumeUniform,
 } from './shaders.js';
 import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
+import { LabelTexture } from './webgl-label-texture.js';
 
 const LINE_STRIDE = 24;
 const CUT_POSITION_WORDS = 12;
@@ -106,7 +107,9 @@ interface LabelMesh {
 
 interface Labels {
   readonly program: GLProgram<LabelUniform>;
-  readonly atlas: WebGLTexture;
+  msdf?: WebGLTexture;
+  sdf?: LabelTexture;
+  runs?: LabelTexture;
   ground?: LabelMesh;
   screen?: LabelMesh;
 }
@@ -427,6 +430,7 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindSampler(0, null);
     gl.bindSampler(1, null);
+    gl.bindSampler(2, null);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
@@ -1357,20 +1361,52 @@ export class WebGLRenderer {
     program.finish(resources);
     gl.useProgram(program.program);
     gl.uniform1i(program.locations.u_msdf, 0);
-    const atlas = this.texture(gl.LINEAR);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA8,
-      FONT_WIDTH,
-      FONT_HEIGHT,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      fontPixels(),
-    );
-    resources.check('Upload label atlas');
-    return { program, atlas };
+    gl.uniform1i(program.locations.u_sdf, 1);
+    gl.uniform1i(program.locations.u_runs, 2);
+    return { program };
+  }
+
+  private bindLabelTextures(labels: Labels, batch: LabelBatches): void {
+    const { gl, resources } = this;
+    if (batch.msdf && !labels.msdf) {
+      gl.activeTexture(gl.TEXTURE0);
+      labels.msdf = this.texture(gl.LINEAR);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA8,
+        FONT_WIDTH,
+        FONT_HEIGHT,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        fontPixels(),
+      );
+      resources.check('Upload label atlas');
+    }
+    if (batch.sdf && !labels.sdf) {
+      gl.activeTexture(gl.TEXTURE1);
+      labels.sdf = new LabelTexture(resources, this.texture(gl.LINEAR), 1);
+    }
+    if (batch.runs && !labels.runs) {
+      gl.activeTexture(gl.TEXTURE2);
+      labels.runs = new LabelTexture(resources, this.texture(gl.LINEAR), 4);
+    }
+
+    // Every active sampler needs a complete texture even on a single-script map.
+    const fallback = labels.msdf ?? labels.sdf?.texture ?? labels.runs!.texture;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, labels.msdf ?? fallback);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, labels.sdf?.texture ?? fallback);
+    if (batch.sdf) {
+      labels.sdf!.upload(batch.sdf);
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, labels.runs?.texture ?? fallback);
+    if (batch.runs) {
+      labels.runs!.upload(batch.runs);
+    }
   }
 
   private createLabelMesh(): LabelMesh {
@@ -1428,24 +1464,29 @@ export class WebGLRenderer {
   private labelPass(batch: LabelBatches, layer: 'ground' | 'screen', w: number, h: number): number {
     const { gl } = this;
     const count = layer === 'ground' ? batch.groundCount : batch.screenCount;
-    gl.activeTexture(gl.TEXTURE0);
     const labels = (this.labels ??= this.createLabels());
-    const mesh = (labels[layer] ??= this.createLabelMesh());
-    this.updateLabelMesh(mesh, batch[layer], count);
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.enable(gl.BLEND);
-    gl.useProgram(labels.program.program);
-    const u = labels.program.locations;
-    const field = this.linearPalette.field;
-    gl.uniform3f(u.u_field, field[0], field[1], field[2]);
-    gl.uniform2f(u.u_css, w, h);
-    gl.uniform2f(u.u_scale, this.width / w, this.height / h);
-    gl.uniform1i(u.u_ground, Number(layer === 'ground'));
-    gl.bindTexture(gl.TEXTURE_2D, labels.atlas);
-    gl.bindVertexArray(mesh.vao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    try {
+      this.bindLabelTextures(labels, batch);
+      const mesh = (labels[layer] ??= this.createLabelMesh());
+      this.updateLabelMesh(mesh, batch[layer], count);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.useProgram(labels.program.program);
+      const u = labels.program.locations;
+      const field = this.linearPalette.field;
+      gl.uniform3f(u.u_field, field[0], field[1], field[2]);
+      gl.uniform2f(u.u_css, w, h);
+      gl.uniform2f(u.u_scale, this.width / w, this.height / h);
+      gl.uniform1i(u.u_ground, Number(layer === 'ground'));
+      gl.bindVertexArray(mesh.vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    } finally {
+      for (let unit = 2; unit >= 0; unit--) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    }
     return count;
   }
 

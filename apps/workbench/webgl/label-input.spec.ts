@@ -14,7 +14,7 @@ test('preserves the hit, active descendant and held press when text changes', as
     });
     const { interaction } = engine;
     engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 40 }, 0);
-    const name = { kind: 'node', id: 'test-0', text: 'Bay', priority: 1 } as const;
+    const name = { kind: 'node', id: 'test-0', text: 'محطة A 12', priority: 1 } as const;
     const surface = host.querySelector('[role="application"]')!;
     return {
       show(this: void, enabled: boolean) {
@@ -68,7 +68,7 @@ test('preserves the hit, active descendant and held press when text changes', as
     await page.mouse.move(x + 1, y);
     expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe(hover);
     const off = await state.evaluate(({ show }) => show(false));
-    expect(on.drawn).toBe(5);
+    expect(on.drawn).toBe(3);
     expect(off.drawn).toBe(0);
     expect(on.underPlate).not.toEqual(off.underPlate);
     expect(on.geometry).toEqual(off.geometry);
@@ -116,7 +116,7 @@ test('rejects stale reads when label getters replace the scene or text, or dispo
   await startFrames(page);
   const results = await fixture.evaluate(({ first, second }) => {
     const { engine, resetTrace, step, trace } = window.runtimeLab;
-    const entry = { kind: 'node', id: 'test-0', text: 'Old', priority: 1 } as const;
+    const entry = { kind: 'node', id: 'test-0', text: '東京駅', priority: 1 } as const;
     function rejected(change: () => void) {
       try {
         change();
@@ -1009,4 +1009,72 @@ test('uses the captured fragment for promoted hits before and after binding a co
   expect(errors).toEqual([]);
   expect(state).toEqual({ hoveredId: 'A', selection: ['A'] });
   await fixture.dispose();
+});
+
+test('abandons prepared runs if the host revokes them during rasterization', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 80 }, 0);
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, resetTrace, step, trace, area } = window.runtimeLab;
+    const first = { kind: 'node', id: 'test-0', text: 'Gate 👩‍🚀 1', priority: 2 } as const;
+    const second = { ...first, id: 'test-1', text: 'محطة A 12', priority: 1 };
+    const next = { ...first, text: 'Gate 👩‍🚀 2' };
+    const proto = CanvasRenderingContext2D.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'fillText')!;
+    const paint = descriptor.value as CanvasRenderingContext2D['fillText'];
+    const seen: string[] = [];
+    let replaced = false;
+    const before = engine.getStats().frameId;
+    engine.setLabels([first, second]);
+    resetTrace();
+    let aborted;
+    try {
+      Object.defineProperty(proto, 'fillText', {
+        configurable: true,
+        value(this: CanvasRenderingContext2D, ...args: Parameters<typeof paint>) {
+          paint.apply(this, args);
+          seen.push(args[0]);
+          if (args[0] === second.text && !replaced) {
+            replaced = true;
+            engine.setLabels([next]);
+          }
+        },
+      });
+      aborted = step().frameId;
+    } finally {
+      Object.defineProperty(proto, 'fillText', descriptor);
+    }
+    const stale = { uploads: trace.labelUploads, draws: trace.labelDraws.length };
+    resetTrace();
+    const { frameId, idle } = step();
+    const current = {
+      uploads: trace.labelUploads,
+      rows: trace.labelDraws.map(({ instances }) => instances),
+    };
+    const pixels = () => area(160, 160, 320, 60);
+    const actual = pixels();
+    engine.setLabels([]);
+    step();
+    const visible = pixels().some((c, i) => c !== actual[i]);
+    engine.setLabels([next]);
+    step();
+    const matches = pixels().every((c, i) => c === actual[i]);
+    return { seen, before, aborted, stale, frameId, idle, current, visible, matches };
+  });
+  expect(proof.seen).toContain('Gate 👩‍🚀 1');
+  expect(proof.seen).toContain('محطة A 12');
+  expect(proof).toMatchObject({
+    aborted: proof.before,
+    stale: { uploads: 0, draws: 0 },
+    frameId: proof.before + 1,
+    idle: true,
+    current: { uploads: 1, rows: [3] },
+    visible: true,
+    matches: true,
+  });
 });

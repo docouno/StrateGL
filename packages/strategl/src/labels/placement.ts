@@ -5,7 +5,9 @@ import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { ExplicitSceneBinding } from '../runtime/scene.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
+import { measureLabel, writeGlyphs, type Glyph } from './font.js';
+import type { DynamicText } from './dynamic-text.js';
+import { drawable, type LabelMetrics } from './raster.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
 import { bindOwners, type LabelInput, type Owner, type Owners, type Position } from './owners.js';
@@ -72,6 +74,7 @@ interface Labels extends Owners {
     detail: AssemblyDetail,
     view: RegionView | undefined,
     budget: number,
+    dynamic?: DynamicText,
   ): LabelBatches;
   commit(): void;
 }
@@ -88,6 +91,9 @@ export function prepareLabels(
   const grid = createGrid();
   const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
+    msdf: false,
+    sdf: undefined,
+    runs: undefined,
     ground: new Float32Array(),
     groundCount: 0,
     screen: new Float32Array(),
@@ -232,7 +238,7 @@ export function prepareLabels(
       quad(data, row++, x - 4, edge - sign, 8, 0, 0, sign * 13, 2);
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
-    writeGlyphs(metrics, glyphs);
+
     for (let i = 0; i < metrics.count; i++) {
       const g = glyphs[i]!;
       const w = g.right - g.left;
@@ -246,7 +252,7 @@ export function prepareLabels(
         w * uy,
         h * vx,
         h * vy,
-        0,
+        metrics.kind,
         g.u0,
         g.v0,
         g.u1,
@@ -262,7 +268,10 @@ export function prepareLabels(
 
   return {
     ...binding,
-    prepare(renderer, frame, previews, chunks, detail, view, budget) {
+    prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic) {
+      batches.msdf = false;
+      batches.sdf = batches.runs = undefined;
+      dynamic?.begin(frame.palette?.field ?? frame.background);
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       const minimum = view ? 3 : 1;
@@ -291,8 +300,14 @@ export function prepareLabels(
           }
           const rank = binding.visible[i]!;
           const owner = binding.owners[rank]!;
-          if (owner.metrics === undefined) {
-            owner.metrics = measureLabel(owner.label.text) ?? null;
+          if (!owner.dynamic) {
+            owner.metrics ??= measureLabel(owner.label.text) ?? null;
+          } else if (dynamic && owner.metricRevision !== dynamic.revision) {
+            const { text, kind } = owner.label;
+            owner.metricRevision = dynamic.revision;
+            owner.metrics = drawable(text)
+              ? (dynamic.measure(text, kind === 'container' ? 18 : 16) ?? null)
+              : null;
           }
           const metrics = owner.metrics;
           if (!metrics || used + metrics.count > budget) {
@@ -314,6 +329,19 @@ export function prepareLabels(
               // Test fresh entry now so a redraw cannot change the cutoff.
               previous = undefined;
               continue;
+            }
+            if (metrics.kind === 0) {
+              batches.msdf = true;
+              writeGlyphs(metrics, glyphs);
+            } else {
+              if (!dynamic?.reserve(metrics, glyphs)) {
+                break;
+              }
+              if (metrics.kind === 3) {
+                batches.sdf = dynamic.sdf;
+              } else {
+                batches.runs = dynamic.runs;
+              }
             }
             area = next;
             emit(owner, metrics, position);

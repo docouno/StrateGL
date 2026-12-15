@@ -26,6 +26,49 @@ async function openScene(page: Page) {
   await startFrames(page);
 }
 
+test('draws the embedded scripts without a 2D context or dynamic textures', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    window.runtimeLab.faults.noCanvas2d = true;
+  });
+  await openScene(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step, trace, resetTrace } = window.runtimeLab;
+    engine.setLabels([
+      { kind: 'corridor', id: 'walk', text: 'Київ 7', priority: 2 },
+      { kind: 'node', id: 'test-1', text: 'Ґанок', priority: 1 },
+    ]);
+    step();
+    const base = {
+      kinds: trace.labelDraws.map(({ rows }) => rows.filter((_, i) => i % 11 === 10)),
+      uploads: trace.labelWrites.slice(),
+      peak: trace.labelPeakBytes,
+      calls: trace.canvas2d,
+    };
+    resetTrace();
+    engine.setLabels([
+      { kind: 'corridor', id: 'walk', text: '京', priority: 3 },
+      { kind: 'node', id: 'test-0', text: 'Gate 👩‍🚀', priority: 2 },
+      { kind: 'node', id: 'test-1', text: 'Ёж', priority: 1 },
+    ]);
+    step();
+    return {
+      ...base,
+      dynamicCalls: trace.canvas2d,
+      draws: trace.labelDraws.map((draw) => draw.instances),
+    };
+  });
+  expect(proof.calls).toBe(0);
+  expect(proof.dynamicCalls).toBeGreaterThan(0);
+  expect(proof.draws).toEqual([4]);
+  expect(proof.kinds).toEqual([
+    [0, 0, 0, 0, 0],
+    [2, 1, 0, 0, 0, 0, 0],
+  ]);
+  expect(proof.uploads).toMatchObject([{ atlas: 'msdf', bytes: proof.peak }]);
+  expect(proof.peak).toBeLessThanOrEqual(1024 ** 2);
+});
+
 test('uploads only changed label rows, retaining each pass across theme changes and clears', async ({
   page,
 }) => {
@@ -97,6 +140,193 @@ test('uploads only changed label rows, retaining each pass across theme changes 
     { method: 'bufferSubData', buffer: screen!.buffer, offset: 0, bytes: 74 * 44 },
   ]);
   expect(ground).toMatchObject({ draws: [3], writes: [] });
+});
+
+test('shares glyphs and runs between passes and replaces pixels even with identical rows', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await openScene(page);
+  const proof = await page.evaluate(() => {
+    const { engine, gl, step, resetTrace, trace, area, submissions } = window.runtimeLab;
+    const road = { kind: 'corridor', id: 'walk', text: '京京', priority: 3 } as const;
+    const left = { kind: 'node', id: 'test-0', text: '京', priority: 2 } as const;
+    const right = { kind: 'node', id: 'test-1', text: '👩‍🚀1👩‍🚀', priority: 1 } as const;
+    const edited = { ...right, text: '👩‍🚀2👩‍🚀' };
+    const initial = engine.getStats().submittedInstances;
+    function sample() {
+      resetTrace();
+      const { chunkUploads, submittedInstances } = step();
+      const kinds = trace.labelDraws.map(({ rows }) => rows.filter((_, i) => i % 11 === 10));
+      return {
+        kinds,
+        writes: trace.writes.length,
+        uploads: trace.labelWrites.slice(),
+        peak: trace.labelPeakBytes,
+        unpack: gl.getParameter(gl.UNPACK_ROW_LENGTH) as number,
+        chunkUploads,
+        rows: submittedInstances - initial,
+        submitted: submissions.at(-1)!.instances - initial,
+      };
+    }
+    engine.setLabels([road, left, right]);
+    const cold = sample();
+    const pixels = () => area(280, 80, 80, 50);
+    const before = pixels();
+    // Both runs have the same advances and outer ink. The released slot
+    // is reused in place. Only the center digit should visibly change.
+    engine.setLabels([road, left, edited]);
+    const edit = sample();
+    const changed = pixels().filter((v, i) => v !== before[i]).length;
+    engine.setLabels([{ ...road, text: edited.text }, left, edited]);
+    const shared = sample();
+    engine.setTheme('light');
+    const light = sample();
+    engine.setTheme('dark');
+    const dark = sample();
+    engine.panBy(1, 0);
+    const pan = sample();
+    engine.setLabels([]);
+    const clear = sample();
+    const error = gl.getError();
+    engine.dispose();
+    return {
+      cold,
+      edit,
+      changed,
+      shared,
+      light,
+      dark,
+      pan,
+      clear,
+      error,
+      live: trace.labelStorageBytes,
+    };
+  });
+  const { cold, edit, shared, light, dark, pan, clear } = proof;
+  expect(proof).toMatchObject({ error: 0, live: 0 });
+  for (const sample of [cold, edit, shared, light, dark, pan, clear]) {
+    const count = sample.kinds.flat().length;
+    expect(sample).toMatchObject({
+      peak: 5 * 1024 ** 2,
+      unpack: 0,
+      chunkUploads: 0,
+      rows: count,
+      submitted: count,
+    });
+  }
+  const run = { atlas: 'runs', x: 0, y: 0, width: 128, height: 64, bytes: 32768 };
+  expect(cold.kinds).toEqual([
+    [3, 3],
+    [2, 1, 3, 2, 1, 4],
+  ]);
+  expect(cold.uploads).toMatchObject([
+    { atlas: 'sdf', x: 0, y: 0, width: 64, height: 64, bytes: 4096 },
+    run,
+  ]);
+  expect(edit).toMatchObject({ kinds: cold.kinds, writes: 0, uploads: [run] });
+  expect(edit.uploads[0]!.hash).not.toBe(cold.uploads[1]!.hash);
+  expect(edit.uploads[0]!.texture).toBe(cold.uploads[1]!.texture);
+  expect(proof.changed).toBeGreaterThan(30);
+  expect(shared.kinds).toEqual([[4], [2, 1, 3, 2, 1, 4]]);
+  expect(light.uploads).toMatchObject([{ ...run, x: run.width }]);
+  expect(light.uploads[0]!.hash).not.toBe(edit.uploads[0]!.hash);
+  for (const sample of [shared, dark, pan]) {
+    expect(sample).toMatchObject({ uploads: [], kinds: shared.kinds });
+  }
+  expect(clear).toMatchObject({ uploads: [], kinds: [], writes: 0 });
+});
+
+test('restores only required tiles after context loss between two subimage uploads', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await openScene(page);
+  const fixture = await page.evaluateHandle(() => {
+    const { engine, step, area, trace } = window.runtimeLab;
+    const road = { kind: 'corridor', id: 'walk', text: '京', priority: 2 } as const;
+    const node = { kind: 'node', id: 'test-1', text: 'Gate 👩‍🚀', priority: 1 } as const;
+    engine.setLabels([road, node]);
+    step();
+    const pixels = () => [...area(250, 80, 140, 50), ...area(290, 300, 60, 60)];
+    const reference = pixels();
+    return {
+      road,
+      node,
+      uploads: trace.labelWrites.slice(),
+      identical: () => pixels().every((v, i) => v === reference[i]),
+    };
+  });
+  const loss = await fixture.evaluate(async ({ road, node }) => {
+    const { gl, canvas, engine, resetTrace, trace, step, ticks } = window.runtimeLab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((done) =>
+      canvas.addEventListener('webglcontextlost', done, { once: true }),
+    );
+    const upload = Object.getOwnPropertyDescriptor(gl, 'texSubImage2D')!;
+    let attempts = 0;
+    Object.defineProperty(gl, 'texSubImage2D', {
+      configurable: true,
+      value(...args: unknown[]) {
+        if (++attempts === 2) {
+          Object.defineProperty(gl, 'texSubImage2D', upload);
+          ext.loseContext();
+          return;
+        }
+        Reflect.apply(upload.value as typeof gl.texSubImage2D, gl, args);
+      },
+    });
+    const frameId = engine.getStats().frameId;
+    resetTrace();
+    engine.setLabels([
+      { ...road, text: '東' },
+      { ...node, text: 'Revoked 🚀' },
+    ]);
+    const aborted = step().frameId;
+    if (!gl.isContextLost()) {
+      throw new Error('Expected to interrupt the second atlas transfer');
+    }
+    await lost;
+    const result = {
+      frameId,
+      aborted,
+      attempts,
+      uploaded: trace.labelUploads,
+      live: trace.labelStorageBytes,
+    };
+    resetTrace();
+    engine.setLabels([road, node]);
+    await ticks(2);
+    ext.restoreContext();
+    return result;
+  });
+  expect(loss).toMatchObject({ aborted: loss.frameId, attempts: 2, uploaded: 1, live: 0 });
+  await startFrames(page, loss.frameId);
+  const restored = await fixture.evaluate(({ uploads, identical }) => {
+    const { engine, trace, resetTrace, step } = window.runtimeLab;
+    const first = {
+      frameId: engine.getStats().frameId,
+      initial: uploads,
+      restored: trace.labelWrites.slice(),
+      peak: trace.labelPeakBytes,
+      identical: identical(),
+    };
+    resetTrace();
+    engine.panBy(1, 0);
+    step();
+    return { ...first, repeated: trace.labelUploads };
+  });
+  await fixture.dispose();
+  expect(restored).toMatchObject({
+    frameId: loss.frameId + 1,
+    peak: 5 * 1024 ** 2,
+    identical: true,
+    repeated: 0,
+  });
+  expect(restored.initial.map(({ atlas }) => atlas)).toEqual(['sdf', 'runs']);
+  expect(restored.restored).toMatchObject(
+    restored.initial.map(({ atlas, hash, bytes }) => ({ atlas, hash, bytes, generation: 1 })),
+  );
 });
 
 test('releases text resources on repeated disposal and after partial allocation failure', async ({

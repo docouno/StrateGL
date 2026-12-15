@@ -10,6 +10,7 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
     night: true,
     mono: false,
     labels: true,
+    names: 'base',
     motion: 'system',
     preview: 'both',
     previewTheme: 'inherit',
@@ -22,12 +23,15 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
 it.each(['labels-sparse', 'labels-dense', 'labels-regions'])(
   'restores the %s map with labels hidden and defaults a malformed flag to visible',
   (scene) => {
-    const query = '?scene=' + scene + '&labels=0';
+    const query = '?scene=' + scene + '&labels=0&names=multilingual';
     const settings = parseSettings(query);
-    expect(settings).toMatchObject({ scene, labels: false });
+    expect(settings).toMatchObject({ scene, labels: false, names: 'multilingual' });
     expect(serializeSettings(settings)).toBe(query);
     expect(parseSettings(query + '&labels=1').labels).toBe(true);
     expect(parseSettings('?labels=false').labels).toBe(true);
+    expect(parseSettings(query + '&names=multilingual').names).toBe('base');
+    expect(parseSettings('?names=unknown').names).toBe('base');
+    expect(serializeSettings(parseSettings('?names=base'))).toBe('');
   },
 );
 

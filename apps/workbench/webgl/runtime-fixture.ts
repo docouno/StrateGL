@@ -19,13 +19,31 @@ interface Submission {
   instances: number;
 }
 
+interface LabelTexture {
+  atlas: 'msdf' | 'sdf' | 'runs';
+  texture: number;
+  generation: number;
+  bytes: number;
+}
+
+interface LabelWrite extends LabelTexture {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hash: number;
+}
+
 interface Trace {
   writes: BufferWrite[];
+  canvas2d: number;
   createdBuffers: number;
   deletedBuffers: number;
   materialUploads: number;
-  labelUploads: number;
-  labelBytes: number;
+  readonly labelUploads: number;
+  labelWrites: LabelWrite[];
+  labelStorageBytes: number;
+  labelPeakBytes: number;
   labelDraws: { order: number; instances: number; rows: number[] }[];
   indexedOrders: number[];
   indexed: { count: number; instances: number }[];
@@ -51,6 +69,7 @@ interface RuntimeLab {
   readonly states: { event: string; stats: ReturnType<Engine['getStats']> }[];
   readonly faults: {
     noContext: boolean;
+    noCanvas2d: boolean;
     noRendererInfo: boolean;
     noFloat: boolean;
     failLink: boolean;
@@ -111,6 +130,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     }
     const faults = {
       noContext: false,
+      noCanvas2d: false,
       noRendererInfo: false,
       noFloat: false,
       failLink: false,
@@ -118,11 +138,16 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     };
     const trace: Trace = {
       writes: [],
+      canvas2d: 0,
       createdBuffers: 0,
       deletedBuffers: 0,
       materialUploads: 0,
-      labelUploads: 0,
-      labelBytes: 0,
+      get labelUploads() {
+        return trace.labelWrites.length;
+      },
+      labelWrites: [],
+      labelStorageBytes: 0,
+      labelPeakBytes: 0,
       labelDraws: [],
       indexedOrders: [],
       indexed: [],
@@ -222,24 +247,120 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
           return next();
         });
       }
-      const fonts = new WeakSet<WebGLTexture>();
-      for (const method of ['texImage2D', 'texSubImage2D'] as const) {
-        wrap(method, (args, next) => {
-          const texture = parameter(gl.TEXTURE_BINDING_2D) as WebGLTexture;
-          if (method === 'texImage2D' && args[2] === gl.RGBA8) {
-            fonts.add(texture);
-          }
-          if (ArrayBuffer.isView(args[8])) {
-            if (fonts.has(texture)) {
-              const start = method === 'texImage2D' ? 3 : 4;
-              trace.labelUploads++;
-              trace.labelBytes += (args[start] as number) * (args[start + 1] as number) * 4;
-            } else {
+      const fonts = new Map<WebGLTexture, LabelTexture>();
+      let generation = 0;
+      let nextTexture = 0;
+      function release(texture: WebGLTexture): void {
+        trace.labelStorageBytes -= fonts.get(texture)?.bytes ?? 0;
+        fonts.delete(texture);
+      }
+      gl.canvas.addEventListener('webglcontextlost', () => {
+        for (const texture of fonts.keys()) {
+          release(texture);
+        }
+        generation++;
+      });
+      wrap('deleteTexture', ([texture], next) => {
+        release(texture as WebGLTexture);
+        return next();
+      });
+      function transfer(args: unknown[], allocate: boolean): void {
+        if (gl.isContextLost()) {
+          return;
+        }
+        const texture = parameter(gl.TEXTURE_BINDING_2D) as WebGLTexture;
+        const start = allocate ? 3 : 4;
+        const width = args[start] as number;
+        const height = args[start + 1] as number;
+        const data = args[8];
+        if (allocate) {
+          release(texture);
+          // Framebuffers use RGBA16F or SRGB8_ALPHA8. The material planes
+          // use SRGB8_ALPHA8 and RG8. Check the actual sampler at draw time.
+          const format = args[2];
+          if (format !== gl.R8 && format !== gl.RGBA8) {
+            if (ArrayBuffer.isView(data)) {
               trace.materialUploads++;
             }
+            return;
           }
-          return next();
+          const atlas = format === gl.R8 ? 'sdf' : data ? 'msdf' : 'runs';
+          const bytes = width * height * (format === gl.R8 ? 1 : 4);
+          fonts.set(texture, { atlas, texture: ++nextTexture, generation, bytes });
+          trace.labelStorageBytes += bytes;
+          trace.labelPeakBytes = Math.max(trace.labelPeakBytes, trace.labelStorageBytes);
+          if (data === null) {
+            return;
+          }
+        }
+        const page = fonts.get(texture);
+        if (!page) {
+          trace.materialUploads++;
+          return;
+        }
+        if (!(data instanceof Uint8Array) || args[7] !== gl.UNSIGNED_BYTE) {
+          throw new Error('Unexpected atlas transfer type');
+        }
+        const x = allocate ? 0 : (args[2] as number);
+        const y = allocate ? 0 : (args[3] as number);
+        const channels = page.atlas === 'sdf' ? 1 : 4;
+        // A slot is a window into the CPU page. Fingerprint only the bytes
+        // transferred to GL, respecting the source offset and unpack stride.
+        const stride = ((parameter(gl.UNPACK_ROW_LENGTH) as number) || width) * channels;
+        let offset = (args[9] as number | undefined) ?? 0;
+        offset += (parameter(gl.UNPACK_SKIP_ROWS) as number) * stride;
+        offset += (parameter(gl.UNPACK_SKIP_PIXELS) as number) * channels;
+        let hash = 2166136261;
+        for (let row = 0; row < height; row++, offset += stride) {
+          for (let i = offset; i < offset + width * channels; i++) {
+            hash = Math.imul(hash ^ data[i]!, 16777619);
+          }
+        }
+        trace.labelWrites.push({
+          ...page,
+          x,
+          y,
+          width,
+          height,
+          hash,
+          bytes: width * height * channels,
         });
+      }
+      for (const method of ['texImage2D', 'texSubImage2D'] as const) {
+        wrap(method, (args, next) => {
+          const result = next();
+          transfer(args, method === 'texImage2D');
+          return result;
+        });
+      }
+      function checkSamplers(rows: Float32Array): void {
+        const program = parameter(gl.CURRENT_PROGRAM) as WebGLProgram;
+        const active = parameter(gl.ACTIVE_TEXTURE) as number;
+        const sampled = new Set<string>();
+        try {
+          for (let i = 10; i < rows.length; i += 11) {
+            const kind = rows[i]!;
+            if (kind === 1 || kind === 2) {
+              continue;
+            }
+            const atlas = kind === 0 ? 'msdf' : kind === 3 ? 'sdf' : kind === 4 ? 'runs' : null;
+            if (!atlas) {
+              throw new Error('Unexpected label instance kind');
+            }
+            // Unused samplers may be bound to any complete page.
+            if (!sampled.has(atlas)) {
+              sampled.add(atlas);
+              const location = gl.getUniformLocation(program, 'u_' + atlas)!;
+              gl.activeTexture(gl.TEXTURE0 + (gl.getUniform(program, location) as number));
+              const texture = parameter(gl.TEXTURE_BINDING_2D) as WebGLTexture;
+              if (fonts.get(texture)?.atlas !== atlas) {
+                throw new Error('Unexpected texture for ' + atlas);
+              }
+            }
+          }
+        } finally {
+          gl.activeTexture(active);
+        }
       }
       function record(mode: number, count: number, instances: number): void {
         if (mode !== gl.TRIANGLES && mode !== gl.TRIANGLE_STRIP) {
@@ -284,6 +405,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
           gl.bindBuffer(gl.ARRAY_BUFFER, source);
           gl.getBufferSubData(gl.ARRAY_BUFFER, offset, rows);
           gl.bindBuffer(gl.ARRAY_BUFFER, previous);
+          checkSamplers(rows);
           trace.labelDraws.push({ order: trace.draws, instances, rows: [...rows] });
         }
         record(args[0] as number, args[2] as number, instances);
@@ -339,6 +461,12 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
       Object.defineProperty(proto, 'getContext', {
         configurable: true,
         value(this: HTMLCanvasElement | OffscreenCanvas, kind: string, attributes?: unknown) {
+          if (kind === '2d') {
+            trace.canvas2d++;
+            if (faults.noCanvas2d) {
+              return null;
+            }
+          }
           if (faults.noContext && kind === 'webgl2') {
             return null;
           }
@@ -439,10 +567,11 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
       resetTrace() {
         trace.writes.length = trace.indexed.length = 0;
         trace.indexedOrders.length = trace.labelDraws.length = 0;
+        trace.labelWrites.length = 0;
+        trace.labelPeakBytes = trace.labelStorageBytes;
+        trace.canvas2d = 0;
         trace.instancedRows = 0;
         trace.materialUploads =
-          trace.labelUploads =
-          trace.labelBytes =
           trace.createdBuffers =
           trace.deletedBuffers =
           trace.draws =

@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { compileWorldPack, Prisms, queryFrustumChunks, type MapLabel } from '../src/index.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { bindOwners, copyLabels, longestRun, readLabelInput } from '../src/labels/owners.js';
+import { drawable } from '../src/labels/raster.js';
 import { measureLabel } from '../src/labels/font.js';
 import { prepareLabels } from '../src/labels/placement.js';
 import { createOcclusion } from '../src/labels/occlusion.js';
@@ -68,7 +69,7 @@ it('reads each name once, preserves spaces and sorts literal, kind-scoped keys',
   }
 });
 
-it('rejects invalid rows atomically and skips unsupported strings as a unit', () => {
+it('rejects invalid rows atomically and preserves host text for classification', () => {
   for (const row of [
     null,
     {},
@@ -87,7 +88,22 @@ it('rejects invalid rows atomically and skips unsupported strings as a unit', ()
     expect(() => copyLabels([node, value] as MapLabel[])).toThrow();
   }
   expect(() => copyLabels(new Array<MapLabel>(1))).toThrow();
-  for (const text of ['AB\n', 'a\tb', 'A\u0300', 'x\u65e5']) {
+  for (const text of [
+    'AB\n',
+    'a\tb',
+    'a\x7f',
+    'B\x80',
+    'x\u2028',
+    'y\u2029',
+    'a\ud800',
+    '\udc00a',
+    '站'.repeat(1025),
+  ]) {
+    expect(drawable(text)).toBe(false);
+  }
+  expect(measureLabel('А'.repeat(1025))!.count).toBe(1025);
+  for (const text of ['A\u0300', 'x\u65e5', 'a\u200d', '👩‍🚀', '\u200f12', '❤︎', '中'.repeat(1024)]) {
+    expect(drawable(text)).toBe(true);
     const labels = copyLabels([{ ...road, text }]);
     expect(labels[0]!.text).toBe(text);
     expect(measureLabel(text)).toBeUndefined();
