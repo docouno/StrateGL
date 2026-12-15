@@ -61,6 +61,9 @@ function observePage() {
       trace.click = { frameId: trace.engine.getStats().frameId, hit: event.event.hit };
     } else if (event.type === 'frame') {
       const { frameId, detailTransition, submittedInstances, requiredInstances } = event.stats;
+      if (!trace.opening && trace.engine.pyramid) {
+        trace.opening = event.stats;
+      }
       if (trace.cover && (!submittedInstances || requiredInstances !== null)) {
         trace.faults.push({ frameId, submittedInstances, requiredInstances });
       }

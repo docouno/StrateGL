@@ -260,6 +260,7 @@ async function runSimulatedFrames(
     invalidate,
   });
   const engine: Engine = {
+    pyramid: null,
     specimens: [],
     setGraph: vi.fn(),
     revokeGraph: vi.fn(),

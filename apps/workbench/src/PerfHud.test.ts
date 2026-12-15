@@ -186,7 +186,7 @@ it('drops the previous graph metrics immediately when access is revoked', async 
 
 it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, graph: null }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
   await act(() => frame(10, null, true, 154, 158));
   expect(screen.getByRole('status').textContent).toBe(
     'Overview needs 158 instances. Limit is 154.',
@@ -200,7 +200,7 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
 
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, graph: null }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
   act(() => screen.getByRole('button').click());
   const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
   await act(() => frame(10, null, false, 154));

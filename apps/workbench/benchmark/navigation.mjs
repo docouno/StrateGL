@@ -156,10 +156,11 @@ function center(mode, { u, v, spanU, spanV, height }, scale) {
 async function eviction({ page, ui, measure, provider, mode, trips }) {
   const { initial, shape } = provider.host;
   const { A, B, C, D } = initial.targets;
-  // Choose the larger working set as the pressure target. Covering it
-  // with A pinned leaves exactly zero bytes for any other parts.
+  // Use two similarly sized paths so the victim has the same visible
+  // neighbors before and after pressure. A sibling of A can share almost
+  // its entire path, leaving room for unrelated branches on just one trip.
   const candidates = [B, C, D].sort((a, b) => bytes(initial, [A, a]) - bytes(initial, [A, b]));
-  const victim = candidates[0];
+  const victim = candidates.at(-2);
   const pressure = candidates.at(-1);
   const maxBytes = bytes(initial, [A, pressure]);
   const cache = { ...initial.profile.cache, maxBytes };
@@ -170,6 +171,7 @@ async function eviction({ page, ui, measure, provider, mode, trips }) {
   await page.keyboard.press('Enter');
   await ui.idle();
   assert.deepEqual(await page.evaluate(() => window.journey.engine.interaction.selection), [A.id]);
+  await ui.fly(away);
   const warm = await measure('beforePressure', () => ui.go(victim, victim.location), {
     path: path(victim),
   });
@@ -299,7 +301,14 @@ async function depth({ ui, page, provider, mode, trips }) {
     heightCss: viewport.height,
   });
   camera.fitBounds(steps[0].summary.bounds, { paddingCss: 8, durationMs: 0 });
-  const overview = { zoom: camera.zoom, centerU: camera.centerU, centerV: camera.centerV };
+  // Return far enough to close the first child. Fitting the map to the
+  // surface can leave several levels of large containers expanded.
+  const scaleFactor = mode === 'plan' ? 1 : 2 / Math.sqrt(1.25);
+  const overview = {
+    zoom: Math.min(camera.zoom, (scaleFactor * 4.8) / steps[1].summary.extent),
+    centerU: camera.centerU,
+    centerV: camera.centerV,
+  };
   const mid = center(mode, A.object, 2);
   await ui.fly(mid);
   const delivered = async () => (await provider.getRequests()).filter((r) => r.partId === last);
@@ -354,15 +363,24 @@ async function depth({ ui, page, provider, mode, trips }) {
   journey.redirect = await page.evaluate(() => window.journey.turns.at(1));
   assert.ok(journey.redirect, 'Expected an interruptible second transition');
 
+  await ui.fly(pose);
+  await page.evaluate((id) => window.journey.engine.interaction.setFocus(id), peak.id);
   journey.return = [];
-  for (const step of [...steps].reverse()) {
-    const scale = 4.8 / step.summary.extent;
-    const at = center(mode, peak, scale);
-    if (at.zoom <= overview.zoom) {
-      break;
-    }
+  for (const step of steps.slice(1).reverse()) {
+    // The tightest pair of boundaries is 74 / 76 world units. Cross
+    // just the lower, hysteretic threshold in both projections.
+    const zoom = (scaleFactor * 5.05) / step.summary.extent;
+    const at = center(mode, peak, mode === 'plan' ? zoom : zoom / 2);
     const state = await ui.fly(at);
-    journey.return.push({ pose: at, frame: state.frameId, instances: state.submittedInstances });
+    const shown = await ui.getTarget(peak.id);
+    assert.equal(shown.address.source, 'peak');
+    assert.equal(shown.partId, step.parentPartId, 'Did not return to ' + step.summary.id);
+    journey.return.push({
+      pose: at,
+      frame: state.frameId,
+      instances: state.submittedInstances,
+      shown,
+    });
   }
   const end = await ui.fly(overview);
   journey.overview = { pose: overview, frame: end.frameId, instances: end.submittedInstances };
@@ -423,7 +441,12 @@ async function trial(browser, provider, mode, directory, run) {
   const metrics = await startMeasurements({ browser, context, page, provider, directory });
   try {
     const ui = await pageDriver(page, provider, mode, directory);
-    run.opening = await ui.idle();
+    // Measure the first interactive submission. The initial fit may still
+    // be refining many regions when the user directs the camera elsewhere.
+    await page.waitForFunction(() => window.journey.opening);
+    run.opening = await page.evaluate(() => window.journey.opening);
+    assert.equal(run.opening.pyramid.detail.pending, 0);
+    assert.equal(run.opening.pyramid.detail.residentBytes, provider.host.initial.start.byteLength);
     assert.equal(run.opening.viewMode, mode);
     assert.equal(run.opening.dpr, dpr);
     run.surface = await page.locator('.graph-host canvas').evaluate((canvas) => {
