@@ -61,29 +61,87 @@ function key(kind, u, v, width, height, z) {
   return kind + [u, v, width, height, z].map((x) => Math.round(x * 1e5)).join(',');
 }
 
-// A close isometric view can show only the roof. Identify each field
-// at its first draw, while the origin uniform is still observable.
-export function identifyFields({ pose, views }, geometry) {
-  for (const { buffers, draws } of views) {
-    for (const [i, id] of buffers.entries()) {
-      const field = geometry.get(id);
-      if (field?.handle.kind !== 'ground' || field.key) {
-        continue;
+function blocks(region, flat, visit) {
+  let total = 0;
+  for (const [x, y, w, h, z, step, n, peak] of region.runs) {
+    for (let i = 0; i < n; i++) {
+      if (flat || i !== peak) {
+        total += visit('block', x + i * step, y, w, h, z);
+        if (total < 0) {
+          return total;
+        }
       }
-      const [x, y, w, h] = field.anchors;
-      field.key = key(
-        'ground',
-        pose.centerU + draws[4 * i] + x,
-        pose.centerV + draws[4 * i + 1] + y,
-        w,
-        h,
-        0,
-      );
     }
   }
+  return total;
 }
 
-export function checkCoverage(frame, side, geometry, root, pin) {
+// A packet owns its children's fields and summaries, or its own terminal.
+// The root also owns its summary. Match the entire uploaded page, including
+// offscreen rows, once its first draw supplies the world-space origin.
+export function residentPages(root, mode, target) {
+  const flat = mode === 'plan';
+  const pages = [];
+  function support(kind, u, v, w, h, z) {
+    return key(kind, u, v, w, h, flat ? 0 : z);
+  }
+  function summary(region) {
+    const keys = new Set();
+    if (region.ground) {
+      keys.add(support('ground', ...region.ground));
+    }
+    if (region.peak) {
+      keys.add(support('peak', ...region.peak));
+    }
+    blocks(region, flat, (...args) => {
+      keys.add(support(...args));
+      return 1;
+    });
+    return keys;
+  }
+  pages.push({ region: root, keys: summary(root), permanent: true });
+  let packet = root;
+  for (let depth = 0; ; depth++) {
+    const permanent = packet === root;
+    for (const region of packet.children ?? []) {
+      pages.push({ region, keys: summary(region), permanent });
+    }
+    if (packet.objects) {
+      pages.push({
+        keys: new Set(packet.objects.map((row) => support('object', ...row))),
+        permanent,
+      });
+      break;
+    }
+    if (!target) {
+      break;
+    }
+    const next = target.steps[depth + 1].ref.partId;
+    const index = target.steps[depth].children.findIndex(({ ref }) => ref.partId === next);
+    packet = packet.children[index];
+  }
+  const uploaded = new Set();
+  return (anchors, kind) => {
+    const matches = (keys) => anchors.every((anchor) => keys.has(anchor));
+    const owner = pages.find(({ keys }) => matches(keys));
+    if (!owner) {
+      return null;
+    }
+    const signature = anchors.join(';');
+    if (uploaded.has(signature)) {
+      // On wide maps two levels can draw identical tiles on opposite
+      // sides. Allow a second handle only with a matching descendant.
+      const shared = (node) =>
+        node.children?.some((child) => matches(summary(child)) || shared(child));
+      assert.ok(kind === 'block' && shared(owner.region), 'Reuploaded a resident page');
+      return null;
+    }
+    uploaded.add(signature);
+    return owner;
+  };
+}
+
+export function checkCoverage(frame, side, geometry, root, owner, pin) {
   const { mode, pose } = frame;
   const flat = mode === 'plan';
   const camera = createViewportCamera({
@@ -119,6 +177,10 @@ export function checkCoverage(frame, side, geometry, root, pin) {
     if (handle.kind === 'perimeter') {
       assert.equal(count, 4);
       assert.ok(fields.has(handle.field), 'Perimeter without its field');
+      const field = geometry.get(handle.field);
+      field.perimeter ??= id;
+      assert.equal(field.perimeter, id, 'Replaced a resident perimeter');
+      op.owner = field.owner;
       fields.set(handle.field, id);
       continue;
     }
@@ -132,6 +194,9 @@ export function checkCoverage(frame, side, geometry, root, pin) {
     // Each run template draws one to four unit footprints two units apart.
     const copies = ground ? 1 : side.draws[i + 3] / (flat ? 6 : 36);
     assert.ok(Number.isInteger(copies) && copies >= 1 && copies <= 4);
+    // Promoted peaks have a dedicated page at the object's lower corner.
+    const peak = handle.object && count === 1 && anchors[0] === 0 && anchors[1] === 0;
+    const page = op.owner === undefined ? [] : null;
     for (let j = 0; j < anchors.length; j += stride) {
       for (let k = 0; k < copies; k++) {
         const x = u + anchors[j] + 2 * k;
@@ -139,6 +204,7 @@ export function checkCoverage(frame, side, geometry, root, pin) {
         const w = anchors[j + 2];
         const h = anchors[j + 3];
         const z = ground || flat ? 0 : anchors[j + 4];
+        page?.push(key(peak ? 'peak' : kind, x, y, w, h, z));
         if (!visible(x, y, w, h, z)) {
           continue;
         }
@@ -146,6 +212,9 @@ export function checkCoverage(frame, side, geometry, root, pin) {
         assert.ok(!seen.has(anchor), 'Duplicate support ' + anchor + ' at ' + frame.frameId);
         seen.set(anchor, id);
       }
+    }
+    if (page) {
+      op.owner = owner(page, kind);
     }
   }
   assert.equal(total, side.instances);
@@ -170,15 +239,8 @@ export function checkCoverage(frame, side, geometry, root, pin) {
       return field;
     }
     let summary = region.peak ? requireBox('object', ...region.peak) : 0;
-    for (const [x, y, w, h, z, step, n, peak] of region.runs) {
-      if (summary < 0) {
-        break;
-      }
-      for (let i = 0; i < n; i++) {
-        if (flat || i !== peak) {
-          summary += requireBox('block', x + i * step, y, w, h, z);
-        }
-      }
+    if (summary >= 0) {
+      summary += blocks(region, flat, requireBox);
     }
     let expanded = -Infinity;
     if (region.children) {
@@ -203,16 +265,6 @@ export function checkCoverage(frame, side, geometry, root, pin) {
   }
   const terminal = seen.get(key('object', ...object));
   assert.ok(terminal, 'Pinned object is not on screen');
-  const ids = [terminal];
-  const path = new Set(
-    pin.steps
-      .filter(({ summary }) => summary.kind === 'primary')
-      .map(({ summary }) => key('ground', ...box(summary.fragment))),
-  );
-  for (const { handle } of geometry.values()) {
-    if (handle.kind === 'perimeter' && path.has(geometry.get(handle.field)?.key)) {
-      ids.push(handle.field, handle.id);
-    }
-  }
-  return ids;
+  assert.ok(geometry.get(terminal).owner, 'Pinned object outside the selected branch');
+  return terminal;
 }

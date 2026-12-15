@@ -67,7 +67,7 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
   function wheel(deltaY: number) {
     host.dispatchEvent(new WheelEvent('wheel', { deltaY }));
   }
-  function publishDemand(budgetBlocked: number) {
+  function publishDemand(budgetBlocked: number, failed = 0) {
     current = {
       ...current,
       pyramid: {
@@ -81,7 +81,7 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
           pending: 0,
           evictions: 0,
           budgetBlocked,
-          failed: 0,
+          failed,
           lastError: null,
         },
       },
@@ -206,7 +206,7 @@ it('drops the previous graph metrics immediately when access is revoked', async 
 
 it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   await act(() => frame(10, null, true, 154, 158));
   expect(screen.getByRole('status').textContent).toBe(
     'Overview needs 158 instances. Limit is 154.',
@@ -220,7 +220,7 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
 
 it('uses the final demand of each idle frame for the map data warning', async () => {
   const { monitor, frame, publishDemand } = setup();
-  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   publishDemand(0);
   for (const [index, budgetBlocked] of [0, 4, 0].entries()) {
     await act(() => {
@@ -243,7 +243,7 @@ it('uses the final demand of each idle frame for the map data warning', async ()
 
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   act(() => screen.getByRole('button').click());
   const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
   await act(() => frame(10, null, false, 154));
@@ -265,6 +265,55 @@ it('shows per-view costs and ownership changes inside one HUD sampling interval'
   hud.unmount();
   monitor.detach();
 });
+
+it.each([true, false])(
+  'switches from a failed read to a budget warning without a new frame (idle %s)',
+  async (idle) => {
+    const { monitor, frame, publishDemand } = setup();
+    const hud = render(createElement(PerfHud, { monitor, graph: null }));
+    await act(() => frame(10, null, idle));
+    publishDemand(0, 1);
+    await act(() => frame(26, 16, idle));
+    expect(monitor.needsMapRetry()).toBe(true);
+    expect(screen.getByRole('status').textContent).toBe(
+      'Some details failed to load. Retry in Controls.',
+    );
+
+    // Retrying A clears the failure, but B occupies the one available slot.
+    await act(() => {
+      publishDemand(1);
+      monitor.refreshFrame();
+      return Promise.resolve();
+    });
+    expect(monitor.needsMapRetry()).toBe(false);
+    expect(screen.getByRole('status').textContent).toBe(
+      'Map data limits prevent loading some details.',
+    );
+    expect(monitor.snapshot()).toMatchObject({
+      activity: idle ? 'idle' : 'drawing',
+      fps: idle ? 0 : 62.5,
+      frame: { frameId: 2, pyramid: { detail: { budgetBlocked: 1, pending: 0 } } },
+    });
+
+    await act(() => {
+      publishDemand(0);
+      monitor.refreshFrame();
+      return Promise.resolve();
+    });
+    expect(screen.queryByRole('status')).toBeNull();
+
+    await act(() => {
+      publishDemand(0, 1);
+      monitor.refreshFrame();
+      monitor.clearFrame();
+      return Promise.resolve();
+    });
+    expect(monitor.snapshot().frame).toBeNull();
+    expect(monitor.needsMapRetry()).toBe(false);
+    hud.unmount();
+    monitor.detach();
+  },
+);
 
 it('keeps the preset limit off benchmark frames during scene restoration', async () => {
   const { monitor, frame } = setup();

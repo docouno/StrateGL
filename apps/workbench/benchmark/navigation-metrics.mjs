@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { distribution } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
-import { checkCoverage, identifyFields } from './navigation-metrics-coverage.mjs';
+import { checkCoverage, residentPages } from './navigation-metrics-coverage.mjs';
 import { observeNavigation } from './navigation-metrics-page.mjs';
 import { memoryWindow } from './pyramid-trace.ts';
 
@@ -114,10 +114,13 @@ function checkFrames(windows, profiles, trees, target) {
   // Retain physical buffer identity across phase boundaries. A replacement
   // with a fresh handle would otherwise escape a check for writes in place.
   const geometry = new Map();
+  const selected = windows.find((w) => w.name === 'pin')?.installation;
+  let owner;
   let pinned;
   const proof = { sides: 0, pinned: null };
   const warm = new Map();
   let released = 0;
+  let releasedRoot = false;
   let previous;
   for (const window of windows) {
     let cursor = 0;
@@ -129,7 +132,9 @@ function checkFrames(windows, profiles, trees, target) {
           continue;
         }
         if (method === 'deleteBuffer') {
-          assert.ok(!pinned?.includes(handle.id), 'Deleted a page of the selected branch');
+          const page = geometry.get(handle.id);
+          assert.ok(!pinned || !page?.owner, 'Deleted a page of the selected branch');
+          releasedRoot ||= !!page?.owner?.permanent;
           assert.ok(geometry.delete(handle.id), 'Released an unregistered page');
           released++;
         } else {
@@ -167,43 +172,47 @@ function checkFrames(windows, profiles, trees, target) {
       inspectWrites(frame.throughWrite);
       const { installation, cache, views, transition, overlay, weight, submitted } = frame;
       if (cache) {
+        const { maxInstances, root } = profiles.get(installation);
+        const tree = trees[root.version.layout];
         if (
-          released &&
-          previous?.installation === installation &&
-          previous.storage.generation === frame.storage.generation
+          previous?.installation !== installation ||
+          previous.storage.generation !== frame.storage.generation
         ) {
+          owner = residentPages(tree, frame.mode, selected === installation ? target : null);
+        } else if (released) {
+          assert.ok(!releasedRoot, 'Deleted a page of the resident root');
           assert.ok(
             cache.evictions > previous.cache.evictions,
             'Released resident geometry before eviction at frame ' + frame.frameId,
           );
         }
-        const { maxInstances, root } = profiles.get(installation);
-        identifyFields(frame, geometry);
+        releasedRoot = false;
+        released = 0;
         assert.equal(views.length, transition ? 2 : 1);
         assert.equal(weight, transition?.weightB ?? null);
         const a = views[0].instances + (transition?.active === 'a' ? overlay.instances : 0);
         const b = (views[1]?.instances ?? 0) + (transition?.active === 'b' ? overlay.instances : 0);
         assert.equal(a + b, submitted, 'WebGL and public instance counts disagree');
         assert.ok(Math.max(a, b) <= maxInstances);
-        const pin = window.name === 'pin' || window.name === 'pinnedReturn';
-        if (transition || (pin && frame === window.frames.at(-1))) {
-          for (const view of views) {
-            const ids = checkCoverage(
-              frame,
-              view,
-              geometry,
-              trees[root.version.layout],
-              transition ? null : target,
-            );
-            proof.sides++;
-            if (ids) {
-              if (window.name === 'pin') {
-                pinned = ids;
-              } else {
-                assert.deepEqual(ids, pinned, 'Reloaded the selected branch');
-                proof.pinned = ids;
-                pinned = null;
+        const pin =
+          (window.name === 'pin' || window.name === 'pinnedReturn') &&
+          frame === window.frames.at(-1) &&
+          !transition;
+        for (const view of views) {
+          const terminal = checkCoverage(frame, view, geometry, tree, owner, pin ? target : null);
+          proof.sides++;
+          if (pin) {
+            if (window.name === 'pin') {
+              pinned = terminal;
+            } else {
+              assert.equal(terminal, pinned, 'Reloaded the selected branch');
+              proof.pinned = [terminal];
+              for (const [id, page] of geometry) {
+                if (page.owner && id !== terminal) {
+                  proof.pinned.push(id);
+                }
               }
+              pinned = null;
             }
           }
         }
@@ -220,7 +229,6 @@ function checkFrames(windows, profiles, trees, target) {
         }
         previous = frame;
       }
-      released = 0;
     }
     inspectWrites(window.writes.length);
     if (window.warm) {

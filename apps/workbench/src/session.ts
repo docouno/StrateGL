@@ -8,7 +8,7 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
-export type MapState = PyramidState['state'] | 'partial' | null;
+export type MapState = PyramidState['state'] | null;
 
 export function openSession(
   host: HTMLElement,
@@ -66,8 +66,10 @@ export function openSession(
     },
     onPyramidStateChange(map) {
       if (active) {
-        onMapState?.(map.state === 'ready' && map.detail.failed ? 'partial' : map.state);
-        if (map.state !== 'ready') {
+        onMapState?.(map.state);
+        if (map.state === 'ready') {
+          hud.refreshFrame();
+        } else {
           hud.clearFrame();
         }
       }

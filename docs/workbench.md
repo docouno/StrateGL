@@ -26,7 +26,7 @@ Open `/?scene=precomputed&mode=plan&drawer=controls` or choose **Precomputed map
 
 Enter `n13` in **Map ID** and press Enter or **Go**. If the command succeeds while the form still has focus, Workbench moves browser focus to the graph. Press Space to select the target. Then go to `n1` and check that moving keyboard focus preserves selection. Try a container such as `A1`, zoom out and repeat in isometric view. The preset accepts `n0` through `n35` and containers `R`, `A`, `A1`, `A2` and `B`. A cold lookup fetches one `/assets/precomputed/location/<id>.json` file. A resident exact target needs no lookup.
 
-If a detail request fails, its summary stays usable. Restore connectivity and choose **Retry details** for the current view. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
+If a detail request fails, you can still use any visible ancestor. Restore connectivity and choose **Retry details** for the current view. The HUD refreshes map warnings when a frame is presented or a map state or error changes. A temporary limit during an outstanding request may appear only on the next update. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
 
 ## Selectable spatial summaries
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
@@ -57,6 +57,7 @@ export function Workbench({
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const [hud] = useState(() => new PerfMonitor());
+  const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
@@ -259,8 +260,7 @@ export function Workbench({
       }
     }
   }
-  const partial = mapState === 'partial';
-  const available = settings.scene !== 'precomputed' || mapState === 'ready' || partial;
+  const available = settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -397,7 +397,7 @@ export function Workbench({
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} graph={running ? null : graph} partial={!running && partial} />
+      <PerfHud monitor={hud} graph={running ? null : graph} />
       {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
