@@ -467,11 +467,10 @@ export function* buildTargetDataFromSnapshot(
             fitsVolumeExtent(env),
           invalid,
         );
-        let topZ = env;
+        let srcEnv = env;
         if (input) {
           const src = isNode ? input.nodes[entity]! : input.landmarks[entity]!;
-          const srcEnv = src.heightEnvelope ?? 1;
-          topZ = Math.max(env, srcEnv);
+          srcEnv = src.heightEnvelope ?? 1;
           check(
             su === (src.footprint?.[0] ?? 1) &&
               sv === (src.footprint?.[1] ?? 1) &&
@@ -479,6 +478,7 @@ export function* buildTargetDataFromSnapshot(
             invalid,
           );
         }
+        const topZ = Math.max(env, srcEnv);
         const frag = fragments[fi]!;
         const eu = ou + u;
         const ev = ov + v;
@@ -513,7 +513,7 @@ export function* buildTargetDataFromSnapshot(
             sv,
             records[entity]!.id,
             portBudget,
-            boundsScratch.maxHeightZ,
+            input ? srcEnv : Math.min(boundsScratch.maxHeightZ, frag.bounds.maxHeightZ),
             env,
           );
         }

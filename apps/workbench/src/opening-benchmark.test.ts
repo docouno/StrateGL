@@ -105,20 +105,15 @@ it('requires the complete visible opening for the exact graph and projection', (
   }
   const ready = { ...sample, stage: 'ready', tower, target: { ...sample.target, address } };
   expect(matchesOpening(ready, expected)).toBe(true);
-  for (const invalid of [
-    {},
-    { ...address, chunk: 1 },
-    { ...address, row: 6 },
-    { ...address, kind: 'landmarks' as const },
-  ]) {
+  const landmarkAddress = { ...address, kind: 'landmarks' as const };
+  const wrongTower = { hit: { ...tower.hit, address: landmarkAddress } };
+  expect(matchesOpening({ ...ready, tower: wrongTower }, expected)).toBe(false);
+  for (const invalid of [{}, { ...address, chunk: 1 }, { ...address, row: 6 }, landmarkAddress]) {
     expect(
       matchesOpening({ ...ready, target: { ...sample.target, address: invalid } }, expected),
     ).toBe(false);
   }
-  for (const invalid of [
-    { ...address, chunk: -1 },
-    { ...address, row: 0.5 },
-  ]) {
+  for (const invalid of [{ ...address, chunk: -1 }, { ...address, row: 0.5 }, landmarkAddress]) {
     const target = { ...sample.target, address: invalid };
     const tower = { hit: { kind: 'node', address: invalid } };
     expect(matchesOpening({ ...ready, target, tower }, expected)).toBe(false);

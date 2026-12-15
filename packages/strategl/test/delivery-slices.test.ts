@@ -1,19 +1,20 @@
-import { expect, it } from 'vitest';
-import type { LayoutGraph } from '../src/layout.js';
+import { expect, it, vi } from 'vitest';
+import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { drain } from '../src/layout/steps.js';
+import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import { decodeContainerPorts, extractGraphColumns } from '../src/worker/input.js';
 import { extractHeightSpec } from '../src/world/heights.js';
 import { Prisms } from '../src/world/prisms.js';
 
-function measure(steps: Generator<void, unknown>, reads: () => number) {
+function measure<T>(steps: Generator<void, T>, reads: () => number) {
   const start = reads();
   let maximum = 0;
   for (;;) {
     const before = reads();
-    const { done } = steps.next();
+    const result = steps.next();
     maximum = Math.max(maximum, reads() - before);
-    if (done) {
-      return { total: reads() - start, maximum };
+    if (result.done) {
+      return { total: reads() - start, maximum, value: result.value };
     }
   }
 }
@@ -122,9 +123,74 @@ it('pauses after 2048 ports while decoding a single container', () => {
     edges: [],
   };
   const { columns } = drain(extractGraphColumns(graph, extractHeightSpec(Prisms)));
-  const steps = decodeContainerPorts(columns);
+  let reads = 0;
+  const portNames = new Proxy(columns.portNames, {
+    get(names, key): unknown {
+      reads++;
+      return Reflect.get(names, key);
+    },
+  });
+  const steps = decodeContainerPorts({ ...columns, portNames });
   expect(steps.next().done).toBe(false);
+  expect(reads).toBe(2048);
   expect(steps.next()).toEqual({ done: true, value: [ports] });
+  expect(reads).toBe(ports.length);
+});
+
+it('encodes only object IDs into an exact UTF-16 buffer in bounded steps', () => {
+  const spec = extractHeightSpec(Prisms);
+  const empty = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  };
+  const { columns } = drain(extractGraphColumns(empty, spec));
+  expect(columns.idOffsets).toEqual(new Uint32Array([0]));
+  expect(columns.idUnits).toHaveLength(0);
+
+  const long = '😀'.repeat(5000);
+  const graph = {
+    ...empty,
+    nodes: [{ id: 'a', containerId: 'root' }],
+    landmarks: [{ id: long, kind: 'marker', containerId: 'root' }],
+  };
+  const steps = extractGraphColumns(graph, spec);
+  const scans = vi.spyOn(String.prototype, 'charCodeAt');
+  let result;
+  try {
+    result = measure(steps, () => scans.mock.calls.length);
+  } finally {
+    scans.mockRestore();
+  }
+  expect(result.maximum).toBe(8192);
+  const { idOffsets, idUnits } = result.value.columns;
+  expect(idOffsets).toEqual(new Uint32Array([0, 1, 10001]));
+  expect(idUnits.buffer.byteLength).toBe(10001 * 2);
+  expect(String.fromCharCode(...idUnits)).toBe('a' + long);
+});
+
+it.each(['source', 'fragment'])('checks the exact %s height despite a taller neighbor', (limit) => {
+  const graph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'short', containerId: limit === 'source' ? 'root' : 'child' },
+      { id: 'tall', containerId: 'root', heightEnvelope: 3 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const snapshot = packScene(layoutGraph(graph, { gap: 1, padding: 1 }).scene);
+  expect(snapshot.chunks).toHaveLength(1);
+  const port = { id: 'p', side: 'uMin' as const, u: 0, v: 0, z: 1 + 2 ** -25 };
+  const nodes = [{ ...snapshot.nodes[0]!, ports: [port] }, snapshot.nodes[1]!];
+  const input = limit === 'source' ? graph : undefined;
+  expect(() => drain(buildTargetDataFromSnapshot({ ...snapshot, nodes }, true, input))).toThrow(
+    /Port above heightEnvelope/,
+  );
 });
 
 it('yields between nodes and edges and skips empty ports arrays during extraction', () => {

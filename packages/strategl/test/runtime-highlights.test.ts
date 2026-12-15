@@ -146,6 +146,7 @@ test.each([
   { lod: true, during: 'visibleGround' },
   { lod: true, during: 'setChunk' },
   { lod: true, during: 'setOverlay' },
+  { lod: true, during: 'second tile' },
 ])('releases pages when disposed during $during (LOD=$lod)', ({ lod, during }) => {
   const snapshot = packScene(sampleScene());
   const controller = createInteractionController({
@@ -171,7 +172,7 @@ test.each([
       setOverlay(id) {
         expect(dispose).not.toHaveBeenCalled();
         overlays.add(id);
-        if (during === 'setOverlay') {
+        if (during === 'setOverlay' || (during === 'second tile' && overlays.size === 2)) {
           dispose();
         }
       },
@@ -194,9 +195,9 @@ test.each([
       }
       return [0, 1].map((originU) => ({ originU, originV: 0, perimeter: new Float64Array(15) }));
     };
-    const pages: string[] = [];
-    expect(highlights.appendLod(view, 'plan', ground, 'mandatory', pages, 0)).toBe(0);
-    expect(pages).toEqual([]);
+    const pages = ['ground'];
+    expect(highlights.appendLod(view, 'plan', ground, 'mandatory', pages, 1)).toBe(1);
+    expect(pages).toEqual(['ground']);
   }
   expect(dispose).toHaveBeenCalledOnce();
   expect(chunks.size).toBe(0);

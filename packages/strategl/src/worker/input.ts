@@ -140,7 +140,6 @@ export function* decodeContainerPorts(
 }
 
 interface NodeExtractState {
-  idUnits: Uint16Array<ArrayBuffer>;
   unitOffset: number;
   maximum: number;
   peakRank: number;
@@ -190,7 +189,6 @@ function extractObjectBatch(
   const tableName = isNode ? 'nodes' : 'landmarks';
   const nodeRule: VariantHeightRule = heightSpec.node;
   const defaultStageMaxZ = nodeRule.stages[0]!.maxZ;
-  let idUnits = state.idUnits;
   let unitOffset = state.unitOffset;
   let maximum = state.maximum;
   let unitCount = state.unitCount;
@@ -212,19 +210,7 @@ function extractObjectBatch(
     const id = row.id;
     entityRanks.add(id, rank, 'entity ID');
 
-    const idLen = id.length;
-    if (unitOffset + idLen > idUnits.length) {
-      let nextLen = idUnits.length * 2;
-      while (nextLen < unitOffset + idLen) {
-        nextLen *= 2;
-      }
-      const grown = new Uint16Array(nextLen);
-      grown.set(idUnits.subarray(0, unitOffset));
-      idUnits = grown;
-    }
-    for (let k = 0; k < idLen; k++) {
-      idUnits[unitOffset++] = id.charCodeAt(k);
-    }
+    unitOffset += id.length;
     idOffsets[rank + 1] = unitOffset;
 
     const cid = row.containerId;
@@ -338,7 +324,6 @@ function extractObjectBatch(
     }
   }
 
-  state.idUnits = idUnits;
   state.unitOffset = unitOffset;
   state.maximum = maximum;
   state.unitCount = unitCount;
@@ -606,7 +591,6 @@ export function* extractGraphColumns(
   const idOffsets = new Uint32Array(n + 1);
   const singleContainerId = cCount === 1 ? containerIds[0] : undefined;
   const state: NodeExtractState = {
-    idUnits: new Uint16Array(Math.max(16, n * 8)),
     unitOffset: 0,
     maximum,
     peakRank: -1,
@@ -753,10 +737,17 @@ export function* extractGraphColumns(
     }
   }
 
-  const idUnits =
-    state.unitOffset !== state.idUnits.length
-      ? state.idUnits.slice(0, state.unitOffset)
-      : state.idUnits;
+  const idUnits = new Uint16Array(state.unitOffset);
+  let written = 0;
+  for (let rank = 0; rank < n; rank++) {
+    const id = entityRanks.ids[rank]!;
+    for (let k = 0; k < id.length; k++) {
+      idUnits[written++] = id.charCodeAt(k);
+      if (written % 8192 === 0) {
+        yield;
+      }
+    }
+  }
 
   const edgeFrom = new Uint32Array(edgeCount);
   const edgeTo = new Uint32Array(edgeCount);

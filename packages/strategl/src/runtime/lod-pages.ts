@@ -21,7 +21,7 @@ import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import { createSelector, type Selection } from './selector.js';
-import type { LazyTilePrice, SummaryPages } from './summary-pages.js';
+import { EMPTY_BLOCKS, type LazyTilePrice, type SummaryPages } from './summary-pages.js';
 import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
 
 export interface GroundPage extends GroundContour {
@@ -45,6 +45,9 @@ export interface DetailPage {
     readonly decor: InstancePage['decor'];
   };
 }
+
+export const EMPTY_GROUND: readonly GroundPage[] = /* @__PURE__ */ Object.freeze([]);
+export const EMPTY_DETAIL: readonly DetailPage[] = /* @__PURE__ */ Object.freeze([]);
 
 type DetailPageAction<T> = (
   part: number,
@@ -72,13 +75,13 @@ export interface LazyGraphPages {
 export interface LodPages {
   readonly budget: number;
   readonly summary: SummaryPages;
-  readonly ground: readonly GroundPage[][];
+  readonly ground: readonly (readonly GroundPage[])[];
   readonly detail: readonly DetailPage[][];
   readonly lazy?: LazyGraphPages;
 }
 
 export interface LodPageBuilder {
-  readonly ground: readonly GroundPage[][];
+  readonly ground: (readonly GroundPage[])[];
   readonly detail: readonly DetailPage[][];
   addGround(
     part: number,
@@ -106,8 +109,9 @@ export function createLodPages(
   register: (id: string, page: RenderChunk) => void,
   lazy?: LazyGraphPages,
 ): LodPageBuilder {
-  const ground = model.regions.map((): GroundPage[] => []);
-  const detail = model.regions.map((): DetailPage[] => []);
+  // Only explicit scenes enumerate every region's ground pages.
+  const ground = new Array<GroundPage[]>(lazy ? 0 : model.regions.length);
+  const detail: DetailPage[][] = [];
   return {
     ground,
     detail,
@@ -130,7 +134,7 @@ export function createLodPages(
       }
       const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
       // Each grid ground page owns a single clipped fragment and no routes.
-      ground[part]!.push({
+      (ground[part] ??= []).push({
         id,
         bounds,
         grid,
@@ -141,10 +145,10 @@ export function createLodPages(
       register(id, { ...page, polylines });
     },
     addGroundPage(part: number, page: GroundPage): void {
-      ground[part]!.push(page);
+      (ground[part] ??= []).push(page);
     },
     addTerminal(part: number, page: DetailPage): void {
-      detail[part]!.push(page);
+      (detail[part] ??= []).push(page);
     },
     addDetail(
       chunk: Chunk,
@@ -173,7 +177,7 @@ export function createLodPages(
         maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
       }
       const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
-      detail[region]!.push({ bounds, plan, coarse, full: { volume: full, decor } });
+      (detail[region] ??= []).push({ bounds, plan, coarse, full: { volume: full, decor } });
     },
     finish(summary: SummaryPages): LodPages {
       return lazy ? { budget, summary, ground, detail, lazy } : { budget, summary, ground, detail };
@@ -233,6 +237,7 @@ export function createLodFrame(
   highlights: RuntimeHighlights,
   interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
   fromOverview = false,
+  isCurrent: () => boolean = () => true,
 ) {
   const { summary, ground, detail, budget, lazy } = pages;
   const { model } = summary.overview;
@@ -263,7 +268,7 @@ export function createLodFrame(
       ? undefined
       : lazy
         ? new Array<ReturnType<typeof indexPages> | null | undefined>(regions.length)
-        : summary.blocks.map(indexPages);
+        : summary.blocks.map((pages) => indexPages(pages ?? EMPTY_BLOCKS));
   let pass = 0;
   let stroke = 0;
   let band = 0;
@@ -326,7 +331,7 @@ export function createLodFrame(
   }
   function field(part: number, needPages = false): FieldState {
     const child = part !== model.root ? lazy : undefined;
-    const surfaces = ground[part]!;
+    const surfaces = ground[part] ?? EMPTY_GROUND;
     const price = (fields[part] ??= createField(surfaces, child?.priceGround(part)));
     if (price.pass !== pass) {
       price.pass = pass;
@@ -510,6 +515,9 @@ export function createLodFrame(
     let count = 0;
     if (hasField(part)) {
       const price = field(part, out !== undefined);
+      if (out && !ready()) {
+        return 0;
+      }
       count = margin ? price.wide : price.cost;
       if (out) {
         for (const page of price.visible) {
@@ -524,7 +532,11 @@ export function createLodFrame(
       const peak = regions[part]!.peak;
       if (peak && visibleRank(index, camera, peak.rank, margin)) {
         if (out) {
-          out.push(summary.peakPage(part, camera.mode));
+          const id = summary.peakPage(part, camera.mode);
+          if (!ready()) {
+            return 0;
+          }
+          out.push(id);
         } else if (lazy) {
           count += 1;
         } else {
@@ -547,7 +559,7 @@ export function createLodFrame(
         }
       } else {
         lazy?.ensureSummaryBlocks(part, camera.mode);
-        const tiles = summary.blocks[part]!;
+        const tiles = summary.blocks[part] ?? EMPTY_BLOCKS;
         let tree = blockTrees?.[part];
         if (blockTrees && tree === undefined) {
           tree = indexPages(tiles) ?? null;
@@ -562,7 +574,7 @@ export function createLodFrame(
         }
       }
     } else if (level !== OPEN) {
-      const pages = lazy ? lazy.detailPages(part) : detail[part]!;
+      const pages = lazy ? lazy.detailPages(part) : (detail[part] ?? EMPTY_DETAIL);
       for (let i = 0; i < pages.length; i++) {
         const page = pages[i]!;
         const volumeVisible = intersects(camera, page.bounds, margin);
@@ -576,6 +588,9 @@ export function createLodFrame(
             continue;
           }
           lazy.ensureDetailPage(part, i, camera.mode, level, volumeVisible, decorVisible);
+          if (!ready()) {
+            return 0;
+          }
         }
         if (volumeVisible) {
           count += submit(
@@ -635,7 +650,7 @@ export function createLodFrame(
     return cost;
   }
   function ready() {
-    return renderer.state === 'ready' && !renderer.contextLost;
+    return isCurrent() && renderer.state === 'ready' && !renderer.contextLost;
   }
   let choice: Selection;
   let step: ReturnType<typeof transition.prepare>;
@@ -679,6 +694,9 @@ export function createLodFrame(
     }
     for (const i of parts) {
       visit(i, cut.level[i]!, 0, out, grid);
+      if (!ready()) {
+        return;
+      }
     }
     for (const id of blocks) {
       out.push(id);
@@ -771,8 +789,14 @@ export function createLodFrame(
       if (double) {
         lines.length = 0;
         collect(a ? step!.b : step!.a, other, otherGrid);
+        if (!ready()) {
+          return null;
+        }
       }
       collect(view, main, mainGrid);
+      if (!ready()) {
+        return null;
+      }
       highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
       // A lazy contour upload can fail or lose the context before draw().
       if (!ready()) {

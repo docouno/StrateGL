@@ -39,6 +39,7 @@ import {
 } from './instances.js';
 import {
   createLodPages,
+  EMPTY_DETAIL,
   type DetailPage,
   type GroundPage,
   type LazyGraphPages,
@@ -117,6 +118,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   const staged: Registrations = new Map();
   let stagedInstances = 0;
   const installedIds = new Set<string>();
+  let released = false;
 
   function buildChunkData(chunk: RenderChunk): ChunkData {
     checkRevision(chunk.geometryRevision);
@@ -211,7 +213,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   function installLive(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
-    if (installedIds.has(id)) {
+    if (released || installedIds.has(id)) {
       return;
     }
     const data = buildChunkData(chunk);
@@ -220,9 +222,14 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     }
     installedIds.add(id);
     backend.installSceneChunk(id, data, overlay);
+    if (released) {
+      backend.setChunk(id, null);
+      installedIds.delete(id);
+    }
   }
 
-  function release(target: RenderBackend): void {
+  function release(target: Pick<RenderBackend, 'setChunk'>): void {
+    released = true;
     for (const id of installedIds) {
       target.setChunk(id, null);
     }
@@ -295,9 +302,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   );
 
   // Lazy ground & detail state for complete deliveries.
-  const groundTiles = new Array<(GroundPage | undefined)[] | undefined>(model.regions.length);
-  const groundPrices = new Array<LazyGroundPrice[] | undefined>(model.regions.length);
-  const detailSpecs = new Array<LazyDetailPageSpec[] | undefined>(model.regions.length);
+  const groundTiles: (GroundPage | undefined)[][] = [];
+  const groundPrices: LazyGroundPrice[][] = [];
+  const detailSpecs: LazyDetailPageSpec[][] = [];
   const prepareDecorations = completeSnapshot ? createDecorationBuilder(world) : undefined;
   const contactRadius = world.fieldStyle({ mode: 'isometric' }).contact.radiusWorld;
   const fallbackMaterial = world.atlas.materials[0]!.id;
@@ -417,7 +424,6 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       list.push(rank);
     }
     const specs: LazyDetailPageSpec[] = [];
-    const outPages = lodBuilder.detail[part]!;
     for (const [ci, ranks] of byChunk) {
       const chunk = snap.chunks[ci]!;
       const chunkNodeCount = chunk.nodes.entityIndex.length;
@@ -487,7 +493,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           coarse: prefix + ':coarse:' + start,
           full: { volume: prefix + ':full:' + start, decor },
         };
-        outPages.push(page);
+        lodBuilder.addTerminal(part, page);
         specs.push({
           chunkIndex: ci,
           ordinals,
@@ -585,7 +591,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     const spec = initDetailSpecs(part)[pageIndex]!;
     const repBit = mode === 'plan' ? DETAIL_PLAN : level === FULL ? DETAIL_FULL : DETAIL_COARSE;
     const missing = ((needVolume ? repBit : 0) | (needDecor ? DETAIL_DECOR : 0)) & ~spec.builtMask;
-    if (!missing) {
+    if (released || !missing) {
       return;
     }
     const snap = completeSnapshot!;
@@ -603,6 +609,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         const cols = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
         const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
         const recipe = resolveRecipe(snap, chunk, ordinal);
+        if (released) {
+          return;
+        }
         encode(page, offset, rep, cols.u[row]!, cols.v[row]!, cols.baseZ[row]!, recipe);
         offset += rep === 'full' ? fullRows(recipe) : 1;
       }
@@ -618,6 +627,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       const { decor } = spec.page.full!;
       const parts = typeof decor === 'string' ? 1 : decor.length;
       for (let i = 0; i < parts; i++) {
+        if (released) {
+          return;
+        }
         installLive(
           typeof decor === 'string' ? decor : decor[i]!,
           { originU, originV, geometryRevision: 0 },
@@ -649,7 +661,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       if (completeSnapshot) {
         initDetailSpecs(part);
       }
-      return lodBuilder.detail[part]!;
+      return lodBuilder.detail[part] ?? EMPTY_DETAIL;
     },
     priceDetailPage,
     ensureDetailPage,
@@ -831,18 +843,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     published = true;
     return binding;
   } finally {
-    if (
-      !published &&
-      !isDisposed?.() &&
-      backend.state !== 'failed' &&
-      backend.state !== 'disposed'
-    ) {
-      backend.batchSceneChunks(() => {
-        for (const id of installedIds) {
-          backend.setChunk(id, null);
-        }
-        installedIds.clear();
-      });
+    if (!published) {
+      released = true;
+      if (!isDisposed?.() && backend.state !== 'failed' && backend.state !== 'disposed') {
+        backend.batchSceneChunks(() => release(backend));
+      }
     }
   }
 }

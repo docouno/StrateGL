@@ -939,6 +939,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           overlay!,
           presentation!,
           !!replacement && shown && regions?.detail === 'summary',
+          () => !disposed && (scene === binding || graphHost.pending?.binding === binding),
         );
         if (!replacement) {
           lodFrame = preparedLod;
@@ -1068,11 +1069,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
-        batchHighlights(() => {
-          for (const index of chunks) {
-            draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
-          }
-        });
+        for (const index of chunks) {
+          draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+        }
         drawIds.length = draws;
       }
       if (!presentation!.isPrepared() || !frameViewIntact()) {
@@ -1896,10 +1895,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     highlights = nextHighlights;
-    batchHighlights(() => {
+    renderer.batchSceneChunks(() => {
       binding.install(renderer);
       highlights!.sync(owner.getHighlights());
-    });
+    }, true);
     if (disposed || scene !== binding || controller !== owner || backendFailed()) {
       return;
     }
@@ -2287,9 +2286,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       mutate(() => {
         debug = next;
-        batchHighlights(() => highlights?.setDebug(next));
+        batchHighlights(() => {
+          highlights?.setDebug(next);
+          if (!disposed && debug === next) {
+            graphHost.setDebug(next);
+          }
+        });
         if (!disposed && debug === next) {
-          graphHost.setDebug(next);
           previews?.setDebug(next);
           invalidate();
         }

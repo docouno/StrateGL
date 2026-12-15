@@ -48,7 +48,7 @@ import {
   type PlanRun,
   type Representation,
 } from './instances.js';
-import { createLodPages, type LodPages } from './lod-pages.js';
+import { createLodPages, EMPTY_GROUND, type LodPages } from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
 import { createPyramidView, type PyramidView } from './pyramid-view.js';
 import {
@@ -520,6 +520,13 @@ export function prepareScene(
   const summary =
     model &&
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
+
+  // Explicit scenes expose iterable ground pages even for regions without a field.
+  if (lodPages) {
+    for (let i = 0; i < lodPages.ground.length; i++) {
+      lodPages.ground[i] ??= EMPTY_GROUND;
+    }
+  }
 
   return {
     kind: 'explicit',

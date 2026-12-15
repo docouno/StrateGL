@@ -47,6 +47,54 @@ it('keeps leaf grids and portal links only on the full placement plan and layout
   expect(core.fragments).toEqual(plan.fragments);
 });
 
+it('shares the slice budget across leaves during both packing and grouping', () => {
+  const children = Array.from({ length: 100 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
+  const graph = {
+    containers: [{ id: 'root', parentId: null }, ...children],
+    nodes: Array.from({ length: 10_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'c' + Math.floor(i / 100),
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const { columns } = drain(extractGraphColumns(graph, defaultPrismsHeightSpec()));
+  let members = 0;
+  const spanU = new Proxy(columns.spanU, {
+    get(spans, key): unknown {
+      members++;
+      return Reflect.get(spans, key);
+    },
+  });
+  // Each child port is checked once, just before grouping that leaf's units.
+  let leaves = 0;
+  const port = {
+    get id() {
+      leaves++;
+      return 'p';
+    },
+    side: 'uMin' as const,
+    u: 0,
+    v: 0,
+    z: 0,
+  };
+  const containerPorts = [undefined, ...children.map(() => [port])];
+  const steps = planLayoutFromColumns({ ...layoutShape(columns), spanU, containerPorts });
+  for (;;) {
+    const beforeMembers = members;
+    const beforeLeaves = leaves;
+    const result = steps.next();
+    expect(members - beforeMembers).toBeLessThanOrEqual(2048);
+    // Each unit is bucketed once and copied once.
+    expect(leaves - beforeLeaves).toBeLessThanOrEqual(Math.ceil(2048 / (2 * 100)));
+    if (result.done) {
+      break;
+    }
+  }
+  expect(members).toBe(graph.nodes.length);
+  expect(leaves).toBe(children.length);
+});
+
 it('pauses within sibling ordering and shelf trials, keeping source order for ties', () => {
   const children = Array.from({ length: 8193 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
   const input = {

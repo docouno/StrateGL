@@ -40,12 +40,13 @@ export function forEachRow<T>(
   }
 }
 
-/** Nested fields and port tables spend the same slice as their owning rows. */
+/** Rows, nested fields and batches share one cooperative slice. */
 export class ReadBudget {
-  private remaining = 2048;
+  remaining = 2048;
 
-  spent(): boolean {
-    if (--this.remaining) {
+  spent(cost = 1): boolean {
+    this.remaining -= cost;
+    if (this.remaining > 0) {
       return false;
     }
     this.remaining = 2048;

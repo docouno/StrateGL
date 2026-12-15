@@ -458,8 +458,48 @@ function graphSurface() {
       return rows;
     },
   });
-  return { host, requestFrame, batch };
+  return { host, requestFrame, batch, pages: base.pages };
 }
+
+it.each(['revokeGraph', 'setGraph'] as const)(
+  'abandons the frame when a detail attribute calls %s during upload',
+  async (action) => {
+    const { host, requestFrame, pages } = graphSurface();
+    const create = vi.spyOn(hosts, 'createGraphHost');
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    // Plan pricing does not resolve attributes, so the first read is in append().
+    const engine = mount(host, { graph: { input, version }, lod, viewMode: 'plan' });
+    try {
+      const created = create.mock.results[0]!;
+      if (created.type !== 'return') {
+        throw new Error('Missing graph host');
+      }
+      await vi.waitFor(() => expect(created.value.pending?.result).toBeDefined());
+      const node = created.value.pending!.result!.snapshot.nodes[0]!;
+      const attributes = node.attributes;
+      const read = vi.fn(() => {
+        if (action === 'revokeGraph') {
+          engine.revokeGraph();
+        } else {
+          engine.setGraph({ input, version }, { lod });
+        }
+        return attributes;
+      });
+      Object.defineProperty(node, 'attributes', { get: read });
+      expect(pages.size).toBeGreaterThan(0);
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(read).toHaveBeenCalledOnce();
+      expect(pages.size).toBe(0);
+    } finally {
+      engine.dispose();
+    }
+  },
+);
 
 it('fits the ground below an extreme port during prewarm and first paint', async () => {
   const input: LayoutGraph = {
@@ -706,15 +746,14 @@ it.each([
     const { blocks, overview } = binding.lod.summary;
     const lazy = binding.lod.lazy!;
     const used = new Set<string>();
-    for (const [i, tiles] of blocks.entries()) {
-      const { count, cells, peak } = overview.model.regions[i]!;
+    for (const [i, { count, cells, peak }] of overview.model.regions.entries()) {
       for (const mode of ['plan', 'isometric'] as const) {
         lazy.ensureSummaryBlocks(i, mode);
         let rows = 0;
         const covered: string[] = [];
         const far = cells[0]?.far ?? false;
         const rects: [number, number, number, number][] = [];
-        for (const tile of tiles) {
+        for (const tile of blocks[i]!) {
           const id = tile[mode];
           used.add(id);
           rows += backend.instanceCount(id);

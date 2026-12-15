@@ -821,22 +821,24 @@ export function createHighlights(
       return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
     appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
-      if (disposed || remaining <= 0) {
-        return offset;
-      }
-      if (
-        layer === 'debug' &&
-        (!(debug.ports || debug.footprint || debug.origin) ||
-          visitLod(view, mode, visibleGround, layer, undefined, 0) > remaining)
-      ) {
-        return offset;
+      const start = offset;
+      if (!disposed && remaining > 0) {
+        const fits =
+          layer !== 'debug' ||
+          ((debug.ports || debug.footprint || debug.origin) &&
+            visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
+        if (fits && !disposed) {
+          offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
+          if (!disposed && dirty.size) {
+            flush();
+          }
+        }
       }
       if (disposed) {
-        return offset;
-      }
-      offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
-      if (!disposed && dirty.size) {
-        flush();
+        if (out.length > start) {
+          out.length = start;
+        }
+        return start;
       }
       return offset;
     },

@@ -118,19 +118,13 @@ function* packLeaf(
 ): Generator<void, NonNullable<Group['leaf']>> {
   const sites: Site[] = [];
   const units: number[] = [];
-  for (let start = 0; start < members.length; start += 16_384) {
-    if (start > 0) {
+  for (let start = 0; start < members.length;) {
+    const end = Math.min(members.length, start + budget.remaining);
+    splitLeafSlice(members, spanU, spanV, sites, units, start, end);
+    if (budget.spent(end - start)) {
       yield;
     }
-    splitLeafSlice(
-      members,
-      spanU,
-      spanV,
-      sites,
-      units,
-      start,
-      Math.min(members.length, start + 16_384),
-    );
+    start = end;
   }
 
   const occupied = units.length;

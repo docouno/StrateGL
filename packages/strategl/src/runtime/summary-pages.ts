@@ -73,7 +73,7 @@ export interface SummaryPageChange {
 
 export interface SummaryPages<T extends SummaryTree = SummaryTree> {
   readonly overview: Overview<T>;
-  readonly blocks: readonly (readonly BlockPage[])[];
+  readonly blocks: readonly (readonly BlockPage[] | undefined)[];
   peakPage(region: number, mode: ViewMode): string;
 }
 
@@ -269,6 +269,7 @@ export interface LazySummaryController {
 
 const MODE_PLAN = 1;
 const MODE_ISO = 2;
+export const EMPTY_BLOCKS: readonly BlockPage[] = /* @__PURE__ */ Object.freeze([]);
 
 /**
  * Lazy on-demand summary page builder for immutable progressive graphs.
@@ -290,18 +291,16 @@ export function createLazySummaryPages(
   const prefix = namespace + ':region:';
   const regionCount = regions.length;
 
-  const silhouettes = new Array<AssemblySilhouette | null>(regionCount).fill(null);
-  const blockPages = new Array<BlockPage[]>(regionCount);
-  for (let i = 0; i < regionCount; i++) {
-    blockPages[i] = [];
-  }
-  const tileSpecs = new Array<ReturnType<typeof partitionRegionTiles> | undefined>(regionCount);
-  const tilePricesPlan = new Array<LazyTilePrice[] | undefined>(regionCount);
-  const tilePricesIso = new Array<LazyTilePrice[] | undefined>(regionCount);
+  // Grow sparse caches on first use. Even reserving every slot stalls large openings.
+  const silhouettes: (AssemblySilhouette | null)[] = [];
+  const blockPages: BlockPage[][] = [];
+  const tileSpecs: ReturnType<typeof partitionRegionTiles>[] = [];
+  const tilePricesPlan: LazyTilePrice[][] = [];
+  const tilePricesIso: LazyTilePrice[][] = [];
   const blockFlags = new Uint8Array(regionCount);
   const peakFlags = new Uint8Array(regionCount);
-  const peakData = new Array<AssemblyRender | undefined>(regionCount);
-  const peakIds = new Array<{ plan: string; isometric: string } | null | undefined>(regionCount);
+  const peakData: AssemblyRender[] = [];
+  const peakIds: ({ plan: string; isometric: string } | null)[] = [];
   let serial = 0;
 
   function ensureTileSpecs(part: number): ReturnType<typeof partitionRegionTiles> {
@@ -309,7 +308,7 @@ export function createLazySummaryPages(
     if (!specs) {
       specs = partitionRegionTiles(regions[part]!);
       tileSpecs[part] = specs;
-      const pages = blockPages[part]!;
+      const pages = (blockPages[part] ??= []);
       for (let i = 0; i < specs.length; i++) {
         const base = prefix + 'block:' + serial++;
         pages.push({
@@ -400,7 +399,7 @@ export function createLazySummaryPages(
       peakFlags[owner] = peakFlags[owner]! | bit;
     }
     if (owner !== part) {
-      peakIds[part] = peakIds[owner];
+      peakIds[part] = peakIds[owner]!;
       silhouettes[part] = silhouettes[owner]!;
       peakFlags[part] = peakFlags[owner]!;
     }
@@ -418,7 +417,7 @@ export function createLazySummaryPages(
     }
     const region = regions[part]!;
     const specs = ensureTileSpecs(part);
-    const pages = blockPages[part]!;
+    const pages = blockPages[part] ?? EMPTY_BLOCKS;
     for (let i = 0; i < specs.length; i++) {
       if (cooperative && i && i % 8 === 0) {
         yield;
@@ -440,7 +439,7 @@ export function createLazySummaryPages(
 
   function ensureSilhouette(part: number): void {
     const region = regions[part]!;
-    if (!region.peak || silhouettes[part] !== null) {
+    if (!region.peak || silhouettes[part]) {
       return;
     }
     const owner = ensurePeakOwner(part);

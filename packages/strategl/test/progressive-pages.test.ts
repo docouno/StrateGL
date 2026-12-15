@@ -9,6 +9,8 @@ import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { countDecorations } from '../src/runtime/ground.js';
 import * as lines from '../src/runtime/lines.js';
+import { createLodPages } from '../src/runtime/lod-pages.js';
+import { createLazySummaryPages } from '../src/runtime/summary-pages.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { produceGraph } from './produce-graph.js';
@@ -32,6 +34,31 @@ function deliveryFor(phase: GraphDelivery['phase']) {
   }
   throw new Error('Missing graph delivery');
 }
+
+it('leaves untouched regions without ground, detail or summary page arrays', () => {
+  const delivery = deliveryFor('complete');
+  if (delivery.phase !== 'complete') {
+    throw new Error('Expected complete delivery');
+  }
+  const { model, overviewIndex } = delivery;
+  const register = vi.fn();
+  const lazy = createLazySummaryPages(
+    model,
+    compileWorldPack(Prisms),
+    overviewIndex,
+    'lazy',
+    vi.fn(),
+    register,
+    register,
+  );
+  const pages = createLodPages(model, 10_000, register).finish(lazy.summary);
+  expect(Object.keys(pages.ground)).toHaveLength(0);
+  expect(Object.keys(pages.detail)).toHaveLength(0);
+  expect(Object.keys(pages.summary.blocks)).toHaveLength(0);
+  expect(Object.keys(pages.summary.overview.silhouettes)).toHaveLength(0);
+  lazy.priceBlocks(model.root, 'plan');
+  expect(Object.keys(pages.summary.blocks)).toEqual([String(model.root)]);
+});
 
 it('pauses while preparing root ground and rolls back a partial upload for overview', () => {
   const delivery = deliveryFor('overview');
@@ -128,7 +155,13 @@ it('stages only root ground for deep complete graphs and uploads child ground la
   const tile = lazy.ensureGroundTile(512, 0);
   expect(lazy.getGroundTile(512, 0)).toBe(tile);
   expect(pages.has(tile.id)).toBe(true);
-  binding.release(backend as unknown as RenderBackend);
+  // Release before the backend finishes registering the next tile.
+  vi.spyOn(backend, 'installSceneChunk').mockImplementationOnce((id) => {
+    binding.release(backend as unknown as RenderBackend);
+    pages.add(id);
+  });
+  lazy.ensureGroundTile(511, 0);
+  lazy.ensureGroundTile(510, 0);
   expect(pages.size).toBe(0);
 });
 

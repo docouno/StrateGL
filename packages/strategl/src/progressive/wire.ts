@@ -659,11 +659,6 @@ export function toWire(delivery: VerifiedGraphDelivery | ColumnarDelivery): Wire
   return drain(toWireCompleteSteps(delivery, false));
 }
 
-function decodePeak(input: LayoutGraph, peak: WirePeak, fragments?: PackedFragment[]): SummaryPeak {
-  check(isPlainObject(peak), 'Invalid summary peak reference');
-  return hydratePeak(input, peak, fragments);
-}
-
 function projectBounds(raw: PackedFragment['bounds'], message: string): PackedFragment['bounds'] {
   check(isPlainObject(raw), message);
   const { minU, minV, minZ, maxU, maxV, maxHeightZ } = raw;
@@ -764,7 +759,7 @@ export function* fromWire(
           'Mismatched overview root bounds',
         );
         const cells = yield* decodeCells(rawCells, FAR_GRID_SIDE * FAR_GRID_SIDE);
-        const summary = rawPeak === null ? null : decodePeak(input, rawPeak);
+        const summary = rawPeak === null ? null : hydratePeak(input, rawPeak);
         const peak = summary ? yield* copyPeakRecord(input, summary.rank, budget) : null;
         return {
           phase: 'overview',
@@ -865,7 +860,7 @@ export function* fromWire(
   const cells = yield* decodeCells(rawCells, regionCount * FAR_GRID_SIDE * FAR_GRID_SIDE);
   const regions: SummaryRegion[] = new Array<SummaryRegion>(regionCount);
   const cellLists = new Map<readonly number[], SummaryCell[]>();
-  const restorePeak = shared((value: WirePeak) => decodePeak(input, value, fragments));
+  const restorePeak = shared((value: WirePeak) => hydratePeak(input, value, fragments));
   let totalChildren = 0;
   let totalRows = 0;
   for (let r = 0; r < regionCount; r++) {

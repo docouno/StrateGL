@@ -85,8 +85,6 @@ export interface PlacementPlan extends LayoutPlanCore {
   readonly portalLinks: PortalLink[];
 }
 
-const UNIT_BATCH = 8192;
-
 function rootOverviewStep(root: Box, totalEntities: number): number {
   return farStepFor(0, 0, root.spanU, root.spanV, totalEntities).step;
 }
@@ -154,6 +152,9 @@ function* groupUnits(
 ): Generator<void> {
   const total = units.length;
   if (total === 1) {
+    if (budget.spent()) {
+      yield;
+    }
     groups.push({
       fragmentId,
       fragmentIndex,
@@ -178,13 +179,11 @@ function* groupUnits(
   if (leafCols * leafRows <= 262_144) {
     const indexTable = new Int32Array(leafCols * leafRows);
     const buckets: number[][] = [];
-    for (let start = 0; start < total; start += UNIT_BATCH) {
-      if (start > 0) {
-        yield;
-      }
+    for (let start = 0; start < total;) {
+      const end = Math.min(total, start + budget.remaining);
       bucketUnitsDense(
         start,
-        Math.min(total, start + UNIT_BATCH),
+        end,
         total,
         columns,
         gridU,
@@ -199,6 +198,10 @@ function* groupUnits(
         indexTable,
         buckets,
       );
+      if (budget.spent(end - start)) {
+        yield;
+      }
+      start = end;
     }
     cellList = buckets;
   } else {
@@ -228,10 +231,10 @@ function* groupUnits(
   const packed = new Float64Array(total * 2);
   let first = 0;
   for (const coords of cellList) {
-    if (budget.spent()) {
+    const count = coords.length >>> 1;
+    if (budget.spent(count)) {
       yield;
     }
-    const count = coords.length >>> 1;
     const coordStart = first * 2;
     for (let i = 0; i < coords.length; i++) {
       packed[coordStart + i] = coords[i]!;
