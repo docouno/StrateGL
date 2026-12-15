@@ -1,8 +1,8 @@
 import { check, isPlainObject } from '../guards.js';
-import { isResident, type TargetIndex } from '../interaction/target-index.js';
 import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import { boundary, cellAt } from '../layout/grid.js';
+import type { SceneSnapshot } from '../layout/snapshot.js';
 import { forEachRow, unique } from '../layout/validation.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { ObjectEntry } from '../runtime/instances.js';
@@ -143,12 +143,39 @@ interface Page {
   ground?: GroundCell;
 }
 
-export interface OwnerSources {
+export interface LabelInput {
   readonly labels: readonly MapLabel[];
-  readonly owners: Owner[];
-  readonly byKind: Owners['byKind'];
-  readonly pages: Map<number, Page>;
-  readonly index: TargetIndex;
+  readonly corridors: ReadonlyMap<string, number>;
+}
+
+/** Corridor IDs are supplied by the host. Finish reading their getters before
+ * validating the candidate and resolving any of its owners. */
+export function readLabelInput(
+  labels: readonly MapLabel[],
+  snapshot: SceneSnapshot,
+): LabelInput | undefined {
+  if (!labels.length) {
+    return;
+  }
+  const corridors = new Map<string, number>();
+  if (labels.some((label) => label.kind === 'corridor')) {
+    const ids = snapshot.corridorIds;
+    for (let i = 0; i < ids.length; i++) {
+      check(Object.hasOwn(ids, i), 'Missing corridor ID');
+      unique(corridors, ids[i]!, i, 'corridor ID');
+    }
+    // A key getter may have replaced the table along with the geometry.
+    // The positions we just read must still refer to the same corridors.
+    const current = snapshot.corridorIds;
+    if (current !== ids) {
+      const error = 'Corridor IDs changed during preparation';
+      check(current.length === corridors.size, error);
+      for (const [id, i] of corridors) {
+        check(Object.hasOwn(current, i) && current[i] === id, error);
+      }
+    }
+  }
+  return { labels, corridors };
 }
 
 function pageAt(pages: Map<number, Page>, index: number): Page {
@@ -160,19 +187,14 @@ function pageAt(pages: Map<number, Page>, index: number): Page {
   return page;
 }
 
-/** Finish all host reads before the scene validates buffers and builds pages.
- * A snapshot getter can transfer a buffer or patch the candidate in place. */
-export function readOwners(
-  labels: readonly MapLabel[],
-  index: TargetIndex,
-  adaptive: boolean,
+// Always use the snapshot's own catalog. The interaction controller may
+// still be presenting a previous scene during a synchronous replacement.
+export function bindOwners(
+  { labels, corridors }: LabelInput,
+  scene: ExplicitSceneBinding,
   previous?: Owners,
-): OwnerSources | undefined {
-  if (!labels.length) {
-    return;
-  }
-  const { snapshot } = index;
-  check(isResident(snapshot), 'Map labels require a scene snapshot');
+): Owners {
+  const { snapshot, targets: index, objectsById, overview } = scene;
   const byKind = {
     node: new Map<string, Owner>(),
     landmark: new Map<string, Owner>(),
@@ -181,15 +203,6 @@ export function readOwners(
   };
   const owners: Owner[] = [];
   const pages = new Map<number, Page>();
-  const corridors = new Map<string, number>();
-  if (labels.some((l) => l.kind === 'corridor')) {
-    const ids = snapshot.corridorIds;
-    for (let i = 0; i < ids.length; i++) {
-      check(Object.hasOwn(ids, i), 'Missing corridor ID');
-      unique(corridors, ids[i]!, i, 'corridor ID');
-    }
-  }
-
   const ground = new Map<number, Map<number, GroundCell>>();
   for (const label of labels) {
     const { kind, id, text } = label;
@@ -207,19 +220,28 @@ export function readOwners(
     let owner: Owner;
     const rank = owners.length;
     if (kind === 'node' || kind === 'landmark') {
-      const slot = index.slots.get(id);
-      check(slot !== undefined && slot >= index.containerCount, 'Unknown object label owner');
-      const chunk = index.entityChunks[slot - index.containerCount]!;
+      const object = objectsById.get(id);
+      check(object?.request.source.type === kind, 'Unknown object label owner');
+      const [width, height] = object.request.source.footprint;
+      const chunk = index.entityChunks[object.rank]!;
       const { origin } = snapshot.chunks[chunk]!;
-      owner = { ...base, u: origin[0]!, v: origin[1]!, du: 0, dv: 0 };
-      if (!adaptive) {
-        pageAt(pages, chunk).ranks.push(rank);
-      }
+      owner = {
+        ...base,
+        object,
+        u: origin[0]!,
+        v: origin[1]!,
+        du: object.u + width / 2,
+        dv: object.v + height / 2,
+      };
+      pageAt(pages, overview ? object.region : chunk).ranks.push(rank);
     } else {
       if (kind === 'container') {
         const slot = index.slots.get(id);
         check(slot !== undefined && slot < index.containerCount, 'Unknown container label owner');
         const fi = index.primaryFragments[slot]!;
+        if (overview) {
+          pageAt(pages, overview.model.regionByFragment[fi]!).ranks.push(rank);
+        }
         const { u, v, spanU, spanV } = snapshot.fragments[fi]!;
         // The ground ends at the representable world endpoint. At large
         // origins its width may differ from the requested fractional span.
@@ -229,7 +251,7 @@ export function readOwners(
         check(path !== undefined, 'Unknown corridor label owner');
         owner = { ...base, ...longestRun(snapshot.corridorSpans, path) };
       }
-      if (!adaptive) {
+      if (!overview) {
         const a = anchorCell(owner.u, owner.du, snapshot.origin.u);
         const b = anchorCell(owner.v, owner.dv, snapshot.origin.v);
         let column = ground.get(a);
@@ -255,33 +277,6 @@ export function readOwners(
         pageAt(pages, i).ground = cell;
       }
     });
-  }
-
-  return { labels, owners, byKind, pages, index };
-}
-
-/** Resolve only from prepared data. Page entries are ranks in this binding,
- * while history belongs to (kind, id) across label changes. */
-export function bindOwners(sources: OwnerSources, scene: ExplicitSceneBinding): Owners {
-  const { labels, owners, byKind, pages, index } = sources;
-  const { overview, objectsById } = scene;
-  for (let rank = 0; rank < owners.length; rank++) {
-    const owner = owners[rank]!;
-    const { kind, id } = owner.label;
-    if (kind === 'node' || kind === 'landmark') {
-      const object = objectsById.get(id);
-      check(object?.request.source.type === kind, 'Unknown object label owner');
-      const [width, height] = object.request.source.footprint;
-      owner.object = object;
-      owner.du = object.u + width / 2;
-      owner.dv = object.v + height / 2;
-      if (overview) {
-        pageAt(pages, object.region).ranks.push(rank);
-      }
-    } else if (overview) {
-      const fi = index.primaryFragments[index.slots.get(id)!]!;
-      pageAt(pages, overview.model.regionByFragment[fi]!).ranks.push(rank);
-    }
   }
 
   const visible: number[] = [];

@@ -146,7 +146,7 @@ export interface ExplicitSceneBinding extends Resources {
   readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
   readonly chunkRevisions: readonly number[];
-  readonly targets: ValidatedTargetData | undefined;
+  readonly targets: ValidatedTargetData;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
   readonly lod: LodPages | undefined;
@@ -432,7 +432,7 @@ export function prepareScene(
 ): ExplicitSceneBinding {
   const indexed = indexSnapshot(snapshot, true);
   const index = indexed.index;
-  const targets = indexed.targets ?? undefined;
+  const targets = indexed.targets!;
   const chunkRevisions = snapshot.chunks.map((chunk) => chunk.attributeRevision);
   const handle = createSnapshotEditor(snapshot, targets);
   const bounds = sceneBounds(snapshot);

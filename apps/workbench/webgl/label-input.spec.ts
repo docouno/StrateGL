@@ -488,3 +488,176 @@ for (const noFloat of [false, true]) {
     await fixture.dispose();
   });
 }
+
+test('resolves names against the final snapshot after reading corridor IDs', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, scene, mount } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()) });
+    function build(id: string) {
+      const placed = layout.layoutGraph({
+        containers: [{ id, parentId: null }],
+        nodes: [{ id: 'obj', containerId: id }],
+        landmarks: [],
+        edges: [],
+      }).scene;
+      return layout.packScene({
+        ...placed,
+        corridors: [
+          {
+            id: 'road',
+            points: [
+              { u: 0, v: 5 },
+              { u: 15, v: 5 },
+            ],
+          },
+        ],
+      });
+    }
+    const before = build('P');
+    const after = build('Q');
+    function change(id: string, road = 'road') {
+      const candidate = { ...before, corridorIds: ['road'] };
+      Object.defineProperty(candidate.corridorIds, 0, {
+        get() {
+          Object.assign(candidate, after, { corridorIds: [road] });
+          return 'road';
+        },
+      });
+      try {
+        engine.setScene(candidate, {
+          labels: [
+            { kind: 'corridor', id: 'road', text: 'Road', priority: 1 },
+            { kind: 'container', id, text: 'Region', priority: 2 },
+          ],
+        });
+        return engine.interaction.getTarget(id)?.id;
+      } catch (error) {
+        return (error as Error).message;
+      }
+    }
+    return [
+      change('P'),
+      change('Q', 'other'),
+      engine.interaction.getTarget('test-0')?.id,
+      change('Q'),
+    ];
+  });
+  expect(result).toEqual([
+    'Unknown container label owner',
+    'Corridor IDs changed during preparation',
+    'test-0',
+    'Q',
+  ]);
+});
+
+test('uses the installing snapshot when selection refreshes its targets', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, scene, mount } = window.runtimeLab;
+    mount({
+      scene: layout.packScene({
+        ...scene(),
+        corridors: [
+          {
+            id: 'old',
+            points: [
+              { u: 0, v: 0 },
+              { u: 15, v: 0 },
+            ],
+          },
+        ],
+      }),
+      interaction: { defaultSelection: ['test-0'] },
+    });
+  });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { api, engine, layout, scene, resetTrace, trace } = window.runtimeLab;
+    const next = layout.packScene(scene());
+    resetTrace();
+    let outcome = 'not called';
+    engine.setScene({
+      ...next,
+      get chunks() {
+        // The first upload marks installation. The controller still needs
+        // to resolve its retained selection against these new chunks.
+        if (trace.writes.length && outcome === 'not called') {
+          outcome = 'accepted';
+          try {
+            engine.setLabels([{ kind: 'corridor', id: 'old', text: 'Way', priority: 1 }]);
+          } catch (error) {
+            outcome = (error as Error).message;
+          }
+        }
+        return next.chunks;
+      },
+    });
+    engine.setWorldPack(api.Prisms);
+    return { outcome, selection: engine.interaction.selection };
+  });
+  expect(result).toEqual({ outcome: 'Unknown corridor label owner', selection: ['test-0'] });
+});
+
+test('a label update during camera input keeps the requested pose', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+  });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { engine, step, resetTrace, trace } = window.runtimeLab;
+    resetTrace();
+    engine.flyTo(
+      {
+        get centerU() {
+          engine.setLabels([{ kind: 'node', id: 'test-0', text: 'Bay', priority: 1 }]);
+          return 2.5;
+        },
+        centerV: 1.5,
+        zoom: 40,
+      },
+      0,
+    );
+    step();
+    return {
+      center: engine.project(2.5, 1.5, 0, { x: 0, y: 0 }),
+      labels: trace.labelDraws.map(({ instances }) => instances),
+    };
+  });
+  expect(result).toEqual({ center: { x: 320, y: 210 }, labels: [5] });
+});
+
+test('one name does not rescan unrelated node IDs', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, scene, mount } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()) });
+    const data = layout.layoutGraph({
+      containers: [{ id: 'P', parentId: null }],
+      nodes: Array.from({ length: 256 }, (_, i) => ({ id: 'n' + i, containerId: 'P' })),
+      landmarks: [],
+      edges: [],
+    }).scene;
+    const labels = [{ kind: 'node', id: 'n0', text: 'Gate', priority: 1 }] as const;
+    function load(named: boolean) {
+      let reads = 0;
+      const snapshot = layout.packScene(data);
+      const nodes = snapshot.nodes.map((node) => ({
+        ...node,
+        get id() {
+          if (node.id !== 'n0') {
+            reads++;
+          }
+          return node.id;
+        },
+      }));
+      engine.setScene({ ...snapshot, nodes }, named ? { labels } : {});
+      return reads;
+    }
+    return { plain: load(false), named: load(true) };
+  });
+  expect(result.plain).toBeGreaterThan(0);
+  expect(result.named).toBe(result.plain);
+});

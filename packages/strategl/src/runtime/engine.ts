@@ -16,7 +16,7 @@ import {
   type SelectionMode,
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import { copyLabels, readOwners, type MapLabel } from '../labels/owners.js';
+import { copyLabels, readLabelInput, type MapLabel } from '../labels/owners.js';
 import { prepareLabels } from '../labels/placement.js';
 import {
   assertAttached,
@@ -301,18 +301,12 @@ function prepareSnapshot(
   names: readonly MapLabel[],
   previous?: ExplicitSceneBinding,
 ): ExplicitSceneBinding {
-  // Read host-owned anchors before the final buffer validation. A getter
-  // can patch the snapshot or detach its buffers while resolving an ID.
-  const owners = names.length
-    ? readOwners(
-        names,
-        buildTargetIndex(snapshot, previous?.targets),
-        style.budget !== undefined,
-        previous?.labels,
-      )
-    : undefined;
+  const input = readLabelInput(names, snapshot);
   const binding = prepareScene(snapshot, world, namespace, style);
-  binding.labels = prepareLabels(owners, binding);
+  binding.labels = prepareLabels(input, binding, previous?.labels);
+  if (input) {
+    assertAttached(buildTargetIndex(snapshot, binding.targets));
+  }
   return binding;
 }
 
@@ -396,6 +390,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
+  // A nested rename (even set then clear) supersedes pending names. It
+  // does not invalidate camera commands or replace the scene geometry.
+  let labelRevision = 0;
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -1604,17 +1601,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     names: readonly MapLabel[],
     rev: number,
   ): void {
-    check(!disposed && generation === rev && scene === current, 'Scene changed during preparation');
+    check(
+      !disposed && labelRevision === rev && scene === current,
+      'Scene changed during preparation',
+    );
     if (!names.length && !current.labels) {
       return;
     }
-    const index = getControllerTargetIndex(controller!)!;
-    const sources = readOwners(names, index, !!current.overview, current.labels);
-    assertAttached(index);
-    const next = prepareLabels(sources, current);
-    check(!disposed && generation === rev && scene === current, 'Scene changed during preparation');
+    const input = readLabelInput(names, current.snapshot);
+    const next = prepareLabels(input, current, current.labels);
+    assertAttached(buildTargetIndex(current.snapshot, current.targets));
+    check(
+      !disposed && labelRevision === rev && scene === current,
+      'Scene changed during preparation',
+    );
     current.labels = next;
-    generation++;
+    labelRevision++;
     if (preparing) {
       framePatched = true;
     }
@@ -1628,6 +1630,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     const token = lifetime;
     const revision = generation;
+    const labelRev = labelRevision;
     const renderer = installationBackend();
     const current = () => scene === next && renderer.state !== 'failed';
     const replacingSnapshot = previous?.snapshot !== next.snapshot;
@@ -1649,6 +1652,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     check(
       generation === revision &&
+        labelRevision === labelRev &&
         !graphHost.active &&
         controller !== null &&
         scene === previous &&
@@ -2115,6 +2119,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const token = lifetime;
     const rev = generation;
     const currentWorld = world;
+    const labelRev = labelRevision;
     if (isSource(next)) {
       const current = scene;
       const options = sceneOptions as PyramidSceneOptions | undefined;
@@ -2141,7 +2146,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const previous =
       current?.kind === 'explicit' && next === current.snapshot ? current : undefined;
     if (previous && sameStyle(previous, style)) {
-      replaceLabels(previous, names, rev);
+      replaceLabels(previous, names, labelRev);
       return;
     }
     check(!!previous || !borrowed.has(next), 'Scene is already mounted');
@@ -2149,7 +2154,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
-    check(generation === rev, 'Scene changed during preparation');
+    check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
     generation++;
     if (previousGraph) {
       check(
@@ -2237,7 +2242,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setLabels(input) {
       installationBackend();
       check(!graphHost.active && scene?.kind === 'explicit', 'Map labels require a scene snapshot');
-      const rev = generation;
+      const rev = labelRevision;
       replaceLabels(scene, copyLabels(input), rev);
     },
     patchAttribute(id, key, value) {
@@ -2315,6 +2320,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         return;
       }
+      const labelRev = labelRevision;
       const prepared = prepareSnapshot(
         current.snapshot,
         nextWorld,
@@ -2326,7 +2332,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (disposed || token !== lifetime || backendFailed()) {
         return;
       }
-      check(generation === rev, 'Scene changed during preparation');
+      check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
       generation++;
       publishScene(current, prepared, true);
     },

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { compileWorldPack, Prisms, queryFrustumChunks, type MapLabel } from '../src/index.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
-import { bindOwners, copyLabels, longestRun, readOwners } from '../src/labels/owners.js';
+import { bindOwners, copyLabels, longestRun, readLabelInput } from '../src/labels/owners.js';
 import { measureLabel } from '../src/labels/font.js';
 import { prepareLabels } from '../src/labels/placement.js';
 import { createOcclusion } from '../src/labels/occlusion.js';
@@ -27,7 +27,6 @@ const path = [
 ];
 const scene = packScene({ ...input, corridors: [{ id: 'same', points: path }] });
 const direct = prepareScene(scene, world, 'map');
-const targets = buildTargetIndex(scene);
 const road: MapLabel = { kind: 'corridor', id: 'same', text: 'Way', priority: 3 };
 const node: MapLabel = { ...road, kind: 'node' };
 
@@ -47,7 +46,7 @@ it('reads each name once, preserves spaces and sorts literal, kind-scoped keys',
     { ...road, kind: 'container', id: 'P' },
   ]);
   raw.id = 'mark';
-  const binding = bindOwners(readOwners(labels, targets, false)!, direct);
+  const binding = bindOwners(readLabelInput(labels, scene)!, direct);
   expect(reads).toBe(1);
   expect(binding.byKind.node.get('same')!.label.text).toBe(' A  B ');
   expect(labels.map((l) => l.kind)).toEqual(['container', 'corridor', 'landmark', 'node']);
@@ -64,7 +63,7 @@ it('reads each name once, preserves spaces and sorts literal, kind-scoped keys',
     { ...road, id: 'P' },
   ]) {
     expect(() =>
-      bindOwners(readOwners(copyLabels([node, item as MapLabel]), targets, false)!, direct),
+      bindOwners(readLabelInput(copyLabels([node, item as MapLabel]), scene)!, direct),
     ).toThrow();
   }
 });
@@ -141,7 +140,7 @@ it('rejects ambiguous corridor identities in received snapshots', () => {
   });
   for (const corridorIds of [['same', 'same'], ['same', ''], new Array<string>(2)]) {
     const received = { ...snapshot, corridorIds };
-    expect(() => readOwners([road], buildTargetIndex(received), false)).toThrow(/corridor ID/);
+    expect(() => readLabelInput([road], received)).toThrow(/corridor ID/);
   }
 });
 
@@ -170,7 +169,7 @@ it('visits a ground anchor once when two visible chunks share a cell', () => {
     { ...road, id: 'far', text: 'FAR' },
     { kind: 'container', id: 'P', text: 'HERE', priority: 1 },
   ];
-  const labels = bindOwners(readOwners(names, buildTargetIndex(snapshot), false)!, binding);
+  const labels = bindOwners(readLabelInput(names, snapshot)!, binding);
   for (const centerU of [38, 6, 6, 38]) {
     const camera = createViewportCamera({
       mode: 'plan',
@@ -220,7 +219,6 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
         });
         expect(snapshot.chunks).toHaveLength(1);
         const binding = prepareScene(snapshot, world, 'map');
-        const index = buildTargetIndex(snapshot);
         const camera = createViewportCamera({
           mode,
           centerU: point(15).u,
@@ -230,7 +228,7 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
           heightCss: 420,
         });
         for (const name of [road, { ...road, kind: 'container' as const, id: 'P' }]) {
-          const labels = prepareLabels(readOwners([name], index, false), binding)!;
+          const labels = prepareLabels(readLabelInput([name], snapshot), binding)!;
           if (name.kind === 'container') {
             // The ground ends at the representable seam, even for span 1.5.
             expect(labels.owners[0]).toMatchObject({ du: 0.5, dv: 0.5 });
@@ -255,7 +253,6 @@ it('keeps camera reads independent of the number of competing corridors', () => 
   const corridors = Array.from({ length: 32 }, (_, i) => ({ id: String(i), points: path }));
   const snapshot = packScene({ ...input, corridors });
   const binding = prepareScene(snapshot, world, 'map');
-  const targets = buildTargetIndex(snapshot);
   const chunks = snapshot.chunks.map((_, i) => i);
   const names = corridors.map(({ id }) => ({ ...road, id }));
   function reads(count: number) {
@@ -271,7 +268,7 @@ it('keeps camera reads independent of the number of competing corridors', () => 
         return 8.25;
       },
     };
-    const labels = prepareLabels(readOwners(names.slice(0, count), targets, false), binding)!;
+    const labels = prepareLabels(readLabelInput(names.slice(0, count), snapshot), binding)!;
     const batch = labels.prepare(
       { visitPages() {} },
       { camera, background: [0, 0, 0, 1], chunks: [] },
@@ -312,7 +309,7 @@ it.each(['plan', 'isometric'] as const)('settles the area cutoff in one %s frame
   });
   const binding = prepareScene(snapshot, world, 'map');
   const names = corridors.map(({ id }, i) => ({ ...road, id, text: id, priority: 3 - i }));
-  const labels = prepareLabels(readOwners(names, buildTargetIndex(snapshot), false), binding)!;
+  const labels = prepareLabels(readLabelInput(names, snapshot), binding)!;
   const camera = createViewportCamera({
     mode,
     centerU: plan ? 0.5 : 0.125,
@@ -351,7 +348,7 @@ it('uses the last successful placement for entry and return thresholds', () => {
     widthCss: 400,
     heightCss: 200,
   });
-  const labels = prepareLabels(readOwners([road], targets, false), direct)!;
+  const labels = prepareLabels(readLabelInput([road], scene), direct)!;
   const half = measureLabel('Way')!.right * 16;
   const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
   const chunks = scene.chunks.map((_, i) => i);
@@ -438,7 +435,7 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     'grid',
     readSceneStyle(undefined, { maxInstances: 10000 }),
   );
-  const index = buildTargetIndex(snapshot);
+  const index = buildTargetIndex(snapshot, scene.targets);
   const overview = scene.overview!;
   const camera = createViewportCamera({
     mode: 'plan',
@@ -463,17 +460,16 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     { ...node, id: 'P', kind: 'container' },
     ...snapshot.nodes.map(({ id }) => ({ ...node, id })),
   ]);
-  const binding = bindOwners(readOwners(labels, index, true)!, scene);
+  const binding = bindOwners(readLabelInput(labels, snapshot)!, scene);
   const view = createRegionView(index, overview).prepare(camera, {
     level,
     active: Array.from(level.keys()),
     requiredInstances: null,
   });
   const hidden = prepareLabels(
-    readOwners(
+    readLabelInput(
       labels.map((l) => ({ ...l, text: 'W'.repeat(512) })),
-      index,
-      true,
+      snapshot,
     ),
     scene,
   )!;

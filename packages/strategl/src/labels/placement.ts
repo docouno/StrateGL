@@ -8,7 +8,7 @@ import type { AssemblyDetail } from '../world/types.js';
 import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
-import { bindOwners, type OwnerSources, type Owner, type Owners, type Position } from './owners.js';
+import { bindOwners, type LabelInput, type Owner, type Owners, type Position } from './owners.js';
 
 const GAP = 2;
 const ENTER = 2;
@@ -77,13 +77,14 @@ interface Labels extends Owners {
 }
 
 export function prepareLabels(
-  sources: OwnerSources | undefined,
+  sources: LabelInput | undefined,
   scene: ExplicitSceneBinding,
+  previous?: Owners,
 ): Labels | undefined {
   if (!sources) {
     return;
   }
-  const binding = bindOwners(sources, scene);
+  const binding = bindOwners(sources, scene, previous);
   const grid = createGrid();
   const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
