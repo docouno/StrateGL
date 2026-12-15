@@ -1,9 +1,20 @@
+import { srgbToLinear } from '../color.js';
+import type { SrgbColor } from './backend.js';
+
 /** CSS origin, two CSS edge vectors, UV bounds (top down), element kind. */
 export const LABEL_STRIDE = 11;
 
 export const LABEL_ATLAS_SIZE = 1024;
 export const LABEL_CELL = 64;
 export const SDF_RANGE = 8;
+
+// Choose once before conversion to GPU precision. The run raster, distance
+// fields and plaque must agree even at the luminance threshold.
+export function lightLabelInk([r, g, b, a]: SrgbColor): boolean {
+  return (
+    a * (0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b)) < 0.18
+  );
+}
 
 /** One glyph or shaped run, occupying consecutive cells within one row. */
 export interface LabelTile {
@@ -20,6 +31,7 @@ export interface LabelPage {
 
 /** Counts are in quads. Storage is owned and reused by placement. */
 export interface LabelBatches {
+  readonly lightInk: boolean;
   readonly msdf: boolean;
   readonly sdf: LabelPage | undefined;
   readonly runs: LabelPage | undefined;

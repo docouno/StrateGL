@@ -29,55 +29,81 @@ export function watchFonts(surface: HTMLElement, invalidate: () => void): FontWa
   // Computed font-family may contain a quoted name with a comma.
   const names = family.match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,'"]+/gu);
   const stack = new Set(names?.map(familyKey));
-  const observed = new WeakMap<FontFace, 'pending' | 'settled'>();
-  const pending: FontFace[] = [];
+  const observed = new WeakMap<FontFace, 'other' | 'pending' | 'settled'>();
+  const active: FontFace[] = [];
   const sink: { notify?: () => void } = { notify };
   const wake = relay(sink);
-  let size = 0;
+  let count = 0;
+  let changed = false;
   let revision = 0;
 
-  function synchronize(discover: boolean): boolean {
-    if (!sink.notify || !fonts) {
-      return false;
+  function visit(face: FontFace): void {
+    const state = observed.get(face);
+    if (state === 'other') {
+      return;
     }
-    // A normal frame checks only outstanding faces in the frozen stack.
-    if (!discover && size === fonts.size && !pending.some(settled)) {
-      return false;
-    }
-    size = fonts.size;
-    pending.length = 0;
-    let changed = false;
-    for (const face of fonts) {
-      const state = observed.get(face);
-      if (state === 'settled' || (!state && !stack.has(familyKey(face.family)))) {
-        continue;
+    if (state !== 'settled') {
+      if (!state && !stack.has(familyKey(face.family))) {
+        observed.set(face, 'other');
+        return;
       }
-      if (settled(face)) {
-        observed.set(face, 'settled');
-        changed = true;
-      } else {
-        pending.push(face);
+      if (!settled(face)) {
         if (!state) {
           observed.set(face, 'pending');
           // The document-wide ready promise can wait for unrelated fonts.
           face.loaded.then(wake, wake);
         }
+        return;
       }
+      observed.set(face, 'settled');
+    }
+    if (active[count] !== face) {
+      active[count] = face;
+      changed = true;
+    }
+    count++;
+  }
+
+  function synchronize(): boolean {
+    if (!sink.notify || !fonts) {
+      return false;
+    }
+    // A preloaded face can replace another without a load event or size
+    // change. Compare the ordered identities of the settled faces in use.
+    count = 0;
+    changed = false;
+    fonts.forEach(visit);
+    if (active.length !== count) {
+      active.length = count;
+      changed = true;
     }
     return changed;
   }
 
-  function notify(event?: Event): void {
-    if (synchronize(event !== undefined)) {
+  function notify(): void {
+    if (synchronize()) {
       revision++;
       invalidate();
     }
   }
 
-  synchronize(true);
-  fonts?.addEventListener('loading', notify);
-  fonts?.addEventListener('loadingdone', notify);
-  fonts?.addEventListener('loadingerror', notify);
+  function dispose(): void {
+    delete sink.notify;
+    active.length = 0;
+    fonts?.removeEventListener('loading', notify);
+    fonts?.removeEventListener('loadingdone', notify);
+    fonts?.removeEventListener('loadingerror', notify);
+  }
+
+  try {
+    synchronize();
+    fonts?.addEventListener('loading', notify);
+    fonts?.addEventListener('loadingdone', notify);
+    fonts?.addEventListener('loadingerror', notify);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
   return {
     family,
     get revision() {
@@ -86,16 +112,10 @@ export function watchFonts(surface: HTMLElement, invalidate: () => void): FontWa
     refresh() {
       // A restore can start before notification. Consume the same change
       // here without requesting a second frame.
-      if (synchronize(false)) {
+      if (synchronize()) {
         revision++;
       }
     },
-    dispose() {
-      delete sink.notify;
-      pending.length = 0;
-      fonts?.removeEventListener('loading', notify);
-      fonts?.removeEventListener('loadingdone', notify);
-      fonts?.removeEventListener('loadingerror', notify);
-    },
+    dispose,
   };
 }

@@ -1239,7 +1239,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const blend = preparedLod?.blend;
       const labels = binding.kind === 'explicit' ? binding.labels : undefined;
       const dynamic = labels?.hasDynamic
-        ? (dynamicText ??= new DynamicText(surface, fontChanged))
+        ? (dynamicText ??= new DynamicText(attachment!.surface, fontChanged))
         : undefined;
       const text = labels?.prepare(
         renderer,
@@ -1251,6 +1251,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         preparedLod?.remaining ?? Infinity,
         dynamic,
       );
+      // Measuring text calls into the host document, which may have disposed
+      // the engine and released the window backing the clock.
+      if (!stillCurrent()) {
+        return;
+      }
       if (text && expected !== undefined) {
         expected += text.screenCount;
       }

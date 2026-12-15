@@ -1476,6 +1476,7 @@ export class WebGLRenderer {
       const u = labels.program.locations;
       const field = this.linearPalette.field;
       gl.uniform3f(u.u_field, field[0], field[1], field[2]);
+      gl.uniform1i(u.u_lightInk, Number(batch.lightInk));
       gl.uniform2f(u.u_css, w, h);
       gl.uniform2f(u.u_scale, this.width / w, this.height / h);
       gl.uniform1i(u.u_ground, Number(layer === 'ground'));

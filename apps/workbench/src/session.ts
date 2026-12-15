@@ -164,8 +164,9 @@ export function openSession(
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
       const replace = changed || action === 'reopen';
-      const renamed =
-        prepared?.kind === 'placed' && prepared.labels && applied.names !== settings.names;
+      const hasLabels = prepared?.kind === 'placed' && prepared.labels;
+      const renamed = hasLabels && applied.names !== settings.names;
+      const toggled = hasLabels && applied.labels !== settings.labels;
       const wasPrecomputed = prepared?.kind === 'precomputed';
       if (replace) {
         const next = prepareSource(settings.scene, ++grant);
@@ -207,7 +208,7 @@ export function openSession(
           observeScene(settings, prepared);
         }
       } else if (prepared?.kind === 'placed' && prepared.labels) {
-        if (applied.labels !== settings.labels || (settings.labels && renamed)) {
+        if (toggled || (settings.labels && renamed)) {
           engine.setLabels(settings.labels ? prepared.labels[settings.names] : []);
         }
         if (renamed) {
@@ -241,7 +242,7 @@ export function openSession(
       } else if (
         replace ||
         restoreScene ||
-        (action === 'navigate' && (!renamed || applied.mode !== settings.mode))
+        (action === 'navigate' && (!(renamed || toggled) || applied.mode !== settings.mode))
       ) {
         resetView(settings);
       }

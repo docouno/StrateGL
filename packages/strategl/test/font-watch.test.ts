@@ -120,3 +120,32 @@ it('disconnects event listeners and unresolved promises on disposal', async () =
   expect(invalidate).not.toHaveBeenCalled();
   expect(watch.revision).toBe(0);
 });
+
+it('sees silent replacements, reordering and removal before a draw', () => {
+  const unrelated = face('Other', 'loaded');
+  const first = face('Map', 'loaded');
+  const second = face('Map', 'loaded');
+  const extra = face('Map', 'loaded');
+  const { fonts, watch, signal, invalidate } = fixture('Map', unrelated, first);
+  fonts.delete(first);
+  fonts.add(second);
+  watch.refresh();
+  expect(watch.revision).toBe(1);
+  fonts.delete(unrelated);
+  fonts.add(extra);
+  watch.refresh();
+  expect(watch.revision).toBe(2);
+  fonts.delete(second);
+  fonts.add(second);
+  watch.refresh();
+  expect(watch.revision).toBe(3);
+  fonts.delete(second);
+  watch.refresh();
+  expect(watch.revision).toBe(4);
+  fonts.add(unrelated);
+  watch.refresh();
+  signal('loadingdone');
+  expect(watch.revision).toBe(4);
+  expect(invalidate).not.toHaveBeenCalled();
+  watch.dispose();
+});

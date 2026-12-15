@@ -6,6 +6,7 @@ import {
   buildTargetIndex,
   type TargetIndex,
 } from '../src/interaction/target-index.js';
+import { layoutGraph, packScene } from '../src/layout.js';
 import { COARSE, FULL } from '../src/layout/detail.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { readGraph } from '../src/layout/graph.js';
@@ -474,6 +475,91 @@ function graphSurface() {
   });
   return { host, requestFrame, batch, install, draw, pages: base.pages };
 }
+
+function labelSurface(disposeAt?: string) {
+  const { host, requestFrame, draw } = graphSurface();
+  const snapshot = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    }).scene,
+  );
+  const engine = mount(host, {
+    scene: snapshot,
+    viewMode: 'plan',
+    labels: [{ kind: 'node', id: 'n', text: '京', priority: 1 }],
+  });
+  const fonts = Object.assign(new Set(), {
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  const clearRect = vi.fn(() => {
+    throw new Error('Scratch surface lost');
+  });
+  const canvas = {
+    width: 0,
+    getContext() {
+      if (disposeAt === 'getContext') {
+        engine.dispose();
+      }
+      return {
+        clearRect,
+        measureText() {
+          if (disposeAt === 'measureText') {
+            engine.dispose();
+          }
+          return { width: 0 };
+        },
+      };
+    },
+  };
+  Object.assign(host.ownerDocument, { fonts, createElement: () => canvas });
+  Object.assign(host.ownerDocument.defaultView!, {
+    getComputedStyle() {
+      if (disposeAt === 'getComputedStyle') {
+        engine.dispose();
+      }
+      return { fontFamily: 'Map' };
+    },
+  });
+  return { engine, snapshot, fonts, canvas, clearRect, requestFrame, draw };
+}
+
+it.each(['getComputedStyle', 'getContext', 'measureText'])(
+  'releases the partial label frame on disposal during %s',
+  (method) => {
+    const { engine, fonts, canvas, requestFrame, draw } = labelSurface(method);
+    try {
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(engine.getStats()).toMatchObject({ state: 'disposed', frameId: 0 });
+      expect(draw).not.toHaveBeenCalled();
+      expect(fonts.addEventListener).toHaveBeenCalledTimes(3);
+      expect(fonts.removeEventListener).toHaveBeenCalledTimes(3);
+      expect(canvas.width).toBe(0);
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+it('can revoke labels and release the snapshot even if clearing the scratch surface fails', () => {
+  const { engine, snapshot, clearRect, requestFrame } = labelSurface();
+  try {
+    requestFrame.mock.calls.at(-1)![0]();
+    engine.setLabels([]);
+    expect(clearRect).toHaveBeenCalledOnce();
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+    requestFrame.mock.calls.at(-1)![0]();
+    expect(engine.getStats().frameId).toBe(2);
+    engine.setScene(null);
+    expect(clearRect).toHaveBeenCalledTimes(2);
+    engine.setScene(snapshot);
+  } finally {
+    engine.dispose();
+  }
+});
 
 it.each(['dispose', 'revokeGraph'] as const)(
   'stops prewarming and uploading when the root peak calls %s',

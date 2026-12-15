@@ -12,8 +12,8 @@ import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { isBaseText } from './font.js';
-import { drawable, type LabelMetrics } from './raster.js';
+import { isBaseText, type BaseMetrics } from './font.js';
+import { drawable, type DynamicMetrics } from './raster.js';
 
 export interface MapLabel {
   readonly kind: 'container' | 'node' | 'landmark' | 'corridor';
@@ -114,14 +114,18 @@ export function longestRun(spans: PathSpanColumns, index: number): Anchor {
 
 export type Position = 'above' | 'below' | 'ground';
 
+interface Measurement {
+  revision: number;
+  value: DynamicMetrics | undefined;
+}
+
 export interface Owner extends Anchor {
   readonly label: MapLabel;
   object?: ObjectEntry;
   x: number;
   y: number;
-  readonly dynamic: boolean;
-  metricRevision: number;
-  metrics: LabelMetrics | null | undefined;
+  readonly dynamic: Measurement | undefined;
+  metrics: BaseMetrics | undefined;
   shown: Position | undefined;
 }
 
@@ -193,6 +197,10 @@ export function bindOwners(
     corridor: new Map<string, Owner>(),
   };
   const owners: Owner[] = [];
+  // Share the measurement, never the anchor or placement history. Drop
+  // these two indices after binding, leaving only the active owners.
+  const normal = new Map<string, Measurement>();
+  const titles = new Map<string, Measurement>();
   const pages = new Map<number, Page>();
   const ground = new Map<number, Map<number, GroundCell>>();
   for (const label of labels) {
@@ -201,14 +209,25 @@ export function bindOwners(
     check(!table.has(id), 'Duplicate map label');
     const prior = previous?.byKind[kind].get(id);
     const same = prior?.label.text === text ? prior : undefined;
-    const dynamic = same?.dynamic ?? !isBaseText(text);
+    let dynamic: Measurement | undefined;
+    if (same ? same.dynamic !== undefined : !isBaseText(text)) {
+      const entries = kind === 'container' ? titles : normal;
+      dynamic = entries.get(text);
+      if (!dynamic) {
+        dynamic = { revision: -1, value: undefined };
+        entries.set(text, dynamic);
+      }
+      if (same?.dynamic && same.dynamic.revision > dynamic.revision) {
+        dynamic.revision = same.dynamic.revision;
+        dynamic.value = same.dynamic.value;
+      }
+    }
     const base = {
       label,
       x: 0,
       y: 0,
       shown: same?.shown,
       dynamic,
-      metricRevision: same?.metricRevision ?? -1,
       metrics: same?.metrics,
     };
     let owner: Owner;

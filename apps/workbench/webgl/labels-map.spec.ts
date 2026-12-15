@@ -71,6 +71,22 @@ test('switches the URL dictionary on the installed scene and restores it on relo
   });
   const named = await page.screenshot(crop);
   expect(await pixelDiff(page, old, named)).toBeGreaterThan(300);
+  for (const labels of ['0', '1']) {
+    await page.evaluate((labels) => {
+      const url = new URL(location.href);
+      url.searchParams.set('labels', labels);
+      history.pushState(null, '', url);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, labels);
+    await waitIdle(page);
+    expect(await frame(page)).toMatchObject({ origin: before.origin, unit: before.unit });
+    const delta = await pixelDiff(page, named, await page.screenshot(crop));
+    if (labels === '0') {
+      expect(delta).toBeGreaterThan(300);
+    } else {
+      expect(delta).toBe(0);
+    }
+  }
   await page.reload();
   await waitIdle(page);
   expect(await page.evaluate(() => window.appTrace.scene!.labels)).toEqual(updated.labels);

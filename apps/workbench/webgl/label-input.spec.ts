@@ -1078,3 +1078,44 @@ test('abandons prepared runs if the host revokes them during rasterization', asy
     matches: true,
   });
 });
+
+test('remeasures an unchanged CJK name after a reentrant priority change', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 80 }, 0);
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, resetTrace, step, trace } = window.runtimeLab;
+    const label = { kind: 'node', id: 'test-0', text: '東京', priority: 1 } as const;
+    const proto = CanvasRenderingContext2D.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'fillText')!;
+    const paint = descriptor.value as CanvasRenderingContext2D['fillText'];
+    const before = engine.getStats().frameId;
+    engine.setLabels([label]);
+    let aborted;
+    try {
+      proto.fillText = function (...args) {
+        paint.apply(this, args);
+        if (args[0] === label.text) {
+          proto.fillText = paint;
+          engine.setLabels([{ ...label, priority: 2 }]);
+        }
+      };
+      aborted = step().frameId;
+    } finally {
+      proto.fillText = paint;
+    }
+    resetTrace();
+    const { frameId, idle } = step();
+    return { before, aborted, frameId, idle, rows: trace.labelDraws.map((d) => d.instances) };
+  });
+  expect(proof).toMatchObject({
+    aborted: proof.before,
+    frameId: proof.before + 1,
+    idle: true,
+    rows: [4],
+  });
+});

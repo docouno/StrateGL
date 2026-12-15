@@ -8,7 +8,7 @@ export type ViewUniform =
 
 export type GroundUniform = ViewUniform | 'u_color';
 export type LabelUniform =
-  'u_css' | 'u_scale' | 'u_field' | 'u_msdf' | 'u_sdf' | 'u_runs' | 'u_ground';
+  'u_css' | 'u_scale' | 'u_field' | 'u_lightInk' | 'u_msdf' | 'u_sdf' | 'u_runs' | 'u_ground';
 export type VolumeUniform =
   | ViewUniform
   | 'u_mask'
@@ -617,7 +617,16 @@ void main() {
 export function createLabelShaders(): ShaderSource<LabelUniform> {
   return {
     name: 'labels',
-    uniforms: ['u_css', 'u_scale', 'u_field', 'u_msdf', 'u_sdf', 'u_runs', 'u_ground'],
+    uniforms: [
+      'u_css',
+      'u_scale',
+      'u_field',
+      'u_lightInk',
+      'u_msdf',
+      'u_sdf',
+      'u_runs',
+      'u_ground',
+    ],
     vertex:
       HEADER +
       `
@@ -651,6 +660,7 @@ uniform highp sampler2D u_sdf;
 uniform highp sampler2D u_runs;
 uniform vec2 u_scale;
 uniform vec3 u_field;
+uniform bool u_lightInk;
 uniform bool u_ground;
 in vec2 v_uv;
 in vec2 v_offset;
@@ -680,9 +690,8 @@ void main() {
     ? float(${LABEL_ATLAS_SIZE}) / float(${SDF_RANGE})
     : float(textureSize(u_msdf, 0).y) / float(${FONT_RANGE});
   vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * scale;
-  bool dark = dot(u_field, vec3(0.2126, 0.7152, 0.0722)) < 0.18;
-  vec3 ink = dark ? vec3(0.90) : vec3(0.009);
-  vec3 paper = mix(u_field, dark ? vec3(0.008) : vec3(1.0), 0.6);
+  vec3 ink = u_lightInk ? vec3(0.90) : vec3(0.009);
+  vec3 paper = mix(u_field, u_lightInk ? vec3(0.008) : vec3(1.0), 0.6);
   float aa = 1.0 / min(u_scale.x, u_scale.y);
 
   if (v_kind == 0.0 || v_kind == 3.0) {
@@ -691,7 +700,7 @@ void main() {
     // Linear blending optically thins dark ink on light paper. Keep both
     // the subpixel weight compensation and the CSS halo inside the field.
     float room = 0.5 - width * 0.5;
-    float weight = dark ? 0.0 : min(0.24 * width, room);
+    float weight = u_lightInk ? 0.0 : min(0.24 * width, room);
     sd += weight;
     float halo = u_ground ? min(1.15 * css, room - weight) : 0.0;
     float fill = clamp(0.5 + sd / width, 0.0, 1.0);
@@ -701,7 +710,7 @@ void main() {
     vec4 run = runAt(vec2(0.0));
     // Approximate 1 - (1 - coverage)^2.2 for dark ink on light paper.
     // Scale all four channels to preserve the premultiplied hue.
-    if (!dark) run *= 2.0 - run.a;
+    if (!u_lightInk) run *= 2.0 - run.a;
     if (u_ground) {
       // Two texels per CSS pixel. Dilate alpha behind the premultiplied color.
       float halo = max(runAt(vec2(-2.0, 0.0)).a, runAt(vec2(2.0, 0.0)).a);

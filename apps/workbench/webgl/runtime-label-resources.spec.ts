@@ -69,6 +69,46 @@ test('draws the embedded scripts without a 2D context or dynamic textures', asyn
   expect(proof.peak).toBeLessThanOrEqual(1024 ** 2);
 });
 
+test('keeps shaped ink and plaque in contrast across the luminance threshold', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await openScene(page);
+  const { above, below } = await page.evaluate(() => {
+    const { engine, pack, trace, resetTrace, step, pixel, area } = window.runtimeLab;
+    const base = pack();
+    // These fields straddle 0.18 in linear luminance but round to identical
+    // float32 uniforms. The theme names deliberately reverse the expected ink.
+    engine.setWorldPack({
+      ...base,
+      palettes: {
+        dark: { ...base.palettes.dark, field: [0.733, 0.337, 0.367, 1] },
+        light: { ...base.palettes.light, field: [0.732999997, 0.337, 0.367, 1] },
+      },
+    });
+    engine.setLabels([{ kind: 'node', id: 'test-1', text: '   Gate 12 محطة', priority: 1 }]);
+    function sample() {
+      resetTrace();
+      step();
+      const { rows } = trace.labelDraws[0]!;
+      const x = rows[11]!;
+      const y = rows[12]!;
+      const w = rows[13]!;
+      const h = rows[16]!;
+      // Sample paper within the leading spaces, then the interior ink extremes.
+      const paper = pixel(x + 7, y + h / 2)[1]!;
+      const green = area(x + 5, y + 4, w - 10, h - 8).filter((_, i) => i % 4 === 1);
+      return { kind: rows[32], paper, min: Math.min(...green), max: Math.max(...green) };
+    }
+    const above = sample();
+    engine.setTheme('light');
+    return { above, below: sample() };
+  });
+  expect([above.kind, below.kind]).toEqual([4, 4]);
+  expect(above.paper).toBeGreaterThan(180);
+  expect(above.min).toBeLessThan(100);
+  expect(below.paper).toBeLessThan(80);
+  expect(below.max).toBeGreaterThan(175);
+});
+
 test('uploads only changed label rows, retaining each pass across theme changes and clears', async ({
   page,
 }) => {

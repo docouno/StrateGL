@@ -1,5 +1,5 @@
 import type { RenderView } from '../render/backend.js';
-import { LABEL_STRIDE, type LabelBatches } from '../render/label-batch.js';
+import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-batch.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
@@ -60,7 +60,7 @@ interface Masks {
   readonly maskCount: number;
 }
 
-interface Accepted {
+interface Placement {
   owner: Owner;
   position: Position;
 }
@@ -91,6 +91,7 @@ export function prepareLabels(
   const grid = createGrid();
   const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
+    lightInk: false,
     msdf: false,
     sdf: undefined,
     runs: undefined,
@@ -101,14 +102,14 @@ export function prepareLabels(
   };
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
   const glyphs: Glyph[] = [];
-  let shown: Accepted[] = [];
+  let shown: Placement[] = [];
   for (const owner of binding.owners) {
     if (owner.shown) {
       shown.push({ owner, position: owner.shown });
     }
   }
   let shownCount = shown.length;
-  let pending: Accepted[] = [];
+  let pending: Placement[] = [];
   let count = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
@@ -260,6 +261,10 @@ export function prepareLabels(
       );
     }
     grid.add(box, count);
+    remember(owner, pos);
+  }
+
+  function remember(owner: Owner, pos: Position): void {
     const item = (pending[count] ??= { owner, position: pos });
     item.owner = owner;
     item.position = pos;
@@ -271,7 +276,8 @@ export function prepareLabels(
     prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic) {
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
-      dynamic?.begin(frame.palette?.field ?? frame.background);
+      batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
+      dynamic?.begin(batches.lightInk);
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       const minimum = view ? 3 : 1;
@@ -300,16 +306,23 @@ export function prepareLabels(
           }
           const rank = binding.visible[i]!;
           const owner = binding.owners[rank]!;
-          if (!owner.dynamic) {
-            owner.metrics ??= measureLabel(owner.label.text) ?? null;
-          } else if (dynamic && owner.metricRevision !== dynamic.revision) {
-            const { text, kind } = owner.label;
-            owner.metricRevision = dynamic.revision;
-            owner.metrics = drawable(text)
-              ? (dynamic.measure(text, kind === 'container' ? 18 : 16) ?? null)
-              : null;
+          let metrics: LabelMetrics | undefined;
+          const entry = owner.dynamic;
+          if (!entry) {
+            metrics = owner.metrics ??= measureLabel(owner.label.text);
+          } else if (dynamic) {
+            const revision = dynamic.revision;
+            if (entry.revision !== revision) {
+              const { text, kind } = owner.label;
+              // A canvas callback may rebind the same name. Only publish a
+              // new revision after its matching measurement is available.
+              entry.value = drawable(text)
+                ? dynamic.measure(text, kind === 'container' ? 18 : 16)
+                : undefined;
+              entry.revision = revision;
+            }
+            metrics = entry.value;
           }
-          const metrics = owner.metrics;
           if (!metrics || used + metrics.count > budget) {
             continue;
           }
@@ -321,7 +334,7 @@ export function prepareLabels(
               break;
             }
             const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
-            if (count && next > quota * (previous ? 1 : 0.98)) {
+            if (used && next > quota * (previous ? 1 : 0.98)) {
               if (!previous) {
                 return batches;
               }
@@ -335,6 +348,9 @@ export function prepareLabels(
               writeGlyphs(metrics, glyphs);
             } else {
               if (!dynamic?.reserve(metrics, glyphs)) {
+                if (previous) {
+                  remember(owner, previous);
+                }
                 break;
               }
               if (metrics.kind === 3) {

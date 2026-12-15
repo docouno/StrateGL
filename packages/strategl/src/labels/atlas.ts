@@ -5,6 +5,7 @@ import {
 } from '../render/label-batch.js';
 
 const SIDE = SIZE / CELL;
+type Key = number | string;
 
 export interface Stamp {
   readonly left: number;
@@ -15,7 +16,7 @@ export interface Stamp {
 }
 
 export interface Entry {
-  readonly key: string;
+  readonly key: Key;
   readonly variant: number;
   readonly slot: number;
   readonly cells: number;
@@ -31,7 +32,7 @@ export class Atlas implements LabelPage {
   readonly pixels: Uint8Array<ArrayBuffer>;
   readonly tiles: Entry[] = [];
   private readonly slots: (Entry | undefined)[];
-  private readonly index: Map<string, Entry>[] = [];
+  private readonly index: Map<Key, Entry>[] = [];
   private serial = 0;
   private clock = 0;
 
@@ -43,7 +44,7 @@ export class Atlas implements LabelPage {
     this.slots = new Array<Entry | undefined>(capacity);
   }
 
-  get(key: string, variant: number): Entry | undefined {
+  get(key: Key, variant: number): Entry | undefined {
     return this.index[variant]?.get(key);
   }
 
@@ -67,7 +68,7 @@ export class Atlas implements LabelPage {
 
   retain(labels: readonly { readonly text: string }[] | undefined): void {
     // Bound the temporary index by the atlas, even for a million owners.
-    const revoked = new Set<string>();
+    const revoked = new Set<Key>();
     for (const entry of this.slots) {
       if (entry) {
         revoked.add(entry.key);
@@ -97,6 +98,12 @@ export class Atlas implements LabelPage {
     return this.slots.length - this.tiles.length;
   }
 
+  // Only pinned entries can prevent admission. Defer the exact LRU search
+  // and all eviction until the whole strip has been rasterized successfully.
+  fitsRun(stamp: Stamp): boolean {
+    return this.find(Math.ceil((stamp.width + 2) / CELL), Infinity, undefined) >= 0;
+  }
+
   // Simulate least-recently-used eviction without touching the live page.
   // Stop as soon as the first leftmost contiguous span becomes available.
   private find(cells: number, before: number, replaced: Entry | undefined): number {
@@ -117,7 +124,7 @@ export class Atlas implements LabelPage {
   }
 
   private allocate(
-    key: string,
+    key: Key,
     variant: number,
     stamp: Stamp,
     cells: number,
@@ -168,7 +175,7 @@ export class Atlas implements LabelPage {
   }
 
   write(
-    key: string,
+    key: Key,
     variant: number,
     stamp: Stamp,
     revision: number,
