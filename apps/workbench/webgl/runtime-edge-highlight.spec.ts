@@ -74,6 +74,69 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
   return fixture;
 }
 
+for (const adaptive of [false, true]) {
+  test(
+    'prioritizes nested clears over pending names with adaptive=' + adaptive,
+    async ({ page }) => {
+      const fixture = await openEdges(page, 'plan', adaptive);
+      const runs = await fixture.evaluate(({ scene }, adaptive) => {
+        const { engine, step, trace, resetTrace } = window.runtimeLab;
+        const label = { kind: 'node', id: 'a', text: 'Sky', priority: 1 } as const;
+        function run(action: 'scene' | 'labels', named: boolean) {
+          engine.setLabels(named ? [label] : []);
+          engine.setEdgeHighlight('objects');
+          const before = step();
+          resetTrace();
+          let error = '';
+          try {
+            engine.setLabels([
+              {
+                ...label,
+                get text() {
+                  if (action === 'scene') {
+                    engine.setScene(scene, {
+                      routing: true,
+                      ...(adaptive && { lod: { maxInstances: 100 } }),
+                    });
+                  } else {
+                    engine.setLabels([]);
+                  }
+                  return 'STALE';
+                },
+              },
+            ]);
+          } catch (reason) {
+            error = (reason as Error).message;
+          }
+          const after = step();
+          return {
+            error,
+            rows: trace.labelDraws.reduce((sum, batch) => sum + batch.instances, 0),
+            edge: engine.highlightedEdgeId,
+            frames: after.frameId - before.frameId,
+            idle: after.idle,
+          };
+        }
+        return [run('scene', false), run('scene', true), run('labels', false), run('labels', true)];
+      }, adaptive);
+      const cleared = {
+        error: 'Scene changed during preparation',
+        rows: 0,
+        edge: null,
+        frames: 1,
+        idle: true,
+      };
+      expect(runs).toEqual([
+        cleared,
+        cleared,
+        { ...cleared, edge: 'objects', frames: 0 },
+        { ...cleared, edge: 'objects' },
+      ]);
+      await fixture.dispose();
+    },
+  );
+}
+
 test('clears routing across progressive installation and restores it only on opt-in', async ({
   page,
 }) => {

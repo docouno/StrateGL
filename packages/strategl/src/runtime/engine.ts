@@ -1636,6 +1636,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       'Scene changed during preparation',
     );
     if (!names.length && !current.labels) {
+      // A nested clear supersedes pending names even when no redraw is needed.
+      labelRevision++;
       return;
     }
     const next = bindLabels(current, names, current);
