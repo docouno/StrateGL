@@ -41,7 +41,14 @@ jobs:
 
   verify:
     needs: [quality, engine, workbench, benchmark]
-    if: always()
+    # Report failed or incomplete dependencies even during cancellation.
+    # After four successes, let GitHub cancel the running check.
+    if: >-
+      !cancelled() ||
+      needs.quality.result != 'success' ||
+      needs.engine.result != 'success' ||
+      needs.workbench.result != 'success' ||
+      needs.benchmark.result != 'success'
     runs-on: ubuntu-24.04
     steps:
       - name: Require all four results
