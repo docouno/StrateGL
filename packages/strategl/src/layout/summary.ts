@@ -1,4 +1,3 @@
-import { readValidBounds } from './validate-snapshot.js';
 import { check, typedArrayLength } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import type { PackedColumnsResult } from './pack.js';
@@ -294,30 +293,11 @@ export function buildSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
 ): SummaryModel {
-  const rawFragments = snapshot.fragments;
+  const { fragments } = snapshot;
   check(
     !snapshot.corridorIds.length && !typedArrayLength(snapshot.edgeSpans.startU),
     'Summary regions do not support corridors or routed edges',
   );
-  const fragments = Array.from({ length: rawFragments.length }, (_, i) => {
-    const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
-    const fragment = rawFragments[i]!;
-    readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
-    const { fragmentId, logicalContainerId, spatialHostId, role, u, v, spanU, spanV, ports } =
-      fragment;
-    return {
-      fragmentId,
-      logicalContainerId,
-      spatialHostId,
-      role,
-      u,
-      v,
-      spanU,
-      spanV,
-      ...(ports && { ports }),
-      bounds,
-    };
-  });
   const byId = new Map<string, Leaf>();
   const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
@@ -397,19 +377,7 @@ export function buildSummaries(
   }
 
   const { tree, grids } = drain(
-    assembleTree(
-      {
-        fragments,
-        containers: snapshot.containers,
-        nodes: snapshot.nodes,
-        landmarks: snapshot.landmarks,
-      },
-      direct,
-      leaves,
-      true,
-      defaultBetterPeak,
-      defaultBetterItem,
-    ),
+    assembleTree(snapshot, direct, leaves, true, defaultBetterPeak, defaultBetterItem),
   );
   const { regions, root, regionByFragment, regionByRank } = tree;
   return {

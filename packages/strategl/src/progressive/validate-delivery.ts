@@ -16,7 +16,7 @@ import {
   readObjectColumns,
   type ObjectColumns,
 } from '../layout/columns.js';
-import { boundary, groundAxisRange } from '../layout/grid.js';
+import { boundary, CHUNK_SIZE, groundAxisRange } from '../layout/grid.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { f64AddUp } from '../layout/round-bounds.js';
@@ -89,7 +89,6 @@ interface CheckedCellRuns extends RunBounds {
 }
 
 const UNSET = 0xffff_ffff;
-const CHUNK_SIZE = 16;
 const MAX_NEAR_OVERHANG = 0x8000_0000;
 
 function validateCellHeader(

@@ -2,7 +2,7 @@ import { finite } from '../finite.js';
 import type { Point } from './model.js';
 import { uint32 } from './validation.js';
 
-const SIZE = 16;
+export const CHUNK_SIZE = 16;
 
 export function local(world: number, origin: number): number {
   return finite(Math.fround(world - origin), 'chunk-local coordinate');
@@ -22,7 +22,7 @@ export function boundary(origin: number, index: number): number {
   if (!Number.isSafeInteger(index)) {
     throw new RangeError('Unsafe chunk index');
   }
-  return finite(origin + index * SIZE, 'chunk boundary');
+  return finite(origin + index * CHUNK_SIZE, 'chunk boundary');
 }
 
 function cellStart(origin: number, index: number): number {
@@ -40,7 +40,7 @@ export function checkOrigin(origin: Point): void {
 
 /** Subtraction can round across a boundary. The original world coordinate decides ownership. */
 export function cellAt(world: number, origin: number): number {
-  let index = Math.floor((finite(world, 'world coordinate') - origin) / SIZE);
+  let index = Math.floor((finite(world, 'world coordinate') - origin) / CHUNK_SIZE);
   for (;;) {
     const start = cellStart(origin, index);
     if (world < start) {

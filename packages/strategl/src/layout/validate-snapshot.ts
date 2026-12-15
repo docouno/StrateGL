@@ -23,6 +23,7 @@ import {
   axisRange,
   boundary,
   checkOrigin,
+  CHUNK_SIZE,
   groundAxisRange,
   local,
   type AxisRange,
@@ -1090,11 +1091,19 @@ export function validateSceneSnapshot(
     const corridors = corridorTables[i]!;
     const edges = edgeTables[i]!;
     const ground = groundTables[i]!;
-    if (
-      typedArrayLength(ground.fragmentIndex) ||
-      typedArrayLength(corridors.spanIndex) ||
-      typedArrayLength(edges.spanIndex)
-    ) {
+    const groundCount = typedArrayLength(ground.fragmentIndex);
+    if (buildRouting) {
+      // The root covers the entire packed grid, with one chunk per cell.
+      check(groundCount > 0, 'Invalid routing chunk address');
+      if (i > 0) {
+        const prevU = chunkCells[i * 2 - 2]!;
+        check(
+          cellU > prevU || (cellU === prevU && cellV > chunkCells[i * 2 - 1]!),
+          'Invalid routing chunk order',
+        );
+      }
+    }
+    if (groundCount || typedArrayLength(corridors.spanIndex) || typedArrayLength(edges.spanIndex)) {
       const cell = {
         u: cellU,
         v: cellV,
@@ -1232,6 +1241,11 @@ export function validateSceneSnapshot(
               const entity = cols.entityIndex[row]!;
               const localU = cols.u[row]!;
               const localV = cols.v[row]!;
+              // The lower corner owns the row, even when its footprint crosses a cell edge.
+              check(
+                localU >= 0 && localU < CHUNK_SIZE && localV >= 0 && localV < CHUNK_SIZE,
+                'Invalid routing object cell',
+              );
               const worldU = ou + localU;
               const worldV = ov + localV;
               check(

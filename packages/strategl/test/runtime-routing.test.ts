@@ -16,7 +16,6 @@ import {
 import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
-import { buildSummaries } from '../src/layout/summary.js';
 import {
   createDecorationBuilder,
   createGroundBuilder,
@@ -1758,8 +1757,13 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       },
     });
   }
-  expect(() => buildSummaries(fbSnap, () => 1)).not.toThrow();
+  const prepared = prepareScene(fbSnap, world, 'fragment-bounds', {
+    lod: { maxInstances: 100 },
+  });
   expect(fbCounts.every((c) => c === 1)).toBe(true);
+  for (const region of prepared.overview!.model.regions) {
+    expect(region.fragment).toBe(prepared.snapshot.fragments[region.fragmentIndex]);
+  }
 
   // 16. orderedPlanChunks overhang scan rejects detached column buffers with RangeError (never NaN/TypeError).
   const ohSnap = packScene(wideLayout);
@@ -2101,4 +2105,62 @@ it('requires a data property for chunk revisions without executing a late getter
     ).toThrow(/attributeRevision/);
   }
   expect(reads).toBe(0);
+});
+
+it('checks routing cell ownership even when world positions match', () => {
+  const snapshot = packScene(
+    layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'a', containerId: 'root' }],
+        landmarks: [{ id: 'b', containerId: 'root', kind: 'marker', footprint: [1, 1] }],
+        edges: [edge],
+      },
+      { minFreeSlots: 100 },
+    ),
+  );
+  const first = snapshot.chunks[0]!;
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    const prepare = (chunks: SceneSnapshot['chunks']) =>
+      prepareScene({ ...snapshot, chunks }, world, 'ownership', {
+        routing: true,
+        ...(lod && { lod }),
+      });
+    expect(prepare(snapshot.chunks).routing).toBeDefined();
+    for (const table of ['nodes', 'landmarks'] as const) {
+      for (const axis of ['u', 'v'] as const) {
+        const neighbor = snapshot.chunks[axis === 'u' ? 2 : 1]!;
+        const rows = structuredClone(first[table]);
+        rows[axis][0] = rows[axis][0]! - 16;
+        const moved = snapshot.chunks.map((chunk) => {
+          if (chunk === first) {
+            return { ...first, [table]: neighbor[table] };
+          }
+          if (chunk === neighbor) {
+            return {
+              ...neighbor,
+              [table]: rows,
+              bounds: { ...neighbor.bounds, minU: 0, minV: 0, maxHeightZ: 1 },
+            };
+          }
+          return chunk;
+        });
+        expect(() => prepare(moved)).toThrow(/routing object cell/);
+      }
+    }
+    const empty = snapshot.chunks.at(-1)!;
+    const ground = {
+      fragmentIndex: new Uint32Array(),
+      minU: new Float32Array(),
+      minV: new Float32Array(),
+      maxU: new Float32Array(),
+      maxV: new Float32Array(),
+    };
+    const separate = { ...first, cellU: -1, ground };
+    const rest = [
+      { ...first, nodes: empty.nodes, landmarks: empty.landmarks },
+      ...snapshot.chunks.slice(1),
+    ];
+    expect(() => prepare([separate, ...rest])).toThrow(/routing chunk address/);
+  }
 });
