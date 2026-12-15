@@ -70,9 +70,8 @@ export interface SpatialStructure {
 
 export interface ValidatedSnapshotStructure extends SpatialStructure {
   /** Stable geometry for an explicit installation. Numeric views still borrow their original buffers. */
-  readonly captured?: SceneSnapshot;
+  readonly captured?: CapturedSnapshot;
   readonly sourceChunks?: readonly Chunk[];
-  readonly sourceRecords?: readonly PackedNode[];
   readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -123,6 +122,10 @@ export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuf
     Number.isFinite(origin[1]) &&
     origin[2] === 0
   );
+}
+
+export function readChunkRevision(chunk: Chunk): number {
+  return readAttributeRevision(Object.getOwnPropertyDescriptor(chunk, 'attributeRevision')?.value);
 }
 
 export function readAttributeRevision(value: unknown): number {
@@ -526,23 +529,26 @@ function validateGround(
   }
 }
 
-// Keep live attributes without retaining the temporary validation maps.
-function captureEntity(
-  source: PackedNode,
-  id: string,
-  containerId: string,
-  ports: readonly Port[],
-  kind: string | undefined,
-): PackedNode {
-  return {
-    id,
-    containerId,
-    ports,
-    ...(kind !== undefined && { kind }),
-    get attributes() {
-      return source.attributes;
-    },
-  };
+// Keep only the attribute dictionary live. The shared getter keeps the checked
+// identity stable without a closure or a second source table per installation.
+const NO_PORTS: readonly Port[] = [];
+
+class CapturedNode implements PackedNode {
+  constructor(
+    readonly source: PackedNode,
+    readonly id: string,
+    readonly containerId: string,
+    readonly ports: readonly Port[],
+  ) {}
+
+  get attributes(): PackedNode['attributes'] {
+    return this.source.attributes;
+  }
+}
+
+export interface CapturedSnapshot extends SceneSnapshot {
+  readonly nodes: readonly CapturedNode[];
+  readonly landmarks: readonly (CapturedNode & PackedLandmark)[];
 }
 
 export function validateSceneSnapshot(
@@ -594,10 +600,9 @@ export function validateSceneSnapshot(
   }
   const containers: SceneSnapshot['containers'][number][] = [];
   const fragments: PackedFragment[] = [];
-  const nodes: PackedNode[] = [];
-  const landmarks: PackedLandmark[] = [];
+  const nodes: CapturedNode[] = [];
+  const landmarks: (CapturedNode & PackedLandmark)[] = [];
   const chunks: Chunk[] = [];
-  const sourceRecords: PackedNode[] = [];
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -885,33 +890,16 @@ export function validateSceneSnapshot(
     }
     const kind = landmark ? readId(raw.kind) : undefined;
     if (collectTargets) {
-      // Only attributes remain live for copy-on-write edits. Reuse plain portless
-      // records, which make up most of a large scene, when no accessor can drift.
-      const source = raw as unknown as PackedNode;
-      if (!targetsOnly) {
-        sourceRecords.push(source);
-      }
-      const stable =
-        ports.length === 0 &&
-        Object.getOwnPropertyDescriptor(raw, 'id')?.value === id &&
-        Object.getOwnPropertyDescriptor(raw, 'containerId')?.value === containerId &&
-        Object.getOwnPropertyDescriptor(raw, 'ports')?.value === ports &&
-        (!landmark || Object.getOwnPropertyDescriptor(raw, 'kind')?.value === kind);
-      if (stable) {
-        if (landmark) {
-          landmarks.push(source as PackedLandmark);
-        } else {
-          nodes.push(source);
-        }
+      const record = new CapturedNode(
+        raw as unknown as PackedNode,
+        id,
+        containers[containerSlot]!.id,
+        outPorts.get(outSlots.length - 1)?.ports ?? NO_PORTS,
+      );
+      if (kind !== undefined) {
+        landmarks.push(Object.assign(record, { kind }));
       } else {
-        const capturedPorts = outPorts.get(outSlots.length - 1)?.ports ?? [];
-        const owner = containers[containerSlot]!.id;
-        const record = captureEntity(source, id, owner, capturedPorts, kind);
-        if (kind !== undefined) {
-          landmarks.push(record as PackedLandmark);
-        } else {
-          nodes.push(record);
-        }
+        nodes.push(record);
       }
     }
   }
@@ -1008,7 +996,6 @@ export function validateSceneSnapshot(
   for (let i = 0; i < chunkCount; i++) {
     const {
       geometryRevision: chunkRev,
-      attributeRevision,
       cellU,
       cellV,
       origin,
@@ -1023,7 +1010,7 @@ export function validateSceneSnapshot(
       chunkRev === geometryRevision && hasValidOrigin(origin),
       'Invalid or detached snapshot chunk origin',
     );
-    readAttributeRevision(attributeRevision);
+    const attributeRevision = readChunkRevision(chunkList[i]! as unknown as Chunk);
     check(
       Number.isSafeInteger(cellU) && Number.isSafeInteger(cellV),
       'Invalid snapshot chunk cell',
@@ -1201,7 +1188,7 @@ export function validateSceneSnapshot(
           fragmentMaxChunk: targets.fragmentMaxChunk,
         }
       : undefined;
-  const captured: SceneSnapshot | undefined = collectTargets
+  const captured: CapturedSnapshot | undefined = collectTargets
     ? {
         schemaVersion,
         geometryRevision,
@@ -1318,7 +1305,6 @@ export function validateSceneSnapshot(
     checkedBuffers,
     ...(captured && {
       sourceChunks: chunkList as unknown as Chunk[],
-      sourceRecords,
       captured,
     }),
     ...(targetData ? { targets: targetData } : {}),

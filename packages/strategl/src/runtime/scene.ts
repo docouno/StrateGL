@@ -7,10 +7,15 @@ import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { PyramidPart } from '../layout/pyramid.js';
-import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndexFromStructure, type SpatialIndex } from '../layout/spatial-index.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
-import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
+import {
+  readChunkRevision,
+  validateSceneSnapshot,
+  type CapturedSnapshot,
+  type ValidatedTargetData,
+} from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
@@ -146,10 +151,9 @@ export interface PyramidBinding extends Resources {
 }
 
 interface ExplicitGeometry {
-  readonly snapshot: SceneSnapshot;
+  readonly snapshot: CapturedSnapshot;
   readonly source: SceneSnapshot;
   readonly sourceChunks: readonly Chunk[];
-  readonly sourceRecords: readonly PackedNode[];
   readonly targets: ValidatedTargetData;
   readonly routing: RouteIndex | undefined;
   readonly index: SpatialIndex;
@@ -445,7 +449,7 @@ export function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
   const { snapshot, sourceChunks, targets } = binding;
   for (let i = 0; i < sourceChunks.length; i++) {
     check(
-      sourceChunks[i]!.attributeRevision === snapshot.chunks[i]!.attributeRevision,
+      readChunkRevision(sourceChunks[i]!) === snapshot.chunks[i]!.attributeRevision,
       'Scene changed during preparation',
     );
   }
@@ -513,7 +517,6 @@ export function prepareExplicit(
       accents,
       index: drain(buildSpatialIndexFromStructure(validated)),
       sourceChunks: validated.sourceChunks!,
-      sourceRecords: validated.sourceRecords!,
     },
     world,
     namespace,
@@ -525,17 +528,7 @@ export function prepareExplicit(
 
 // A pack change replaces recipes and pages without reopening host geometry.
 export function preparePages(
-  {
-    source,
-    snapshot,
-    targets,
-    routing,
-    bounds,
-    accents,
-    index,
-    sourceChunks,
-    sourceRecords,
-  }: ExplicitGeometry,
+  { source, snapshot, targets, routing, bounds, accents, index, sourceChunks }: ExplicitGeometry,
   world: CompiledWorldPack,
   namespace: string,
   budget: number | undefined,
@@ -550,7 +543,7 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, { targets, sourceChunks, sourceRecords });
+  const handle = createSnapshotEditor(source, { targets, sourceChunks, captured: snapshot });
   const objectsById = new Map<string, ObjectEntry>();
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
@@ -665,7 +658,6 @@ export function preparePages(
     source,
     snapshot,
     sourceChunks,
-    sourceRecords,
     targets,
     routing,
     world,

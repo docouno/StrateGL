@@ -120,17 +120,20 @@ export function isPresented(view: TargetIndex['view'], id: string): boolean {
   return view === undefined || (view !== null && view.visible(id));
 }
 
-const controllerIndices = /* @__PURE__ */ new WeakMap<BaseController, () => TargetIndex>();
+const controllerIndices = /* @__PURE__ */ new WeakMap<
+  BaseController['getTarget'],
+  () => TargetIndex
+>();
 
 export function registerControllerIndex(
   controller: BaseController,
   readIndex: () => TargetIndex,
 ): void {
-  controllerIndices.set(controller, readIndex);
+  controllerIndices.set(controller.getTarget, readIndex);
 }
 
 export function getControllerTargetIndex(controller: BaseController): TargetIndex | null {
-  return controllerIndices.get(controller)?.() ?? null;
+  return controllerIndices.get(controller.getTarget)?.() ?? null;
 }
 
 export interface HighlightState {

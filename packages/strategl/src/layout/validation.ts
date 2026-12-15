@@ -162,18 +162,7 @@ export function* validatePortSteps(
       seen!.add(id);
     }
     const { side, u: pu, v: pv, z: pz } = port;
-    const onFace =
-      (side === 'uMin' && pu === 0) ||
-      (side === 'uMax' && pu === u) ||
-      (side === 'vMin' && pv === 0) ||
-      (side === 'vMax' && pv === v);
-    if (
-      !onFace ||
-      !Number.isFinite(pu) ||
-      !Number.isFinite(pv) ||
-      !Number.isFinite(pz) ||
-      !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
-    ) {
+    if (!onPortFace(side, pu, pv, pz, u, v)) {
       throw new RangeError(`Invalid coordinates or side of port ${owner}/${id}`);
     }
     if (
@@ -218,6 +207,33 @@ export function* portNameSteps(
   return byId;
 }
 
+function onPortFace(
+  side: Port['side'],
+  pu: number,
+  pv: number,
+  pz: number,
+  u: number,
+  v: number,
+): boolean {
+  return (
+    Number.isFinite(u) &&
+    Number.isFinite(v) &&
+    Number.isFinite(pu) &&
+    Number.isFinite(pv) &&
+    Number.isFinite(pz) &&
+    pu >= 0 &&
+    pu <= u &&
+    pv >= 0 &&
+    pv <= v &&
+    pz >= 0 &&
+    fitsVolumeExtent(pz) &&
+    ((side === 'uMin' && pu === 0) ||
+      (side === 'uMax' && pu === u) ||
+      (side === 'vMin' && pv === 0) ||
+      (side === 'vMax' && pv === v))
+  );
+}
+
 export function checkPort(
   p: Port,
   u: number,
@@ -228,18 +244,7 @@ export function checkPort(
 ): Port {
   const id = knownId ?? p.id;
   const { side, u: pu, v: pv, z: pz } = p;
-  const onFace =
-    (side === 'uMin' && pu === 0) ||
-    (side === 'uMax' && pu === u) ||
-    (side === 'vMin' && pv === 0) ||
-    (side === 'vMax' && pv === v);
-  if (
-    !onFace ||
-    !Number.isFinite(pu) ||
-    !Number.isFinite(pv) ||
-    !Number.isFinite(pz) ||
-    !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
-  ) {
+  if (!onPortFace(side, pu, pv, pz, u, v)) {
     throw new RangeError(`Invalid coordinates or side of port ${owner}/${id}`);
   }
   if (height !== undefined && pz > height) {
@@ -407,6 +412,9 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   }
   forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
+    if (parentId !== null) {
+      checkId(parentId, 'container.parentId');
+    }
     unique(parents, id, parentId, 'container.id');
     containers.push({ id, parentId });
   });
@@ -426,6 +434,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       throw new RangeError(`Invalid primary fragment or host: ${fragmentId}`);
     }
     unique(primary, logicalContainerId, index, 'primary of container');
+    finite(spanU, 'ground width');
+    finite(spanV, 'ground depth');
     const source = f.ports;
     const rows = source === undefined ? [] : drain(readPortSteps(source, logicalContainerId));
     addOwner(

@@ -891,68 +891,119 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
   });
 });
 
-test('keeps the latest edge command when an upload triggers another command', async ({ page }) => {
-  for (const action of ['blocked', 'leaves', 'clear', 'dispose', 'repeat'] as const) {
-    const fixture = await openEdges(page);
-    const result = await fixture.evaluate(({ sample }, action) => {
-      const { engine, gl, trace } = window.runtimeLab;
-      const live = () => trace.createdBuffers - trace.deletedBuffers;
-      const before = live();
-      const upload = gl.bufferData.bind(gl);
-      let fired = false;
-      let changes = 0;
-      let rejected = false;
-      Object.defineProperty(gl, 'bufferData', {
-        value: new Proxy(upload, {
-          apply(target, receiver, args) {
-            Reflect.apply(target, receiver, args);
-            if (action === 'repeat' && ++changes < 100) {
-              fired = true;
-              engine.setEdgeHighlight(
-                engine.highlightedEdgeId === 'objects' ? 'leaves' : 'objects',
-              );
-            } else if (!fired) {
-              fired = true;
-              if (action === 'dispose') {
-                engine.dispose();
-              } else {
-                engine.setEdgeHighlight(action === 'clear' ? null : action);
-              }
-            }
-          },
-        }),
-      });
-      try {
+test('coalesces requests and applies commands issued during upload or drawing on the next frame', async ({
+  page,
+}) => {
+  for (const [method, action, adaptive] of [
+    ['bufferData', 'blocked', true],
+    ['bufferData', 'leaves', true],
+    ['bufferData', 'clear', true],
+    ['bufferData', 'dispose', true],
+    ['getError', 'leaves', false],
+    ['getError', 'leaves', true],
+    ['clear', 'leaves', false],
+    ['clear', 'leaves', true],
+  ] as const) {
+    const fixture = await openEdges(page, 'plan', adaptive);
+    const result = await fixture.evaluate(
+      ({ sample }, { method, action }) => {
+        const { engine, gl, trace, step } = window.runtimeLab;
+        const live = () => trace.createdBuffers - trace.deletedBuffers;
+        const before = live();
+        const writes = trace.writes.length;
+        engine.setEdgeHighlight('leaves');
         engine.setEdgeHighlight('objects');
-      } catch (error) {
-        if (action !== 'repeat' || !(error instanceof RangeError)) {
-          throw error;
+        const immediateWrites = trace.writes.length - writes;
+        const original = gl[method].bind(gl);
+        let fired = false;
+        Object.defineProperty(gl, method, {
+          configurable: true,
+          value: new Proxy(original, {
+            apply(target, receiver, args): unknown {
+              const result: unknown = Reflect.apply(target, receiver, args);
+              if (!fired) {
+                fired = true;
+                if (action === 'dispose') {
+                  engine.dispose();
+                } else {
+                  engine.setEdgeHighlight(action === 'clear' ? null : action);
+                }
+              }
+              return result;
+            },
+          }),
+        });
+        const initial = engine.getStats().frameId;
+        step(0);
+        Object.defineProperty(gl, method, { value: original });
+        const stale = engine.getStats().frameId !== initial;
+        const id = engine.highlightedEdgeId;
+        const frame = action === 'dispose' ? null : sample();
+        if (action !== 'dispose') {
+          engine.setEdgeHighlight(null);
+          sample();
         }
-        rejected = true;
-      } finally {
-        Object.defineProperty(gl, 'bufferData', { value: upload });
-      }
-      const id = engine.highlightedEdgeId;
-      const frame = action === 'dispose' ? null : sample().edgeHighlight;
-      if (action !== 'dispose') {
-        engine.setEdgeHighlight(null);
-      }
-      const delta = live() - before;
-      engine.dispose();
-      return { fired, rejected, id, frame, delta, remaining: live() };
-    }, action);
+        const delta = live() - before;
+        engine.dispose();
+        return { immediateWrites, fired, stale, id, frame, delta, remaining: live() };
+      },
+      { method, action },
+    );
     const id = action === 'blocked' || action === 'leaves' ? action : null;
     expect(result).toMatchObject({
+      immediateWrites: 0,
       fired: true,
-      rejected: action === 'repeat',
+      stale: false,
       id,
-      frame: id && { edgeId: id, status: id === 'blocked' ? 'blocked' : 'shown' },
       remaining: 0,
     });
     if (action !== 'dispose') {
+      expect(result.frame).toMatchObject({
+        state: 'ready',
+        idle: true,
+        edgeHighlight: id && { edgeId: id, status: id === 'blocked' ? 'blocked' : 'shown' },
+        ...(id === 'leaves' && { center: accent }),
+      });
       expect(result.delta).toBe(0);
     }
   }
+});
+
+test('accepts a new selection while retained pages are being restored', async ({ page }) => {
+  const fixture = await openEdges(page);
+  const initial = await fixture.evaluate(async ({ sample }) => {
+    const { engine, gl, canvas } = window.runtimeLab;
+    engine.setEdgeHighlight('objects');
+    const shown = sample();
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((done) =>
+      canvas.addEventListener('webglcontextlost', done, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    await window.runtimeLab.ticks(2);
+    const upload = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      value: new Proxy(upload, {
+        apply(target, receiver, args) {
+          Object.defineProperty(gl, 'bufferData', { value: upload });
+          Reflect.apply(target, receiver, args);
+          engine.setEdgeHighlight('leaves');
+        },
+      }),
+    });
+    ext.restoreContext();
+    return shown;
+  });
+  await startFrames(page, initial.frameId);
+  const restored = await fixture.evaluate(({ sample }) => sample());
+  expect(restored).toMatchObject({
+    state: 'ready',
+    edgeHighlight: { edgeId: 'leaves', status: 'shown' },
+    center: accent,
+    actual: initial.actual - 4,
+    idle: true,
+  });
 });
 
 test('reuses scene buffers across requests and frees the active route on disposal', async ({

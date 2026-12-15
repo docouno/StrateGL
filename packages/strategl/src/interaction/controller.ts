@@ -158,7 +158,7 @@ export interface BaseController {
   readonly hoverControlled: boolean;
   /** Monotonic revision of this controller's highlights. */
   readonly highlightRevision: number;
-  getTarget(id: string): InteractionTarget | null;
+  getTarget(this: void, id: string): InteractionTarget | null;
   getHighlights(this: void): readonly HighlightTarget[];
   select(id: string, mode?: SelectionMode, source?: InteractionSource): void;
   clearSelection(source?: InteractionSource): void;
@@ -178,7 +178,7 @@ export interface InteractionController {
   readonly hoverControlled: boolean;
   /** Monotonic revision of this controller's highlights. */
   readonly highlightRevision: number;
-  getTarget(id: string): Extract<InteractionTarget, { storage: 'snapshot' }> | null;
+  getTarget(this: void, id: string): Extract<InteractionTarget, { storage: 'snapshot' }> | null;
   getHighlights(this: void): readonly Extract<HighlightTarget, { storage: 'snapshot' }>[];
   applyHoverHit(hit: SnapshotPickResult, source?: InteractionSource): void;
   applyClickHit(hit: SnapshotPickResult, mode?: SelectionMode, source?: InteractionSource): void;

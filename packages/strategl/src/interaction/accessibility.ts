@@ -703,18 +703,12 @@ export function attachRuntimeAccessibility(
     }
   }
 
-  // The built-in controller keeps the array identity until selection changes.
-  // External controllers may return a copy on every read.
-  function sameSelection(a: readonly string[], b: readonly string[]): boolean {
-    return index === null ? sameArray(a, b) : a === b;
-  }
-
   // Host callbacks can synchronously replace the scene or change the interaction.
   function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
     return (
       ownsView(index, snapshot, targets) &&
       controller.focusedId === focus &&
-      sameSelection(controller.selection, selected)
+      sameArray(controller.selection, selected)
     );
   }
 
@@ -726,7 +720,7 @@ export function attachRuntimeAccessibility(
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = !sameSelection(nextSelection, selection);
+    const selectionChanged = !sameArray(nextSelection, selection);
     const sceneChanged = nextSnapshot !== snapshot || nextIndex !== index;
     const viewChanged = nextTargets !== targets;
     if (

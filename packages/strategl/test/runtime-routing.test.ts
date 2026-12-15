@@ -1939,10 +1939,17 @@ it('checks structural layouts, input IDs and accent iterators consistently', () 
   const view = Object.freeze(new LayoutView());
   expect(createEdgeRouter(view).route('a-b').status).toBe('routed');
   expect(packScene(view).leaves).toEqual(layout.leaves);
-  for (const field of ['node', 'entityId', 'fragmentId']) {
+  for (const field of ['node', 'entityId', 'fragmentId', 'parentId', 'spanU', 'spanV']) {
     const candidate = structuredClone(layout);
     const invalid = { toString: 'x' };
-    if (field === 'node') {
+    if (field === 'parentId') {
+      Object.assign(candidate.scene.containers[0]!, { parentId: invalid });
+    } else if (field === 'spanU' || field === 'spanV') {
+      Object.assign(candidate.scene.fragments[0]!, {
+        [field]: Symbol(),
+        ports: scene.nodes[0]!.ports,
+      });
+    } else if (field === 'node') {
       Object.assign(candidate.scene.nodes[0]!, { id: invalid });
     } else {
       Object.assign(candidate.scene.placements[0]!, { [field]: invalid });
@@ -2039,4 +2046,59 @@ it('rejects a candidate edited after resolving its first object', () => {
     expect(reads).toBeGreaterThanOrEqual(2);
     expect(snapshot.chunks[0]!.attributeRevision).toBe(1);
   }
+});
+
+it('checks route IDs and coordinates before formatting or adding port offsets', () => {
+  const routed = createEdgeRouter(layout).route('a-b');
+  if (routed.status !== 'routed') {
+    throw new Error('Expected a routed edge');
+  }
+  const placed = { ...scene, routes: [routed.route] };
+  expect(() => packScene(placed)).not.toThrow();
+  for (const field of ['edgeId', 'u', 'v', 'port']) {
+    const candidate = structuredClone(placed);
+    if (field === 'edgeId') {
+      Object.assign(candidate.routes[0]!, { edgeId: { toString: 'x' } });
+    } else if (field === 'port') {
+      Object.assign(candidate.nodes[0]!.ports![0]!, { u: 1n });
+    } else {
+      Object.assign(
+        candidate.placements.find((p) => p.entityId === 'a')!,
+        { [field]: Symbol() },
+      );
+    }
+    expect(() => packScene(candidate)).toThrow(RangeError);
+  }
+});
+
+it('requires a data property for chunk revisions without executing a late getter', () => {
+  const snapshot = packScene(
+    layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'n0', containerId: 'root' }],
+        edges: [],
+        landmarks: [],
+      },
+      { minFreeSlots: 80 },
+    ),
+  );
+  expect(snapshot.chunks.length).toBeGreaterThan(1);
+  const editor = openSnapshot(snapshot);
+  let reads = 0;
+  Object.defineProperty(snapshot.chunks.at(-1)!, 'attributeRevision', {
+    get() {
+      if (++reads === 2) {
+        editor.patchAttribute('n0', 'metric', 1);
+      }
+      return 0;
+    },
+  });
+  expect(() => openSnapshot(snapshot)).toThrow(/attributeRevision/);
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    expect(() =>
+      prepareScene(snapshot, world, 'revision', { routing: true, ...(lod && { lod }) }),
+    ).toThrow(/attributeRevision/);
+  }
+  expect(reads).toBe(0);
 });

@@ -142,38 +142,63 @@ test('uses the installed coordinates and row identities for keyboard traversal a
   page,
 }) => {
   await mount(page);
-  await page.locator('#graph').focus();
-  for (const field of ['u', 'entityIndex'] as const) {
-    await page.evaluate(async (field) => {
-      const { packScene, layoutGraph } = await import('strategl/layout');
-      const snapshot = packScene(
-        layoutGraph(
-          {
-            containers: [{ id: 'root', parentId: null }],
-            nodes: [
-              { id: 'a', containerId: 'root' },
-              { id: 'b', containerId: 'root' },
-            ],
-            landmarks: [],
-            edges: [],
-          },
-          { minFreeSlots: 0, reserveRatio: 0 },
-        ),
-      );
-      const table = snapshot.chunks[0]!.nodes;
-      const column = table[field];
-      const swapped = column.slice().reverse();
-      let installed = false;
-      Object.defineProperty(table, field, { get: () => (installed ? swapped : column) });
-      window.focusFixture.controller.setScene(snapshot);
-      installed = true;
-    }, field);
-    await dispatchKey(page, 'Home');
-    await dispatchKey(page, ']');
-    expect(await current(page)).toMatchObject({ focus: 'a', label: 'Node a, in root' });
-    await dispatchKey(page, 'Enter');
-    expect(await page.evaluate(() => window.focusFixture.controller.selection)).toEqual(['a']);
-    await page.evaluate(() => window.focusFixture.controller.clearSelection());
+  for (const delegate of [false, true]) {
+    if (delegate) {
+      await page.evaluate(async () => {
+        const { attachAccessibility } = await import('strategl');
+        const fixture = window.focusFixture;
+        fixture.handle.dispose();
+        fixture.handle = attachAccessibility(document.getElementById('graph')!, {
+          controller: new Proxy(fixture.controller, {}),
+          camera: fixture.camera,
+        });
+      });
+    }
+    await page.locator('#graph').focus();
+    for (const field of ['u', 'entityIndex', 'id'] as const) {
+      await page.evaluate(async (field) => {
+        const { packScene, layoutGraph } = await import('strategl/layout');
+        const snapshot = packScene(
+          layoutGraph(
+            {
+              containers: [{ id: 'root', parentId: null }],
+              nodes: [
+                { id: 'a', containerId: 'root' },
+                { id: 'b', containerId: 'root' },
+              ],
+              landmarks: [],
+              edges: [],
+            },
+            { minFreeSlots: 0, reserveRatio: 0 },
+          ),
+        );
+        let installed = false;
+        if (field === 'id') {
+          const first = snapshot.nodes[0]!;
+          Object.defineProperty(snapshot.nodes, 0, {
+            value: new Proxy(first, {
+              get(record, key): unknown {
+                return installed && key === 'id' ? 'b' : Reflect.get(record, key);
+              },
+            }),
+          });
+        } else {
+          const table = snapshot.chunks[0]!.nodes;
+          const column = table[field];
+          const swapped = column.slice().reverse();
+          Object.defineProperty(table, field, { get: () => (installed ? swapped : column) });
+        }
+        window.focusFixture.controller.setScene(snapshot);
+        installed = true;
+      }, field);
+      expect(await dispatchKey(page, 'Home')).toBe(true);
+      expect((await current(page)).focus).toBe('root');
+      expect(await dispatchKey(page, ']')).toBe(true);
+      expect(await current(page)).toMatchObject({ focus: 'a', label: 'Node a, in root' });
+      expect(await dispatchKey(page, 'Enter')).toBe(true);
+      expect((await current(page)).selection, `${field}, delegated=${delegate}`).toEqual(['a']);
+      await page.evaluate(() => window.focusFixture.controller.clearSelection());
+    }
   }
 });
 

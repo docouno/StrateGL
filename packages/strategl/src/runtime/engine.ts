@@ -456,7 +456,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedEdge | undefined;
-  let uploadingEdge = false;
+  let residentEdge: RequestedEdge | undefined;
   let patchGeneration = 0;
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const sample: Mutable<FrameStats> = {
@@ -1120,7 +1120,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
       }
+      // Reconcile requests once, outside drawing and context restoration.
+      // Commands during upload invalidate this frame and win on the next one.
       const edge = requested;
+      if (edge !== residentEdge) {
+        renderer.batchSceneChunks(() => {
+          const previous = residentEdge;
+          residentEdge = undefined;
+          previous?.release(renderer);
+          if (edge && requested === edge) {
+            edge.install(renderer);
+            if (requested === edge) {
+              residentEdge = edge;
+            } else {
+              edge.release(renderer);
+            }
+          }
+        }, true);
+        if (!frameReady() || !frameViewIntact()) {
+          continuous = false;
+          if (frameReady()) {
+            invalidate();
+          }
+          return;
+        }
+      }
       let edgeStatus: EdgeHighlight['status'] | undefined;
       let expected: number | undefined;
       if (candidate) {
@@ -1447,7 +1471,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (previous?.kind === 'explicit') {
       borrowed.delete(previous.source);
     }
-    const edge = requested;
+    const edge = residentEdge;
+    residentEdge = undefined;
     requested = undefined;
     return { previous, overlay, pending, pose, edge };
   }
@@ -1628,7 +1653,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         highlights = targets ? undefined : nextHighlights;
         if (!changingPack) {
-          const edge = requested;
+          const edge = residentEdge;
+          residentEdge = undefined;
           requested = undefined;
           edge?.release(renderer);
         }
@@ -2198,7 +2224,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return requested?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
-      const renderer = alive();
+      alive();
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
       if ((requested?.edgeId ?? null) === edgeId) {
         return;
@@ -2213,40 +2239,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           scene.lod?.budget ?? Infinity,
         );
       }
-      mutate(() => {
-        if (preparing) {
-          framePatched = true;
-        }
-        const previous = requested;
-        requested = next;
-        // A nested command changes intent immediately. Finish the current GL
-        // upload before touching its buffers or installing the new request.
-        if (uploadingEdge) {
-          return;
-        }
-        uploadingEdge = true;
-        try {
-          renderer.batchSceneChunks(() => {
-            previous?.release(renderer);
-            for (let attempt = 0; requested && !disposed; attempt++) {
-              if (attempt === 8) {
-                requested = undefined;
-                invalidate();
-                throw new RangeError('Edge selection did not stabilize during upload');
-              }
-              const installing = requested;
-              installing.install(renderer);
-              if (requested === installing || disposed) {
-                break;
-              }
-              installing.release(renderer);
-            }
-          });
-        } finally {
-          uploadingEdge = false;
-        }
-        invalidate();
-      });
+      requested = next;
+      if (preparing) {
+        framePatched = true;
+      }
+      invalidate();
     },
     setGraph(source, graphOptions) {
       return graphHost.install(source, graphOptions);

@@ -20,6 +20,8 @@ import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
 import {
   hasValidOrigin,
   readAttributeRevision,
+  readChunkRevision,
+  type CapturedSnapshot,
   type ValidatedTargetData,
 } from './validate-snapshot.js';
 
@@ -78,7 +80,7 @@ interface EditRow extends RowAddress {
 interface EditSource {
   readonly targets: ValidatedTargetData;
   readonly sourceChunks: readonly Chunk[];
-  readonly sourceRecords: readonly PackedNode[];
+  readonly captured: CapturedSnapshot;
 }
 
 function buildSnapshotAddresses(
@@ -90,7 +92,7 @@ function buildSnapshotAddresses(
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
-    readAttributeRevision(chunk.attributeRevision);
+    readChunkRevision(chunk);
     const origin = chunk.origin;
     if (!isTypedArray(origin, 'Float64Array')) {
       throw new RangeError('Invalid snapshot origin');
@@ -150,13 +152,15 @@ function addressLookup(
         return undefined;
       }
       const rank = slot - containerCount;
+      const kind = rank < nodeCount ? 'nodes' : 'landmarks';
+      const entityIndex = rank < nodeCount ? rank : rank - nodeCount;
       return {
         chunk: entityChunks[rank]!,
-        kind: rank < nodeCount ? 'nodes' : 'landmarks',
+        kind,
         row: entityRows[rank]!,
-        entityIndex: rank < nodeCount ? rank : rank - nodeCount,
+        entityIndex,
         owner: source.sourceChunks[entityChunks[rank]!]!,
-        record: source.sourceRecords[rank]!,
+        record: source.captured[kind][entityIndex]!.source,
       };
     };
   }

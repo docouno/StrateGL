@@ -431,7 +431,15 @@ export function packScene(
     }
     const port = index.ports.get(entityId)?.get(portId);
     const base = index.placements.get(entityId) ?? fragments[index.primary.get(entityId)!]!;
-    if (!port || u !== base.u + port.u || v !== base.v + port.v) {
+    if (
+      !port ||
+      !Number.isFinite(base.u) ||
+      !Number.isFinite(base.v) ||
+      !Number.isFinite(port.u) ||
+      !Number.isFinite(port.v) ||
+      u !== base.u + port.u ||
+      v !== base.v + port.v
+    ) {
       throw new RangeError(`Route ${id} misses port ${entityId}/${portId}`);
     }
   }
@@ -451,6 +459,7 @@ export function packScene(
       paths.push({ kind: 'corridors', pathIndex, segments });
     });
     forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
+      checkId(edgeId, 'route.edgeId');
       const pathIndex = index.edgeIndices.get(edgeId);
       if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
         throw new RangeError(`Invalid route: ${edgeId}`);
