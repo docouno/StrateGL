@@ -47,7 +47,7 @@ export function coverageTree(store, limits, requests) {
       partId: ref.partId,
       bounds,
       ground: kind === 'primary' ? box(fragment) : null,
-      peak: peak && box(peak),
+      peak: peak && { id: peak.id, box: box(peak) },
       runs,
       children: part?.childCount ? part.children.map(visit) : null,
       objects: part && !part.childCount ? part.objects.map(box) : null,
@@ -120,13 +120,14 @@ export function residentPages(root, mode, target, geometry) {
       return 1;
     };
   }
-  function visit(region, packet) {
-    const add = index(packet);
+  function visit(region, parent) {
+    const add = index(parent ?? region);
     if (region.ground) {
       add('ground', ...region.ground);
     }
-    if (region.peak) {
-      add('peak', ...region.peak);
+    // Consecutive summaries promoting the same object draw one retained page.
+    if (region.peak && region.peak.id !== parent?.peak?.id) {
+      add('peak', ...region.peak.box);
     }
     blocks(region, flat, add);
     if (region.objects) {
@@ -139,7 +140,7 @@ export function residentPages(root, mode, target, geometry) {
       visit(child, region);
     }
   }
-  visit(root, root);
+  visit(root);
 
   // Levels can share individual supports or even entire pages. In both
   // cases the number of live buffers cannot exceed the delivered owners.
@@ -277,7 +278,7 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
     if (field < 0) {
       return field;
     }
-    let summary = region.peak ? requireBox('peak', ...region.peak) : 0;
+    let summary = region.peak ? requireBox('peak', ...region.peak.box) : 0;
     if (summary >= 0) {
       summary += blocks(region, flat, requireBox);
     }

@@ -37,8 +37,8 @@ test('requires a completed client read for every expansion in this installation'
     bounds: { minU: 0, minV: 0, minZ: 0, maxU: 5, maxV: 5, maxHeightZ: 1 },
     runs: [[partId, 0, 1, 1, 1, 2, 1, -1]],
   });
-  const peak = [2, 0, 1, 1, 1];
-  const terminal = { ...region(2), runs: [], peak, objects: [peak] };
+  const peak = { id: 'a', box: [2, 0, 1, 1, 1] };
+  const terminal = { ...region(2), runs: [], peak, objects: [peak.box] };
   const root = { ...region(0), children: [{ ...region(1), children: [terminal] }] };
   function draw(throughRead, kind, installation = 1) {
     const frame = {
@@ -69,8 +69,8 @@ test('requires a completed client read for every expansion in this installation'
 
 test('tracks a terminal across a reversal until its buffer is released', () => {
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 5, maxV: 5, maxHeightZ: 1 };
-  const peak = [2, 0, 1, 1, 1];
-  const terminal = { partId: 1, bounds, runs: [], peak, objects: [peak] };
+  const peak = { id: 'a', box: [2, 0, 1, 1, 1] };
+  const terminal = { partId: 1, bounds, runs: [], peak, objects: [peak.box] };
   const root = { partId: 0, bounds, runs: [], children: [terminal] };
   const geometry = new Map();
   const owner = residentPages(root, 'plan', null, geometry);
@@ -104,7 +104,7 @@ test('tracks ground, peak and block buffers outside the selected path until rele
     partId: 2,
     bounds,
     ground: [0, 0, 5, 5, 0],
-    peak: [2, 0, 1, 1, 1],
+    peak: { id: 'a', box: [2, 0, 1, 1, 1] },
     runs: [[1, 0, 1, 1, 1, 2, 2, -1]],
   };
   const group = { partId: 1, bounds, runs: [], children: [leaf] };
@@ -139,7 +139,41 @@ test('tracks ground, peak and block buffers outside the selected path until rele
   draw(5, 7, 8);
 });
 
-test('allows one live page per delivered level with all matching supports', () => {
+test('counts one page for each chain of inherited peak IDs', () => {
+  const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 5, maxV: 5, maxHeightZ: 1 };
+  // Give two different peaks the same footprint to isolate the ID check.
+  const region = (partId, id, children) => ({
+    partId,
+    bounds,
+    runs: [],
+    peak: { id, box: [2, 0, 1, 1, 1] },
+    children,
+  });
+  const leaf = region(3, 'b');
+  const group = region(2, 'b', [leaf]);
+  const child = region(1, 'a', [group]);
+  const root = region(0, 'a', [child]);
+  for (const mode of ['plan', 'isometric']) {
+    const geometry = new Map();
+    const owner = residentPages(root, mode, null, geometry);
+    const frame = { mode, pose: { centerU: 0, centerV: 0, zoom: 16 } };
+    function draw(id, through) {
+      const handle = { kind: 'volume', object: true };
+      geometry.set(id, { handle, anchors: [0, 0, 1, 1, 1] });
+      const side = { instances: 1, buffers: [id], draws: [2, 0, 1, mode === 'plan' ? 6 : 36] };
+      checkCoverage(frame, side, geometry, root, owner, null, (partId) => partId <= through);
+      return geometry.get(id).owner;
+    }
+    expect(draw(1, 0)).toEqual({ permanent: true });
+    expect(() => draw(2, 0)).toThrow('Reuploaded a resident peak page');
+    expect(draw(2, 1)).toBeNull(); // The child's packet introduces b.
+    expect(() => draw(3, 3)).toThrow('Reuploaded a resident peak page');
+    geometry.delete(2);
+    expect(draw(3, 3)).toBeNull();
+  }
+});
+
+test('allows one live block page per delivered level with all matching supports', () => {
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 5, maxV: 5, maxHeightZ: 1 };
   const runs = [[0, 0, 1, 1, 1, 2, 2, -1]];
   const leaf = { partId: 3, bounds, runs };
