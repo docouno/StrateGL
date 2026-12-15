@@ -864,3 +864,60 @@ test('rejects a late edit during initial highlight creation and releases the sur
     id: 'test-0',
   });
 });
+
+test('uses the same object row for late names, patches and picking', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+  });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { api, engine, layout, scene, step, trace, resetTrace } = window.runtimeLab;
+    const input = scene();
+    const packed = layout.packScene({
+      ...input,
+      nodes: input.nodes.map((node, i) => ({
+        ...node,
+        attributes: { ...node.attributes, metric: i },
+      })),
+    });
+    const [a, b] = packed.nodes;
+    let reads = 0;
+    const ports = a!.ports;
+    Object.defineProperty(a!, 'ports', {
+      get() {
+        // Page sizing and decoration bracket instance construction. An ID
+        // read in between would put the objects under each other's names.
+        reads++;
+        if (reads === 2 || reads === 3) {
+          const first = a!.id;
+          Object.assign(a!, { id: b!.id });
+          Object.assign(b!, { id: first });
+        }
+        return ports;
+      },
+    });
+    engine.setScene(packed);
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 40 }, 0);
+    engine.setLabels([{ kind: 'node', id: 'test-0', text: 'Sky', priority: 1 }]);
+    function draw() {
+      resetTrace();
+      step();
+      return trace.labelDraws[0]!.rows;
+    }
+    const before = draw();
+    const patch = engine.patchAttribute('test-0', 'metric', 1);
+    engine.setWorldPack(api.Prisms);
+    const after = draw();
+    return {
+      same:
+        before.length > 0 &&
+        before.length === after.length &&
+        before.every((x, i) => x === after[i]),
+      row: patch?.row,
+      minU: engine.interaction.getTarget('test-0')?.bounds.minU,
+    };
+  });
+  expect(result).toEqual({ same: true, row: 0, minU: 1 });
+});

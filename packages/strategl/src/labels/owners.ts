@@ -168,41 +168,19 @@ export function readLabelInput(
   return { labels, corridors };
 }
 
-// Preparation and teardown can change a key even if the table itself is
-// unchanged. Check named owners against the single validated catalog.
-export function assertLabelOwners(scene: ExplicitSceneBinding, input: LabelInput): void {
-  const {
-    targets,
-    tables: { containers, fragments, nodes, landmarks, corridorIds: ids },
-  } = scene;
-  const { labels, corridors } = input;
-  const error = 'Scene changed during preparation';
-  if (corridors.size) {
-    check(ids.length === corridors.size, error);
-    for (let i = 0; i < ids.length; i++) {
-      check(corridors.get(snapshotField(ids, i)) === i, error);
-    }
+export function assertCorridorIds(
+  scene: ExplicitSceneBinding,
+  input: LabelInput | undefined,
+): void {
+  if (!input?.corridors.size) {
+    return;
   }
-  for (const { kind, id } of labels) {
-    if (kind === 'corridor') {
-      continue;
-    }
-    const slot = targets.slots.get(id)!;
-    if (kind === 'container') {
-      const fragment = snapshotField(fragments, targets.primaryFragments[slot]!);
-      check(
-        snapshotField(snapshotField(containers, slot), 'id') === id &&
-          snapshotField(fragment, 'logicalContainerId') === id,
-        error,
-      );
-    } else {
-      const rank = slot - targets.containerCount;
-      const row =
-        kind === 'node'
-          ? snapshotField(nodes, rank)
-          : snapshotField(landmarks, rank - targets.nodeCount);
-      check(snapshotField(row, 'id') === id, error);
-    }
+  const ids = scene.tables.corridorIds;
+  const { corridors } = input;
+  const error = 'Scene changed during preparation';
+  check(ids.length === corridors.size, error);
+  for (let i = 0; i < ids.length; i++) {
+    check(corridors.get(snapshotField(ids, i)) === i, error);
   }
 }
 
@@ -222,7 +200,7 @@ export function bindOwners(
   scene: ExplicitSceneBinding,
   previous?: Owners,
 ): Owners {
-  const { snapshot, targets: index, objectsById, overview } = scene;
+  const { snapshot, targets: index, overview } = scene;
   const byKind = {
     node: new Map<string, Owner>(),
     landmark: new Map<string, Owner>(),
@@ -248,7 +226,7 @@ export function bindOwners(
     let owner: Owner;
     const rank = owners.length;
     if (kind === 'node' || kind === 'landmark') {
-      const object = objectsById.get(id);
+      const object = scene.objectById(id);
       check(object?.request.source.type === kind, 'Unknown object label owner');
       const [width, height] = object.request.source.footprint;
       const chunk = index.entityChunks[object.rank]!;

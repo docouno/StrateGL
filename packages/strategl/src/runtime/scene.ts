@@ -1,11 +1,11 @@
 import type { prepareLabels } from '../labels/placement.js';
-import { check } from '../guards.js';
+import { check, snapshotField } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { PyramidPart } from '../layout/pyramid.js';
-import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { indexSnapshot, type SpatialIndex } from '../layout/spatial-index.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
 import type { ValidatedStorage, ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -140,7 +140,7 @@ export interface PyramidBinding extends Resources {
 }
 
 export interface ExplicitSceneBinding extends Resources {
-  readonly objectsById: ReadonlyMap<string, ObjectEntry>;
+  objectById(id: string): ObjectEntry | undefined;
   labels: ReturnType<typeof prepareLabels>;
   readonly kind: 'explicit';
   readonly storage: 'snapshot';
@@ -424,6 +424,33 @@ export function readSceneStyle(
   return { budget, accents };
 }
 
+// Snapshot reads and source teardown may change an ID in place. Check the
+// validated slot without running any more host getters.
+export function assertTargetId(scene: ExplicitSceneBinding, slot: number, id: string): void {
+  const { targets, tables, overview } = scene;
+  const error = 'Scene changed during preparation';
+  const rank = slot - targets.containerCount;
+  if (rank < 0) {
+    const index = targets.primaryFragments[slot]!;
+    const fragment = snapshotField(tables.fragments, index);
+    check(
+      snapshotField(snapshotField(tables.containers, slot), 'id') === id &&
+        snapshotField(fragment, 'logicalContainerId') === id,
+      error,
+    );
+    if (overview) {
+      const { regions, regionByFragment } = overview.model;
+      check(regions[regionByFragment[index]!]!.id === id, error);
+    }
+    return;
+  }
+  const row =
+    rank < targets.nodeCount
+      ? snapshotField(tables.nodes, rank)
+      : snapshotField(tables.landmarks, rank - targets.nodeCount);
+  check(snapshotField(row, 'id') === id, error);
+}
+
 export function prepareScene(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
@@ -439,7 +466,15 @@ export function prepareScene(
   const handle = createSnapshotEditor(snapshot, targets);
   const bounds = sceneBounds(snapshot);
   validateContainerAccents(accents, snapshot.containers, targets);
-  const objectsById = new Map<string, ObjectEntry>();
+  // The target catalog already owns the ID-to-rank mapping. Index draw
+  // entries by the same rank used for picking and attribute edits.
+  const objects = new Array<ObjectEntry>(targets.entityRows.length);
+  function objectById(id: string): ObjectEntry | undefined {
+    const slot = targets.slots.get(id);
+    return slot === undefined || slot < targets.containerCount
+      ? undefined
+      : objects[slot - targets.containerCount];
+  }
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
     budget !== undefined,
@@ -449,13 +484,18 @@ export function prepareScene(
     const nodes = snapshot.nodes.length;
     return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
   };
-  const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
-  const rows = budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
+  const resolveRows = (index: number) => prepareRows(tables, targets, index, world, accents);
+  const rows = budget !== undefined ? tables.chunks.map((_, i) => resolveRows(i)) : undefined;
   const model =
     rows &&
-    buildSummaries(snapshot, ({ chunk, kind, row }) => {
-      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
-      return rows[chunk]![first + row]!.recipe.actualHeight;
+    buildSummaries(snapshot, ({ chunk, kind, row }, id) => {
+      const first = kind === 'nodes' ? 0 : targets.chunkNodeCounts[chunk]!;
+      const entry = rows[chunk]![first + row]!;
+      check(
+        targets.slots.get(id) === targets.containerCount + entry.rank,
+        'Scene changed during preparation',
+      );
+      return entry.recipe.actualHeight;
     });
   const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
@@ -483,7 +523,7 @@ export function prepareScene(
         ground.push({ id });
       }
     }
-    const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
+    const resolved = rows?.[chunkIndex] ?? resolveRows(chunkIndex);
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
     const pages = prepareInstances(
@@ -491,7 +531,7 @@ export function prepareScene(
       chunk,
       world.atlas.materials[0]!.id,
       prefix,
-      objectsById,
+      objects,
       register,
       model?.regionByRank,
       ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
@@ -527,13 +567,13 @@ export function prepareScene(
   });
   const summary =
     model &&
-    prepareSummaryPages(model, world, index.geometryRevision, namespace, objectsById, register);
+    prepareSummaryPages(model, world, index.geometryRevision, namespace, objects, register);
 
   return {
     kind: 'explicit',
     storage: 'snapshot',
     snapshot,
-    objectsById,
+    objectById,
     labels: undefined,
     tables,
     targets,
@@ -551,7 +591,7 @@ export function prepareScene(
       value: Scalar,
       press?: PressGeometry,
     ) {
-      const target = objectsById.get(id);
+      const target = objectById(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
       const attributes = entity(target.rank).attributes;
@@ -565,7 +605,9 @@ export function prepareScene(
       const reshaped = updates
         .filter(({ update }) => update.geometry !== undefined)
         .map(({ representation }) => representation);
-      const edit = resolved ? summary?.prepareEdit(target, resolved, updates) : undefined;
+      const edit = resolved
+        ? summary?.prepareEdit(id, target.region, resolved, updates)
+        : undefined;
       for (const { page, update } of updates) {
         validateInstancePatches(
           registrations.get(page.id)!.chunk.source,

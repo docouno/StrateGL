@@ -31,6 +31,42 @@ const whole: CameraView = {
   heightCss: 720,
 };
 
+it.each([false, true])(
+  'checks IDs before associating heights with placements, adaptive=%s',
+  (adaptive) => {
+    const packed = packScene(
+      layoutGraph({
+        containers: [{ id: 'P', parentId: null }],
+        nodes: [
+          { id: 'A', containerId: 'P' },
+          { id: 'B', containerId: 'P' },
+        ],
+        landmarks: [],
+        edges: [],
+      }).scene,
+    );
+    let reads = 0;
+    const snapshot = {
+      ...packed,
+      get fragments() {
+        if (++reads === 2) {
+          Object.assign(packed.nodes[0]!, { id: 'B' });
+          Object.assign(packed.nodes[1]!, { id: 'A' });
+        }
+        return packed.fragments;
+      },
+    };
+    expect(() =>
+      prepareScene(
+        snapshot,
+        world,
+        'test',
+        readSceneStyle(undefined, adaptive ? { maxInstances: 1000 } : undefined),
+      ),
+    ).toThrow('Scene changed during preparation');
+  },
+);
+
 function prepare(scene: PlacedScene, lod = false) {
   const snapshot = packScene(scene);
   const binding = prepareScene(

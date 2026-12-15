@@ -1,6 +1,8 @@
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
-import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import { check, snapshotField } from '../guards.js';
+import type { Bounds, Chunk, PackedNode } from '../layout/snapshot.js';
+import type { ValidatedStorage, ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, placementRequest, resolveAssemblyRender } from '../world/compile.js';
 import type { CompiledWorldPack } from '../world/types.js';
@@ -50,7 +52,6 @@ export interface InstancePage {
 
 export interface ObjectEntry {
   readonly region: number;
-  readonly id: string;
   readonly rank: number;
   readonly request: ReturnType<typeof placementRequest>;
   readonly u: number;
@@ -171,23 +172,30 @@ interface PreparedRow extends Pick<ObjectEntry, 'request' | 'u' | 'v' | 'z'> {
 }
 
 export function prepareRows(
-  snapshot: SceneSnapshot,
-  chunk: Chunk,
+  tables: ValidatedStorage['tables'],
+  targets: ValidatedTargetData,
+  chunkIndex: number,
   world: CompiledWorldPack,
   accents: ReadonlyMap<string, string>,
 ): PreparedRow[] {
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
-    const col = chunk[kind];
+    const col = tables.chunks[chunkIndex]![kind];
     return Array.from(col.entityIndex, (index, row) => {
-      const record = snapshot[kind][index]!;
+      const rank = kind === 'nodes' ? index : targets.nodeCount + index;
+      const record = tables[kind][index]!;
+      check(
+        targets.entityChunks[rank] === chunkIndex &&
+          targets.entityRows[rank] === row &&
+          targets.slots.get(snapshotField(record, 'id')) === targets.containerCount + rank,
+        'Scene changed during preparation',
+      );
       const request = placementRequest(
-        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
+        kind === 'landmarks' ? tables.landmarks[index]!.kind : undefined,
         [col.spanU[row]!, col.spanV[row]!],
         col.heightEnvelope[row]!,
         record.attributes,
         accents.get(record.containerId),
       );
-      const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
         recipe: resolveAssemblyRender(world, request),
@@ -234,7 +242,7 @@ export function prepareInstances(
   chunk: Chunk,
   fallback: string,
   prefix: string,
-  byId: Map<string, ObjectEntry>,
+  objects: ObjectEntry[],
   register: (id: string, descriptor: RenderChunk) => void,
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
@@ -302,14 +310,13 @@ export function prepareInstances(
       const planPage = makePage(prefix + ':plan:' + first, next - first, fallback);
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
-        const { record, request, u, v, z, recipe } = entry;
+        const { request, u, v, z, recipe } = entry;
         const capacity = recipe.maxBoxes;
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId.set(record.id, {
+        objects[entry.rank] = {
           region,
-          id: record.id,
           rank: entry.rank,
           request,
           u,
@@ -321,7 +328,7 @@ export function prepareInstances(
             { page: planPage, offset: i - first, capacity: 1 },
           ],
           mappedAttributes: recipe.mappedAttributes,
-        });
+        };
         offset += capacity;
       }
       install(planPage, true, bounds);

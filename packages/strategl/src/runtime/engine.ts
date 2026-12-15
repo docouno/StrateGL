@@ -17,7 +17,7 @@ import {
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import {
-  assertLabelOwners,
+  assertCorridorIds,
   copyLabels,
   readLabelInput,
   type LabelInput,
@@ -88,6 +88,7 @@ import {
 } from './previews.js';
 import type { FrameDetail, RegionView } from './region-view.js';
 import {
+  assertTargetId,
   chooseDetail,
   preparePyramidScene,
   prepareScene,
@@ -313,7 +314,7 @@ function prepareSnapshot(
 
   // The checkpoint is transient. Use the buffers captured by validation so
   // checking revisions cannot trigger another read of host column getters.
-  function verify() {
+  function verifyStorage() {
     const message = 'Scene changed during preparation';
     const { tables, chunks, revisions, buffers } = indexed.storage;
     // Keep the tables captured by validation. A host may expose a stable
@@ -325,11 +326,15 @@ function prepareSnapshot(
         message,
       );
     }
-    if (input) {
-      assertLabelOwners(binding, input);
-    }
-    check(tables.chunks.length === chunks.length, message);
+    assertCorridorIds(binding, input);
     const { targets } = binding;
+    check(
+      tables.chunks.length === chunks.length &&
+        tables.containers.length === targets.containerCount &&
+        tables.nodes.length === targets.nodeCount &&
+        tables.landmarks.length === targets.entityRows.length - targets.nodeCount,
+      message,
+    );
     const revision = indexed.index.geometryRevision;
     check(snapshotField(snapshot, 'geometryRevision') === revision, message);
     for (let i = 0; i < chunks.length; i++) {
@@ -346,7 +351,13 @@ function prepareSnapshot(
     assertBuffersAttached(targets.chunkLandmarkBuffers, message);
     assertBuffersAttached(buffers, message);
   }
-  return { binding, verify };
+  // Check all addresses once at publication, and before giving up a live
+  // source. Label-only changes can limit this work to the named slots.
+  function verify() {
+    verifyStorage();
+    binding.targets.slots.forEach((slot, id) => assertTargetId(binding, slot, id));
+  }
+  return { binding, verify, verifyStorage };
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -1621,8 +1632,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const input = readLabelInput(names, current.snapshot);
     const next = prepareLabels(input, current, current.labels);
     assertAttached(buildTargetIndex(current.snapshot, current.targets));
-    if (input) {
-      assertLabelOwners(current, input);
+    assertCorridorIds(current, input);
+    for (const { kind, id } of names) {
+      if (kind !== 'corridor') {
+        assertTargetId(current, current.targets.slots.get(id)!, id);
+      }
     }
     check(
       !disposed && labelRevision === rev && scene === current,
@@ -2190,15 +2204,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         ) {
           return;
         }
-        const afterClearRev = generation;
-        prepared.verify();
-        if (
-          disposed ||
-          token !== lifetime ||
-          generation !== afterClearRev ||
-          world !== currentWorld ||
-          backendFailed()
-        ) {
+        prepared.verifyStorage();
+        if (disposed || token !== lifetime || world !== currentWorld || backendFailed()) {
           return;
         }
         check(
@@ -2234,10 +2241,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    prepared.verify();
-    if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
-      return;
-    }
+    prepared.verifyStorage();
     check(scene === null && !graphHost.active, 'Scene changed during preparation');
     check(!borrowed.has(next), 'Scene is already mounted');
     borrowed.add(next);
@@ -2497,7 +2501,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
   };
 
-  initialScene?.verify();
+  initialScene?.verifyStorage();
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   attachment = { container, surface, canvas };

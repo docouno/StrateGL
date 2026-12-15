@@ -1377,6 +1377,26 @@ test('rejects setScene when worker teardown detaches the replacement snapshot bu
   expect(result).toEqual({ message: 'Scene changed during preparation', target: null });
 });
 
+test('rejects a renamed object during graph teardown even before labels are supplied', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, hooks }) => {
+    const { layout, scene } = window.runtimeLab;
+    const next = layout.packScene(scene());
+    hooks.onTerminate = () => {
+      Object.assign(next.nodes[0]!, { id: 'renamed' });
+    };
+    try {
+      engine.setScene(next);
+    } catch (error) {
+      return [(error as Error).message, engine.interaction.getTarget('test-0')];
+    }
+    return 'accepted';
+  });
+  expect(result).toEqual(['Scene changed during preparation', null]);
+});
+
 test('rechecks corridor names after the previous graph worker stops', async ({ page }) => {
   const handle = await overview(page);
   const result = await handle.evaluate(({ engine, hooks }) => {

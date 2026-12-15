@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, snapshotField } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import type { PackedColumnsResult } from './pack.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
@@ -291,7 +291,7 @@ function* assembleTree(
 /** Prepare once from the same validated snapshot as the detail index. */
 export function buildSummaries(
   snapshot: SceneSnapshot,
-  height: (address: RowAddress) => number,
+  height: (address: RowAddress, id: string) => number,
 ): SummaryModel {
   const { fragments } = snapshot;
   check(
@@ -306,7 +306,9 @@ export function buildSummaries(
       const columns = chunk[kind];
       for (let row = 0; row < columns.entityIndex.length; row++) {
         const entity = columns.entityIndex[row]!;
-        const { id, containerId, ports } = snapshot[kind][entity]!;
+        const record = snapshot[kind][entity]!;
+        const id = snapshotField(record, 'id');
+        const { containerId, ports } = record;
         const fragmentIndex = columns.fragmentIndex[row]!;
         const fragment = fragments[fragmentIndex]!;
         check(fragment.logicalContainerId === containerId, 'Invalid summary owner');
@@ -324,7 +326,7 @@ export function buildSummaries(
           spanU: columns.spanU[row]!,
           spanV: columns.spanV[row]!,
           heightEnvelope: columns.heightEnvelope[row]!,
-          height: height(address),
+          height: height(address, id),
         };
         checkHeight(peak.height, peak.heightEnvelope);
         const leaf: Leaf = {
