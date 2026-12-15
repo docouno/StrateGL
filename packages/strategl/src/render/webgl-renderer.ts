@@ -521,7 +521,6 @@ export class WebGLRenderer {
         }
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
-      resources.check('Upload material atlas');
     }
   }
 
@@ -615,7 +614,6 @@ export class WebGLRenderer {
       resources.remove(old.vertices);
       resources.remove(old.indices);
     }
-    resources.check('Update volume template');
   }
 
   private attribute(
@@ -1071,7 +1069,11 @@ export class WebGLRenderer {
 
   /** Mesh counts already reflect dense packing, patches and overlay revisions. */
   instanceCount(id: ResourceId, palette?: RenderPalette): number {
-    const { ground, lines, volumes } = this.chunks.get(id)!;
+    const entry = this.chunks.get(id);
+    if (!entry) {
+      return 0;
+    }
+    const { ground, lines, volumes } = entry;
     let count = lineInstances(lines, palette);
     for (let i = 0; i < ground.length; i++) {
       count += ground[i]!.count;

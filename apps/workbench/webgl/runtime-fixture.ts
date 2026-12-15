@@ -54,6 +54,7 @@ interface RuntimeLab {
     noRendererInfo: boolean;
     noFloat: boolean;
     failLink: boolean;
+    holdPrograms: boolean;
   };
   mount(this: void, options: MountOptions): Engine;
   pixel(this: void, xCss: number, yCss: number): number[];
@@ -108,7 +109,13 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     if (manual) {
       Object.defineProperty(performance, 'now', { value: () => time });
     }
-    const faults = { noContext: false, noRendererInfo: false, noFloat: false, failLink: false };
+    const faults = {
+      noContext: false,
+      noRendererInfo: false,
+      noFloat: false,
+      failLink: false,
+      holdPrograms: false,
+    };
     const trace: Trace = {
       writes: [],
       createdBuffers: 0,
@@ -295,9 +302,18 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
         trace.reads++;
         return next();
       });
+      const parallel = faults.holdPrograms;
+      if (parallel) {
+        wrap('getProgramParameter', ([, param], next) =>
+          param === 0x91b1 ? !faults.holdPrograms : next(),
+        );
+      }
       wrap('getExtension', ([name], next) => {
         if (name === 'EXT_color_buffer_float' && faults.noFloat) {
           return null;
+        }
+        if (parallel && name === 'KHR_parallel_shader_compile') {
+          return { COMPLETION_STATUS_KHR: 0x91b1 };
         }
         if (name === 'WEBGL_debug_renderer_info') {
           trace.rendererInfoQueries++;

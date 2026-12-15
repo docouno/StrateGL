@@ -190,6 +190,13 @@ test('reports a buffer upload error synchronously for a standalone setChunk', as
     code: 'GPU_RESOURCE_FAILED',
     message: expect.stringContaining('0x500'),
   });
+  const saved = await page.evaluate(() => {
+    const { backend, api } = window.renderLab;
+    backend.dispose();
+    const { error } = backend;
+    return error instanceof api.WebGL2Error && error.stack === error.toString();
+  });
+  expect(saved).toBe(true);
 });
 
 test('reports a retained buffer upload error before the restored backend becomes ready', async ({

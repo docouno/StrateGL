@@ -6,7 +6,6 @@ import {
   pick,
   Prisms,
   type BackgroundClickEvent,
-  type ControlledInteractionState,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type InteractionController,
@@ -22,15 +21,76 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
+import {
+  createInteractionControllerWithLifetime,
+  dispatchInput,
+  type GraphInstallation,
+} from '../src/interaction/controller.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
 
-function backgroundFor(snapshot: SceneSnapshot): PickResult {
-  return { kind: 'background', geometryRevision: snapshot.geometryRevision, worldPoint };
+it.each([
+  { command: 'clearSelection', interaction: { defaultSelection: ['a'] } },
+  { command: 'sync', interaction: { selection: ['a'] } },
+  { command: 'setHover', interaction: { defaultHover: 'a' } },
+])(
+  'discards the first prepared frame when $command clears an initial ID',
+  ({ command, interaction }) => {
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      { snapshot: null, interaction },
+      () => true,
+    );
+    const installation = Object.freeze({}) as GraphInstallation;
+    const targets = buildTargetIndex(packScene(sampleScene()));
+    presentation.clear(installation);
+    expect(presentation.stage(targets)).toMatchObject([{ id: 'a' }]);
+    presentation.prepare(undefined);
+    expect(presentation.isPrepared()).toBe(true);
+    if (command === 'sync') {
+      controller.sync({ installation, selection: [] });
+    } else if (command === 'setHover') {
+      controller.setHover(null);
+    } else {
+      controller.clearSelection();
+    }
+    expect(presentation.isPrepared()).toBe(false);
+    presentation.commit();
+    expect(controller.selection).toEqual([]);
+    expect(controller.hoveredId).toBeNull();
+    expect(presentation.stage(targets)).toEqual([]);
+    presentation.prepare(undefined);
+    presentation.commit();
+    expect(controller.getTarget('a')).not.toBeNull();
+    expect(controller.getHighlights()).toEqual([]);
+  },
+);
+
+it('rejects a staged selection cleared before preparation', () => {
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: null, interaction: { defaultSelection: ['a'] } },
+    () => true,
+  );
+  presentation.clear(Object.freeze({}) as GraphInstallation);
+  presentation.stage(buildTargetIndex(packScene(sampleScene())));
+  controller.clearSelection();
+  expect(presentation.prepare(undefined)).toBe(false);
+  expect(presentation.isPrepared()).toBe(false);
+});
+
+type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
+
+function backgroundFor(snapshot: SceneSnapshot): SnapshotPickResult {
+  return {
+    storage: 'snapshot',
+    kind: 'background',
+    geometryRevision: snapshot.geometryRevision,
+    worldPoint,
+  };
 }
 
-function hitFor(controller: InteractionController, id: string): PickResult {
+function hitFor(controller: InteractionController, id: string): SnapshotPickResult {
   const target = controller.getTarget(id);
   if (target === null) {
     throw new Error(`Fixture is missing ${id}`);
@@ -38,6 +98,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
   const geometryRevision = controller.snapshot.geometryRevision;
   if (target.kind === 'container') {
     return {
+      storage: 'snapshot',
       kind: 'container',
       id,
       geometryRevision,
@@ -48,6 +109,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
   }
   if (target.kind === 'landmark') {
     return {
+      storage: 'snapshot',
       kind: 'landmark',
       id,
       geometryRevision,
@@ -61,6 +123,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
     };
   }
   return {
+    storage: 'snapshot',
     kind: 'node',
     id,
     geometryRevision,
@@ -285,6 +348,46 @@ it('applies uncontrolled hover, selection modes, container hits, clearSelection 
   });
 });
 
+it.each(['prototype', 'own'])('reads %s interaction options once by name', (kind) => {
+  const snapshot = packScene(sampleScene());
+  const fields = {
+    snapshot,
+    defaultSelection: ['a'],
+    defaultHover: 'b',
+    invalidate: vi.fn(),
+    onSelectionChange: vi.fn(),
+    onHoverChange: vi.fn(),
+    onFocusChange: vi.fn(),
+    onBackgroundClick: vi.fn(),
+  };
+  class Options {
+    declare readonly snapshot: SceneSnapshot;
+  }
+  const options = new Options();
+  const source = kind === 'prototype' ? Options.prototype : options;
+  const reads: string[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    Object.defineProperty(source, key, {
+      get() {
+        reads.push(key);
+        return value;
+      },
+    });
+  }
+  const controller = createInteractionController(options);
+  expect(controller.selection).toEqual(['a']);
+  expect(controller.hoveredId).toBe('b');
+  controller.setFocus('a');
+  controller.setHover(null);
+  controller.applyClickHit(backgroundFor(snapshot));
+  expect(fields.invalidate).toHaveBeenCalledTimes(3);
+  expect(fields.onSelectionChange).toHaveBeenCalledOnce();
+  expect(fields.onHoverChange).toHaveBeenCalledOnce();
+  expect(fields.onFocusChange).toHaveBeenCalledOnce();
+  expect(fields.onBackgroundClick).toHaveBeenCalledOnce();
+  expect(reads.sort()).toEqual(Object.keys(fields).sort());
+});
+
 it('treats controlled changes as requests and observes invisible changes without invalidating', () => {
   const onSelectionChange = vi.fn<(event: SelectionChangeEvent) => void>();
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();
@@ -497,6 +600,7 @@ it('services synchronous controlled commits before a background callback that th
   // 5. applyClickHit reads hit.worldPoint once before commit (immune to TOCTOU getters).
   let wpReads = 0;
   const singleReadHit: PickResult = {
+    storage: 'snapshot',
     kind: 'background',
     geometryRevision: snapshot.geometryRevision,
     get worldPoint() {
@@ -531,6 +635,7 @@ it('services synchronous controlled commits before a background callback that th
   let addressReads = 0;
   let faceReads = 0;
   const singleReadNodeHit: PickResult = {
+    storage: 'snapshot',
     kind: 'node',
     id: baseNodeHit.id,
     geometryRevision: baseNodeHit.geometryRevision,
@@ -861,12 +966,14 @@ it('merges roles in deterministic render order and exposes exact Float64 bounds 
     maxHeightZ: 0,
   };
   expect(highlights[1]).toMatchObject({
+    storage: 'snapshot',
     kind: 'node',
     id: 'a',
     roles: ['selected', 'hovered', 'focused'],
     bounds: expectedABounds,
   });
   expect(highlights[4]).toMatchObject({
+    storage: 'snapshot',
     kind: 'container',
     id: 'root',
     fragmentIndices: [0],
@@ -1107,6 +1214,8 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
   const root = hitFor(controller, 'root');
   const badHits: unknown[] = [
     null,
+    { ...a, storage: undefined },
+    { ...a, storage: 'pyramid' },
     { ...a, worldPoint: null },
     { ...a, address: null },
     { ...a, containerId: 'wrong' },
@@ -1116,12 +1225,17 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { ...b, landmarkKind: 'wrong' },
     { ...root, fragmentIndex: -1 },
     { ...root, fragmentId: 'wrong' },
-    { kind: 'background', geometryRevision: 0, worldPoint: { ...worldPoint, z: -1 } },
-    { kind: 'background', geometryRevision: 1, worldPoint },
+    {
+      storage: 'snapshot',
+      kind: 'background',
+      geometryRevision: 0,
+      worldPoint: { ...worldPoint, z: -1 },
+    },
+    { storage: 'snapshot', kind: 'background', geometryRevision: 1, worldPoint },
   ];
   for (const hit of badHits) {
-    expect(() => controller.applyHoverHit(hit as PickResult)).toThrow(RangeError);
-    expect(() => controller.applyClickHit(hit as PickResult)).toThrow(RangeError);
+    expect(() => controller.applyHoverHit(hit as SnapshotPickResult)).toThrow(RangeError);
+    expect(() => controller.applyClickHit(hit as SnapshotPickResult)).toThrow(RangeError);
   }
   const invalidScenes: SceneSnapshot[] = [
     { ...snapshot, fragments: [] },
@@ -1158,9 +1272,7 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
   expect(allocatedLengths.every((len) => len < 1e8)).toBe(true);
   const before = controller.selection;
   const highlights = controller.getHighlights();
-  expect(() =>
-    controller.sync({ selection: ['a'], hover: 123 } as unknown as ControlledInteractionState),
-  ).toThrow(RangeError);
+  expect(() => controller.sync({ selection: ['a'], hover: 123 } as never)).toThrow(RangeError);
   expect(() => controller.select('a', 'invalid' as never)).toThrow(RangeError);
   expect(() => controller.clearSelection('invalid' as never)).toThrow(RangeError);
   expect(() => controller.setFocus('unknown')).toThrow(RangeError);
@@ -1177,7 +1289,7 @@ it('rejects detached target reads and commits while preserving the previous stat
   const controller = createInteractionController({ snapshot, defaultSelection: ['b'] });
   const a = hitFor(controller, 'a');
   const b = controller.getTarget('b');
-  if (b?.kind !== 'landmark') {
+  if (b?.kind !== 'landmark' || !b.address) {
     throw new Error('Missing fixture landmark');
   }
   const previous = controller.selection;
@@ -1211,7 +1323,12 @@ it('rejects detached target reads and commits while preserving the previous stat
   sameChunkCtrl.sync({ selection: ['a', 'x'] });
   const aTarget = sameChunkCtrl.getTarget('a');
   const xTarget = sameChunkCtrl.getTarget('x');
-  if (aTarget?.kind !== 'node' || xTarget?.kind !== 'node') {
+  if (
+    aTarget?.kind !== 'node' ||
+    !aTarget.address ||
+    xTarget?.kind !== 'node' ||
+    !xTarget.address
+  ) {
     throw new Error('Missing fixture nodes');
   }
   expect(aTarget.address.chunk).toBe(xTarget.address.chunk);
@@ -1224,7 +1341,7 @@ it('rejects detached target reads and commits while preserving the previous stat
   const addedSoleCtrl = createInteractionController({ snapshot: addedSoleSnap });
   addedSoleCtrl.select('b', 'add');
   const bAdded = addedSoleCtrl.getTarget('b');
-  if (bAdded?.kind !== 'landmark') {
+  if (bAdded?.kind !== 'landmark' || !bAdded.address) {
     throw new Error('Missing fixture landmark');
   }
   const bAddedBuf = addedSoleSnap.chunks[bAdded.address.chunk]!.landmarks.entityIndex.buffer;
@@ -1249,7 +1366,12 @@ it('rejects detached target reads and commits while preserving the previous stat
   });
   const mixedNode = mixedCtrl.getTarget('a');
   const mixedLm = mixedCtrl.getTarget('lm-same');
-  if (mixedNode?.kind !== 'node' || mixedLm?.kind !== 'landmark') {
+  if (
+    mixedNode?.kind !== 'node' ||
+    !mixedNode.address ||
+    mixedLm?.kind !== 'landmark' ||
+    !mixedLm.address
+  ) {
     throw new Error('Missing mixed-chunk entities');
   }
   expect(mixedNode.address.chunk).toBe(mixedLm.address.chunk);
@@ -1266,7 +1388,7 @@ it('rejects detached target reads and commits while preserving the previous stat
     selection: ['a', 'b'],
   });
   const bTarget = crossChunkCtrl.getTarget('b');
-  if (bTarget?.kind !== 'landmark') {
+  if (bTarget?.kind !== 'landmark' || !bTarget.address) {
     throw new Error('Missing fixture landmark');
   }
   const bBuf = crossChunkSnap.chunks[bTarget.address.chunk]!.landmarks.entityIndex.buffer;
@@ -1281,7 +1403,7 @@ it('rejects detached target reads and commits while preserving the previous stat
     selection: ['b'],
   });
   const bSingle = detachedSingleCtrl.getTarget('b');
-  if (bSingle?.kind !== 'landmark') {
+  if (bSingle?.kind !== 'landmark' || !bSingle.address) {
     throw new Error('Missing fixture landmark');
   }
   const bSingleBuf = detachedSingleSnap.chunks[bSingle.address.chunk]!.landmarks.entityIndex.buffer;
@@ -1310,4 +1432,304 @@ it('accepts prototype-like IDs and exposes frozen target descriptors', () => {
   expect(Object.isFrozen(container.fragmentIndices)).toBe(true);
   expect(Object.isFrozen(container.bounds)).toBe(true);
   expect(controller.getTarget('toString')).toBeNull();
+});
+
+it('drops stale commits when snapshot or hit getters reenter setScene during commands', () => {
+  function trapChunks(snapshot: SceneSnapshot, onRead: () => void): SceneSnapshot {
+    let armed = false;
+    const realChunks = snapshot.chunks;
+    const wrapped = { ...snapshot };
+    Object.defineProperty(wrapped, 'chunks', {
+      enumerable: true,
+      get() {
+        if (armed) {
+          armed = false;
+          onRead();
+        }
+        return realChunks;
+      },
+    });
+    return Object.assign(wrapped, {
+      arm() {
+        armed = true;
+      },
+    });
+  }
+
+  // 1. setFocus reentering setScene via snapshot getter must keep the newer scene.
+  const sB = packScene(withNeighbor(sampleScene(), 'onlyB'));
+  const focusEvents: FocusChangeEvent[] = [];
+  const sA1 = trapChunks(packScene(sampleScene()), () => ctrl1.setScene(sB)) as SceneSnapshot & {
+    arm(): void;
+  };
+  const ctrl1 = createInteractionController({
+    snapshot: sA1,
+    onFocusChange: (e) => focusEvents.push(e),
+  });
+  sA1.arm();
+  ctrl1.setFocus('a');
+  expect(ctrl1.snapshot).toBe(sB);
+  expect(ctrl1.focusedId).toBeNull();
+  expect(focusEvents).toEqual([]);
+
+  // 2. setScene(sB) reentering setScene(sC) inside commit must keep sC.
+  const sC = packScene(withNeighbor(sampleScene(), 'onlyC'));
+  const sB2 = { ...packScene(sampleScene()) };
+  const ctrl2 = createInteractionController({
+    snapshot: packScene(sampleScene()),
+    defaultSelection: ['a'],
+  });
+  // buildTargetIndex reads chunks once; commit's buildHighlights reads chunks again.
+  const realChunksB2 = sB2.chunks;
+  let chunkReads = 0;
+  let reenteredB2 = false;
+  Object.defineProperty(sB2, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++chunkReads === 2) {
+        reenteredB2 = true;
+        ctrl2.setScene(sC);
+      }
+      return realChunksB2;
+    },
+  });
+  ctrl2.setScene(sB2);
+  expect(reenteredB2).toBe(true);
+  expect(ctrl2.snapshot).toBe(sC);
+
+  // 3. select reentering setScene during targetFor must keep the newer scene and emit no stale event.
+  const selEvents: SelectionChangeEvent[] = [];
+  const sA3 = trapChunks(packScene(sampleScene()), () => ctrl3.setScene(sB)) as SceneSnapshot & {
+    arm(): void;
+  };
+  const ctrl3 = createInteractionController({
+    snapshot: sA3,
+    onSelectionChange: (e) => selEvents.push(e),
+  });
+  sA3.arm();
+  ctrl3.select('a');
+  expect(ctrl3.snapshot).toBe(sB);
+  expect(ctrl3.selection).toEqual([]);
+  expect(selEvents).toEqual([]);
+
+  // 4. setHover (uncontrolled and controlled) reentering setScene must keep the newer scene.
+  for (const controlled of [false, true]) {
+    const hoverEvents: HoverChangeEvent[] = [];
+    const sA4 = trapChunks(packScene(sampleScene()), () => ctrl4.setScene(sB)) as SceneSnapshot & {
+      arm(): void;
+    };
+    const ctrl4 = createInteractionController({
+      snapshot: sA4,
+      ...(controlled ? { hover: null } : {}),
+      onHoverChange: (e) => hoverEvents.push(e),
+    });
+    sA4.arm();
+    ctrl4.setHover('a');
+    expect(ctrl4.snapshot).toBe(sB);
+    expect(ctrl4.hoveredId).toBeNull();
+    expect(hoverEvents).toEqual([]);
+  }
+
+  // 5. applyClickHit and applyHoverHit when a hit getter reenters setScene must abort cleanly.
+  const clickEvents: SelectionChangeEvent[] = [];
+  const bgEvents: BackgroundClickEvent[] = [];
+  const hoverHitEvents: HoverChangeEvent[] = [];
+  const s5 = packScene(sampleScene());
+  const ctrl5 = createInteractionController({
+    snapshot: s5,
+    onSelectionChange: (e) => clickEvents.push(e),
+    onBackgroundClick: (e) => bgEvents.push(e),
+    onHoverChange: (e) => hoverHitEvents.push(e),
+  });
+  const trappedHit = {
+    storage: 'snapshot',
+    geometryRevision: s5.geometryRevision,
+    kind: 'background',
+    worldPoint: {
+      get u() {
+        ctrl5.setScene(sB);
+        return 0.5;
+      },
+      v: 0.5,
+      z: 0,
+    },
+  } as unknown as SnapshotPickResult;
+  ctrl5.applyClickHit(trappedHit);
+  expect(ctrl5.snapshot).toBe(sB);
+  expect(clickEvents).toEqual([]);
+  expect(bgEvents).toEqual([]);
+
+  const ctrl6 = createInteractionController({
+    snapshot: s5,
+    onHoverChange: (e) => hoverHitEvents.push(e),
+  });
+  const trappedHoverHit = {
+    storage: 'snapshot',
+    geometryRevision: s5.geometryRevision,
+    kind: 'background',
+    worldPoint: {
+      get u() {
+        ctrl6.setScene(sB);
+        return 0.5;
+      },
+      v: 0.5,
+      z: 0,
+    },
+  } as unknown as SnapshotPickResult;
+  ctrl6.applyHoverHit(trappedHoverHit);
+  expect(ctrl6.snapshot).toBe(sB);
+  expect(hoverHitEvents).toEqual([]);
+});
+
+it('reads options.invalidate once when standalone and skips it when overridden', () => {
+  const snapshot = packScene(sampleScene());
+  let standaloneReads = 0;
+  const standaloneInvalidate = vi.fn();
+  const standaloneOptions = {
+    snapshot,
+    get invalidate() {
+      standaloneReads++;
+      return standaloneInvalidate;
+    },
+  };
+  const standalone = createInteractionController(standaloneOptions);
+  standalone.select('a');
+  expect(standaloneReads).toBe(1);
+  expect(standaloneInvalidate).toHaveBeenCalledTimes(1);
+
+  let overrideReads = 0;
+  const overrideInvalidate = vi.fn();
+  const runtimeInteraction = {
+    get invalidate() {
+      overrideReads++;
+      return standaloneInvalidate;
+    },
+  } as Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
+  const { controller } = createInteractionControllerWithLifetime(
+    { interaction: runtimeInteraction, snapshot, invalidate: overrideInvalidate },
+    () => true,
+  );
+  controller.select('a');
+  expect(overrideReads).toBe(0);
+  expect(overrideInvalidate).toHaveBeenCalledTimes(1);
+});
+
+it('commits setScene across reentrant interaction mutations, distinguishes prepare abort from empty patch, and retries native applyHoverHit', () => {
+  // 1. Reentrant revision++ (ctrl.select) inside s2.chunks getter must retry and commit s2.
+  const s1 = packScene(sampleScene());
+  const s2 = { ...packScene(withNeighbor(sampleScene(), 'only2')) };
+  const realChunks2 = s2.chunks;
+  let reads2 = 0;
+  let mutatedOnce = false;
+  const ctrl = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
+  Object.defineProperty(s2, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++reads2 === 2 && !mutatedOnce) {
+        mutatedOnce = true;
+        ctrl.select('b');
+      }
+      return realChunks2;
+    },
+  });
+  ctrl.setScene(s2);
+  expect(mutatedOnce).toBe(true);
+  expect(ctrl.snapshot).toBe(s2);
+  expect(ctrl.selection).toEqual(['b']);
+
+  // Oscillating getter that mutates revision on every commit attempt must fail explicitly rather than silently dropping s2.
+  const sOsc = { ...packScene(sampleScene()) };
+  const realOsc = sOsc.chunks;
+  let oscReads = 0;
+  const ctrlOsc = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
+  Object.defineProperty(sOsc, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++oscReads >= 2) {
+        ctrlOsc.select(oscReads % 2 === 0 ? 'b' : 'a');
+      }
+      return realOsc;
+    },
+  });
+  expect(() => ctrlOsc.setScene(sOsc)).toThrow(/Scene changed during preparation/);
+
+  // 2. presentation.prepare returns false (not null) on highlight-neutral reentrant abort, and commit ignores stale frames without mutating view.
+  const sPrep = { ...packScene(sampleScene()) };
+  const realPrep = sPrep.chunks;
+  let armPrep = false;
+  let prepSyncCount = 0;
+  const invalidatePrep = vi.fn();
+  const { controller: prepCtrl, presentation: prepPres } = createInteractionControllerWithLifetime(
+    {
+      interaction: { selection: [], hover: 'a', onHoverChange: () => {} },
+      snapshot: sPrep,
+      invalidate: invalidatePrep,
+    },
+    () => true,
+  );
+  Object.defineProperty(sPrep, 'chunks', {
+    enumerable: true,
+    get() {
+      if (armPrep) {
+        armPrep = false;
+        prepSyncCount++;
+        prepCtrl.sync({ selection: ['ghost'] });
+      }
+      return realPrep;
+    },
+  });
+  const hitB = hitFor(ctrl, 'b');
+  armPrep = true;
+  const visibleA = vi.fn((id: string) => id === 'a');
+  const viewA = {
+    slots: [0],
+    unsupported: false,
+    visible: visibleA,
+    parent: () => -1,
+  };
+  const aborted = prepPres.prepare(viewA, hitB);
+  expect(prepSyncCount).toBe(1);
+  expect(aborted).toBe(false);
+  expect(visibleA).toHaveBeenCalledTimes(1);
+  // Stale commit after an aborted prepare must not mutate index.view.
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(2);
+  // After a non-aborted prepare, mutating revision before commit must discard without writing view.
+  prepCtrl.sync({ selection: ['ghost2'] });
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(3);
+  // Clean commit binds index.view so subsequent prepare(viewA) short-circuits without re-checking visibility.
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(3);
+
+  // 3. Native applyHoverHit retries via invalidate when hitTarget aborts on highlight-neutral reentrancy.
+  const sHover = { ...packScene(sampleScene()) };
+  const realHover = sHover.chunks;
+  let armHover = false;
+  const invalidateHover = vi.fn();
+  const { controller: hoverCtrl } = createInteractionControllerWithLifetime(
+    {
+      interaction: { selection: [] },
+      snapshot: sHover,
+      invalidate: invalidateHover,
+    },
+    () => true,
+  );
+  Object.defineProperty(sHover, 'chunks', {
+    enumerable: true,
+    get() {
+      if (armHover) {
+        armHover = false;
+        hoverCtrl.sync({ selection: ['ghost'] });
+      }
+      return realHover;
+    },
+  });
+  const hitA = hitFor(ctrl, 'a');
+  armHover = true;
+  dispatchInput(hoverCtrl, (input) => input.applyHoverHit(hitA));
+  expect(invalidateHover).toHaveBeenCalledTimes(1);
 });

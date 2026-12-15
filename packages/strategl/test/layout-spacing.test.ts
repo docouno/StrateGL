@@ -129,7 +129,7 @@ function checkTree(input: LayoutGraph, options: LayoutOptions) {
         const u = grid.u + 2 * (row % 2 ? grid.columns - 1 - col : col);
         const v = grid.v + 2 * row;
         if (i < grid.occupied) {
-          expect(units[i]).toMatchObject({ u, v });
+          expect(units).toContainEqual(expect.objectContaining({ u, v }));
         } else {
           direct.push({ u, v, spanU: 1, spanV: 1 });
         }

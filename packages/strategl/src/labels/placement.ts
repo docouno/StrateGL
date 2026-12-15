@@ -3,7 +3,7 @@ import { LABEL_STRIDE, type LabelBatches } from '../render/label-batch.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
-import type { SceneBinding } from '../runtime/scene.js';
+import type { ExplicitSceneBinding } from '../runtime/scene.js';
 import type { AssemblyDetail } from '../world/types.js';
 import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
 import { createGrid } from './grid.js';
@@ -78,7 +78,7 @@ interface Labels extends Owners {
 
 export function prepareLabels(
   sources: OwnerSources | undefined,
-  scene: SceneBinding,
+  scene: ExplicitSceneBinding,
 ): Labels | undefined {
   if (!sources) {
     return;

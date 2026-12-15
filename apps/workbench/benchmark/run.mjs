@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import process, { argv, env } from 'node:process';
-import { chromium } from '@playwright/test';
+import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import {
   buildDigest,
   confirmDisplay,
@@ -58,67 +58,11 @@ async function serveBuild(route) {
   }
 }
 
-async function readProfile(path) {
-  const json = JSON.parse(await readFile(path, 'utf8'));
-  const strings = ['machine', 'cpu', 'gpu', 'displayMode', 'expectedRenderer'];
-  const profile = {};
-  for (const key of strings) {
-    if (typeof json[key] !== 'string') {
-      throw new Error(`The operator profile needs the string field ${key}.`);
-    }
-    profile[key] = json[key].trim();
-  }
-  if (
-    typeof json.hardwareAccelerationConfirmed !== 'boolean' ||
-    (json.refreshHz !== null && (!Number.isFinite(json.refreshHz) || json.refreshHz <= 0))
-  ) {
-    throw new Error('Invalid hardwareAccelerationConfirmed or refreshHz in the operator profile.');
-  }
-  return {
-    ...profile,
-    hardwareAccelerationConfirmed: json.hardwareAccelerationConfirmed,
-    refreshHz: json.refreshHz,
-  };
-}
-
-async function inspectChromium() {
-  const session = await browser.newBrowserCDPSession();
-  try {
-    const { gpu, commandLine } = await session.send('SystemInfo.getInfo');
-    const disqualifyingFlags =
-      commandLine.match(
-        /(?:^|\s)--(?:headless|disable-frame-rate-limit|disable-gpu-vsync|disable-gpu(?:-compositing)?|run-all-compositor-stages-before-draw)(?==|\s|$)/g,
-      ) ?? [];
-    if (!commandLine || disqualifyingFlags.length > 0) {
-      unverified.push(
-        'Chromium must use a visible hardware window with standard display synchronization.',
-      );
-    }
-    // Avoid persisting the full browser command line or paths from the operator's machine.
-    return {
-      devices: gpu.devices,
-      glRenderer: gpu.auxAttributes?.glRenderer,
-      webgl2: gpu.featureStatus?.webgl2,
-      disqualifyingFlags: disqualifyingFlags.map((flag) => flag.trim()),
-    };
-  } finally {
-    await session.detach();
-  }
-}
-
 async function run() {
   operator = await readProfile(profilePath);
-  const cdp = new URL(env.BENCHMARK_CDP);
-  if (
-    !['http:', 'ws:'].includes(cdp.protocol) ||
-    !['127.0.0.1', 'localhost', '[::1]'].includes(cdp.hostname)
-  ) {
-    throw new Error('Supply the loopback CDP endpoint of a dedicated local Chromium.');
-  }
-
-  browser = await chromium.connectOverCDP(cdp.href, { noDefaults: true, timeout: 15_000 });
+  browser = await connectChromium(env.BENCHMARK_CDP);
   operator.browserVersion = browser.version();
-  chromiumGpu = await inspectChromium();
+  chromiumGpu = await inspectChromium(browser, unverified);
   context = await browser.newContext({ viewport: null, serviceWorkers: 'block' });
   await context.route('**/*', serveBuild);
   const page = await context.newPage();
@@ -149,7 +93,15 @@ async function run() {
   await app.getByRole('button', { name: 'Run benchmark', exact: true }).click({ timeout: 30_000 });
   const download = app.getByRole('link', { name: 'Download report', exact: true });
   const cancelButton = app.getByRole('button', { name: 'Cancel benchmark', exact: true });
-  await waitForReport(download, cancelButton, (message) => failures.add(message));
+  await waitForReport(
+    download,
+    cancelButton,
+    (message) => failures.add(message),
+    async () => {
+      const messages = await app.locator('[role="alert"], [role="status"]').allInnerTexts();
+      return messages.join('\n').trim() || null;
+    },
+  );
   report = await download.evaluate(async (link) => (await fetch(link.href)).json());
 }
 

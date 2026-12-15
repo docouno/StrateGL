@@ -1,5 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
-import type { TargetIndex } from '../interaction/target-index.js';
+import { isResident, type TargetIndex } from '../interaction/target-index.js';
 import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import { boundary, cellAt } from '../layout/grid.js';
@@ -7,7 +7,7 @@ import { forEachRow, unique } from '../layout/validation.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { ObjectEntry } from '../runtime/instances.js';
 import type { RegionView } from '../runtime/region-view.js';
-import type { SceneBinding } from '../runtime/scene.js';
+import type { ExplicitSceneBinding } from '../runtime/scene.js';
 import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
@@ -172,6 +172,7 @@ export function readOwners(
     return;
   }
   const { snapshot } = index;
+  check(isResident(snapshot), 'Map labels require a scene snapshot');
   const byKind = {
     node: new Map<string, Owner>(),
     landmark: new Map<string, Owner>(),
@@ -261,7 +262,7 @@ export function readOwners(
 
 /** Resolve only from prepared data. Page entries are ranks in this binding,
  * while history belongs to (kind, id) across label changes. */
-export function bindOwners(sources: OwnerSources, scene: SceneBinding): Owners {
+export function bindOwners(sources: OwnerSources, scene: ExplicitSceneBinding): Owners {
   const { labels, owners, byKind, pages, index } = sources;
   const { overview, objectsById } = scene;
   for (let rank = 0; rank < owners.length; rank++) {

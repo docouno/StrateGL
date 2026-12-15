@@ -50,7 +50,7 @@ export interface PackedFragment extends SpatialFragment {
 export const SNAPSHOT_VERSION = 3;
 
 export interface SceneSnapshot {
-  readonly schemaVersion: typeof SNAPSHOT_VERSION;
+  readonly schemaVersion: 3;
   readonly origin: Point;
   readonly geometryRevision: number;
   readonly containers: readonly Container[];

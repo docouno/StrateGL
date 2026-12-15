@@ -12,6 +12,20 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Progressive opening
+
+Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
+
+Choose **Progressive · Flat 100k** or open `/?scene=progressive-100k`. This uses the same edge-free input and 32,000-instance limit as **LOD · Flat 100k**. Workbench supplies its own module Worker using `installLayoutWorker` from `strategl/worker`. Both progressive presets hand the input directly to the engine. A startup failure switches execution to the main thread.
+
+Pan or zoom while the graph opens. The **Assets** tab displays a status message while loading or overviewing and shows the specimen catalog once detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
+
+## Precomputed overview
+
+Open `/?scene=precomputed&mode=plan` or choose **Precomputed map · Overview only**. Vite builds the 36-object map in Node. The page carries the root descriptor and loads only `/assets/precomputed.bin`. Zoom, switch projection and change the theme with the network panel open. No detail files are served. The performance panel reports loading, readiness or failure.
+
+Focus the surface. Press Home and then `]` to reach B. End reaches n0. Space selects it. Its physical owner is A1 and the accessible parent on screen is A. Repeat with `mode=isometric`. Compare with the local view at the same detail in [selectable spatial summaries](#selectable-spatial-summaries). For the million-object trials see [opening precomputed maps](../apps/workbench/benchmark/README.md#opening-precomputed-maps).
+
 ## Selectable spatial summaries
 
 Open `/?scene=lod-regions&mode=plan&motion=allow&debug=none` with Prisms. Reverse a zoom before and after the midpoint. Watch the active side and submitted rows in **Performance and state**. A blend can exceed 154 rows in total while each view stays within the limit. Once settled the HUD returns to **IDLE 0 FPS**. Choose **Reduce** under **Reduced motion** for immediate changes or load `/?scene=lod-regions&mode=plan&motion=reduce`.
@@ -42,7 +56,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
@@ -72,7 +86,7 @@ The headless suite validates the runner and its invariants. At DPR 2, all three 
 
 ## Transition measurements
 
-Run `make benchmark-detail detail_width=640` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This sample used build `589263d`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 640 × 360 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
+Run `make benchmark-detail detail_width=640` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This historical sample predates the bounded far grid and used build `589263d`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 640 × 360 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
 
 Each row covers all successful frames after warmup, from the first command through idle. The second frame count is the reduced-motion control. Each interval starts at a mixed frame and ends at the next continuous frame. The two nearest-rank p95 values use the engine and submission callback clocks, respectively. A, B and total are independent maxima in submitted rows across mixed frames.
 
@@ -85,6 +99,6 @@ Each row covers all successful frames after warmup, from the first command throu
 | lod-flat-100k | plan | 16 / 8 | 0 | 6 | 178.7 / 178.0 | 1,927 / 7,303 / 9,230 | 65,008,544 | 254.7 |
 | lod-flat-100k | isometric | 12 / 8 | 0 | 2 | 316.4 / 313.7 | 2,616 / 9,960 / 12,576 | 65,008,544 | 298.4 |
 
-The 100k pan is a coverage and budget check. The single overview submitted up to 26,933 rows in plan and 26,935 in isometric. The mixed sample sizes are too small to characterize latency. At 1280 × 720 the four main timing runs captured 267 intervals with p95 between 76.0 and 107.2 ms. The 100k isometric memory replay missed every mixed frame after warmup at that size, so the runner rejected the series. The table uses a complete repeat at 640 × 360. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
+The 100k pan checks coverage and budget. See [current grid measurements](spatial-summaries.md#grid-measurements) for the bounded grid. In this earlier build the single overview submitted up to 26,933 rows in plan and 26,935 in isometric. The mixed sample sizes are too small to characterize latency. At 1280 × 720 the four main timing runs captured 267 intervals with p95 between 76.0 and 107.2 ms. The 100k isometric memory replay missed every mixed frame after warmup at that size, so the runner rejected the series. The table uses a complete repeat at 640 × 360. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
 
 Separate replays tracked simultaneous logical GL storage with three bytes per D24 pixel. Peak growth over a warm single view was 1,845,504 bytes for the neighbors and 1,843,200 elsewhere. The extra RGBA16F color alone accounted for 1,843,200 bytes. Repetition after warmup did not increase the peak. The transition controller adds four level arrays with one byte per region in each, totaling 12, 20 and 8,588 bytes across the respective scenes. JS lists, the page and the recorder contribute to the observed heap peak sampled via `performance.memory.usedJSHeapSize` at each successful frame. These peaks have distinct scopes and cannot be added to estimate VRAM or RSS.

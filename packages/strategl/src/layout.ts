@@ -1,5 +1,14 @@
 export type * from './layout/model.js';
-export type * from './layout/snapshot.js';
+export type {
+  Bounds,
+  Chunk,
+  PackedAttributes,
+  PackedEdge,
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from './layout/snapshot.js';
 export type {
   ObjectColumns,
   GroundColumns,
@@ -18,3 +27,23 @@ export {
   type AttributePatch,
   type SnapshotHandle,
 } from './layout/handle.js';
+export type * from './layout/pyramid.js';
+export type {
+  Assembly,
+  AssemblyBox,
+  AssemblyPoint,
+  AssemblySize,
+  AssemblyStage,
+  AssemblyVariant,
+  AssemblyVariantRef,
+  WorldFieldConfig,
+  WorldMaterials,
+  WorldMaterialTile,
+  WorldPack,
+  WorldPalette,
+  WorldTheme,
+} from './world/types.js';
+export type { ResourceId, SrgbColor } from './render/backend.js';
+export type { ViewMode } from './viewport/geometry.js';
+export { buildLayoutPyramid } from './layout/build-pyramid.js';
+export { openPyramidPart } from './layout/pyramid-codec.js';

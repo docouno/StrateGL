@@ -2,13 +2,15 @@ import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
-import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
-import type { AssemblyRequest, AssemblySelection, CompiledWorldPack } from '../world/types.js';
+import { OUTLINE_TINT, placementRequest, resolveAssemblyRender } from '../world/compile.js';
+import type { CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
 export type Representation = (typeof REPRESENTATIONS)[number];
 const INSTANCE_PAGE_SIZE = 64;
+export const PORTS_PER_PAGE = 512;
+export const VOLUME_ROWS_PER_BATCH = 24_576;
 export type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
 export interface Page {
@@ -42,13 +44,15 @@ export interface InstancePage {
   readonly full: string;
   readonly coarse: string;
   readonly plan: string | PlanRun[];
+  readonly decor: string | readonly string[];
   visible: number;
 }
 
 export interface ObjectEntry {
   readonly region: number;
-  readonly record: PackedNode;
-  readonly request: AssemblyRequest & { readonly source: AssemblySelection };
+  readonly id: string;
+  readonly rank: number;
+  readonly request: ReturnType<typeof placementRequest>;
   readonly u: number;
   readonly v: number;
   readonly z: number;
@@ -61,7 +65,7 @@ export function makePage(id: string, rows: number, fallback: string): Page {
     id,
     geometry: new Float64Array(rows * 6),
     attributes: new Float32Array(rows * 4),
-    materials: new Array<string>(rows).fill(fallback),
+    materials: fallback ? new Array<string>(rows).fill(fallback) : [],
   };
 }
 
@@ -160,7 +164,8 @@ export function volumeFor(
   };
 }
 
-interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
+interface PreparedRow extends Pick<ObjectEntry, 'request' | 'u' | 'v' | 'z'> {
+  readonly record: PackedNode;
   rank: number;
   recipe: AssemblyRender;
 }
@@ -175,24 +180,13 @@ export function prepareRows(
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
       const record = snapshot[kind][index]!;
-      const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
-      const heightEnvelope = col.heightEnvelope[row]!;
-      const source =
-        kind === 'landmarks'
-          ? {
-              type: 'landmark' as const,
-              kind: snapshot.landmarks[index]!.kind,
-              footprint,
-              heightEnvelope,
-            }
-          : { type: 'node' as const, footprint, heightEnvelope };
-      const accent = accents.get(record.containerId);
-      const request: ObjectEntry['request'] = {
-        source,
-        view: { mode: 'isometric' },
-        attributes: record.attributes,
-        ...(accent === undefined ? {} : { appearance: { accent } }),
-      };
+      const request = placementRequest(
+        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
+        [col.spanU[row]!, col.spanV[row]!],
+        col.heightEnvelope[row]!,
+        record.attributes,
+        accents.get(record.containerId),
+      );
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
@@ -249,6 +243,7 @@ export function prepareInstances(
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
+
   function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
       originU,
@@ -258,7 +253,7 @@ export function prepareInstances(
     });
   }
 
-  // Split only plan batches. The same 64 source rows continue to share their
+  // Split only plan batches. A page's source rows continue to share their
   // isometric pages, decorations and culling decisions.
   function runEnd(first: number, end: number): number {
     if (!order?.length) {
@@ -272,22 +267,28 @@ export function prepareInstances(
   }
   for (let start = 0; start < rows.length;) {
     const region = regionByRank?.[rows[start]!.rank] ?? -1;
-    let end = start + 1;
+    let portCount = 0;
+    let fullRows = 0;
+    let maxHeightZ = 0;
+    let end = start;
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
       (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
-      end++;
-    }
-    let fullRows = 0;
-    let maxHeightZ = 0;
-    for (let i = start; i < end; i++) {
-      const row = rows[i]!;
-      fullRows += row.recipe.maxBoxes;
+      const row = rows[end]!;
+      const count = row.record.ports.length;
+      const capacity = row.recipe.maxBoxes;
+      // An indivisible object over the port limit owns the entire page.
+      if (end > start && portCount + count > PORTS_PER_PAGE) {
+        break;
+      }
+      portCount += count;
+      fullRows += capacity;
       if (regionByRank) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
+      end++;
     }
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
@@ -308,7 +309,8 @@ export function prepareInstances(
         encode(planPage, i - first, 'plan', u, v, z, recipe);
         byId.set(record.id, {
           region,
-          record,
+          id: record.id,
+          rank: entry.rank,
           request,
           u,
           v,
@@ -337,6 +339,8 @@ export function prepareInstances(
     }
     install(fullPage, false, bounds);
     install(coarsePage, false, bounds);
+    // Separate uploads still share one culling decision and one LOD price.
+    const decor = prefix + ':decor:' + pages.length;
     pages.push({
       first: start,
       end,
@@ -344,6 +348,13 @@ export function prepareInstances(
       full: fullPage.id,
       coarse: coarsePage.id,
       plan,
+      decor:
+        portCount <= PORTS_PER_PAGE
+          ? decor
+          : Array.from(
+              { length: Math.ceil(portCount / PORTS_PER_PAGE) },
+              (_, i) => decor + ':' + i,
+            ),
       visible: 0,
     });
     start = end;

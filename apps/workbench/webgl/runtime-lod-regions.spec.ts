@@ -67,8 +67,8 @@ async function competition(page: Page, mode: ViewMode, dpr: number) {
     maxInstances,
   });
   // All three ground layers cost 40 rows. Each summary adds a single
-  // promoted object plus 23 runs in plan, or 25 after splitting the peak run.
-  const summary = mode === 'plan' ? 24 : 26;
+  // promoted object plus 25 runs in plan, or 27 after splitting the peak run.
+  const summary = mode === 'plan' ? 26 : 28;
   const oneOpen = 40 + summary + 64;
   const first = await displayed(page);
   expect(first).toMatchObject({
@@ -196,7 +196,7 @@ async function threeLevels(page: Page, mode: ViewMode, dpr: number) {
   expect(mixed).toMatchObject({
     detail: 'mixed',
     visibleInstances: 129,
-    actual: mode === 'plan' ? 472 : 612,
+    actual: mode === 'plan' ? 474 : 614,
     deferredExpansions: 2,
     focused: 'l0',
     dpr,
@@ -256,14 +256,15 @@ for (const dpr of [1, 2]) {
 
 // A 0.2 CSS px pan can grow the fallback perimeter before the requested
 // object enters, including when it stays just outside the other axis.
+// In the 50-node grid n18 occupies (13, 1) just beyond that edge.
 for (const { focus, owner, maxInstances, centerU, zoom = 8, visible = 1, coarse } of [
   { focus: 'P', owner: 'L', maxInstances: 69, centerU: -5, zoom: 2 },
   { focus: 'n3', owner: 'P', maxInstances: 26, centerU: 7.5, zoom: 4 },
   { focus: 'n0', owner: 'P', maxInstances: 62, centerU: 0, visible: 0 },
-  { focus: 'n6', owner: 'P', maxInstances: 62, centerU: 7.5 },
-  { focus: 'n6', owner: 'P', maxInstances: 64, centerU: 7.5, visible: 38, coarse: true },
-  { focus: 'n6', owner: 'L', maxInstances: 70, centerU: 13.5 },
-  { focus: 'n6', owner: 'L', maxInstances: 72, centerU: 13.5, visible: 38, coarse: true },
+  { focus: 'n18', owner: 'P', maxInstances: 62, centerU: 7.5 },
+  { focus: 'n18', owner: 'P', maxInstances: 64, centerU: 7.5, visible: 38, coarse: true },
+  { focus: 'n18', owner: 'L', maxInstances: 70, centerU: 13.5 },
+  { focus: 'n18', owner: 'L', maxInstances: 72, centerU: 13.5, visible: 38, coarse: true },
 ]) {
   test(`reserves the incoming outline for ${owner}/${focus} at budget ${maxInstances}`, async ({
     page,

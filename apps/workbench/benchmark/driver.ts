@@ -102,19 +102,37 @@ export async function openBenchmarkFrame(
   return app;
 }
 
+function isTimeout(error: unknown): boolean {
+  return error instanceof Error && error.name === 'TimeoutError';
+}
+
 // The in-page watchdog handles stalled frames. Leave time for slow software
 // rendering and keep an outer deadline if the browser-side promise never settles.
 export async function waitForReport(
   download: Pick<Locator, 'waitFor'>,
-  cancel: Pick<Locator, 'click'>,
+  cancel: Pick<Locator, 'click' | 'waitFor'>,
   onFailure: (message: string) => void,
+  readDiagnostic?: () => Promise<string | null>,
 ): Promise<void> {
   try {
-    await download.waitFor({ timeout: 90 * 60_000 });
+    await cancel.waitFor({ state: 'detached', timeout: 90 * 60_000 });
   } catch (error) {
+    if (!isTimeout(error)) {
+      throw error;
+    }
     onFailure(`Benchmark report was unavailable: ${String(error)}`);
     await cancel.click({ timeout: 15_000 }).catch(() => undefined);
     await download.waitFor({ timeout: 30_000 });
+    return;
+  }
+  try {
+    await download.waitFor({ timeout: 1_000 });
+  } catch (error) {
+    if (!isTimeout(error)) {
+      throw error;
+    }
+    const diagnostic = await readDiagnostic?.();
+    throw new Error(diagnostic || 'Benchmark finished without a report.', { cause: error });
   }
 }
 

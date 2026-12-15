@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
-import { sectionColumns } from '../src/layout/columns.js';
+import { sectionColumnPool } from '../src/layout/columns.js';
 import { createDecorationBuilder, createGroundBuilder } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -46,10 +46,10 @@ describe('runtime ground preparation', () => {
   it('clips the field and the authored perimeter separately', () => {
     const snapshot = packScene(fieldScene());
     const getGround = (u: number, v: number) =>
-      prepareGround(
+      prepareGround({
         snapshot,
-        snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
-      );
+        chunk: snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
+      });
     const corner = getGround(0, 0);
     const interior = getGround(1, 1);
     expect(interior.ground![0]!.rectangles).toEqual(new Float32Array([0, 0, 16, 16]));
@@ -84,7 +84,7 @@ describe('runtime ground preparation', () => {
       if (chunk.corridors.pathIndex.length === 0) {
         return [];
       }
-      const { polylines } = prepareGround(snapshot, chunk);
+      const { polylines } = prepareGround({ snapshot, chunk });
       const segments = polylines!.at(-1)!.segments;
       return Array.from({ length: segments.length / 15 }, (_, i) => {
         const row = Array.from(segments.subarray(i * 15, (i + 1) * 15));
@@ -179,7 +179,7 @@ describe('runtime ground preparation', () => {
       buildSpatialIndex({
         ...snapshot,
         chunks: snapshot.chunks.map((chunk) =>
-          chunk.corridors.t1[0] === 1 ? { ...chunk, corridors: sectionColumns([]) } : chunk,
+          chunk.corridors.t1[0] === 1 ? { ...chunk, corridors: sectionColumnPool(0).full } : chunk,
         ),
       }),
     ).toThrow('Missing snapshot path section');

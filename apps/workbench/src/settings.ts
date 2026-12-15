@@ -8,6 +8,9 @@ export const sceneLabels = {
   'labels-dense': 'Labels · Dense map',
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
+  'progressive-mixed': 'Progressive · Mixed tree',
+  'progressive-100k': 'Progressive · Flat 100k',
+  precomputed: 'Precomputed map · Overview only',
   'spatial-summaries': 'Spatial summaries',
   'lod-regions': 'LOD · Neighboring regions',
   'lod-uneven': 'LOD · Uneven branches',
@@ -16,6 +19,7 @@ export const sceneLabels = {
   'far-coords': 'Far coordinates · ±1e6',
 };
 export type ScenePreset = keyof typeof sceneLabels;
+export type PlacedPreset = Exclude<ScenePreset, 'precomputed' | `progressive-${string}`>;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
 

@@ -16,6 +16,7 @@
 }
 
 .perf-hud-budget,
+.perf-hud-graph,
 .perf-hud-metrics,
 .perf-hud-toggle {
   border: 1px solid #53606c;
@@ -28,6 +29,14 @@
   padding: 10px 14px;
   color: #ffce99;
   border-radius: 12px;
+}
+
+.perf-hud-graph {
+  max-width: min(36ch, calc(100vw - 32px));
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: #9ee3c9;
+  overflow-wrap: anywhere;
 }
 
 .perf-hud-metrics {
@@ -90,11 +99,13 @@
   background: #75c4ef;
 }
 
+.perf-hud[data-activity='unavailable'],
 .perf-hud[data-activity='lost'],
 .perf-hud[data-activity='failed'] {
   z-index: 4;
 }
 
+.perf-hud[data-activity='unavailable'] .perf-hud-indicator,
 .perf-hud[data-activity='lost'] .perf-hud-indicator,
 .perf-hud[data-activity='failed'] .perf-hud-indicator {
   background: #ff9a85;

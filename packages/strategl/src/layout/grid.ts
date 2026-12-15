@@ -97,19 +97,12 @@ export function groundAxisRange(origin: number, min: number, max: number): AxisR
   return range;
 }
 
-/** Visit intersected cells in path order without materializing intermediate sections. */
-export function forEachSlice(
-  range: AxisRange,
-  reverse: boolean,
-  visit: (cell: number, lo: number, hi: number) => void,
-): void {
-  const { origin, first, last, min, max } = range;
-  for (let i = reverse ? last : first; i >= first && i <= last; i += reverse ? -1 : 1) {
-    const lo = Math.max(cellStart(origin, i), min);
-    const hi = Math.min(boundary(origin, i + 1), max);
-    if (!(hi > lo)) {
-      throw new Error('Chunk split failed to advance');
-    }
-    visit(i, lo, hi);
+/** Clip one cell into reusable scratch space so callers can pause between sections. */
+export function readSlice(range: AxisRange, cell: number, out: { lo: number; hi: number }): void {
+  const { origin, min, max } = range;
+  out.lo = Math.max(cellStart(origin, cell), min);
+  out.hi = Math.min(boundary(origin, cell + 1), max);
+  if (!(out.hi > out.lo)) {
+    throw new Error('Chunk split failed to advance');
   }
 }

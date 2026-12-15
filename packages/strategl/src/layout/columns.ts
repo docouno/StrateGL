@@ -11,14 +11,15 @@ import {
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
+  // Place double-width columns first so pooled subarrays stay 8-byte aligned for any row count.
+  spanU: 'double',
+  spanV: 'double',
   entityIndex: 'uint',
   fragmentIndex: 'uint',
   u: 'float',
   v: 'float',
   baseZ: 'float',
   heightEnvelope: 'float',
-  spanU: 'double',
-  spanV: 'double',
 } as const;
 
 const groundSchema = {
@@ -110,14 +111,7 @@ export function readObjectColumns(
   if (columns === null || typeof columns !== 'object') {
     return false;
   }
-  const entityIndex = columns.entityIndex;
-  const fragmentIndex = columns.fragmentIndex;
-  const u = columns.u;
-  const v = columns.v;
-  const baseZ = columns.baseZ;
-  const heightEnvelope = columns.heightEnvelope;
-  const spanU = columns.spanU;
-  const spanV = columns.spanV;
+  const { entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV } = columns;
   if (!isTypedArray(entityIndex, 'Uint32Array')) {
     return false;
   }
@@ -251,7 +245,145 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
   return views as T;
 }
 
-function encoder<S extends Schema>(schema: S) {
+type ColumnPool<S extends Schema> = {
+  readonly full: Columns<S>;
+  slice(start: number, end: number): Columns<S>;
+};
+
+function bindColumnPool<S extends Schema>(
+  schema: S,
+  buffer: ArrayBuffer,
+  totalRows: number,
+): Columns<S> {
+  const full: Record<string, Uint32Array | Float32Array | Float64Array> = {};
+  let offset = 0;
+  for (const [key, type] of Object.entries(schema)) {
+    const View = columnTypes[type];
+    const column = new View(buffer, offset, totalRows);
+    offset += column.byteLength;
+    full[key] = column;
+  }
+  return full as unknown as Columns<S>;
+}
+
+function createColumnPool<S extends Schema>(schema: S, totalRows: number): ColumnPool<S> {
+  const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
+  const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
+  const full = bindColumnPool(schema, new ArrayBuffer(totalRows * rowBytes), totalRows);
+  return {
+    full,
+    slice(start: number, end: number): Columns<S> {
+      const view: Record<string, ArrayBufferView> = {};
+      for (const { key } of fields) {
+        view[key] = full[key]!.subarray(start, end);
+      }
+      return view as Columns<S>;
+    },
+  };
+}
+
+function packColumnPool<S extends Schema>(
+  schema: S,
+  sliceCount: number,
+  getSlice: (index: number) => Columns<S>,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared: boolean,
+): Columns<S> {
+  if (totalRows === 0) {
+    return createColumnPool(schema, 0).full;
+  }
+  const fields = Object.entries(schema).map(([key, type]) => {
+    const View = columnTypes[type];
+    return { key, bytes: View.BYTES_PER_ELEMENT };
+  });
+  const rowBytes = fields.reduce((sum, { bytes }) => sum + bytes, 0);
+  const firstKey = fields[0]!.key;
+  let buf: ArrayBuffer | undefined;
+  let pooled = true;
+  let prev = 0;
+  for (let i = 0; i < sliceCount; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = getSlice(i);
+      if (buf === undefined) {
+        buf = cols[firstKey]!.buffer;
+        if (buf.byteLength !== totalRows * rowBytes) {
+          pooled = false;
+          break;
+        }
+      }
+      let colBase = 0;
+      for (let f = 0; f < fields.length; f++) {
+        const { key, bytes } = fields[f]!;
+        const col = cols[key]!;
+        if (col.buffer !== buf || col.byteOffset !== colBase + prev * bytes) {
+          pooled = false;
+          break;
+        }
+        colBase += totalRows * bytes;
+      }
+      if (!pooled) {
+        break;
+      }
+      prev = end;
+    }
+  }
+  if (pooled && buf !== undefined) {
+    return bindColumnPool(schema, cloneShared ? buf.slice(0) : buf, totalRows);
+  }
+  const pool = createColumnPool(schema, totalRows).full;
+  prev = 0;
+  for (let i = 0; i < sliceCount; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = getSlice(i);
+      for (let f = 0; f < fields.length; f++) {
+        const key = fields[f]!.key;
+        (pool[key] as Uint32Array | Float32Array | Float64Array).set(
+          cols[key] as Uint32Array | Float32Array | Float64Array,
+          prev,
+        );
+      }
+      prev = end;
+    }
+  }
+  return pool;
+}
+
+export function packObjectPool(
+  sliceCount: number,
+  getSlice: (index: number) => ObjectColumns,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared = false,
+): ObjectColumns {
+  return packColumnPool(objectSchema, sliceCount, getSlice, ends, totalRows, cloneShared);
+}
+
+export function packGroundPool(
+  sliceCount: number,
+  getSlice: (index: number) => GroundColumns,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared = false,
+): GroundColumns {
+  return packColumnPool(groundSchema, sliceCount, getSlice, ends, totalRows, cloneShared);
+}
+
+export function objectColumnPool(totalRows: number): ColumnPool<typeof objectSchema> {
+  return createColumnPool(objectSchema, totalRows);
+}
+
+export function groundColumnPool(totalRows: number): ColumnPool<typeof groundSchema> {
+  return createColumnPool(groundSchema, totalRows);
+}
+
+export function sectionColumnPool(totalRows: number): ColumnPool<typeof sectionSchema> {
+  return createColumnPool(sectionSchema, totalRows);
+}
+
+function encoder<S extends Schema>(schema: S): (rows: readonly Row<S>[]) => Columns<S> {
   const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
   const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
   return (rows: readonly Row<S>[]): Columns<S> => {
@@ -270,12 +402,8 @@ function encoder<S extends Schema>(schema: S) {
   };
 }
 
-export const objectColumns: (rows: ObjectRow[]) => ObjectColumns =
+export const objectColumns: (rows: readonly ObjectRow[]) => ObjectColumns =
   /* @__PURE__ */ encoder(objectSchema);
-export const groundColumns: (rows: GroundRow[]) => GroundColumns =
-  /* @__PURE__ */ encoder(groundSchema);
-export const sectionColumns: (rows: SectionRow[]) => SectionColumns =
-  /* @__PURE__ */ encoder(sectionSchema);
 const encodeSpans = /* @__PURE__ */ encoder(spanSchema);
 
 export function pathSpanColumns(

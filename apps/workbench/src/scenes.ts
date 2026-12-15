@@ -3,20 +3,104 @@ import {
   Prisms,
   type AssemblySpecimen,
   type Engine,
+  type GraphSource,
   type SceneOptions,
 } from 'strategl';
 import {
   buildFlatScene,
   layoutGraph,
   packScene,
-  type Landmark,
+  type LayoutGraph,
   type Node,
   type PlacedScene,
   type SceneSnapshot,
 } from 'strategl/layout';
-import { lodPresets } from './lod-presets.js';
+import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
-import type { ScenePreset } from './settings';
+import { precomputedScene } from './precomputed.js';
+import type { PlacedPreset, ScenePreset } from './settings.js';
+
+function mixedGraph(): LayoutGraph {
+  const ports = [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }] as const;
+  return {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'branch', parentId: 'root' },
+      { id: 'inner', parentId: 'branch' },
+      { id: 'neighbor', parentId: 'root' },
+    ],
+    nodes: [
+      {
+        id: 'tower',
+        containerId: 'inner',
+        heightEnvelope: 4,
+        attributes: { metric: 1 },
+        ports,
+      },
+      {
+        id: 'low',
+        containerId: 'branch',
+        heightEnvelope: 4,
+        attributes: { metric: 0 },
+        footprint: [3, 1],
+        ports,
+      },
+      ...Array.from({ length: 12 }, (_, i) => ({ id: 'near-' + i, containerId: 'neighbor' })),
+    ],
+    landmarks: [{ id: 'marker', containerId: 'root', kind: 'fixture', footprint: [3, 2] }],
+    edges: [
+      {
+        id: 'cross',
+        source: { entityId: 'tower', portId: 'entry' },
+        target: { entityId: 'low', portId: 'entry' },
+        directed: true,
+        weight: 2,
+      },
+    ],
+  };
+}
+
+/** Leave placement, packing and the first camera fit to the engine for live graphs. */
+export function prepareSource(scene: ScenePreset, access: number) {
+  if (scene === 'precomputed') {
+    return {
+      kind: 'precomputed' as const,
+      source: precomputedScene(),
+      rootId: 'R',
+      peakId: 'n0',
+      specimenSource: null,
+      options: { lod: { maxInstances: 32_000 } },
+    };
+  }
+  if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
+    return { kind: 'placed' as const, ...preparePreset(scene) };
+  }
+  const large = scene === 'progressive-100k';
+  const graph: GraphSource = {
+    input: large ? flatPreset.graph() : mixedGraph(),
+    version: {
+      source: 'workbench',
+      view: scene,
+      data: '1',
+      access: String(access),
+      layout: 'prisms-grid-1',
+    },
+    ...(large && {
+      workerFactory: () =>
+        new Worker(new URL('./layout.worker.ts', import.meta.url), { type: 'module' }),
+    }),
+  };
+  return {
+    kind: 'graph' as const,
+    graph,
+    // Both presets put the root and the peak with the tallest envelope first.
+    // These two targets are available as soon as the overview is presented.
+    rootId: graph.input.containers[0]!.id,
+    peakId: graph.input.nodes[0]!.id,
+    specimenSource: large ? flatSpecimens(graph.input) : graph.input,
+    options: { lod: { maxInstances: large ? flatPreset.maxInstances : 48_000 } },
+  };
+}
 
 function multiFootprint(): PlacedScene {
   const nodes: Node[] = [1, 3].map((width) => ({
@@ -54,7 +138,7 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-function geometry(scene: ScenePreset): PlacedScene {
+function geometry(scene: PlacedPreset): PlacedScene {
   const preset = lodPresets[scene];
   if (preset) {
     return layoutGraph(preset.graph()).scene;
@@ -98,25 +182,26 @@ function geometry(scene: ScenePreset): PlacedScene {
   });
 }
 
-function presetData(scene: ScenePreset) {
+function presetData(scene: PlacedPreset) {
   if (scene === 'labels-sparse' || scene === 'labels-dense') {
     return streetMap(scene === 'labels-dense');
   }
   return { placed: geometry(scene), labels: scene === 'labels-regions' ? regionNames : undefined };
 }
 
-export function buildPreset(scene: ScenePreset): PlacedScene {
+export function buildPreset(scene: PlacedPreset): PlacedScene {
   return presetData(scene).placed;
 }
 
-export function preparePreset(scene: ScenePreset) {
+export function preparePreset(scene: PlacedPreset) {
   const { placed, labels } = presetData(scene);
   const preset = lodPresets[scene];
   const options: SceneOptions = {
     ...(preset && { lod: { maxInstances: preset.maxInstances } }),
     ...(labels && { labels }),
   };
-  return { placed, snapshot: packScene(placed), options };
+  const specimenSource = preset === flatPreset ? flatSpecimens(placed) : placed;
+  return { placed, snapshot: packScene(placed), options, specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {
@@ -124,25 +209,30 @@ export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnaps
 }
 
 let compiled: ReturnType<typeof compileWorldPack> | undefined;
-const targetCache = new WeakMap<PlacedScene, ReadonlyMap<string, string>>();
+export type SpecimenSource = Pick<LayoutGraph, 'nodes' | 'landmarks'> &
+  Partial<Pick<PlacedScene, 'placements'>>;
+const targetCache = new WeakMap<SpecimenSource, ReadonlyMap<string, string>>();
 
 /** Resolve the first live entity for each catalog entry only when opening Assets. */
-export function specimenTargets(scene: PlacedScene): ReadonlyMap<string, string> {
+export function specimenTargets(scene: SpecimenSource): ReadonlyMap<string, string> {
   const cached = targetCache.get(scene);
   if (cached) {
     return cached;
   }
   const world = (compiled ??= compileWorldPack(Prisms));
   const result = new Map<string, string>();
-  const heights = new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]));
+  const heights = scene.placements
+    ? new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]))
+    : null;
 
   function match(
-    entity: Node | Landmark,
+    entity: LayoutGraph['nodes'][number],
     kind: string | undefined,
     candidates: Set<AssemblySpecimen>,
   ) {
     const footprint = entity.footprint ?? [1, 1];
-    const size = { footprint, heightEnvelope: heights.get(entity.id)! };
+    const heightEnvelope = heights?.get(entity.id) ?? entity.heightEnvelope ?? 1;
+    const size = { footprint, heightEnvelope };
     const recipe = world.resolve({
       source: kind === undefined ? { type: 'node', ...size } : { type: 'landmark', kind, ...size },
       detail: 'full',
