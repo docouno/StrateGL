@@ -24,7 +24,7 @@ The multilingual street trial finally supplies a local copy of Liberation Mono u
 
 ## CPU probe coverage
 
-The untimed browser probe follows the renderer's known pixel buffers through typed array constructors, `TypedArray.from`, `set`, `slice`, `map`, `filter`, `with`, `toReversed`, `toSorted`, `ArrayBuffer.slice` and direct `structuredClone`. A copy into an unaccounted store invalidates the run regardless of the source view's size. Repeated writes to the same destination and aliases of an existing store add no bytes. The stress page checks these rules with small synthetic copies before starting a fresh measurement.
+The untimed browser probe follows the renderer's known pixel buffers through typed array constructors in the instrumented page (including the view’s constructor), `TypedArray.from`, `set`, `slice`, `map`, `filter`, `with`, `toReversed`, `toSorted`, `ArrayBuffer.slice` and direct `structuredClone`. A copy into an unaccounted store invalidates the run regardless of the source view's size. Repeated writes to the same destination and aliases of an existing store add no bytes. The stress page checks these rules with small synthetic copies before starting a fresh measurement.
 
 The probe also rejects unclassified allocations of at least 1 MiB and unclassified byte buffers of at least 4 KiB during text processing. Its scope excludes arbitrary JavaScript copy loops, nested object graphs, other realms and internal browser allocations.
 

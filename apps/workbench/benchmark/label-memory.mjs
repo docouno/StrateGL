@@ -128,6 +128,9 @@ export function trackLabelMemory(compareMasks = false) {
         return value;
       },
     });
+    // The global and a pixel view's own constructor must agree. Copies
+    // created through either reference need to enter the same ledger.
+    window[name].prototype.constructor = window[name];
   }
 
   // Native copies bypass the global constructors. Track direct copies of
@@ -169,6 +172,7 @@ export function trackLabelMemory(compareMasks = false) {
     const copies = [
       target,
       new Uint32Array(source),
+      new source.constructor(source),
       new Uint8ClampedArray(source),
       Uint32Array.from(source),
       source.buffer.slice(0),
