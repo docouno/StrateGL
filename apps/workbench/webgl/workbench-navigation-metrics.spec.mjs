@@ -1,5 +1,9 @@
 import { expect, test } from '@playwright/test';
-import { checkCoverage, packetAvailability } from '../benchmark/navigation-metrics-coverage.mjs';
+import {
+  checkCoverage,
+  packetAvailability,
+  residentPages,
+} from '../benchmark/navigation-metrics-coverage.mjs';
 
 test('requires a completed client read for every expansion in this installation', () => {
   const packets = packetAvailability([
@@ -61,4 +65,35 @@ test('requires a completed client read for every expansion in this installation'
   expect(() => draw(11, 'peak', 2)).toThrow('Incomplete or overlapping coverage');
   draw(12, 'peak', 2);
   expect(() => draw(13, 'exact', 2)).toThrow('Incomplete or overlapping coverage');
+});
+
+test('tracks a terminal across a reversal until its buffer is released', () => {
+  const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 5, maxV: 5, maxHeightZ: 1 };
+  const peak = [2, 0, 1, 1, 1];
+  const terminal = { partId: 1, bounds, runs: [], peak, objects: [peak] };
+  const root = { partId: 0, bounds, runs: [], children: [terminal] };
+  const geometry = new Map();
+  const owner = residentPages(root, 'plan', null, geometry);
+  function upload(id, offset) {
+    const handle = { id, kind: 'volume', object: true };
+    geometry.set(id, { handle, anchors: [offset, 0, 1, 1, 1] });
+  }
+  function draw(id, centerU, origin) {
+    const frame = { mode: 'plan', pose: { centerU, centerV: 0, zoom: 16 } };
+    const side = { instances: 1, buffers: [id], draws: [origin - centerU, 0, 1, 6] };
+    checkCoverage(frame, side, geometry, root, owner, null, () => true);
+  }
+  upload(1, 2);
+  draw(1, 0, 0);
+  upload(2, 0);
+  draw(2, 1, 2); // Same footprint on the summary side.
+  draw(1, 2, 0);
+  draw(2, 1, 2);
+  upload(3, 2);
+  expect(() => draw(3, 0, 0)).toThrow('Reuploaded a resident object page');
+  geometry.delete(3);
+  geometry.delete(1);
+  upload(4, 2);
+  draw(4, 0, 0);
+  expect(() => draw(4, 0, 1)).toThrow('Moved a resident object page');
 });

@@ -192,7 +192,12 @@ function checkFrames(windows, profiles, trees, host) {
           previous?.installation !== installation ||
           previous.storage.generation !== frame.storage.generation
         ) {
-          owner = residentPages(tree, frame.mode, selected === installation ? targets.A : null);
+          owner = residentPages(
+            tree,
+            frame.mode,
+            selected === installation ? targets.A : null,
+            geometry,
+          );
         } else if (released) {
           assert.ok(!releasedRoot, 'Deleted a page of the resident root');
           assert.ok(

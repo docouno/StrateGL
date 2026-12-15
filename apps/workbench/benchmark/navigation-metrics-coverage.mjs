@@ -103,7 +103,7 @@ function blocks(region, flat, visit) {
 // A packet owns its children's fields and summaries, or its own terminal.
 // The root also owns its summary. Match the entire uploaded page, including
 // offscreen rows, once its first draw supplies the world-space origin.
-export function residentPages(root, mode, target) {
+export function residentPages(root, mode, target, geometry) {
   const flat = mode === 'plan';
   const pages = [];
   function support(kind, u, v, w, h, z) {
@@ -147,7 +147,17 @@ export function residentPages(root, mode, target) {
     packet = packet.children[index];
   }
   const uploaded = new Set();
-  return (anchors, kind, available) => {
+  const lastTerminal = new Map();
+  return (anchors, kind, available, id) => {
+    // Exact rows have a unique terminal even outside the protected path.
+    // A row can return under a new handle only after the previous release.
+    if (kind === 'object') {
+      for (const anchor of anchors) {
+        const previous = lastTerminal.get(anchor);
+        assert.ok(!geometry.has(previous), 'Reuploaded a resident object page');
+        lastTerminal.set(anchor, id);
+      }
+    }
     const matches = (keys) => anchors.every((anchor) => keys.has(anchor));
     const owner = pages.find(({ partId, keys }) => matches(keys) && available(partId));
     if (!owner) {
@@ -224,7 +234,16 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
     assert.ok(Number.isInteger(copies) && copies >= 1 && copies <= 4);
     // Promoted peaks have a dedicated page at the object's lower corner.
     const peak = handle.object && count === 1 && anchors[0] === 0 && anchors[1] === 0;
+    const pageKind = peak ? 'peak' : kind;
     const page = op.owner === undefined ? [] : null;
+    if (pageKind === 'object') {
+      op.originU ??= u;
+      op.originV ??= v;
+      assert.ok(
+        Math.abs(op.originU - u) < 1e-5 && Math.abs(op.originV - v) < 1e-5,
+        'Moved a resident object page',
+      );
+    }
     for (let j = 0; j < anchors.length; j += stride) {
       for (let k = 0; k < copies; k++) {
         const x = u + anchors[j] + 2 * k;
@@ -232,7 +251,7 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
         const w = anchors[j + 2];
         const h = anchors[j + 3];
         const z = ground || flat ? 0 : anchors[j + 4];
-        page?.push(key(peak ? 'peak' : kind, x, y, w, h, z));
+        page?.push(key(pageKind, x, y, w, h, z));
         if (!visible(x, y, w, h, z)) {
           continue;
         }
@@ -244,7 +263,7 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
       }
     }
     if (page) {
-      op.owner = owner(page, kind, available);
+      op.owner = owner(page, pageKind, available, id);
     }
   }
   assert.equal(total, side.instances);
