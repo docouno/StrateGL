@@ -163,6 +163,32 @@ async function keyboard(page: Page, center: string) {
 }
 
 for (const mode of ['plan', 'isometric'] as const) {
+  test(
+    'restores a suppressed resident hover only after confirmation in ' + mode,
+    async ({ page }) => {
+      await openLeaves(page, mode, { controlled: true });
+      const confirm = () =>
+        page.evaluate(() => {
+          const { interaction, pyramid } = window.runtimeLab.engine;
+          interaction.sync({ installation: pyramid!, hover: 'B4' });
+        });
+      const initial = await visit(page, 'B');
+      await confirm();
+      const highlighted = await settle(page);
+      expect(highlighted.rows).toBeGreaterThan(initial.rows);
+      await visit(page, 'R');
+      const returned = await visit(page, 'B');
+      expect(returned).toMatchObject({ rows: initial.rows, resident: ['B4'] });
+      await page.evaluate(() => {
+        const { interaction, pyramid } = window.runtimeLab.engine;
+        interaction.sync({ installation: pyramid!, selection: [] });
+      });
+      expect((await settle(page)).rows).toBe(initial.rows);
+      await confirm();
+      expect((await settle(page)).rows).toBe(highlighted.rows);
+    },
+  );
+
   test('evicts the least recently shown leaf in ' + mode, async ({ page }) => {
     const { reads } = await openLeaves(page, mode, { owners: ['B', 'D', 'C'], motion: true });
     expect(await reads()).toEqual(['R']);

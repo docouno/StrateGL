@@ -1749,10 +1749,15 @@ export function createInteractionControllerWithLifetime(
           revision++;
         }
       }
-      const changedHover = nextHover !== hoveredId;
+      // A resident ID may have lost its highlight while off screen.
+      // Only a new, validated confirmation can restore it without a hit.
+      const refreshHover =
+        index.storage === 'pyramid' && syncedHover !== undefined && nextHover !== displayedHover;
+      const changedHover = nextHover !== hoveredId || refreshHover;
       if (
         !commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
           nextSelectionSet: nextSel?.set,
+          refreshHover,
         })
       ) {
         return;

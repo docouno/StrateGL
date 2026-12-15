@@ -26,7 +26,7 @@ function mapData(updated = false) {
 }
 
 // Start far enough out that no detail is requested. Delay the terminal of B
-// and the address of n14 independently, even after the consumer has gone away.
+// and individual addresses independently, even after the consumer has gone away.
 async function delayed(page: Page, options: { controlled?: boolean; motion?: boolean } = {}) {
   const graph = mapData();
   const data = fullDelivery(graph);
@@ -59,7 +59,7 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
         async locate(id, signal) {
           lookups.push(id);
           const value = await scene.source.locate(id, signal);
-          if (id !== 'n14') {
+          if (id !== 'n14' && id !== 'n1') {
             return value;
           }
           return new Promise((resolve, reject) => {
@@ -203,6 +203,84 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
   expect(proof.after).toEqual(proof.before);
 });
 
+for (const stage of ['pending lookup', 'submitted focus'] as const) {
+  test('settles a reveal on context loss with a ' + stage, async ({ page }) => {
+    const probe = await delayed(page);
+    const focused = stage === 'submitted focus';
+    const held = await probe.evaluateHandle(async ({ move, near, parts, addresses }, focused) => {
+      const { engine, canvas, gl, step, ticks } = window.runtimeLab;
+      const { calls, focus } = window.pyramidLab;
+      // The visible read in B can publish n13 while the address in A is still pending.
+      move(near);
+      await ticks(1);
+      let detached = 0;
+      const command = engine.pyramid!.reveal(focused ? 'n13' : 'n1', {
+        signal: {
+          aborted: false,
+          addEventListener() {},
+          removeEventListener() {
+            detached++;
+          },
+        },
+      });
+      await ticks(1);
+      parts[0]!.send();
+      await ticks(1);
+      const extension = gl.getExtension('WEBGL_lose_context')!;
+      const original = gl.isContextLost.bind(gl);
+      gl.isContextLost = () => {
+        const row = engine.interaction.getTarget('n13');
+        if (row?.storage === 'pyramid' && row.kind === 'node' && row.address.source === 'object') {
+          gl.isContextLost = original;
+          extension.loseContext();
+          if (focused) {
+            // Also exercise a loss handler reentering the submitting frame.
+            canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+          }
+        }
+        return original();
+      };
+      step(200);
+      const immediate = { detached, aborted: addresses[0]?.signal.aborted ?? null };
+      const reads = calls.length;
+      addresses[0]?.send(false);
+      if (!original()) {
+        throw new Error('Expected context loss after publishing the terminal');
+      }
+      await new Promise((resolve) =>
+        canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+      );
+      const state = engine.getStats().state;
+      const events = focus.map(({ next, source }) => [next?.id, source]);
+      const outcome = await Promise.race([command, Promise.resolve('pending')]);
+      return {
+        extension,
+        proof: { immediate, state, outcome, events, lateReads: calls.length - reads },
+      };
+    }, focused);
+    const proof = await held.evaluate((held) => held.proof);
+    expect(proof).toEqual({
+      immediate: { detached: 1, aborted: focused ? null : true },
+      state: 'lost',
+      outcome: focused ? 'focused' : 'cancelled',
+      events: focused ? [['n13', 'programmatic']] : [],
+      lateReads: 0,
+    });
+    expect(await page.evaluate(readState)).toMatchObject({
+      focusedId: focused ? 'n13' : null,
+      active: focused ? 'n13 in B' : null,
+    });
+    const frame = await held.evaluate(({ extension }) => {
+      extension.restoreContext();
+      return window.runtimeLab.engine.getStats().frameId;
+    });
+    await expect
+      .poll(() => page.evaluate(() => window.runtimeLab.step(200).frameId))
+      .toBeGreaterThan(frame);
+    expect(await page.evaluate(() => window.pyramidLab.focus.length)).toBe(proof.events.length);
+  });
+}
+
 test('publishes the active descendant before abort and signal cleanup can reenter', async ({
   page,
 }) => {
@@ -313,6 +391,31 @@ test('revocation from a label formatter detaches the completed command before re
     return { result: await command, sequence };
   });
   expect(proof).toEqual({ result: 'focused', sequence: ['detached', 'revoked'] });
+});
+
+test('releases the previous highlight during a reentrant map replacement', async ({ page }) => {
+  const probe = await delayed(page);
+  const proof = await probe.evaluate(async ({ move, near, parts, draw }) => {
+    const { engine, ticks, trace } = window.runtimeLab;
+    move(near);
+    await ticks(1);
+    engine.interaction.setFocus('B');
+    await draw();
+    const command = engine.pyramid!.reveal('n13');
+    await ticks(1);
+    parts[0]!.send();
+    let atRevoke = -1;
+    window.pyramidLab.onDescribe = () => {
+      delete window.pyramidLab.onDescribe;
+      engine.setScene(null);
+      atRevoke = trace.deletedBuffers;
+    };
+    await draw();
+    return { result: await command, atRevoke, after: trace.deletedBuffers };
+  });
+  expect(proof.result).toBe('focused');
+  expect(proof.atRevoke).toBeGreaterThan(0);
+  expect(proof.after).toBe(proof.atRevoke);
 });
 
 test('cancels a terminal request at keyboard intent and again inside the first draw', async ({

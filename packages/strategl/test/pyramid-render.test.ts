@@ -419,6 +419,71 @@ function packets(graph: LayoutGraph) {
   return { root, parts };
 }
 
+it('replays a deep path once for the first visible roof, then rechecks its queued sibling', () => {
+  const chain = Array.from({ length: 30 }, (_, i) => ({
+    id: 'c' + i,
+    parentId: i ? 'c' + (i - 1) : null,
+  }));
+  const parentId = chain.at(-1)!.id;
+  const { root, parts } = packets({
+    containers: [...chain, { id: 'A', parentId }, { id: 'B', parentId }],
+    nodes: [2800, 2300, 2801, 2300].map((heightEnvelope, i) => ({
+      id: 'n' + i,
+      containerId: i === 3 ? 'B' : 'A',
+      heightEnvelope,
+      attributes: { metric: 0 },
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const base = preparePyramidScene(root, world, 'mounted', { maxInstances: 32_000 });
+  const { snapshot } = base.stage(parts);
+  const roof = snapshot.objects.find((o) => o.id === 'n0')!;
+  const offset = 0.2 - Math.sqrt(1.5) * roof.height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 8,
+    centerU: roof.u + offset,
+    centerV: roof.v + offset,
+    zoom: 32,
+  });
+  let climbs = 0;
+  let outlines = 0;
+  const regions = snapshot.model.regions.map((region) => ({
+    ...region,
+    get parent() {
+      climbs++;
+      return region.parent;
+    },
+  }));
+  const selector = createSelector(buildPyramidTargetIndex(snapshot), {
+    ...snapshot.model,
+    regions,
+  });
+  const focus = { id: roof.id, revision: 1 };
+  const prices = {
+    cost: () => 1,
+    focusCost() {
+      outlines++;
+      return { cost: 1, reserve: 0 };
+    },
+  };
+  // Every summary misses the viewport. A needs the entire path, B's
+  // summary and one focus outline. A fresh retry also needs one spare row.
+  const count = chain.length + 2;
+  const refused = selector.select(camera, count, focus, prices);
+  expect(refused.active).toEqual([]);
+  expect(refused.requiredInstances).toBe(count + 2);
+  expect(outlines).toBe(2);
+  // Opening A makes B's pending offer viable even though B has no visible roof.
+  const shown = selector.select(camera, count + 1, focus, prices, refused);
+  expect([...shown.level.slice(-2)]).toEqual([COARSE, COARSE]);
+  expect(shown.cost).toBe(count + 1);
+  expect(climbs).toBeLessThanOrEqual(2 * count);
+  expect(outlines).toBe(5);
+});
+
 it('checks each summary and exact row at most once while opening siblings above ground', () => {
   const graph = broad(32);
   const { root, parts } = packets({

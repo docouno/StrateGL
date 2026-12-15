@@ -337,13 +337,13 @@ it('retains the first visible summary above the ground and probes past an unaffo
   expect(final.cost).toBe(30);
 });
 
-function aimAtRoof(camera: ViewportCamera, roof: PyramidObject, pitch: number) {
+function aimAtRoof(camera: ViewportCamera, roof: PyramidObject, pitch: number, inset = 4) {
   const zoom = pitch / Math.sqrt(1.25);
-  const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
+  const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - inset) / zoom;
   camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
 }
 
-function isolatedRoof() {
+function isolatedRoof(count = 50) {
   const { root, project, open, loaded } = delivery(
     {
       containers: [
@@ -351,7 +351,7 @@ function isolatedRoof() {
         { id: 'A', parentId: 'R' },
         { id: 'B', parentId: 'A' },
       ],
-      nodes: [28, ...Array<number>(48).fill(23), 29].map((heightEnvelope, i) => ({
+      nodes: [28, ...Array<number>(count - 2).fill(23), 29].map((heightEnvelope, i) => ({
         id: 'B' + i,
         containerId: 'B',
         heightEnvelope,
@@ -365,7 +365,7 @@ function isolatedRoof() {
   const parent = open(root);
   const b = open(parent);
   const roof = b.objects.find((o) => o.id === 'B0')!;
-  const peak = b.objects.find((o) => o.id === 'B49')!;
+  const peak = b.summary.peak!;
   const offset = 0.2 - Math.sqrt(1.5) * peak.height;
   const camera = createViewportCamera({
     mode: 'isometric',
@@ -386,7 +386,7 @@ function isolatedRoof() {
   return {
     camera,
     interaction,
-    aim: (pitch: number) => aimAtRoof(camera, roof, pitch),
+    aim: (pitch: number, inset?: number) => aimAtRoof(camera, roof, pitch, inset),
     model: project(),
     partId: b.ref.partId,
     parent,
@@ -394,6 +394,78 @@ function isolatedRoof() {
     project,
   };
 }
+
+it.each([false, true])(
+  'restores an eligible roof after the root exceeds the budget (parent evicted %s)',
+  (evicted) => {
+    const { camera, interaction, aim, model, partId, parent, loaded, project } = isolatedRoof(9);
+    const draw = model.replay(camera, 1, 11, { interaction });
+    aim(6);
+    expect(draw().view.targets.visible('B0')).toBe(true);
+    interaction.selection = ['R'];
+    interaction.selected.add('R');
+    aim(5.5, 8);
+    const shown = draw();
+    expect(shown.count).toBe(9);
+    if (evicted) {
+      loaded.delete(partId);
+      loaded.delete(parent.ref.partId);
+    }
+    const replay = evicted
+      ? project().replay(camera, 1, 11, { interaction, history: shown.lod.history! })
+      : draw;
+    // Panning the root into view also brings its mandatory selection outline.
+    aim(5.5, 31);
+    const refused = replay();
+    expect(refused.choice.requiredInstances).toBe(14);
+    expect(refused.view.targets.unsupported).toBe(true);
+    expect(refused.lod.used).toEqual([]);
+    expect(refused.lod.demand).toEqual([]);
+    aim(5.5, 8);
+    let resume = draw;
+    if (evicted) {
+      const pending = replay();
+      expect(pending.lod.demand).toEqual([parent.ref.partId]);
+      resume = model.replay(camera, 1, 11, { interaction, history: pending.lod.history! });
+    }
+    const restored = resume();
+    expect(restored.count).toBe(9);
+    const hit = pickScene(model.binding, camera, 320, 416, 'coarse', undefined, restored.view);
+    expect(hit).toMatchObject({
+      id: 'B0',
+      face: 'top',
+      address: { source: 'object', partId, row: 0 },
+    });
+
+    aim(5.1 - 1e-10, 31);
+    expect(resume().choice.requiredInstances).toBe(14);
+    aim(5.5, 8);
+    expect(resume().view.targets.visible('B0')).toBe(false);
+  },
+);
+
+it('drops only the offscreen branch when the root exceeds the budget', () => {
+  const { root, loaded, open, project } = delivery(summaryGraph());
+  for (const part of loaded.values()) {
+    for (let i = 0; i < part.children.length; i++) {
+      open(part, i);
+    }
+  }
+  const model = project();
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 1280, heightCss: 720, zoom: 3 });
+  const shown = model.replay(camera, 1)();
+  expect(shown.view.targets.visible('n1')).toBe(true);
+  expect(shown.view.targets.visible('n13')).toBe(true);
+  const { u, v } = root.children.find((c) => c.summary.id === 'B')!.summary.peak!;
+  camera.resize(1, 1);
+  camera.flyTo({ centerU: u + 0.5, centerV: v + 0.5, zoom: 2.75 }, 0);
+  const refused = model.replay(camera, 1, 1, { history: shown.lod.history! })();
+  expect(refused.view.targets.unsupported).toBe(true);
+  camera.resize(1280, 720);
+  const restored = model.replay(camera, 1, 32_000, { history: refused.lod.history! })();
+  expect(restored.view.targets.visible('n1')).toBe(false);
+  expect(restored.view.targets.visible('n13')).toBe(true);
+});
 
 it.each([55, 56])(
   'reprices the retained roof after focus and selection clear at %i rows',

@@ -1264,7 +1264,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else if (nextMap) {
         scene = nextMap;
         highlights = overlay;
-        staging = stagedOverlay = undefined;
+        staging = undefined;
+        // Publication can revoke the installation from inside an observer.
+        // Keep both owners reachable by teardown until the old pages retire.
+        stagedOverlay = oldHighlights;
         residentRevision = frameCache!;
       }
       lodFrame = preparedLod;
@@ -1304,14 +1307,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       regions = candidate;
       pressed = undefined;
       directDetail = detail;
-      presentation!.commit();
+      const committedInput = input!;
+      const committedPresentation = presentation!;
+      committedPresentation.commit();
       committedFrame = true;
-      if (nextMap) {
-        renderer.batchSceneChunks(() => {
-          nextMap!.commit(renderer);
-          oldHighlights?.dispose();
-        }, true);
-      }
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         if (oldHighlights || previous) {
@@ -1321,13 +1320,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }, true);
         }
       }
-      if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
-        return;
-      }
-      const committedInput = input!;
-      committedInput.commit();
-      if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
-        return;
+      if (binding.storage !== 'pyramid') {
+        if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
+          return;
+        }
+        committedInput.commit();
+        if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
+          return;
+        }
       }
       const { canvas } = attachment!;
       if (canvas.style.visibility) {
@@ -1340,9 +1340,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         cameraMap = { source, view };
         interaction.set(controller!);
       }
-      if (animated || lodFrame?.transitioning) {
-        invalidate();
-      }
+      // The submitted focus, its command result and ARIA belong to one frame.
+      // Even a press recheck or retiring old GPU pages can report context loss.
       let failure: { error: unknown } | undefined;
       if (navigation && !opening) {
         try {
@@ -1350,14 +1349,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         } catch (error) {
           failure = { error };
         }
-        if (scene !== binding) {
-          return;
-        }
       }
       try {
-        presentation!.flush();
+        committedPresentation.flush();
       } catch (error) {
-        failure = { error };
+        failure ??= { error };
+      }
+      if (nextMap) {
+        renderer.batchSceneChunks(() => {
+          nextMap!.commit(renderer);
+          oldHighlights?.dispose();
+        }, true);
+        stagedOverlay = undefined;
+      }
+      if (scene === binding && (animated || lodFrame?.transitioning)) {
+        invalidate();
+      }
+      if (binding.storage === 'pyramid' && scene === binding && presentedView()) {
+        committedInput.commit();
       }
       if (opening && scene === binding) {
         try {
@@ -1390,9 +1399,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         failure ??= { error };
       }
       // Publish input and accessibility before a supplier can observe a new view.
-      if (cache && scene === binding && presentedView()) {
-        const { used, demand, demandKey } = lodFrame!;
-        cache.commit(used, demand, presentation!.selected, demandKey);
+      if (cache && scene === binding) {
+        if (presentedView()) {
+          const { used, demand, demandKey } = lodFrame!;
+          cache.commit(used, demand, committedPresentation.selected, demandKey);
+        } else if (scene === binding && renderer.state === 'ready') {
+          // isContextLost() can precede the event by a task. A late location
+          // must not start a read in the intervening microtasks.
+          pauseNavigation();
+        }
       }
       if (failure) {
         throw failure.error;

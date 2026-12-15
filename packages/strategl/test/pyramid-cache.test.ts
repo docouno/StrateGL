@@ -495,6 +495,53 @@ it('does not follow a mismatched location or search adjacent branches for an abs
   expect(locate).toHaveBeenCalledTimes(1);
 });
 
+it('rejects a cold hint as soon as the parent reveals a different primary address', async () => {
+  const { runtime, reads, locations, reveal } = prepare(summaryGraph());
+  const target = reveal('A1', { ...locations.get('A2')!, id: 'A1' });
+  reads[0]!.succeed();
+  await settle();
+  expect(reads).toHaveLength(1);
+  expect(await target.result).toBe('error');
+  expect(runtime.detail().lastError?.operation).toBe('locate');
+});
+
+it('checks a lookup against an exact row that arrived while it was pending', async () => {
+  const { runtime, reads, ids, locations, locate } = prepare();
+  let answer!: (location: PyramidLocation) => void;
+  locate.mockReturnValueOnce(
+    new Promise((resolve) => {
+      answer = resolve;
+    }),
+  );
+  const target = runtime.resolve('A1', undefined, new AbortController().signal);
+  runtime.commit([], [ids[0]!], [], 1);
+  reads[0]!.succeed();
+  await settle();
+  answer({ ...locations.get('B1')!, id: 'A1' });
+  await settle();
+  expect(reads).toHaveLength(1);
+  expect(await target).toBe('error');
+  expect(runtime.detail().lastError?.operation).toBe('locate');
+});
+
+it.each([true, false])(
+  'ends a conflicting route while its packet is pending (shared %s)',
+  async (shared) => {
+    const { runtime, reads, ids, locations, reveal } = prepare();
+    const target = reveal('A1', { ...locations.get('B1')!, id: 'A1' });
+    runtime.commit([], ids.slice(0, shared ? 2 : 1), [], 1);
+    reads[1]!.succeed();
+    await settle();
+    expect(runtime.detail().lastError?.operation).toBe('locate');
+    expect(await target.result).toBe('error');
+    expect(reads[0]!.signal.aborted).toBe(!shared);
+    reads[0]!.succeed();
+    await settle();
+    expect(runtime.parts.has(ids[1]!)).toBe(shared);
+    expect(runtime.detail().pending).toBe(0);
+  },
+);
+
 it('limits the lookup request before sending, then bounds and validates its response separately', async () => {
   const locate = vi.fn((id: string) => Promise.resolve({ id, terminal: 0, version }));
   const { runtime, reads } = prepare(leaves(), 8, { locate });
@@ -634,6 +681,24 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     }
     expect(reads.map((read) => read.id)).not.toContain(child.partId);
     runtime.commit([], ids.slice(1), [], 3);
+    expect(runtime.detail().budgetBlocked).toBe(0);
+  },
+);
+
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'keeps a path over cache.%s blocked while visibility slots are full',
+  (axis) => {
+    const { runtime, reads, ids } = prepare(leaves([80, 2, 2, 2, 2]), (root, children) => ({
+      ...limits,
+      [axis]: capacity(root, [children[0]!], 1)[axis] - 1,
+    }));
+    // A misses by one even without reservations. E only needs a free slot.
+    for (let turn = 0; turn < 3; turn++) {
+      runtime.commit([], ids, [], 1);
+      expect(runtime.detail()).toMatchObject({ pending: 3, budgetBlocked: 1 });
+    }
+    expect(reads.map((read) => read.id)).toEqual(ids.slice(1, 4));
+    runtime.commit([], ids.slice(1), [], 1);
     expect(runtime.detail().budgetBlocked).toBe(0);
   },
 );
@@ -1150,6 +1215,27 @@ async function competingRoofs(centerU: number, failC = false) {
   return { ...map, readsFor };
 }
 
+it('finishes a reachable roof while a stalled read keeps another prefix unaffordable', async () => {
+  const { open, camera, frame, reply, pending, id, finish, requests } = roofMap(
+    ['AB', 'AC', 'DE', 'DF', 'G', 'H'],
+    'HAB',
+    { heights: [100, 90, 101], textSizes: { B: 300, E: 400, F: 400 } },
+  );
+  open();
+  camera.flyTo({ centerU: -54, centerV: -109, zoom: 10 }, 0);
+  frame();
+  await reply('A');
+  frame();
+  const stalled = pending().find((read) => read.id === id('H'))!;
+  await reply('D');
+  // Neither E nor F fits beside H and D. Releasing D makes room for A and B.
+  expect((await finish(1, 'H')).view.targets.visible('B0')).toBe(true);
+  expect(pending()).toEqual([stalled]);
+  const settled = requests();
+  frame();
+  expect(requests()).toBe(settled);
+});
+
 it('retains a visible sibling while its larger neighbor is over budget', async () => {
   const { finish, runtime, readsFor } = await competingRoofs(-52);
   expect((await finish()).view.targets.visible('C0')).toBe(true);
@@ -1334,6 +1420,53 @@ it.each([false, true])(
   },
 );
 
+it('uses the fourth slot when a route joins a stalled visible read', async () => {
+  const { camera, frame, requests, hooks, revealRow, reply } = roofMap(
+    ['A', 'B', 'C', 'D'],
+    'ABCD',
+  );
+  camera.setViewMode('plan');
+  camera.flyTo({ centerU: 3, centerV: 3, zoom: 10 }, 0);
+  frame();
+  expect(requests()).toBe('ABC');
+  hooks.changed.mockClear();
+  const target = revealRow();
+  await settle();
+  if (hooks.changed.mock.calls.length) {
+    frame();
+  }
+  expect(requests()).toBe('ABCD');
+  await reply('D');
+  expect(frame().view.targets.visible('D0')).toBe(true);
+  target.cancel();
+  expect(await target.result).toBe('cancelled');
+});
+
+it('reconsiders a queued neighbor after an offscreen route releases its reservation', async () => {
+  const { camera, frame, pending, id, hooks, revealRow, reply } = roofMap(
+    ['H', 'AB', 'AC', 'AG', 'D'],
+    'ABCGH',
+    { textSizes: { D: 1400 } },
+  );
+  camera.setViewMode('plan');
+  camera.flyTo({ centerU: -10, centerV: 12.5, zoom: 20 }, 0);
+  frame();
+  await reply('A');
+  frame();
+  camera.flyTo({ centerU: 39.5, centerV: 17, zoom: 10 }, 0);
+  const target = revealRow();
+  expect(new Set(frame().lod.demand)).toEqual(new Set([...'BCGD'].map(id)));
+  expect(new Set(pending().map((read) => read.id))).toEqual(new Set([...'BCGH'].map(id)));
+  hooks.changed.mockClear();
+  target.cancel();
+  expect(await target.result).toBe('cancelled');
+  if (hooks.changed.mock.calls.length) {
+    frame();
+  }
+  await reply('D');
+  expect(frame().view.targets.visible('D0')).toBe(true);
+});
+
 it('shares the protection calculation across refusals, then refreshes it on the next commit', () => {
   const { runtime, ids } = prepare(leaves(), 0);
   const protect = vi.spyOn(PyramidResidency.prototype, 'protect');
@@ -1389,16 +1522,21 @@ it('keeps the selector order for a shallower neighbor when the full frontier fit
   expect(requests()).toBe('AEB');
 });
 
-it.each(['B', 'C'])('retries an interrupted sibling even if %s never fits', async (large) => {
-  const base = leaves([0, 3, 3, 3, 3]);
+it.each(['B', 'C', 'both'])('prices suspended paths when %s cannot fit', async (large) => {
+  // D sets the remaining budget after reopening A. In the split case
+  // B exceeds only its bytes and C only its records.
+  const split = large === 'both';
+  const sizes: Record<string, number> = split ? { B1: 800, D1: 400 } : { [large + '1']: 5 };
+  const base = leaves(split ? [0, 3, 5, 4, 4] : [0, 3, 3, 3, 3]);
   const graph: LayoutGraph = {
     ...base,
     containers: base.containers.map((item) =>
       item.id === 'B' || item.id === 'C' ? { ...item, parentId: 'A' } : item,
     ),
-    nodes: base.nodes.map((item) =>
-      item.id === large + '1' ? { ...item, attributes: { label: 'extra' } } : item,
-    ),
+    nodes: base.nodes.map((item) => {
+      const size = sizes[item.id];
+      return size ? { ...item, attributes: { label: 'x'.repeat(size) } } : item;
+    }),
   };
   const { runtime, reads, opened } = prepare(graph, (root, children) => {
     const budget = opening(root);
@@ -1419,6 +1557,11 @@ it.each(['B', 'C'])('retries an interrupted sibling even if %s never fits', asyn
   reads[2]!.succeed();
   await settle();
   runtime.commit([], [a!], [], 1);
+  if (split) {
+    expect(reads.map((read) => read.id)).toEqual([a, e, d]);
+    expect(runtime.detail()).toMatchObject({ pending: 0, budgetBlocked: 1 });
+    return;
+  }
   expect(reads.map((read) => read.id)).toEqual([a, e, d, a]);
   reads[3]!.succeed();
   await settle();

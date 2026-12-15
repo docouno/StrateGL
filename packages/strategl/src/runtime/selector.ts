@@ -45,7 +45,7 @@ interface MissingStep {
 export interface Selection {
   readonly level: Uint8Array;
   readonly active: readonly number[];
-  /** Previously admitted steps still eligible while the only roof is unavailable. */
+  /** Previously admitted steps still eligible while coverage is unavailable. */
   readonly held: readonly number[];
   readonly missing: ReadonlyMap<number, MissingStep>;
   readonly openOrder: Uint32Array;
@@ -153,6 +153,7 @@ export function visibleExtent(
   root: number,
   camera: CameraView,
   retained?: Uint32Array,
+  includeUnloaded = false,
 ): number {
   const part = regions[root]!;
   let best = 0;
@@ -170,7 +171,10 @@ export function visibleExtent(
     } else if (child.extent > best && intersects(camera, child.bounds)) {
       // In the hysteresis band an open group can have only closed children.
       // A new focus path needs an eligible terminal, even in a fully visible group.
-      if ((!retained || !child.children.length) && contains(camera, child.bounds)) {
+      if (
+        (includeUnloaded && child.unloaded) ||
+        ((!retained || !child.children.length) && contains(camera, child.bounds))
+      ) {
         best = child.extent;
       } else if (child.children.length) {
         i++;
@@ -391,6 +395,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const delta = new Float64Array(size);
   const extra = new Float64Array(size);
   const volumeDelta = new Int32Array(precomputed ? size : 0);
+  const emptyAt = new Uint32Array(precomputed ? size : 0);
   const demand: number[] = [];
   const ancestors: number[] = [];
   let focusDeferred = false;
@@ -446,9 +451,6 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
 
     function prioritize(i: number, pitch: number, full: boolean, retained?: number) {
       const part = regions[i]!;
-      if (!covered && retained) {
-        held.push(i);
-      }
       const focused = i <= goal && goal < part.end && (!full || focusObject);
       queue.priority[i] = focused ? 0 : retained || Infinity;
       queue.measure[i] = pitch;
@@ -461,28 +463,15 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     // Stay inside this branch and stop at physical container boundaries.
     function probeGroups(i: number) {
       const end = regions[i]!.end;
-      // These probes bypass offer() on their ancestors. Retain the eligible
-      // prefix only when we reach an unresolved frontier below it.
-      let confirmed = held.length;
-      if (!covered && previous?.openOrder[i]) {
-        held.push(i);
-      }
       for (let j = i + 1; j < end;) {
         const child = regions[j]!;
         if (child.kind !== 'primary' && intersects(camera, child.bounds)) {
           const pitch = camera.cellPitchCss(child.extent);
           const retained = previous?.openOrder[j];
           if (reaches(pitch, summaryThreshold(retained))) {
-            while (held.length > confirmed && regions[held[held.length - 1]!]!.end <= j) {
-              held.pop();
-            }
             if (child.unloaded) {
               prioritize(j, pitch, false, retained);
-              confirmed = held.length;
             } else {
-              if (!covered && retained) {
-                held.push(j);
-              }
               j++;
               continue;
             }
@@ -490,7 +479,6 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         }
         j = child.end;
       }
-      held.length = confirmed;
     }
 
     // Seed each region with its summary contribution. Its one offer replaces
@@ -506,7 +494,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
 
     // Only the focus outline can depend on the rest of the candidate. Keep
     // both local price deltas across retries, including incoming neighbors.
-    function offer(i: number): void {
+    function offer(i: number, parentCoverage = covered): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
       if (full && model.coarseOnly) {
@@ -559,6 +547,11 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
       delta[i] = change;
       extra[i] = withBand - change;
+      if (aboveGround) {
+        // The parent may itself be a probe. Its coverage includes all
+        // required siblings and remains valid until another step succeeds.
+        emptyAt[i] = parentCoverage + volumeDelta[i]! === 0 ? order + 1 : 0;
+      }
       prioritize(i, pitch, full, retained);
     }
 
@@ -569,6 +562,36 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         openOrder[i] = fullOrder[i] = 0;
       }
       active.length = 0;
+      const blocked = required !== null || roofRefused || demand.length > 0;
+      if (!blocked || !precomputed || !previous) {
+        return result;
+      }
+
+      // Even the root can exceed the budget before any offers. Recheck
+      // only admitted steps, parent first. An unloaded frontier supplies
+      // an upper bound until its packet can confirm the visible extent.
+      for (const i of previous.active.length ? previous.active : previous.held) {
+        const prior = previous.openOrder[i];
+        if (!prior || (i !== root && !openOrder[regions[i]!.parent])) {
+          continue;
+        }
+        const extent = visibleExtent(index, regions, i, camera, undefined, true);
+        if (reaches(camera.cellPitchCss(extent), CLOSE_PITCH)) {
+          held.push(i);
+          openOrder[i] = prior;
+        }
+      }
+      for (const [partId, step] of previous.missing) {
+        const parent = index.snapshot.regionByPart.get(step.carrierId);
+        const kept = parent === undefined ? result.missing.has(step.carrierId) : openOrder[parent];
+        if (
+          kept &&
+          reaches(camera.cellPitchCss(step.extent), CLOSE_PITCH) &&
+          intersects(camera, step.bounds)
+        ) {
+          result.missing.set(partId, step);
+        }
+      }
       return result;
     }
 
@@ -617,29 +640,40 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         demand.push(region.partId!);
         continue;
       }
-      // Only a deeper roof may be visible. Each probe starts at the last
-      // accepted cut. Replay its missing ancestors with all visible siblings,
-      // without charging advances made while probing another branch.
       ancestors.length = 0;
       let first = i;
-      while (level[first] === HIDDEN) {
-        first = regions[first]!.parent;
-        ancestors.push(first);
+      let nextCovered = covered;
+      if (aboveGround && emptyAt[i] === order + 1) {
+        nextCovered = 0;
+      } else if (aboveGround) {
+        nextCovered += volumeDelta[i]!;
+        while (level[first] === HIDDEN) {
+          first = regions[first]!.parent;
+          ancestors.push(first);
+          nextCovered += volumeDelta[first]!;
+        }
       }
+      // Probe through empty summaries in queue order. Only replay the
+      // complete path and price its focus when a roof can actually appear.
+      if (!nextCovered) {
+        for (const j of region.children) {
+          if (visible[j]) {
+            offer(j, 0);
+          }
+        }
+        continue;
+      }
+
       const start = active.length;
       const prior = level[first]!;
       let change = delta[i]!;
       let extraBand = extra[i]!;
-      let nextCovered = covered + (aboveGround ? volumeDelta[i]! : 0);
       for (let k = ancestors.length - 1; k >= 0; k--) {
         const j = ancestors[k]!;
         level[j] = OPEN;
         showChildren(j);
         change += delta[j]!;
         extraBand += extra[j]!;
-        if (aboveGround) {
-          nextCovered += volumeDelta[j]!;
-        }
       }
       const stepStart = active.length;
       level[i] = replacement(region, prior);
@@ -652,9 +686,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
-      const empty = nextCovered === 0;
       const exceeds = nextCost + hold > budget;
-      if (!covered && !empty && exceeds) {
+      if (!covered && exceeds) {
         refused = true;
         if (reaches(queue.measure[i]!, OPEN_PITCH)) {
           // A fresh retry opens without retained priority and reserves 2% of its own limit.
@@ -663,12 +696,12 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
           required = Math.min(required ?? Infinity, minimum);
         }
       }
-      if (empty || exceeds) {
-        if ((empty || !covered) && region.children.length) {
+      if (exceeds) {
+        if (!covered && region.children.length) {
           for (let k = stepStart; k < active.length; k++) {
-            offer(active[k]!);
+            offer(active[k]!, nextCovered);
           }
-        } else if (!empty) {
+        } else {
           deferred[rejected++] = i;
         }
         level[first] = prior;
@@ -702,35 +735,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     }
     if (!covered) {
       roofRefused = refused;
-      hideRoot(required);
-      // Reprice a retained roof when outlines change, even below the entry
-      // threshold. Probes alone cannot grant history or publish a target.
-      if (previous && (refused || demand.length)) {
-        for (const i of held) {
-          openOrder[i] = previous.openOrder[i]!;
-        }
-        if (precomputed && previous.missing.size) {
-          // Parents are offered before children. Each evicted suffix starts
-          // at a still-eligible frontier and can only shrink while absent.
-          for (const [partId, step] of previous.missing) {
-            const parent = index.snapshot.regionByPart.get(step.carrierId);
-            const kept =
-              parent === undefined ? result.missing.has(step.carrierId) : openOrder[parent];
-            if (
-              kept &&
-              reaches(camera.cellPitchCss(step.extent), CLOSE_PITCH) &&
-              intersects(camera, step.bounds)
-            ) {
-              result.missing.set(partId, step);
-            }
-          }
-        }
-      } else {
-        held.length = 0;
-      }
-      return result;
+      return hideRoot(required);
     }
-    held.length = 0;
     for (let j = 0; j < rejected; j++) {
       if (queue.priority[deferred[j]!] === 0) {
         focusDeferred = true;
