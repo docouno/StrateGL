@@ -80,6 +80,18 @@ Invalid and repeated parameters fall back to their individual defaults.
 
 Run `make test` for deterministic fixtures, URL parsing, metric boundaries and the public-import check. Run `make test-webgl` for library and app browser tests. After the pinned image and dependencies are available, the browser suite runs offline with SwiftShader and read-only baselines. It checks real input and projection changes, camera-only buffer writes, context recovery, idle rendering and specimen pixels.
 
+Each group builds the same production app. Local runs check declarations and browser types for any selection. In CI the `workbench` job runs these shared checks once. Playwright discovers new tests under `apps/workbench/webgl` automatically. Only the file name determines the group, even in nested directories.
+
+| Local command | Test files |
+| --- | --- |
+| `make test-webgl group=benchmark` | `workbench-benchmark.spec.ts`, including all five 120-frame trajectories on the 10k scene |
+| `make test-webgl group=workbench` | All other files starting with `workbench-`, including visual regressions |
+| `make test-webgl group=engine` | All remaining test files |
+
+Use `make test-webgl WEBGL_OPTIONS='--grep @snapshot'` for visual comparisons across all groups. Preview them with `make test-webgl WEBGL_OPTIONS='--grep @snapshot --list'`. To focus on specific files locally, run `make test-webgl snapshot_options='runtime-pyramid workbench-precomputed'`.
+
+In CI the Workbench job checks that the three groups cover the full suite exactly once. Each browser job compares its execution report with full discovery on that runner. A missing, skipped, repeated or unexpected test fails the job. CI rejects focused tests, custom filters and snapshot updates.
+
 For an intentional visual change, run `make update-workbench-snapshots`, inspect the changed PNGs in `apps/workbench/webgl/baselines`, then rerun `make test-webgl`. Actual and diff images from failed comparisons go under `.artifacts/webgl/`. The update target uses the same pinned browser, viewport and device scale as the comparison.
 
 ## Measure performance

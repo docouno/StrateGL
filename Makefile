@@ -14,7 +14,21 @@ OPENING_DIR_ABS := $(abspath $(OPENING_DIR))
 .PHONY: test-webgl update-workbench-snapshots
 update-workbench-snapshots: snapshot_mount = --mount "type=bind,src=$(CURDIR)/apps/workbench/webgl/baselines,dst=/workspace/apps/workbench/webgl/baselines"
 update-workbench-snapshots: snapshot_options = --update-snapshots=all --grep @snapshot
+test-webgl update-workbench-snapshots: override export WEBGL_GROUP := $(value group)
+test-webgl update-workbench-snapshots: override export WEBGL_CI := $(if $(or $(filter true 1,$(CI) $(GITHUB_ACTIONS)),$(GITHUB_JOB)),true)
 test-webgl update-workbench-snapshots:
+	@case "$$WEBGL_GROUP" in \
+			''|engine|workbench|benchmark) ;; \
+			*) echo 'Expected group=engine, workbench or benchmark' >&2; exit 2 ;; \
+		esac; \
+		if [ -n "$$WEBGL_CI" ]; then \
+			if [ -z "$$WEBGL_GROUP" ] || [ "$$WEBGL_GROUP" != "$$GITHUB_JOB" ]; then \
+				echo 'WebGL group must match GITHUB_JOB' >&2; exit 2; \
+			fi; \
+			if [ -n "$(if $(or $(snapshot_mount),$(value snapshot_options),$(value WEBGL_OPTIONS)),options)" ]; then \
+				echo 'WebGL options and snapshot updates are local only' >&2; exit 2; \
+			fi; \
+		fi
 	@$(MAKE) --no-print-directory build app=workbench
 	@mkdir -p "$(WEBGL_ARTIFACTS_DIR)"
 	@set -eu; \
@@ -22,6 +36,7 @@ test-webgl update-workbench-snapshots:
 		printf 'WebGL test results: %s\n' "$$results"; \
 		docker run --rm --init --network none --shm-size=256m \
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+			--env WEBGL_GROUP --env CI="$$WEBGL_CI" \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
@@ -32,12 +47,16 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/package.json,dst=/workspace/packages/strategl/package.json,readonly" \
 			--mount "type=bind,src=$$results,dst=/test-results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
-			sh -ec 'emit_declarations() { node node_modules/typescript/bin/tsc --noEmit false --declaration --emitDeclarationOnly "$$@"; }; \
-				emit_declarations -p webgl/types --outDir /test-results/declarations && \
-				emit_declarations -p webgl/types/tsconfig.worker.json --outDir /test-results/declarations/bundler && \
-				emit_declarations -p webgl/types/tsconfig.worker.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext && \
-				node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json && \
-				node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
+			sh -ec 'if [ -z "$$CI" ] || [ "$$WEBGL_GROUP" = workbench ]; then \
+					echo "Checking WebGL declarations and browser types"; \
+					emit_declarations() { node node_modules/typescript/bin/tsc --noEmit false --declaration --emitDeclarationOnly "$$@"; }; \
+					emit_declarations -p webgl/types --outDir /test-results/declarations; \
+					emit_declarations -p webgl/types/tsconfig.worker.json --outDir /test-results/declarations/bundler; \
+					emit_declarations -p webgl/types/tsconfig.worker.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext; \
+					node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json; \
+				fi; \
+				if [ -n "$$CI" ]; then exec node webgl/ci.mjs; fi; \
+				exec node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
 
 .PHONY: benchmark-workbench
 benchmark-workbench: export BENCHMARK_CDP := $(cdp)
