@@ -408,9 +408,10 @@ async function depth(setup) {
       const zoom = scaleFactor * Math.max(5.05 / extent, between);
       const at = center(mode, peak, mode === 'plan' ? zoom : zoom / 2);
       await page.evaluate(() => window.journey.engine.interaction.clearSelection());
-      const state = await ui.fly(at);
+      await ui.fly(at);
       // The top can be smaller than one physical pixel on the way out.
       // Probe the same carrier as on descent at the exact projected center.
+      const state = await ui.aim(viewport.width / 2, viewport.height / 2);
       const proof = await ui.clickAt(viewport.width / 2, viewport.height / 2, state.frameId);
       assert.equal(proof.hit.id, peak.id);
       assert.equal(proof.hit.partId, step.parentPartId, 'Did not return to ' + step.summary.id);

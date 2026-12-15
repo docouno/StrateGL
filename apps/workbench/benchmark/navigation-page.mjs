@@ -291,6 +291,13 @@ export async function pageDriver(page, provider, mode, directory) {
     return { order, directions, focus };
   }
 
+  // A press also updates hover. Settle that frame before capturing the
+  // pixel so a delayed release still checks the exact same submission.
+  async function aim(x, y, pending) {
+    await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    return idle(pending);
+  }
+
   async function clickAt(x, y, frameId) {
     await page.evaluate(() => (window.journey.click = null));
     await Promise.all(
@@ -319,7 +326,7 @@ export async function pageDriver(page, provider, mode, directory) {
   async function sample(name, point, id, partId, pending = 0) {
     await controls(false);
     await page.evaluate(() => window.journey.engine.interaction.clearSelection());
-    const state = await idle(pending);
+    await idle(pending);
     const screen = await page.evaluate(
       ({ u, v, z }) => window.journey.engine.project(u, v, z, {}),
       point,
@@ -338,6 +345,7 @@ export async function pageDriver(page, provider, mode, directory) {
       x > 0 && y > 0 && x < viewport.width && y < viewport.height,
       'Probe outside viewport: ' + JSON.stringify({ point, screen }),
     );
+    const state = await aim(x, y, pending);
     const png = await page.screenshot({ path: directory + '/' + name + '.png' });
     const click = await clickAt(x, y, state.frameId);
     const rgb = await page.evaluate(
@@ -398,6 +406,7 @@ export async function pageDriver(page, provider, mode, directory) {
     sample,
     roof,
     interrupt,
+    aim,
     clickAt,
     reopen,
     controls,
