@@ -151,13 +151,22 @@ for (const mode of ['plan', 'isometric'] as const) {
       await expect(retry).toBeVisible();
       await expect(page.getByText('Some details failed to load. Retry in Controls.')).toBeVisible();
       const known = (id: string) => page.evaluate((id) => !!window.appTrace.readTarget?.(id), id);
+      // The frame loop may sleep while a sibling is still in flight. Start
+      // each independent visit with the complete visible working set.
+      async function settle() {
+        await page.waitForFunction(() => {
+          const stats = window.appTrace.readStats?.();
+          return stats?.idle && stats.pyramid?.state === 'ready' && !stats.pyramid.detail.pending;
+        });
+        await waitIdle(page);
+      }
       // The sibling remains navigable under the same root.
       await expect.poll(() => known('n13')).toBe(true);
       expect(await known('n1')).toBe(false);
       await retry.click();
       await expect.poll(() => known('n1')).toBe(true);
       await expect(retry).toBeHidden();
-      await waitIdle(page);
+      await settle();
       expect(reads.filter((entry) => entry === path)).toHaveLength(1);
       expect(reads.filter((entry) => entry === child)).toHaveLength(2);
 
@@ -165,6 +174,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       await page.getByRole('button', { name: 'Reopen map' }).click();
       await expect(retry).toBeVisible();
       await expect.poll(() => known('n13')).toBe(true);
+      await settle();
       expect(await known('n1')).toBe(false);
       const input = page.getByLabel('Map ID');
       const surface = page.getByRole('application');
@@ -173,7 +183,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         await input.fill('n1');
         await input.press('Enter');
         await expect(surface).toBeFocused();
-        await waitIdle(page);
+        await settle();
         expect(await frame(page)).toMatchObject({ focusedId: 'n1', selection: [] });
         await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Node n1, in A1');
         if (visit === 0) {
