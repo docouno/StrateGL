@@ -323,6 +323,35 @@ test.each(['sync', 'apply', 'appendLod'] as const)(
   },
 );
 
+test.each([false, true])(
+  'honors container changes during perimeter reads (reselect=%s)',
+  (reselect) => {
+    const snapshot = packScene(sampleScene());
+    const { controller, highlights, chunks, writes } = highlightFixture(snapshot, false);
+    controller.select('root');
+    const targets = controller.getHighlights();
+    const fragment = snapshot.fragments[0]!;
+    const u = fragment.u;
+    const clear = vi
+      .fn(() => u)
+      .mockImplementationOnce(() => {
+        controller.clearSelection();
+        highlights.sync(controller.getHighlights());
+        if (reselect) {
+          controller.select('root');
+          highlights.sync(controller.getHighlights());
+        }
+        return u;
+      });
+    Object.defineProperty(fragment, 'u', { get: clear });
+    highlights.sync(targets);
+    expect(clear).toHaveBeenCalled();
+    expect(writes).toHaveLength(reselect ? 1 : 0);
+    expect(chunks.size).toBe(reselect ? 1 : 0);
+    highlights.dispose();
+  },
+);
+
 test('does not revisit a target removed and reselected during LOD submission', () => {
   const snapshot = elevatedNode();
   const { controller, highlights, show, chunks } = highlightFixture(snapshot);
@@ -386,6 +415,51 @@ test('finishes a focused outline when a metric getter clears its selection', () 
   }
   highlights.dispose();
   expect(chunks.size).toBe(0);
+});
+
+test.each([false, true])('finishes a reshape interrupted by an unrelated patch (LOD=%s)', (lod) => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, cost, show } = highlightFixture(snapshot, lod);
+  highlights.sync(controller.getHighlights());
+  const before = lod ? show(['a']).rows : cost('a', 'full');
+  openSnapshot(snapshot).patchAttribute('a', 'metric', 0);
+  Object.defineProperty(snapshot.nodes[0]!.attributes, 'metric', {
+    get: vi
+      .fn(() => 0)
+      .mockImplementationOnce(() => {
+        highlights.patch('b');
+        return 0;
+      }),
+  });
+  highlights.patch('a', 'full');
+  expect(lod ? show(['a']).rows : cost('a', 'full')).toBeLessThan(before);
+  highlights.dispose();
+});
+
+test('rebuilds the focused LOD contour when a patch getter clears selection', () => {
+  const snapshot = elevatedNode();
+  const { controller, highlights, show, chunks } = highlightFixture(snapshot);
+  controller.setFocus('a');
+  highlights.sync(controller.getHighlights());
+  const previous = show(['a']);
+  openSnapshot(snapshot).patchAttribute('a', 'metric', 0);
+  const node = snapshot.nodes[0]!;
+  const attributes = node.attributes;
+  Object.defineProperty(node, 'attributes', {
+    get: vi
+      .fn(() => attributes)
+      .mockImplementationOnce(() => {
+        controller.clearSelection();
+        highlights.sync(controller.getHighlights());
+        return attributes;
+      }),
+  });
+  highlights.patch('a', 'full');
+  expect(chunks.has(previous.pages[0]!)).toBe(false);
+  const next = show(['a']);
+  expect(next.rows).toBeLessThan(previous.rows);
+  expect(next.lines[0]!.dash).toBeDefined();
+  highlights.dispose();
 });
 
 test.each([false, true])('keeps only the new role after a getter changes focus (LOD=%s)', (lod) => {
@@ -496,9 +570,12 @@ function focusAtEdge() {
     presentation,
   );
   let shown: ReturnType<typeof frame.prepare> | undefined;
-  function move(offset: number) {
+  function prepare(offset: number) {
     camera.flyTo({ centerU: maxU + offset, centerV: maxV + offset, zoom: 40 }, 0);
-    shown = frame.prepare(0, 0, true, shown && frame.selection, shown);
+    return frame.prepare(0, 0, true, shown && frame.selection, shown);
+  }
+  function move(offset: number) {
+    shown = prepare(offset);
     const changes = presentation.prepare(shown.targets);
     if (changes) {
       highlights.apply(changes);
@@ -510,8 +587,28 @@ function focusAtEdge() {
     presentation.flush();
     return { count, lines: pages.flatMap((id) => overlays.get(id)?.polylines ?? []) };
   }
-  return { snapshot, controller, highlights, overlays, cost, move };
+  return { snapshot, controller, highlights, overlays, cost, prepare, move };
 }
+
+test('reprices the next isometric frame after a patch during full contour pricing', () => {
+  const { snapshot, highlights, cost, prepare, move } = focusAtEdge();
+  const handle = openSnapshot(snapshot);
+  const coarse = cost('a');
+  const patch = vi.fn(() => {
+    handle.patchAttribute('a', 'metric', 0);
+    highlights.patch('a');
+    return 1;
+  });
+  Object.defineProperty(snapshot.nodes[0]!.attributes, 'metric', {
+    get: vi.fn(() => 1).mockImplementationOnce(patch),
+  });
+  prepare(0);
+  expect(patch).toHaveBeenCalledOnce();
+  const next = move(0);
+  expect(next.count).toBe(coarse);
+  expect(next.lines[0]!.segments).toHaveLength(coarse * 15);
+  highlights.dispose();
+});
 
 test.each([false, true])(
   'reuses the focus contour after an edge pan without keeping pages (selected %s)',

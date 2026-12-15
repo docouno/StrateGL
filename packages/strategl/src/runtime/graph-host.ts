@@ -30,7 +30,7 @@ import {
   type SceneBinding,
 } from './scene.js';
 
-export interface GraphSettings {
+interface GraphSettings {
   readonly lod: { maxInstances: number };
   readonly accents: Map<string, string>;
 }
@@ -105,7 +105,7 @@ export interface GraphHost {
   consumePending(): void;
   failPending(owner: Opening, replacement: PendingGraphDelivery, error: unknown): boolean;
   setDebug(flags: DebugFlags): void;
-  dispose(): Opening | undefined;
+  dispose(): { opening: Opening | undefined; pendingHighlights: RuntimeHighlights | undefined };
 }
 
 /** Coordinates progressive graph opening, staged WebGL upload, and revocation lifecycle. */
@@ -423,8 +423,9 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       graphNotification = undefined;
       graphFailure = undefined;
       waitingUploads = undefined;
+      const pendingHighlights = pending?.highlights;
       pending = undefined;
-      return detach();
+      return { opening: detach(), pendingHighlights };
     },
   };
 }

@@ -77,6 +77,7 @@ interface Piece {
 
 interface Entry {
   target: HighlightTarget;
+  patchRevision: number;
   readonly contours: Piece[];
   ground?: Map<GroundContour, ResourceId>;
   readonly decorations: Piece[];
@@ -175,13 +176,14 @@ export function createHighlights(
 
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
     if (!piece.segments) {
-      piece.segments = [];
+      const segments: number[] = [];
       appendFragmentPerimeter(
-        piece.segments,
+        segments,
         direct!.origin,
         direct!.chunks[piece.chunk]!,
         direct!.fragments[fragmentIndex]!,
       );
+      piece.segments = segments;
     }
     return piece.segments;
   }
@@ -193,7 +195,7 @@ export function createHighlights(
     variant: Variant,
     layer: Layer,
     segments: ArrayLike<number>,
-    origin: ArrayLike<number> = snapshot.chunks[chunk]!.origin,
+    origin: ArrayLike<number>,
   ): Piece {
     let groups = chunkPages.get(chunk);
     if (!groups) {
@@ -236,6 +238,17 @@ export function createHighlights(
       dirty.add(page);
     }
     pieces.length = 0;
+  }
+
+  function removeShape(entry: Entry, detail: AssemblyDetail): void {
+    const shape = entry.isoShapes.get(detail);
+    if (shape) {
+      const { piece } = shape;
+      piece.page.slots.delete(piece.row);
+      dirty.add(piece.page);
+      entry.contours.splice(entry.contours.indexOf(piece), 1);
+      entry.isoShapes.delete(detail);
+    }
   }
 
   function flush(fromDispose = false): void {
@@ -377,11 +390,16 @@ export function createHighlights(
     target: Exclude<HighlightTarget, { kind: 'container' }>,
     requested?: 'plan' | AssemblyDetail,
   ): void {
+    const before = revision;
     if (disposed) {
       return;
     }
     const object = placement(target);
-    if (!liveEntry(target.id, entry, target)) {
+    // Direct contours have no lazy retry when an unrelated target changes.
+    if (
+      !liveEntry(target.id, entry, target) ||
+      (lod ? revision !== before : entry.patchRevision > before)
+    ) {
       return;
     }
     const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
@@ -404,7 +422,10 @@ export function createHighlights(
         continue;
       }
       const { stage, height, flat, silhouette } = resolveIso(object, detail);
-      if (!liveEntry(target.id, entry, target)) {
+      if (
+        !liveEntry(target.id, entry, target) ||
+        (lod ? revision !== before : entry.patchRevision > before)
+      ) {
         return;
       }
       const previous = entry.isoShapes.get(detail);
@@ -499,6 +520,7 @@ export function createHighlights(
     } else {
       entry = {
         target,
+        patchRevision: 0,
         contours: [],
         decorations: [],
         debugRows: undefined,
@@ -523,9 +545,13 @@ export function createHighlights(
       for (const fragmentIndex of target.fragmentIndices) {
         for (const piece of fragmentRows[fragmentIndex]!) {
           const segments = perimeter(piece, fragmentIndex);
+          const origin = snapshot.chunks[piece.chunk]!.origin;
+          if (!liveEntry(target.id, entry, target)) {
+            return;
+          }
           if (segments.length > 0) {
             entry.contours.push(
-              write(piece.chunk, 'ground', piece.row, 'container', role, segments),
+              write(piece.chunk, 'ground', piece.row, 'container', role, segments, origin),
             );
           }
         }
@@ -583,6 +609,9 @@ export function createHighlights(
   }
 
   function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+    if (disposed) {
+      return 0;
+    }
     if (detail === 'plan') {
       return PLAN_EDGES;
     }
@@ -597,10 +626,14 @@ export function createHighlights(
       if (!target || target.kind === 'container') {
         throw new Error('Expected an object highlight');
       }
+      const before = revision;
       const object = placement(target);
+      if (disposed || revision !== before) {
+        return 0;
+      }
       const { silhouette } = resolveIso(object, detail);
       count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-      if (!disposed) {
+      if (!disposed && revision === before) {
         costs.set(id, count);
       }
     }
@@ -748,7 +781,7 @@ export function createHighlights(
         const target = targets.get(idAtSlot(snapshot, slots[i]!));
         if (target) {
           offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
-          if (revision !== before) {
+          if (disposed || revision !== before) {
             break;
           }
         }
@@ -757,7 +790,7 @@ export function createHighlights(
       for (const target of targets.values()) {
         if (view.targets.visible(target.id)) {
           offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
-          if (revision !== before) {
+          if (disposed || revision !== before) {
             break;
           }
         }
@@ -784,9 +817,11 @@ export function createHighlights(
       if (disposed) {
         return;
       }
+      revision++;
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
+        entry.patchRevision = revision;
         if (!lod) {
           updateObject(entry, entry.target);
         } else {
@@ -794,19 +829,23 @@ export function createHighlights(
             displayed && dominantRole(entry.target) !== 'hovered' && entry.isoShapes.has(displayed)
               ? displayed
               : undefined;
-          for (const [detail, shape] of entry.isoShapes) {
+          for (const detail of entry.isoShapes.keys()) {
             if (detail !== keep) {
-              shape.piece.page.slots.delete(shape.piece.row);
-              dirty.add(shape.piece.page);
-              const idx = entry.contours.indexOf(shape.piece);
-              if (idx >= 0) {
-                entry.contours.splice(idx, 1);
-              }
-              entry.isoShapes.delete(detail);
+              removeShape(entry, detail);
             }
           }
           if (keep) {
-            updateObject(entry, entry.target, keep);
+            const target = entry.target;
+            const before = revision;
+            updateObject(entry, target, keep);
+            if (
+              !disposed &&
+              entries.get(id) === entry &&
+              entry.patchRevision === before &&
+              (entry.target !== target || revision !== before)
+            ) {
+              removeShape(entry, keep);
+            }
           }
         }
         flush();
@@ -866,7 +905,7 @@ export function createHighlights(
             visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
         if (fits && !disposed && before === revision && flags === debug) {
           offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
-          if (!disposed && dirty.size) {
+          if (!disposed && revision === before && dirty.size) {
             flush();
           }
         }

@@ -112,7 +112,6 @@ export interface OverviewBinding {
   readonly lod: LodPages;
   readonly overview: Overview;
   readonly bounds: Bounds;
-  readonly accents: ReadonlyMap<string, string>;
   release(backend: RenderBackend): void;
 }
 
@@ -120,13 +119,11 @@ export interface ProgressiveSceneBinding {
   readonly kind: 'graph';
   readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
-  readonly targets: ValidatedTargetData | undefined;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
   readonly lod: LodPages;
   readonly overview: Overview;
   readonly bounds: Bounds;
-  readonly accents: ReadonlyMap<string, string>;
   release(backend: RenderBackend): void;
 }
 

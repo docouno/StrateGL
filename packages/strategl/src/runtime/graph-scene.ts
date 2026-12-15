@@ -47,9 +47,7 @@ import {
 } from './lod-pages.js';
 import {
   checkLodBudget,
-  copyContainerAccents,
   preparedPackResources,
-  validateContainerAccents,
   type OverviewBinding,
   type ProgressiveSceneBinding,
 } from './scene.js';
@@ -62,6 +60,7 @@ const DETAIL_PLAN = 1;
 const DETAIL_COARSE = 2;
 const DETAIL_FULL = 4;
 const DETAIL_DECOR = 8;
+const EMPTY_ACCENTS: ReadonlyMap<string, string> = new Map();
 
 type Registrations = Map<string, ChunkData>;
 
@@ -110,15 +109,24 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
 ): Generator<void | Wait, OverviewBinding | ProgressiveSceneBinding> {
   const budget = lod.maxInstances;
   checkLodBudget(budget);
+  const accents = containerAccents ?? EMPTY_ACCENTS;
   if (delivery.phase === 'complete') {
     check(validated !== undefined, 'Missing validated graph targets');
+    let checked = 0;
+    for (const id of accents.keys()) {
+      const slot = validated.slots.get(id);
+      check(slot !== undefined && slot < validated.containerCount, 'Invalid container accent');
+      if (++checked % 4096 === 0) {
+        yield;
+      }
+    }
   }
-  const accents = copyContainerAccents(containerAccents);
   const { templates, atlas } = preparedPackResources(world, true);
   const staged: Registrations = new Map();
   let stagedInstances = 0;
   const installedIds = new Set<string>();
   let released = false;
+  const dead = () => released || Boolean(isDisposed?.());
 
   function buildChunkData(chunk: RenderChunk): ChunkData {
     checkRevision(chunk.geometryRevision);
@@ -213,7 +221,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   function installLive(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
-    if (released || installedIds.has(id)) {
+    if (dead() || installedIds.has(id)) {
       return;
     }
     const data = buildChunkData(chunk);
@@ -222,8 +230,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     }
     installedIds.add(id);
     backend.installSceneChunk(id, data, overlay);
-    if (released) {
-      backend.setChunk(id, null);
+    if (dead()) {
+      if (!isDisposed?.()) {
+        backend.setChunk(id, null);
+      }
       installedIds.delete(id);
     }
   }
@@ -264,10 +274,6 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           regionByRank: new Int32Array(delivery.root.peak ? 1 : 0),
         }
       : delivery.model;
-
-  if (delivery.phase === 'complete' && accents.size) {
-    validateContainerAccents(accents, delivery.snapshot.containers, validated);
-  }
 
   const completeSnapshot: SceneSnapshot | undefined =
     delivery.phase === 'complete' ? delivery.snapshot : undefined;
@@ -545,6 +551,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       let rows = 0;
       for (let i = spec.first; i < spec.end; i++) {
         rows += fullRows(resolveRecipe(snap, chunk, spec.ordinals[i]!));
+        if (dead()) {
+          return 0;
+        }
       }
       spec.fullVolumeCount = rows;
     }
@@ -559,9 +568,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     needVolume: boolean,
     needDecor: boolean,
   ): number {
+    if (dead()) {
+      return 0;
+    }
     const spec = initDetailSpecs(part)[pageIndex]!;
     const rows = needVolume ? volumeCount(spec, mode !== 'plan' && level === FULL) : 0;
-    if (!needDecor) {
+    if (!needDecor || dead()) {
       return rows;
     }
     if (spec.decorCount === undefined) {
@@ -588,10 +600,13 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     needVolume: boolean,
     needDecor: boolean,
   ): void {
+    if (dead()) {
+      return;
+    }
     const spec = initDetailSpecs(part)[pageIndex]!;
     const repBit = mode === 'plan' ? DETAIL_PLAN : level === FULL ? DETAIL_FULL : DETAIL_COARSE;
     const missing = ((needVolume ? repBit : 0) | (needDecor ? DETAIL_DECOR : 0)) & ~spec.builtMask;
-    if (released || !missing) {
+    if (!missing) {
       return;
     }
     const snap = completeSnapshot!;
@@ -601,7 +616,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     if (missing & repBit) {
       const rep: Representation = mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
       const id = rep === 'full' ? spec.page.full!.volume : spec.page[rep];
-      const page = makePage(id, volumeCount(spec, rep === 'full'), fallbackMaterial);
+      const count = volumeCount(spec, rep === 'full');
+      if (dead()) {
+        return;
+      }
+      const page = makePage(id, count, fallbackMaterial);
       const nodeCount = chunk.nodes.entityIndex.length;
       let offset = 0;
       for (let i = spec.first; i < spec.end; i++) {
@@ -609,7 +628,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         const cols = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
         const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
         const recipe = resolveRecipe(snap, chunk, ordinal);
-        if (released) {
+        if (dead()) {
           return;
         }
         encode(page, offset, rep, cols.u[row]!, cols.v[row]!, cols.baseZ[row]!, recipe);
@@ -623,11 +642,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         volumes: [volumeFor(volBounds, originU, originV, page, rep === 'plan')],
       });
     }
-    if (missing & DETAIL_DECOR) {
+    if (missing & DETAIL_DECOR && !dead()) {
       const { decor } = spec.page.full!;
       const parts = typeof decor === 'string' ? 1 : decor.length;
       for (let i = 0; i < parts; i++) {
-        if (released) {
+        if (dead()) {
           return;
         }
         installLive(
@@ -655,9 +674,16 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     priceGrid,
     ensureGrid,
     priceSummaryBlocks: (part, mode) => lazySummary.priceBlocks(part, mode),
-    ensureSilhouette: (part) => lazySummary.ensureSilhouette(part),
+    ensureSilhouette(part) {
+      if (!dead()) {
+        lazySummary.ensureSilhouette(part);
+      }
+    },
     ensureSummaryBlocks: (part, mode) => lazySummary.ensureBlocks(part, mode),
     detailPages(part) {
+      if (dead()) {
+        return EMPTY_DETAIL;
+      }
       if (completeSnapshot) {
         initDetailSpecs(part);
       }
@@ -782,7 +808,6 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           snapshot: undefined,
           index: undefined,
           world,
-          accents,
           bounds: delivery.root.bounds,
           overview: lazySummary.summary.overview,
           lod: lodPages,
@@ -792,13 +817,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           kind: 'graph',
           storage: 'snapshot',
           snapshot: delivery.snapshot,
-          targets: validated,
           world,
           index: delivery.index,
           lod: lodPages,
           overview: lazySummary.summary.overview,
           bounds: delivery.model.regions[delivery.model.root]!.bounds,
-          accents,
           release,
         };
 

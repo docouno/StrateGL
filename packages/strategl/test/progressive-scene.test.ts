@@ -14,7 +14,7 @@ import { drain } from '../src/layout/steps.js';
 import type { GraphDelivery } from '../src/progressive/produce.js';
 import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
-import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import * as webgl from '../src/render/webgl2.js';
 import { worldPalette } from '../src/runtime/appearance.js';
@@ -438,6 +438,10 @@ function graphSurface() {
     return before - base.pages.size;
   });
   let rows = 0;
+  const draw = vi.fn(({ chunks }: RenderFrame) => {
+    rows = chunks.reduce((sum, id) => sum + base.instanceCount(id), 0);
+    return true;
+  });
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
@@ -451,15 +455,12 @@ function graphSurface() {
     patchInstances() {},
     resizeDrawingBuffer() {},
     dispose() {},
-    draw({ chunks }) {
-      rows = chunks.reduce((sum, id) => sum + base.instanceCount(id), 0);
-      return true;
-    },
+    draw,
     get submittedInstances() {
       return rows;
     },
   });
-  return { host, requestFrame, batch, pages: base.pages };
+  return { host, requestFrame, batch, draw, pages: base.pages };
 }
 
 it.each(['revokeGraph', 'setGraph'] as const)(
@@ -502,10 +503,68 @@ it.each(['revokeGraph', 'setGraph'] as const)(
   },
 );
 
-it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
+it.each(['pricing', 'upload', 'highlights'] as const)(
+  'stops reading pending graph attributes on disposal during %s',
+  async (phase) => {
+    const { host, requestFrame } = graphSurface();
+    const create = vi.spyOn(hosts, 'createGraphHost');
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: ['a', 'b'].map((id) => ({ id, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    };
+    const engine = mount(host, {
+      graph: { input, version },
+      lod,
+      viewMode: phase === 'pricing' ? 'isometric' : 'plan',
+      interaction: { defaultSelection: phase === 'highlights' ? ['a', 'b'] : [] },
+    });
+    try {
+      const created = create.mock.results[0]!;
+      if (created.type !== 'return') {
+        throw new Error('Missing graph host');
+      }
+      await vi.waitFor(() => expect(created.value.pending?.result).toBeDefined());
+      const pending = created.value.pending!;
+      const append = vi.spyOn(pending.highlights, 'appendLod');
+      const reads: string[] = [];
+      for (const node of pending.result!.snapshot.nodes) {
+        const attributes = node.attributes;
+        Object.defineProperty(node, 'attributes', {
+          get() {
+            // Plan uploads visit both nodes before building their contours.
+            if (phase !== 'highlights' || append.mock.calls.length) {
+              reads.push(node.id);
+              engine.dispose();
+            }
+            return attributes;
+          },
+        });
+      }
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(reads).toHaveLength(1);
+      expect(engine.getStats().state).toBe('disposed');
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+const frameChanges = [
+  'setViewMode',
+  'panBy',
+  'select',
+  'setDebug',
+  'setPreviews',
+  'setTheme',
+  'handoff',
+] as const;
+
+it.each(frameChanges)(
   'publishes the complete graph in the updated view after %s',
   async (action) => {
-    const { host, requestFrame, pages } = graphSurface();
+    const { host, requestFrame, pages, draw } = graphSurface();
     const input = {
       containers: [{ id: 'root', parentId: null }],
       nodes: [{ id: 'n', containerId: 'root' }],
@@ -534,6 +593,16 @@ it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
       expect(engine.getStats().detail).toBe('summary');
       owner.onComplete(complete, drain(buildTargetDataFromSnapshot(complete.snapshot, false)));
       await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledTimes(2));
+      if (action === 'setPreviews') {
+        engine.setPreviews([
+          {
+            key: 'preview',
+            specimenId: world.specimens[0]!.id,
+            mode: 'plan',
+            rectCss: { x: 0, y: 0, width: 80, height: 80 },
+          },
+        ]);
+      }
       if (action === 'handoff') {
         engine.setViewMode('isometric');
       } else {
@@ -548,6 +617,10 @@ it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
             engine.panBy(20, 0);
           } else if (action === 'setDebug') {
             engine.setDebug({ origin: true });
+          } else if (action === 'setPreviews') {
+            engine.setPreviews([]);
+          } else if (action === 'setTheme') {
+            engine.setTheme('light', true);
           } else {
             engine.interaction.select('root');
           }
@@ -558,6 +631,7 @@ it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
         });
         expect(requestFrame.mock.calls[1]![0]).not.toThrow();
         expect(mutate).toHaveBeenCalledOnce();
+        expect(draw).toHaveBeenCalledOnce();
         expect(events.map((event) => event.stage)).toEqual(['overview']);
         expect(engine.getStats().frameId).toBe(1);
         expect(requestFrame).toHaveBeenCalledTimes(3);
@@ -567,9 +641,15 @@ it.each(['setViewMode', 'panBy', 'select', 'setDebug', 'handoff'] as const)(
       }
       expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
       expect(events.map((event) => event.stage)).toEqual(['overview', 'ready']);
+      const submitted = draw.mock.calls.at(-1)![0];
+      if (action === 'setPreviews') {
+        expect(submitted.views).toHaveLength(0);
+      } else if (action === 'setTheme') {
+        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'light', true).palette);
+      }
       expect(engine.getStats()).toMatchObject({
         frameId: 2,
-        viewMode: action === 'select' || action === 'setDebug' ? 'plan' : 'isometric',
+        viewMode: ['setViewMode', 'panBy', 'handoff'].includes(action) ? 'isometric' : 'plan',
         detail: 'full',
         detailTransition: null,
         idle: true,
@@ -686,6 +766,61 @@ it('requires validated addresses before staging any complete graph pages', () =>
     'Missing validated graph targets',
   );
   expect(backend.pages.size).toBe(0);
+});
+
+it('stops resolving summary peaks after the first attribute getter releases the scene', () => {
+  const { second } = deliveries();
+  const backend = renderer();
+  const binding = drain(sceneSteps(second, 'summary', backend));
+  const release = vi.fn(() => binding.release(backend as unknown as webgl.OwnedWebGL2Backend));
+  for (const entity of [...second.snapshot.nodes, ...second.snapshot.landmarks]) {
+    const attributes = entity.attributes;
+    Object.defineProperty(entity, 'attributes', {
+      get() {
+        release();
+        return attributes;
+      },
+    });
+  }
+  for (const part of second.model.regions.keys()) {
+    binding.lod.lazy!.ensureSilhouette(part);
+  }
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it('validates host accent keys in slices without copying the map', () => {
+  const { first, second } = deliveries();
+  const accents = new Map<string, string>();
+  const targets = drain(buildTargetDataFromSnapshot(second.snapshot, false));
+  const slots = new Map(targets.slots);
+  for (let i = 0; i < 5000; i++) {
+    const id = 'container-' + i;
+    accents.set(id, '#abcdef');
+    slots.set(id, 0);
+  }
+  accents.set(second.snapshot.nodes[0]!.id, '#abcdef');
+  const iterate = vi.spyOn(accents, Symbol.iterator);
+  const lookup = vi.spyOn(slots, 'get');
+  drain(prepareGraphScene(first, world, 'overview', accents, lod, renderer()));
+  const steps = prepareGraphScene(
+    second,
+    world,
+    'graph',
+    accents,
+    lod,
+    renderer(),
+    undefined,
+    'plan',
+    {
+      ...targets,
+      slots,
+    },
+  );
+  expect(steps.next().done).toBe(false);
+  expect(iterate).not.toHaveBeenCalled();
+  expect(lookup).toHaveBeenCalledTimes(4096);
+  expect(() => steps.next()).toThrow('Invalid container accent');
+  expect(lookup).toHaveBeenCalledTimes(accents.size);
 });
 
 it('defers a 12k-port page in the same leaf until visible and affordable', () => {

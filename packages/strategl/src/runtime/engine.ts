@@ -801,6 +801,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   let previewsDirty = false;
+  let previewRevision = 0;
 
   // The fit uses the first confirmed surface and the actual projection of
   // this frame. Only the ground and rendered heights matter. An invisible
@@ -870,6 +871,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let frameShape: number;
   let frameInteraction: number;
   let frameDebug: DebugFlags;
+  let framePreviews: number;
+  let frameTheme: WorldTheme;
+  let frameMonochrome: boolean;
   let framePatched = false;
 
   function captureFrameView(): void {
@@ -882,6 +886,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
     frameDebug = debug;
+    framePreviews = previewRevision;
+    frameTheme = theme;
+    frameMonochrome = monochrome;
     framePatched = false;
   }
 
@@ -896,6 +903,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
       debug === frameDebug &&
+      previewRevision === framePreviews &&
+      theme === frameTheme &&
+      monochrome === frameMonochrome &&
       !framePatched
     );
   }
@@ -1949,7 +1959,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
-    const previousGraph = graphHost.dispose();
+    const { opening, pendingHighlights } = graphHost.dispose();
     const { overlay, pending } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
@@ -1976,14 +1986,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         pending?.abort();
       } finally {
-        previousGraph?.stop();
+        opening?.stop();
       }
     } finally {
       terminalError = renderer?.error ?? null;
       try {
         renderer?.dispose();
       } finally {
-        overlay?.dispose();
+        try {
+          pendingHighlights?.dispose();
+        } finally {
+          overlay?.dispose();
+        }
       }
     }
   }
@@ -2308,6 +2322,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       mutate(() => {
         previews!.set(next, world, debug);
+        previewRevision++;
         previewsDirty = true;
         invalidate();
       });

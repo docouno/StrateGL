@@ -146,6 +146,8 @@ it('stages only root ground for deep complete graphs and uploads child ground la
   );
   expect(Object.keys(binding.lod.ground)).toEqual(['0']);
   expect(Object.keys(binding.lod.detail)).toEqual([]);
+  expect(binding.lod.ground).toHaveLength(1);
+  expect(binding.lod.detail).toHaveLength(0);
   expect(binding.lod.ground[0]).toHaveLength(1);
   expect(groundPages).toEqual([binding.lod.ground[0]![0]!.id]);
   const lazy = binding.lod.lazy!;
