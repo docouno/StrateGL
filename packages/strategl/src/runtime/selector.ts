@@ -126,6 +126,11 @@ export const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
 const RESERVE_DENOMINATOR = 50;
 
+// Above the ground a region's offer can expose its children in two stages.
+const OFFERED = 1;
+const RETAINED_CHILDREN = 2;
+const ALL_CHILDREN = 3;
+
 function summaryThreshold(retained: number | undefined): number {
   return retained ? CLOSE_PITCH : OPEN_PITCH;
 }
@@ -370,6 +375,7 @@ function replacement(region: SummaryRegion, current: number): number {
 export interface ProbeConditions {
   readonly sole: number | null;
   readonly waiting: readonly number[];
+  readonly missed: readonly number[];
   readonly cheaper: boolean;
   readonly deferred: readonly number[];
 }
@@ -414,6 +420,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const coverage = {
     sole: null as number | null,
     waiting,
+    missed: [] as number[],
     cheaper: false,
     deferred: [] as number[],
   };
@@ -452,6 +459,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     waiting.length = 0;
     coverage.sole = null;
     coverage.cheaper = false;
+    coverage.missed.length = 0;
     coverage.deferred.length = 0;
     for (const i of touched) {
       prefix[i] = 0;
@@ -505,6 +513,12 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       return root;
     }
 
+    // A hidden suffix tested together with an expensive ancestor may
+    // fit independently as soon as the ancestor opens.
+    function behindRefusal(i: number, first = firstStep(i)): boolean {
+      return first !== i && probed[first] === RETAINED_CHILDREN;
+    }
+
     let candidate = -1;
     function onPath(i: number): boolean {
       return i >= 0 && i <= candidate && candidate < regions[i]!.end;
@@ -549,6 +563,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
             if (child.unloaded) {
               prioritize(j, pitch, false, retained);
             } else {
+              // This group was included in the failed visible extent test.
+              coverage.missed.push(child.partId!);
               j++;
               continue;
             }
@@ -568,12 +584,13 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       // Keep the witness bit even when the offer overwrites its delta.
       visible[i] = 1 + count;
       volumeDelta[i] = count;
+      probed[i] = 0;
       return count;
     }
 
     // Only the focus outline can depend on the rest of the candidate. Keep
     // both local price deltas across retries, including incoming neighbors.
-    function offer(i: number, parent = -1): void {
+    function offer(i: number, parent = -1, replay = false): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
       if (full && model.coarseOnly) {
@@ -591,7 +608,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
       const pitch = camera.cellPitchCss(full ? 1 : visibleExtent(index, regions, i, camera));
       if (!reaches(pitch, threshold)) {
-        if (precomputed) {
+        if (precomputed && !replay) {
+          coverage.missed.push(part.partId!);
           probeGroups(i);
         }
         return;
@@ -627,7 +645,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       delta[i] = change;
       extra[i] = withBand - change;
       if (aboveGround) {
-        probed[i] = 0;
+        probed[i] = OFFERED;
         // Prefix sums include required siblings and survive a different
         // branch admitting some of these same ancestors first.
         if (parent >= 0) {
@@ -639,16 +657,21 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       prioritize(i, pitch, full, retained);
     }
 
-    function offerChildren(i: number): void {
+    function offerChildren(i: number, replay = false): void {
       if (aboveGround) {
-        if (probed[i]) {
+        const stage = replay ? RETAINED_CHILDREN : ALL_CHILDREN;
+        if (probed[i]! >= stage) {
           return;
         }
-        probed[i] = 1;
+        probed[i] = stage;
       }
       for (const j of regions[i]!.children) {
-        if (visible[j]) {
-          offer(j, i);
+        if (
+          visible[j] &&
+          (!aboveGround || !probed[j]) &&
+          (!replay || (previous?.openOrder[j] && !regions[j]!.unloaded))
+        ) {
+          offer(j, i, replay);
         }
       }
     }
@@ -749,7 +772,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         : covered;
       if (!nextCovered) {
         waiting.push(i);
-        offerChildren(i);
+        offerChildren(i, behindRefusal(i, first));
         continue;
       }
 
@@ -780,6 +803,11 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
           offerChildren(i);
         } else {
           deferred[rejected++] = i;
+          // A retained path can now fit an earlier summary without a reserve.
+          // Reprice its resident suffix before settling for that summary.
+          if (aboveGround && previous?.openOrder[i]) {
+            offerChildren(i, true);
+          }
         }
         continue;
       }
@@ -795,15 +823,18 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         level[j] = OPEN;
         showChildren(j);
         openOrder[j] = ++order;
+        // A successful replay also exposes siblings skipped while the
+        // intermediate cut was too expensive.
+        offerChildren(j);
       }
       const prior = level[i]!;
       level[i] = replacement(region, prior);
       showChildren(i);
-      (prior === SUMMARY ? openOrder : fullOrder)[i] = ++order;
+      (prior === COARSE ? fullOrder : openOrder)[i] = ++order;
       prices.accept?.(first);
       // Another roof can make an empty replacement safe. Opening a shared
       // ancestor may also move the only roof into an independent branch.
-      if (nextCovered > covered || first !== i) {
+      if (nextCovered > covered || first !== i || probed[i] === RETAINED_CHILDREN) {
         while (waiting.length) {
           const j = waiting.pop()!;
           if (level[j] !== OPEN) {
@@ -812,9 +843,14 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         }
       }
       covered = nextCovered;
-      if (nextCost < cost || nextReserve < reserve) {
+      // Sharing a newly opened ancestor can lower a sibling's price
+      // even when the total cost of the frame increased.
+      if (nextCost < cost || nextReserve < reserve || first !== i) {
         while (rejected) {
-          queue.push(deferred[--rejected]!);
+          const j = deferred[--rejected]!;
+          if (level[j] !== OPEN) {
+            queue.push(j);
+          }
         }
       }
       cost = nextCost;
@@ -833,19 +869,23 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
           break;
         }
       }
-      for (let j = 0; j < waiting.length; j++) {
-        waiting[j] = regions[waiting[j]!]!.partId!;
-      }
-    } else {
-      waiting.length = 0;
     }
+    // With no visible roof these probes stay closed until the first
+    // witness changes the view key. A sole roof can also change in place.
+    let kept = 0;
+    for (const i of waiting) {
+      if (!behindRefusal(i)) {
+        waiting[kept++] = regions[i]!.partId!;
+      }
+    }
+    waiting.length = kept;
     if (!covered) {
       roofRefused = refused;
       return hideRoot(required);
     }
     for (let j = 0; j < rejected; j++) {
       const i = deferred[j]!;
-      if (level[i] !== OPEN) {
+      if (level[i] !== OPEN && !behindRefusal(i)) {
         focusDeferred ||= queue.priority[i] === 0;
         result.deferredExpansions++;
         if (precomputed) {

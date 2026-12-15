@@ -16,6 +16,7 @@ import { createPyramidCache } from '../src/runtime/pyramid-cache.js';
 import { PyramidResidency } from '../src/runtime/pyramid-residency.js';
 import { captureSource } from '../src/runtime/pyramid-source.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
+import type { ProbeConditions } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -24,6 +25,20 @@ import { summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
+
+function cut(
+  demandKey: number,
+  demand: readonly number[] = [],
+  used: readonly number[] = [],
+  probes: Partial<ProbeConditions> = {},
+) {
+  return {
+    demandKey,
+    demand,
+    used,
+    coverage: { missed: [], waiting: [], deferred: [], sole: null, cheaper: false, ...probes },
+  };
+}
 
 function leaves(counts = [2, 2, 2, 2, 2]): LayoutGraph {
   const branches = counts.map((_, i) => String.fromCodePoint(65 + i));
@@ -160,7 +175,7 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     }
     const { runtime, cache, reads, children, root } = prepare(leaves(), exact);
     const { partId, byteLength, recordCount } = children[0]!;
-    runtime.commit([], [partId], [], 1);
+    runtime.commit(cut(1, [partId]), []);
     expect(runtime.detail()).toMatchObject({
       residentBytes: opening(root).maxBytes,
       residentRecords: opening(root).maxRecords,
@@ -183,7 +198,7 @@ it.each(['maxBytes', 'maxRecords'] as const)(
       budget[axis]--;
       return budget;
     });
-    tight.runtime.commit([], [partId], [], 1);
+    tight.runtime.commit(cut(1, [partId]), []);
     expect(tight.runtime.detail()).toMatchObject({ budgetBlocked: 1, pending: 0, failed: 0 });
     expect(await tight.reveal('A1').result).toBe('budget');
     expect(tight.reads).toHaveLength(0);
@@ -192,14 +207,14 @@ it.each(['maxBytes', 'maxRecords'] as const)(
 
 it('deduplicates path and visible reads until their last consumer goes away', async () => {
   const { runtime, reads, ids, reveal } = prepare();
-  runtime.commit([], [ids[0]!], [], 1);
+  runtime.commit(cut(1, [ids[0]!]), []);
   const one = reveal('A1');
   expect(reads).toHaveLength(1);
   one.cancel();
   expect(await one.result).toBe('cancelled');
   expect(reads[0]!.signal.aborted).toBe(false);
   const two = reveal('A1');
-  runtime.commit([], [], [], 2);
+  runtime.commit(cut(2), []);
   expect(reads[0]!.signal.aborted).toBe(false);
   reads[0]!.succeed();
   expect(await two.result).toMatchObject({ object: { id: 'A1' } });
@@ -207,8 +222,8 @@ it('deduplicates path and visible reads until their last consumer goes away', as
   two.cancel();
 
   const three = reveal('B1');
-  runtime.commit([], [ids[1]!], [], 3);
-  runtime.commit([], [], [], 4);
+  runtime.commit(cut(3, [ids[1]!]), []);
+  runtime.commit(cut(4), []);
   expect(reads).toHaveLength(2);
   expect(reads[1]!.signal.aborted).toBe(false);
   three.cancel();
@@ -219,7 +234,7 @@ it('deduplicates path and visible reads until their last consumer goes away', as
 
 it('reserves a fourth slot for navigation, including a target absent from visible demand', async () => {
   const { runtime, reads, ids, reveal } = prepare();
-  runtime.commit([], ids.slice(0, 4), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 4)), []);
   expect(reads.map(({ id }) => id)).toEqual(ids.slice(0, 3));
   const target = reveal('E1');
   expect(reads.map(({ id }) => id)).toEqual([...ids.slice(0, 3), ids[4]]);
@@ -233,19 +248,19 @@ it('reserves a fourth slot for navigation, including a target absent from visibl
 
 it('preempts the lowest visibility reservation once, then resumes after route release', async () => {
   const { runtime, reads, ids, reveal } = prepare(leaves(), 3);
-  runtime.commit([], ids.slice(0, 3), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 3)), []);
   const target = reveal('D1');
   expect(reads.map(({ signal }) => signal.aborted)).toEqual([false, false, true, false]);
   for (let i = 0; i < 10; i++) {
-    runtime.commit([], ids.slice(0, 3), [], 1);
+    runtime.commit(cut(1, ids.slice(0, 3)), []);
   }
   expect(reads).toHaveLength(4);
   reads[3]!.succeed();
   expect(await target.result).toMatchObject({ object: { id: 'D1' } });
-  runtime.commit([], ids.slice(0, 3), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 3)), []);
   expect(runtime.detail().budgetBlocked).toBe(1);
   target.cancel();
-  runtime.commit([], ids.slice(0, 3), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 3)), []);
   expect(reads).toHaveLength(5);
   expect(reads[4]!.id).toBe(ids[2]);
 });
@@ -255,10 +270,10 @@ it.each(['reply', 'failure'] as const)(
   async (outcome) => {
     const { runtime, reads, ids, hooks } = prepare();
     const id = ids[0]!;
-    runtime.commit([], [id], [], 1);
-    runtime.commit([], [], [], 2);
+    runtime.commit(cut(1, [id]), []);
+    runtime.commit(cut(2), []);
     expect(reads[0]!.signal.aborted).toBe(true);
-    runtime.commit([], [id], [], 3);
+    runtime.commit(cut(3, [id]), []);
     reads[1]!.succeed();
     await settle();
     const accepted = runtime.parts.get(id);
@@ -283,7 +298,7 @@ it.each(['reply', 'failure'] as const)(
 it('keeps a failed child closed, permits explicit retry and drops failures on exit', async () => {
   const { runtime, reads, ids, hooks } = prepare();
   const [a, b] = ids;
-  runtime.commit([], [a!, b!], [], 1);
+  runtime.commit(cut(1, [a!, b!]), []);
   reads[0]!.fail();
   reads[1]!.succeed(new ArrayBuffer(16));
   await settle();
@@ -295,11 +310,11 @@ it('keeps a failed child closed, permits explicit retry and drops failures on ex
   });
   expect(runtime.parts.size).toBe(1);
   for (let i = 0; i < 10; i++) {
-    runtime.commit([], [a!, b!], [], 1);
+    runtime.commit(cut(1, [a!, b!]), []);
   }
   expect(hooks.error).toHaveBeenCalledTimes(2);
   expect(reads).toHaveLength(2);
-  runtime.commit([], [b!], [], 2);
+  runtime.commit(cut(2, [b!]), []);
   expect(runtime.detail().failed).toBe(1);
   runtime.retry();
   expect(hooks.error).toHaveBeenCalledTimes(4);
@@ -307,18 +322,18 @@ it('keeps a failed child closed, permits explicit retry and drops failures on ex
   expect(reads.map(({ id }) => id)).toEqual([a, b, b]);
   reads[2]!.succeed();
   await settle();
-  runtime.commit([b!], [a!], [], 3);
+  runtime.commit(cut(3, [a!], [b!]), []);
   expect(reads).toHaveLength(4);
   reads[3]!.fail();
   await settle();
-  runtime.commit([b!], [], [], 4);
+  runtime.commit(cut(4, [], [b!]), []);
   expect(runtime.detail()).toMatchObject({ failed: 0, lastError: null });
   expect(runtime.parts.has(b!)).toBe(true);
 });
 
 it('starts a new route read on explicit reveal without retrying other visible failures', async () => {
   const { runtime, reads, reveal, ids } = prepare();
-  runtime.commit([], ids.slice(0, 2), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 2)), []);
   const target = reveal('B1');
   reads[0]!.fail();
   reads[1]!.fail();
@@ -334,14 +349,14 @@ it('starts a new route read on explicit reveal without retrying other visible fa
 
 it('detaches all attempts, the route and the index before notifying the first abort listener', async () => {
   const { runtime, reads, ids, reveal, hooks } = prepare();
-  runtime.commit([], ids.slice(0, 3), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 3)), []);
   const target = reveal('E1');
   const observations: unknown[] = [];
   for (const { signal } of reads) {
     signal.addEventListener('abort', () => {
       observations.push([runtime.parts.size, runtime.detail()]);
       runtime.retry();
-      runtime.commit([], ids, [], 2);
+      runtime.commit(cut(2, ids), []);
     });
   }
   runtime.dispose();
@@ -363,25 +378,25 @@ it('uses committed access order instead of arrival order and releases old branch
   const a = ids[0]!;
   const b = ids[1]!;
   const c = ids[2]!;
-  runtime.commit([], [a], [], 1);
+  runtime.commit(cut(1, [a]), []);
   reads[0]!.succeed();
   await settle();
-  runtime.commit([a], [b], [], 2);
+  runtime.commit(cut(2, [b], [a]), []);
   reads[1]!.succeed();
   await settle();
-  runtime.commit([b], [], [], 3);
-  runtime.commit([a], [], [], 4);
-  runtime.commit([], [], [], 5);
-  runtime.commit([], [c], [], 6);
+  runtime.commit(cut(3, [], [b]), []);
+  runtime.commit(cut(4, [], [a]), []);
+  runtime.commit(cut(5), []);
+  runtime.commit(cut(6, [c]), []);
   expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([b]);
   expect(runtime.parts.has(a)).toBe(true);
   expect(runtime.parts.has(b)).toBe(false);
   reads[2]!.succeed();
   await settle();
-  runtime.commit([c], [], [], 7);
+  runtime.commit(cut(7, [], [c]), []);
   for (let turn = 0; turn < 30; turn++) {
     const next = [b, a, c][turn % 3]!;
-    runtime.commit([], [next], [], turn + 8);
+    runtime.commit(cut(turn + 8, [next]), []);
     expect(reads).toHaveLength(turn + 4);
     expect(reads.at(-1)!.id).toBe(next);
     const { residentBytes, reservedBytes, residentRecords, reservedRecords } = runtime.detail();
@@ -389,7 +404,7 @@ it('uses committed access order instead of arrival order and releases old branch
     expect(residentRecords + reservedRecords).toBeLessThanOrEqual(cache.maxRecords);
     reads.at(-1)!.succeed();
     await settle();
-    runtime.commit([next], [], [], turn + 8);
+    runtime.commit(cut(turn + 8, [], [next]), []);
     expect(runtime.parts.size).toBe(3);
   }
   expect(runtime.detail().evictions).toBe(31);
@@ -401,10 +416,10 @@ it.each(['A1', 'A0'])(
     const { runtime, ids, reads, hooks, reveal } = prepare(leaves(), 1);
     const a = ids[0]!;
     const b = ids[1]!;
-    runtime.commit([], [a], selected === 'A0' ? [selected] : [], 1);
+    runtime.commit(cut(1, [a]), selected === 'A0' ? [selected] : []);
     reads[0]!.succeed();
     await settle();
-    runtime.commit([], [b], [selected], 2);
+    runtime.commit(cut(2, [b]), [selected]);
     expect(reads).toHaveLength(1);
     expect(runtime.detail().budgetBlocked).toBe(1);
     expect(await reveal('B1').result).toBe('budget');
@@ -421,22 +436,22 @@ it('bounds rejected probes by a stable frontier, yet allows another region to re
   const { runtime, ids, reads } = prepare(leaves(), 1);
   const a = ids[0]!;
   const b = ids[1]!;
-  runtime.commit([], [a, b], [], 1);
+  runtime.commit(cut(1, [a, b]), []);
   expect(reads.map(({ id }) => id)).toEqual([a]);
   reads[0]!.succeed();
   await settle();
-  runtime.commit([], [b], [], 1);
+  runtime.commit(cut(1, [b], [], { missed: [a] }), []);
   expect(reads.map(({ id }) => id)).toEqual([a, b]);
   reads[1]!.succeed();
   await settle();
   for (let turn = 0; turn < 10; turn++) {
-    runtime.commit([], [a], [], 1);
+    runtime.commit(cut(1, [a]), []);
     expect(runtime.detail().pending).toBe(0);
   }
   expect(reads).toHaveLength(2);
-  runtime.commit([b], [a], [], 2);
+  runtime.commit(cut(2, [a], [b]), []);
   expect(runtime.detail().budgetBlocked).toBe(1);
-  runtime.commit([], [a], [], 2);
+  runtime.commit(cut(2, [a]), []);
   expect(reads.map(({ id }) => id)).toEqual([a, b, a]);
 });
 
@@ -528,7 +543,7 @@ it('restores a hidden peak owner’s interval after evicting its primary', async
   expect(await valid.result).toMatchObject({ entry: { summary: { id, kind: 'primary' } } });
   valid.cancel();
 
-  runtime.commit([], [sibling.ref.partId], [], 1);
+  runtime.commit(cut(1, [sibling.ref.partId]), []);
   expect(runtime.parts.has(group.ref.partId)).toBe(false);
   const wrong = reveal(id, { id, version, terminal: sibling.firstTerminal });
   expect(runtime.detail().lastError?.operation).toBe('locate');
@@ -581,7 +596,7 @@ it.each(['n9', 'H'])(
     });
     const target = reveal(id, { ...locations.get('B')!, id });
     const a = opened.children.find(({ summary }) => summary.id === 'A')!;
-    runtime.commit([], [a.ref.partId], [], 1);
+    runtime.commit(cut(1, [a.ref.partId]), []);
     reads[1]!.succeed();
     await settle();
     expect(reads[0]!.signal.aborted).toBe(true);
@@ -599,7 +614,7 @@ it('checks a lookup against an exact row that arrived while it was pending', asy
     }),
   );
   const target = runtime.resolve('A1', undefined, new AbortController().signal);
-  runtime.commit([], [ids[0]!], [], 1);
+  runtime.commit(cut(1, [ids[0]!]), []);
   reads[0]!.succeed();
   await settle();
   answer({ ...locations.get('B1')!, id: 'A1' });
@@ -614,7 +629,7 @@ it.each([true, false])(
   async (shared) => {
     const { runtime, reads, ids, locations, reveal } = prepare();
     const target = reveal('A1', { ...locations.get('B1')!, id: 'A1' });
-    runtime.commit([], ids.slice(0, shared ? 2 : 1), [], 1);
+    runtime.commit(cut(1, ids.slice(0, shared ? 2 : 1)), []);
     reads[1]!.succeed();
     await settle();
     expect(runtime.detail().lastError?.operation).toBe('locate');
@@ -644,7 +659,7 @@ it('limits the lookup request before sending, then bounds and validates its resp
 
 it('prevents a fourth visible operation from crowding out the next command', async () => {
   const { runtime, reads, ids, reveal } = prepare();
-  runtime.commit([], ids.slice(0, 4), [], 1);
+  runtime.commit(cut(1, ids.slice(0, 4)), []);
   const old = reveal('D1');
   expect(runtime.detail().pending).toBe(4);
   old.cancel();
@@ -672,7 +687,7 @@ it('accepts a version with inherited properties from the address provider', asyn
 
 it.each([true, false])('keeps observer errors outside a retry (hint %s)', async (hint) => {
   const { runtime, reads, hooks, locations, ids } = prepare();
-  runtime.commit([], [ids[0]!], [], 1);
+  runtime.commit(cut(1, [ids[0]!]), []);
   reads[0]!.fail();
   await settle();
   expect(runtime.detail().failed).toBe(1);
@@ -707,7 +722,7 @@ it('treats a synchronous supplier throw as a failed operation without stranding 
       throw new Error('Address unavailable');
     },
   });
-  runtime.commit([], [ids[0]!], [], 1);
+  runtime.commit(cut(1, [ids[0]!]), []);
   expect(await reveal('A1').result).toBe('error');
   expect(runtime.detail()).toMatchObject({
     failed: 1,
@@ -754,18 +769,18 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     expect(axis === 'maxBytes' ? child.byteLength : child.recordCount).toBeGreaterThan(
       opening(root)[axis],
     );
-    runtime.commit([], [child.partId], [], 1);
+    runtime.commit(cut(1, [child.partId]), []);
     expect(runtime.detail().budgetBlocked).toBe(1);
     expect(await reveal('A7').result).toBe('budget');
     expect(reads).toHaveLength(0);
 
     // The packet refusal still counts when all visibility slots are busy.
     for (let turn = 0; turn < 3; turn++) {
-      runtime.commit([], ids, [], 2);
+      runtime.commit(cut(2, ids), []);
       expect(runtime.detail()).toMatchObject({ pending: 3, budgetBlocked: 1 });
     }
     expect(reads.map((read) => read.id)).not.toContain(child.partId);
-    runtime.commit([], ids.slice(1), [], 3);
+    runtime.commit(cut(3, ids.slice(1)), []);
     expect(runtime.detail().budgetBlocked).toBe(0);
   },
 );
@@ -779,11 +794,11 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     }));
     // A misses by one even without reservations. E only needs a free slot.
     for (let turn = 0; turn < 3; turn++) {
-      runtime.commit([], ids, [], 1);
+      runtime.commit(cut(1, ids), []);
       expect(runtime.detail()).toMatchObject({ pending: 3, budgetBlocked: 1 });
     }
     expect(reads.map((read) => read.id)).toEqual(ids.slice(1, 4));
-    runtime.commit([], ids.slice(1), [], 1);
+    runtime.commit(cut(1, ids.slice(1)), []);
     expect(runtime.detail().budgetBlocked).toBe(0);
   },
 );
@@ -811,14 +826,14 @@ it('retains the path under an active request and evicts a child before its paren
   reads[0]!.succeed();
   await settle();
   const a1 = reads[1]!.id;
-  runtime.commit([], [b], [], 1);
+  runtime.commit(cut(1, [b]), []);
   expect(reads).toHaveLength(2);
   expect(reads[1]!.signal.aborted).toBe(false);
   reads[1]!.succeed();
   expect(await first.result).toMatchObject({ object: { id: 'one' } });
   first.cancel();
 
-  runtime.commit([], [b], ['one'], 2);
+  runtime.commit(cut(2, [b]), ['one']);
   expect(runtime.detail().budgetBlocked).toBe(1);
   runtime.select([]);
   const second = reveal('two');
@@ -840,7 +855,7 @@ it('revocation inside the supplier prevents a stale transfer and further demand'
     return Promise.resolve(late);
   });
   const map = prepare(leaves(), 8, { loadPart });
-  map.runtime.commit([], map.ids, [], 1);
+  map.runtime.commit(cut(1, map.ids), []);
   await settle();
   expect(loadPart).toHaveBeenCalledTimes(1);
   expect(late.byteLength).toBeGreaterThan(0);
@@ -859,7 +874,7 @@ it.each(['id', 'rank'] as const)(
     Object.assign(nonPeak, { [field]: field === 'id' ? 'A1' : 1 });
     const { buffer } = encodePyramidPart(part, version, entry.ref.partId, limits);
     expect(() => openPyramidPart(buffer.slice(0), { kind: 'child', entry }, limits)).not.toThrow();
-    runtime.commit([], ids.slice(0, 2), [], 1);
+    runtime.commit(cut(1, ids.slice(0, 2)), []);
     reads[0]!.succeed();
     reads[1]!.succeed(buffer);
     await settle();
@@ -880,10 +895,10 @@ it.each([2, 80])(
     const { runtime, reads, opened, reveal } = prepare(leaves([2, count]), 1);
     const a = opened.children.find((child) => child.summary.id === 'A')!.ref;
     const b = opened.children.find((child) => child.summary.id === 'B')!.ref;
-    runtime.commit([], [a.partId], [], 1);
+    runtime.commit(cut(1, [a.partId]), []);
     reads[0]!.fail();
     await settle();
-    runtime.commit([], [a.partId, b.partId], [], 2);
+    runtime.commit(cut(2, [a.partId, b.partId]), []);
     reads[1]!.signal.addEventListener('abort', () => runtime.retry());
     const target = reveal('A1');
     expect(reads.map(({ id }) => id)).toEqual([a.partId, b.partId, a.partId]);
@@ -896,7 +911,7 @@ it.each([2, 80])(
     reads[2]!.succeed();
     expect(await target.result).toMatchObject({ object: { id: 'A1' } });
     target.cancel();
-    runtime.commit([a.partId], [], [], 3);
+    runtime.commit(cut(3, [], [a.partId]), []);
     expect(runtime.detail()).toMatchObject({ pending: 0, reservedBytes: 0, reservedRecords: 0 });
   },
 );
@@ -908,10 +923,10 @@ it('does not preempt another sibling for a route already being reserved during r
   const ids = ['A', 'B', 'C', 'D'].map(
     (name) => opened.children.find(({ summary }) => summary.id === name)!.ref.partId,
   );
-  runtime.commit([], ids, [], 1);
+  runtime.commit(cut(1, ids), []);
   reads[0]!.fail();
   await settle();
-  runtime.commit([], ids, [], 1);
+  runtime.commit(cut(1, ids), []);
   reads[2]!.signal.addEventListener('abort', () => runtime.retry());
   const target = reveal('D1');
   expect(reads.map(({ id }) => id)).toEqual(ids);
@@ -921,20 +936,20 @@ it('does not preempt another sibling for a route already being reserved during r
   }
   expect(await target.result).toMatchObject({ object: { id: 'D1' } });
   target.cancel();
-  runtime.commit([], [], [], 2);
+  runtime.commit(cut(2), []);
   expect(runtime.detail()).toMatchObject({ pending: 0, reservedBytes: 0, reservedRecords: 0 });
 });
 
 it('resumes preempted visibility when a failed sibling frees enough space beside a stalled route', async () => {
   const { runtime, ids, reads, reveal } = prepare(leaves([12, 12, 12, 2]), 2);
   const visible = ids.slice(1, 3);
-  runtime.commit([], visible, [], 1);
+  runtime.commit(cut(1, visible), []);
   const target = reveal('D1');
   expect(reads[1]!.signal.aborted).toBe(true);
   reads[0]!.fail();
   await settle();
   for (let i = 0; i < 5; i++) {
-    runtime.commit([], visible, [], 1);
+    runtime.commit(cut(1, visible), []);
   }
   expect(reads.map(({ id }) => id)).toEqual([...visible, ids[3], visible[1]]);
   expect(runtime.detail()).toMatchObject({ pending: 2, budgetBlocked: 0, failed: 1 });
@@ -953,12 +968,12 @@ it('clears a route-only error when that same part is read for visibility', async
   expect(await target.result).toBe('error');
   expect(runtime.detail()).toMatchObject({ failed: 0, lastError: { partId: ids[0] } });
   expect(runtime.detail().lastError?.error.stack).toBe('Error: Part failed');
-  runtime.commit([], [ids[0]!], [], 1);
+  runtime.commit(cut(1, [ids[0]!]), []);
   expect(runtime.detail().lastError).toBeNull();
   expect(hooks.error).toHaveBeenCalledTimes(2);
   reads[1]!.succeed();
   await settle();
-  runtime.commit([ids[0]!], [], [], 1);
+  runtime.commit(cut(1, [], [ids[0]!]), []);
   expect(runtime.detail().lastError).toBeNull();
 });
 
@@ -1052,7 +1067,7 @@ function roofMap(
     })();
     const { lod } = result;
     history = lod.history;
-    runtime.commit(lod.used, lod.demand, [], lod.demandKey, lod.coverage);
+    runtime.commit(lod, []);
     return result;
   }
   function open() {
@@ -1153,6 +1168,63 @@ it.each([
     expect(shown.view.visibleInstances).toBe(retry ? 7 : 2);
     expect(requests()).toBe(retry ? 'BACB' : 'BAC');
     expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, evictions: retry ? 2 : 1 });
+  },
+);
+
+it.each([
+  { axis: 'maxBytes', order: 'AC', retry: false },
+  { axis: 'maxRecords', order: 'AC', retry: true },
+  { axis: 'maxBytes', order: 'CA', retry: true },
+  { axis: 'maxRecords', order: 'CA', retry: false },
+] as const)(
+  'probes an evicted child once its parent fits without rereading a clipped neighbor ($axis, $order)',
+  async ({ axis, order, retry }) => {
+    const { camera, frame, reply, requests, finish, runtime, id } = roofMap(
+      ['A', 'C', 'PB'],
+      'APB',
+      {
+        onlyLimit: axis,
+        heights: { A: [10, 4, 4, 4], B: [10, 4, 4, 4], C: [10, 4, 4] },
+        wide: ['A0', 'A1', 'A2', 'A3', 'B0', 'B1', 'B2', 'B3', 'C0'],
+        maxInstances: 37,
+      },
+    );
+    camera.setViewMode('plan');
+    camera.resize(640, 440);
+    camera.flyTo({ centerU: 5, centerV: 13, zoom: 90 }, 0);
+    expect((await finish()).view.targets.visible('B1')).toBe(true);
+    camera.flyTo({ centerU: 60, centerV: 60, zoom: 90 }, 0);
+    expect(frame().count).toBe(0);
+
+    // P is too expensive to reach B. Reserving A and C evicts B before its first probe here.
+    camera.flyTo({ centerU: 23, centerV: 4.5, zoom: 14 }, 0);
+    expect(frame().lod.coverage.deferred).toEqual([id('P')]);
+    expect(runtime.parts.has(id('B'))).toBe(false);
+    for (const name of order) {
+      await reply(name);
+      frame();
+    }
+    // Opening A lets P fit. Only C has actually failed the visibility test.
+    expect(requests()).toBe('PBACB');
+    if (retry) {
+      await reply('B', true);
+      // C now fits in the cache again, but its rows are still outside the view.
+      expect(frame().count).toBe(36);
+      expect(runtime.detail()).toMatchObject({ pending: 0, failed: 1, budgetBlocked: 0 });
+      runtime.retry();
+    }
+    const shown = await finish();
+    expect(shown.count).toBe(35);
+    expect(shown.view.visibleInstances).toBe(8);
+    expect(shown.view.targets.visible('A1')).toBe(true);
+    expect(shown.view.targets.visible('B1')).toBe(true);
+    expect(requests()).toBe(retry ? 'PBACBB' : 'PBACB');
+    expect(runtime.detail()).toMatchObject({
+      pending: 0,
+      failed: 0,
+      budgetBlocked: 0,
+      evictions: 2,
+    });
   },
 );
 
@@ -1287,7 +1359,7 @@ it.each(['retry', 'leave'])(
     if (action === 'retry') {
       runtime.retry();
     } else {
-      runtime.commit([], [], [], 2);
+      runtime.commit(cut(2), []);
       expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
       frame();
     }
@@ -1630,14 +1702,14 @@ it.each([
   const { runtime, id, pending, reads, reply, cache } = roofMap([...paths], 'A' + siblings, {
     textSizes,
   });
-  runtime.commit([], [id('A')], [], 1);
+  runtime.commit(cut(1, [id('A')]), []);
   await reply('A');
   const stalled = [...siblings].map(id);
-  runtime.commit([id('A')], stalled, [], 1);
+  runtime.commit(cut(1, stalled, [id('A')]), []);
   expect(pending()).toHaveLength(siblings.length);
 
   const demand = [id('D'), ...stalled];
-  const commit = () => runtime.commit([id('A')], demand, [], 2);
+  const commit = () => runtime.commit(cut(2, demand, [id('A')]), []);
   commit();
   const active = pending();
   expect(active.map((read) => read.id)).toContain(id('D'));
@@ -1653,7 +1725,7 @@ it.each([
   expect(pending()).toEqual(active);
   await reply('D');
   for (let turn = 0; turn < 4; turn++) {
-    runtime.commit([id('A'), id('D')], stalled, [], 2);
+    runtime.commit(cut(2, stalled, [id('A'), id('D')]), []);
   }
   expect(runtime.parts.has(id('D'))).toBe(true);
   expect(reads).toHaveLength(count);
@@ -1665,15 +1737,15 @@ it('counts a shared route as service without giving away its reservation', async
     'ABCGH',
     { textSizes: { D: 1400 } },
   );
-  runtime.commit([], [id('A')], [], 1);
+  runtime.commit(cut(1, [id('A')]), []);
   await reply('A');
   const route = revealRow();
   const siblings = [...'BCGH'].map(id);
-  runtime.commit([id('A')], siblings, [], 2);
+  runtime.commit(cut(2, siblings, [id('A')]), []);
   expect(pending()).toHaveLength(4);
   const shared = pending().find((read) => read.id === id('B'))!;
 
-  runtime.commit([id('A')], [id('D'), ...siblings], [], 3);
+  runtime.commit(cut(3, [id('D'), ...siblings], [id('A')]), []);
   expect(pending().map((read) => read.id)).toEqual([id('B'), id('D')]);
   expect(shared.signal.aborted).toBe(false);
   await reply('D');
@@ -1689,9 +1761,9 @@ it.each([false, true])(
       ['AB', 'AC', 'AG', 'D'],
       'ABCGD',
     );
-    runtime.commit([], [id('A')], [], 1);
+    runtime.commit(cut(1, [id('A')]), []);
     await reply('A');
-    runtime.commit([id('A')], ['C', 'B', 'G'].map(id), [], 1);
+    runtime.commit(cut(1, ['C', 'B', 'G'].map(id), [id('A')]), []);
     // B shares a stalled read. D0 has no hint and still needs a lookup.
     const target = reentrant ? reveal('D0') : revealRow();
     if (reentrant) {
@@ -1807,10 +1879,10 @@ it('shares the protection calculation across refusals, then refreshes it on the 
   const { runtime, ids } = prepare(leaves(), 0);
   const protect = vi.spyOn(PyramidResidency.prototype, 'protect');
   try {
-    runtime.commit([], ids, [], 1);
+    runtime.commit(cut(1, ids), []);
     expect(runtime.detail().budgetBlocked).toBe(ids.length);
     expect(protect).toHaveBeenCalledTimes(1);
-    runtime.commit([], ids, ['A0'], 2);
+    runtime.commit(cut(2, ids), ['A0']);
     expect(protect).toHaveBeenCalledTimes(2);
   } finally {
     protect.mockRestore();
@@ -1831,7 +1903,10 @@ it.each(['oldest', 'newest', 'together'])(
         .sort((a, b) => a.depth - b.depth)
         .map(({ branch, depth }) => branch[depth]!);
       const used = runtime.parts.has(id('M')) ? branches[0]! : [];
-      runtime.commit(used, wanted, [], 1);
+      // All resident prefixes were tested. Only the branch ending at M
+      // supplies a visible roof once its last packet arrives.
+      const waiting = [...runtime.parts.keys()].filter((part) => !used.includes(part));
+      runtime.commit(cut(1, wanted, used, { waiting }), []);
       const pending = reads.filter((read) => !done.has(read));
       if (!pending.length) {
         break;
@@ -1851,10 +1926,10 @@ it.each(['oldest', 'newest', 'together'])(
 
 it('keeps the selector order for a shallower neighbor when the full frontier fits', async () => {
   const { runtime, id, requests, reads } = roofMap(undefined, 'ABEF');
-  runtime.commit([], [id('A')], [], 1);
+  runtime.commit(cut(1, [id('A')]), []);
   reads[0]!.succeed();
   await settle();
-  runtime.commit([], [id('E'), id('B')], [], 1);
+  runtime.commit(cut(1, [id('E'), id('B')]), []);
   expect(requests()).toBe('AEB');
 });
 
@@ -1883,16 +1958,16 @@ it.each(['B', 'C', 'both'])('prices suspended paths when %s cannot fit', async (
     return budget;
   });
   const [a, d, e] = opened.children.map((entry) => entry.ref.partId);
-  runtime.commit([], [a!, e!], [], 1);
+  runtime.commit(cut(1, [a!, e!]), []);
   reads[0]!.succeed();
   await settle();
   const children = runtime.parts.get(a!)!.children.map((entry) => entry.ref.partId);
-  runtime.commit([], [...children, e!, d!], [], 1);
+  runtime.commit(cut(1, [...children, e!, d!]), []);
   expect(runtime.parts.has(a!)).toBe(false);
   reads[1]!.succeed();
   reads[2]!.succeed();
   await settle();
-  runtime.commit([], [a!], [], 1);
+  runtime.commit(cut(1, [a!]), []);
   if (split) {
     expect(reads.map((read) => read.id)).toEqual([a, e, d]);
     expect(runtime.detail()).toMatchObject({ pending: 0, budgetBlocked: 1 });
@@ -1901,7 +1976,7 @@ it.each(['B', 'C', 'both'])('prices suspended paths when %s cannot fit', async (
   expect(reads.map((read) => read.id)).toEqual([a, e, d, a]);
   reads[3]!.succeed();
   await settle();
-  runtime.commit([], children, [], 1);
+  runtime.commit(cut(1, children), []);
   expect(runtime.detail()).toMatchObject({ pending: 1, budgetBlocked: 1 });
   expect(reads[4]!.id).toBe(children[large === 'B' ? 1 : 0]);
 });

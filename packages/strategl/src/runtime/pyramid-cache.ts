@@ -37,18 +37,20 @@ interface Hooks {
   evict(partIds: readonly number[]): void;
 }
 
+// Demand and the results that ruled out its neighbors belong to one draw.
+interface CacheFrame {
+  readonly used: readonly number[];
+  readonly demand: readonly number[];
+  readonly demandKey: number;
+  readonly coverage: ProbeConditions;
+}
+
 export interface PyramidCache {
   readonly parts: ReadonlyMap<number, PyramidPart>;
   readonly revision: number;
   detail(): PyramidDetail;
   awaitingCoverage(this: void, ids: readonly number[], key: number): boolean;
-  commit(
-    used: Iterable<number>,
-    demand: Iterable<number>,
-    selection: Iterable<string>,
-    demandKey: string | number,
-    coverage?: ProbeConditions,
-  ): void;
+  commit(frame: CacheFrame, selection: Iterable<string>): void;
   select(ids: Iterable<string>): void;
   resolve(
     id: string,
@@ -118,7 +120,7 @@ export function createPyramidCache(
   const collapsed = new Map<number, number[]>();
   const blocked = new Set<number>();
   const frontier = new Map<number, ProbeStep>();
-  const deferred = new Map<number, 'roof' | 'price'>();
+  const refusals = new Map<number, 'visibility' | 'roof' | 'price'>();
   let priceRevision = 0;
   let soleRoof: number | null = null;
   const used = new Set<number>();
@@ -127,7 +129,7 @@ export function createPyramidCache(
   const selected = new Set<string>();
   let route: Route | undefined;
   let disposed = false;
-  let lastKey: string | number | undefined;
+  let lastKey: number | undefined;
   let reservedBytes = 0;
   let reservedRecords = 0;
   let lastError: PyramidDetail['lastError'] = null;
@@ -190,7 +192,7 @@ export function createPyramidCache(
     const needs: Charge[] = [];
     const retry: Charge[] = [];
     let children: Map<number, ProbeStep> | undefined;
-    const refusal = deferred.get(id);
+    const refusal = refusals.get(id);
     let priced = refusal === 'price';
     for (const entry of part.children) {
       const { ref } = entry;
@@ -234,6 +236,14 @@ export function createPyramidCache(
       }
       demand.delete(child);
       blocked.delete(child);
+    }
+    // A closed ancestor can hide a warm packet from this view's selector.
+    // Eviction alone is no evidence that the packet failed a probe.
+    if (!refusal && !needs.length && !retry.length) {
+      if (children) {
+        frontier.set(id, { needs: [{ bytes: 0, records: 0 }], children });
+      }
+      return;
     }
     // A settled subtree costs one negative result. While a price, retry
     // or sole roof can still reopen it, keep its completed siblings too.
@@ -714,25 +724,20 @@ export function createPyramidCache(
     notify();
   }
 
-  function commit(
-    presented: Iterable<number>,
-    wanted: Iterable<number>,
-    selection: Iterable<string>,
-    key: string | number,
-    coverage?: ProbeConditions,
-  ): void {
+  function commit(frame: CacheFrame, selection: Iterable<string>): void {
     if (disposed) {
       return;
     }
+    const { used: presented, demand: wanted, demandKey, coverage } = frame;
     const previousRoof = soleRoof;
-    soleRoof = coverage?.sole ?? null;
-    if (key !== lastKey) {
-      lastKey = key;
+    soleRoof = coverage.sole;
+    if (demandKey !== lastKey) {
+      lastKey = demandKey;
       frontier.clear();
-    } else if (coverage?.cheaper || (previousRoof !== null && previousRoof !== soleRoof)) {
+    } else if (coverage.cheaper || (previousRoof !== null && previousRoof !== soleRoof)) {
       // Restore only the edges whose refusal no longer holds. The revision
       // also reaches deferred descendants when a collapsed parent reopens.
-      if (coverage?.cheaper) {
+      if (coverage.cheaper) {
         priceRevision++;
       }
       for (const [id, probe] of frontier) {
@@ -741,14 +746,15 @@ export function createPyramidCache(
         }
       }
     }
-    deferred.clear();
-    if (coverage) {
-      for (const id of coverage.waiting) {
-        deferred.set(id, 'roof');
-      }
-      for (const id of coverage.deferred) {
-        deferred.set(id, 'price');
-      }
+    refusals.clear();
+    for (const id of coverage.missed) {
+      refusals.set(id, 'visibility');
+    }
+    for (const id of coverage.waiting) {
+      refusals.set(id, 'roof');
+    }
+    for (const id of coverage.deferred) {
+      refusals.set(id, 'price');
     }
     used.clear();
     for (const id of presented) {
@@ -978,7 +984,7 @@ export function createPyramidCache(
     failed.clear();
     collapsed.clear();
     frontier.clear();
-    deferred.clear();
+    refusals.clear();
     selected.clear();
     lastError = null;
     reported = null;

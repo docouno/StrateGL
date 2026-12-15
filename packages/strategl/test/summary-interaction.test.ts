@@ -945,7 +945,15 @@ async function focusTransfer(budget: number, accept: boolean) {
     { changed: vi.fn(), evict: vi.fn(), error: vi.fn() },
   );
   const demand = part.children.map(({ ref }) => ref.partId);
-  cache.commit([], demand, [], 0);
+  cache.commit(
+    {
+      used: [],
+      demand,
+      demandKey: 0,
+      coverage: { missed: [], waiting: [], deferred: [], sole: null, cheaper: false },
+    },
+    [],
+  );
   await Promise.resolve();
   const resident = scene.stage(cache.parts);
   const nav = createPyramidNavigation(cache, {

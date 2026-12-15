@@ -1555,8 +1555,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Publish input and accessibility before a supplier can observe a new view.
       if (cache && scene === binding && shown && pyramidReady(lifetime)) {
-        const { used, demand, demandKey, coverage } = lodFrame!;
-        cache.commit(used, demand, committedPresentation.selected, demandKey, coverage);
+        cache.commit(lodFrame!, committedPresentation.selected);
       }
       if (failure) {
         throw failure.error;

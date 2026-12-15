@@ -10,7 +10,7 @@ import {
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
-import { createSelector } from '../src/runtime/selector.js';
+import { createSelector, type Selection } from '../src/runtime/selector.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -303,6 +303,175 @@ function roofBranches(a: number[], b: number[], depth = 1) {
     { minFreeSlots: 0, reserveRatio: 0 },
   );
 }
+
+it('keeps an exact roof when a retained intermediate summary starts fitting the budget', () => {
+  const heights = {
+    C: [239, 245, 278],
+    D: [251, 276, 266, 276, 281, 275, 261],
+    E: [267, 242, 247, 258, 250, 278, 281, 262, 255, 259],
+  };
+  const { loaded, open, project } = delivery(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'R' },
+        { id: 'C', parentId: 'A' },
+        { id: 'D', parentId: 'C' },
+        { id: 'E', parentId: 'D' },
+        { id: 'F', parentId: 'A' },
+      ],
+      nodes: Object.entries(heights).flatMap(([containerId, rows]) =>
+        rows.map((heightEnvelope, i) => ({
+          id: containerId + i,
+          containerId,
+          heightEnvelope,
+          attributes: { metric: 0 },
+        })),
+      ),
+      edges: [],
+      landmarks: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  for (const part of loaded.values()) {
+    for (let i = 0; i < part.children.length; i++) {
+      open(part, i);
+    }
+  }
+  const probe = project();
+  const roof = probe.binding.snapshot.objects.find((row) => row.id === 'D2')!;
+  const offset = 0.5 - Math.sqrt(1.5) * roof.height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: roof.u + offset,
+    centerV: roof.v + offset,
+    zoom: 8192,
+  });
+  const interaction = {
+    intent: { id: null as string | null, revision: 0 },
+    focusOrigin: null as string | null,
+    reveal: null,
+    focusAncestors: ['D', 'C', 'A', 'R'],
+    selection: [],
+    selected: new Set<string>(),
+  };
+  // A costs 11 plus one row of reserve on entry and 11 on replay.
+  // C still costs 12, but the complete path down to D2 costs only seven.
+  const draw = probe.replay(camera, 1, 11, { interaction });
+  for (const now of [0, 10, 100, 200]) {
+    const { count, blend, view, choice } = draw(now);
+    expect(count).toBe(7);
+    expect(blend).toBeUndefined();
+    expect(choice.deferredExpansions).toBe(0);
+    expect(view.visibleInstances).toBe(1);
+    expect(pickScene(probe.binding, camera, 320, 210, 'coarse', undefined, view)).toMatchObject({
+      id: roof.id,
+      address: { source: 'object' },
+    });
+  }
+
+  // Its six-row outline forces a fallback only as far as D.
+  interaction.intent = { id: roof.id, revision: 1 };
+  interaction.focusOrigin = roof.id;
+  const fallback = draw();
+  expect(fallback.count).toBe(5);
+  expect(fallback.lod.focusId).toBe('D');
+  expect(fallback.choice.deferredExpansions).toBe(1);
+  interaction.intent = { id: null, revision: 2 };
+  interaction.focusOrigin = null;
+  expect(draw().view.targets.visible(roof.id)).toBe(true);
+});
+
+function retainedRoofs(loadSibling: boolean) {
+  const { root, project, open } = roofBranches([280, 281], [286], 3);
+  const sibling = root.children.find((entry) => entry.summary.id === 'B')!;
+  const first = open(
+    root,
+    root.children.findIndex((entry) => entry.summary.id === 'A0'),
+  );
+  const terminal = open(open(first));
+  if (loadSibling) {
+    open(root, root.children.indexOf(sibling));
+  }
+  const { u, v, height } = root.summary.peak!;
+  const offset = 0.5 - Math.sqrt(1.5) * height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: u + offset,
+    centerV: v + offset,
+    zoom: 10,
+  });
+  const probe = project();
+  const { model, regionByPart } = probe.binding.snapshot;
+  const selector = createSelector(probe.index, model);
+  const leaf = regionByPart.get(terminal.ref.partId)!;
+  return { selector, model, camera, leaf, sibling };
+}
+
+it('waits for the complete retained path to fit before requesting its unloaded sibling', () => {
+  const { selector, model, camera, leaf, sibling } = retainedRoofs(false);
+  const measure = (summary: number, exact: number, previous?: Selection) =>
+    selector.select(
+      camera,
+      50,
+      { id: null, revision: 0 },
+      {
+        cost(i, level) {
+          if (level === SUMMARY) {
+            return i === model.root || model.regions[i]!.id === 'B' ? 1 : summary;
+          }
+          return level === COARSE ? exact : 0;
+        },
+      },
+      previous,
+    );
+  const warm = measure(20, 10);
+  expect(warm.level[leaf]).toBe(COARSE);
+  const refused = measure(70, 50, warm);
+  expect(refused.active).toEqual([model.root]);
+  expect(refused.deferredExpansions).toBe(1);
+  expect(selector.coverage.deferred).toEqual([model.regions[model.root]!.partId]);
+  expect(selector.demand).toEqual([]);
+  const restored = measure(70, 49, warm);
+  expect(restored.cost).toBe(50);
+  expect(restored.level[leaf]).toBe(COARSE);
+  expect(restored.openOrder[leaf]).toBe(4);
+  expect(restored.fullOrder[leaf]).toBe(0);
+  expect(selector.demand).toEqual([sibling.ref.partId]);
+});
+
+it('retries the focused path when a sibling pays for their shared ancestor', () => {
+  const { selector, model, camera, leaf } = retainedRoofs(true);
+  const measure = (summary: number, previous?: Selection) =>
+    selector.select(
+      camera,
+      50,
+      { id: 'n0', revision: 1 },
+      {
+        cost(i, level) {
+          if (level === SUMMARY) {
+            return i === model.root ? 1 : summary;
+          }
+          return level === COARSE ? (i === leaf ? 20 : 5) : 0;
+        },
+      },
+      previous,
+    );
+  // The two summaries cost 70. Opening A first would still cost 55.
+  // B fits at 40, up from one for the root. A and B together cost 25.
+  let choice = measure(20);
+  for (let i = 0; i < 3; i++) {
+    choice = measure(35, choice);
+    expect(choice.level[leaf]).toBe(COARSE);
+    expect(choice.cost).toBe(25);
+    expect(choice.deferredExpansions).toBe(0);
+  }
+});
 
 it('retries a step that hid the only visible roof as soon as its sibling supplies one', () => {
   const { root, project, loaded, open } = roofBranches(
