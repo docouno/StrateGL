@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   quality:
+    if: github.run_attempt != '4'
     runs-on: ubuntu-24.04
     steps:
+      - name: Exercise a failed workspace job before rerunning it
+        if: github.run_attempt == '1'
+        run: exit 1
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,6 +55,9 @@ jobs:
       needs.benchmark.result != 'success'
     runs-on: ubuntu-24.04
     steps:
+      - name: Allow cancellation after all four checks have passed
+        if: github.run_attempt == '3'
+        run: sleep 60
       - name: Require all four results
         if: always()
         env:
