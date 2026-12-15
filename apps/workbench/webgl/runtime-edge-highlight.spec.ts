@@ -161,6 +161,41 @@ test('clears routing across progressive installation and restores it only on opt
 });
 
 for (const mode of ['plan', 'isometric'] as const) {
+  test('fits the ground when replacing a pending graph from ' + mode, async ({ page }) => {
+    await runtimePage(page, { manual: true });
+    const centerV = await page.evaluate((viewMode) => {
+      const { layout, host, mount } = window.runtimeLab;
+      const input = {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'a', containerId: 'root' }],
+        landmarks: [],
+        edges: [],
+      };
+      const graph = {
+        input,
+        version: { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' },
+      };
+      const lod = { maxInstances: 100 };
+      host.style.display = 'none';
+      const engine = mount({ graph, lod, viewMode });
+      const scene = layout.packScene(layout.layoutGraph(input, { minFreeSlots: 100 }));
+      const ground = scene.chunks.find((chunk) => !chunk.nodes.entityIndex.length)!;
+      // The ground center is finite. Including the full height in its offset would overflow.
+      const bounds = { ...ground.bounds, minU: -Number.MAX_VALUE, maxHeightZ: Number.MAX_VALUE };
+      const chunks = scene.chunks.map((chunk) => (chunk === ground ? { ...chunk, bounds } : chunk));
+      engine.setScene({ ...scene, chunks }, { routing: true, ...(viewMode === 'plan' && { lod }) });
+      engine.setViewMode('isometric');
+      host.style.removeProperty('display');
+      return scene.fragments[0]!.spanV / 2;
+    }, mode);
+    await startFrames(page);
+    const center = await page.evaluate(
+      (v) => window.runtimeLab.engine.project(-Number.MAX_VALUE / 2, v, 0, { x: 0, y: 0 }),
+      centerV,
+    );
+    expect(center).toEqual({ x: 320, y: 210 });
+  });
+
   test(
     'ignores conservative culling margins when revealing a container in ' + mode,
     async ({ page }) => {

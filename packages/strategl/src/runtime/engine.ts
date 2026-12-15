@@ -1614,9 +1614,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       'Scene changed during preparation',
     );
     assertAttached(targets ?? getControllerTargetIndex(controller)!);
-    if (replacingSnapshot && fit?.automatic && next.bounds && camera.mode === 'isometric') {
-      validateIsometricFitBounds(next.bounds);
-    }
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
@@ -2341,7 +2338,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setViewMode(mode) {
       alive();
-      if (mode === 'isometric' && fit?.bounds) {
+      // Automatic fits drop excessive height in fitTargetBounds once the surface has room.
+      if (mode === 'isometric' && fit?.bounds && !fit.automatic) {
         validateIsometricFitBounds(fit.bounds);
       }
       const previousMode = camera.mode;
