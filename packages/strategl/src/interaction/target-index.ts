@@ -1,16 +1,10 @@
-import {
-  canCheckDetachedArrayBuffer,
-  check,
-  isDetachedArrayBuffer,
-  isPlainObject,
-} from '../guards.js';
-import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
+import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
+import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { PyramidAddress } from '../layout/pyramid.js';
 import { samePyramidVersion } from '../layout/pyramid-format.js';
 import type {
   Bounds,
-  Chunk,
   PackedFragment,
   PackedLandmark,
   PackedNode,
@@ -18,11 +12,7 @@ import type {
 } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { assertPyramidAttached, type PyramidView } from '../runtime/pyramid-view.js';
-import {
-  hasValidOrigin,
-  validateSceneSnapshot,
-  type ValidatedTargetData,
-} from '../layout/validate-snapshot.js';
+import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type {
   BaseController,
@@ -70,6 +60,8 @@ interface TargetSlots extends Pick<
 export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   readonly storage: 'snapshot';
   readonly snapshot: TargetCatalog;
+  /** Original identity exposed by the standalone controller. */
+  readonly source?: SceneSnapshot;
   /** Present only in a compact catalog without addressable detail. */
   readonly peak?: SummaryPeak;
 }
@@ -143,17 +135,25 @@ export function isPresented(view: TargetIndex['view'], id: string): boolean {
   return view === undefined || (view !== null && view.visible(id));
 }
 
-const controllerIndices = /* @__PURE__ */ new WeakMap<BaseController, () => TargetIndex>();
+// The controller survives instrumentation of its methods. A delegating
+// wrapper can share its checked index by forwarding the lookup itself.
+const controllerIndices = /* @__PURE__ */ new WeakMap<
+  BaseController | BaseController['getTarget'],
+  () => TargetIndex
+>();
 
 export function registerControllerIndex(
   controller: BaseController,
   readIndex: () => TargetIndex,
 ): void {
   controllerIndices.set(controller, readIndex);
+  controllerIndices.set(controller.getTarget, readIndex);
 }
 
 export function getControllerTargetIndex(controller: BaseController): TargetIndex | null {
-  return controllerIndices.get(controller)?.() ?? null;
+  const readIndex =
+    controllerIndices.get(controller) ?? controllerIndices.get(controller.getTarget);
+  return readIndex?.() ?? null;
 }
 
 export interface HighlightState {
@@ -195,9 +195,11 @@ export function buildTargetIndex(
 ): SnapshotTargets {
   return {
     storage: 'snapshot',
-    snapshot,
+    source: snapshot,
     view: undefined,
-    ...(validated ?? validateSceneSnapshot(snapshot, true)),
+    ...(validated
+      ? { snapshot, ...validated }
+      : validateSceneSnapshot(snapshot, { targetsOnly: true })),
   };
 }
 
@@ -247,6 +249,10 @@ export function buildOverviewTargets(delivery?: OverviewTargetSource): SnapshotT
     entityRows: EMPTY_ROWS,
     chunkNodeCounts: EMPTY_ROWS,
     chunkLandmarkCounts: EMPTY_ROWS,
+    chunkOrigins: [],
+    chunkNodes: [],
+    chunkLandmarks: [],
+    checkedBuffers: [],
     chunkOriginBuffers: [],
     chunkNodeBuffers: [],
     chunkLandmarkBuffers: [],
@@ -323,33 +329,34 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
-function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
-  if (index.storage === 'pyramid') {
+function assertTableAttached(
+  index: ValidatedTargetData | PyramidTargets,
+  ci: number,
+  isLandmark: boolean,
+): void {
+  if (!('chunkNodeBuffers' in index)) {
     assertPyramidAttached(index.snapshot);
     return;
   }
   const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
-  if (canCheckDetachedArrayBuffer && tableBuf !== null) {
-    const originBuf = index.chunkOriginBuffers[ci]!;
-    check(
-      !isDetachedArrayBuffer(originBuf) && !isDetachedArrayBuffer(tableBuf),
-      'Interaction snapshot has detached geometry',
-    );
-    return;
-  }
-  const chunk = index.snapshot.chunks[ci]!;
-  const columns = isLandmark ? chunk.landmarks : chunk.nodes;
-  const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
   check(
-    hasValidOrigin(chunk.origin) && readObjectColumns(columns, expected) !== false,
+    isBufferAttached(index.chunkOriginBuffers[ci]!) && isBufferAttached(tableBuf),
     'Interaction snapshot has detached geometry',
   );
 }
 
-function assertSlotAttached(index: TargetIndex, slot: number): void {
+export function assertSlotAttached(index: TargetIndex, slot: number): void {
   if (index.peak) {
     return;
   }
+  if (index.storage === 'pyramid') {
+    assertPyramidAttached(index.snapshot);
+    return;
+  }
+  assertObjectAttached(index, slot);
+}
+
+export function assertObjectAttached(index: ValidatedTargetData, slot: number): void {
   assertTableAttached(
     index,
     index.entityChunks[slot - index.containerCount]!,
@@ -364,21 +371,10 @@ export function assertChunkAttached(index: TargetIndex, ci: number): void {
   }
   const nodeBuf = index.chunkNodeBuffers[ci]!;
   const landmarkBuf = index.chunkLandmarkBuffers[ci]!;
-  if (canCheckDetachedArrayBuffer && nodeBuf !== null && landmarkBuf !== null) {
-    const originBuf = index.chunkOriginBuffers[ci]!;
-    check(
-      !isDetachedArrayBuffer(originBuf) &&
-        !isDetachedArrayBuffer(nodeBuf) &&
-        (landmarkBuf === nodeBuf || !isDetachedArrayBuffer(landmarkBuf)),
-      'Interaction snapshot has detached geometry',
-    );
-    return;
-  }
-  const chunk = index.snapshot.chunks[ci]!;
   check(
-    hasValidOrigin(chunk.origin) &&
-      readObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) !== false &&
-      readObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!) !== false,
+    isBufferAttached(index.chunkOriginBuffers[ci]!) &&
+      isBufferAttached(nodeBuf) &&
+      (landmarkBuf === nodeBuf || isBufferAttached(landmarkBuf)),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -388,9 +384,10 @@ export function assertAttached(index: TargetIndex): void {
     assertPyramidAttached(index.snapshot);
     return;
   }
-  for (let ci = 0; ci < index.snapshot.chunks.length; ci++) {
+  for (let ci = 0; ci < index.chunkOriginBuffers.length; ci++) {
     assertChunkAttached(index, ci);
   }
+  assertBuffersAttached(index.checkedBuffers, 'Interaction snapshot has detached geometry');
 }
 
 export function requireTarget(index: TargetIndex, id: string): void {
@@ -417,22 +414,38 @@ function containerBounds(f: PackedFragment): Bounds {
 }
 
 function landmarkKind(snapshot: TargetCatalog, columns: ObjectColumns, row: number): string {
-  return snapshot.landmarks[columns.entityIndex[row]!]!.kind;
+  const entity = columns.entityIndex[row];
+  check(entity !== undefined, 'Interaction snapshot has detached geometry');
+  return snapshot.landmarks[entity]!.kind;
 }
 
-function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds {
-  const ou = chunk.origin[0]!;
-  const ov = chunk.origin[1]!;
-  const u = columns.u[row]!;
-  const v = columns.v[row]!;
-  const baseZ = columns.baseZ[row]!;
+function entityBounds(origin: Float64Array, columns: ObjectColumns, row: number): Bounds {
+  const ou = origin[0];
+  const ov = origin[1];
+  const u = columns.u[row];
+  const v = columns.v[row];
+  const baseZ = columns.baseZ[row];
+  const spanU = columns.spanU[row];
+  const spanV = columns.spanV[row];
+  const heightEnvelope = columns.heightEnvelope[row];
+  check(
+    ou !== undefined &&
+      ov !== undefined &&
+      u !== undefined &&
+      v !== undefined &&
+      baseZ !== undefined &&
+      spanU !== undefined &&
+      spanV !== undefined &&
+      heightEnvelope !== undefined,
+    'Interaction snapshot has detached geometry',
+  );
   return Object.freeze({
     minU: ou + u,
     minV: ov + v,
     minZ: baseZ,
-    maxU: ou + (u + columns.spanU[row]!),
-    maxV: ov + (v + columns.spanV[row]!),
-    maxHeightZ: baseZ + columns.heightEnvelope[row]!,
+    maxU: ou + (u + spanU),
+    maxV: ov + (v + spanV),
+    maxHeightZ: baseZ + heightEnvelope,
   });
 }
 
@@ -563,14 +576,14 @@ export function targetFor(
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = snapshot.chunks[ci]!;
-  const columns = chunk[kind];
+  const origin = index.chunkOrigins[ci]!;
+  const columns = (kind === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
   const fragmentIndex = columns.fragmentIndex[row]!;
   const fragment = snapshot.fragments[fragmentIndex]!;
   const containerId = fragment.logicalContainerId;
   const fragmentId = fragment.fragmentId;
   const address = Object.freeze({ chunk: ci, kind, row });
-  const bounds = entityBounds(chunk, columns, row);
+  const bounds = entityBounds(origin, columns, row);
   if (kind === 'landmarks') {
     return Object.freeze({
       storage: 'snapshot',
@@ -711,22 +724,34 @@ export function validateHit(
     return id;
   }
   const { snapshot } = index;
+  const addressChunk = address.chunk;
+  const addressKind = address.kind;
+  const addressRow = address.row;
+  const hitFragmentIndex = hit.fragmentIndex;
+  const hitFragmentId = hit.fragmentId;
+  const hitContainerId = hit.containerId;
+  const hitLandmarkKind = kind === 'landmark' ? hit.landmarkKind : undefined;
   assertSlotAttached(index, slot);
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const table = entityTable(index, slot);
-  const chunk = snapshot.chunks[ci]!;
-  const columns = chunk[table];
-  const fragmentIndex = columns.fragmentIndex[row]!;
+  const columns = (table === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+  const fragmentIndex = columns.fragmentIndex[row];
+  check(fragmentIndex !== undefined, 'Interaction snapshot has detached geometry');
   const fragment = snapshot.fragments[fragmentIndex]!;
+  const landmarkIndex = kind === 'landmark' ? columns.entityIndex[row] : undefined;
   check(
-    address.chunk === ci &&
-      address.kind === table &&
-      address.row === row &&
-      hit.fragmentIndex === fragmentIndex &&
-      hit.fragmentId === fragment.fragmentId &&
-      hit.containerId === fragment.logicalContainerId &&
-      (kind === 'node' || hit.landmarkKind === landmarkKind(snapshot, columns, row)),
+    kind === 'node' || landmarkIndex !== undefined,
+    'Interaction snapshot has detached geometry',
+  );
+  check(
+    addressChunk === ci &&
+      addressKind === table &&
+      addressRow === row &&
+      hitFragmentIndex === fragmentIndex &&
+      hitFragmentId === fragment.fragmentId &&
+      hitContainerId === fragment.logicalContainerId &&
+      (kind === 'node' || hitLandmarkKind === snapshot.landmarks[landmarkIndex!]!.kind),
     'Pick result does not match the scene entity',
   );
   return id;
@@ -838,9 +863,9 @@ function highlightFor(
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = index.snapshot.chunks[ci]!;
-  const columns = chunk[kind];
-  const bounds = entityBounds(chunk, columns, row);
+  const origin = index.chunkOrigins[ci]!;
+  const columns = (kind === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+  const bounds = entityBounds(origin, columns, row);
   const address = Object.freeze({ chunk: ci, kind, row });
   const fragmentIndex = columns.fragmentIndex[row]!;
   if (kind === 'nodes') {

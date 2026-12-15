@@ -18,7 +18,7 @@ import {
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { encodePyramidPart, readPyramidPart } from '../src/layout/pyramid-codec.js';
-import { indexSnapshot } from '../src/layout/spatial-index.js';
+import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildStaticGrid } from '../src/layout/summary-grid.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { preparePyramidScene, prepareScene } from '../src/runtime/scene.js';
@@ -97,7 +97,7 @@ it.each(['plan', 'isometric'] as const)(
     camera.fitBounds(part.summary.bounds, { durationMs: 0 });
     const mounted = presented(part, camera, true);
     const closed = presented(part, camera, false);
-    const local = prepareScene(packScene(layoutGraph(graph).scene), world, 'local', undefined, lod);
+    const local = prepareScene(packScene(layoutGraph(graph).scene), world, 'local', { lod });
     const localOverview = local.overview!;
     const active = [0, ...localOverview.model.regions[0]!.children];
     const level = new Uint8Array(localOverview.model.regions.length);
@@ -505,7 +505,7 @@ it('compares depths across technical groups and visits only indices under the ra
   const host = serve(graph, origin);
   const { snapshot, views } = loaded(host);
   const local = packScene(layoutGraph(graph, { origin }).scene);
-  const { index } = indexSnapshot(local);
+  const index = buildSpatialIndex(local);
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 1280, heightCss: 720 });
   camera.fitBounds(host.part.summary.bounds, { durationMs: 0 });
   const { regions } = snapshot.model;

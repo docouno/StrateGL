@@ -1,6 +1,6 @@
 import { finite } from '../finite.js';
 import { pathSpanColumns, type PathSpanColumns, type PathSpanRow } from './columns.js';
-import { axisRange, cellAt, type AxisRange } from './grid.js';
+import { axisRange, cellAt, readSlice, type AxisRange } from './grid.js';
 import type { Point } from './model.js';
 import { forEachRow, uint32 } from './validation.js';
 
@@ -63,6 +63,28 @@ export function preparePath(points: readonly Point[], origin: Point, id: string)
     throw new Error(`Path needs two points: ${id}`);
   }
   return segments;
+}
+
+export function forEachSection(
+  { horizontal, fixedCell, range, reverse }: PathSegment,
+  visit: (cellU: number, cellV: number, start: number, end: number, t0: number, t1: number) => void,
+): void {
+  const sourceStart = reverse ? range.max : range.min;
+  const sourceEnd = reverse ? range.min : range.max;
+  const slice = { lo: 0, hi: 0 };
+  const { first, last } = range;
+  for (let cell = reverse ? last : first; cell >= first && cell <= last; cell += reverse ? -1 : 1) {
+    readSlice(range, cell, slice);
+    const { lo, hi } = slice;
+    const start = reverse ? hi : lo;
+    const end = reverse ? lo : hi;
+    const t0 = pathParameter(sourceStart, sourceEnd, start);
+    const t1 = pathParameter(sourceStart, sourceEnd, end);
+    if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
+      throw new RangeError('Collapsed path section parameter');
+    }
+    visit(horizontal ? cell : fixedCell, horizontal ? fixedCell : cell, start, end, t0, t1);
+  }
 }
 
 /** Source spans follow metadata order, including empty ranges for unrouted edges. */

@@ -1,6 +1,6 @@
 import { act, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
-import type { EngineStats } from 'strategl';
+import type { EdgeHighlight, EngineStats } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
@@ -19,6 +19,7 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
     visibleInstances: 100,
     submittedInstances: 150,
     detailTransition: null,
+    edgeHighlight: null,
     requiredInstances: null,
     deferredExpansions: 0,
     dpr: 1,
@@ -40,11 +41,13 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
     maxInstances: number | null = null,
     requiredInstances: number | null = null,
     detailTransition: EngineStats['detailTransition'] = null,
+    edgeHighlight: EdgeHighlight | null = null,
   ) {
     current = {
       ...current,
       requiredInstances,
       detailTransition,
+      edgeHighlight,
       detail: requiredInstances === null ? stats.detail : 'empty',
       visibleInstances: requiredInstances === null ? stats.visibleInstances : 0,
       submittedInstances: detailTransition
@@ -315,6 +318,24 @@ it.each([true, false])(
   },
 );
 
+it('publishes route and visibility changes between performance samples', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, false);
+  await frame(26, 16, false);
+  let time = 26;
+  for (const edgeHighlight of [
+    { edgeId: 'A', status: 'shown' },
+    { edgeId: 'B', status: 'shown' },
+    { edgeId: 'B', status: 'hidden' },
+    null,
+  ] as const) {
+    time += 16;
+    await frame(time, 16, false, 512, null, null, edgeHighlight);
+    expect(monitor.snapshot().frame?.edgeHighlight).toEqual(edgeHighlight);
+  }
+  monitor.detach();
+});
+
 it('keeps the preset limit off benchmark frames during scene restoration', async () => {
   const { monitor, frame } = setup();
   await frame(10, null, true, 154);
@@ -349,6 +370,7 @@ it('clears MAP UNAVAILABLE once pyramid becomes null before clearFrame()', () =>
   const monitor = new PerfMonitor();
   let pyramid: EngineStats['pyramid'] = { state: 'error', error: new Error('Corrupt map') };
   const base: EngineStats = {
+    edgeHighlight: null,
     pyramid,
     backend: 'webgl2',
     state: 'ready',

@@ -1,7 +1,9 @@
+import { check, typedArrayLength } from '../guards.js';
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
-import type { Point } from '../layout/model.js';
+import { forEachSection, preparePath } from '../layout/path.js';
+import type { EdgeRoute, Point } from '../layout/model.js';
 import type { SummaryTree } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
@@ -26,7 +28,8 @@ function direction(a: Point, b: Point): Point {
 
 function appendSection(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   start: Point,
   end: Point,
   incoming: Point,
@@ -36,11 +39,11 @@ function appendSection(
   t1: number,
 ): void {
   out.push(
-    start.u - origin[0]!,
-    start.v - origin[1]!,
+    start.u - originU,
+    start.v - originV,
     0,
-    end.u - origin[0]!,
-    end.v - origin[1]!,
+    end.u - originU,
+    end.v - originV,
     0,
     incoming.u,
     incoming.v,
@@ -56,33 +59,131 @@ function appendSection(
 
 function appendPaths(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   sections: SectionColumns,
   spans: PathSpanColumns,
 ): void {
   const { offsets, startU, startV, endU, endV, distance } = spans;
-  const spanDirection = (i: number): Point => ({
-    u: endU[i]! - startU[i]!,
-    v: endV[i]! - startV[i]!,
-  });
-  for (let row = 0; row < sections.spanIndex.length; row++) {
-    const path = sections.pathIndex[row]!;
-    const i = sections.spanIndex[row]!;
-    const first = offsets[path]!;
-    const last = offsets[path + 1]! - 1;
-    const closed = startU[first] === endU[last] && startV[first] === endV[last];
+  const spanDirection = (i: number): Point => {
+    const su = startU[i];
+    const sv = startV[i];
+    const eu = endU[i];
+    const ev = endV[i];
+    check(
+      su !== undefined && sv !== undefined && eu !== undefined && ev !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    return { u: eu - su, v: ev - sv };
+  };
+  for (let row = 0, count = typedArrayLength(sections.spanIndex); row < count; row++) {
+    const path = sections.pathIndex[row];
+    const i = sections.spanIndex[row];
+    const t0 = sections.t0[row];
+    const t1 = sections.t1[row];
+    check(
+      path !== undefined && i !== undefined && t0 !== undefined && t1 !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    const first = offsets[path];
+    const nextOffset = offsets[path + 1];
+    check(first !== undefined && nextOffset !== undefined, 'Invalid or detached snapshot chunk');
+    const last = nextOffset - 1;
+    const su = startU[i];
+    const sv = startV[i];
+    const eu = endU[i];
+    const ev = endV[i];
+    const dist = distance[i];
+    const firstStartU = startU[first];
+    const firstStartV = startV[first];
+    const lastEndU = endU[last];
+    const lastEndV = endV[last];
+    check(
+      su !== undefined &&
+        sv !== undefined &&
+        eu !== undefined &&
+        ev !== undefined &&
+        dist !== undefined &&
+        firstStartU !== undefined &&
+        firstStartV !== undefined &&
+        lastEndU !== undefined &&
+        lastEndV !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    const closed = firstStartU === lastEndU && firstStartV === lastEndV;
     appendSection(
       out,
-      origin,
-      { u: startU[i]!, v: startV[i]! },
-      { u: endU[i]!, v: endV[i]! },
+      originU,
+      originV,
+      { u: su, v: sv },
+      { u: eu, v: ev },
       i > first ? spanDirection(i - 1) : closed ? spanDirection(last) : noDirection,
       i < last ? spanDirection(i + 1) : closed ? spanDirection(first) : noDirection,
-      distance[i]!,
-      sections.t0[row]!,
-      sections.t1[row]!,
+      dist,
+      t0,
+      t1,
     );
   }
+}
+
+export interface RouteCell {
+  readonly originU: number;
+  readonly originV: number;
+  readonly rows: number[];
+}
+
+/** One requested path. Its pages need no resident ground at the same address. */
+export function routeSections(
+  route: EdgeRoute,
+  origin: Point,
+  budget: number,
+): { cost: number; cells: Map<string, RouteCell> } {
+  const { points } = route;
+  const spans = preparePath(points, origin, route.edgeId);
+  let cost = 0;
+  for (const { range } of spans) {
+    cost += range.last - range.first + 1;
+  }
+  const cells = new Map<string, RouteCell>();
+  if (cost > budget) {
+    return { cost, cells };
+  }
+  const last = points.length - 1;
+  const closed = points[0]!.u === points[last]!.u && points[0]!.v === points[last]!.v;
+  for (let i = 0; i < spans.length; i++) {
+    const start = points[i]!;
+    const end = points[i + 1]!;
+    const prev = i > 0 ? points[i - 1] : closed ? points[last - 1] : undefined;
+    const next = i + 1 < last ? points[i + 2] : closed ? points[1] : undefined;
+    const incoming = prev ? direction(prev, start) : noDirection;
+    const outgoing = next ? direction(end, next) : noDirection;
+    const span = spans[i]!;
+    forEachSection(span, (u, v, _from, _to, t0, t1) => {
+      const key = u + ':' + v;
+      let cell = cells.get(key);
+      if (!cell) {
+        cell = {
+          originU: boundary(origin.u, u),
+          originV: boundary(origin.v, v),
+          rows: [],
+        };
+        cells.set(key, cell);
+      }
+      appendSection(
+        cell.rows,
+        cell.originU,
+        cell.originV,
+        start,
+        end,
+        incoming,
+        outgoing,
+        span.distance,
+        t0,
+        t1,
+      );
+    });
+  }
+  return { cost, cells };
 }
 
 interface GroundRect {
@@ -151,11 +252,12 @@ function groundRects(origin: Point, chunk: Chunk, fragment: PackedFragment) {
   const maxU = minU + fragment.spanU;
   const maxV = minV + fragment.spanV;
   const anchor = chunk.origin;
+  check(anchor[0] !== undefined && anchor[1] !== undefined, 'Invalid or detached snapshot chunk');
   const endU = boundary(origin.u, chunk.cellU + 1);
   const endV = boundary(origin.v, chunk.cellV + 1);
   const clip = {
-    minU: Math.max(minU, anchor[0]!),
-    minV: Math.max(minV, anchor[1]!),
+    minU: Math.max(minU, anchor[0]),
+    minV: Math.max(minV, anchor[1]),
     maxU: Math.min(maxU, endU),
     maxV: Math.min(maxV, endV),
   };
@@ -238,7 +340,8 @@ function appendPerimeter(
       const end = corners[(i + 1) % 4]!;
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         start,
         end,
         direction(corners[(i + 3) % 4]!, start),
@@ -291,7 +394,8 @@ function appendGuides(
     if (u > previous && u >= clip.minU && u < clip.maxU) {
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         { u, v: rect.minV },
         { u, v: rect.maxV },
         noDirection,
@@ -309,7 +413,8 @@ function appendGuides(
     if (v > previous && v >= clip.minV && v < clip.maxV) {
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         { u: rect.minU, v },
         { u: rect.maxU, v },
         noDirection,
@@ -341,7 +446,9 @@ export function* groundRanges(
     yield { region: -1, rows: undefined };
     return;
   }
-  for (const [row, fragment] of chunk.ground.fragmentIndex.entries()) {
+  const ids = chunk.ground.fragmentIndex;
+  for (let row = 0, n = typedArrayLength(ids); row < n; row++) {
+    const fragment = ids[row]!;
     yield { region: model.regionByFragment[fragment]!, rows: [row] };
   }
 }
@@ -388,7 +495,9 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
     const originU = chunk.origin[0]!;
     const originV = chunk.origin[1]!;
     const count =
-      'root' in source ? 1 : (source.rows?.length ?? source.chunk.ground.fragmentIndex.length);
+      'root' in source
+        ? 1
+        : (source.rows?.length ?? typedArrayLength(source.chunk.ground.fragmentIndex));
     const rectangles = new Float32Array(count * 4);
     const perimeter: number[] = [];
     const guides: number[] = [];
@@ -422,8 +531,14 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
     const corridors: number[] = [];
     const edges: number[] = [];
     if ('snapshot' in source) {
-      appendPaths(corridors, chunk.origin, source.chunk.corridors, source.snapshot.corridorSpans);
-      appendPaths(edges, chunk.origin, source.chunk.edges, source.snapshot.edgeSpans);
+      appendPaths(
+        corridors,
+        originU,
+        originV,
+        source.chunk.corridors,
+        source.snapshot.corridorSpans,
+      );
+      appendPaths(edges, originU, originV, source.chunk.edges, source.snapshot.edgeSpans);
     }
     const polylines: PolylineBatch[] = [];
     if (includeGuides && hairline) {
@@ -507,7 +622,7 @@ export function countDecorations(
   radius: number,
 ): number {
   let segments = (end - first) * 4;
-  const nodeCount = chunk.nodes.entityIndex.length;
+  const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
   for (let i = first; i < end; i++) {
     const ordinal = ordinals[i]!;
     const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
@@ -560,26 +675,36 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
   ): RenderOverlay {
     const objects: ObjectDecorPlacement[] = [];
     let portCount = 0;
-    const nodeCount = chunk.nodes.entityIndex.length;
+    const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
     for (let i = first; i < end; i++) {
       const ordinal = ordinals?.[i] ?? i;
       const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
       const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
       const columns = chunk[kind];
-      const u = columns.u[row]!;
-      const v = columns.v[row]!;
-      const z = columns.baseZ[row]!;
-      const spanU = columns.spanU[row]!;
-      const spanV = columns.spanV[row]!;
-      const { ports: all } = snapshot[kind][columns.entityIndex[row]!]!;
+      const entityIndex = columns.entityIndex[row];
+      const u = columns.u[row];
+      const v = columns.v[row];
+      const z = columns.baseZ[row];
+      const spanU = columns.spanU[row];
+      const spanV = columns.spanV[row];
+      check(
+        entityIndex !== undefined &&
+          u !== undefined &&
+          v !== undefined &&
+          z !== undefined &&
+          spanU !== undefined &&
+          spanV !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
+      const { ports: all } = snapshot[kind][entityIndex]!;
       // Only a single-row page can continue. Bound the cache key and
       // height scan as well as the geometry and validation work.
       const ports =
         all.length > PORTS_PER_PAGE ? all.slice(portOffset, portOffset + PORTS_PER_PAGE) : all;
       if (portTops) {
         let top = portOffset ? portTops[ordinal]! : z;
-        for (const port of ports) {
-          top = Math.max(top, z + port.z);
+        for (let p = 0; p < ports.length; p++) {
+          top = Math.max(top, z + ports[p]!.z);
         }
         portTops[ordinal] = top;
       }
@@ -603,20 +728,15 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
   };
 }
 
-/** Conservative screen-space reach outside a chunk's structural bounds. */
-export function strokeMarginCss(
-  style: WorldFieldStyle,
-  camera: CameraView,
-  widthPx: number,
-  heightPx: number,
-): number {
-  const aa = Math.hypot(camera.widthCss / widthPx, camera.heightCss / heightPx);
+// Use a CSS pixel diagonal for coverage. Backing-size rounding must not
+// change which pages compete with labels for the main-view budget.
+export function strokeMarginCss(style: WorldFieldStyle, camera: CameraView): number {
   const halfWidth =
     Math.max(4, style.outline.widthCss, style.contact.widthCss, style.hairline?.widthCss ?? 0) / 2;
   // For orthogonal world paths the projected turn's half-angle tangent is
   // at most 2. Bevel joins and the AA extension fit an axis-aligned margin
   // of 3 radii plus one extra AA pixel, where the radius includes AA.
-  const stroke = 3 * halfWidth + 4 * aa;
+  const stroke = 3 * halfWidth + 4 * Math.SQRT2;
   const projection = camera.mode === 'plan' ? camera.zoom : camera.zoom / Math.SQRT2;
   return stroke + projection * objectDecorRadius(style.contact.radiusWorld);
 }

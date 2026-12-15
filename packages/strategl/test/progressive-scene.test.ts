@@ -456,6 +456,9 @@ function graphSurface() {
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
+    visitPages() {
+      throw new Error('Progressive graphs have no ground labels');
+    },
     error: null,
     gpuRenderer: null,
     chunkUploads: 0,
@@ -1178,7 +1181,7 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
   expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
 
   const snapshot = structuredClone(delivery.snapshot);
-  const placed = prepareScene(snapshot, compiled, 'placed', undefined, lod);
+  const placed = prepareScene(snapshot, compiled, 'placed', { lod });
   placed.install(backend);
   const neighbors = ['flat', 'empty', 'empty', ...tall];
   expect(slots(placed)).toEqual(['box', 'empty', 'empty', ...neighbors]);

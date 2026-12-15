@@ -10,12 +10,14 @@ import {
   buildFlatScene,
   layoutGraph,
   packScene,
+  type GraphLayout,
   type LayoutGraph,
   type Node,
   type PlacedScene,
   type SceneSnapshot,
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
+import { regionNames, streetMap } from './label-presets.js';
 import { precomputedScene } from './precomputed.js';
 import type { PlacedPreset, ScenePreset } from './settings.js';
 
@@ -130,11 +132,82 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-export function buildPreset(scene: PlacedPreset): PlacedScene {
+function sharedCorridors(): GraphLayout {
+  const source = { entityId: 'tower', portId: 'west' };
+  return layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'upper', parentId: 'root' },
+        { id: 'lower', parentId: 'root' },
+      ],
+      nodes: [
+        { id: 'block', containerId: 'upper', footprint: [6, 4], heightEnvelope: 2 },
+        { id: 'court', containerId: 'upper', footprint: [4, 4] },
+        {
+          id: 'tower',
+          containerId: 'upper',
+          footprint: [4, 3],
+          heightEnvelope: 4,
+          attributes: { metric: 1 },
+          ports: [{ id: 'west', side: 'uMin', u: 0, v: 1.5, z: 0 }],
+        },
+        { id: 'annex', containerId: 'upper', footprint: [4, 3] },
+        { id: 'gate', containerId: 'lower', footprint: [4, 2] },
+        {
+          id: 'hall',
+          containerId: 'lower',
+          footprint: [2, 2],
+          ports: [{ id: 'west', side: 'uMin', u: 0, v: 1, z: 0 }],
+        },
+        {
+          id: 'depot',
+          containerId: 'lower',
+          footprint: [2, 2],
+          ports: [{ id: 'corner', side: 'uMax', u: 2, v: 0, z: 0 }],
+        },
+      ],
+      landmarks: [],
+      edges: [
+        { id: 'A', directed: true, source, target: { entityId: 'hall', portId: 'west' } },
+        { id: 'B', directed: true, source, target: { entityId: 'depot', portId: 'corner' } },
+        { id: 'Blocked', directed: true, source: { entityId: 'root' }, target: source },
+      ],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+}
+
+export function buildPreset(scene: PlacedPreset): {
+  readonly input: PlacedScene | GraphLayout;
+  readonly placed: PlacedScene;
+  readonly options: SceneOptions;
+} {
+  if (scene === 'labels-sparse' || scene === 'labels-dense') {
+    const { placed, labels } = streetMap(scene === 'labels-dense');
+    return { input: placed, placed, options: { labels } };
+  }
+  if (scene === 'shared-corridors') {
+    const layout = sharedCorridors();
+    return {
+      input: layout,
+      placed: layout.scene,
+      options: { routing: true, lod: { maxInstances: 512 } },
+    };
+  }
   const preset = lodPresets[scene];
   if (preset) {
-    return layoutGraph(preset.graph()).scene;
+    const layout = layoutGraph(preset.graph());
+    return {
+      input: layout,
+      placed: layout.scene,
+      options: {
+        lod: { maxInstances: preset.maxInstances },
+        ...(scene === 'labels-regions' && { labels: regionNames }),
+      },
+    };
   }
+  let placed: PlacedScene;
   if (scene === 'nested-graph') {
     const node = (id: string, containerId: string, width = 1): Node => ({
       id,
@@ -143,7 +216,7 @@ export function buildPreset(scene: PlacedPreset): PlacedScene {
       attributes: { metric: 0 },
       ports: [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }],
     });
-    return layoutGraph({
+    const layout = layoutGraph({
       containers: [
         { id: 'root', parentId: null },
         { id: 'wrap', parentId: 'root' },
@@ -162,24 +235,29 @@ export function buildPreset(scene: PlacedPreset): PlacedScene {
           target: { entityId: 'peer', portId: 'entry' },
         },
       ],
-    }).scene;
+    });
+    return { input: layout, placed: layout.scene, options: {} };
+  } else if (scene === 'multi-footprint') {
+    placed = multiFootprint();
+  } else {
+    placed = buildFlatScene({
+      nodeCount: scene === 'prisms-10k' ? 10000 : 100,
+      seed: 0,
+      origin: scene === 'far-coords' ? { u: 1_000_000, v: -1_000_000 } : { u: 0, v: 0 },
+    });
   }
-  if (scene === 'multi-footprint') {
-    return multiFootprint();
-  }
-  return buildFlatScene({
-    nodeCount: scene === 'prisms-10k' ? 10000 : 100,
-    seed: 0,
-    origin: scene === 'far-coords' ? { u: 1_000_000, v: -1_000_000 } : { u: 0, v: 0 },
-  });
+  return { input: placed, placed, options: {} };
 }
 
-export function preparePreset(scene: PlacedPreset) {
-  const placed = buildPreset(scene);
-  const preset = lodPresets[scene];
-  const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};
-  const specimenSource = preset === flatPreset ? flatSpecimens(placed) : placed;
-  return { placed, snapshot: packScene(placed), options, specimenSource };
+export function preparePreset(scene: PlacedPreset): {
+  placed: PlacedScene;
+  snapshot: SceneSnapshot;
+  options: SceneOptions;
+  specimenSource: SpecimenSource;
+} {
+  const { input, placed, options } = buildPreset(scene);
+  const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
+  return { placed, snapshot: packScene(input), options, specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {

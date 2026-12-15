@@ -654,8 +654,8 @@ function focusAtEdge() {
   highlights.sync(controller.getHighlights());
   const { maxU, maxV } = controller.getTarget('a')!.bounds;
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
-  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'scene/', undefined, {
-    maxInstances: 1150,
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'scene/', {
+    lod: { maxInstances: 1150 },
   });
   // Isolate highlight costs while exercising real visibility and focus projection.
   const rows = (id: string) => (overlays.get(id)?.polylines[0]!.segments.length ?? 0) / 15;

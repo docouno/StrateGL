@@ -31,14 +31,44 @@ const whole: CameraView = {
   heightCss: 720,
 };
 
+it.each([false, true])(
+  'checks IDs before associating heights with placements, adaptive=%s',
+  (adaptive) => {
+    const packed = packScene(
+      layoutGraph({
+        containers: [{ id: 'P', parentId: null }],
+        nodes: [
+          { id: 'A', containerId: 'P' },
+          { id: 'B', containerId: 'P' },
+        ],
+        landmarks: [],
+        edges: [],
+      }).scene,
+    );
+    let reads = 0;
+    const snapshot = {
+      ...packed,
+      get chunks() {
+        if (++reads === 1) {
+          Object.assign(packed.nodes[0]!, { id: 'B' });
+          Object.assign(packed.nodes[1]!, { id: 'A' });
+        }
+        return packed.chunks;
+      },
+    };
+    expect(() =>
+      prepareScene(snapshot, world, 'test', adaptive ? { lod: { maxInstances: 1000 } } : {}),
+    ).toThrow('Scene changed during preparation');
+  },
+);
+
 function prepare(scene: PlacedScene, lod = false) {
   const snapshot = packScene(scene);
   const binding = prepareScene(
     snapshot,
     world,
     'test',
-    undefined,
-    lod ? { maxInstances: 1_000_000 } : undefined,
+    lod ? { lod: { maxInstances: 1_000_000 } } : {},
   );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -997,13 +1027,15 @@ it('rejects nongrid data only with a budget, before a page can be installed', ()
     })),
   ]) {
     expect(() =>
-      prepareScene(snapshot, world, 'test', undefined, lod as { maxInstances: number }),
+      prepareScene(snapshot, world, 'test', { lod: lod as { maxInstances: number } }),
     ).toThrow(/maxInstances/);
   }
   let reads = 0;
-  const binding = prepareScene(snapshot, world, 'test', undefined, {
-    get maxInstances() {
-      return ++reads;
+  const binding = prepareScene(snapshot, world, 'test', {
+    lod: {
+      get maxInstances() {
+        return ++reads;
+      },
     },
   });
   expect(binding.lod?.budget).toBe(1);

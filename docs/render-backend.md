@@ -6,6 +6,14 @@ The `strategl` entry point exports the domain-level `RenderBackend` contract and
 
 The [mounted engine](spatial-summaries.md) prices each retained page using its active mesh counts and current palette. The submitted total sums the instance argument of every instanced draw across all three passes of the main view. Empty volume slots with zero width and fully transparent lines cost zero. A flat instance with positive width counts. Fullscreen resolves and preview windows are separate. A page crossing the viewport boundary costs all its submitted rows. A single row can reference a mesh with several disconnected supports, so triangles, draw calls, exact visible objects and submitted rows measure different work.
 
+## Mounted text passes
+
+The mounted engine prepares [map labels](engine.md#map-labels) internally. It subtracts the camera in double precision before writing CSS quad origins, two edge vectors, UV bounds and a kind to the instance buffer. Direct scenes draw ground names after all ground lines and before depth-tested volumes. The engine tests the full projected band against the submitted pages, including port rings, highlights and diagnostic strokes. Page envelopes narrow the search. Projected boxes and stroke segments determine contact.
+
+Screen names draw after highlights, before specimen windows and the single color resolve. During a blend the engine draws one set at full opacity over the composite and charges it to the active view. Text disables depth testing and writes no depth. Both passes share the [linear MSDF atlas](map-font.md), with bilinear filtering and no mipmaps. The shader uses the median RGB distance and its screen gradient for coverage, with a contrasting halo on ground text.
+
+The first visible text creates the resources for that context. Each pass retains a dynamic buffer and transfers changed runs of whole instances. Clearing labels sets the active count to zero. The atlas can stay resident until disposal or context loss. After recovery the next text draw uses the current names. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
+
 ## First frame
 
 This browser module assumes a `<canvas>` and a bundler or import map that resolves `strategl`. It submits an indexed wedge, a ground rectangle, and a dashed route. The camera and backend share one demand-driven frame loop.
@@ -120,6 +128,7 @@ The first blend allocates one spare framebuffer and color texture. Both colors u
 - In an envelope, U/V coordinates are relative to the chunk origin and Z coordinates are in world space. Page anchors can include an authored part's physical offset and share the `[-2^33, 2^33]` scaled coordinate range. Scales stay within `2^32`. A page allows zero Z scale for flat geometry. Rows with all three scales zero reserve addresses without drawing. Adding or removing active rows can repack that page's GPU streams in the original row order. A patch retains the buffer objects and updates the restore source.
 - Registration reads descriptor fields and copies instance attributes, per-row material IDs and enveloped instance geometry. Keep borrowed template, atlas, ground, line and unenveloped instance geometry arrays attached and immutable until release. Register shared resources before their chunks. Replacement of a template or material atlas takes effect for all dependent registrations, including hidden ones. Remove dependent chunks before removing a referenced template or material.
 - Change `geometryRevision` to replace a chunk registration. Omit a chunk ID from the frame to hide it temporarily, or call `setChunk(id, null)` to release it and its overlay. A subsequent registration can reuse the ID and revision.
+- The mounted engine uses dedicated overlay pages for [requested edge routes](engine.md#highlight-one-edge). Each page uses its cell origin and can exist independently of visible ground. During a transition these overlays draw once after composition.
 - Use `setOverlay(id, { revision, polylines })` for chunk-local outlines and highlighted routes. It updates a separate GPU stream. With `dynamic: true`, the renderer retains buffers by batch index and updates the changed range when the existing capacity can hold it. Each revision's segment count determines how much it draws. Remove the overlay with `setOverlay(id, null)`. Invalidate the host's frame loop after scene edits.
 
 ## Lines and material pixels

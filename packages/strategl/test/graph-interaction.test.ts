@@ -339,16 +339,16 @@ it.each([true, false])(
     presentation.clear(null);
     const installation = token();
     const record = delivery.snapshot.nodes[0]!;
-    const id = record.id;
-    Object.defineProperty(record, 'id', {
+    const { id, attributes } = record;
+    Object.defineProperty(record, 'attributes', {
       configurable: true,
       get() {
-        Object.defineProperty(record, 'id', { value: id });
+        Object.defineProperty(record, 'attributes', { value: attributes });
         presentation.clear(installation);
         if (revoke) {
           presentation.clear(null);
         }
-        return id;
+        return attributes;
       },
     });
     controller.setScene(delivery.snapshot);

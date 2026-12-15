@@ -13,12 +13,16 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type EdgeHighlight,
+  type EdgeRouteResult,
+  type EdgeRouter,
   type ControlledInteractionState,
   type Engine,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type FrameDetail,
   type GraphInstallation,
   type GraphSnapshot,
   type GraphSource,
@@ -50,11 +54,18 @@ import {
 import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 // @ts-expect-error Graph layout is available only through the headless subpath.
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
+// @ts-expect-error Edge routing runtime functions must not leak into the root entry point.
+import type { createEdgeRouter as LeakedEdgeRouterFunction } from 'strategl';
+// @ts-expect-error Internal snapshot schema version constant must not leak into public types.
+import type { SNAPSHOT_VERSION as LeakedRootSnapshotVersion } from 'strategl';
+// @ts-expect-error Internal snapshot schema version constant must not leak into layout types.
+import type { SNAPSHOT_VERSION as LeakedLayoutSnapshotVersion } from 'strategl/layout';
 // @ts-expect-error Worker delivery payloads stay on the worker subpath.
 import type { CompleteDelivery as LeakedCompleteDelivery } from 'strategl';
 import {
   buildLayoutPyramid,
   buildSpatialIndex,
+  createEdgeRouter,
   openPyramidPart,
   type PyramidIndexInfo,
   type PyramidLocation,
@@ -63,6 +74,8 @@ import {
   getTransferList,
   layoutGraph,
   packScene,
+  type EdgeRouteResult as LayoutEdgeRouteResult,
+  type EdgeRouter as LayoutEdgeRouter,
   type SceneSnapshot,
   type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
@@ -76,11 +89,27 @@ import {
 } from 'strategl/worker';
 
 declare const leakedGraph: LeakedGraphFunction;
+declare const leakedRouter: LeakedEdgeRouterFunction;
+declare const leakedRootVersion: LeakedRootSnapshotVersion;
+declare const leakedLayoutVersion: LeakedLayoutSnapshotVersion;
 declare const input: LayoutGraph;
 declare const options: LayoutOptions;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
-void [leakedGraph, leaves, packScene(layout.scene)];
+const router: EdgeRouter = createEdgeRouter(layout);
+const layoutRouter: LayoutEdgeRouter = router;
+const routeResult: EdgeRouteResult = layoutRouter.route('edge');
+const layoutRouteResult: LayoutEdgeRouteResult = routeResult;
+void [
+  leakedGraph,
+  leakedRouter,
+  leakedRootVersion,
+  leakedLayoutVersion,
+  leaves,
+  layoutRouteResult,
+  packScene(layout),
+  packScene(layout.scene),
+];
 
 // All three entry points are importable with only the ECMAScript library.
 declare const version: GraphVersion;
@@ -124,9 +153,10 @@ const headlessPack: LayoutWorldPack = declaration;
 void headlessPack;
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
-const schema: 3 = snapshot.schemaVersion;
+const schema: 4 = snapshot.schemaVersion;
+const snapshotLeaves: readonly LayoutLeaf[] = snapshot.leaves;
 const widths: Float64Array = snapshot.chunks[0]!.nodes.spanU;
-void [schema, widths];
+void [schema, snapshotLeaves, widths];
 // @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
 snapshot.chunks[0]!.attributeRevision = 1;
 const index: SpatialIndex = buildSpatialIndex(snapshot);
@@ -137,7 +167,10 @@ getTransferList(index);
 
 declare const runtime: Engine;
 const frameId: number = runtime.getStats().frameId;
-void frameId;
+const edgeHighlight: EdgeHighlight | null = runtime.getStats().edgeHighlight;
+const frameDetail: FrameDetail = runtime.getStats().detail;
+const highlightedEdgeId: string | null = runtime.highlightedEdgeId;
+void [frameId, edgeHighlight, frameDetail, highlightedEdgeId];
 const result = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
 const resultAsUnion: PickResult = result;
 void resultAsUnion;

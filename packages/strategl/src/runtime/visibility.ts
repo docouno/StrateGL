@@ -1,3 +1,4 @@
+import { check } from '../guards.js';
 import type { TargetIndex } from '../interaction/target-index.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { COARSE, SUMMARY } from '../layout/detail.js';
@@ -264,19 +265,37 @@ export function rowVisible(
   // Both grid endpoints are validated safe integers. Subtract the center
   // once per endpoint, exactly as for page bounds. Adding local offsets to
   // a rounded camera delta can otherwise lose a contact near world zero.
+  const originU = chunk.origin[0];
+  const originV = chunk.origin[1];
+  const localU = columns.u[row];
+  const localV = columns.v[row];
+  const z = columns.baseZ[row];
+  const spanU = columns.spanU[row];
+  const spanV = columns.spanV[row];
+  const heightEnvelope = columns.heightEnvelope[row];
+  check(
+    originU !== undefined &&
+      originV !== undefined &&
+      localU !== undefined &&
+      localV !== undefined &&
+      z !== undefined &&
+      spanU !== undefined &&
+      spanV !== undefined &&
+      heightEnvelope !== undefined,
+    'Invalid or detached snapshot chunk',
+  );
   const { centerU, centerV } = camera;
-  const u = chunk.origin[0]! + columns.u[row]!;
-  const v = chunk.origin[1]! + columns.v[row]!;
-  const z = columns.baseZ[row]!;
+  const u = originU + localU;
+  const v = originV + localV;
   return intersectsLocal(
     camera,
     marginCss,
     u - centerU,
     v - centerV,
     z,
-    u + columns.spanU[row]! - centerU,
-    v + columns.spanV[row]! - centerV,
-    z + columns.heightEnvelope[row]!,
+    u + spanU - centerU,
+    v + spanV - centerV,
+    z + heightEnvelope,
   );
 }
 
@@ -332,14 +351,33 @@ export function visibleContent(
   }
   const { snapshot, nodeCount } = index;
   const entity = rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
-  for (const port of entity.ports) {
+  for (let i = 0; i < entity.ports.length; i++) {
+    const port = entity.ports[i]!;
+    const portZ = port.z;
     const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
     const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
     const row = index.entityRows[rank]!;
-    if (port.z > columns.heightEnvelope[row]!) {
-      const u = portDelta(chunk.origin[0]! + columns.u[row]!, port.u, camera.centerU);
-      const v = portDelta(chunk.origin[1]! + columns.v[row]!, port.v, camera.centerV);
-      const z = columns.baseZ[row]! + port.z;
+    const heightEnvelope = columns.heightEnvelope[row];
+    check(heightEnvelope !== undefined, 'Invalid or detached snapshot chunk');
+    if (portZ > heightEnvelope) {
+      const portU = port.u;
+      const portV = port.v;
+      const originU = chunk.origin[0];
+      const originV = chunk.origin[1];
+      const localU = columns.u[row];
+      const localV = columns.v[row];
+      const baseZ = columns.baseZ[row];
+      check(
+        originU !== undefined &&
+          originV !== undefined &&
+          localU !== undefined &&
+          localV !== undefined &&
+          baseZ !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
+      const u = portDelta(originU + localU, portU, camera.centerU);
+      const v = portDelta(originV + localV, portV, camera.centerV);
+      const z = baseZ + portZ;
       if (intersectsLocal(camera, margin, u, v, z, u, v, z)) {
         return true;
       }

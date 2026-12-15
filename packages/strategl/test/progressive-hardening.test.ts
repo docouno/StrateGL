@@ -26,7 +26,7 @@ import { readGraph } from '../src/layout/graph.js';
 import { validateOverviewIndexSteps } from '../src/layout/overview-index.js';
 import { decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { drain } from '../src/layout/steps.js';
-import { validateSnapshot } from '../src/layout/validate-snapshot.js';
+import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
 import { hydratePeak } from '../src/progressive/delivery.js';
 import {
   captureSnapshot,
@@ -337,7 +337,7 @@ it('rejects malformed hierarchy, runs, owners, chunk counts, and mutated same-re
     edges: [],
     routes: [],
   });
-  expect(() => validateSnapshot({ ...emptySnap, origin: { u: NaN, v: 0 } })).toThrow();
+  expect(() => validateSceneSnapshot({ ...emptySnap, origin: { u: NaN, v: 0 } })).toThrow();
 });
 
 it('rejects chunkNodeCounts swap between snapshot and SpatialIndex in verifyWorkerDelivery', () => {
@@ -1159,7 +1159,7 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
   // 11. resolveVisibleFocus rejects mutated cyclic parentId chains without hanging.
   const cycScene = packScene(layoutGraph(threeGraph).scene);
   const cycIndex = buildTargetIndex(cycScene);
-  Object.assign(cycScene.containers[1]!, { parentId: 'b' });
+  Object.assign(cycIndex.snapshot.containers[1]!, { parentId: 'b' });
   expect(() =>
     resolveVisibleFocus(
       cycIndex,

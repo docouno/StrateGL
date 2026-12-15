@@ -10,6 +10,7 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
+import { getControllerTargetIndex } from '../src/interaction/target-index.js';
 import { packScene } from '../src/layout/pack.js';
 import { compileWorldPack, Prisms } from '../src/index.js';
 import { buildPyramidTargetIndex } from '../src/interaction/target-index.js';
@@ -90,7 +91,9 @@ function fixture(interaction: Omit<InteractionControllerOptions, 'snapshot' | 'i
   );
   const element = new Element();
   const surface = element as unknown as HTMLElement;
-  return { snapshot, controller, presentation, element, surface };
+  // Trigger reentry on the installed catalog, independent of host row access.
+  const catalog = getControllerTargetIndex(controller)!.snapshot;
+  return { snapshot: catalog, controller, presentation, element, surface };
 }
 
 function onRead<T>(record: T, key: keyof T, callback: () => void) {
@@ -339,7 +342,8 @@ it('drops a focus announcement when the concurrent selection lookup clears the g
   const surface = new Element() as unknown as HTMLElement;
   const formatAnnouncement = vi.fn(() => 'Old announcement');
   const handle = attachRuntimeAccessibility(surface, { controller, camera, formatAnnouncement });
-  onRead(snapshot.landmarks[0]!, 'id', () => presentation.clear(null));
+  const catalog = getControllerTargetIndex(controller)!.snapshot;
+  onRead(catalog.landmarks[0]!, 'id', () => presentation.clear(null));
   controller.setFocus('a');
   expect(controller.getTarget('a')).toBeNull();
   expect(formatAnnouncement).not.toHaveBeenCalled();

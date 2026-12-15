@@ -6,12 +6,15 @@ import {
   mount,
   Prisms,
   type AccessibilityHandle,
+  type EdgeHighlight,
+  type FrameDetail,
   type GraphInstallation,
   type GraphOptions,
   type GraphSnapshot,
   type GraphSource,
   type GraphState,
   type InteractionController,
+  type MapLabel,
   type PyramidNavigation,
   type PyramidRevealResult,
   type PyramidSceneOptions,
@@ -55,9 +58,17 @@ const engine = mount(document.createElement('div'), {
   scene,
   containerAccents: new Map([['root', '#123456']]),
   lod: { maxInstances: 48_000 },
+  routing: true,
   onFrame: (frame: number) => void frame,
 });
-engine.setScene(scene, { lod: { maxInstances: 64_000 } });
+const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
+engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
+engine.setLabels(labels);
+engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels, routing: true });
+engine.setEdgeHighlight('edge');
+engine.setEdgeHighlight(null);
+const highlightedEdgeId: string | null = engine.highlightedEdgeId;
+void highlightedEdgeId;
 const diagnostics: {
   readonly submittedInstances: number;
   readonly detailTransition: {
@@ -68,14 +79,22 @@ const diagnostics: {
   } | null;
   readonly requiredInstances: number | null;
   readonly deferredExpansions: number;
-  readonly detail: 'empty' | 'summary' | 'coarse' | 'full' | 'mixed';
+  readonly detail: FrameDetail;
+  readonly edgeHighlight: EdgeHighlight | null;
 } = engine.getStats();
 const transition = engine.getStats().detailTransition;
 if (transition) {
   // @ts-expect-error The published blend is immutable.
   transition.active = 'b';
 }
+const edge = engine.getStats().edgeHighlight;
+if (edge) {
+  // @ts-expect-error The published edge highlight status is immutable.
+  edge.status = 'hidden';
+}
 void diagnostics;
+// @ts-expect-error Routing expects a boolean opt-in; topology is carried by SceneSnapshot.
+engine.setScene(scene, { routing: {} });
 // @ts-expect-error A scene budget requires an instance limit.
 engine.setScene(scene, { lod: {} });
 // @ts-expect-error Thresholds are internal.
@@ -125,6 +144,10 @@ const live = mount(host, {
 });
 const nextToken: GraphInstallation = live.setGraph(graph, options);
 void nextToken;
+// @ts-expect-error Progressive graphs do not provide a complete routing layout.
+live.setGraph(graph, { ...options, routing: true });
+// @ts-expect-error The same restriction applies at mount.
+mount(host, { ...options, graph, routing: true });
 live.revokeGraph();
 // @ts-expect-error A numeric attempt cannot identify a mounted installation.
 live.interaction.sync({ installation: 1, selection: [] });
@@ -159,6 +182,16 @@ const map = {
 const lod = { maxInstances: 32_000 };
 const layoutWorldPack: WorldPack = Prisms;
 const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
+const named = { lod, labels };
+const routed = { lod, routing: true };
+// @ts-expect-error Graph sources do not accept snapshot labels, even through a variable.
+live.setGraph(graph, named);
+// @ts-expect-error Only a placed snapshot accepts map labels.
+mount(host, { scene: map, ...named });
+// @ts-expect-error A precomputed map does not provide a complete routing layout.
+mount(host, { scene: map, ...routed });
+// @ts-expect-error The graph mount has no snapshot owners.
+mount(host, { graph, ...named });
 const explorer = mount(document.createElement('div'), {
   scene: map,
   lod,
@@ -193,6 +226,10 @@ explorer.setScene(
 explorer.setScene(null);
 explorer.setWorldPack(layoutWorldPack);
 explorer.setScene(map, pyramidOptions);
+// @ts-expect-error Precomputed maps do not accept names for local owners.
+explorer.setScene(map, named);
+// @ts-expect-error A replacement map cannot opt in to snapshot routing.
+explorer.setScene(map, routed);
 // @ts-expect-error Replacing with a pyramid map requires an explicit lod budget.
 explorer.setScene(map);
 const target = explorer.interaction.getTarget('peak');

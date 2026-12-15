@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { devkitWorkspaceSource } from '@docouno/env/vite';
 import react from '@vitejs/plugin-react';
@@ -88,7 +89,22 @@ function precomputedMap() {
 }
 
 export default defineConfig({
-  plugins: [devkitWorkspaceSource(), react(), precomputedMap()],
+  plugins: [
+    devkitWorkspaceSource(),
+    react(),
+    precomputedMap(),
+    {
+      name: 'map-font-license',
+      apply: 'build',
+      buildStart() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'OFL.txt',
+          source: readFileSync(new URL('OFL.txt', import.meta.resolve('strategl'))),
+        });
+      },
+    },
+  ],
   cacheDir: 'node_modules/.cache/devkit-vite',
   resolve: { dedupe: ['react', 'react-dom'] },
   build: {

@@ -55,21 +55,7 @@ async function mountColors(page: Page, mode: ViewMode, format: Format) {
   const pose = await page.evaluate(
     ({ mode, format }) => {
       const lab = window.runtimeLab;
-      if (format === 'no-float') {
-        const proto = WebGL2RenderingContext.prototype;
-        const get: unknown = Reflect.get(proto, 'getExtension');
-        if (typeof get !== 'function') {
-          throw new Error('Missing extension query');
-        }
-        Object.defineProperty(proto, 'getExtension', {
-          configurable: true,
-          value(this: WebGL2RenderingContext, name: string) {
-            return name === 'EXT_color_buffer_float'
-              ? null
-              : (Reflect.apply(get, this, [name]) as unknown);
-          },
-        });
-      }
+      lab.faults.noFloat = format === 'no-float';
       const base = lab.pack();
       const assembly = base.assemblies[0]!;
       const variant = assembly.variants[0]!;

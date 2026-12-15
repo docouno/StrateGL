@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { argv, env } from 'node:process';
 import { chromium } from '@playwright/test';
 import { buildDigest } from './driver.ts';
+import { serveBuild } from './serve-build.mjs';
 import { trackStorage } from './gl-memory.mjs';
 
 function observe(memory) {
@@ -274,18 +274,7 @@ const report = {
 async function trial(scene, mode, motion, memory, repetitions) {
   const page = await browser.newPage({ viewport, deviceScaleFactor: Number(env.DETAIL_DPR) });
   page.on('pageerror', (error) => report.failures.push(error.message));
-  await page.route('https://workbench.test/**', async (route) => {
-    const { pathname } = new URL(route.request().url());
-    const file = pathname === '/' ? '/index.html' : pathname;
-    if (pathname !== '/' && !/^\/assets\/[\w.-]+\.(js|css)$/.test(file)) {
-      return route.fulfill({ status: 404 });
-    }
-    const body = await readFile(new URL('../dist' + file, import.meta.url));
-    assets.set(file, createHash('sha256').update(body).digest('hex'));
-    const contentType =
-      pathname === '/' ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : 'text/css';
-    return route.fulfill({ body, contentType });
-  });
+  await serveBuild(page, assets);
   await page.addInitScript(observe, memory);
   if (memory) {
     await page.addInitScript(trackStorage);

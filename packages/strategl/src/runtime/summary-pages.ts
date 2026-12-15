@@ -79,7 +79,8 @@ export interface SummaryPages<T extends SummaryTree = SummaryTree> {
 
 export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
   prepareEdit(
-    target: ObjectEntry,
+    id: string,
+    region: number,
     resolved: AssemblyRender,
     updates: InstanceEdit[],
   ): {
@@ -170,7 +171,7 @@ export function prepareSummaryPages(
   world: CompiledWorldPack,
   geometryRevision: number,
   namespace: string,
-  objects: ReadonlyMap<string, ObjectEntry>,
+  objects: readonly ObjectEntry[],
   register: (id: string, chunk: RenderChunk) => void,
 ): EditableSummaryPages {
   const { regions } = model;
@@ -197,7 +198,7 @@ export function prepareSummaryPages(
       silhouettes.push(silhouettes[parent]!);
       continue;
     }
-    const data = resolveAssemblyRender(world, objects.get(region.peak.id)!.request);
+    const data = resolveAssemblyRender(world, objects[region.peak.rank]!.request);
     peaks.push(
       registerPeak(
         prefix + i,
@@ -217,8 +218,7 @@ export function prepareSummaryPages(
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
-    prepareEdit(target, resolved, updates) {
-      const { id } = target;
+    prepareEdit(id, region, resolved, updates) {
       const patch = model.preparePatch(id, resolved.actualHeight);
       const first = updates.length;
       const changes: SummaryPageChange[] = [];
@@ -233,7 +233,7 @@ export function prepareSummaryPages(
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
           const data =
-            peak.id === id ? resolved : resolveAssemblyRender(world, objects.get(peak.id)!.request);
+            peak.id === id ? resolved : resolveAssemblyRender(world, objects[peak.rank]!.request);
           const next = peakPages(prefix, pair.origin, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');
@@ -247,7 +247,7 @@ export function prepareSummaryPages(
         }
       } else {
         // A different stage or tint can preserve the actual height.
-        for (let i = target.region; i >= 0; i = regions[i]!.parent) {
+        for (let i = region; i >= 0; i = regions[i]!.parent) {
           const peak = regions[i]!.peak!;
           if (peak.id !== id) {
             break;

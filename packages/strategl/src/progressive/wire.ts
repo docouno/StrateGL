@@ -73,7 +73,13 @@ export interface WireOverview extends Omit<VerifiedOverviewDelivery, 'root' | 'p
 export interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model'> {
   readonly snapshot: Omit<
     SceneSnapshot,
-    keyof LayoutGraph | 'edgeSpans' | 'fragments' | 'chunks' | 'corridorIds' | 'corridorSpans'
+    | keyof LayoutGraph
+    | 'leaves'
+    | 'edgeSpans'
+    | 'fragments'
+    | 'chunks'
+    | 'corridorIds'
+    | 'corridorSpans'
   > & {
     readonly fragments: {
       readonly owners: Uint32Array<ArrayBuffer>;
@@ -983,6 +989,7 @@ export function* fromWire(
       origin: { u: originU, v: originV },
       fragments,
       chunks,
+      leaves: [],
       corridorIds: [],
       corridorSpans: pathSpanColumns(new Uint32Array(1), []),
       ...sourceTables,

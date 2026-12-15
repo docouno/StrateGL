@@ -1,6 +1,8 @@
 # Navigating a precomputed map
 
-Prepare a map on the host. A browser can show and select objects after receiving one root descriptor and one bounded binary response, even when detail requests are blocked. As you zoom, the engine loads visible regions. Use [`reveal`](#return-to-an-id) to return to a specific object after its region leaves the cache. The host owns storage, authorization and delivery. Keep a [local snapshot](spatial-snapshots.md) when the application needs all objects resident and editable.
+Prepare a map on the host. A browser can show and select objects after receiving one root descriptor and one bounded binary response, even when detail requests are blocked. As you zoom, the engine loads visible regions. Use [`reveal`](#return-to-an-id) to return to a specific object after its region leaves the cache. The host owns storage, authorization and delivery.
+
+Use a [local snapshot](spatial-snapshots.md) for in-place edits, [map labels](engine.md#map-labels) or [edge highlighting](engine.md#highlight-one-edge). A precomputed map rejects the `labels` and `routing` options. Switching from a snapshot to a map clears its labels and highlighted edge.
 
 ## Build and publish
 

@@ -1,4 +1,5 @@
-import { check } from '../guards.js';
+import type { EdgeHighlight, RequestedEdge } from './routing.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
@@ -177,7 +178,7 @@ export function createLodPages(
       let maxU = -Infinity;
       let maxV = -Infinity;
       let maxHeightZ = 0;
-      const count = chunk.nodes.entityIndex.length;
+      const count = typedArrayLength(chunk.nodes.entityIndex);
       for (let i = first; i < end; i++) {
         const ordinal = ordinals?.[i] ?? i;
         const columns = ordinal < count ? chunk.nodes : chunk.landmarks;
@@ -799,6 +800,8 @@ export function createLodFrame(
   let activeCost = 0;
   let otherCost = 0;
   let rowsB = 0;
+  let remaining = 0;
+  let edgeStatus: EdgeHighlight['status'] | undefined;
   const used: number[] = [];
 
   function sameView(view: ProbeView): boolean {
@@ -957,6 +960,12 @@ export function createLodFrame(
     get blend(): DetailBlend | undefined {
       return step?.weightB ? blend : undefined;
     },
+    get remaining(): number {
+      return remaining;
+    },
+    get edgeStatus(): EdgeHighlight['status'] | undefined {
+      return edgeStatus;
+    },
     get expectedB(): number {
       return rowsB;
     },
@@ -1059,8 +1068,14 @@ export function createLodFrame(
           (awaitingCoverage?.(selector.demand, demandKey) ?? selector.demand.length > 0));
       return views.prepare(camera, choice, shown, uncovered);
     },
-    append(view: RegionView, out: string[], intact?: () => boolean): number | null {
+    append(
+      view: RegionView,
+      out: string[],
+      intact?: () => boolean,
+      edge?: RequestedEdge,
+    ): number | null {
       try {
+        edgeStatus = undefined;
         appendIntact = intact;
         if (!ready()) {
           return null;
@@ -1096,6 +1111,12 @@ export function createLodFrame(
           count === activeCost && count <= budget && (!double || secondary <= otherCost),
           'Inconsistent mandatory instance count',
         );
+        if (edge) {
+          edgeStatus = edge.admit(camera, budget - count, view);
+          if (edgeStatus === 'shown') {
+            count += edge.cost;
+          }
+        }
         for (const layer of OPTIONAL) {
           if (layer === 'grid') {
             if (frame.palette && frame.palette.hairline === null) {
@@ -1151,6 +1172,11 @@ export function createLodFrame(
           } else {
             count += cost;
           }
+        }
+        remaining = budget - count;
+        // Reserve the route ahead of hover and debug, then draw it over their strokes.
+        if (edge && edgeStatus === 'shown') {
+          edge.append(lines);
         }
         rowsB = a ? secondary : count;
         return count + secondary;

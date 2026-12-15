@@ -23,6 +23,7 @@ import {
   idAtSlot,
   isPresented,
   sameArray,
+  targetFor,
   type SelectionDelta,
   type TargetIndex,
   type TargetSnapshot,
@@ -530,7 +531,7 @@ export function attachRuntimeAccessibility(
     }
     const source = controller.snapshot;
     check(source !== null, 'Expected a snapshot for an external controller');
-    if (fallbackIndex?.snapshot === source) {
+    if (fallbackIndex?.storage === 'snapshot' && fallbackIndex.source === source) {
       return fallbackIndex;
     }
     const next = buildTargetIndex(source);
@@ -560,7 +561,8 @@ export function attachRuntimeAccessibility(
       return traversal;
     }
     const next = buildFocusTraversal(current);
-    if (!ownsView(owner, current.snapshot, shown)) {
+    const source = !owner && current.storage === 'snapshot' ? current.source : current.snapshot;
+    if (!ownsView(owner, source, shown)) {
       return undefined;
     }
     if (current === (index ?? fallbackIndex) && shown === targets) {
@@ -595,11 +597,17 @@ export function attachRuntimeAccessibility(
         return cached.info(targetId, selected);
       }
     }
-    const target = resolvedTarget ?? readTarget(targetId);
-    if (target === null || !ownsView(currentIndex, currentSnapshot, currentView)) {
+    const resolved = resolvedTarget ?? readTarget(targetId);
+    if (resolved === null || !ownsView(currentIndex, currentSnapshot, currentView)) {
       return null;
     }
     const targetIndex = targetIndexFor(currentIndex);
+    // Row addresses belong to one installation. For an external controller
+    // resolve the ID in the same snapshot used for traversal and labels.
+    const target = currentIndex ? resolved : targetFor(targetIndex, targetId);
+    if (target === null) {
+      return null;
+    }
     if (currentSnapshot !== null && currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets = targetIndex.slots.size;
       const remainingBudget =
@@ -748,18 +756,12 @@ export function attachRuntimeAccessibility(
     }
   }
 
-  // The built-in controller keeps the array identity until selection changes.
-  // External controllers may return a copy on every read.
-  function sameSelection(a: readonly string[], b: readonly string[]): boolean {
-    return index === null ? sameArray(a, b) : a === b;
-  }
-
   // Host callbacks can synchronously replace the scene or change the interaction.
   function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
     return (
       ownsView(index, snapshot, targets) &&
       controller.focusedId === focus &&
-      sameSelection(controller.selection, selected)
+      sameArray(controller.selection, selected)
     );
   }
 
@@ -771,7 +773,7 @@ export function attachRuntimeAccessibility(
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = !sameSelection(nextSelection, selection);
+    const selectionChanged = !sameArray(nextSelection, selection);
     const viewChanged = nextTargets !== targets;
     const rebind = viewChanged || nextSnapshot !== snapshot || nextIndex !== index;
     const presentationChanged = rebind && !samePyramidTargets(index, nextIndex);

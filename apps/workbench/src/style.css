@@ -64,8 +64,12 @@ select {
   font: inherit;
   color: inherit;
 }
-button {
+button:enabled {
   cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
 }
 button:focus-visible,
 input:focus-visible,
@@ -113,9 +117,9 @@ a:focus-visible {
   color: var(--muted);
   font-weight: 540;
 }
-.panel nav button:hover,
-.choices button:hover,
-.run-state button:hover {
+.panel nav button:hover:where(:not(:disabled)),
+.choices button:hover:where(:not(:disabled)),
+.run-state button:hover:where(:not(:disabled)) {
   color: var(--text);
   background: var(--panel-raised);
 }
@@ -155,7 +159,14 @@ a:focus-visible {
   display: grid;
   gap: 7px;
 }
-.controls input,
+.controls .label-toggle {
+  display: flex;
+  align-items: center;
+  margin-top: 12px;
+  color: var(--text);
+  accent-color: var(--accent);
+}
+.map-jump input,
 .controls select {
   width: 100%;
   padding: 9px;
@@ -179,6 +190,9 @@ a:focus-visible {
 .controls legend {
   margin-bottom: 6px;
   padding: 0;
+}
+.controls label + fieldset {
+  margin-top: 16px;
 }
 .choices {
   display: flex;

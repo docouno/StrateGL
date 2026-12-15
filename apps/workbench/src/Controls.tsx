@@ -1,9 +1,68 @@
-import { useId, type ReactNode, type Ref } from 'react';
-import type { GraphState, RenderBackendState } from 'strategl';
+import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import type { EdgeEnd, GraphState, RenderBackendState } from 'strategl';
+import type { PerfMonitor } from './perf-monitor.js';
+import type { WorkbenchSession } from './session.js';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
+
+function endpoint({ entityId, portId }: EdgeEnd) {
+  return portId ? entityId + '.' + portId : entityId;
+}
+
+function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor: PerfMonitor }) {
+  const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
+  const [, setRevision] = useState(0);
+  const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
+  const selectedId = session.engine.highlightedEdgeId;
+  const currentFrame =
+    reading.frame && reading.frame.frameId > session.sceneFrameId ? reading.frame : null;
+  const highlight = currentFrame?.edgeHighlight;
+  const edges = session.routeEdges ?? [];
+  const current = edges.find((edge) => edge.id === highlight?.edgeId);
+  function select(edgeId: string | null) {
+    session.engine.setEdgeHighlight(edgeId);
+    setRevision((value) => value + 1);
+  }
+  return (
+    <fieldset>
+      <legend>Highlight edge</legend>
+      <div className="choices">
+        <button
+          type="button"
+          disabled={unavailable}
+          aria-pressed={selectedId === null}
+          onClick={() => select(null)}
+        >
+          Off
+        </button>
+        {edges.map(({ id }) => (
+          <button
+            key={id}
+            type="button"
+            disabled={unavailable}
+            aria-pressed={selectedId === id}
+            onClick={() => select(id)}
+          >
+            {id}
+          </button>
+        ))}
+      </div>
+      <p role="status">
+        {unavailable
+          ? 'Renderer unavailable.'
+          : highlight === undefined
+            ? 'Waiting for a frame.'
+            : current && highlight
+              ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
+              : 'Choose an edge to trace its route.'}
+      </p>
+    </fieldset>
+  );
+}
 
 export function Controls({
   settings,
+  session,
+  monitor,
   onChange,
   onRun,
   download,
@@ -19,6 +78,8 @@ export function Controls({
   onReopen,
 }: {
   settings: Settings;
+  session: WorkbenchSession | null;
+  monitor: PerfMonitor;
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
   backend: RenderBackendState;
@@ -62,6 +123,18 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene.startsWith('labels-') && (
+          <label className="label-toggle">
+            <input
+              type="checkbox"
+              disabled={failed}
+              checked={settings.labels}
+              onChange={(e) => onChange({ labels: e.target.checked })}
+            />
+            Labels
+          </label>
+        )}
+        {session?.routeEdges && <EdgeControls session={session} monitor={monitor} />}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>

@@ -9,6 +9,7 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
     drawer: 'closed',
     night: true,
     mono: false,
+    labels: true,
     motion: 'system',
     preview: 'both',
     previewTheme: 'inherit',
@@ -17,6 +18,18 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
   });
   expect(serializeSettings(defaultSettings)).toBe('');
 });
+
+it.each(['labels-sparse', 'labels-dense', 'labels-regions'])(
+  'restores the %s map with labels hidden and defaults a malformed flag to visible',
+  (scene) => {
+    const query = '?scene=' + scene + '&labels=0';
+    const settings = parseSettings(query);
+    expect(settings).toMatchObject({ scene, labels: false });
+    expect(serializeSettings(settings)).toBe(query);
+    expect(parseSettings(query + '&labels=1').labels).toBe(true);
+    expect(parseSettings('?labels=false').labels).toBe(true);
+  },
+);
 
 it('round trips every field and canonicalizes order independently of URL order', () => {
   const query =
@@ -54,6 +67,7 @@ it('defaults invalid and repeated fields independently and keeps the explicit em
 });
 
 it.each([
+  'shared-corridors',
   'precomputed',
   'spatial-summaries',
   'lod-regions',

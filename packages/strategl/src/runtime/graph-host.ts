@@ -1,4 +1,5 @@
-import { errorMessage } from '../guards.js';
+import type { GraphOptions } from './engine.js';
+import { check, errorMessage } from '../guards.js';
 import {
   buildGraphTargets,
   buildOverviewTargets,
@@ -65,13 +66,7 @@ export interface GraphHostOptions {
   readonly mutate: <T>(fn: () => T) => T;
 }
 
-function readGraphOptions(
-  options: {
-    readonly lod: { readonly maxInstances: number };
-    readonly containerAccents?: ReadonlyMap<string, string>;
-  },
-  input: GraphSource['input'],
-): GraphSettings {
+function readGraphOptions(options: GraphOptions, input: GraphSource['input']): GraphSettings {
   const maxInstances = options?.lod?.maxInstances;
   checkLodBudget(maxInstances);
   const accents = copyContainerAccents(options.containerAccents);
@@ -85,13 +80,7 @@ export interface GraphHost {
   readonly opening: Opening | undefined;
   readonly pending: PendingGraphDelivery | undefined;
   readonly active: boolean;
-  install(
-    source: GraphSource,
-    options: {
-      readonly lod: { readonly maxInstances: number };
-      readonly containerAccents?: ReadonlyMap<string, string>;
-    },
-  ): GraphInstallation;
+  install(source: GraphSource, options: GraphOptions): GraphInstallation;
   revoke(): void;
   emitRevoked(installation: GraphInstallation): void;
   takeForExplicitScene(): Opening | undefined;
@@ -245,7 +234,10 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       host.requireBackend();
       let settings: GraphSettings | undefined;
       const rev = host.getRevision();
+      check(options?.labels === undefined, 'Map labels require a scene snapshot');
       const { pack, world } = host.getWorld();
+      // A pre-aborted graph skips input preparation but still replaces the scene.
+      check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
       const job = new Opening(source, {
         pack,
         heightSpec: getHeightSpec(world),

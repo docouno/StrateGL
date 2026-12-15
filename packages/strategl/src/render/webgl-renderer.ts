@@ -1,4 +1,7 @@
+import { pointAt } from '../segment.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
+import { LABEL_STRIDE, type LabelBatches } from './label-batch.js';
+import { FONT_HEIGHT, FONT_WIDTH, fontPixels } from '../labels/font.js';
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
@@ -28,10 +31,12 @@ import {
 import {
   createBlendShaders,
   createGroundShaders,
+  createLabelShaders,
   createLineShaders,
   createResolveShaders,
   createVolumeShaders,
   type GroundUniform,
+  type LabelUniform,
   type LineUniform,
   type ResolveUniform,
   type ViewUniform,
@@ -93,6 +98,19 @@ interface GroundMesh extends Mesh {
   linearColor: SrgbColor | RenderPaletteRole;
 }
 
+interface LabelMesh {
+  readonly buffer: WebGLBuffer;
+  readonly vao: WebGLVertexArrayObject;
+  previous: Float32Array;
+}
+
+interface Labels {
+  readonly program: GLProgram<LabelUniform>;
+  readonly atlas: WebGLTexture;
+  ground?: LabelMesh;
+  screen?: LabelMesh;
+}
+
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
   retainedData?: Float32Array;
@@ -152,16 +170,6 @@ interface ChunkMesh {
 }
 
 type ViewUniforms = Record<ViewUniform, WebGLUniformLocation | null>;
-
-function pointAt(start: number, end: number, t: number): number {
-  if (t === 0) {
-    return start;
-  }
-  if (t === 1) {
-    return end;
-  }
-  return t <= 0.5 ? start + t * (end - start) : end + (1 - t) * (start - end);
-}
 
 // Each endpoint stores local U, local V and projected height in high and low words.
 function packEndpoints(
@@ -326,6 +334,7 @@ export class WebGLRenderer {
   private albedo: WebGLTexture | null = null;
   private masks: WebGLTexture | null = null;
   private atlas: AtlasData | null = null;
+  private labels?: Labels;
   private attributeScratch: Float32Array | null = null;
 
   constructor(
@@ -1342,10 +1351,109 @@ export class WebGLRenderer {
     return submitted;
   }
 
+  private createLabels(): Labels {
+    const { gl, resources } = this;
+    const program = new GLProgram(resources, createLabelShaders());
+    program.finish(resources);
+    gl.useProgram(program.program);
+    gl.uniform1i(program.locations.u_msdf, 0);
+    const atlas = this.texture(gl.LINEAR);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      FONT_WIDTH,
+      FONT_HEIGHT,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      fontPixels(),
+    );
+    resources.check('Upload label atlas');
+    return { program, atlas };
+  }
+
+  private createLabelMesh(): LabelMesh {
+    const { gl, resources } = this;
+    const vao = resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
+    const buffer = resources.keep(gl.createBuffer(), (b) => gl.deleteBuffer(b));
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    this.attribute(0, 2, LABEL_STRIDE, 0, 1);
+    this.attribute(1, 2, LABEL_STRIDE, 2, 1);
+    this.attribute(2, 2, LABEL_STRIDE, 4, 1);
+    this.attribute(3, 4, LABEL_STRIDE, 6, 1);
+    this.attribute(4, 1, LABEL_STRIDE, 10, 1);
+    return { vao, buffer, previous: new Float32Array(0) };
+  }
+
+  private updateLabelMesh(mesh: LabelMesh, data: Float32Array, count: number): void {
+    const { gl } = this;
+    const length = count * LABEL_STRIDE;
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+    if (length > mesh.previous.length) {
+      mesh.previous = new Float32Array(
+        Math.max(length, mesh.previous.length * 2, 64 * LABEL_STRIDE),
+      );
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.previous.byteLength, gl.DYNAMIC_DRAW);
+      this.resources.check('Allocate label instances');
+    }
+
+    // Placement overwrites the same arrays each frame. Keep an independent
+    // shadow of both passes and coalesce adjacent changed rows into one write.
+    const { previous } = mesh;
+    let start = -1;
+    for (let row = 0; row <= length; row += LABEL_STRIDE) {
+      let dirty = false;
+      if (row < length) {
+        for (let i = row; i < row + LABEL_STRIDE; i++) {
+          if (previous[i] !== data[i]) {
+            previous[i] = data[i]!;
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) {
+        if (start < 0) {
+          start = row;
+        }
+      } else if (start >= 0) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, data, start, row - start);
+        start = -1;
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  private labelPass(batch: LabelBatches, layer: 'ground' | 'screen', w: number, h: number): number {
+    const { gl } = this;
+    const count = layer === 'ground' ? batch.groundCount : batch.screenCount;
+    gl.activeTexture(gl.TEXTURE0);
+    const labels = (this.labels ??= this.createLabels());
+    const mesh = (labels[layer] ??= this.createLabelMesh());
+    this.updateLabelMesh(mesh, batch[layer], count);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.useProgram(labels.program.program);
+    const u = labels.program.locations;
+    const field = this.linearPalette.field;
+    gl.uniform3f(u.u_field, field[0], field[1], field[2]);
+    gl.uniform2f(u.u_css, w, h);
+    gl.uniform2f(u.u_scale, this.width / w, this.height / h);
+    gl.uniform1i(u.u_ground, Number(layer === 'ground'));
+    gl.bindTexture(gl.TEXTURE_2D, labels.atlas);
+    gl.bindVertexArray(mesh.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return count;
+  }
+
   private drawView(
     view: RenderView,
     chunks: ReadonlyMap<ResourceId, ChunkData>,
     ids = view.chunks,
+    labels?: LabelBatches,
   ): number {
     const { gl } = this;
     const { background } = view;
@@ -1366,6 +1474,9 @@ export class WebGLRenderer {
     // All ground comes before any corridor, including across chunk boundaries.
     let submitted = this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
+    if (labels?.groundCount) {
+      submitted += this.labelPass(labels, 'ground', w, h);
+    }
     submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
     return submitted;
@@ -1394,6 +1505,7 @@ export class WebGLRenderer {
     chunks: ReadonlyMap<ResourceId, ChunkData>,
     transition?: LodTransition,
     blend?: DetailBlend,
+    labels?: LabelBatches,
   ): number {
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
@@ -1416,14 +1528,16 @@ export class WebGLRenderer {
     const next = blend?.chunksB ?? (transition?.method === 'composite' ? transition.next : EMPTY);
     this.prepareView(frame, chunks, ids, next);
     gl.disable(gl.SCISSOR_TEST);
-    let submitted = this.drawView(frame, chunks, ids);
+    const rowsA = this.drawView(frame, chunks, ids, blend ? undefined : labels);
+    let rowsB = 0;
+    let activeOverlay = 0;
     if (blend) {
       const colorB = this.secondTarget();
-      const rowsB = this.drawView(frame, chunks, next);
+      rowsB = this.drawView(frame, chunks, next);
       this.blendViews(colorB, blend.weightB);
       const { centerU, centerV, zoom, mode } = frame.camera;
       const iso = mode === 'isometric';
-      const highlights = this.linePass(
+      activeOverlay = this.linePass(
         blend.highlights,
         chunks,
         centerU,
@@ -1434,8 +1548,6 @@ export class WebGLRenderer {
         iso,
         true,
       );
-      submitted += rowsB + highlights;
-      blend.submittedB = rowsB + (blend.active === 'b' ? highlights : 0);
     } else if (
       this.lod &&
       transition?.method === 'composite' &&
@@ -1444,6 +1556,13 @@ export class WebGLRenderer {
       this.secondTarget();
       this.drawView(frame, chunks, next);
       gl.disable(gl.SCISSOR_TEST);
+    }
+
+    if (labels?.screenCount) {
+      activeOverlay += this.labelPass(labels, 'screen', widthCss, heightCss);
+    }
+    if (blend) {
+      blend.submittedB = rowsB + (blend.active === 'b' ? activeOverlay : 0);
     }
 
     const views = frame.views ?? EMPTY;
@@ -1518,7 +1637,7 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
-    return submitted;
+    return rowsA + rowsB + activeOverlay;
   }
 
   dispose(): void {

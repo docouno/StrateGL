@@ -12,6 +12,12 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Shared corridors
+
+Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
+
+Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
+
 ## Progressive opening
 
 Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
@@ -46,17 +52,24 @@ The neighboring pair starts centered on the root. The other presets fit the root
 
 Switching to a different scene preset clears focus, selection and hover so a reused ID cannot highlight an unrelated object. Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
 
+## Inspect map labels
+
+Open `/?scene=labels-sparse&mode=plan&night=0` at 1280 × 720 CSS pixels. Follow Bay Springs across the middle of the scene and Pier Way up the vertical corridor. Change to isometric view. The tower now covers the end of Bay Springs, so a plaque points to the middle of the street. Toggle **Labels** under **Controls** without moving the camera. Try `scene=labels-dense` and check the outline of West Quay, the stepped Town Hall and its route to the landing as you zoom. Some minor names stay hidden even where they would fit.
+
+Open `/?scene=labels-regions&mode=plan&motion=allow`. Zoom into Bay and Hill and reverse mid-transition. The active side supplies the titles or object names. For a precise comparison, run `make test-webgl`. The output directories for the map comparisons contain matching off/on PNG files at DPR 1 and 2, at 0, 40, 80, 120 and 160 ms. The camera moves from (16, 8) to (16.5, 8.5) at zoom 24 to 34 in plan and 48 to 68 in isometric view. The reversal tests save the frames on both sides of the midpoint. Run [make benchmark-labels](label-benchmark.md) for paired timings, storage and transfers.
+
 ## Reproduce a view
 
 Copy the address bar to share the controls and the preset's initial framing. For example, open `/?scene=prisms-100&mode=plan&night=0&drawer=assets&previewTheme=light` to see the small scene in plan with the light gallery. Free camera movement, scroll position and pill expansion are local to the current view.
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
+| `labels` | `1` shows host names on label presets, `0` hides them | `1` |
 | `motion` | `system`, `reduce`, `allow` | `system` |
 | `preview` | `iso`, `plan`, `both` | `both` |
 | `previewTheme` | `inherit`, `dark`, `light` | `inherit` |

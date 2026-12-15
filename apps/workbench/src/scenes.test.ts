@@ -1,10 +1,34 @@
 import { compileWorldPack, Prisms } from 'strategl';
+import { createEdgeRouter } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
 
+it('keeps both street maps aligned across a chunk boundary with the same route and tower', () => {
+  const sparse = preparePreset('labels-sparse');
+  const dense = preparePreset('labels-dense');
+  expect(dense.placed.corridors).toEqual(sparse.placed.corridors);
+  expect(dense.placed.routes).toEqual(sparse.placed.routes);
+  expect(dense.placed.placements).toEqual(expect.arrayContaining([...sparse.placed.placements]));
+  expect(dense.options.labels).toEqual(expect.arrayContaining([...sparse.options.labels!]));
+  expect(dense.options.labels!.length).toBeGreaterThan(30);
+  expect(sparse.snapshot.chunks.filter((c) => c.corridors.pathIndex.includes(0))).toHaveLength(2);
+  expect(sparse.options.lod).toBeUndefined();
+  expect(sparse.placed.nodes.find((n) => n.id === 'tower')?.attributes).toEqual({ metric: 1 });
+});
+
+it('gives region titles and exact items room without changing the neighbor workload', () => {
+  const { placed, options } = preparePreset('labels-regions');
+  expect(placed).toEqual(buildPreset('lod-regions').placed);
+  expect(options.lod?.maxInstances).toBe(2048);
+  expect(
+    options.labels?.filter((label) => label.kind === 'container').map((label) => label.id),
+  ).toEqual(['P', 'L', 'R']);
+  expect(options.labels?.find((label) => label.id === 'l0')?.text).toBe('Mill');
+});
+
 it('builds the 10k workload with reproducible ordered nodes, routes and a separate landmark', () => {
-  const first = buildPreset('prisms-10k');
-  const second = buildPreset('prisms-10k');
+  const first = buildPreset('prisms-10k').placed;
+  const second = buildPreset('prisms-10k').placed;
   expect(first).not.toBe(second);
   expect(first.nodes).toHaveLength(10000);
   expect(first.edges).toHaveLength(9900);
@@ -54,6 +78,33 @@ it('enables local detail over the entire nested grid and keeps all 36 rows resid
   expect([...specimenTargets(placed).values()]).toEqual(['n0', 'n1']);
 });
 
+it('retains the routed layout leaves in the snapshot and keeps it free of static paths', () => {
+  const built = buildPreset('shared-corridors');
+  const { placed, snapshot, options } = preparePreset('shared-corridors');
+  expect(options).toEqual({ routing: true, lod: { maxInstances: 512 } });
+  expect(placed.routes).toEqual([]);
+  expect(snapshot.leaves.length).toBeGreaterThan(0);
+  expect(snapshot.edgeSpans.startU).toHaveLength(0);
+  expect(snapshot.edges.map(({ id }) => id)).toEqual(['A', 'B', 'Blocked']);
+  expect('scene' in built.input && 'leaves' in built.input).toBe(true);
+  if ('scene' in built.input) {
+    const router = createEdgeRouter(built.input);
+    for (const id of ['A', 'B']) {
+      const result = router.route(id);
+      expect(result.status).toBe('routed');
+      if (result.status === 'routed') {
+        expect(result.route.points).toEqual(
+          expect.arrayContaining([
+            { u: 0.5, v: 1.5 },
+            { u: 0.5, v: 20.5 },
+          ]),
+        );
+      }
+    }
+    expect(router.route('Blocked').status).toBe('blocked');
+  }
+});
+
 it('translates all placed geometry and fits the physical bounds of the active preset', () => {
   const near = preparePreset('prisms-100');
   const far = preparePreset('far-coords');
@@ -78,7 +129,7 @@ it('translates all placed geometry and fits the physical bounds of the active pr
 
 it('matches growth, footprint and fallback to the first live entity for each preset', () => {
   const world = compileWorldPack(Prisms);
-  const placed = buildPreset('multi-footprint');
+  const placed = buildPreset('multi-footprint').placed;
   const targets = specimenTargets(placed);
   expect(specimenTargets(placed)).toBe(targets);
   expect(targets.size).toBe(3);
@@ -89,7 +140,7 @@ it('matches growth, footprint and fallback to the first live entity for each pre
     ['marker', [3, 2], 'landmark'],
   ]);
 
-  const near = buildPreset('prisms-100');
+  const near = buildPreset('prisms-100').placed;
   const flatTargets = specimenTargets(near);
   expect(flatTargets.size).toBe(world.specimens.length);
   const first = near.nodes[0]!;
@@ -125,7 +176,7 @@ it('preserves the small neighbor and branches at every eighth level', () => {
     { logicalContainerId: 'H', u: 2, v: 2, spanU: 201, spanV: 199 },
     { logicalContainerId: 'S', u: 2, v: 205, spanU: 5, spanV: 3 },
   ]);
-  const deep = buildPreset('lod-deep');
+  const deep = buildPreset('lod-deep').placed;
   expect(deep.containers).toHaveLength(64 + 8);
   expect(deep.nodes.filter((n) => n.containerId === 'c63')).toHaveLength(9);
   for (let i = 8; i <= 64; i += 8) {

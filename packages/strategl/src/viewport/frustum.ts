@@ -29,8 +29,12 @@ const cameraScratch: ReadCameraView = {
 let traversing = false;
 const sortBuffers: (Uint32Array | undefined)[] = [];
 
-export function sortIndices(result: number[], total: number, reentrant = false): void {
-  const n = result.length;
+export function sortIndices(
+  result: number[],
+  total: number,
+  n: number = result.length,
+  reentrant = false,
+): void {
   if (n <= 1) {
     return;
   }
@@ -179,7 +183,7 @@ export function queryFrustumLeaves(
       }
     }
     result.length = count;
-    sortIndices(result, total, wasTraversing);
+    sortIndices(result, total, result.length, wasTraversing);
     if (detail) {
       assertIndexAttached(tree);
     }

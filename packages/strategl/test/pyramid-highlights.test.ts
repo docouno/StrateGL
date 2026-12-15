@@ -171,3 +171,24 @@ it('rolls back new roles and variants without invalidating the presented selecti
   active.overlay.dispose();
   expect(live.size).toBe(0);
 });
+
+it('discards a failed contour before a new packet inherits the selection', () => {
+  const { first, next, show, live, backend } = fixture(['tower']);
+  const active = show(first);
+  expect(active.draw('plan')).toHaveLength(1);
+  const upload = backend.setOverlay.bind(backend);
+  backend.setOverlay = (id, overlay) => {
+    upload(id, overlay);
+    throw new Error('Failed contour upload');
+  };
+  expect(() => active.draw('isometric')).toThrow('Failed contour upload');
+  expect(live.size).toBe(0);
+  backend.setOverlay = upload;
+
+  const staged = show(next, active.overlay);
+  expect(staged.draw('isometric')).toHaveLength(1);
+  active.overlay.dispose();
+  expect(staged.draw('plan')).toHaveLength(1);
+  staged.overlay.dispose();
+  expect(live.size).toBe(0);
+});

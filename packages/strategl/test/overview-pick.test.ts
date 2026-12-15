@@ -155,6 +155,38 @@ it('pauses inside a single wide region during both overview build and validation
   expect(reads).toBe(cells.length);
 });
 
+it('captures one fragment and landmark kind for promoted hits and interaction targets', () => {
+  const {
+    scene: { snapshot, world },
+    camera,
+    at,
+    level,
+  } = setup();
+  const tower = snapshot.landmarks[0]!;
+  const ports = tower.ports;
+  let reads = 0;
+  Object.defineProperty(tower, 'ports', {
+    get() {
+      if (++reads > 1) {
+        Object.assign(tower, { kind: 'temporary' });
+      }
+      return ports;
+    },
+  });
+  const scene = prepareScene(snapshot, world, 'captured', { lod: { maxInstances: 1000 } });
+  const index = buildTargetIndex(scene.snapshot, scene.targets);
+  const view = createRegionView(index, scene.overview!).prepare(camera, selection(level));
+  const { xCss, yCss } = at(16, 3.25);
+  expect(pickScene(scene, camera, xCss, yCss, 'full', undefined, view)).toMatchObject({
+    kind: 'landmark',
+    id: 'tower',
+    containerId: 'child',
+    fragmentId: 'p:child',
+    landmarkKind: 'marker',
+  });
+  expect(reads).toBe(1);
+});
+
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
   const { scene, level, a, child, camera, at, hit } = setup();
   const region = { kind: 'container', id: 'A', fragmentId: 'p:A', fragmentIndex: 1 };
@@ -361,8 +393,8 @@ it('breaks exact ties by the submission order of each view, including promoted r
     corridors: [],
     routes: [],
   });
-  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'ties', undefined, {
-    maxInstances: 100,
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'ties', {
+    lod: { maxInstances: 100 },
   });
   const overview = scene.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
@@ -404,8 +436,8 @@ it('uses independent shells, assemblies and summary supports within one logical 
     edges: [],
   });
   const snapshot = packScene({ ...scene, origin: { u: 8, v: 8 } });
-  const binding = prepareScene(snapshot, compileWorldPack(Prisms), 'parts', undefined, {
-    maxInstances: 5000,
+  const binding = prepareScene(snapshot, compileWorldPack(Prisms), 'parts', {
+    lod: { maxInstances: 5000 },
   });
   const overview = binding.overview!;
   const { regions } = overview.model;
@@ -475,7 +507,7 @@ it('retains the pressed peak through a patch replacing it at multiple depths', (
   const { scene } = layoutGraph(summaryGraph());
   const snapshot = packScene(scene);
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'press', undefined, { maxInstances: 1000 });
+  const binding = prepareScene(snapshot, world, 'press', { lod: { maxInstances: 1000 } });
   const overview = binding.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({

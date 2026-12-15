@@ -17,6 +17,8 @@ const engine = vi.hoisted(() => ({
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),
+  setLabels: vi.fn(),
+  flyTo: vi.fn(),
   setGraph: vi.fn(),
   revokeGraph: vi.fn(),
   setTheme: vi.fn(),
@@ -137,3 +139,69 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     session.dispose();
   },
 );
+
+it('toggles names in place and respects the hidden state across scene changes', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=labels-regions&labels=0&mode=plan');
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+  expect(vi.mocked(runtime.mount).mock.calls[0]![1]).toMatchObject({
+    labels: [],
+    lod: { maxInstances: 2048 },
+  });
+  session.apply({ ...settings, labels: true });
+  session.apply(settings);
+  expect(engine.setLabels.mock.calls).toEqual([
+    [expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })])],
+    [[]],
+  ]);
+  expect(engine.setScene).not.toHaveBeenCalled();
+  expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
+  expect(engine.flyTo).toHaveBeenCalledTimes(1);
+  expect(packScene).toHaveBeenCalledTimes(1);
+  session.apply({ ...settings, scene: 'labels-sparse' });
+  expect(engine.setScene.mock.calls[0]![1]).toEqual({ labels: [] });
+  expect(engine.flyTo).toHaveBeenLastCalledWith({ centerU: 16, centerV: 8, zoom: 24 }, 0);
+  session.dispose();
+});
+
+it('keeps routing and labels local when switching to and restoring a precomputed map', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const descriptor = document.createElement('script');
+  descriptor.type = 'application/json';
+  descriptor.id = 'precomputed-root';
+  const root = { partId: 0, byteLength: 3 };
+  const limits = { maxBytes: 32, maxRecords: 20 };
+  const cache = { maxBytes: 128, maxRecords: 80 };
+  const lod = { maxInstances: 64 };
+  descriptor.textContent = JSON.stringify({ root, limits, cache, maxInstances: lod.maxInstances });
+  document.head.append(descriptor);
+  try {
+    const settings = parseSettings('?scene=precomputed&labels=0');
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+    const map = { source: { root }, limits, cache };
+    const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
+    expect(initial).toMatchObject({ scene: map, lod });
+    expect(initial).not.toHaveProperty('labels');
+    expect(initial).not.toHaveProperty('routing');
+
+    session.apply({ ...settings, scene: 'shared-corridors' });
+    expect(session.routeEdges?.map((edge) => edge.id)).toEqual(['A', 'B', 'Blocked']);
+    session.apply(settings);
+    expect(session.routeEdges).toBeNull();
+    const restoredMap: unknown = engine.setScene.mock.calls[1]![0];
+    expect(restoredMap).toMatchObject(map);
+    expect(engine.setScene).toHaveBeenLastCalledWith(restoredMap, { lod });
+    session.apply({ ...settings, labels: true });
+    expect(engine.setLabels).not.toHaveBeenCalled();
+    session.apply(settings, 'restore');
+    expect(engine.setScene).toHaveBeenCalledTimes(3);
+    expect(engine.setScene).toHaveBeenLastCalledWith(restoredMap, { lod });
+    session.apply({ ...settings, scene: 'labels-sparse' });
+    expect(engine.setScene).toHaveBeenLastCalledWith(expect.anything(), { labels: [] });
+    session.dispose();
+  } finally {
+    descriptor.remove();
+  }
+});

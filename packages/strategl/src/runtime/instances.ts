@@ -1,3 +1,4 @@
+import { check, typedArrayLength } from '../guards.js';
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -50,7 +51,6 @@ export interface InstancePage {
 
 export interface ObjectEntry {
   readonly region: number;
-  readonly id: string;
   readonly rank: number;
   readonly request: ReturnType<typeof placementRequest>;
   readonly u: number;
@@ -178,12 +178,29 @@ export function prepareRows(
 ): PreparedRow[] {
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
-    return Array.from(col.entityIndex, (index, row) => {
+    return Array.from({ length: typedArrayLength(col.entityIndex) }, (_, row) => {
+      const index = col.entityIndex[row];
+      const u = col.u[row];
+      const v = col.v[row];
+      const z = col.baseZ[row];
+      const spanU = col.spanU[row];
+      const spanV = col.spanV[row];
+      const heightEnvelope = col.heightEnvelope[row];
+      check(
+        index !== undefined &&
+          u !== undefined &&
+          v !== undefined &&
+          z !== undefined &&
+          spanU !== undefined &&
+          spanV !== undefined &&
+          heightEnvelope !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
       const record = snapshot[kind][index]!;
       const request = placementRequest(
         kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
-        [col.spanU[row]!, col.spanV[row]!],
-        col.heightEnvelope[row]!,
+        [spanU, spanV],
+        heightEnvelope,
         record.attributes,
         accents.get(record.containerId),
       );
@@ -193,9 +210,9 @@ export function prepareRows(
         recipe: resolveAssemblyRender(world, request),
         record,
         request,
-        u: col.u[row]!,
-        v: col.v[row]!,
-        z: col.baseZ[row]!,
+        u,
+        v,
+        z,
       };
     });
   });
@@ -231,17 +248,21 @@ export function groupRegionRows(
 
 export function prepareInstances(
   rows: PreparedRow[],
-  chunk: Chunk,
+  origin: Float64Array,
+  chunkBounds: Bounds,
   fallback: string,
   prefix: string,
-  byId: Map<string, ObjectEntry>,
+  objects: ObjectEntry[],
   register: (id: string, descriptor: RenderChunk) => void,
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
 ): InstancePage[] {
-  const originU = chunk.origin[0]!;
-  const originV = chunk.origin[1]!;
+  const u0 = origin[0];
+  const v0 = origin[1];
+  check(u0 !== undefined && v0 !== undefined, 'Invalid or detached snapshot chunk');
+  const originU = u0;
+  const originV = v0;
   const pages: InstancePage[] = [];
 
   function install(page: Page, plan: boolean, bounds: Bounds) {
@@ -292,7 +313,7 @@ export function prepareInstances(
     }
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
-    const bounds = regionByRank ? { ...chunk.bounds, minZ: 0, maxHeightZ } : chunk.bounds;
+    const bounds = regionByRank ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
     const coarsePage = makePage(prefix + ':coarse:' + start, end - start, fallback);
     let plan: string | PlanRun[] = order ? [] : '';
@@ -302,14 +323,13 @@ export function prepareInstances(
       const planPage = makePage(prefix + ':plan:' + first, next - first, fallback);
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
-        const { record, request, u, v, z, recipe } = entry;
+        const { request, u, v, z, recipe } = entry;
         const capacity = recipe.maxBoxes;
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId.set(record.id, {
+        objects[entry.rank] = {
           region,
-          id: record.id,
           rank: entry.rank,
           request,
           u,
@@ -321,7 +341,7 @@ export function prepareInstances(
             { page: planPage, offset: i - first, capacity: 1 },
           ],
           mappedAttributes: recipe.mappedAttributes,
-        });
+        };
         offset += capacity;
       }
       install(planPage, true, bounds);

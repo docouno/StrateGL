@@ -61,7 +61,7 @@ export class DrawnSupport {
 
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
+  const binding = prepareScene(snapshot, world, 'flat', { lod: { maxInstances: 32_000 } });
   return drawPrepared(binding);
 }
 
@@ -168,7 +168,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     let last: Selection | undefined;
     let shown: RegionView | undefined;
     return function draw(now?: number, accepted = true) {
-      const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
+      const margin = strokeMarginCss(paint.style, camera);
       const view = lod.prepare(margin, now ?? 0, now === undefined, last, shown);
       if (options.interaction) {
         highlights.sync(

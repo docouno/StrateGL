@@ -19,6 +19,7 @@ export type {
   PathSpanColumns,
   SectionColumns,
 } from './layout/columns.js';
+export type { EdgeRouter, EdgeRouteResult } from './layout/edge-router.js';
 export type { FlatSceneOptions } from './layout/flat-scene.js';
 export type { PackOptions } from './layout/pack.js';
 export type { SpatialIndex } from './layout/spatial-index.js';
@@ -72,6 +73,7 @@ export { compileWorldPack } from './world/compile.js';
 export { Prisms } from './world/prisms.js';
 export {
   mount,
+  type EdgeHighlight,
   type Engine,
   type EngineInteraction,
   type EngineOptions,
@@ -80,12 +82,14 @@ export {
   type PyramidDetail,
   type PyramidNavigation,
   type PyramidRevealResult,
+  type FrameDetail,
   type PyramidScene,
   type PyramidSceneOptions,
   type PyramidState,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
+export type { MapLabel } from './labels/owners.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
 export type {
