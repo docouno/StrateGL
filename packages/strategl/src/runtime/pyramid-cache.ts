@@ -7,7 +7,12 @@ import type {
   PyramidObject,
   PyramidPart,
 } from '../layout/pyramid.js';
-import { PyramidResidency } from './pyramid-residency.js';
+import {
+  PyramidResidency,
+  type Admission,
+  type Charge,
+  type Protection,
+} from './pyramid-residency.js';
 import {
   request,
   sourceError,
@@ -70,6 +75,11 @@ interface Route {
 
 const VISIBLE_READS = 3;
 
+/** Only the live frontier remembers the outcome of an evicted probe.
+ * A capacity refusal can change when a committed view or a pin gets cheaper. */
+type Probe = 'rejected' | 'unfinished' | Charge;
+const PACKET_LIMIT: Charge = { bytes: 0, records: 0 };
+
 export function createPyramidCache(
   source: CapturedSource,
   root: PyramidPart,
@@ -78,10 +88,11 @@ export function createPyramidCache(
   const store = new PyramidResidency(root);
   const pending = new Map<number, Attempt>();
   const failed = new Set<number>();
-  const blocked = new Set<number>();
-  const rejected = new Set<number>();
+  const blocked = new Map<number, Charge | 'unfinished'>();
+  const frontier = new Map<number, Probe>();
   const used = new Set<number>();
   const demand = new Set<number>();
+  const ordered: number[] = [];
   const selected = new Set<string>();
   let route: Route | undefined;
   let disposed = false;
@@ -89,6 +100,7 @@ export function createPyramidCache(
   let reservedBytes = 0;
   let reservedRecords = 0;
   let lastError: PyramidDetail['lastError'] = null;
+  let failureEdge: number | null = null;
   let reported: PyramidDetail['lastError'] = null;
   let reportedFailures = 0;
 
@@ -114,43 +126,59 @@ export function createPyramidCache(
     }
   }
 
-  function* protect(entry: PyramidEntry) {
-    yield root.ref.partId;
-    yield* used;
-    yield entry.parentPartId!;
-    for (const attempt of pending.values()) {
-      yield attempt.entry.parentPartId!;
+  function protect(): Protection {
+    const charge = store.protect(root, used, selected);
+    charge.total.bytes += reservedBytes;
+    charge.total.records += reservedRecords;
+    for (const { entry } of pending.values()) {
+      store.retain(charge, entry.parentPartId!);
     }
     if (route) {
-      yield route.carrier;
+      store.retain(charge, route.carrier);
     }
+    return charge;
   }
 
   function evict(part: PyramidPart): void {
     const id = part.ref.partId;
-    // An untried descendant can still supply the only visible roof. Never
-    // turn interruption of that probe into a negative visibility result.
-    const unfinished = part.children.some(
-      ({ ref: { partId } }) =>
-        demand.has(partId) && !rejected.has(partId) && !failed.has(partId) && !blocked.has(partId),
-    );
-    if (!unfinished) {
-      rejected.add(id);
-    }
+    // Collapse child outcomes onto the nearest surviving edge. Failure
+    // remains retryable, while an interrupted probe is not a negative hit.
+    let outcome: Probe = 'rejected';
     for (const { ref } of part.children) {
-      rejected.delete(ref.partId);
-      demand.delete(ref.partId);
-      blocked.delete(ref.partId);
-      forgetFailure(ref.partId);
+      const child = ref.partId;
+      if (failed.delete(child)) {
+        failed.add(id);
+        if (failureEdge === child) {
+          failureEdge = id;
+        }
+      }
+      const state =
+        blocked.get(child) ??
+        frontier.get(child) ??
+        (demand.has(child) ? 'unfinished' : 'rejected');
+      if (state === 'unfinished' || outcome === 'rejected') {
+        outcome = state;
+      } else if (typeof state === 'object' && typeof outcome === 'object' && state !== outcome) {
+        // A drop on either axis may unblock any one of these siblings.
+        outcome = {
+          bytes: Math.max(outcome.bytes, state.bytes),
+          records: Math.max(outcome.records, state.records),
+        };
+      }
+      frontier.delete(child);
+      demand.delete(child);
+      blocked.delete(child);
     }
+    frontier.set(id, failed.has(id) ? 'unfinished' : outcome);
     hooks.evict(id);
     hooks.changed();
   }
 
   function forgetFailure(id: number): void {
     failed.delete(id);
-    if (lastError?.partId === id) {
+    if (lastError?.operation === 'part' && failureEdge === id) {
       lastError = null;
+      failureEdge = null;
     }
   }
 
@@ -215,6 +243,7 @@ export function createPyramidCache(
       failed.add(partId);
     }
     lastError = Object.freeze({ operation: 'part', partId, error });
+    failureEdge = partId;
     if (route?.waiting === partId) {
       end(route, 'error');
     }
@@ -234,45 +263,65 @@ export function createPyramidCache(
     return lowest;
   }
 
-  function admit(entry: PyramidEntry, path?: Route): boolean {
+  function admit(
+    entry: PyramidEntry,
+    path?: Route,
+    shared?: (protectProbes?: boolean) => Protection,
+  ): Admission {
     const { ref } = entry;
     const id = ref.partId;
     // A provider can publish a bounded root whose descendants exceed the
     // consumer's independent per-packet budget. Never request such a packet.
     if (ref.byteLength > source.limits.maxBytes || ref.recordCount > source.limits.maxRecords) {
-      return false;
+      if (!path) {
+        blocked.set(id, PACKET_LIMIT);
+      }
+      return 'budget';
     }
     if (pending.has(id)) {
-      return true;
+      return 'ready';
+    }
+    const previous = frontier.get(id);
+    if (shared && typeof previous === 'object') {
+      const charge = shared();
+      if (charge.total.bytes >= previous.bytes && charge.total.records >= previous.records) {
+        blocked.set(id, previous);
+        return 'budget';
+      }
     }
     while (
-      !store.makeRoom(
-        ref,
+      store.residentBytes + reservedBytes + ref.byteLength > source.cache.maxBytes ||
+      store.residentRecords + reservedRecords + ref.recordCount > source.cache.maxRecords
+    ) {
+      const charge = shared ? shared(entry.childCount > 0) : protect();
+      const result = store.makeRoom(
+        entry,
         source.cache,
         reservedBytes,
         reservedRecords,
-        protect(entry),
-        selected,
+        charge,
         evict,
-      )
-    ) {
-      if (!path || !pending.size) {
-        return false;
+      );
+      if (result === 'ready') {
+        break;
       }
-      // A stalled, lower-priority visible read may be holding the capacity
-      // needed by a route. Do not let it immediately reclaim this space.
-      const lowest = lowestVisible();
+      if (shared) {
+        blocked.set(id, result === 'wait' ? shared().total : charge.fixed);
+        return result;
+      }
+      // Only a competing reservation can be preempted by a route.
+      const lowest = result === 'wait' && lowestVisible();
       if (!lowest) {
-        return false;
+        return 'budget';
       }
-      blocked.add(lowest.entry.ref.partId);
+      blocked.set(lowest.entry.ref.partId, 'unfinished');
       abort(lowest);
       if (route !== path) {
-        return false;
+        return 'budget';
       }
     }
     if (disposed || store.entries.get(id) !== entry || (path ? route !== path : !demand.has(id))) {
-      return false;
+      return 'budget';
     }
     const controller = new AbortController();
     const attempt = { entry, controller };
@@ -280,14 +329,14 @@ export function createPyramidCache(
     reservedBytes += ref.byteLength;
     reservedRecords += ref.recordCount;
     blocked.delete(id);
-    rejected.delete(id);
+    frontier.delete(id);
     forgetFailure(id);
     const { signal } = controller;
     request(() => source.read(ref, signal), signal, {
       install: (buffer) => accept(attempt, buffer),
       fail: (reason) => fail(attempt, reason),
     });
-    return true;
+    return 'ready';
   }
 
   function schedule(): void {
@@ -301,6 +350,25 @@ export function createPyramidCache(
     if (!demand.size) {
       return;
     }
+    // Reuse the common protection cost across refusals. An accepted read
+    // can reenter the host, so the next candidate needs a fresh snapshot.
+    let charge: Protection | undefined;
+    // A competing probe must not take an interrupted path's prefix. A
+    // terminal may borrow it since the next frame settles that branch.
+    const paused = new Set<number>();
+    let held: Protection | undefined;
+    const shared = (protectProbes = false) => {
+      if (!protectProbes || !paused.size) {
+        return (charge ??= protect());
+      }
+      if (!held) {
+        held = protect();
+        for (const id of paused) {
+          store.retain(held, id);
+        }
+      }
+      return held;
+    };
     // First offer one request per parent, then fill remaining slots in LOD order.
     const parents = new Set<number>();
     for (const { entry } of pending.values()) {
@@ -317,7 +385,7 @@ export function createPyramidCache(
           store.parts.has(id) ||
           pending.has(id) ||
           failed.has(id) ||
-          rejected.has(id) ||
+          frontier.get(id) === 'rejected' ||
           blocked.has(id)
         ) {
           continue;
@@ -326,12 +394,16 @@ export function createPyramidCache(
         if (!entry || (first && parents.has(entry.parentPartId!))) {
           continue;
         }
-        if (!admit(entry)) {
-          if (demand.has(id)) {
-            blocked.add(id);
-          }
-        } else {
+        const result = admit(entry, undefined, shared);
+        if (result === 'ready') {
+          charge = undefined;
+          held = undefined;
           parents.add(entry.parentPartId!);
+        } else if (result === 'wait') {
+          paused.add(entry.parentPartId!);
+          if (held) {
+            store.retain(held, entry.parentPartId!);
+          }
         }
       }
     }
@@ -348,24 +420,34 @@ export function createPyramidCache(
 
   function setDemand(ids: Iterable<number>): void {
     demand.clear();
-    // Finish tentative branches before an unrelated request can evict
-    // their unpresented parent. Keep LOD order inside both groups.
-    let ordinary: number[] | undefined;
+    ordered.length = 0;
+    let bytes = store.residentBytes + reservedBytes;
+    let records = store.residentRecords + reservedRecords;
+    let tentative = false;
     for (const id of ids) {
-      const parent = store.entries.get(id)?.parentPartId;
-      if (parent === undefined || parent === null) {
+      const entry = store.entries.get(id);
+      if (!entry || entry.parentPartId === null) {
         continue;
       }
-      if (parent !== root.ref.partId && !used.has(parent)) {
-        demand.add(id);
-      } else {
-        (ordinary ??= []).push(id);
+      ordered.push(id);
+      if (!pending.has(id) && !failed.has(id) && frontier.get(id) !== 'rejected') {
+        bytes += entry.ref.byteLength;
+        records += entry.ref.recordCount;
+        tentative ||= entry.parentPartId !== root.ref.partId && !used.has(entry.parentPartId);
       }
     }
-    if (ordinary) {
-      for (const id of ordinary) {
-        demand.add(id);
-      }
+    // A clipped chain can need many intermediate packets before a first
+    // visible roof. Under pressure finish the deepest such prefix first.
+    // Equal depths and calls with spare capacity keep the selector's order.
+    if (tentative && (bytes > source.cache.maxBytes || records > source.cache.maxRecords)) {
+      const depth = (id: number) => {
+        const parent = store.entries.get(id)!.parentPartId!;
+        return used.has(parent) ? 0 : store.depth(parent);
+      };
+      ordered.sort((a, b) => depth(b) - depth(a));
+    }
+    for (const id of ordered) {
+      demand.add(id);
     }
     for (const id of failed) {
       if (!demand.has(id)) {
@@ -392,7 +474,7 @@ export function createPyramidCache(
     }
     if (key !== lastKey) {
       lastKey = key;
-      rejected.clear();
+      frontier.clear();
     }
     used.clear();
     for (const id of presented) {
@@ -472,7 +554,7 @@ export function createPyramidCache(
       const part = store.parts.get(entry.ref.partId);
       if (!part) {
         path.waiting = entry.ref.partId;
-        if (!admit(entry, path)) {
+        if (admit(entry, path) !== 'ready') {
           end(path, 'budget');
         }
         notify();
@@ -575,7 +657,10 @@ export function createPyramidCache(
     if (disposed || signal.aborted || route) {
       return Promise.resolve('cancelled');
     }
-    if (lastError && (lastError.partId === null || !failed.has(lastError.partId))) {
+    if (
+      lastError &&
+      (lastError.partId === null || failureEdge === null || !failed.has(failureEdge))
+    ) {
       lastError = null;
     }
     return new Promise<Resolution>((finish) => {
@@ -603,9 +688,10 @@ export function createPyramidCache(
     disposed = true;
     used.clear();
     demand.clear();
+    ordered.length = 0;
     blocked.clear();
     failed.clear();
-    rejected.clear();
+    frontier.clear();
     selected.clear();
     lastError = null;
     reported = null;

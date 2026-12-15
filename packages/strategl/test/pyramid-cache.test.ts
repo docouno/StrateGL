@@ -5,6 +5,7 @@ import {
   type LayoutGraph,
   type PyramidLimits,
   type PyramidLocation,
+  type PyramidPart,
   type PyramidRef,
   type PyramidSource,
 } from '../src/layout.js';
@@ -12,6 +13,7 @@ import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
 import { decodePyramidPart } from '../src/layout/pyramid-read.js';
 import type { LodHistory } from '../src/runtime/lod-pages.js';
 import { createPyramidCache } from '../src/runtime/pyramid-cache.js';
+import { PyramidResidency } from '../src/runtime/pyramid-residency.js';
 import { captureSource } from '../src/runtime/pyramid-source.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -84,6 +86,19 @@ function prepare(
   const children = opened.children.map(({ ref }) => ref);
   const cache =
     typeof budget === 'number' ? capacity(root, children, budget) : budget(root, children);
+  return openCache(opened, packets, cache, locations, overrides, packetLimits(root));
+}
+
+function openCache(
+  opened: PyramidPart,
+  packets: Map<number, ArrayBuffer>,
+  cache: PyramidLimits,
+  locations = new Map<string, PyramidLocation>(),
+  overrides: Partial<PyramidSource> = {},
+  packetLimits: PyramidLimits = limits,
+) {
+  const root = opened.ref;
+  const children = opened.children.map(({ ref }) => ref);
   const reads: Read[] = [];
   const locate = vi.fn((id: string) => Promise.resolve(locations.get(id) ?? null));
   const source: PyramidSource = {
@@ -106,7 +121,7 @@ function prepare(
   };
   const hooks = { changed: vi.fn(), error: vi.fn(), evict: vi.fn() };
   const runtime = createPyramidCache(
-    captureSource({ source, limits: packetLimits(root), cache }),
+    captureSource({ source, limits: packetLimits, cache }),
     opened,
     hooks,
   );
@@ -760,69 +775,81 @@ it('clears a route-only error when that same part is read for visibility', async
   expect(runtime.detail().lastError).toBeNull();
 });
 
+function roofMap(paths = ['AB', 'C', 'D', 'EF'], budget = paths[0]!, short?: keyof PyramidLimits) {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null },
+      ...paths.flatMap((path) =>
+        [...path].map((id, i) => ({ id, parentId: i ? path[i - 1]! : 'R' })),
+      ),
+    ],
+    nodes: paths.flatMap((path) => {
+      const containerId = path.at(-1)!;
+      return [28, 23, 29].map((heightEnvelope, i) => ({
+        id: containerId + i,
+        containerId,
+        heightEnvelope,
+        footprint: [1, 1] as const,
+        attributes: { metric: 0 },
+      }));
+    }),
+    landmarks: [],
+    edges: [],
+  };
+  const packets = new Map<number, ArrayBuffer>();
+  const root = buildLayoutPyramid(
+    graph,
+    { limits, version, layout: { minFreeSlots: 0, reserveRatio: 0 } },
+    ({ partId }, buffer) => packets.set(partId, buffer),
+  );
+  const copy = ({ partId }: PyramidRef) => packets.get(partId)!.slice(0);
+  const opened = openPyramidPart(copy(root), { kind: 'root', ref: root }, limits);
+  const parts = new Map<string, PyramidPart>();
+  const names = new Map<number, string>();
+  function visit(part: PyramidPart) {
+    parts.set(part.summary.id, part);
+    names.set(part.ref.partId, part.summary.id);
+    for (const entry of part.children) {
+      visit(openPyramidPart(copy(entry.ref), { kind: 'child', entry }, limits));
+    }
+  }
+  visit(opened);
+  const cache = opening(root);
+  for (const name of budget) {
+    const { ref } = parts.get(name)!;
+    cache.maxBytes += ref.byteLength;
+    cache.maxRecords += ref.recordCount;
+  }
+  if (short) {
+    cache[short]--;
+  }
+  const { runtime, reads } = openCache(opened, packets, cache);
+  const world = compileWorldPack(Prisms);
+  const row = parts.get(paths[0]!.at(-1)!)!.objects[0]!;
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
+  let history: LodHistory | undefined;
+  function frame(key = 1) {
+    const scene = preparePyramidScene(opened, world, 'test', { maxInstances: 32_000 });
+    const draw = drawPrepared(scene.stage(runtime.parts));
+    const result = draw.replay(camera, 1, 32_000, history ? { history } : {})();
+    history = result.lod.history;
+    runtime.commit(result.lod.used, result.lod.demand, [], key);
+    return result;
+  }
+  function focus() {
+    // Only the roof of the exact non-peak intersects this tiny frustum.
+    const offset = 0.2 - Math.sqrt(1.5) * row.height;
+    camera.flyTo({ centerU: row.u + offset, centerV: row.v + offset, zoom: 8192 }, 0);
+  }
+  const id = (name: string) => parts.get(name)!.ref.partId;
+  const requests = () => reads.map((read) => names.get(read.id)).join('');
+  return { runtime, opened, reads, requests, camera, row, focus, frame, id };
+}
+
 it.each([false, true])(
   'finishes the only visible roof before a competing probe can evict its parent (opening %s)',
   async (openingFrame) => {
-    const branches = ['A', 'C', 'D', 'E'];
-    const graph: LayoutGraph = {
-      containers: [
-        { id: 'R', parentId: null },
-        ...branches.map((id) => ({ id, parentId: 'R' })),
-        { id: 'B', parentId: 'A' },
-        { id: 'F', parentId: 'E' },
-      ],
-      nodes: ['B', 'C', 'D', 'F'].flatMap((containerId) =>
-        [28, 23, 29].map((heightEnvelope, i) => ({
-          id: containerId + i,
-          containerId,
-          heightEnvelope,
-          footprint: [1, 1] as const,
-          attributes: { metric: 0 },
-        })),
-      ),
-      landmarks: [],
-      edges: [],
-    };
-    const packets = new Map<number, ArrayBuffer>();
-    const root = buildLayoutPyramid(
-      graph,
-      { limits, version, layout: { minFreeSlots: 0, reserveRatio: 0 } },
-      ({ partId }, buffer) => packets.set(partId, buffer),
-    );
-    const copy = ({ partId }: PyramidRef) => packets.get(partId)!.slice(0);
-    const opened = openPyramidPart(copy(root), { kind: 'root', ref: root }, limits);
-    const a = opened.children.find(({ summary }) => summary.id === 'A')!;
-    const b = openPyramidPart(copy(a.ref), { kind: 'child', entry: a }, limits).children[0]!;
-    const row = openPyramidPart(copy(b.ref), { kind: 'child', entry: b }, limits).objects[0]!;
-    const cache = {
-      maxBytes: opening(root).maxBytes + a.ref.byteLength + b.ref.byteLength,
-      maxRecords: opening(root).maxRecords + a.ref.recordCount + b.ref.recordCount,
-    };
-    const reads: number[] = [];
-    const source: PyramidSource = {
-      root,
-      locate: () => Promise.resolve(null),
-      loadPart(ref) {
-        reads.push(ref.partId);
-        return Promise.resolve(copy(ref));
-      },
-    };
-    const runtime = createPyramidCache(captureSource({ source, limits, cache }), opened, {
-      changed: vi.fn(),
-      error: vi.fn(),
-      evict: vi.fn(),
-    });
-    const world = compileWorldPack(Prisms);
-    const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
-    let history: LodHistory | undefined;
-    function frame(key: number) {
-      const scene = preparePyramidScene(opened, world, 'test', { maxInstances: 32_000 });
-      const draw = drawPrepared(scene.stage(runtime.parts));
-      const result = draw.replay(camera, 1, 32_000, history ? { history } : {})();
-      history = result.lod.history;
-      runtime.commit(result.lod.used, result.lod.demand, [], key);
-      return result;
-    }
+    const { runtime, opened, camera, focus, row, reads, requests, frame } = roofMap();
     if (openingFrame) {
       camera.fitBounds(
         { ...opened.summary.bounds, maxHeightZ: opened.summary.peak!.height },
@@ -830,17 +857,220 @@ it.each([false, true])(
       );
       expect(frame(0).count).toBeGreaterThan(0);
     }
-    // Only the roof of the exact non-peak intersects this tiny frustum.
-    const offset = 0.2 - Math.sqrt(1.5) * row.height;
-    camera.flyTo({ centerU: row.u + offset, centerV: row.v + offset, zoom: 8192 }, 0);
-    frame(1);
+    focus();
+    frame();
+    reads[0]!.succeed();
     await settle();
-    frame(1);
+    frame();
+    reads[1]!.succeed();
     await settle();
-    const shown = frame(1);
-    expect(reads).toEqual([a.ref.partId, b.ref.partId]);
+    const shown = frame();
+    expect(requests()).toBe('AB');
     expect(shown.count).toBe(5);
     expect(shown.view.targets.visible(row.id)).toBe(true);
     expect(runtime.detail()).toMatchObject({ pending: 0, evictions: 0, budgetBlocked: 1 });
   },
 );
+
+it('restores a temporarily unaffordable probe when a competing reservation is released', async () => {
+  const { runtime, camera, row, frame, reads, requests, id } = roofMap(undefined, 'AE');
+  const offset = 0.2 - Math.sqrt(1.5) * row.height - 6.8;
+  camera.flyTo({ centerU: row.u + offset, centerV: row.v + offset, zoom: 60 }, 0);
+  frame();
+  expect(requests()).toBe('AE');
+  for (const index of [0, 2, 3]) {
+    reads[index]!.succeed();
+    await settle();
+    frame();
+  }
+  expect(runtime.parts.has(id('A'))).toBe(false);
+  for (let i = 0; i < 5; i++) {
+    frame();
+  }
+  expect(requests()).toBe('AECD');
+  expect(runtime.detail()).toMatchObject({ pending: 1, failed: 0 });
+  reads[1]!.succeed();
+  await settle();
+  for (let i = 4; i < 7; i++) {
+    frame();
+    reads[i]!.succeed();
+    await settle();
+  }
+  const shown = frame();
+  expect(shown.count).toBe(9);
+  expect(shown.view.targets.visible(row.id)).toBe(true);
+  expect(runtime.detail().pending).toBe(0);
+});
+
+it('allows a ready terminal to become visible while another branch is stalled', async () => {
+  const { runtime, camera, frame, reads, requests } = roofMap(undefined, 'AE');
+  camera.flyTo({ centerU: -4, centerV: -18, zoom: 60 }, 0);
+  frame();
+  expect(requests()).toBe('AE');
+  reads[0]!.succeed();
+  await settle();
+  frame();
+  expect(requests()).toBe('AEC');
+  reads[2]!.succeed();
+  await settle();
+  const shown = frame();
+  expect(shown.view.targets.visible('C0')).toBe(true);
+  expect(reads[1]!.signal.aborted).toBe(false);
+  expect(runtime.detail().pending).toBe(1);
+});
+
+it.each(['retry', 'leave'])(
+  'keeps a failed roof actionable across parent eviction until %s',
+  async (action) => {
+    const { runtime, focus, frame, row, reads, requests, id } = roofMap();
+    focus();
+    frame();
+    reads[0]!.succeed();
+    await settle();
+    frame();
+    reads[1]!.fail();
+    await settle();
+    for (let i = 2; i < 4; i++) {
+      frame();
+      reads[i]!.succeed();
+      await settle();
+    }
+    for (let i = 0; i < 5; i++) {
+      frame();
+    }
+    expect(requests()).toBe('ABEF');
+    expect(runtime.parts.has(id('A'))).toBe(false);
+    expect(runtime.detail()).toMatchObject({
+      pending: 0,
+      failed: 1,
+      lastError: { operation: 'part', partId: id('B') },
+    });
+    const key = action === 'retry' ? 1 : 3;
+    if (action === 'retry') {
+      runtime.retry();
+    } else {
+      runtime.commit([], [], [], 2);
+      expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
+      frame(key);
+    }
+    expect(requests()).toBe('ABEFA');
+    expect(runtime.detail()).toMatchObject({ pending: 1, failed: 0, lastError: null });
+    reads[4]!.succeed();
+    await settle();
+    frame(key);
+    reads[5]!.succeed();
+    await settle();
+    expect(frame(key).view.targets.visible(row.id)).toBe(true);
+  },
+);
+
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'parks both unaffordable prefixes at one unit below %s without polling',
+  async (axis) => {
+    const { runtime, focus, frame, reads, requests } = roofMap(undefined, 'AB', axis);
+    focus();
+    for (let i = 0; i < 2; i++) {
+      frame();
+      reads[i]!.succeed();
+      await settle();
+    }
+    for (let i = 0; i < 8; i++) {
+      expect(frame().count).toBe(0);
+      expect(runtime.detail()).toMatchObject({ pending: 0, budgetBlocked: 2, failed: 0 });
+    }
+    expect(requests()).toBe('AE');
+  },
+);
+
+it('shares the protection calculation across refusals, then refreshes it on the next commit', () => {
+  const { runtime, ids } = prepare(leaves(), 0);
+  const protect = vi.spyOn(PyramidResidency.prototype, 'protect');
+  try {
+    runtime.commit([], ids, [], 1);
+    expect(runtime.detail().budgetBlocked).toBe(ids.length);
+    expect(protect).toHaveBeenCalledTimes(1);
+    runtime.commit([], ids, ['A0'], 2);
+    expect(protect).toHaveBeenCalledTimes(2);
+  } finally {
+    protect.mockRestore();
+  }
+});
+
+it.each(['oldest', 'newest', 'together'])(
+  'settles competing deep prefixes offered shallowest first with %s replies',
+  async (order) => {
+    const paths = ['AJKLM', 'BNOP', 'CQSTUV', 'DWXYZ'];
+    const { runtime, id, reads } = roofMap(paths, 'AJKLMBU');
+    const branches = paths.map((path) => [...path].map(id));
+    const done = new Set<Read>();
+    for (let turn = 0; turn < 50; turn++) {
+      const wanted = branches
+        .map((branch) => ({ branch, depth: branch.findIndex((part) => !runtime.parts.has(part)) }))
+        .filter(({ depth }) => depth >= 0)
+        .sort((a, b) => a.depth - b.depth)
+        .map(({ branch, depth }) => branch[depth]!);
+      const used = runtime.parts.has(id('M')) ? branches[0]! : [];
+      runtime.commit(used, wanted, [], 1);
+      const pending = reads.filter((read) => !done.has(read));
+      if (!pending.length) {
+        break;
+      }
+      const replies = order === 'together' ? pending : [pending.at(order === 'oldest' ? 0 : -1)!];
+      for (const reply of replies) {
+        done.add(reply);
+        reply.succeed();
+      }
+      await settle();
+    }
+    expect(runtime.detail().pending).toBe(0);
+    expect(runtime.parts.has(id('M'))).toBe(true);
+    expect(reads.length).toBeLessThan(50);
+  },
+);
+
+it('keeps the selector order for a shallower neighbor when the full frontier fits', async () => {
+  const { runtime, id, requests, reads } = roofMap(undefined, 'ABEF');
+  runtime.commit([], [id('A')], [], 1);
+  reads[0]!.succeed();
+  await settle();
+  runtime.commit([], [id('E'), id('B')], [], 1);
+  expect(requests()).toBe('AEB');
+});
+
+it.each(['B', 'C'])('retries an interrupted sibling even if %s never fits', async (large) => {
+  const base = leaves([0, 3, 3, 3, 3]);
+  const graph: LayoutGraph = {
+    ...base,
+    containers: base.containers.map((item) =>
+      item.id === 'B' || item.id === 'C' ? { ...item, parentId: 'A' } : item,
+    ),
+    nodes: base.nodes.map((item) =>
+      item.id === large + '1' ? { ...item, attributes: { label: 'extra' } } : item,
+    ),
+  };
+  const { runtime, reads, opened } = prepare(graph, (root, children) => {
+    const budget = opening(root);
+    for (const ref of children.slice(0, 2)) {
+      budget.maxBytes += ref.byteLength;
+      budget.maxRecords += ref.recordCount;
+    }
+    return budget;
+  });
+  const [a, d, e] = opened.children.map((entry) => entry.ref.partId);
+  runtime.commit([], [a!, e!], [], 1);
+  reads[0]!.succeed();
+  await settle();
+  const children = runtime.parts.get(a!)!.children.map((entry) => entry.ref.partId);
+  runtime.commit([], [...children, e!, d!], [], 1);
+  expect(runtime.parts.has(a!)).toBe(false);
+  reads[1]!.succeed();
+  reads[2]!.succeed();
+  await settle();
+  runtime.commit([], [a!], [], 1);
+  expect(reads.map((read) => read.id)).toEqual([a, e, d, a]);
+  reads[3]!.succeed();
+  await settle();
+  runtime.commit([], children, [], 1);
+  expect(runtime.detail()).toMatchObject({ pending: 1, budgetBlocked: 1 });
+  expect(reads[4]!.id).toBe(children[large === 'B' ? 1 : 0]);
+});

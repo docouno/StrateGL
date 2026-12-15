@@ -1,12 +1,21 @@
 import { check } from '../guards.js';
 import { REF_RECORDS, refBytes } from '../layout/pyramid-format.js';
-import type {
-  PyramidEntry,
-  PyramidLimits,
-  PyramidObject,
-  PyramidPart,
-  PyramidRef,
-} from '../layout/pyramid.js';
+import type { PyramidEntry, PyramidLimits, PyramidObject, PyramidPart } from '../layout/pyramid.js';
+
+export interface Charge {
+  bytes: number;
+  records: number;
+}
+
+export type Admission = 'ready' | 'wait' | 'budget';
+
+/** Common charge for one admission pass. A temporary pin (false) can end
+ * when an in-flight read or a navigation command releases its reservation. */
+export interface Protection {
+  readonly pins: Map<number, boolean>;
+  readonly fixed: Charge;
+  readonly total: Charge;
+}
 
 /** Rows supplied by this packet, excluding its own repeated summary. */
 export function visitPyramidRows(part: PyramidPart, visit: (row: PyramidObject) => void): void {
@@ -29,6 +38,7 @@ export class PyramidResidency {
   private readonly carriers = new Map<string, number>();
   private readonly ranks = new Set<number>();
   private readonly recent = new Map<number, number>();
+  private readonly depths = new Map<number, number>();
   private tick = 0;
   revision = 0;
   residentBytes: number;
@@ -63,6 +73,7 @@ export class PyramidResidency {
       );
     });
     this.parts.set(partId, part);
+    this.depths.set(partId, part.parentPartId === null ? 0 : this.depth(part.parentPartId) + 1);
     this.recent.set(partId, 0);
     this.revision++;
     this.residentBytes += byteLength;
@@ -86,6 +97,7 @@ export class PyramidResidency {
   private remove(part: PyramidPart): void {
     const { byteLength, recordCount, partId } = part.ref;
     this.parts.delete(partId);
+    this.depths.delete(partId);
     this.recent.delete(partId);
     this.residentBytes -= byteLength;
     this.residentRecords -= recordCount;
@@ -120,43 +132,75 @@ export class PyramidResidency {
     }
   }
 
-  /** Only compute transitive pins under pressure. Intermediate parents cannot
-   * be removed before all their children. Never evict on an impossible request. */
+  depth(id: number): number {
+    return this.depths.get(id)!;
+  }
+
+  /** Shared by all denied candidates until admission or a callback changes
+   * ownership. Only a candidate's own path needs to be priced separately. */
+  protect(root: PyramidPart, used: Iterable<number>, selected: Iterable<string>): Protection {
+    const fixed = { bytes: refBytes(root.ref.version), records: REF_RECORDS };
+    const charge: Protection = {
+      pins: new Map<number, boolean>(),
+      fixed,
+      total: { ...fixed },
+    };
+    this.retain(charge, root.ref.partId, true);
+    for (const id of used) {
+      this.retain(charge, id, true);
+    }
+    for (const id of selected) {
+      this.retain(charge, this.carriers.get(id), true);
+    }
+    return charge;
+  }
+
+  retain(charge: Protection, id: number | undefined, fixed = false): void {
+    let part = id === undefined ? undefined : this.parts.get(id);
+    while (part && !charge.pins.has(part.ref.partId)) {
+      charge.pins.set(part.ref.partId, fixed);
+      charge.total.bytes += part.ref.byteLength;
+      charge.total.records += part.ref.recordCount;
+      if (fixed) {
+        charge.fixed.bytes += part.ref.byteLength;
+        charge.fixed.records += part.ref.recordCount;
+      }
+      part = part.parentPartId === null ? undefined : this.parts.get(part.parentPartId);
+    }
+  }
+
+  /** A permanent refusal and a wait for a competing reservation have
+   * different consequences for an interrupted visibility probe. */
   makeRoom(
-    ref: PyramidRef,
+    entry: PyramidEntry,
     cache: PyramidLimits,
     reservedBytes: number,
     reservedRecords: number,
-    protectedIds: Iterable<number>,
-    selection: Iterable<string>,
+    charge: Protection,
     evict: (part: PyramidPart) => void,
-  ): boolean {
+  ): Admission {
+    const { ref } = entry;
     const maxBytes = cache.maxBytes - reservedBytes - ref.byteLength;
     const maxRecords = cache.maxRecords - reservedRecords - ref.recordCount;
-    if (this.residentBytes <= maxBytes && this.residentRecords <= maxRecords) {
-      return true;
-    }
-
-    const keep = new Set<number>();
-    let bytes = refBytes(ref.version);
-    let records = REF_RECORDS;
-    const retain = (id: number | undefined) => {
-      let current = id === undefined ? undefined : this.parts.get(id);
-      while (current && !keep.has(current.ref.partId)) {
-        keep.add(current.ref.partId);
-        bytes += current.ref.byteLength;
-        records += current.ref.recordCount;
-        current = current.parentPartId === null ? undefined : this.parts.get(current.parentPartId);
+    let bytes = charge.fixed.bytes + ref.byteLength;
+    let records = charge.fixed.records + ref.recordCount;
+    let totalBytes = charge.total.bytes + ref.byteLength;
+    let totalRecords = charge.total.records + ref.recordCount;
+    let part = this.parts.get(entry.parentPartId!);
+    while (part && !charge.pins.get(part.ref.partId)) {
+      bytes += part.ref.byteLength;
+      records += part.ref.recordCount;
+      if (!charge.pins.has(part.ref.partId)) {
+        totalBytes += part.ref.byteLength;
+        totalRecords += part.ref.recordCount;
       }
-    };
-    for (const id of protectedIds) {
-      retain(id);
+      part = part.parentPartId === null ? undefined : this.parts.get(part.parentPartId);
     }
-    for (const id of selection) {
-      retain(this.carriers.get(id));
+    if (bytes > cache.maxBytes || records > cache.maxRecords) {
+      return 'budget';
     }
-    if (bytes > maxBytes || records > maxRecords) {
-      return false;
+    if (totalBytes > cache.maxBytes || totalRecords > cache.maxRecords) {
+      return 'wait';
     }
 
     while (this.residentBytes > maxBytes || this.residentRecords > maxRecords) {
@@ -167,7 +211,8 @@ export class PyramidResidency {
         if (
           used > oldest ||
           (used === oldest && id > victim!.ref.partId) ||
-          keep.has(id) ||
+          id === entry.parentPartId ||
+          charge.pins.has(id) ||
           part.children.some((child) => this.parts.has(child.ref.partId))
         ) {
           continue;
@@ -178,11 +223,12 @@ export class PyramidResidency {
       this.remove(victim!);
       evict(victim!);
     }
-    return true;
+    return 'ready';
   }
 
   clear(): void {
     this.parts.clear();
+    this.depths.clear();
     this.entries.clear();
     this.recent.clear();
     this.terminals.clear();
