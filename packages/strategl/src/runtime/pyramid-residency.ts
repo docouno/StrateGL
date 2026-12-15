@@ -9,10 +9,20 @@ export interface Charge {
 
 export type Admission = 'ready' | 'wait' | 'budget';
 
+interface PathCost {
+  readonly fixedBytes: number;
+  readonly fixedRecords: number;
+  readonly totalBytes: number;
+  readonly totalRecords: number;
+}
+
+const EMPTY_PATH: PathCost = { fixedBytes: 0, fixedRecords: 0, totalBytes: 0, totalRecords: 0 };
+
 /** Common charge for one admission pass. A temporary pin (false) can end
  * when an in-flight read or a navigation command releases its reservation. */
 export interface Protection {
   readonly pins: Map<number, boolean>;
+  readonly paths: Map<number, PathCost>;
   readonly fixed: Charge;
   readonly total: Charge;
 }
@@ -29,13 +39,22 @@ export function visitPyramidRows(part: PyramidPart, visit: (row: PyramidObject) 
   }
 }
 
+// A direct peak belongs to an already known primary. An owner deeper
+// than the child itself is only known to lie somewhere below that child.
+function hiddenOwner({ summary }: PyramidEntry): string | undefined {
+  const owner = summary.peak?.containerId;
+  return owner === summary.id ? undefined : owner;
+}
+
 /** Installation-local indices over the packets that are actually in memory.
  * A partId is unique here because every resident has one unbroken path to root. */
 export class PyramidResidency {
   readonly parts: Map<number, PyramidPart> = new Map();
   readonly entries: Map<number, PyramidEntry> = new Map();
   readonly terminals: Map<string, number> = new Map();
-  private readonly carriers = new Map<string, number>();
+  // Only a resident representation has a packet ID. Hidden peak owners
+  // have an interval for validation, but cannot pin anything.
+  private readonly carriers = new Map<string, number | PyramidEntry>();
   private readonly ranks = new Set<number>();
   private readonly recent = new Map<number, number>();
   private readonly depths = new Map<number, number>();
@@ -56,19 +75,26 @@ export class PyramidResidency {
 
   insert(part: PyramidPart): void {
     const { byteLength, recordCount, partId } = part.ref;
-    // The parent authenticated this summary. Only its peak may already
-    // be known. All other IDs and source ranks must be new.
-    const inherited = part.parentPartId !== null ? part.summary.peak?.id : undefined;
-    for (const { ref, summary } of part.children) {
+    // The parent already authenticated the peak and named its owner.
+    const inherited = part.parentPartId !== null ? part.summary.peak : null;
+    for (const entry of part.children) {
+      const { ref, summary } = entry;
+      const owner = hiddenOwner(entry);
       check(!this.entries.has(ref.partId), 'Duplicate pyramid part');
       check(
-        summary.kind !== 'primary' || !this.carriers.has(summary.id),
+        summary.kind !== 'primary' ||
+          summary.id === inherited?.containerId ||
+          !this.carriers.has(summary.id),
         'Duplicate pyramid primary',
+      );
+      check(
+        owner === undefined || owner === inherited?.containerId || !this.carriers.has(owner),
+        'Conflicting pyramid peak owner',
       );
     }
     visitPyramidRows(part, ({ id, rank }) => {
       check(
-        id === inherited || (!this.carriers.has(id) && !this.ranks.has(rank)),
+        id === inherited?.id || (!this.carriers.has(id) && !this.ranks.has(rank)),
         'Conflicting pyramid object',
       );
     });
@@ -83,6 +109,10 @@ export class PyramidResidency {
       if (entry.summary.kind === 'primary') {
         this.terminals.set(entry.summary.id, entry.firstTerminal);
         this.carriers.set(entry.summary.id, partId);
+      }
+      const owner = hiddenOwner(entry);
+      if (owner !== undefined) {
+        this.carriers.set(owner, entry);
       }
     }
     visitPyramidRows(part, ({ id, rank }) => {
@@ -103,12 +133,21 @@ export class PyramidResidency {
     this.residentRecords -= recordCount;
     this.revision++;
     this.evictions++;
-    for (const { ref, summary } of part.children) {
+    for (const entry of part.children) {
+      const { ref, summary } = entry;
       this.entries.delete(ref.partId);
       if (summary.kind === 'primary') {
         this.terminals.delete(summary.id);
         this.carriers.delete(summary.id);
       }
+      const owner = hiddenOwner(entry);
+      if (owner !== undefined) {
+        this.carriers.delete(owner);
+      }
+    }
+    const owner = hiddenOwner(part);
+    if (owner !== undefined) {
+      this.carriers.set(owner, this.entries.get(partId)!);
     }
     visitPyramidRows(part, ({ id, rank }) => {
       this.terminals.delete(id);
@@ -136,20 +175,23 @@ export class PyramidResidency {
     return this.depths.get(id)!;
   }
 
-  /** The deepest resident carrier narrows a peak to one child interval.
-   * Only a primary or an exact row confirms the terminal. */
-  allowsTerminal(id: string, terminal: number): boolean {
+  /** A primary or exact row confirms the address. A peak can only rule
+   * out an interval, both for the object and for its hidden owner. */
+  allowsTerminal(id: string, terminal: number, entry: PyramidEntry): boolean {
     const known = this.terminals.get(id);
     if (known !== undefined) {
       return known === terminal;
     }
     const carrier = this.carriers.get(id);
     if (carrier === undefined) {
-      return true;
+      // The parent already names every ID in an empty or singleton terminal.
+      return entry.childCount > 0 || entry.summary.count > 1;
     }
-    const part = this.parts.get(carrier)!;
-    const entry = part.children.find(({ summary }) => summary.peak?.id === id)!;
-    return entry.firstTerminal <= terminal && terminal < entry.endTerminal;
+    const interval =
+      typeof carrier === 'number'
+        ? this.parts.get(carrier)!.children.find(({ summary }) => summary.peak?.id === id)!
+        : carrier;
+    return interval.firstTerminal <= terminal && terminal < interval.endTerminal;
   }
 
   /** Shared by all denied candidates until admission or a callback changes
@@ -158,6 +200,7 @@ export class PyramidResidency {
     const fixed = { bytes: refBytes(root.ref.version), records: REF_RECORDS };
     const charge: Protection = {
       pins: new Map<number, boolean>(),
+      paths: new Map(),
       fixed,
       total: { ...fixed },
     };
@@ -166,13 +209,19 @@ export class PyramidResidency {
       this.retain(charge, id, true);
     }
     for (const id of selected) {
-      this.retain(charge, this.carriers.get(id), true);
+      const carrier = this.carriers.get(id);
+      if (typeof carrier === 'number') {
+        this.retain(charge, carrier, true);
+      }
     }
     return charge;
   }
 
-  retain(charge: Protection, id: number | undefined, fixed = false): void {
-    let part = id === undefined ? undefined : this.parts.get(id);
+  retain(charge: Protection, id: number, fixed = false): void {
+    if (charge.paths.size) {
+      charge.paths.clear();
+    }
+    let part = this.parts.get(id);
     while (part && !charge.pins.has(part.ref.partId)) {
       charge.pins.set(part.ref.partId, fixed);
       charge.total.bytes += part.ref.byteLength;
@@ -189,24 +238,40 @@ export class PyramidResidency {
    * different consequences for an interrupted visibility probe. */
   admission(entry: PyramidEntry, cache: PyramidLimits, charge: Protection): Admission {
     const { ref } = entry;
-    let bytes = charge.fixed.bytes + ref.byteLength;
-    let records = charge.fixed.records + ref.recordCount;
-    let totalBytes = charge.total.bytes + ref.byteLength;
-    let totalRecords = charge.total.records + ref.recordCount;
-    let part = this.parts.get(entry.parentPartId!);
-    while (part && !charge.pins.get(part.ref.partId)) {
-      bytes += part.ref.byteLength;
-      records += part.ref.recordCount;
-      if (!charge.pins.has(part.ref.partId)) {
-        totalBytes += part.ref.byteLength;
-        totalRecords += part.ref.recordCount;
-      }
-      part = part.parentPartId === null ? undefined : this.parts.get(part.parentPartId);
+    // Cache only the extra path cost. Siblings can try different reservations
+    // and limits against the same pins without repricing their shared ancestors.
+    let id = entry.parentPartId!;
+    let path = charge.paths.get(id);
+    let branch: PyramidPart[] | undefined;
+    while (!path && !charge.pins.get(id)) {
+      const part = this.parts.get(id)!;
+      (branch ??= []).push(part);
+      id = part.parentPartId!;
+      path = charge.paths.get(id);
     }
-    if (bytes > cache.maxBytes || records > cache.maxRecords) {
+    path ??= EMPTY_PATH;
+    while (branch?.length) {
+      const { ref: parent } = branch.pop()!;
+      // Temporary pins already cover this part and all its ancestors in total.
+      const held = charge.pins.has(parent.partId);
+      path = {
+        fixedBytes: path.fixedBytes + parent.byteLength,
+        fixedRecords: path.fixedRecords + parent.recordCount,
+        totalBytes: held ? 0 : path.totalBytes + parent.byteLength,
+        totalRecords: held ? 0 : path.totalRecords + parent.recordCount,
+      };
+      charge.paths.set(parent.partId, path);
+    }
+    if (
+      charge.fixed.bytes + path.fixedBytes + ref.byteLength > cache.maxBytes ||
+      charge.fixed.records + path.fixedRecords + ref.recordCount > cache.maxRecords
+    ) {
       return 'budget';
     }
-    if (totalBytes > cache.maxBytes || totalRecords > cache.maxRecords) {
+    if (
+      charge.total.bytes + path.totalBytes + ref.byteLength > cache.maxBytes ||
+      charge.total.records + path.totalRecords + ref.recordCount > cache.maxRecords
+    ) {
       return 'wait';
     }
 

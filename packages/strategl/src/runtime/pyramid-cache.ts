@@ -1,4 +1,5 @@
 import { check } from '../guards.js';
+import type { RoofCoverage } from './selector.js';
 import { openPyramidPart } from '../layout/pyramid-codec.js';
 import { keys, samePyramidVersion, snapshotPyramidVersion } from '../layout/pyramid-format.js';
 import type {
@@ -46,6 +47,7 @@ export interface PyramidCache {
     demand: Iterable<number>,
     selection: Iterable<string>,
     demandKey: string | number,
+    coverage?: RoofCoverage,
   ): void;
   select(ids: Iterable<string>): void;
   resolve(
@@ -81,6 +83,7 @@ const VISIBLE_READS = 3;
  * become eligible separately so retry preserves already rejected siblings. */
 interface ProbeStep {
   readonly needs: readonly Charge[];
+  readonly roof?: number;
   readonly retry?: readonly Charge[];
   readonly children?: ReadonlyMap<number, ProbeStep>;
 }
@@ -114,6 +117,8 @@ export function createPyramidCache(
   const collapsed = new Map<number, number[]>();
   const blocked = new Set<number>();
   const frontier = new Map<number, ProbeStep>();
+  const waitingForRoof = new Set<number>();
+  let soleRoof: number | null = null;
   const used = new Set<number>();
   const demand = new Set<number>();
   const ordered: number[] = [];
@@ -225,24 +230,38 @@ export function createPyramidCache(
       demand.delete(child);
       blocked.delete(child);
     }
-    // A settled subtree costs one negative result. On interruption keep
-    // completed siblings until this frontier can finish the outstanding work.
+    // A settled subtree costs one negative result. While a price, retry
+    // or sole roof can still reopen it, keep its completed siblings too.
+    const roof = soleRoof !== null && waitingForRoof.has(id) ? soleRoof : undefined;
     frontier.set(id, {
       needs,
+      ...(roof !== undefined && { roof }),
       ...(retry.length && { retry }),
-      ...(children && (needs.length || retry.length) && { children }),
+      ...(children && (needs.length || retry.length || roof !== undefined) && { children }),
     });
   }
 
   // Activate one edge at a time as its parent comes back. Deeper probes
   // can stay collapsed until a request reaches them.
   function restoreProbe(id: number, probe: ProbeStep): void {
-    if (probe.retry && !collapsed.has(id)) {
+    if (probe.roof !== undefined && probe.roof !== soleRoof) {
+      // The packet itself is eligible now. Keep any unrelated results
+      // below it until it reopens, including siblings of a failed read.
+      if (probe.children) {
+        frontier.set(id, { needs: [{ bytes: 0, records: 0 }], children: probe.children });
+      } else {
+        frontier.delete(id);
+      }
+    } else if (probe.retry && !collapsed.has(id)) {
       const needs = probe.needs.slice();
       for (const { bytes, records } of probe.retry) {
         addNeed(needs, bytes, records);
       }
-      frontier.set(id, probe.children ? { needs, children: probe.children } : { needs });
+      frontier.set(id, {
+        needs,
+        ...(probe.children && { children: probe.children }),
+        ...(probe.roof !== undefined && { roof: probe.roof }),
+      });
     } else {
       frontier.set(id, probe);
     }
@@ -689,13 +708,30 @@ export function createPyramidCache(
     wanted: Iterable<number>,
     selection: Iterable<string>,
     key: string | number,
+    coverage?: RoofCoverage,
   ): void {
     if (disposed) {
       return;
     }
+    const previousRoof = soleRoof;
+    soleRoof = coverage?.sole ?? null;
     if (key !== lastKey) {
       lastKey = key;
       frontier.clear();
+    } else if (previousRoof !== null && previousRoof !== soleRoof) {
+      // An independent roof can make a previously empty replacement safe
+      // even when the frame got more expensive. Keep unrelated refusals.
+      for (const [id, probe] of frontier) {
+        if (probe.roof !== undefined) {
+          restoreProbe(id, probe);
+        }
+      }
+    }
+    waitingForRoof.clear();
+    if (coverage) {
+      for (const id of coverage.waiting) {
+        waitingForRoof.add(id);
+      }
     }
     used.clear();
     for (const id of presented) {
@@ -767,18 +803,13 @@ export function createPyramidCache(
    * The command's pin advances to its deepest confirmed carrier. */
   function advance(path: Route): void {
     const { terminal, id } = path;
-    // A concurrent view read can rule out the address even while
-    // the command is waiting for a different packet.
-    if (!store.allowsTerminal(id, terminal)) {
-      failNavigation(new Error('Invalid pyramid location'), path);
-      return;
-    }
-    if (path.waiting !== null && !store.parts.has(path.waiting)) {
-      return;
-    }
-    path.waiting = null;
-    let entry = store.entries.get(path.carrier)!;
+    let entry = store.entries.get(path.waiting ?? path.carrier)!;
     for (;;) {
+      // A concurrent view read can rule out an address while its packet is pending.
+      if (!store.allowsTerminal(id, terminal, entry)) {
+        failNavigation(new Error('Invalid pyramid location'), path);
+        return;
+      }
       if (entry.summary.kind === 'primary' && entry.summary.id === id) {
         store.touch([path.carrier]);
         path.finish({ entry });
@@ -786,6 +817,9 @@ export function createPyramidCache(
       }
       const part = store.parts.get(entry.ref.partId);
       if (!part) {
+        if (path.waiting !== null) {
+          return;
+        }
         path.waiting = entry.ref.partId;
         if (admit(entry, path) !== 'ready') {
           end(path, 'budget');
@@ -793,6 +827,7 @@ export function createPyramidCache(
         notify();
         return;
       }
+      path.waiting = null;
       path.carrier = part.ref.partId;
       if (!part.childCount) {
         const object = part.objects.find((row) => row.id === id);
@@ -914,6 +949,9 @@ export function createPyramidCache(
     });
   }
 
+  // A supplier's abort callback can reenter disposal. It must be able to
+  // finish the remaining signals after all reservations have been released.
+  let aborting: AbortController[] | undefined;
   function dispose(): void {
     disposed = true;
     used.clear();
@@ -923,17 +961,18 @@ export function createPyramidCache(
     failed.clear();
     collapsed.clear();
     frontier.clear();
+    waitingForRoof.clear();
     selected.clear();
     lastError = null;
     reported = null;
     store.clear();
-    const attempts = [...pending.values()];
+    aborting ??= Array.from(pending.values(), (attempt) => attempt.controller);
     pending.clear();
     reservedBytes = 0;
     reservedRecords = 0;
     route?.cancel();
-    for (const attempt of attempts) {
-      attempt.controller.abort('Pyramid installation disposed');
+    while (aborting.length) {
+      aborting.shift()!.abort('Pyramid installation disposed');
     }
   }
 

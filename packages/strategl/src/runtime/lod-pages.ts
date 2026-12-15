@@ -24,6 +24,7 @@ import { createRegionView, type RegionView } from './region-view.js';
 import {
   createSelector,
   remapSelection,
+  type RoofCoverage,
   type RuntimeSummaryTree,
   type Selection,
 } from './selector.js';
@@ -953,6 +954,9 @@ export function createLodFrame(
   return {
     get history(): LodHistory | undefined {
       return committed && { model, selection: committed, transition: transition.history, probe };
+    },
+    get coverage(): RoofCoverage {
+      return selector.coverage;
     },
     get demandKey(): number {
       return demandKey;

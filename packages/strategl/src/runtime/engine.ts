@@ -451,6 +451,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let lifetime = 0;
   let pyramid: PyramidState | null = null;
   let request: AbortController | undefined;
+  // An abort listener can replace a map or dispose the engine while the
+  // previous installation is still cancelling its other requests.
+  const revoking = new Set<{ abort(): void }>();
   let cache: PyramidCache | undefined;
   let navigation: NavigationSession | undefined;
   let residentRevision = 0;
@@ -1537,8 +1540,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Publish input and accessibility before a supplier can observe a new view.
       if (cache && scene === binding && shown && pyramidReady(lifetime)) {
-        const { used, demand, demandKey } = lodFrame!;
-        cache.commit(used, demand, committedPresentation.selected, demandKey);
+        const { used, demand, demandKey, coverage } = lodFrame!;
+        cache.commit(used, demand, committedPresentation.selected, demandKey, coverage);
       }
       if (failure) {
         throw failure.error;
@@ -1676,9 +1679,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           releasePublished?.();
         } finally {
           loading.abort('Pyramid installation ended');
+          revoking.delete(this);
         }
       },
     };
+    if (pending) {
+      revoking.add(pending);
+    }
     request = undefined;
     cache = undefined;
     navigation = undefined;
@@ -2361,7 +2368,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       attached.canvas.style.visibility = 'hidden';
     }
     const { opening, pendingHighlights } = graphHost.dispose();
-    const { overlay, pending, previous } = clearSceneBindings(null);
+    const { overlay, previous } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
     loop.dispose();
@@ -2375,9 +2382,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     attachment = undefined;
     if (attached) {
       mounted.delete(attached.container);
-      if (!pending) {
-        attached.surface.remove();
-      }
     }
     onFrame = undefined;
     motion = null;
@@ -2394,13 +2398,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             }, true);
           }
         } finally {
-          if (pending) {
-            try {
+          const releasingPyramid = revoking.size > 0;
+          try {
+            for (const pending of revoking) {
               pending.abort();
-            } finally {
-              // Removing a focused surface fires blur and focusout synchronously.
-              // Its observers must see a fully revoked map.
-              attached?.surface.remove();
+            }
+          } finally {
+            // Removing a focused surface fires blur and focusout synchronously.
+            // Its observers must see a disposed engine and a fully revoked map.
+            attached?.surface.remove();
+            if (releasingPyramid) {
               attached?.canvas.remove();
             }
           }

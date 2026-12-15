@@ -361,7 +361,15 @@ function replacement(region: SummaryRegion, current: number): number {
   return current === COARSE ? FULL : region.children.length ? OPEN : COARSE;
 }
 
+/** An otherwise eligible probe may remove the only visible summary.
+ * Its rejection lasts only while that same summary supplies all coverage. */
+export interface RoofCoverage {
+  readonly sole: number | null;
+  readonly waiting: readonly number[];
+}
+
 export interface Selector {
+  readonly coverage: RoofCoverage;
   /** Unopened parts on the visible frontier in the same order as refinements. */
   readonly demand: readonly number[];
   readonly focusDeferred: boolean;
@@ -397,6 +405,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const volumeDelta = new Int32Array(precomputed ? size : 0);
   const probed = new Uint8Array(precomputed ? size : 0);
   const waiting: number[] = [];
+  const coverage = { sole: null as number | null, waiting };
   const prefix = new Uint32Array(precomputed ? size : 0);
   const touched: number[] = [];
   const demand: number[] = [];
@@ -430,6 +439,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     result.visited = 1;
     demand.length = 0;
     waiting.length = 0;
+    coverage.sole = null;
     for (const i of touched) {
       prefix[i] = 0;
     }
@@ -542,6 +552,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         aboveGround &&
           visibleRegionVolume(camera, index.snapshot, regions[i]!, SUMMARY, surfaceMargin),
       );
+      // Keep the witness bit even when the offer overwrites its delta.
+      visible[i] = 1 + count;
       volumeDelta[i] = count;
       return count;
     }
@@ -801,6 +813,19 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
       offerChildren(i);
     }
+    if (aboveGround && covered === 1) {
+      for (const i of active) {
+        if (level[i] === SUMMARY && visible[i] === 2) {
+          coverage.sole = regions[i]!.partId!;
+          break;
+        }
+      }
+      for (let j = 0; j < waiting.length; j++) {
+        waiting[j] = regions[waiting[j]!]!.partId!;
+      }
+    } else {
+      waiting.length = 0;
+    }
     if (!covered) {
       roofRefused = refused;
       return hideRoot(required);
@@ -819,6 +844,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   return {
     select,
     demand,
+    coverage,
     get focusDeferred() {
       return focusDeferred;
     },

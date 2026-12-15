@@ -1,9 +1,25 @@
 import { expect, it, vi } from 'vitest';
-import { buildLayoutPyramid, openPyramidPart } from '../src/layout.js';
+import {
+  buildLayoutPyramid,
+  openPyramidPart,
+  type LayoutGraph,
+  type PyramidEntry,
+} from '../src/layout.js';
 import { PyramidResidency } from '../src/runtime/pyramid-residency.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
+
+function openRoot(graph: LayoutGraph) {
+  const packets = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid(graph, { limits, version }, ({ partId }, buffer) => {
+    packets.set(partId, buffer);
+  });
+  const root = openPyramidPart(packets.get(0)!, { kind: 'root', ref }, limits);
+  const open = (entry: PyramidEntry) =>
+    openPyramidPart(packets.get(entry.ref.partId)!, { kind: 'child', entry }, limits);
+  return { root, store: new PyramidResidency(root), open };
+}
 
 function prepare() {
   const graph = {
@@ -22,12 +38,7 @@ function prepare() {
     landmarks: [],
     edges: [],
   };
-  const packets = new Map<number, ArrayBuffer>();
-  const ref = buildLayoutPyramid(graph, { limits, version }, ({ partId }, buffer) => {
-    packets.set(partId, buffer);
-  });
-  const root = openPyramidPart(packets.get(0)!, { kind: 'root', ref }, limits);
-  const store = new PyramidResidency(root);
+  const { root, store, open } = openRoot(graph);
   const ids = new Map<string, number>();
   const queue = [root];
   for (const part of queue) {
@@ -36,7 +47,7 @@ function prepare() {
       const { partId } = entry.ref;
       ids.set(entry.summary.id, partId);
       if (entry.summary.id !== 'T') {
-        const child = openPyramidPart(packets.get(partId)!, { kind: 'child', entry }, limits);
+        const child = open(entry);
         store.insert(child);
         queue.push(child);
       }
@@ -75,3 +86,67 @@ it.each([
   expect(store.residentBytes + target.ref.byteLength).toBe(cache.maxBytes);
   expect(store.residentRecords + target.ref.recordCount).toBe(cache.maxRecords);
 });
+
+it('prices shared ancestors once per admission pass across different parents', () => {
+  const depth = 64;
+  const containers = Array.from({ length: depth }, (_, i) => ({
+    id: 'c' + i,
+    parentId: i ? 'c' + (i - 1) : null,
+  }));
+  const { root, store, open } = openRoot({
+    containers,
+    nodes: containers.map(({ id }) => ({ id: 'n' + id, containerId: id })),
+    landmarks: [],
+    edges: [],
+  });
+  const leaves: PyramidEntry[] = [];
+  for (const part of store.parts.values()) {
+    for (const entry of part.children) {
+      if (entry.childCount) {
+        store.insert(open(entry));
+      } else {
+        leaves.push(entry);
+      }
+    }
+  }
+  expect(leaves).toHaveLength(depth);
+  const tight = { maxBytes: store.residentBytes, maxRecords: store.residentRecords };
+  const deepest = leaves.at(-1)!.parentPartId!;
+  const reads = vi.spyOn(store.parts, 'get');
+  const charge = store.protect(root, [], []);
+  for (const held of [false, true]) {
+    reads.mockClear();
+    if (held) {
+      store.retain(charge, deepest);
+    }
+    for (const entry of leaves) {
+      expect(store.admission(entry, limits, charge)).toBe('ready');
+      // Shallower paths can release the tail once its temporary pin ends.
+      const expected = entry.parentPartId === deepest ? 'budget' : held ? 'wait' : 'ready';
+      expect(store.admission(entry, tight, charge)).toBe(expected);
+    }
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(4 * depth);
+  }
+});
+
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'distinguishes a shared temporary ancestor from a competing pin under %s',
+  (axis) => {
+    const { root, store, id } = prepare();
+    const target = store.entries.get(id('T'))!;
+    const sibling = store.parts.get(id('Z'))!;
+    const charge = store.protect(root, [], []);
+    expect(store.admission(target, limits, charge)).toBe('ready');
+    store.retain(charge, sibling.ref.partId);
+    const cache = {
+      maxBytes: charge.total.bytes + target.ref.byteLength,
+      maxRecords: charge.total.records + target.ref.recordCount,
+    };
+    // Both paths need D. Only Z can be released to make room for T.
+    expect(store.admission(target, cache, charge)).toBe('ready');
+    cache[axis] -= axis === 'maxBytes' ? sibling.ref.byteLength : sibling.ref.recordCount;
+    expect(store.admission(target, cache, charge)).toBe('wait');
+    cache[axis]--;
+    expect(store.admission(target, cache, charge)).toBe('budget');
+  },
+);

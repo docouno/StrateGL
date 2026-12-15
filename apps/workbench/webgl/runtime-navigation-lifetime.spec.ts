@@ -868,84 +868,118 @@ for (const replacement of ['snapshot', 'graph'] as const) {
   );
 }
 
-test('dispose hides the canvas and cancels work before blur and focusout', async ({ page }) => {
-  const probe = await delayed(page);
-  const surface = page.getByRole('application');
-  await surface.focus();
-  const proof = await probe.evaluate(async ({ move, near, parts, addresses }) => {
-    const { engine, canvas, host, ticks } = window.runtimeLab;
-    const surface = host.querySelector('[role="application"]')!;
-    move(near);
-    await ticks(1);
-    let listening = false;
-    const command = engine.pyramid!.reveal('n1', {
-      signal: {
-        aborted: false,
-        addEventListener() {
-          listening = true;
-        },
-        removeEventListener() {
-          listening = false;
-        },
-      },
+for (const trigger of [
+  'direct',
+  'after revoke',
+  'lookup abort',
+  'read abort',
+  'unsubscribe',
+] as const) {
+  test('dispose cancels work before blur and focusout (' + trigger + ')', async ({ page }) => {
+    const initial = fullDelivery();
+    await pyramidPage(page, {
+      initial,
+      hold: initial.parts
+        .filter(({ ref }) => ref.partId !== initial.root.partId)
+        .map(({ ref }) => ref.partId),
     });
-    await ticks(1);
-    function inspect(type: string) {
+    await ready(page);
+    const surface = page.getByRole('application');
+    await surface.focus();
+    const proof = await page.evaluate(async (trigger) => {
+      const { engine, canvas, host } = window.runtimeLab;
+      const { calls, locates } = window.pyramidLab;
+      const surface = host.querySelector('[role="application"]')!;
+      let listening = false;
+      // Both visible reads are held. Revoke before the lookup can settle.
+      const command = engine.pyramid!.reveal('n1', {
+        signal: {
+          aborted: false,
+          addEventListener() {
+            listening = true;
+          },
+          removeEventListener() {
+            listening = false;
+            if (trigger === 'unsubscribe') {
+              dispose();
+            }
+          },
+        },
+      });
+      const lookup = locates[0]!.signal;
+      function inspect(type: string) {
+        return {
+          type,
+          visible: canvas.checkVisibility({ visibilityProperty: true }),
+          state: engine.getStats().state,
+          liveSignals: calls.filter(({ signal }) => !signal.aborted).length,
+          locating: !lookup.aborted,
+          listening,
+        };
+      }
+      const events = [inspect('before')];
+      let hiddenAtAbort = false;
+      function dispose() {
+        engine.dispose();
+        events.push(inspect('returned'));
+      }
+      lookup.addEventListener('abort', () => {
+        hiddenAtAbort = !canvas.checkVisibility({ visibilityProperty: true });
+        if (trigger === 'lookup abort') {
+          dispose();
+        }
+      });
+      if (trigger === 'read abort') {
+        calls[1]!.signal.addEventListener('abort', dispose);
+      }
+      for (const type of ['blur', 'focusout']) {
+        surface.addEventListener(type, () => events.push(inspect(type)));
+      }
+      if (trigger !== 'direct') {
+        engine.setScene(null);
+      }
+      if (trigger === 'direct' || trigger === 'after revoke') {
+        dispose();
+      }
       return {
-        type,
-        visible: canvas.checkVisibility({ visibilityProperty: true }),
-        state: engine.getStats().state,
-        reading: !parts[0]!.signal.aborted,
-        locating: !addresses[0]!.signal.aborted,
-        listening,
+        events,
+        hiddenAtAbort,
+        removed: !surface.isConnected && !canvas.isConnected,
+        outcome: await command,
       };
-    }
-    const events = [inspect('before')];
-    let hiddenAtAbort = false;
-    addresses[0]!.signal.addEventListener('abort', () => {
-      hiddenAtAbort = !canvas.checkVisibility({ visibilityProperty: true });
-    });
-    for (const type of ['blur', 'focusout']) {
-      surface.addEventListener(type, () => events.push(inspect(type)));
-    }
-    engine.dispose();
-    return {
-      events,
-      hiddenAtAbort,
-      removed: !surface.isConnected && !canvas.isConnected,
-      outcome: await command,
+    }, trigger);
+    const stopped = {
+      visible: false,
+      state: 'disposed',
+      liveSignals: 0,
+      locating: false,
+      listening: false,
     };
+    expect(proof).toEqual({
+      events: [
+        {
+          type: 'before',
+          visible: true,
+          state: 'ready',
+          liveSignals: 3,
+          locating: true,
+          listening: true,
+        },
+        { type: 'blur', ...stopped },
+        { type: 'focusout', ...stopped },
+        { type: 'returned', ...stopped },
+      ],
+      hiddenAtAbort: true,
+      removed: true,
+      outcome: 'cancelled',
+    });
+    await page.evaluate(() => {
+      window.runtimeLab.mount({ scene: window.pyramidLab.scene, lod: { maxInstances: 32_000 } });
+    });
+    await ready(page);
+    await expect(surface).toHaveCount(1);
   });
-  const stopped = {
-    visible: false,
-    state: 'disposed',
-    reading: false,
-    locating: false,
-    listening: false,
-  };
-  expect(proof).toEqual({
-    events: [
-      {
-        type: 'before',
-        visible: true,
-        state: 'ready',
-        reading: true,
-        locating: true,
-        listening: true,
-      },
-      { type: 'blur', ...stopped },
-      { type: 'focusout', ...stopped },
-    ],
-    hiddenAtAbort: true,
-    removed: true,
-    outcome: 'cancelled',
-  });
-  await page.evaluate(() => {
-    window.runtimeLab.mount({ scene: window.pyramidLab.scene, lod: { maxInstances: 32_000 } });
-  });
-  await ready(page);
-  await expect(surface).toHaveCount(1);
-});
+}
 
 for (const phase of ['idle', 'transition', 'context loss'] as const) {
   test(

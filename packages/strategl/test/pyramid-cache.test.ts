@@ -495,6 +495,47 @@ it('does not follow a mismatched location or search adjacent branches for an abs
   expect(locate).toHaveBeenCalledTimes(1);
 });
 
+it.each([0, 1])(
+  'rules out other IDs in empty and singleton terminals before admission (capacity %i)',
+  async (budget) => {
+    const { runtime, reads, locations, locate } = prepare(leaves([2, 1, 0]), budget);
+    for (const branch of ['B', 'C']) {
+      const wrong = { ...locations.get(branch)!, id: 'A1' };
+      locate.mockResolvedValueOnce(wrong);
+      for (const hint of [wrong, undefined]) {
+        const target = runtime.resolve('A1', hint, new AbortController().signal);
+        await settle();
+        expect(reads).toHaveLength(0);
+        expect(await target).toBe('error');
+        expect(runtime.detail().lastError?.operation).toBe('locate');
+      }
+    }
+    expect(locate).toHaveBeenCalledTimes(2);
+  },
+);
+
+it('restores a hidden peak owner’s interval after evicting its primary', async () => {
+  const { runtime, opened, reads, reveal } = prepare(
+    leaves(Array.from({ length: 12 }, () => 1)),
+    1,
+  );
+  const group = opened.children[0]!;
+  const sibling = opened.children[1]!;
+  expect(group.summary.kind).toBe('group');
+  const id = group.summary.peak!.containerId;
+  const valid = reveal(id);
+  reads[0]!.succeed();
+  expect(await valid.result).toMatchObject({ entry: { summary: { id, kind: 'primary' } } });
+  valid.cancel();
+
+  runtime.commit([], [sibling.ref.partId], [], 1);
+  expect(runtime.parts.has(group.ref.partId)).toBe(false);
+  const wrong = reveal(id, { id, version, terminal: sibling.firstTerminal });
+  expect(runtime.detail().lastError?.operation).toBe('locate');
+  expect(await wrong.result).toBe('error');
+  expect(reads[1]!.signal.aborted).toBe(false);
+});
+
 it('rejects a cold hint as soon as the parent reveals a different primary address', async () => {
   const { runtime, reads, locations, reveal } = prepare(summaryGraph());
   const target = reveal('A1', { ...locations.get('A2')!, id: 'A1' });
@@ -527,17 +568,27 @@ it.each([true, false])(
   },
 );
 
-it('ends a pending read when a visible sibling reveals a conflicting peak', async () => {
-  const { runtime, reads, locations, opened, reveal } = prepare(summaryGraph());
-  const target = reveal('n9', { ...locations.get('B')!, id: 'n9' });
-  const a = opened.children.find(({ summary }) => summary.id === 'A')!;
-  runtime.commit([], [a.ref.partId], [], 1);
-  reads[1]!.succeed();
-  await settle();
-  expect(reads[0]!.signal.aborted).toBe(true);
-  expect(await target.result).toBe('error');
-  expect(runtime.detail().lastError?.operation).toBe('locate');
-});
+it.each(['n9', 'H'])(
+  'checks a pending route to %s against a newly visible peak and owner',
+  async (id) => {
+    const graph = summaryGraph();
+    const { runtime, reads, locations, opened, reveal } = prepare({
+      ...graph,
+      containers: [...graph.containers, { id: 'H', parentId: 'A2' }],
+      nodes: graph.nodes.map((row) =>
+        row.containerId === 'A2' ? { ...row, containerId: 'H' } : row,
+      ),
+    });
+    const target = reveal(id, { ...locations.get('B')!, id });
+    const a = opened.children.find(({ summary }) => summary.id === 'A')!;
+    runtime.commit([], [a.ref.partId], [], 1);
+    reads[1]!.succeed();
+    await settle();
+    expect(reads[0]!.signal.aborted).toBe(true);
+    expect(await target.result).toBe('error');
+    expect(runtime.detail().lastError?.operation).toBe('locate');
+  },
+);
 
 it('checks a lookup against an exact row that arrived while it was pending', async () => {
   const { runtime, reads, ids, locations, locate } = prepare();
@@ -921,7 +972,7 @@ function roofMap(
     textSizes = {},
   }: {
     short?: keyof PyramidLimits;
-    heights?: number[];
+    heights?: number[] | Record<string, number[]>;
     maxInstances?: number;
     textSizes?: Record<string, number>;
   } = {},
@@ -938,7 +989,8 @@ function roofMap(
     nodes: paths.flatMap((path) => {
       const containerId = path.at(-1)!;
       const size = textSizes[containerId] ?? 0;
-      return heights.map((heightEnvelope, i) => ({
+      const values = Array.isArray(heights) ? heights : heights[containerId]!;
+      return values.map((heightEnvelope, i) => ({
         id: containerId + i,
         containerId,
         heightEnvelope,
@@ -992,7 +1044,7 @@ function roofMap(
     })();
     const { lod } = result;
     history = lod.history;
-    runtime.commit(lod.used, lod.demand, [], lod.demandKey);
+    runtime.commit(lod.used, lod.demand, [], lod.demandKey, lod.coverage);
     return result;
   }
   function open() {
@@ -1228,6 +1280,96 @@ it.each([12, 20])(
     expect(requests()).toBe(after);
   },
 );
+
+it.each([
+  { first: 'A', retry: false, reads: 'BA' },
+  { first: 'B', retry: false, reads: 'BACDB' },
+  { first: 'B', retry: true, reads: 'BACDABB' },
+])(
+  'shows both terminals when $first arrives first (retry $retry)',
+  async ({ first, retry, reads }) => {
+    const { open, camera, runtime, frame, reply, requests, pending, id } = roofMap(
+      ['A', 'B', 'C', 'D'],
+      'AB',
+      {
+        heights: {
+          A: [293, 230, 294],
+          B: [282, 279, 279, 279, 265, 265, 265, 265, 265, 279, 279, 279, 265],
+          C: Array<number>(12).fill(100),
+          D: [108],
+        },
+      },
+    );
+    open();
+    camera.flyTo({ centerU: -137.1, centerV: -115.9, zoom: 32 }, 0);
+    expect(frame().count).toBe(13);
+    expect(requests()).toBe('BA');
+    if (first === 'B') {
+      // Only B's summary has a visible roof. C evicts B, then D evicts C.
+      for (const name of 'BCD') {
+        await reply(name);
+        expect(frame().count).toBe(13);
+      }
+    }
+    if (retry) {
+      await reply('A', true);
+      expect(frame().count).toBe(13);
+      runtime.retry();
+    }
+    await reply('A');
+    const covered = frame();
+    expect(covered.count).toBe(14);
+    expect(covered.view.targets.visible('A0')).toBe(true);
+    expect(covered.view.targets.visible('B5')).toBe(false);
+    expect(pending().map((read) => read.id)).toEqual([id('B')]);
+    if (retry) {
+      // Even with space available, the rejected C and D must stay rejected.
+      await reply('B', true);
+      expect(frame().count).toBe(14);
+      expect(runtime.detail()).toMatchObject({ pending: 0, failed: 1 });
+      runtime.retry();
+    }
+    await reply('B');
+    const shown = frame();
+    expect(shown.count).toBe(21);
+    expect(shown.view.targets.visible('A0')).toBe(true);
+    expect(shown.view.targets.visible('B5')).toBe(true);
+    expect(runtime.detail()).toMatchObject({
+      pending: 0,
+      failed: 0,
+      budgetBlocked: first === 'B' ? 0 : 2,
+    });
+    expect(requests()).toBe(reads);
+  },
+);
+
+it('keeps an invisible child ruled out when a new roof restores its evicted parent', async () => {
+  const { camera, runtime, frame, reply, requests, id } = roofMap(['A', 'PB', 'PC', 'D'], 'APBC', {
+    heights: {
+      A: [303.5, 230, 304.5],
+      B: [282, 279, 279, 265, 279, 265, 265, 279, 265, 265],
+      C: Array<number>(5).fill(100.5),
+      D: Array<number>(12).fill(104.2),
+    },
+    textSizes: { D: 2100 },
+  });
+  camera.flyTo({ centerU: -138.85, centerV: -117.35, zoom: 32 }, 0);
+  // P and B need another roof. C misses the view. D evicts all three.
+  for (const name of 'PBCD') {
+    expect(frame().count).toBe(15);
+    await reply(name);
+  }
+  expect(frame().count).toBe(15);
+  expect(runtime.parts.has(id('P'))).toBe(false);
+  await reply('A');
+  expect(frame().count).toBe(16);
+  await reply('P');
+  expect(frame().count).toBe(16);
+  await reply('B');
+  expect(frame().count).toBe(21);
+  expect(requests()).toBe('PABCDPB');
+  expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, budgetBlocked: 0 });
+});
 
 async function competingRoofs(centerU: number, failC = false) {
   // C fits beside A and D. The larger B must wait until D can be evicted.
