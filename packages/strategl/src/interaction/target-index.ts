@@ -120,8 +120,10 @@ export function isPresented(view: TargetIndex['view'], id: string): boolean {
   return view === undefined || (view !== null && view.visible(id));
 }
 
+// The controller survives instrumentation of its methods. A delegating
+// wrapper can share its checked index by forwarding the lookup itself.
 const controllerIndices = /* @__PURE__ */ new WeakMap<
-  BaseController['getTarget'],
+  BaseController | BaseController['getTarget'],
   () => TargetIndex
 >();
 
@@ -129,11 +131,14 @@ export function registerControllerIndex(
   controller: BaseController,
   readIndex: () => TargetIndex,
 ): void {
+  controllerIndices.set(controller, readIndex);
   controllerIndices.set(controller.getTarget, readIndex);
 }
 
 export function getControllerTargetIndex(controller: BaseController): TargetIndex | null {
-  return controllerIndices.get(controller.getTarget)?.() ?? null;
+  const readIndex =
+    controllerIndices.get(controller) ?? controllerIndices.get(controller.getTarget);
+  return readIndex?.() ?? null;
 }
 
 export interface HighlightState {

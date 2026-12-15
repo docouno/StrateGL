@@ -124,6 +124,8 @@ accessibility.dispose();
 navigation.dispose();
 ```
 
+Pass the controller directly or delegate its `getTarget` method by reference to share the installed traversal order. A custom controller that supplies its own lookup must expose a stable `snapshot` whose IDs, coordinates and row assignments agree with that lookup. The accessibility adapter builds its traversal from that snapshot. Replace the snapshot and notify subscribers when the geometry changes.
+
 Use a wrapper such as a `<div>` in the document or inside the graph's shadow root. Safari with VoiceOver can ignore live updates inside the fallback content of a bare `<canvas>`. The adapter sets `role="application"` on `surface` (and supplies `tabindex="0"`, `aria-roledescription="spatial graph"`, and `aria-label` when absent), restores the original attributes on `dispose()`, and throws `RangeError` if attached twice to the same surface before disposal. It adds six elements regardless of graph size, changes the active descendant as graph focus moves, and announces selection changes in polite live regions. Use `describeTarget` and `formatAnnouncement` to supply domain labels or translated announcements.
 
 | Keys | Action |

@@ -142,20 +142,42 @@ test('uses the installed coordinates and row identities for keyboard traversal a
   page,
 }) => {
   await mount(page);
-  for (const delegate of [false, true]) {
-    if (delegate) {
-      await page.evaluate(async () => {
+  for (const mode of ['native', 'delegate', 'external', 'instrumented'] as const) {
+    if (mode !== 'native') {
+      await page.evaluate(async (mode) => {
         const { attachAccessibility } = await import('strategl');
         const fixture = window.focusFixture;
         fixture.handle.dispose();
+        fixture.setScene(0);
+        const original = fixture.controller;
+        const read = original.getTarget;
+        const lookup = (id: string) => read(id);
+        if (mode === 'instrumented') {
+          original.getTarget = lookup;
+        }
+        const controller =
+          mode === 'instrumented'
+            ? original
+            : new Proxy(original, {
+                get(target, key): unknown {
+                  return mode === 'external' && key === 'getTarget'
+                    ? lookup
+                    : Reflect.get(target, key);
+                },
+              });
         fixture.handle = attachAccessibility(document.getElementById('graph')!, {
-          controller: new Proxy(fixture.controller, {}),
+          controller,
           camera: fixture.camera,
         });
-      });
+      }, mode);
     }
     await page.locator('#graph').focus();
     for (const field of ['u', 'entityIndex', 'id'] as const) {
+      // An independent lookup owns its own order. Check that the adapter never
+      // uses its row address to announce a different ID in the host snapshot.
+      if (mode === 'external' && field !== 'entityIndex') {
+        continue;
+      }
       await page.evaluate(async (field) => {
         const { packScene, layoutGraph } = await import('strategl/layout');
         const snapshot = packScene(
@@ -191,12 +213,16 @@ test('uses the installed coordinates and row identities for keyboard traversal a
         window.focusFixture.controller.setScene(snapshot);
         installed = true;
       }, field);
-      expect(await dispatchKey(page, 'Home')).toBe(true);
-      expect((await current(page)).focus).toBe('root');
-      expect(await dispatchKey(page, ']')).toBe(true);
+      if (mode === 'external') {
+        await page.evaluate(() => window.focusFixture.controller.setFocus('a'));
+      } else {
+        expect(await dispatchKey(page, 'Home')).toBe(true);
+        expect((await current(page)).focus).toBe('root');
+        expect(await dispatchKey(page, ']')).toBe(true);
+      }
       expect(await current(page)).toMatchObject({ focus: 'a', label: 'Node a, in root' });
       expect(await dispatchKey(page, 'Enter')).toBe(true);
-      expect((await current(page)).selection, `${field}, delegated=${delegate}`).toEqual(['a']);
+      expect((await current(page)).selection, `${field}, ${mode}`).toEqual(['a']);
       await page.evaluate(() => window.focusFixture.controller.clearSelection());
     }
   }

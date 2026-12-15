@@ -22,6 +22,7 @@ import {
   getControllerTargetIndex,
   isPresented,
   sameArray,
+  targetFor,
   type SelectionDelta,
   type TargetIndex,
   type TargetSnapshot,
@@ -550,11 +551,17 @@ export function attachRuntimeAccessibility(
         return cached.info(targetId, selected);
       }
     }
-    const target = resolvedTarget ?? readTarget(targetId);
-    if (target === null || !ownsView(currentIndex, currentSnapshot, currentView)) {
+    const resolved = resolvedTarget ?? readTarget(targetId);
+    if (resolved === null || !ownsView(currentIndex, currentSnapshot, currentView)) {
       return null;
     }
     const targetIndex = targetIndexFor(currentIndex);
+    // Row addresses belong to one installation. For an external controller
+    // resolve the ID in the same snapshot used for traversal and labels.
+    const target = currentIndex ? resolved : targetFor(targetIndex, targetId);
+    if (target === null) {
+      return null;
+    }
     if (currentSnapshot !== null && currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets = targetIndex.slots.size;
       const remainingBudget =
