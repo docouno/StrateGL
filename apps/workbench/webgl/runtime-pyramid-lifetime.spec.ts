@@ -1132,7 +1132,7 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     const lod = { maxInstances: 32_000 };
 
-    // 1. Terminal backend failure during loading pyramid (when install() flushes GL chunks)
+    // 1. Terminal backend failure while staging the first visible pages
     // aborts loadPart, rotates interaction, hides canvas, clears pyramid state without emitting 'error'.
     let resolveLoading!: (buffer: ArrayBuffer) => void;
     let loadingSignal: AbortSignal | null = null;
@@ -1175,10 +1175,13 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     loadingInteraction = engine.interaction;
     await ticks(2);
     const gl = host.querySelector('canvas')!.getContext('webgl2')!;
-    // Inject a real GL error before loadPart resolves so install()'s chunk batch fails the backend.
+    // The first upload is deferred until the initial frame has selected its pages.
     gl.enable(0);
     resolveLoading(Uint8Array.from(bytes).buffer);
-    await ticks(4);
+    for (let i = 0; i < 60 && !failedSeen; i++) {
+      await ticks(1);
+      step();
+    }
     engine.dispose();
 
     // 2. Terminal backend failure while pyramid is ready revokes it and rejects subsequent setScene(pyramid).
