@@ -8,7 +8,7 @@ import {
 } from '../src/layout.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { orderedPlanChunks } from '../src/runtime/plan-order.js';
-import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { createHighlights } from '../src/runtime/highlights.js';
@@ -48,21 +48,16 @@ it.each([false, true])(
     let reads = 0;
     const snapshot = {
       ...packed,
-      get fragments() {
-        if (++reads === 2) {
+      get chunks() {
+        if (++reads === 1) {
           Object.assign(packed.nodes[0]!, { id: 'B' });
           Object.assign(packed.nodes[1]!, { id: 'A' });
         }
-        return packed.fragments;
+        return packed.chunks;
       },
     };
     expect(() =>
-      prepareScene(
-        snapshot,
-        world,
-        'test',
-        readSceneStyle(undefined, adaptive ? { maxInstances: 1000 } : undefined),
-      ),
+      prepareScene(snapshot, world, 'test', adaptive ? { lod: { maxInstances: 1000 } } : {}),
     ).toThrow('Scene changed during preparation');
   },
 );
@@ -73,7 +68,7 @@ function prepare(scene: PlacedScene, lod = false) {
     snapshot,
     world,
     'test',
-    readSceneStyle(undefined, lod ? { maxInstances: 1_000_000 } : undefined),
+    lod ? { lod: { maxInstances: 1_000_000 } } : {},
   );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -1018,25 +1013,17 @@ it('rejects nongrid data only with a budget, before a page can be installed', ()
     })),
   ]) {
     expect(() =>
-      prepareScene(
-        snapshot,
-        world,
-        'test',
-        readSceneStyle(undefined, lod as { maxInstances: number }),
-      ),
+      prepareScene(snapshot, world, 'test', { lod: lod as { maxInstances: number } }),
     ).toThrow(/maxInstances/);
   }
   let reads = 0;
-  const binding = prepareScene(
-    snapshot,
-    world,
-    'test',
-    readSceneStyle(undefined, {
+  const binding = prepareScene(snapshot, world, 'test', {
+    lod: {
       get maxInstances() {
         return ++reads;
       },
-    }),
-  );
+    },
+  });
   expect(binding.lod?.budget).toBe(1);
   expect(reads).toBe(1);
 });

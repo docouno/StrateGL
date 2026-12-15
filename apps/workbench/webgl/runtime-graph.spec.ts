@@ -1861,8 +1861,8 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     await lab.ticks(2);
     engine2.dispose();
 
-    // 3. Reentrant interaction.select() strictly inside presentation.setScene -> commit,
-    //    legitimate patchAttribute inside onSelectionChange during setScene, and oscillating rollback without split-brain.
+    // 3. Reentrant selection during upload, attribute updates during publication
+    // and no second access to host geometry when synchronizing highlights.
     const baseScene = lab.layout.packScene(lab.layout.layoutGraph(input).scene);
     const input2 = {
       containers: [{ id: 'root', parentId: null }],
@@ -1876,8 +1876,6 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     };
     const nextSceneRaw = lab.layout.packScene(lab.layout.layoutGraph(input2).scene);
     const nextScene = { ...nextSceneRaw };
-    const realNextChunks = nextSceneRaw.chunks;
-    let installedNext = false;
     let reenteredSelect = false;
     let patchedInCallback = false;
     const engine3 = lab.mount({
@@ -1901,19 +1899,11 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     const gl3 = lab.gl;
     const origBuf3 = gl3.bufferData.bind(gl3);
     const restoreNextBuf = patchBufferData(gl3, (...args) => {
-      installedNext = true;
       origBuf3(...args);
-    });
-    Object.defineProperty(nextScene, 'chunks', {
-      enumerable: true,
-      get() {
-        // Fires strictly inside presentation.setScene -> commit (after next.install uploaded via gl.bufferData).
-        if (installedNext && !reenteredSelect) {
-          reenteredSelect = true;
-          engine3.interaction.select('root');
-        }
-        return realNextChunks;
-      },
+      if (!reenteredSelect) {
+        reenteredSelect = true;
+        engine3.interaction.select('root');
+      }
     });
     try {
       engine3.setScene(nextScene);
@@ -1927,41 +1917,21 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     engine3.interaction.select('only2');
     engine3.setScene(baseScene);
 
-    // Oscillating getter inside presentation.setScene must throw and cleanly roll back (no split-brain or borrowed leak).
+    // A second read during highlight upload would enqueue an unbounded
+    // sequence of selection updates. Bound this probe even on a regression.
     engine3.interaction.select('n0');
-    const oscRaw = lab.layout.packScene(lab.layout.layoutGraph(input2).scene);
-    const oscScene = { ...oscRaw };
-    const realOscChunks = oscRaw.chunks;
-    let oscInstalled = false;
-    let allowOsc = true;
-    let oscCount = 0;
-    const restoreOscBuf = patchBufferData(gl3, (...args) => {
-      oscInstalled = true;
-      origBuf3(...args);
-    });
-    Object.defineProperty(oscScene, 'chunks', {
-      enumerable: true,
-      get() {
-        if (oscInstalled && allowOsc) {
-          oscCount++;
-          engine3.interaction.select(oscCount % 2 === 1 ? 'n1' : 'n0');
+    let reads = 0;
+    const captured = {
+      ...nextSceneRaw,
+      get chunks() {
+        if (++reads > 1 && reads < 16) {
+          engine3.interaction.select(reads % 2 === 0 ? 'n1' : 'n0');
         }
-        return realOscChunks;
+        return nextSceneRaw.chunks;
       },
-    });
-    let oscError: string | null = null;
-    try {
-      engine3.setScene(oscScene);
-    } catch (error) {
-      oscError = error instanceof Error ? error.message : String(error);
-    } finally {
-      restoreOscBuf();
-    }
-    const afterRollbackTarget = engine3.interaction.getTarget('only2')?.id ?? null;
-    const afterRollbackN0 = engine3.interaction.getTarget('n0')?.id ?? null;
-    // Remounting the exact rolled-back oscScene snapshot confirms borrowed did not leak.
-    allowOsc = false;
-    engine3.setScene(oscScene);
+    };
+    engine3.setScene(captured);
+    const selectedOnce = [...engine3.interaction.selection];
     const remountedTarget = engine3.interaction.getTarget('only2')?.id ?? null;
     engine3.dispose();
 
@@ -2072,10 +2042,8 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       patchedInCallback,
       only2Target,
       selectedAfter,
-      oscError,
-      oscCount,
-      afterRollbackTarget,
-      afterRollbackN0,
+      reads,
+      selectedOnce,
       remountedTarget,
       termSwitchedPack,
       events4,
@@ -2097,10 +2065,8 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.patchedInCallback).toBe(true);
   expect(outcome.only2Target).toBe('only2');
   expect(outcome.selectedAfter).toEqual(['root']);
-  expect(outcome.oscError).toMatch(/Scene changed during preparation/);
-  expect(outcome.oscCount).toBeGreaterThanOrEqual(8);
-  expect(outcome.afterRollbackTarget).toBeNull();
-  expect(outcome.afterRollbackN0).toBeNull();
+  expect(outcome.reads).toBe(1);
+  expect(outcome.selectedOnce).toEqual(['n0']);
   expect(outcome.remountedTarget).toBe('only2');
   expect(outcome.termSwitchedPack).toBe(true);
   expect(outcome.events4).toContain('revoked');

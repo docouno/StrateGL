@@ -8,6 +8,7 @@ export const sceneLabels = {
   'labels-dense': 'Labels · Dense map',
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
+  'shared-corridors': 'Shared corridors',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Overview only',

@@ -32,17 +32,6 @@ export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
 
-/** Interpolate a clipped span from the nearer endpoint in chunk-local coordinates. */
-export function sectionCoordinate(start: number, end: number, t: number): number {
-  if (t === 0) {
-    return start;
-  }
-  if (t === 1) {
-    return end;
-  }
-  return t <= 0.5 ? start + t * (end - start) : end + (1 - t) * (start - end);
-}
-
 export interface VolumeBounds {
   minU: number;
   maxU: number;

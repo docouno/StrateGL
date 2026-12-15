@@ -6,7 +6,8 @@ import type {
   RenderView,
   VolumeBatch,
 } from '../render/backend.js';
-import { INSTANCE_STRIDE, SEGMENT_STRIDE, sectionCoordinate } from '../render/descriptors.js';
+import { INSTANCE_STRIDE, SEGMENT_STRIDE } from '../render/descriptors.js';
+import { pointAt } from '../segment.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import { createGrid } from './grid.js';
@@ -30,7 +31,7 @@ class Page {
 }
 
 function end(rows: Float64Array, i: number, t: number): number {
-  return sectionCoordinate(rows[i]!, rows[i + 3]!, t);
+  return pointAt(rows[i]!, rows[i + 3]!, t);
 }
 
 // Full decorations share immutable segment arrays. A highlight revision

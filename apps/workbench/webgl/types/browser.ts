@@ -6,6 +6,8 @@ import {
   mount,
   Prisms,
   type AccessibilityHandle,
+  type EdgeHighlight,
+  type FrameDetail,
   type GraphInstallation,
   type GraphOptions,
   type GraphSnapshot,
@@ -53,11 +55,17 @@ const engine = mount(document.createElement('div'), {
   scene,
   containerAccents: new Map([['root', '#123456']]),
   lod: { maxInstances: 48_000 },
+  routing: true,
   onFrame: (frame: number) => void frame,
 });
 const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
 engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
 engine.setLabels(labels);
+engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels, routing: true });
+engine.setEdgeHighlight('edge');
+engine.setEdgeHighlight(null);
+const highlightedEdgeId: string | null = engine.highlightedEdgeId;
+void highlightedEdgeId;
 const diagnostics: {
   readonly submittedInstances: number;
   readonly detailTransition: {
@@ -68,14 +76,22 @@ const diagnostics: {
   } | null;
   readonly requiredInstances: number | null;
   readonly deferredExpansions: number;
-  readonly detail: 'empty' | 'summary' | 'coarse' | 'full' | 'mixed';
+  readonly detail: FrameDetail;
+  readonly edgeHighlight: EdgeHighlight | null;
 } = engine.getStats();
 const transition = engine.getStats().detailTransition;
 if (transition) {
   // @ts-expect-error The published blend is immutable.
   transition.active = 'b';
 }
+const edge = engine.getStats().edgeHighlight;
+if (edge) {
+  // @ts-expect-error The published edge highlight status is immutable.
+  edge.status = 'hidden';
+}
 void diagnostics;
+// @ts-expect-error Routing expects a boolean opt-in; topology is carried by SceneSnapshot.
+engine.setScene(scene, { routing: {} });
 // @ts-expect-error A scene budget requires an instance limit.
 engine.setScene(scene, { lod: {} });
 // @ts-expect-error Thresholds are internal.
@@ -125,6 +141,10 @@ const live = mount(host, {
 });
 const nextToken: GraphInstallation = live.setGraph(graph, options);
 void nextToken;
+// @ts-expect-error Progressive graphs do not provide a complete routing layout.
+live.setGraph(graph, { ...options, routing: true });
+// @ts-expect-error The same restriction applies at mount.
+mount(host, { ...options, graph, routing: true });
 live.revokeGraph();
 // @ts-expect-error A numeric attempt cannot identify a mounted installation.
 live.interaction.sync({ installation: 1, selection: [] });

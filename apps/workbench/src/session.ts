@@ -30,6 +30,9 @@ export function openSession(
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
+  const routeList = () =>
+    prepared?.kind === 'placed' && prepared.options.routing ? prepared.snapshot.edges : null;
+  let failedEdges: ReturnType<typeof routeList> = null;
   let graphStage: GraphState['stage'] | null = null;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
@@ -85,6 +88,7 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         if (state === 'failed') {
+          failedEdges = routeList();
           prepared = null;
           onMapState?.(null);
           // A benchmark replaces the graph with an explicit scene. Only a
@@ -135,12 +139,19 @@ export function openSession(
   }
   resetView(initial);
   let applied = initial;
+  let sceneFrameId = engine.getStats().frameId;
   return {
     engine,
     canvas,
     surface,
     get specimenSource(): SpecimenSource | null {
       return prepared?.specimenSource ?? null;
+    },
+    get routeEdges() {
+      return failedEdges ?? routeList();
+    },
+    get sceneFrameId() {
+      return sceneFrameId;
     },
     get isGraph(): boolean {
       return prepared?.kind === 'graph';
@@ -195,6 +206,7 @@ export function openSession(
           if (wasPrecomputed) {
             hud.clearFrame();
           }
+          sceneFrameId = engine.getStats().frameId;
           observeScene(settings.scene, prepared);
         }
       } else if (

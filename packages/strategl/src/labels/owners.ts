@@ -148,8 +148,6 @@ export interface LabelInput {
   readonly corridors: ReadonlyMap<string, number>;
 }
 
-/** Read the corridor table before indexing the snapshot. Resolving the
- * table can change the candidate. Its ID entries must be data fields. */
 export function readLabelInput(
   labels: readonly MapLabel[],
   snapshot: SceneSnapshot,
@@ -166,22 +164,6 @@ export function readLabelInput(
     }
   }
   return { labels, corridors };
-}
-
-export function assertCorridorIds(
-  scene: ExplicitSceneBinding,
-  input: LabelInput | undefined,
-): void {
-  if (!input?.corridors.size) {
-    return;
-  }
-  const ids = scene.tables.corridorIds;
-  const { corridors } = input;
-  const error = 'Scene changed during preparation';
-  check(ids.length === corridors.size, error);
-  for (let i = 0; i < ids.length; i++) {
-    check(corridors.get(snapshotField(ids, i)) === i, error);
-  }
 }
 
 function pageAt(pages: Map<number, Page>, index: number): Page {
@@ -255,6 +237,10 @@ export function bindOwners(
       } else {
         const path = corridors.get(id);
         check(path !== undefined, 'Unknown corridor label owner');
+        check(
+          snapshotField(scene.sourceTables.corridorIds, path) === id,
+          'Scene changed during preparation',
+        );
         owner = { ...base, ...longestRun(snapshot.corridorSpans, path) };
       }
       if (!overview) {

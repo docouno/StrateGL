@@ -9,7 +9,7 @@ import { layoutGraph, openSnapshot, packScene, type SceneSnapshot } from '../src
 import type { RenderOverlay } from '../src/render/backend.js';
 import { createHighlights, type GroundContour } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
-import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import * as silhouette from '../src/runtime/silhouette.js';
 import type { CameraView } from '../src/viewport/camera.js';
 import { compileWorldPack, createViewportCamera, Prisms, type ViewMode } from '../src/index.js';
@@ -654,12 +654,9 @@ function focusAtEdge() {
   highlights.sync(controller.getHighlights());
   const { maxU, maxV } = controller.getTarget('a')!.bounds;
   const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
-  const scene = prepareScene(
-    snapshot,
-    compileWorldPack(Prisms),
-    'scene/',
-    readSceneStyle(undefined, { maxInstances: 1150 }),
-  );
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'scene/', {
+    lod: { maxInstances: 1150 },
+  });
   // Isolate highlight costs while exercising real visibility and focus projection.
   const rows = (id: string) => (overlays.get(id)?.polylines[0]!.segments.length ?? 0) / 15;
   const frame = createLodFrame(

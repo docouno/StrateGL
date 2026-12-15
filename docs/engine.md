@@ -98,7 +98,7 @@ Projection, light and dark themes work without another read. To switch to a diff
 
 ## Local snapshots
 
-The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. Each mount borrows its snapshot exclusively until replacement or disposal. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and use `patchAttribute` as its sole writer. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
+The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and make edits only through `engine.patchAttribute`. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
 `setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
 
@@ -125,6 +125,8 @@ engine.setLabels([]); // Hide all text.
 
 The host supplies the exact text and a finite numeric priority. Each pair of `kind` and `id` must identify a single existing `container`, `corridor`, `landmark` or `node`. Different owners can share text. A corridor can share its ID with a node. The engine copies the input and rejects a sparse list, duplicate owner, invalid reference or malformed entry synchronously, leaving the current set in place. Empty and whitespace-only strings are invalid. Keep leading, internal and trailing spaces where needed. A string containing anything outside printable ASCII (U+0020 through U+007E) is skipped in full. See the [font coverage and cost](map-font.md).
 
+The `corridor` kind addresses an authored path in `snapshot.corridorIds`. A [highlighted edge](#highlight-one-edge) creates temporary overlay sections and has no corridor label ID. With routing enabled, you can label nodes, landmarks and containers. Calling `setLabels` keeps the edge request. In adaptive scenes the active view reserves the route before admitting labels.
+
 A corridor uses the midpoint of its longest straight run. Consecutive segments in the same direction count as one, including across the closing point of a loop. Equal lengths use the lexicographically first ordered pair of world endpoints. Text follows the ground plane if the entire word fits and stays clear of volumes and overlaid strokes. Otherwise a plaque points to the same midpoint. A container points to the center of its primary rectangle and an object to the center of its footprint at the current top height. Plan ignores height. The engine tries a plaque above or below the anchor and hides the entire label when neither fits.
 
 Higher priorities go first. Ties use container, corridor, landmark, node order, then ascending ID in JavaScript code unit order. Titles use 18 CSS px and names use 16. The protected bounds include glyph overhang, spaces, the plaque and the whole pointer. The engine leaves 2 CSS px of clearance and requires 2 more for a new position. It remembers the previous side after a successful frame. Labels stay outside preview windows. Zoom and motion can change placement. Changing DPR alone keeps the same CSS decisions.
@@ -132,6 +134,36 @@ Higher priorities go first. Ties use container, corridor, landmark, node order, 
 To keep the underlying map recognizable even without collisions, placement stops when the next eligible label would take the combined padded rectangles above 6% of the viewport. A newly appearing label needs 2% headroom within that allowance. If a retained position exceeds the allowance, the engine checks the same name once with the entry thresholds before deciding where to stop. This keeps the result stable on redraw. The first fitting label can exceed the area allowance. The [adaptive instance limit](spatial-summaries.md#budget-and-recovery) always applies.
 
 Map labels have no interaction targets. Picking through a plaque, changing names or clearing them preserves the geometry and keyboard order. Provide full accessible names independently through `accessibility.describeTarget`. Pack changes and attribute patches retain names and update their placement against the new geometry.
+
+## Highlight one edge
+
+Pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
+
+```js
+import { mount } from 'strategl';
+import { layoutGraph, packScene } from 'strategl/layout';
+
+const layout = layoutGraph(graph);
+const engine = mount(host, {
+  scene: packScene(layout),
+  routing: true,
+  lod: { maxInstances: 32_000 },
+});
+engine.setEdgeHighlight('cross');
+```
+
+Use a known edge ID from the installed graph. Requesting the same ID again does nothing. Pass `null` to clear the request. Setting an unknown ID or requesting an edge without routing throws synchronously and preserves any previous request. Read `engine.highlightedEdgeId` for the active request (`string | null`) synchronously. It updates immediately on `setEdgeHighlight`, clears on scene replacement and `dispose`, and survives context loss. Route lookup is synchronous. The next drawable frame uploads only the last request, so intermediate selections allocate no GPU buffers. A successful `setScene` clears the request even for the same snapshot; supply `routing: true` again for the new installation. Enabling `routing: true` on a snapshot without physical leaves or with static corridors or routes throws before replacement. Scalar attribute edits, camera changes, themes and `setWorldPack` preserve the request.
+
+Read `engine.getStats().edgeHighlight` after a successful frame. It is `null` before the first frame and for a frame with no request. Otherwise it reports `{ edgeId, status }` for that frame.
+
+| Status | Meaning |
+| --- | --- |
+| `blocked` | No valid route. Any previous line has been removed. |
+| `hidden` | An endpoint is offscreen, unavailable or still summarized in the active view. |
+| `budget` | Both ends are revealed but the whole line cannot fit after mandatory content. |
+| `shown` | The active view admits every section. Normal viewport clipping still applies. |
+
+Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 
 ## Camera and interaction
 

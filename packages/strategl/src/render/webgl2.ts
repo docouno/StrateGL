@@ -73,6 +73,11 @@ export interface WebGL2BackendOptions {
   readonly onStateChange?: (state: RenderBackendState) => void;
 }
 
+interface OwnedBackendOptions extends WebGL2BackendOptions {
+  /** Drop obsolete registrations before replaying the scene into a fresh context. */
+  readonly beforeSceneUpload?: () => void;
+}
+
 export function createWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions = {},
@@ -95,7 +100,7 @@ export function createExperimentalLodBackend(
 
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
-  options: WebGL2BackendOptions,
+  options: OwnedBackendOptions,
 ): OwnedWebGL2Backend {
   const { backend, batchSceneChunks, installSceneChunk, visitPages } = createBackend(
     canvas,
@@ -134,7 +139,7 @@ function rendererName(gl: WebGL2RenderingContext): string | null {
 
 function createBackend(
   canvas: Canvas,
-  options: WebGL2BackendOptions,
+  options: OwnedBackendOptions,
   ownsContext: boolean,
   experimentalLod = false,
 ) {
@@ -292,6 +297,7 @@ function createBackend(
           const depth = context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number;
           maxWidth = Math.min(viewport[0]!, texture, depth);
           maxHeight = Math.min(viewport[1]!, texture, depth);
+          options.beforeSceneUpload?.();
         }
         generation.setAtlas(atlas);
         for (const [id, template] of templates) {

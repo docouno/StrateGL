@@ -1,3 +1,4 @@
+import { pointAt } from '../segment.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
 import { LABEL_STRIDE, type LabelBatches } from './label-batch.js';
 import { FONT_HEIGHT, FONT_WIDTH, fontPixels } from '../labels/font.js';
@@ -23,7 +24,6 @@ import {
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
   instancePatchLength,
-  sectionCoordinate,
   type AtlasData,
   type ChunkData,
   type TemplateData,
@@ -674,8 +674,8 @@ export class WebGLRenderer {
             data,
             j + cutOffset,
             axis,
-            sectionCoordinate(start, end, t0),
-            sectionCoordinate(start, end, t1),
+            pointAt(start, end, t0),
+            pointAt(start, end, t1),
           );
         }
       }

@@ -25,7 +25,7 @@ import * as ground from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import * as lines from '../src/runtime/lines.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
-import { prepareScene, readSceneStyle, type SceneBinding } from '../src/runtime/scene.js';
+import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import * as surface from '../src/runtime/surface-size.js';
 import * as transport from '../src/transport.js';
@@ -1172,7 +1172,7 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
   expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
 
   const snapshot = structuredClone(delivery.snapshot);
-  const placed = prepareScene(snapshot, compiled, 'placed', readSceneStyle(undefined, lod));
+  const placed = prepareScene(snapshot, compiled, 'placed', { lod });
   placed.install(backend);
   const neighbors = ['flat', 'empty', 'empty', ...tall];
   expect(slots(placed)).toEqual(['box', 'empty', 'empty', ...neighbors]);

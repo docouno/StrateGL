@@ -1,3 +1,4 @@
+import { check, isPlainObject } from '../guards.js';
 import { drain } from './steps.js';
 import { checkChunkCount } from './chunk-count.js';
 import {
@@ -18,8 +19,17 @@ import {
   type AxisRange,
 } from './grid.js';
 import type { LayoutPlanCore } from './layout-graph.js';
-import type { EdgeEnd, PlacedScene, Point, Port, SpatialFragment } from './model.js';
-import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
+import type {
+  EdgeEnd,
+  GraphLayout,
+  LayoutLeaf,
+  PlacedScene,
+  Point,
+  Port,
+  SpatialFragment,
+} from './model.js';
+import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
+import { buildRouteEnds, captureLeaves, readPortalLinks } from './route-index.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import { stableSort } from './summary-sort.js';
 import {
@@ -366,15 +376,47 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
+function isEmptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0;
+}
+
 export function packScene(
-  scene: PlacedScene,
-  { geometryRevision = 0 }: PackOptions = {},
+  input: PlacedScene | GraphLayout,
+  options: PackOptions = {},
 ): SceneSnapshot {
-  if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
-    throw new Error('Invalid geometryRevision');
+  const rawOptions: unknown = options;
+  check(isPlainObject(rawOptions), 'Invalid pack options');
+  const { geometryRevision = 0 } = options;
+  check(
+    typeof geometryRevision === 'number' &&
+      Number.isSafeInteger(geometryRevision) &&
+      geometryRevision >= 0,
+    'Invalid geometryRevision',
+  );
+  check(isPlainObject(input), 'Expected a placed scene or graph layout');
+  const hasScene = 'scene' in input;
+  const hasLeaves = 'leaves' in input;
+  check(
+    hasScene === hasLeaves && hasScene === 'portalLinks' in input,
+    'Expected a placed scene or graph layout',
+  );
+  const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);
+  const rawLeaves = hasScene ? (input as GraphLayout).leaves : undefined;
+  check(isPlainObject(scene), 'Expected a placed scene');
+  const rawCorridors = scene.corridors;
+  const rawRoutes = scene.routes;
+  let leaves: readonly LayoutLeaf[] = [];
+  if (hasScene) {
+    leaves = captureLeaves(rawLeaves);
+    check(leaves.length > 0, 'Expected a layout with routing leaves');
+    check(
+      isEmptyArray(rawRoutes) && isEmptyArray(rawCorridors),
+      'Expected a layout without static paths',
+    );
   }
-  const { u: gridU, v: gridV } = scene.origin;
-  const origin = { u: gridU, v: gridV };
+  const rawOrigin = scene.origin;
+  check(isPlainObject(rawOrigin), 'Invalid scene origin');
+  const origin = { u: rawOrigin.u, v: rawOrigin.v };
   checkOrigin(origin);
   const index = indexScene(scene);
   const { drafts, chunkAt } = createDrafts<ObjectRow>(origin);
@@ -389,41 +431,56 @@ export function packScene(
     }
     const port = index.ports.get(entityId)?.get(portId);
     const base = index.placements.get(entityId) ?? fragments[index.primary.get(entityId)!]!;
-    if (!port || u !== base.u + port.u || v !== base.v + port.v) {
-      throw new Error(`Route ${id} misses port ${entityId}/${portId}`);
+    if (
+      !port ||
+      !Number.isFinite(base.u) ||
+      !Number.isFinite(base.v) ||
+      !Number.isFinite(port.u) ||
+      !Number.isFinite(port.v) ||
+      u !== base.u + port.u ||
+      v !== base.v + port.v
+    ) {
+      throw new RangeError(`Route ${id} misses port ${entityId}/${portId}`);
     }
   }
   const paths: { kind: 'corridors' | 'edges'; pathIndex: number; segments: PathSegment[] }[] = [];
   const corridorIds = new Set<string>();
   const corridorPaths: PathSegment[][] = [];
   const edgePaths = new Array<readonly PathSegment[]>(edges.length);
-  forEachRow(scene.corridors, 'corridors', ({ id, points }, pathIndex) => {
-    checkId(id, 'corridor.id');
-    if (corridorIds.has(id)) {
-      throw new Error(`Duplicate corridor: ${id}`);
-    }
-    corridorIds.add(id);
-    const segments = preparePath(points, origin, id);
-    corridorPaths.push(segments);
-    paths.push({ kind: 'corridors', pathIndex, segments });
-  });
-  forEachRow(scene.routes, 'routes', ({ edgeId, points }) => {
-    const pathIndex = index.edgeIndices.get(edgeId);
-    if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
-      throw new Error(`Invalid route: ${edgeId}`);
-    }
-    const edge = edges[pathIndex]!;
-    const segments = preparePath(points, origin, edgeId);
-    const first = segments[0]!;
-    const last = segments[segments.length - 1]!;
-    checkRouteEnd(edgeId, edge.source, first.startU, first.startV);
-    checkRouteEnd(edgeId, edge.target, last.endU, last.endV);
-    edgePaths[pathIndex] = segments;
-    paths.push({ kind: 'edges', pathIndex, segments });
-  });
+  if (!hasScene) {
+    forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
+      checkId(id, 'corridor.id');
+      if (corridorIds.has(id)) {
+        throw new RangeError(`Duplicate corridor: ${id}`);
+      }
+      corridorIds.add(id);
+      const segments = preparePath(points, origin, id);
+      corridorPaths.push(segments);
+      paths.push({ kind: 'corridors', pathIndex, segments });
+    });
+    forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
+      checkId(edgeId, 'route.edgeId');
+      const pathIndex = index.edgeIndices.get(edgeId);
+      if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
+        throw new RangeError(`Invalid route: ${edgeId}`);
+      }
+      const edge = edges[pathIndex]!;
+      const segments = preparePath(points, origin, edgeId);
+      const first = segments[0]!;
+      const last = segments[segments.length - 1]!;
+      checkRouteEnd(edgeId, edge.source, first.startU, first.startV);
+      checkRouteEnd(edgeId, edge.target, last.endU, last.endV);
+      edgePaths[pathIndex] = segments;
+      paths.push({ kind: 'edges', pathIndex, segments });
+    });
+  }
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  const totalObjects = index.nodes.length + index.landmarks.length;
+  const layoutSpans: Float64Array | undefined = hasScene
+    ? new Float64Array(totalObjects * 2)
+    : undefined;
   const bounds = emptyBounds();
   const size = { spanU: 1, spanV: 1 };
   for (let row = 0; row < index.sources.length; row++) {
@@ -439,10 +496,14 @@ export function packScene(
     } = index.placements.get(id)!;
     const source = index.sources[row]!;
     if (source.id !== id) {
-      throw new Error(`Changed source identity for ${id}`);
+      throw new RangeError(`Changed source identity for ${id}`);
     }
     readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;
+    if (layoutSpans) {
+      layoutSpans[row * 2] = spanU;
+      layoutSpans[row * 2 + 1] = spanV;
+    }
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, worldZ, height);
@@ -475,6 +536,59 @@ export function packScene(
     chunk[kind].push(object);
   }
 
+  if (layoutSpans) {
+    const spans = layoutSpans;
+    for (let i = 0; i < edges.length; i++) {
+      check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
+    }
+    buildRouteEnds(
+      {
+        origin,
+        parentFirst: index.parentFirst,
+        links: readPortalLinks((input as GraphLayout).portalLinks),
+        parents: index.parents,
+        getPrimary(id) {
+          const primaryIndex = index.primary.get(id);
+          return primaryIndex === undefined ? undefined : fragments[primaryIndex];
+        },
+        leaves,
+        visitObjects(visit) {
+          const nodeCount = index.nodes.length;
+          for (let i = 0; i < nodeCount; i++) {
+            const obj = index.nodes[i]!;
+            const p = index.placements.get(obj.id)!;
+            visit(
+              obj.id,
+              obj.containerId,
+              p.u,
+              p.v,
+              spans[i * 2]!,
+              spans[i * 2 + 1]!,
+              p.baseZ,
+              undefined,
+            );
+          }
+          for (let i = 0; i < index.landmarks.length; i++) {
+            const obj = index.landmarks[i]!;
+            const p = index.placements.get(obj.id)!;
+            const row = nodeCount + i;
+            visit(
+              obj.id,
+              obj.containerId,
+              p.u,
+              p.v,
+              spans[row * 2]!,
+              spans[row * 2 + 1]!,
+              p.baseZ,
+              undefined,
+            );
+          }
+        },
+      },
+      false,
+    );
+  }
+
   drain(
     checkChunkCount((add) => {
       for (const c of drafts) {
@@ -503,27 +617,15 @@ export function packScene(
     kind: 'edges' | 'corridors',
   ): void {
     let spanIndex = (kind === 'corridors' ? corridorSpans : edgeSpans).offsets[pathIndex]!;
-    const slice = { lo: 0, hi: 0 };
-    for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
-      const sourceStart = reverse ? range.max : range.min;
-      const sourceEnd = reverse ? range.min : range.max;
-      const { first, last } = range;
-      const step = reverse ? -1 : 1;
-      for (let cell = reverse ? last : first; cell >= first && cell <= last; cell += step) {
-        readSlice(range, cell, slice);
-        const chunk = horizontal ? chunkAt(cell, fixedCell) : chunkAt(fixedCell, cell);
-        const start = reverse ? slice.hi : slice.lo;
-        const end = reverse ? slice.lo : slice.hi;
-        const t0 = pathParameter(sourceStart, sourceEnd, start);
-        const t1 = pathParameter(sourceStart, sourceEnd, end);
-        if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
-          throw new RangeError('Collapsed path section parameter');
-        }
+    for (const segment of segments) {
+      const { horizontal, fixed } = segment;
+      forEachSection(segment, (cellU, cellV, start, end, t0, t1) => {
+        const chunk = chunkAt(cellU, cellV);
         const sections: SectionRow[] = (chunk[kind] ??= []);
         sections.push({ pathIndex, spanIndex, t0, t1 });
         include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
         include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);
-      }
+      });
       spanIndex++;
     }
   }
@@ -550,6 +652,7 @@ export function packScene(
     origin,
     chunks,
     fragments,
+    leaves,
     nodes: index.nodes,
     landmarks: index.landmarks,
     edges,
@@ -701,6 +804,7 @@ export function* packGraphColumns(
     snapshot: {
       schemaVersion: SNAPSHOT_VERSION,
       geometryRevision: 0,
+      leaves: [],
       origin,
       chunks,
       fragments,

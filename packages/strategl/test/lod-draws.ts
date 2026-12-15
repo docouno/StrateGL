@@ -9,7 +9,6 @@ import { createLodFrame } from '../src/runtime/lod-pages.js';
 import type { RegionView } from '../src/runtime/region-view.js';
 import {
   prepareScene,
-  readSceneStyle,
   type ExplicitSceneBinding,
   type PyramidBinding,
 } from '../src/runtime/scene.js';
@@ -57,12 +56,7 @@ export class DrawnSupport {
 
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(
-    snapshot,
-    world,
-    'flat',
-    readSceneStyle(undefined, { maxInstances: 32_000 }),
-  );
+  const binding = prepareScene(snapshot, world, 'flat', { lod: { maxInstances: 32_000 } });
   return drawPrepared(binding);
 }
 

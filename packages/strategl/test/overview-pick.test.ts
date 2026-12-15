@@ -13,7 +13,7 @@ import { packScene } from '../src/layout/pack.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
 import { createRegionView } from '../src/runtime/region-view.js';
-import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -155,21 +155,36 @@ it('pauses inside a single wide region during both overview build and validation
   expect(reads).toBe(cells.length);
 });
 
-it('resolves promoted metadata from the same resident row as detail hits', () => {
-  const { overview, a, hit } = setup();
-  // Metadata observed during summary construction can be transient.
-  Object.assign(overview.model.regions[a]!.peak!, {
-    fragmentId: 'temporary',
-    containerId: 'temporary',
-    landmarkKind: 'temporary',
+it('captures one fragment and landmark kind for promoted hits and interaction targets', () => {
+  const {
+    scene: { snapshot, world },
+    camera,
+    at,
+    level,
+  } = setup();
+  const tower = snapshot.landmarks[0]!;
+  const ports = tower.ports;
+  let reads = 0;
+  Object.defineProperty(tower, 'ports', {
+    get() {
+      if (++reads > 1) {
+        Object.assign(tower, { kind: 'temporary' });
+      }
+      return ports;
+    },
   });
-  expect(hit(16, 3.25)).toMatchObject({
+  const scene = prepareScene(snapshot, world, 'captured', { lod: { maxInstances: 1000 } });
+  const index = buildTargetIndex(scene.snapshot, scene.targets);
+  const view = createRegionView(index, scene.overview!).prepare(camera, selection(level));
+  const { xCss, yCss } = at(16, 3.25);
+  expect(pickScene(scene, camera, xCss, yCss, 'full', undefined, view)).toMatchObject({
     kind: 'landmark',
     id: 'tower',
     containerId: 'child',
     fragmentId: 'p:child',
     landmarkKind: 'marker',
   });
+  expect(reads).toBe(1);
 });
 
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
@@ -378,14 +393,9 @@ it('breaks exact ties by the submission order of each view, including promoted r
     corridors: [],
     routes: [],
   });
-  const scene = prepareScene(
-    snapshot,
-    compileWorldPack(Prisms),
-    'ties',
-    readSceneStyle(undefined, {
-      maxInstances: 100,
-    }),
-  );
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'ties', {
+    lod: { maxInstances: 100 },
+  });
   const overview = scene.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({ widthCss: 600, heightCss: 400, centerU: 8, centerV: 1.5 });
@@ -426,14 +436,9 @@ it('uses independent shells, assemblies and summary supports within one logical 
     edges: [],
   });
   const snapshot = packScene({ ...scene, origin: { u: 8, v: 8 } });
-  const binding = prepareScene(
-    snapshot,
-    compileWorldPack(Prisms),
-    'parts',
-    readSceneStyle(undefined, {
-      maxInstances: 5000,
-    }),
-  );
+  const binding = prepareScene(snapshot, compileWorldPack(Prisms), 'parts', {
+    lod: { maxInstances: 5000 },
+  });
   const overview = binding.overview!;
   const { regions } = overview.model;
   const level = new Uint8Array(regions.length).fill(OPEN);
@@ -502,12 +507,7 @@ it('retains the pressed peak through a patch replacing it at multiple depths', (
   const { scene } = layoutGraph(summaryGraph());
   const snapshot = packScene(scene);
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(
-    snapshot,
-    world,
-    'press',
-    readSceneStyle(undefined, { maxInstances: 1000 }),
-  );
+  const binding = prepareScene(snapshot, world, 'press', { lod: { maxInstances: 1000 } });
   const overview = binding.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({

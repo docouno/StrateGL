@@ -1853,7 +1853,9 @@ describe('spatial index', () => {
 
       const crossChunkSnap = packScene(sampleScene());
       expect(crossChunkSnap.chunks.length).toBeGreaterThanOrEqual(2);
-      const firstChunk = crossChunkSnap.chunks[0]!;
+      // Isolate the first origin so detaching it leaves the second chunk valid until the barrier.
+      const first = crossChunkSnap.chunks[0]!;
+      const firstChunk = { ...first, origin: first.origin.slice() };
       const secondChunk = crossChunkSnap.chunks[1]!;
       const evilCrossChunk: SceneSnapshot = {
         ...crossChunkSnap,

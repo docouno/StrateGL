@@ -67,6 +67,7 @@ it('defaults invalid and repeated fields independently and keeps the explicit em
 });
 
 it.each([
+  'shared-corridors',
   'precomputed',
   'spatial-summaries',
   'lod-regions',

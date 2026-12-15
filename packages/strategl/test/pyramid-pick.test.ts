@@ -12,7 +12,7 @@ import {
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { createRegionView } from '../src/runtime/region-view.js';
-import { preparePyramidScene, prepareScene, readSceneStyle } from '../src/runtime/scene.js';
+import { preparePyramidScene, prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -73,12 +73,7 @@ it.each(['plan', 'isometric'] as const)(
     camera.fitBounds(part.summary.bounds, { durationMs: 0 });
     const mounted = presented(part, camera, true);
     const closed = presented(part, camera, false);
-    const local = prepareScene(
-      packScene(layoutGraph(graph).scene),
-      world,
-      'local',
-      readSceneStyle(undefined, lod),
-    );
+    const local = prepareScene(packScene(layoutGraph(graph).scene), world, 'local', { lod });
     const localOverview = local.overview!;
     const active = [0, ...localOverview.model.regions[0]!.children];
     const level = new Uint8Array(localOverview.model.regions.length);

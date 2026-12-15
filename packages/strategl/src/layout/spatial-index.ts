@@ -13,9 +13,8 @@ import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
 import {
-  validateSnapshot,
-  type ValidatedSnapshotStructure,
-  type ValidatedStorage,
+  validateSceneSnapshot,
+  type SpatialStructure,
   type ValidatedTargetData,
 } from './validate-snapshot.js';
 
@@ -475,20 +474,7 @@ function* writeObjectLeaves(
 }
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
-  return indexSnapshot(snapshot, false).index;
-}
-
-export function indexSnapshot(
-  snapshot: SceneSnapshot,
-  collectTargets = false,
-): {
-  index: SpatialIndex;
-  targets: ValidatedTargetData | null;
-  storage: ValidatedStorage;
-} {
-  const { structure, targets, storage } = validateSnapshot(snapshot, collectTargets);
-  const index = drain(buildSpatialIndexFromStructure(structure));
-  return { index, targets, storage };
+  return drain(buildSpatialIndexFromStructure(validateSceneSnapshot(snapshot)));
 }
 
 /** Build SpatialIndex directly from a freshly packed progressive snapshot without re-validating it. */
@@ -560,8 +546,8 @@ export function* buildSpatialIndexFromPacked(
   });
 }
 
-function* buildSpatialIndexFromStructure(
-  structure: ValidatedSnapshotStructure,
+export function* buildSpatialIndexFromStructure(
+  structure: SpatialStructure,
 ): Generator<void, SpatialIndex> {
   const {
     geometryRevision,

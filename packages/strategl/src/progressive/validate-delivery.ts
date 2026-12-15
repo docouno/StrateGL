@@ -16,11 +16,11 @@ import {
   readObjectColumns,
   type ObjectColumns,
 } from '../layout/columns.js';
-import { boundary, groundAxisRange } from '../layout/grid.js';
+import { boundary, CHUNK_SIZE, groundAxisRange } from '../layout/grid.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { f64AddUp } from '../layout/round-bounds.js';
-import { SNAPSHOT_VERSION, type SceneSnapshot } from '../layout/snapshot.js';
+import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from '../layout/snapshot.js';
 import { decodeSpatialIndex, validateSpatialIndexSteps } from '../layout/spatial-index.js';
 import type { SummaryCell } from '../layout/summary.js';
 import { FAR_GRID_SIDE, NEAR_GRID_STEP, RUN_STRIDE } from '../layout/summary-grid.js';
@@ -35,6 +35,7 @@ import {
   hasValidOrigin,
   readValidBounds,
   type MutableBounds,
+  captureTableBuffers,
   type ValidatedTargetData,
 } from '../layout/validate-snapshot.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
@@ -88,7 +89,6 @@ interface CheckedCellRuns extends RunBounds {
 }
 
 const UNSET = 0xffff_ffff;
-const CHUNK_SIZE = 16;
 const MAX_NEAR_OVERHANG = 0x8000_0000;
 
 function validateCellHeader(
@@ -393,8 +393,11 @@ export function* buildTargetDataFromSnapshot(
   const chunkNodeCounts = new Uint32Array(chunkCount);
   const chunkLandmarkCounts = new Uint32Array(chunkCount);
   const chunkOriginBuffers = new Array<ArrayBuffer>(chunkCount);
-  const chunkNodeBuffers = new Array<ArrayBuffer | null>(chunkCount);
-  const chunkLandmarkBuffers = new Array<ArrayBuffer | null>(chunkCount);
+  const chunkNodeBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] = [];
+  const chunkLandmarkBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] = [];
+  const chunkNodes: (Chunk['nodes'] | null)[] = [];
+  const chunkLandmarks: (Chunk['landmarks'] | null)[] = [];
+  const chunkOrigins: Chunk['origin'][] = [];
   const fragmentEntityCounts = new Uint32Array(containerCount);
   const fragmentMinChunk = new Uint32Array(containerCount);
   const fragmentMaxChunk = new Uint32Array(containerCount);
@@ -628,16 +631,19 @@ export function* buildTargetDataFromSnapshot(
       lc = typedArrayLength(landmarksOut!.entityIndex);
       nodeCols = nodesOut!;
       landmarkCols = landmarksOut!;
-      chunkNodeBuffers[ci] = nc > 0 ? nb : null;
-      chunkLandmarkBuffers[ci] = lc > 0 ? lb : null;
+      chunkNodeBuffers[ci] = captureTableBuffers(nb, nodesOut!);
+      chunkLandmarkBuffers[ci] = captureTableBuffers(lb, landmarksOut!);
     } else {
       nodeCols = chunk.nodes;
       landmarkCols = chunk.landmarks;
       nc = typedArrayLength(nodeCols.entityIndex);
       lc = typedArrayLength(landmarkCols.entityIndex);
-      chunkNodeBuffers[ci] = nc > 0 ? typedArrayBuffer(nodeCols.entityIndex) : null;
-      chunkLandmarkBuffers[ci] = lc > 0 ? typedArrayBuffer(landmarkCols.entityIndex) : null;
+      chunkNodeBuffers[ci] = typedArrayBuffer(nodeCols.entityIndex);
+      chunkLandmarkBuffers[ci] = typedArrayBuffer(landmarkCols.entityIndex);
     }
+    chunkOrigins.push(chunk.origin);
+    chunkNodes.push(nc ? chunk.nodes : null);
+    chunkLandmarks.push(lc ? chunk.landmarks : null);
     chunkNodeCounts[ci] = nc;
     chunkLandmarkCounts[ci] = lc;
 
@@ -697,6 +703,10 @@ export function* buildTargetDataFromSnapshot(
     entityRows,
     chunkNodeCounts,
     chunkLandmarkCounts,
+    chunkOrigins,
+    chunkNodes,
+    chunkLandmarks,
+    checkedBuffers: [],
     chunkOriginBuffers,
     chunkNodeBuffers,
     chunkLandmarkBuffers,
@@ -954,6 +964,7 @@ export function* verifyWorkerDelivery(
       snapshot.geometryRevision === 0 &&
       snapshot.origin.u === origin.u &&
       snapshot.origin.v === origin.v &&
+      snapshot.leaves.length === 0 &&
       snapshot.corridorIds.length === 0 &&
       snapshot.containers.length === input.containers.length &&
       snapshot.fragments.length === input.containers.length &&

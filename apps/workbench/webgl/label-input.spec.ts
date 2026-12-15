@@ -201,7 +201,7 @@ test('rejects stale reads when label getters replace the scene or text, or dispo
   });
 });
 
-test('checks for reentrant changes through the last snapshot read', async ({ page }) => {
+test('checks for reentrant changes through the last label field', async ({ page }) => {
   await runtimePage(page, { manual: true });
   const result = await page.evaluate(() => {
     const { layout, mount, scene } = window.runtimeLab;
@@ -220,16 +220,16 @@ test('checks for reentrant changes through the last snapshot read', async ({ pag
       ],
     });
     const second = layout.packScene(scene(0, 2, 1));
-    let nested: (() => void) | undefined;
-    const first = {
-      ...packed,
-      get corridorIds() {
-        const change = nested;
-        nested = undefined;
-        change?.();
-        return packed.corridorIds;
-      },
-    };
+    const first = packed;
+    function lastRead(change: () => void) {
+      return {
+        ...street,
+        get priority() {
+          change();
+          return street.priority;
+        },
+      };
+    }
     const engine = mount({ scene: first });
     function attempt(change: () => void) {
       try {
@@ -248,15 +248,14 @@ test('checks for reentrant changes through the last snapshot read', async ({ pag
         },
       }),
     );
-    nested = () => engine.setScene(second);
-    const replaced = attempt(() => engine.setLabels([street]));
+    const replaced = attempt(() => engine.setLabels([lastRead(() => engine.setScene(second))]));
     const minU = engine.interaction.getTarget(node.id)!.bounds.minU;
-    nested = () => engine.setLabels([node]);
-    const renamed = attempt(() => engine.setScene(first, { labels: [street] }));
+    const renamed = attempt(() =>
+      engine.setScene(first, { labels: [lastRead(() => engine.setLabels([node]))] }),
+    );
     const retained = engine.interaction.getTarget(node.id)!.bounds.minU;
     engine.setScene(first);
-    nested = () => engine.dispose();
-    const disposed = attempt(() => engine.setLabels([street]));
+    const disposed = attempt(() => engine.setLabels([lastRead(() => engine.dispose())]));
     return { cleared, replaced, minU, renamed, retained, disposed, state: engine.getStats().state };
   });
   expect(result).toEqual({
@@ -268,6 +267,46 @@ test('checks for reentrant changes through the last snapshot read', async ({ pag
     disposed: true,
     state: 'disposed',
   });
+});
+
+test('rejects a corridor renamed by a label getter before the replacement is bound', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const packed = layout.packScene({
+      ...scene(),
+      corridors: [
+        {
+          id: 'road',
+          points: [
+            { u: 0, v: 5 },
+            { u: 15, v: 5 },
+          ],
+        },
+      ],
+    });
+    const corridorIds = ['road'];
+    const engine = mount({ scene: { ...packed, corridorIds } });
+    try {
+      engine.setLabels([
+        {
+          kind: 'corridor',
+          id: 'road',
+          get text() {
+            corridorIds[0] = 'other';
+            return 'Road';
+          },
+          priority: 1,
+        },
+      ]);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return 'accepted';
+  });
+  expect(result).toBe('Scene changed during preparation');
 });
 
 test('reads corridor keys before validating buffers and resolving geometry', async ({ page }) => {
@@ -300,11 +339,10 @@ test('reads corridor keys before validating buffers and resolving geometry', asy
     const transferred = candidate(() => {
       structuredClone(0, { transfer: [transferred.chunks[0]!.origin.buffer] });
     });
-    let update = false;
+    let reads = 0;
     const current = candidate(() => {
-      if (update) {
-        update = false;
-        engine.patchAttribute('test-0', 'metric', 1);
+      if (++reads > 1) {
+        throw new Error('Second corridor table read');
       }
     });
     const engine = mount({ scene: current, viewMode: 'isometric', labels });
@@ -312,17 +350,15 @@ test('reads corridor keys before validating buffers and resolving geometry', asy
     return {
       transferred,
       labels,
-      trigger: () => {
-        update = true;
-      },
+      readCount: () => reads,
     };
   });
   await startFrames(page);
-  const result = await fixture.evaluate(({ transferred, labels, trigger }) => {
+  const result = await fixture.evaluate(({ transferred, labels, readCount }) => {
     const { engine, area, step } = window.runtimeLab;
     const pixels = () => area(260, 60, 120, 160);
     const before = pixels();
-    trigger();
+    engine.patchAttribute('test-0', 'metric', 1);
     engine.setWorldPack(window.runtimeLab.api.Prisms);
     step();
     const patched = pixels();
@@ -337,6 +373,7 @@ test('reads corridor keys before validating buffers and resolving geometry', asy
       rejected = true;
     }
     return {
+      reads: readCount(),
       changed: before.some((v, i) => v !== patched[i]),
       stable: patched.every((v, i) => v === refreshed[i]),
       repeat,
@@ -346,6 +383,7 @@ test('reads corridor keys before validating buffers and resolving geometry', asy
   });
   await fixture.dispose();
   expect(result).toEqual({
+    reads: 1,
     changed: true,
     stable: true,
     repeat: null,
@@ -516,17 +554,17 @@ test('resolves names against the final snapshot after reading corridor IDs', asy
     const before = build('P');
     const after = build('Q');
     function change(id: string, road = 'road') {
-      let first = true;
+      const corridorIds = ['road'];
       const candidate = {
         ...before,
         get corridorIds() {
-          if (first) {
-            first = false;
-            const { nodes, containers, fragments } = after;
-            Object.assign(candidate, { nodes, containers, fragments });
-            return ['road'];
-          }
-          return [road];
+          const { nodes, containers, fragments } = after;
+          Object.assign(candidate, { nodes, containers, fragments });
+          return corridorIds;
+        },
+        get chunks() {
+          corridorIds[0] = road;
+          return before.chunks;
         },
       };
       try {
@@ -578,30 +616,30 @@ test('uses the installing snapshot when selection refreshes its targets', async 
   });
   await startFrames(page);
   const result = await page.evaluate(() => {
-    const { api, engine, layout, scene, resetTrace, trace } = window.runtimeLab;
+    const { api, engine, layout, scene } = window.runtimeLab;
     const next = layout.packScene(scene());
-    resetTrace();
-    let outcome = 'not called';
+    let reads = 0;
     engine.setScene({
       ...next,
       get chunks() {
-        // The first upload marks installation. The controller still needs
-        // to resolve its retained selection against these new chunks.
-        if (trace.writes.length && outcome === 'not called') {
-          outcome = 'accepted';
-          try {
-            engine.setLabels([{ kind: 'corridor', id: 'old', text: 'Way', priority: 1 }]);
-          } catch (error) {
-            outcome = (error as Error).message;
-          }
-        }
+        reads++;
         return next.chunks;
       },
     });
+    let outcome = 'accepted';
+    try {
+      engine.setLabels([{ kind: 'corridor', id: 'old', text: 'Way', priority: 1 }]);
+    } catch (error) {
+      outcome = (error as Error).message;
+    }
     engine.setWorldPack(api.Prisms);
-    return { outcome, selection: engine.interaction.selection };
+    return { reads, outcome, selection: engine.interaction.selection };
   });
-  expect(result).toEqual({ outcome: 'Unknown corridor label owner', selection: ['test-0'] });
+  expect(result).toEqual({
+    reads: 1,
+    outcome: 'Unknown corridor label owner',
+    selection: ['test-0'],
+  });
 });
 
 test('a label update during camera input keeps the requested pose', async ({ page }) => {
@@ -674,7 +712,7 @@ test('rejects renamed corridors and changed heights before publishing the candid
   const result = await page.evaluate(() => {
     const { layout, mount, scene } = window.runtimeLab;
     const engine = mount({ scene: layout.packScene(scene()) });
-    function attempt(when: 'keys' | 'chunks' | 'anchors' | 'highlights' | 'node') {
+    function attempt(when: 'keys' | 'chunks' | 'heights' | 'fragment' | 'node') {
       const corridorIds = ['road', 'spur'];
       const packed = layout.packScene({
         ...scene(0, 1),
@@ -694,7 +732,25 @@ test('rejects renamed corridors and changed heights before publishing the candid
           },
         });
       }
-      let reads = 0;
+      const node = packed.nodes[0]!;
+      const attributes = node.attributes;
+      let resolved = false;
+      Object.defineProperty(node, 'attributes', {
+        configurable: true,
+        get() {
+          if (resolved) {
+            Object.defineProperty(node, 'attributes', { value: attributes, writable: true });
+            if (when === 'node') {
+              Object.assign(node, { id: 'other' });
+            }
+            if (when === 'heights') {
+              editor.patchAttribute('test-0', 'metric', 1);
+            }
+          }
+          resolved = true;
+          return attributes;
+        },
+      });
       const next = {
         ...packed,
         corridorIds,
@@ -702,24 +758,10 @@ test('rejects renamed corridors and changed heights before publishing the candid
           if (when === 'chunks') {
             corridorIds[0] = 'other';
           }
+          if (when === 'fragment') {
+            Object.assign(packed.fragments[0]!, { fragmentId: 'updated' });
+          }
           return packed.chunks;
-        },
-        get fragments() {
-          // Direct highlights assemble their fragment rows just before publication.
-          if (when === 'highlights' && ++reads === 3) {
-            editor.patchAttribute('test-0', 'metric', 1);
-          }
-          return packed.fragments;
-        },
-        get corridorSpans() {
-          if (when === 'node' && ++reads === 3) {
-            Object.assign(packed.nodes[0]!, { id: 'other' });
-          }
-          // One read for validation, one for the ground, then the label anchor.
-          if (when === 'anchors' && ++reads === 3) {
-            editor.patchAttribute('test-0', 'metric', 1);
-          }
-          return packed.corridorSpans;
         },
       };
       try {
@@ -737,8 +779,8 @@ test('rejects renamed corridors and changed heights before publishing the candid
     return [
       attempt('keys'),
       attempt('chunks'),
-      attempt('anchors'),
-      attempt('highlights'),
+      attempt('heights'),
+      attempt('fragment'),
       attempt('node'),
     ];
   });
@@ -828,7 +870,7 @@ test('accepts label getters but never calls getters for snapshot IDs or revision
   });
 });
 
-test('rejects a late edit during initial highlight creation and releases the surface', async ({
+test('rejects a late edit during initial surface attachment and releases the surface', async ({
   page,
 }) => {
   await runtimePage(page, { manual: true });
@@ -836,14 +878,12 @@ test('rejects a late edit during initial highlight creation and releases the sur
     const { api, layout, scene, host } = window.runtimeLab;
     const packed = layout.packScene(scene());
     const editor = layout.openSnapshot(packed);
-    const candidate = {
-      ...packed,
-      get fragments() {
-        if (host.querySelector('canvas')) {
-          editor.patchAttribute('test-0', 'metric', 1);
-        }
-        return packed.fragments;
-      },
+    const candidate = packed;
+    const append = host.append.bind(host);
+    host.append = (...children) => {
+      host.append = append;
+      append(...children);
+      editor.patchAttribute('test-0', 'metric', 1);
     };
     const labels = [{ kind: 'node', id: 'test-0', text: 'Sky', priority: 1 }] as const;
     let message = '';
@@ -882,18 +922,14 @@ test('uses the same object row for late names, patches and picking', async ({ pa
         attributes: { ...node.attributes, metric: i },
       })),
     });
-    const [a, b] = packed.nodes;
+    const a = packed.nodes[0]!;
     let reads = 0;
-    const ports = a!.ports;
-    Object.defineProperty(a!, 'ports', {
+    const ports = a.ports;
+    Object.defineProperty(a, 'ports', {
       get() {
-        // Page sizing and decoration bracket instance construction. An ID
-        // read in between would put the objects under each other's names.
-        reads++;
-        if (reads === 2 || reads === 3) {
-          const first = a!.id;
-          Object.assign(a!, { id: b!.id });
-          Object.assign(b!, { id: first });
+        // A second host read could change identity between validation and page construction.
+        if (++reads > 1) {
+          throw new Error('Second source port read');
         }
         return ports;
       },
@@ -915,14 +951,15 @@ test('uses the same object row for late names, patches and picking', async ({ pa
         before.length > 0 &&
         before.length === after.length &&
         before.every((x, i) => x === after[i]),
+      reads,
       row: patch?.row,
       minU: engine.interaction.getTarget('test-0')?.bounds.minU,
     };
   });
-  expect(result).toEqual({ same: true, row: 0, minU: 1 });
+  expect(result).toEqual({ same: true, reads: 1, row: 0, minU: 1 });
 });
 
-test('keeps promoted hits valid when binding a container label reads the fragment table', async ({
+test('uses the captured fragment for promoted hits before and after binding a container label', async ({
   page,
 }) => {
   await runtimePage(page, { manual: true });
@@ -938,12 +975,12 @@ test('keeps promoted hits valid when binding a container label reads the fragmen
         edges: [],
       }).scene,
     );
-    let binding = false;
+    let reads = 0;
     const engine = mount({
       scene: {
         ...packed,
         get fragments() {
-          if (binding) {
+          if (++reads > 1) {
             Object.assign(packed.fragments[0]!, { fragmentId: 'updated' });
           }
           return packed.fragments;
@@ -955,15 +992,14 @@ test('keeps promoted hits valid when binding a container label reads the fragmen
     engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 1.75 }, 0);
     return {
       bind(this: void) {
-        binding = true;
         engine.setLabels([{ kind: 'container', id: 'P', text: 'Sky', priority: 1 }]);
-        binding = false;
-        return window.runtimeLab.step().detail;
+        const { detail } = window.runtimeLab.step();
+        return { detail, reads };
       },
     };
   });
   await startFrames(page);
-  expect(await fixture.evaluate(({ bind }) => bind())).toBe('summary');
+  expect(await fixture.evaluate(({ bind }) => bind())).toEqual({ detail: 'summary', reads: 1 });
   await page.mouse.move(320, 210);
   await page.mouse.click(320, 210);
   const state = await page.evaluate(() => {

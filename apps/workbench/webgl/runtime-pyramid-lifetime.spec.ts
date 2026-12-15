@@ -925,7 +925,7 @@ test('rejects active scene commands while a staged pyramid waits for its first f
 }) => {
   await runtimePage(page, { manual: true });
   const proof = await page.evaluate(async ({ root, bytes }) => {
-    const { mount, step, ticks } = window.runtimeLab;
+    const { host, mount, step, ticks } = window.runtimeLab;
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     let resolveLoad!: (buffer: ArrayBuffer) => void;
     const engine = mount({
@@ -941,8 +941,23 @@ test('rejects active scene commands while a staged pyramid waits for its first f
       },
       lod: { maxInstances: 32_000 },
     });
-    for (let i = 0; i < 60 && engine.getStats().state !== 'ready'; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // The renderer can become ready before the initial ResizeObserver delivery.
+    // Wait for the viewport without advancing the staged opening frame.
+    const measured = () => {
+      const center = engine.project(0, 0, 0, { x: 0, y: 0 });
+      return (
+        engine.getStats().state === 'ready' &&
+        host.clientWidth > 0 &&
+        host.clientHeight > 0 &&
+        center.x === host.clientWidth / 2 &&
+        center.y === host.clientHeight / 2
+      );
+    };
+    for (let i = 0; i < 120 && !measured(); i++) {
+      await ticks(1);
+    }
+    if (!measured()) {
+      throw new Error('Expected the initial viewport size before opening the pyramid');
     }
 
     const sampleBounds = { minU: 0, minV: 0, minZ: 0, maxU: 10, maxV: 10, maxHeightZ: 1 };

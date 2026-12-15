@@ -7,7 +7,7 @@ import { prepareLabels } from '../src/labels/placement.js';
 import { createOcclusion } from '../src/labels/occlusion.js';
 import { layoutGraph, packScene } from '../src/layout.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
-import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import { createRegionView } from '../src/runtime/region-view.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 
@@ -429,12 +429,7 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     edges: [],
   });
   const snapshot = packScene(graph.scene);
-  const scene = prepareScene(
-    snapshot,
-    world,
-    'grid',
-    readSceneStyle(undefined, { maxInstances: 10000 }),
-  );
+  const scene = prepareScene(snapshot, world, 'grid', { lod: { maxInstances: 10000 } });
   const index = buildTargetIndex(snapshot, scene.targets);
   const overview = scene.overview!;
   const camera = createViewportCamera({
