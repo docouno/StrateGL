@@ -6,6 +6,7 @@ import { trackStorage } from './gl-memory.mjs';
 import {
   checkCoverage,
   packetAvailability,
+  releasePage,
   residentPages,
 } from './navigation-metrics-coverage.mjs';
 import { observeNavigation } from './navigation-metrics-page.mjs';
@@ -137,10 +138,8 @@ function checkFrames(windows, profiles, trees, host) {
           continue;
         }
         if (method === 'deleteBuffer') {
-          const page = geometry.get(handle.id);
-          assert.ok(!pinned || !page?.owner, 'Deleted a page of the selected branch');
-          releasedRoot ||= !!page?.owner?.permanent;
-          assert.ok(geometry.delete(handle.id), 'Released an unregistered page');
+          const protection = releasePage(geometry, handle.id, pinned);
+          releasedRoot ||= !!protection?.permanent;
           released++;
         } else {
           assert.equal(method, 'bufferData', 'Patched resident geometry');

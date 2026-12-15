@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import {
   checkCoverage,
   packetAvailability,
+  releasePage,
   residentPages,
 } from '../benchmark/navigation-metrics-coverage.mjs';
 
@@ -90,9 +91,11 @@ test('tracks a terminal across a reversal until its buffer is released', () => {
   draw(1, 2, 0);
   draw(2, 1, 2);
   upload(3, 2);
+  draw(1, 0, 0);
+  expect(() => releasePage(geometry, 3)).toThrow('Never submitted geometry buffer 3');
   expect(() => draw(3, 0, 0)).toThrow('Reuploaded a resident object page');
   geometry.delete(3);
-  geometry.delete(1);
+  expect(releasePage(geometry, 1)).toBeNull();
   upload(4, 2);
   draw(4, 0, 0);
   expect(() => draw(4, 0, 1)).toThrow('Moved a resident object page');

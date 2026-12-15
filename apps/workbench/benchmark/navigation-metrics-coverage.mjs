@@ -168,6 +168,16 @@ export function residentPages(root, mode, target, geometry) {
   };
 }
 
+export function releasePage(geometry, id, pinned) {
+  const page = geometry.get(id);
+  assert.ok(page, 'Released an unregistered page');
+  // The first draw determines the owner. An unprotected page has a null owner.
+  assert.notEqual(page.owner, undefined, 'Never submitted geometry buffer ' + id);
+  assert.ok(!pinned || !page.owner, 'Deleted a page of the selected branch');
+  geometry.delete(id);
+  return page.owner;
+}
+
 export function checkCoverage(frame, side, geometry, root, owner, target, available) {
   const { mode, pose } = frame;
   assert.ok(available(root.partId), 'Missing root delivery at frame ' + frame.frameId);
