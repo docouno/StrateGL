@@ -8,7 +8,7 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
-export type MapState = PyramidState['state'] | null;
+export type MapState = PyramidState['state'] | 'partial' | null;
 
 export function openSession(
   host: HTMLElement,
@@ -28,7 +28,7 @@ export function openSession(
     ...(prepared.kind === 'graph'
       ? { graph: prepared.graph, ...prepared.options }
       : prepared.kind === 'precomputed'
-        ? { scene: prepared.source, ...prepared.options }
+        ? { scene: prepared.scene, ...prepared.options }
         : { scene: prepared.snapshot, ...prepared.options }),
     ...(window.__observeWorkbench && {
       interaction: {
@@ -64,10 +64,10 @@ export function openSession(
       });
       onGraph(state);
     },
-    onPyramidStateChange({ state }) {
+    onPyramidStateChange(map) {
       if (active) {
-        onMapState?.(state);
-        if (state !== 'ready') {
+        onMapState?.(map.state === 'ready' && map.detail.failed ? 'partial' : map.state);
+        if (map.state !== 'ready') {
           hud.clearFrame();
         }
       }
@@ -109,11 +109,7 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
-  window.__observeWorkbench?.({
-    type: 'mount',
-    readStats: () => engine.getStats(),
-    readTarget: (id) => engine.interaction.getTarget(id),
-  });
+  window.__observeWorkbench?.({ type: 'mount', engine });
   hud.attach(engine, host);
   onState(engine.getStats().state);
   if (prepared.kind === 'placed') {
@@ -165,7 +161,7 @@ export function openSession(
             hud.clearFrame();
           }
         } else if (prepared.kind === 'precomputed') {
-          engine.setScene(prepared.source, prepared.options);
+          engine.setScene(prepared.scene, prepared.options);
         } else {
           try {
             engine.setScene(prepared.snapshot, prepared.options);

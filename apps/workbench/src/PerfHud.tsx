@@ -24,13 +24,22 @@ function graphStatus(graph: GraphState) {
   return `Graph ${graph.stage} · ${path}${graph.reason ? ' · ' + graph.reason : ''}`;
 }
 
-export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: GraphState | null }) {
+export function PerfHud({
+  monitor,
+  graph,
+  partial,
+}: {
+  monitor: PerfMonitor;
+  graph: GraphState | null;
+  partial: boolean;
+}) {
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [expanded, setExpanded] = useState(false);
   const panel = useId();
   const statusId = useId();
   const { activity, maxInstances, frame, fps, p95 } = reading;
   const blend = frame?.detailTransition;
+  const blocked = frame?.pyramid?.state === 'ready' && frame.pyramid.detail.budgetBlocked > 0;
   const unavailable =
     graph?.stage === 'revoked' || graph?.stage === 'failed' || graph?.stage === 'cancelled';
   const status =
@@ -44,6 +53,13 @@ export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: Graph
       {graph && (
         <div className="perf-hud-graph" role="status">
           {graphStatus(graph)}
+        </div>
+      )}
+      {(partial || blocked) && (
+        <div className="perf-hud-budget" role="status">
+          {partial
+            ? 'Some details failed to load. Retry in Controls.'
+            : 'Map cache full. Some details are deferred.'}
         </div>
       )}
       {frame && maxInstances !== null && frame.requiredInstances !== null && (

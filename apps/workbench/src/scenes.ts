@@ -62,14 +62,7 @@ function mixedGraph(): LayoutGraph {
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
 export function prepareSource(scene: ScenePreset, access: number) {
   if (scene === 'precomputed') {
-    return {
-      kind: 'precomputed' as const,
-      source: precomputedScene(),
-      rootId: 'R',
-      peakId: 'n0',
-      specimenSource: null,
-      options: { lod: { maxInstances: 32_000 } },
-    };
+    return precomputedScene();
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
     return { kind: 'placed' as const, ...preparePreset(scene) };

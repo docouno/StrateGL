@@ -35,7 +35,7 @@ engine.patchAttribute('n0', 'metric', 1);
 
 ## Scene contract
 
-Supply either a local snapshot or a [precomputed overview](precomputed-maps.md). The following installation rules apply to snapshots. Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
+The engine accepts a local snapshot, an in-memory graph or a [precomputed map](precomputed-maps.md). The following installation rules apply to snapshots. Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and routed edges throw before replacing the current scene.
 
@@ -49,9 +49,17 @@ For progressive graphs, the engine stages the root ground (without guides) and r
 
 The engine borrows input records for the lifetime of the graph. Keep them immutable until replacement, revocation or disposal. To change attributes or layout, supply a new graph version through `setGraph`. The in-place attribute edits below apply to explicitly placed scenes.
 
+## Loading visible regions
+
+A precomputed map opens with one packet. If the root contains summaries of A and B, both can appear before either child packet arrives. A camera pose that exposes more detail can trigger reads immediately after the first interactive frame. The engine considers the full projected height and the largest possible child extent before requesting a missing part. The reserve band alone never triggers a read.
+
+Opening A replaces its summary with **all** its visible immediate summaries or, for a terminal, all its visible Coarse objects. A child summary already contains enough geometry and picking data to stand on its own. If B is slow, damaged or too expensive, it keeps its current coverage while A expands. An elevated roof alone can be visible above ground. The engine can look through intermediate summaries that miss the viewport to find a complete view of that roof.
+
+A successful frame publishes geometry, CPU picks, keyboard targets and accessible parents together. Receiving another packet preserves the current transition. When a region leaves view, another consumer such as an explicit [return to an ID](precomputed-maps.md#return-to-an-id) can keep its read active. Waiting for I/O alone leaves the frame loop idle.
+
 ## Choosing detail
 
-The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Coarse objects can then acquire Full geometry and decoration together. A single frame can contain all three levels. A proposed replacement that exceeds the limit leaves the previous representation in place.
+The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Local scenes and complete in-memory graphs can then acquire Full geometry and decoration together. Precomputed terminals stop at Coarse with exact object IDs and positions. A single frame can contain all three levels. A proposed replacement that exceeds the limit leaves the previous representation in place.
 
 | Step | Measure in CSS pixels | Enter at | Leave below |
 | --- | --- | ---: | ---: |
@@ -96,7 +104,7 @@ Cells count each object at its footprint center. A center on an internal boundar
 - **Near.** A part with at most 256 objects fitting within 16 × 16 cells of the primary's eight-unit grid preserves individual footprints and gaps. Runs compress repeated rectangles. An instanced mesh can draw two to four unit supports at two-unit spacing. A plan cell with residual members can have a base under its peak.
 - **Far.** The grid begins at the part's corner. The square step is `max(8, ceil(max(spanU, spanV) / 16))`. The renderer bounds the occupied intersections within each cell, excluding the peak, so small gaps inside the block can merge. It cuts out the peak footprint, leaving up to four rectangles. A single intersecting object keeps its exact clipped rectangle and height. A block uses the mean height of nonpeak objects centered in its cell. If only intersections remain it averages the intersecting nonpeak objects. The CPU tests the same supports. Outer margins, empty cells and gaps between displayed physical regions stay open.
 
-An edit within the envelope updates the affected group and the chain of ancestor totals through bounded reductions. A change of peak can also affect a second group. The placement, geometry revision, detail index and overview index stay fixed. Only the source chunk's attribute revision advances.
+On a placed snapshot, an edit within the envelope updates the affected group and the chain of ancestor totals through bounded reductions. A change of peak can also affect a second group. The placement, geometry revision, detail index and overview index stay fixed. Only the source chunk's attribute revision advances.
 
 ## Grid measurements
 

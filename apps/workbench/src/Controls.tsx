@@ -1,4 +1,4 @@
-import { useId, type Ref } from 'react';
+import { useId, type ReactNode, type Ref } from 'react';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
@@ -12,6 +12,7 @@ export function Controls({
   backend,
   available = true,
   mapLoading = false,
+  mapActions,
   isGraph,
   graph,
   onRevoke,
@@ -23,6 +24,7 @@ export function Controls({
   backend: RenderBackendState;
   available?: boolean;
   mapLoading?: boolean;
+  mapActions?: ReactNode;
   isGraph?: boolean;
   graph: GraphState | null;
   onRevoke: () => void;
@@ -64,6 +66,7 @@ export function Controls({
           <dt>World pack</dt>
           <dd>Prisms</dd>
         </dl>
+        {mapActions}
         {(graph || isGraph) && (
           <div className="choices graph-actions">
             <button disabled={failed || graph?.stage === 'revoked'} onClick={onRevoke}>

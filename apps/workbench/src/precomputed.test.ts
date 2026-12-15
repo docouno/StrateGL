@@ -1,0 +1,52 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { precomputedScene } from './precomputed.js';
+
+function setup() {
+  const descriptor = document.createElement('script');
+  descriptor.type = 'application/json';
+  descriptor.id = 'precomputed-root';
+  descriptor.textContent = JSON.stringify({
+    base: '/maps/one',
+    root: { partId: 0, byteLength: 3 },
+    limits: { maxBytes: 32, maxRecords: 20 },
+  });
+  document.head.append(descriptor);
+  const fetch = vi.fn<typeof window.fetch>();
+  vi.stubGlobal('fetch', fetch);
+  return { fetch, source: precomputedScene().scene.source, signal: new AbortController().signal };
+}
+
+afterEach(() => {
+  document.getElementById('precomputed-root')?.remove();
+  vi.unstubAllGlobals();
+});
+
+it('requests only the addressed resource and forwards the live signal', async () => {
+  const { fetch, source, signal } = setup();
+  expect(fetch).not.toHaveBeenCalled();
+  fetch.mockResolvedValueOnce(new Response('abc'));
+  const child = { ...source.root, partId: 7 };
+  expect(new Uint8Array(await source.loadPart(child, signal))).toEqual(
+    new Uint8Array([97, 98, 99]),
+  );
+  expect(fetch).toHaveBeenLastCalledWith('/maps/one/7.bin', { signal, cache: 'no-store' });
+
+  fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  expect(await source.locate('a/b', signal)).toBeNull();
+  expect(fetch).toHaveBeenLastCalledWith('/maps/one/location/a%2Fb.json', {
+    signal,
+    cache: 'no-store',
+  });
+});
+
+it('rejects oversize headers, decoded bodies and truncated parts', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockResolvedValueOnce(new Response('abc', { headers: { 'content-length': '4' } }));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Invalid map response length');
+  fetch.mockResolvedValueOnce(new Response('abcd'));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Oversized map response');
+  fetch.mockResolvedValueOnce(new Response('ab'));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Truncated map part');
+  fetch.mockResolvedValueOnce(new Response(' '.repeat(30) + 'null'));
+  await expect(source.locate('a', signal)).rejects.toThrow('Oversized map response');
+});

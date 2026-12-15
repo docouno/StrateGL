@@ -20,11 +20,13 @@ Choose **Progressive · Flat 100k** or open `/?scene=progressive-100k`. This use
 
 Pan or zoom while the graph opens. The **Assets** tab displays a status message while loading or overviewing and shows the specimen catalog once detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
 
-## Precomputed overview
+## Precomputed map
 
-Open `/?scene=precomputed&mode=plan` or choose **Precomputed map · Overview only**. Vite builds the 36-object map in Node. The page carries the root descriptor and loads only `/assets/precomputed.bin`. Zoom, switch projection and change the theme with the network panel open. No detail files are served. The performance panel reports loading, readiness or failure.
+Open `/?scene=precomputed&mode=plan&drawer=controls` or choose **Precomputed map · Load regions**. Vite builds the 36-object `spatial-summaries` fixture in Node. Watch the network panel as you zoom. The HTML carries the root descriptor. Workbench fetches each required part at `/assets/precomputed/<partId>.bin`. The first interactive frame needs only the root. A close initial view can load more parts immediately.
 
-Focus the surface. Press Home and then `]` to reach B. End reaches n0. Space selects it. Its physical owner is A1 and the accessible parent on screen is A. Repeat with `mode=isometric`. Compare with the local view at the same detail in [selectable spatial summaries](#selectable-spatial-summaries). For the million-object trials see [opening precomputed maps](../apps/workbench/benchmark/README.md#opening-precomputed-maps).
+Enter `n13` in **Map ID** and press Enter or **Go**. If the command succeeds while the form still has focus, Workbench moves browser focus to the graph. Press Space to select the target. Then go to `n1` and check that moving keyboard focus preserves selection. Try a container such as `A1`, zoom out and repeat in isometric view. The preset accepts `n0` through `n35` and containers `R`, `A`, `A1`, `A2` and `B`. A cold lookup fetches one `/assets/precomputed/location/<id>.json` file. A resident exact target needs no lookup.
+
+If a detail request fails, its summary stays usable. Restore connectivity and choose **Retry details** for the current view. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
 
 ## Selectable spatial summaries
 

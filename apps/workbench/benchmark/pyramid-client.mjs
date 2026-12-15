@@ -17,7 +17,7 @@ function descriptor(buffer) {
   return JSON.parse(new TextDecoder().decode(buffer));
 }
 
-export function start({ limits, maxInstances, mode }) {
+export function start({ limits, maxInstances, mode, cache }) {
   const lod = { maxInstances };
   let engine;
   let phase;
@@ -65,7 +65,7 @@ export function start({ limits, maxInstances, mode }) {
       }
     },
   };
-  async function load(name) {
+  async function load(name, openingCache) {
     phase = name;
     click = pressed = undefined;
     const path = '/' + phase + '/';
@@ -75,6 +75,10 @@ export function start({ limits, maxInstances, mode }) {
     let reads = 0;
     const source = {
       root,
+      async locate(id) {
+        requests.push({ id });
+        throw new Error('Unexpected location request');
+      },
       async loadPart(request, signal) {
         requests.push(request);
         if (++reads !== 1 || request.partId !== root.partId || !(signal instanceof AbortSignal)) {
@@ -86,7 +90,7 @@ export function start({ limits, maxInstances, mode }) {
         return packet;
       },
     };
-    const scene = { source, limits };
+    const scene = { source, limits, cache: openingCache };
     const ready = (next = Promise.withResolvers());
     const timeout = setTimeout(() => ready.reject(new Error('No selectable frame')), 30000);
     try {
@@ -118,7 +122,7 @@ export function start({ limits, maxInstances, mode }) {
   }
 
   window.trial = {
-    replace: () => load('replacement'),
+    replace: (nextCache) => load('replacement', nextCache),
     stats: () => engine.getStats(),
     check({ overview, click: point }) {
       const project = ({ u, v, z }) =>
@@ -164,5 +168,5 @@ export function start({ limits, maxInstances, mode }) {
       return { revokeMs, cleared, interrupted, requests, gl, disposed: window.glStorage?.() };
     },
   };
-  return load('initial');
+  return load('initial', cache);
 }

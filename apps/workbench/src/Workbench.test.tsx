@@ -4,7 +4,7 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import type { PerfMonitor } from './perf-monitor.js';
-import type { openSession } from './session.js';
+import type { MapState, openSession } from './session.js';
 import { defaultSettings, type Settings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
@@ -208,7 +208,7 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
   try {
     history.replaceState(null, '', '?scene=precomputed&drawer=assets');
     let emitState: ((state: RenderBackendState) => void) | undefined;
-    let emitMapState: ((state: 'loading' | 'ready' | 'error' | null) => void) | undefined;
+    let emitMapState: ((state: MapState) => void) | undefined;
     openSessionMock.mockImplementation(
       (
         _host: HTMLElement,
@@ -216,7 +216,7 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
         _hud: PerfMonitor,
         onState: (state: RenderBackendState) => void,
         _onGraph: (state: GraphState | null) => void,
-        onMapState?: (state: 'loading' | 'ready' | 'error' | null) => void,
+        onMapState?: (state: MapState) => void,
       ) => {
         emitState = onState;
         emitMapState = onMapState;

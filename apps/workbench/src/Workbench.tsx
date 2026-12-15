@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
+import { MapActions } from './MapActions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type MapState, type WorkbenchSession } from './session.js';
@@ -258,7 +259,8 @@ export function Workbench({
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const partial = mapState === 'partial';
+  const available = settings.scene !== 'precomputed' || mapState === 'ready' || partial;
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -359,6 +361,27 @@ export function Workbench({
                 backend={backend}
                 available={available}
                 mapLoading={mapLoading}
+                mapActions={
+                  settings.scene === 'precomputed' &&
+                  session &&
+                  backend === 'ready' &&
+                  !mapLoading && (
+                    <MapActions
+                      navigation={session.engine.pyramid}
+                      partial={partial}
+                      onReopen={() => session.apply(latest.current, 'reopen')}
+                      onFocused={() => {
+                        if (
+                          panel.current &&
+                          panel.current.getBoundingClientRect().left <= window.innerWidth / 2
+                        ) {
+                          change({ drawer: 'closed' });
+                        }
+                        returnFocus();
+                      }}
+                    />
+                  )
+                }
                 isGraph={session?.isGraph ?? false}
                 graph={graph}
                 onRevoke={() => session?.revoke()}
@@ -374,7 +397,7 @@ export function Workbench({
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} graph={running ? null : graph} />
+      <PerfHud monitor={hud} graph={running ? null : graph} partial={!running && partial} />
       {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
