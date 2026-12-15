@@ -788,3 +788,74 @@ test('shows physical rings and independent diagnostics in both projection modes'
   await rendered(page, withoutPorts.stamp);
   expect((await sample()).samples).toEqual(withoutPorts.samples);
 });
+
+// A neighboring ground page is just beyond the CSS stroke margin. At
+// fractional widths the backing size rounds in opposite directions at 1x and 2x.
+for (const [mode, height, u, centerU, zoom, maxInstances] of [
+  ['plan', 220, 13, 11.37786, 48, 12],
+  ['isometric', 480, 12, 9.79087477125514, 96, 13],
+] as const) {
+  test(`keeps the label budget stable at fractional CSS width in ${mode}`, async ({ page }) => {
+    await runtimePage(page);
+    const density = await densityControl(page);
+    await density(1);
+    await page.evaluate(
+      ({ mode, height, u, centerU, zoom, maxInstances }) => {
+        const { host, layout, mount } = window.runtimeLab;
+        host.style.width = '400.25px';
+        host.style.height = height + 'px';
+        const { scene } = layout.layoutGraph({
+          containers: [{ id: 'P', parentId: null }],
+          nodes: [{ id: 'N', containerId: 'P' }],
+          landmarks: [],
+          edges: [],
+        });
+        const snapshot = layout.packScene({
+          ...scene,
+          fragments: [{ ...scene.fragments[0]!, u }],
+          placements: [{ ...scene.placements[0]!, u: u + 1 }],
+        });
+        const engine = mount({
+          scene: snapshot,
+          viewMode: mode,
+          theme: 'light',
+          lod: { maxInstances },
+          labels: [{ kind: 'node', id: 'N', text: 'AB', priority: 1 }],
+        });
+        engine.flyTo({ centerU, centerV: 1.5, zoom }, 0);
+      },
+      { mode, height, u, centerU, zoom, maxInstances },
+    );
+    let last = 0;
+    for (const dpr of [1, 2, 1]) {
+      if (last) {
+        await density(dpr);
+      }
+      await rendered(page, last);
+      const sample = await page.evaluate(() => {
+        const { engine, trace, resetTrace, canvas } = window.runtimeLab;
+        const { frameId, dpr, detail, visibleInstances, submittedInstances } = engine.getStats();
+        const labels = trace.labelDraws.at(-1)?.instances ?? 0;
+        resetTrace();
+        return {
+          frameId,
+          dpr,
+          width: canvas.width,
+          detail,
+          visibleInstances,
+          submittedInstances,
+          labels,
+        };
+      });
+      expect(sample).toMatchObject({
+        dpr,
+        width: dpr === 1 ? 400 : 801,
+        visibleInstances: 1,
+        detail: 'coarse',
+        submittedInstances: mode === 'plan' ? 9 : 10,
+        labels: mode === 'plan' ? 4 : 0,
+      });
+      last = sample.frameId;
+    }
+  });
+}

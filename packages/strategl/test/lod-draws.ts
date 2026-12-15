@@ -134,7 +134,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     let last: Selection | undefined;
     let shown: RegionView | undefined;
     return function draw(now?: number, accepted = true) {
-      const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
+      const margin = strokeMarginCss(paint.style, camera);
       const view = lod.prepare(margin, now ?? 0, now === undefined, last, shown);
       const count = lod.append(view, ids);
       const { blend, expectedB } = lod;

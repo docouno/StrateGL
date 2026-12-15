@@ -907,12 +907,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     isReplacement = false,
   ): RegionView {
     const style = preparePaint(camera.cellPitchCss(1));
-    const margin = strokeMarginCss(
-      style,
-      camera,
-      Math.min(camera.widthCss, submission.widthPx),
-      Math.min(camera.heightCss, submission.heightPx),
-    );
+    const margin = strokeMarginCss(style, camera);
     return activeLod.prepare(
       margin,
       now,
@@ -1088,7 +1083,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         check(binding.kind === 'explicit', 'Missing resident index');
         const pitch = camera.cellPitchCss(1);
-        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera, widthPx, heightPx);
+        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera);
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         if (!frameReady()) {
