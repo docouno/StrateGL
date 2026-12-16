@@ -16,17 +16,18 @@ function discard(stream: { cancel(): Promise<void> } | null) {
   stream?.cancel().catch(() => {});
 }
 
-// Bound the decoded response even when the network length is compressed or absent.
-async function read(response: Response, limit: number) {
+// A part has an exact decoded size. A location only has an upper bound.
+async function read(response: Response, kind: 'part' | 'location', limit: number) {
   if (!response.ok || !response.body) {
     discard(response.body);
     throw new Error('Map data unavailable (' + response.status + ')');
   }
-  const length = response.headers.has('content-encoding')
-    ? null
-    : response.headers.get('content-length');
+  const encoding = response.headers.get('content-encoding')?.toLowerCase();
+  const length =
+    !encoding || encoding === 'identity' ? response.headers.get('content-length') : null;
   const size = length === null ? limit : Number(length);
-  if (!Number.isSafeInteger(size) || size <= 0 || size > limit) {
+  const mismatch = kind === 'part' ? size !== limit : size > limit;
+  if (!Number.isSafeInteger(size) || size <= 0 || mismatch) {
     discard(response.body);
     throw new Error('Invalid map response length');
   }
@@ -59,7 +60,7 @@ export function precomputedScene() {
     root,
     async loadPart(ref, signal) {
       const response = await fetch(base + '/' + ref.partId + '.bin', { signal, cache: 'no-store' });
-      const data = await read(response, ref.byteLength);
+      const data = await read(response, 'part', ref.byteLength);
       if (data.byteLength !== ref.byteLength) {
         throw new Error('Truncated map part');
       }
@@ -76,7 +77,7 @@ export function precomputedScene() {
         discard(response.body);
         return null;
       }
-      const data = await read(response, limits.maxBytes);
+      const data = await read(response, 'location', limits.maxBytes);
       return JSON.parse(new TextDecoder().decode(data)) as PyramidLocation | null;
     },
   };

@@ -76,7 +76,12 @@ const source = {
   root,
   async loadPart(ref, signal) {
     const response = await fetch('./' + ref.partId + '.bin', { signal });
-    if (response.ok) return response.arrayBuffer();
+    const encoding = response.headers.get('content-encoding')?.toLowerCase();
+    const length =
+      !encoding || encoding === 'identity' ? response.headers.get('content-length') : null;
+    if (response.ok && (length === null || Number(length) === ref.byteLength)) {
+      return response.arrayBuffer();
+    }
     response.body?.cancel().catch(() => {});
     throw new Error('Map unavailable');
   },
@@ -107,6 +112,8 @@ const engine = mount(host, {
 Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
 
 Forward the signal supplied to each `loadPart` or `locate` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
+
+Reject an uncompressed part as soon as its declared length differs from `ref.byteLength`. For compressed responses, `Content-Length` measures the encoded bytes. A streaming provider should bound the decoded bytes as they arrive and verify the final part size.
 
 ## Return to an ID
 

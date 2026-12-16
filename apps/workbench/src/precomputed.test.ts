@@ -89,6 +89,42 @@ it('reports the original size error even if discarding the stream fails', async 
   expect(cancel).toHaveBeenCalledTimes(2);
 });
 
+it.each([
+  { length: '2', encoding: undefined },
+  { length: '4', encoding: 'IDENTITY' },
+])(
+  'rejects a declared part length of $length before reading the body',
+  async ({ length, encoding }) => {
+    const { fetch, source, signal } = setup();
+    const headers = new Headers({ 'content-length': length });
+    if (encoding) {
+      headers.set('content-encoding', encoding);
+    }
+    const pull = vi.fn(() => {
+      throw new Error('Unexpected body read');
+    });
+    const cancel = vi.fn();
+    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    fetch.mockResolvedValueOnce(new Response(body, { headers }));
+
+    await expect(source.loadPart(source.root, signal)).rejects.toThrow(
+      'Invalid map response length',
+    );
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  },
+);
+
+it('checks decoded part sizes and allows smaller location responses', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockResolvedValueOnce(
+    new Response('abc', { headers: { 'content-length': '2', 'content-encoding': 'gzip' } }),
+  );
+  expect((await source.loadPart(source.root, signal)).byteLength).toBe(3);
+  fetch.mockResolvedValueOnce(new Response('null', { headers: { 'content-length': '4' } }));
+  await expect(source.locate('a', signal)).resolves.toBeNull();
+});
+
 it('rejects oversize headers, decoded bodies and truncated parts', async () => {
   const { fetch, source, signal } = setup();
   const observe = vi.fn();

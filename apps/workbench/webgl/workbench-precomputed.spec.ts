@@ -14,6 +14,12 @@ import {
 
 const base = '/assets/precomputed';
 
+// Exercise the decoder after a complete transfer. A length mismatch cancels the fetch.
+async function corruptPart(path: string) {
+  const body = await readFile('dist' + path);
+  return { contentType: 'application/octet-stream', body: body.fill(0) };
+}
+
 async function mapFixture() {
   const html = await readFile('dist/index.html', 'utf8');
   const json = html.match(/<script [^>]*id="precomputed-root"[^>]*>([^<]+)<\/script>/)![1]!;
@@ -146,12 +152,9 @@ for (const mode of ['plan', 'isometric'] as const) {
           reads.push(new URL(request.url()).pathname);
         }
       });
-      function interrupt() {
-        return page.route(
-          '**' + child,
-          (route) => route.fulfill({ contentType: 'application/octet-stream', body: 'invalid' }),
-          { times: 1 },
-        );
+      async function interrupt() {
+        const response = await corruptPart(child);
+        await page.route('**' + child, (route) => route.fulfill(response), { times: 1 });
       }
       await interrupt();
       await openApp(page, 'scene=precomputed&mode=' + mode + '&motion=reduce&drawer=controls');
@@ -241,9 +244,8 @@ test('distinguishes a corrupt overview from a renderer failure and recovers on r
   page,
 }) => {
   const { path } = await mapFixture();
-  await page.route('**' + path, (route) =>
-    route.fulfill({ contentType: 'application/octet-stream', body: 'invalid' }),
-  );
+  const response = await corruptPart(path);
+  await page.route('**' + path, (route) => route.fulfill(response));
   await page.goto('https://workbench.test/?scene=precomputed&drawer=controls');
   await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
     'MAP UNAVAILABLE',
