@@ -1452,6 +1452,35 @@ it.each([false, true])(
   },
 );
 
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'reaches a visible roof when three competing prefixes fill %s out of order',
+  async (onlyLimit) => {
+    const { camera, frame, reply, pending, finish, open, runtime, reads } = roofMap(
+      ['ACDE', 'FGH', 'IJ'],
+      'ACDFGH',
+      {
+        onlyLimit,
+        heights: { E: [100, 10, 10, 101, 10, 10, 10], H: [100, 100], J: [100, 100] },
+      },
+    );
+    open();
+    camera.flyTo({ centerU: -82, centerV: -82, zoom: 10 }, 0);
+    // Each reply opens a deeper branch. Without forward progress D, G and I
+    // evict one another before any terminal can supply its roof.
+    for (const name of 'ACFI') {
+      frame();
+      await reply(name);
+    }
+    const shown = await finish();
+    expect(shown.view.targets.visible('E0')).toBe(true);
+    expect(pending()).toHaveLength(0);
+    const settled = reads.length;
+    expect(frame().count).toBe(shown.count);
+    expect(reads).toHaveLength(settled);
+    expect(runtime.detail().pending).toBe(0);
+  },
+);
+
 it('restores a temporarily unaffordable probe when a competing reservation is released', async () => {
   const { runtime, camera, row, frame, reads, requests, id } = roofMap(undefined, 'AE');
   const offset = 0.2 - Math.sqrt(1.5) * row.height - 6.8;

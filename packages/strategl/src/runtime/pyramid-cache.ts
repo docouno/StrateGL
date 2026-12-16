@@ -692,15 +692,17 @@ export function createPyramidCache(
         tentative ||= entry.parentPartId !== root.ref.partId && !used.has(entry.parentPartId);
       }
     }
-    // A clipped chain can need many intermediate packets before a first
-    // visible roof. Under pressure finish the deepest such prefix first.
-    // Equal depths and calls with spare capacity keep the selector's order.
+    // Under pressure, try an untested child before reopening a prefix.
+    // Otherwise deeper neighbors can keep evicting each other's parents
+    // before a single terminal gets a chance to supply the first roof.
     if (tentative && (bytes > source.cache.maxBytes || records > source.cache.maxRecords)) {
       const depth = (id: number) => {
         const parent = store.entries.get(id)!.parentPartId!;
         return used.has(parent) ? 0 : store.depth(parent);
       };
-      ordered.sort((a, b) => depth(b) - depth(a));
+      ordered.sort(
+        (a, b) => Number(frontier.has(a)) - Number(frontier.has(b)) || depth(b) - depth(a),
+      );
     }
     for (const id of ordered) {
       demand.add(id);
