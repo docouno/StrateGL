@@ -290,16 +290,11 @@ for (const mode of ['plan', 'isometric'] as const) {
         const { engine, step, submissions, host, pixel } = window.runtimeLab;
         const { focus, release } = window.pyramidLab;
         const before = engine.interaction.focusedId;
-        let outcome: string | undefined;
-        const completion = engine.pyramid!.reveal('B1').then((value) => {
-          outcome = value;
-        });
+        const completion = engine.pyramid!.reveal('B1');
         release(partId);
-        for (let i = 0; i < 32 && !outcome; i++) {
-          await Promise.resolve();
-          step(20);
-        }
-        await completion;
+        await window.runtimeLab.ticks(1);
+        step(20);
+        const outcome = await completion;
         const { submittedInstances, requiredInstances } = engine.getStats();
         const active = host
           .querySelector('[aria-activedescendant]')

@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { buildLayoutPyramid, type PyramidSource } from '../src/layout.js';
 import { captureSource, requestRoot, sourceError } from '../src/runtime/pyramid-source.js';
@@ -56,7 +57,7 @@ it('does not consume a late response from a supplier that ignored cancellation',
   requestRoot(request, control.signal, result);
   control.abort();
   requestRoot(request, control.signal, result);
-  await Promise.resolve();
+  await setImmediate();
   expect(loadPart).toHaveBeenCalledTimes(1);
   expect(result.install).not.toHaveBeenCalled();
   expect(result.fail).not.toHaveBeenCalled();

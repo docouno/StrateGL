@@ -1038,7 +1038,7 @@ async function focusTransfer(budget: number, accept: boolean) {
   }
   frame(200);
   const result = installation.reveal('B1');
-  await Promise.resolve();
+  await setImmediate();
   expect(frame(400).transitioning).toBe(true);
   expect(controller.focusedId).toBe('P');
   expect(presentation.focusOrigin).toBe('A0');
