@@ -50,8 +50,8 @@ export interface PyramidCache {
   readonly revision: number;
   detail(): PyramidDetail;
   awaitingCoverage(this: void, ids: readonly number[], key: number): boolean;
-  commit(frame: CacheFrame, selection: Iterable<string>): void;
-  select(ids: Iterable<string>): void;
+  commit(frame: CacheFrame): void;
+  select(ids: readonly string[]): void;
   resolve(
     id: string,
     location: PyramidLocation | undefined,
@@ -127,7 +127,7 @@ export function createPyramidCache(
   const arrivals = new Set<number>();
   const demand = new Set<number>();
   const ordered: number[] = [];
-  const selected = new Set<string>();
+  let selected: readonly string[] = [];
   let route: Route | undefined;
   let disposed = false;
   let lastKey: number | undefined;
@@ -669,12 +669,11 @@ export function createPyramidCache(
     }
   }
 
-  function select(ids: Iterable<string>): void {
+  // The controller publishes a frozen list as soon as selection changes.
+  // Admission can use it even between frames without copying it on every pan.
+  function select(ids: readonly string[]): void {
     if (!disposed) {
-      selected.clear();
-      for (const id of ids) {
-        selected.add(id);
-      }
+      selected = ids;
     }
   }
 
@@ -732,7 +731,7 @@ export function createPyramidCache(
     notify();
   }
 
-  function commit(frame: CacheFrame, selection: Iterable<string>): void {
+  function commit(frame: CacheFrame): void {
     if (disposed) {
       return;
     }
@@ -770,7 +769,6 @@ export function createPyramidCache(
       used.add(id);
     }
     store.touch(used);
-    select(selection);
     setDemand(wanted);
   }
 
@@ -995,7 +993,7 @@ export function createPyramidCache(
     collapsed.clear();
     frontier.clear();
     refusals.clear();
-    selected.clear();
+    selected = [];
     lastError = null;
     reported = null;
     store.clear();

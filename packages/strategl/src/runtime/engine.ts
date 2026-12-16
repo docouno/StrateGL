@@ -500,7 +500,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           pyramid: {
             installation: navigation.installation,
             onIntent: navigation.cancel,
-            onSelection(ids: ReadonlySet<string>) {
+            onSelection(ids: readonly string[]) {
               if (token === lifetime) {
                 cache?.select(ids);
               }
@@ -1565,7 +1565,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Publish input and accessibility before a supplier can observe a new view.
       if (cache && scene === binding && shown && pyramidReady(lifetime)) {
-        cache.commit(lodFrame!, committedPresentation.selected);
+        cache.commit(lodFrame!);
       }
       if (failure) {
         throw failure.error;

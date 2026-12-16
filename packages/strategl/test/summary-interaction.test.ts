@@ -678,7 +678,7 @@ function navigation() {
   return {
     installation,
     onIntent: vi.fn(),
-    onSelection: vi.fn((ids: ReadonlySet<string>) => [...ids]),
+    onSelection: vi.fn((ids: readonly string[]) => ids),
   };
 }
 
@@ -808,6 +808,7 @@ it('binds proposals to their installation and pins only the accepted IDs', () =>
   expect(read).not.toHaveBeenCalled();
   controller.sync({ installation, selection: ['n0'] });
   expect(onSelection).toHaveLastReturnedWith(['n0']);
+  expect(onSelection.mock.calls[0]![0]).toBe(controller.selection);
   expect(presentation.selection).toBe(controller.selection);
   expect(presentation.selection).not.toBe(initial);
   controller.sync({ installation, selection: [] });
@@ -856,6 +857,52 @@ it.each([false, true])(
     ]);
   },
 );
+
+it('updates selected peak addresses without scanning offscreen highlights', () => {
+  const { controller, installation, presentation, part, load, publish } = pyramidFixture(
+    summaryGraph(),
+    true,
+  );
+  const leaf = load(part, 'B');
+  const index = publish([leaf]);
+  if (index.storage !== 'pyramid') {
+    throw new Error('Expected a pyramid');
+  }
+  const { model, silhouettes, part: root } = index.snapshot;
+  const makeView = (active: number[]) =>
+    createRegionView(index, { model, silhouettes, index: root.index }).prepare(camera, {
+      level: Uint8Array.from(model.regions, (region) => (region.children.length ? OPEN : SUMMARY)),
+      active,
+      requiredInstances: null,
+    }).targets;
+  const overview = makeView(model.regions.map((_, i) => i));
+  const empty = makeView([]);
+  const exact = index.view!;
+  controller.sync({ installation, selection: leaf.objects.map(({ id }) => id) });
+  const selected = () => controller.getHighlights().find(({ id }) => id === 'n12');
+  const untouched = controller.getHighlights().find(({ id }) => id === 'n13');
+  function show(view: TargetView) {
+    presentation.prepare(view);
+    presentation.commit();
+    presentation.flush();
+  }
+
+  show(empty);
+  const lookups = vi.spyOn(index.slots, 'get');
+  try {
+    show(overview);
+    expect(selected()).toMatchObject({ address: { source: 'peak' } });
+    show(empty);
+    expect(selected()).toMatchObject({ address: { source: 'object' } });
+    expect(lookups.mock.calls.length).toBeLessThan(leaf.objects.length);
+  } finally {
+    lookups.mockRestore();
+  }
+  show(overview);
+  show(exact);
+  expect(selected()).toMatchObject({ address: { source: 'object' } });
+  expect(controller.getHighlights().find(({ id }) => id === 'n13')).toBe(untouched);
+});
 
 it('requires a committed exact target to complete a reveal of an already visible peak', () => {
   const { controller, part, load, show, stage, focus, presentation } = pyramidFixture();
@@ -946,15 +993,12 @@ async function focusTransfer(budget: number, accept: boolean) {
     { changed: vi.fn(), evict: vi.fn(), error: vi.fn() },
   );
   const demand = part.children.map(({ ref }) => ref.partId);
-  cache.commit(
-    {
-      used: [],
-      demand,
-      demandKey: 0,
-      coverage: { missed: [], waiting: [], deferred: [], sole: null, cheaper: false },
-    },
-    [],
-  );
+  cache.commit({
+    used: [],
+    demand,
+    demandKey: 0,
+    coverage: { missed: [], waiting: [], deferred: [], sole: null, cheaper: false },
+  });
   await setImmediate();
   expect(cache.parts.size).toBe(1 + demand.length);
   const resident = scene.stage(cache.parts);

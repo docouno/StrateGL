@@ -1029,21 +1029,49 @@ export function patchHighlights(
   ];
   // An unchanged ID can move from a summary in the parent to the exact
   // row in its child. Role changes are handled by the regular patch below.
-  if (index.storage === 'pyramid' && view !== index.view) {
-    for (let i = 0; i < current.targets.length; i++) {
-      const item = current.targets[i]!;
+  if (index.storage === 'pyramid' && view !== index.view && current.targets.length) {
+    const { snapshot, view: previous } = index;
+    function rebind(i: number, rank: number) {
+      const item = (merged ?? current.targets)[i]!;
       if (item.storage !== 'pyramid' || item.kind === 'container' || candidates.includes(item.id)) {
-        continue;
+        return;
       }
-      const rank = index.slots.get(item.id)! - index.containerCount;
-      const address = pyramidAddress(index.snapshot, rank, view)!;
+      const address = pyramidAddress(snapshot, rank, view)!;
       if (item.address === address) {
-        continue;
+        return;
       }
       merged ??= [...current.targets];
       const replacement = Object.freeze({ ...item, partId: address.partId, address });
       merged[i] = replacement;
       changes.push(replacement);
+    }
+
+    // On a stable index only visible rows can override the default address.
+    // Include departing peaks so a hidden selection returns to its exact row.
+    if (previous && view && previous.slots.length + view.slots.length < current.targets.length) {
+      for (const shown of [previous, view]) {
+        for (let i = 0; i < shown.slots.length; i++) {
+          const slot = shown.slots[i]!;
+          const rank = slot - index.containerCount;
+          if (
+            rank < 0 ||
+            pyramidAddress(snapshot, rank, previous) === pyramidAddress(snapshot, rank, view)
+          ) {
+            continue;
+          }
+          const id = snapshot.objects[rank]!.id;
+          if (selectedIds.has(id) || id === prevHover || id === prevFocus) {
+            rebind(lowerBoundHighlight(current.targets, index, slot), rank);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < current.targets.length; i++) {
+        const item = current.targets[i]!;
+        if (item.kind !== 'container') {
+          rebind(i, index.slots.get(item.id)! - index.containerCount);
+        }
+      }
     }
   }
   for (let i = 0; i < candidates.length; i++) {
