@@ -62,6 +62,33 @@ const single: LayoutGraph = {
   landmarks: [],
 };
 
+test('a live local LOD scene releases the selection from its first frame', async ({ page }) => {
+  await runtimePage(page);
+  const first = await page.evaluateHandle((graph) => {
+    const { mount, layout } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(layout.layoutGraph(graph)),
+      lod: { maxInstances: 32_000 },
+      interaction: { selection: [] },
+    });
+    engine.interaction.sync({ selection: ['n0'] });
+    return new WeakRef(engine.interaction.selection);
+  }, single);
+  await rendered(page);
+  expect(await first.evaluate((ref) => ref.deref())).toEqual(['n0']);
+  const prior = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.interaction.sync({ selection: [] });
+    engine.panBy(1, 0);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, prior);
+  const session = await page.context().newCDPSession(page);
+  await session.send('HeapProfiler.collectGarbage');
+  await session.detach();
+  expect(await first.evaluate((ref) => ref.deref())).toBeUndefined();
+});
+
 for (const selected of [false, true]) {
   test(`recovers the exact root budget with a pending focus and ${selected ? 'one selection' : 'no selection'}`, async ({
     page,

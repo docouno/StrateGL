@@ -858,7 +858,8 @@ export function createLodFrame(
     focusRevision: 0,
     focusOrigin: null as string | null,
     reveal: null as string | null,
-    selection: interaction.selection,
+    // Only a committed pyramid probe needs to remember the selection.
+    selection: [] as readonly string[],
     revision: 0,
     cost: 0,
     refused: false,
