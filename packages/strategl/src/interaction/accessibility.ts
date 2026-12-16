@@ -80,15 +80,28 @@ const LAZY_SCAN_BUILD_FACTOR = 4;
 const MAX_ANNOUNCEMENT_PASSES = 8;
 let nextTreeId = 0;
 
-function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
-  let release: (() => void) | null = cleanup;
+export interface RuntimeAccessibilityHandle extends AccessibilityHandle {
+  detach(): HTMLElement | undefined;
+}
+
+function createAccessibilityHandle(
+  binding: { clear(): void; root: HTMLElement } | undefined,
+): RuntimeAccessibilityHandle {
+  function detach(): HTMLElement | undefined {
+    const current = binding;
+    binding = undefined;
+    try {
+      current?.clear();
+    } catch (error) {
+      current?.root.remove();
+      throw error;
+    }
+    return current?.root;
+  }
   return {
+    detach,
     dispose() {
-      const fn = release;
-      if (fn !== null) {
-        release = null;
-        fn();
-      }
+      detach()?.remove();
     },
   };
 }
@@ -386,7 +399,8 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  return attachRuntimeAccessibility(surface, options);
+  const handle = attachRuntimeAccessibility(surface, options);
+  return { dispose: () => handle.dispose() };
 }
 
 export function attachRuntimeAccessibility(
@@ -394,7 +408,7 @@ export function attachRuntimeAccessibility(
   options: RuntimeAccessibilityOptions,
   keys?: SurfaceKeys,
   explicitReceiver?: object,
-): AccessibilityHandle {
+): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
   check(
@@ -472,6 +486,7 @@ export function attachRuntimeAccessibility(
   let refreshing = false;
   let refreshPending = false;
 
+  const handle = createAccessibilityHandle({ clear, root });
   activeSurfaces.add(surface);
   try {
     borrowed.push(['aria-activedescendant', surface.getAttribute('aria-activedescendant')]);
@@ -497,11 +512,11 @@ export function attachRuntimeAccessibility(
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
   } catch (error) {
-    dispose();
+    handle.dispose();
     throw error;
   }
 
-  return createAccessibilityHandle(dispose);
+  return handle;
 
   function borrowAttribute(name: string, value: string): void {
     const prior = surface.getAttribute(name);
@@ -1091,10 +1106,7 @@ export function attachRuntimeAccessibility(
     }
   }
 
-  function dispose(): void {
-    if (disposed) {
-      return;
-    }
+  function clear(): void {
     disposed = true;
     const unsub = unsubscribe;
     unsubscribe = noop;
@@ -1107,7 +1119,6 @@ export function attachRuntimeAccessibility(
       index = null;
       targets = undefined;
       selection = EMPTY_SELECTION;
-      root.remove();
       for (let i = borrowed.length - 1; i >= 0; i--) {
         const [attr, value] = borrowed[i]!;
         if (value === null) {
@@ -1117,6 +1128,7 @@ export function attachRuntimeAccessibility(
         }
       }
       borrowed.length = 0;
+      // A blur handler may reattach to this surface during removal.
       activeSurfaces.delete(surface);
     }
   }

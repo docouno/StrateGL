@@ -7,7 +7,7 @@ import {
 import { check, isPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
-  type AccessibilityHandle,
+  type RuntimeAccessibilityHandle,
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
 import {
@@ -417,7 +417,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let published = false;
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
-  let accessibility: AccessibilityHandle | undefined;
+  let accessibility: RuntimeAccessibilityHandle | undefined;
   let surfaceSize: ReturnType<typeof observeRuntimeSurface> | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
@@ -1705,18 +1705,19 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     sample.previewChunkUploads = 0;
   }
 
-  function detachSurfaceAndController(): void {
+  function detachController(): HTMLElement | undefined {
     unsubscribe?.();
     unsubscribe = undefined;
     clearListeners?.();
     clearListeners = undefined;
-    accessibility?.dispose();
+    const tree = accessibility;
     accessibility = undefined;
-    input?.dispose();
-    input = undefined;
     interaction.revoke();
     controller = null;
     presentation = undefined;
+    input?.dispose();
+    input = undefined;
+    return tree?.detach();
   }
 
   function clearSceneBindings(nextFit: Fit | null): {
@@ -1786,6 +1787,30 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { previous, disposeHighlights, pending, pose, edge };
   }
 
+  function releaseSceneResources(
+    renderer: OwnedWebGL2Backend | null,
+    outgoing: ReturnType<typeof clearSceneBindings>,
+    tree: HTMLElement | undefined,
+    clearPreviews: boolean,
+  ): void {
+    try {
+      renderer?.batchSceneChunks(() => {
+        graphHost.dropPending();
+        outgoing.disposeHighlights();
+        if (clearPreviews) {
+          previews?.clear();
+          previews?.resetCommitted();
+        }
+        outgoing.edge?.release(renderer);
+        outgoing.previous?.release(renderer);
+      });
+    } finally {
+      // Removing a focused tree can synchronously close the engine or install
+      // a replacement. Relinquish the controller and all its pages first.
+      tree?.remove();
+    }
+  }
+
   function clearGraph(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
@@ -1809,18 +1834,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
     const expectedLifetime = switchingMode ? ++lifetime : lifetime;
-    const {
-      previous: former,
-      edge,
-      disposeHighlights,
-      pending: pendingPyramid,
-      pose,
-    } = clearSceneBindings(nextFit);
+    const outgoing = clearSceneBindings(nextFit);
+    const { pending: pendingPyramid, pose } = outgoing;
     previews?.resetCommitted();
+    let tree: HTMLElement | undefined;
     if (switchingMode) {
       pyramid = null;
       cameraMap = undefined;
-      detachSurfaceAndController();
+      tree = detachController();
     } else {
       input?.reset(true);
       presentation?.clear(next?.installation ?? null, !previous && !next);
@@ -1833,16 +1854,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend;
     mutate(() => {
       try {
-        renderer?.batchSceneChunks(() => {
-          graphHost.dropPending();
-          disposeHighlights();
-          if (clearPreviews || switchingMode) {
-            previews?.clear();
-            previews?.resetCommitted();
-          }
-          edge?.release(renderer);
-          former?.release(renderer);
-        });
+        releaseSceneResources(renderer, outgoing, tree, clearPreviews || switchingMode);
       } finally {
         try {
           previous?.stop();
@@ -1870,7 +1882,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         presentation!.clear(next?.installation ?? null, !next);
       } catch (error) {
-        detachSurfaceAndController();
+        detachController()?.remove();
         if (!disposed) {
           interaction = createInteractionSlot(false);
         }
@@ -2086,12 +2098,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const detachedGraph = graphHost.takeForExplicitScene();
     graphHost.clearTransient();
-    const { previous, edge, disposeHighlights, pending, pose } = clearSceneBindings(null);
+    const outgoing = clearSceneBindings(null);
     pyramid = null;
-    detachSurfaceAndController();
     // Cover a still-composited canvas before any observer, including abort.
     attachment!.canvas.style.visibility = 'hidden';
-    camera.flyTo(pose ?? camera, 0);
+    const tree = detachController();
+    camera.flyTo(outgoing.pose ?? camera, 0);
     stopFrames();
     if (!preserveStats) {
       clearSampleStats();
@@ -2099,18 +2111,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend!;
     mutate(() => {
       try {
-        renderer.batchSceneChunks(() => {
-          graphHost.dropPending();
-          disposeHighlights();
-          previews?.clear();
-          previews?.resetCommitted();
-          edge?.release(renderer);
-          previous?.release(renderer);
-        });
+        releaseSceneResources(renderer, outgoing, tree, true);
       } finally {
         try {
           try {
-            pending?.abort();
+            outgoing.pending?.abort();
           } finally {
             detachedGraph?.stop();
           }
@@ -2467,7 +2472,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const { opening, pendingHighlights } = graphHost.dispose();
     const { disposeHighlights, previous, edge } = clearSceneBindings(null);
     pyramid = null;
-    detachSurfaceAndController();
+    detachController()?.remove();
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
