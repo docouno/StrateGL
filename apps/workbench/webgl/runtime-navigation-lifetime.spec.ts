@@ -244,32 +244,26 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
       terminal: 0,
     };
     const stale = { ...location.version, data: 'old' };
-    const invalid = [
-      { signal: {} },
-      { location: { ...location, version: false } },
-      { location: { ...location, version: {} } },
-      { location: { ...location, version: { ...stale, data: '' } } },
-      { location: { version: stale } },
-      { location: { ...location, id: '' } },
-      { location: { ...location, id: 1 } },
-      { location: { ...location, terminal: '1' } },
-      { location: { ...location, terminal: -1 } },
-      { location: { ...location, terminal: 0.5 } },
-      { location: { ...location, version: stale, terminal: '1' } },
+    const invalidTargets: unknown[] = [
+      { ...location, version: false },
+      { ...location, version: {} },
+      { ...location, version: { ...stale, data: '' } },
+      { version: stale },
+      { ...location, id: '' },
+      { ...location, id: 1 },
+      { ...location, terminal: '1' },
+      { ...location, terminal: -1 },
+      { ...location, terminal: 0.5 },
+      { ...location, version: stale, terminal: '1' },
     ];
     function detached(error: unknown) {
       return error instanceof TypeError && error.stack === error.toString();
     }
     const badId = await nav.reveal('').catch(detached);
+    const badSignal = await nav.reveal(location.id, { signal: {} as AbortSignal }).catch(detached);
     const rejected = [];
-    for (const options of invalid) {
-      rejected.push(
-        await (
-          'location' in options
-            ? nav.reveal(options.location as typeof location)
-            : nav.reveal(location.id, options as Parameters<typeof nav.reveal>[1])
-        ).catch(detached),
-      );
+    for (const target of invalidTargets) {
+      rejected.push(await nav.reveal(target as typeof location).catch(detached));
     }
     const skipped = await nav.reveal('n13', { signal: AbortSignal.abort() });
     const stillWaiting = !addresses[0]!.signal.aborted && completed.length === 0;
@@ -285,7 +279,8 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     await draw();
     return {
       badId,
-      invalidOptions: rejected.every((result) => result === true),
+      badSignal,
+      invalidTargets: rejected.every((result) => result === true),
       lookups,
       primitiveReasons: addresses.every(({ signal }) => typeof signal.reason === 'string'),
       skipped,
@@ -299,7 +294,8 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
   });
   expect(proof).toMatchObject({
     badId: true,
-    invalidOptions: true,
+    badSignal: true,
+    invalidTargets: true,
     lookups: ['n14', 'n14'],
     primitiveReasons: true,
     skipped: 'cancelled',
@@ -1371,9 +1367,10 @@ test('a failed address or insufficient cache never moves the overview or changes
     step();
     const before = pose();
     const missing = await navigation.reveal('absent');
+    // The root's primary row is already known to start at terminal zero.
     const invalid = await navigation.reveal({
-      id: 'n14',
-      terminal: 0,
+      id: 'R',
+      terminal: 1,
       version: scene.source.root.version,
     });
     const outside = await navigation.reveal({
