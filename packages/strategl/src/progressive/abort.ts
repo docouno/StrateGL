@@ -18,6 +18,16 @@ export function stopWork(controller: AbortController): void {
   controller.abort('Graph work ended');
 }
 
+function dependentSignal(source: AbortSignalLike): AbortSignalLike {
+  // The native brand check accepts signals from other realms. A structural
+  // adapter can inherit AbortSignal.prototype without being a native signal.
+  try {
+    return AbortSignal.any([source as AbortSignal]);
+  } catch {
+    return source;
+  }
+}
+
 /** Observe external cancellation via a private dependent AbortSignal when possible. */
 export function listenForAbort(
   source: AbortSignalLike | undefined,
@@ -27,10 +37,7 @@ export function listenForAbort(
   if (source === undefined || lifetime.aborted) {
     return;
   }
-  const dependent: AbortSignalLike =
-    typeof AbortSignal !== 'undefined' && source instanceof AbortSignal
-      ? AbortSignal.any([source])
-      : source;
+  const dependent = dependentSignal(source);
   const aborted = dependent.aborted;
   if (lifetime.aborted) {
     return;
@@ -39,18 +46,21 @@ export function listenForAbort(
     abort();
     return;
   }
-  let released = false;
+  // A host can retain or queue its listener even after removal. Disconnect
+  // the callback (and the work it owns) before calling back into the host.
+  let notify: (() => void) | undefined = abort;
+  const listener = () => notify?.();
   function release(): void {
-    if (released) {
+    if (!notify) {
       return;
     }
-    released = true;
+    notify = undefined;
     lifetime.removeEventListener('abort', release);
     detach();
   }
   function detach(): void {
     try {
-      dependent.removeEventListener('abort', abort);
+      dependent.removeEventListener('abort', listener);
     } catch {
       // A broken host signal must not block teardown or release of owned resources.
     }
@@ -62,19 +72,19 @@ export function listenForAbort(
   let cancelled: boolean;
   try {
     try {
-      dependent.addEventListener('abort', abort, { once: true });
+      dependent.addEventListener('abort', listener, { once: true });
     } finally {
-      if (released) {
+      if (!notify) {
         detach();
       }
     }
-    cancelled = !released && dependent.aborted;
+    cancelled = !!notify && dependent.aborted;
   } catch (error) {
     // Registration owns both listeners until the last host read succeeds.
     release();
     throw error;
   }
-  if (released) {
+  if (!notify) {
     return;
   }
   if (cancelled) {

@@ -5,7 +5,7 @@ import type { PyramidLocation } from '../layout/pyramid.js';
 import { listenForAbort, validateAbortSignal } from '../progressive/abort.js';
 import { fitBoundsPose, type ViewportCamera } from '../viewport/camera.js';
 import type { PyramidCache, PyramidDestination } from './pyramid-cache.js';
-import type { PyramidNavigation, PyramidRevealResult } from './pyramid-source.js';
+import { sourceError, type PyramidNavigation, type PyramidRevealResult } from './pyramid-source.js';
 import { OPEN_PITCH } from './selector.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 
@@ -143,7 +143,8 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
   }
 
   function fail(command: Intent, error: unknown) {
-    finish(command, 'error', error instanceof Error ? error : new Error('Cannot reveal target'));
+    // Reading a host error can start another command. Check ownership last.
+    finish(command, 'error', sourceError(error, 'Cannot reveal target'));
   }
 
   function active(command: Intent) {

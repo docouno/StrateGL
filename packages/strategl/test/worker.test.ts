@@ -1196,7 +1196,7 @@ it.each([
         }
         return false;
       },
-      addEventListener(_type: 'abort', listener: () => void) {
+      addEventListener: vi.fn((_type: 'abort', listener: () => void) => {
         if (cancel === 'before') {
           lifetime.abort();
         }
@@ -1208,7 +1208,7 @@ it.each([
         if (failure === 'add') {
           throw new Error('Registration failed');
         }
-      },
+      }),
       removeEventListener: vi.fn((_type: 'abort', listener: () => void) => {
         listeners.delete(listener);
       }),
@@ -1217,7 +1217,10 @@ it.each([
     expect(abort).not.toHaveBeenCalled();
     expect(observed).toEqual(cancel === 'after' ? [0] : []);
     expect(signal.removeEventListener).toHaveBeenCalledTimes(cancel === 'none' ? 1 : 2);
-    expect(signal.removeEventListener).toHaveBeenCalledWith('abort', abort);
+    expect(signal.removeEventListener).toHaveBeenCalledWith(
+      'abort',
+      signal.addEventListener.mock.calls[0]![1],
+    );
     expect(listeners.size).toBe(0);
     expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
   },
@@ -1248,14 +1251,17 @@ it('catches a silent abort just before the adapter registers its listener', () =
   const abort = vi.fn();
   const adapter = {
     aborted: false,
-    addEventListener() {
-      this.aborted = true;
-    },
+    addEventListener: vi.fn<(type: 'abort', listener: () => void) => void>(() => {
+      adapter.aborted = true;
+    }),
     removeEventListener: vi.fn(),
   };
   expect(listenForAbort(adapter, abort, lifetime.signal)).toBeUndefined();
   expect(abort).toHaveBeenCalledOnce();
-  expect(adapter.removeEventListener).toHaveBeenCalledWith('abort', abort);
+  expect(adapter.removeEventListener).toHaveBeenCalledWith(
+    'abort',
+    adapter.addEventListener.mock.calls[0]![1],
+  );
   expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
 });
 
@@ -1282,6 +1288,8 @@ it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, 
   expect(() => bound!.release()).not.toThrow();
   expect(() => lifetime1.abort()).not.toThrow();
   expect(removals).toBe(1);
+  // The host can still invoke its saved listener after a failed removal.
+  onAbort!();
   expect(abortCalls).toBe(0);
 
   // Synchronous abort during dependent.addEventListener cleans up without returning a stale binding.

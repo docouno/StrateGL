@@ -150,6 +150,82 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
   return probe;
 }
 
+test('cancels a lookup through a foreign signal and a structural wrapper', async ({ page }) => {
+  const probe = await delayed(page);
+  const proof = await probe.evaluate(async ({ addresses, draw }) => {
+    const { engine, ticks } = window.runtimeLab;
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const foreign = frame.contentWindow as Window & typeof globalThis;
+    const external = new foreign.AbortController();
+    external.signal.addEventListener('abort', (event) => event.stopImmediatePropagation());
+    const local = new AbortController();
+    const wrapped: AbortSignalLike = {
+      get aborted() {
+        return local.signal.aborted;
+      },
+      addEventListener: local.signal.addEventListener.bind(local.signal),
+      removeEventListener: local.signal.removeEventListener.bind(local.signal),
+    };
+    Object.setPrototypeOf(wrapped, AbortSignal.prototype);
+    const results = [];
+    for (const [controller, signal] of [
+      [external, external.signal],
+      [local, wrapped],
+    ] as const) {
+      const command = engine.pyramid!.reveal('n14', { signal });
+      await ticks(1);
+      controller.abort();
+      const lookup = addresses.at(-1)!;
+      lookup.send(true);
+      await draw();
+      results.push({ cancelled: lookup.signal.aborted, outcome: await command });
+    }
+    frame.remove();
+    return results;
+  });
+  expect(proof).toEqual([
+    { cancelled: true, outcome: 'cancelled' },
+    { cancelled: true, outcome: 'cancelled' },
+  ]);
+});
+
+test('reads signal errors before deciding which command owns the diagnostic', async ({ page }) => {
+  const probe = await delayed(page);
+  const proof = await probe.evaluate(async ({ draw, observe }) => {
+    const nav = window.runtimeLab.engine.pyramid!;
+    const start = (error: Error) =>
+      nav.reveal('n13', {
+        signal: {
+          aborted: false,
+          addEventListener() {
+            throw error;
+          },
+          removeEventListener() {},
+        },
+      });
+    const unreadable = Proxy.revocable(new Error(), {});
+    unreadable.revoke();
+    const first = await start(unreadable.proxy);
+    let newer: Promise<string> | undefined;
+    const second = await start(
+      Object.defineProperty(new Error(), 'message', {
+        get() {
+          newer = nav.reveal('R');
+          return 'stale diagnostic';
+        },
+      }),
+    );
+    await draw();
+    return { first, second, result: await newer, state: observe().pyramid };
+  });
+  expect(proof).toMatchObject({
+    first: 'error',
+    second: 'cancelled',
+    result: 'focused',
+    state: { state: 'ready', detail: { lastError: null } },
+  });
+});
+
 test('invalid and pre-aborted lookups preserve a pending address until real cancellation', async ({
   page,
 }) => {
