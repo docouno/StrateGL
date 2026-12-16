@@ -109,6 +109,12 @@ export function captureSource(input: PyramidScene): CapturedSource {
   };
 }
 
+// Own the chain even if starting or adopting the supplier's promise throws.
+// Keep the executor's reference to start out of the pending callbacks' scope.
+function invoke<T>(start: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve) => resolve(start()));
+}
+
 /** A supplier may ignore cancellation forever. Its Promise must keep neither
  * the consuming engine nor the packet that described the expected result. */
 export function request<T>(
@@ -126,13 +132,7 @@ export function request<T>(
     receiver = undefined;
   };
   signal.addEventListener('abort', detach, { once: true });
-  let result: Promise<T>;
-  try {
-    result = start();
-  } catch (error) {
-    result = Promise.reject(new Error(errorMessage(error, 'Pyramid source failed')));
-  }
-  void Promise.resolve(result)
+  void invoke(start)
     .then((value) => current()?.install(value))
     .catch((error) => current()?.fail(error))
     .finally(() => signal.removeEventListener('abort', detach));

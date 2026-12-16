@@ -1,3 +1,4 @@
+import { setImmediate as settle } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import {
   buildLayoutPyramid,
@@ -160,11 +161,6 @@ function openCache(
     cache,
     root,
   };
-}
-
-async function settle() {
-  await Promise.resolve();
-  await Promise.resolve();
 }
 
 it.each(['maxBytes', 'maxRecords'] as const)(
@@ -730,6 +726,34 @@ it.each([true, false])('keeps observer errors outside a retry (hint %s)', async 
     control.abort();
   }
 });
+
+it.each(['then', 'constructor'])(
+  'releases a reservation when reading a supplier promise %s throws',
+  async (key) => {
+    const { runtime, ids, packets, reveal } = prepare(leaves(), 8, {
+      loadPart({ partId }) {
+        return Object.defineProperty(Promise.resolve(packets.get(partId)!.slice(0)), key, {
+          get() {
+            throw new Error('Cannot adopt the reply');
+          },
+        });
+      },
+    });
+    runtime.commit(cut(1, [ids[0]!]), []);
+    expect(await reveal('A1').result).toBe('error');
+    expect(runtime.detail()).toMatchObject({
+      failed: 1,
+      pending: 0,
+      reservedBytes: 0,
+      reservedRecords: 0,
+      lastError: {
+        operation: 'part',
+        partId: ids[0],
+        error: { message: 'Cannot adopt the reply' },
+      },
+    });
+  },
+);
 
 it('treats a synchronous supplier throw as a failed operation without stranding a route', async () => {
   const { runtime, ids, reveal } = prepare(leaves(), 8, {
