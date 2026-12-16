@@ -28,7 +28,7 @@ import { prepareLabels } from '../labels/placement.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
-import type { PyramidVersion } from '../layout/pyramid.js';
+import type { PyramidEdge, PyramidVersion } from '../layout/pyramid.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { GraphSource, GraphState, WorkerLike } from '../progressive/source.js';
@@ -555,6 +555,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     heightCss: 0,
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
+  let selectedPyramidEdge: PyramidEdge | null = null;
   let requested: RequestedEdge | undefined;
   let residentEdge: RequestedEdge | undefined;
   let patchGeneration = 0;
@@ -1705,11 +1706,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   } {
     const loading = request;
     const outgoing = navigation;
+    outgoing?.revoke();
+    selectedPyramidEdge = null;
+    sample.edgeHighlight = null;
+    edgeStats.edgeId = '';
+    edgeStats.status = 'hidden';
     const releasePublished = presentation?.releasePublished;
     const pending = loading && {
       abort() {
         try {
-          outgoing?.dispose(releasePublished);
+          outgoing?.abort(releasePublished);
         } finally {
           loading.abort('Pyramid installation ended');
           revoking.delete(this);
@@ -2236,6 +2242,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           });
           residentRevision = cache.revision;
           navigation = createPyramidNavigation(cache, {
+            live: () =>
+              token === lifetime && !disposed && pyramid?.state === 'ready' && !backendFailed(),
+            selectEdge(edge) {
+              if (edge === selectedPyramidEdge) {
+                return;
+              }
+              selectedPyramidEdge = edge;
+              if (preparing) {
+                framePatched = true;
+              }
+              invalidate();
+            },
             publishing: () => preparing || !!presentation?.publishing,
             // A reentrant draw can hide the surface for a frame. Only
             // starting a command requires a published view in that gap.
@@ -2415,7 +2433,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       attached.canvas.style.visibility = 'hidden';
     }
     const { opening, pendingHighlights } = graphHost.dispose();
-    const { disposeHighlights, previous } = clearSceneBindings(null);
+    const { disposeHighlights, previous, edge } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
     loop.dispose();
@@ -2438,8 +2456,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     try {
       try {
         try {
-          if (previous?.storage === 'pyramid' && renderer) {
+          if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
             renderer.batchSceneChunks(() => {
+              edge?.release(renderer);
               disposeHighlights();
               previous.release(renderer);
             }, true);
@@ -2615,10 +2634,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return disposed ? [] : world.specimens;
     },
     get highlightedEdgeId() {
-      return requested?.edgeId ?? null;
+      return selectedPyramidEdge?.id ?? requested?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
       alive();
+      check(
+        pyramid?.state !== 'loading' && pyramid?.state !== 'ready' && scene?.storage !== 'pyramid',
+        'Use the map handle to highlight a pyramid edge',
+      );
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
       if ((requested?.edgeId ?? null) === edgeId) {
         return;

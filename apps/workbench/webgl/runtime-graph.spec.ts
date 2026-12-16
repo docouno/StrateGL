@@ -1595,6 +1595,7 @@ test('handles reentrant setScene(snapshot) inside pyramid abort during setGraph 
         cache: limits,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {
@@ -1808,6 +1809,7 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       scene: {
         source: {
           root: pyramidRoot,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart() {
             loadStarted = true;

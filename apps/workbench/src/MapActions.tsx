@@ -45,9 +45,7 @@ export function MapActions({
       }
     };
     const location = window.__observeWorkbench && window.__navigationLocation?.(id);
-    map
-      .reveal(id, { signal: request.signal, ...(location && { location }) })
-      .then(finish, () => finish('error'));
+    map.reveal(location ?? id, { signal: request.signal }).then(finish, () => finish('error'));
   }
 
   return (

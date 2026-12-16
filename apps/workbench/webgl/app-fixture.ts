@@ -186,11 +186,22 @@ export const test = base.extend({
       const path = new URL(route.request().url()).pathname;
       const mime =
         path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
-      if (/^\/assets\/precomputed\/(?:\d+\.bin|location\/\w+\.json)$/.test(path)) {
-        await route.fulfill({
-          contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
-          body: await readFile('dist' + path),
-        });
+      if (
+        /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
+          path,
+        )
+      ) {
+        try {
+          await route.fulfill({
+            contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+            body: await readFile('dist' + path),
+          });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+          await route.fulfill({ status: 404, body: 'Unknown map asset' });
+        }
         return;
       }
       if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {

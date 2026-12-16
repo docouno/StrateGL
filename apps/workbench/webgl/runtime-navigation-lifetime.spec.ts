@@ -56,6 +56,7 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
       const lookups: string[] = [];
       const source: PyramidSource = {
         root: data.root,
+        loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
         async locate(id, signal) {
           lookups.push(id);
           const value = await scene.source.locate(id, signal);
@@ -243,7 +244,7 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
       terminal: 0,
     };
     const stale = { ...location.version, data: 'old' };
-    const invalid: unknown[] = [
+    const invalid = [
       { signal: {} },
       { location: { ...location, version: false } },
       { location: { ...location, version: {} } },
@@ -263,7 +264,11 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     const rejected = [];
     for (const options of invalid) {
       rejected.push(
-        await nav.reveal(location.id, options as Parameters<typeof nav.reveal>[1]).catch(detached),
+        await (
+          'location' in options
+            ? nav.reveal(options.location as typeof location)
+            : nav.reveal(location.id, options as Parameters<typeof nav.reveal>[1])
+        ).catch(detached),
       );
     }
     const skipped = await nav.reveal('n13', { signal: AbortSignal.abort() });
@@ -333,7 +338,7 @@ for (const stage of ['queued lookup', 'budget refusal'] as const) {
         } else {
           // The root-only cache rejects this path synchronously. The reveal still
           // has to consume its result in a microtask.
-          command = navigation.reveal('n13', { location });
+          command = navigation.reveal(location);
         }
         gl.getExtension('WEBGL_lose_context')!.loseContext();
         return { outcome: await command, lookups: lab.locates.length };
@@ -1366,11 +1371,15 @@ test('a failed address or insufficient cache never moves the overview or changes
     step();
     const before = pose();
     const missing = await navigation.reveal('absent');
-    const invalid = await navigation.reveal('n13', {
-      location: { id: 'n14', terminal: 0, version: scene.source.root.version },
+    const invalid = await navigation.reveal({
+      id: 'n14',
+      terminal: 0,
+      version: scene.source.root.version,
     });
-    const outside = await navigation.reveal('n13', {
-      location: { id: 'n13', terminal: 0xffff_ffff, version: scene.source.root.version },
+    const outside = await navigation.reveal({
+      id: 'n13',
+      terminal: 0xffff_ffff,
+      version: scene.source.root.version,
     });
     const diagnostic = engine.getStats().pyramid;
     const budget = await navigation.reveal('n13');
@@ -1458,7 +1467,7 @@ test('reveals a primary from its parent without waiting for its contents', async
       const navigation = engine.pyramid!;
       const start = engine.interaction.getTarget('A1');
       const hint = { ...address, version: { ...address.version } };
-      const pending = navigation.reveal('A1', { location: hint });
+      const pending = navigation.reveal(hint);
       hint.version.layout = 'changed';
       hint.terminal++;
       release(carrier);

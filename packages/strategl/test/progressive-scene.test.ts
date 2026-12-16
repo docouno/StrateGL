@@ -150,6 +150,7 @@ function pendingPyramid(onAbort: () => void): PyramidScene {
     cache: { maxBytes: 2_097_152, maxRecords: 32_768 },
     source: {
       root: { version, partId: 0, byteLength: 16_384, recordCount: 512 },
+      loadEntityEdges: vi.fn(),
       locate: () => Promise.resolve(null),
       loadPart(_ref, signal) {
         signal.addEventListener('abort', onAbort);

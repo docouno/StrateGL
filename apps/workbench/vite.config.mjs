@@ -1,20 +1,22 @@
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { devkitWorkspaceSource } from '@docouno/env/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
-import { lodPresets } from './src/lod-presets.ts';
+import { precomputedGraph } from './src/precomputed-graph.ts';
 
 // Serve the same small, immutable map in dev and production. Only the root
-// descriptor belongs in HTML. Parts and locations are requested individually.
+// descriptor belongs in HTML. Parts, locations and edges are requested individually.
 function precomputedMap() {
   const base = '/assets/precomputed';
   let dev;
   let map;
-  function build({ buildLayoutPyramid }) {
+  function build({ buildLayoutPyramid, pyramidEdgeReplyCost }) {
     const files = new Map();
-    const graph = lodPresets['spatial-summaries'].graph();
-    const version = { source: 'workbench', view: 'prisms', data: '1', access: 'all', layout: '1' };
+    const graph = precomputedGraph();
+    const locations = new Map();
+    const version = { source: 'workbench', view: 'prisms', data: '2', access: 'all', layout: '1' };
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     const cache = { maxBytes: 33_554_432, maxRecords: 1_048_576 };
     const root = buildLayoutPyramid(
@@ -23,6 +25,7 @@ function precomputedMap() {
         limits,
         version,
         onLocation(id, terminal) {
+          locations.set(id, terminal);
           files.set(
             '/location/' + encodeURIComponent(id) + '.json',
             JSON.stringify({ version, id, terminal }),
@@ -31,6 +34,49 @@ function precomputedMap() {
       },
       (ref, buffer) => files.set('/' + ref.partId + '.bin', new Uint8Array(buffer)),
     );
+    function key(id) {
+      if (!/^\w+$/.test(id)) {
+        throw new Error('Invalid example asset name');
+      }
+      return encodeURIComponent(id);
+    }
+    function write(path, reply) {
+      const json = JSON.stringify(reply);
+      const { bytes, records } = pyramidEdgeReplyCost(reply);
+      if (
+        Math.max(bytes, Buffer.byteLength(json)) > limits.maxBytes ||
+        records > limits.maxRecords
+      ) {
+        throw new Error('Example edge response exceeds limits');
+      }
+      files.set('/edges/' + path + '.json', json);
+    }
+    const adjacent = new Map(Array.from(locations.keys(), (id) => [id, []]));
+    const address = (end) => ({ ...end, terminal: locations.get(end.entityId) });
+    for (const { id, directed, source, target } of graph.edges) {
+      const edge = { id, directed, source: address(source), target: address(target) };
+      write('by-id/' + key(id), { kind: 'edge', version, edgeId: id, status: 'found', edge });
+      adjacent.get(source.entityId).push(edge);
+      if (source.entityId !== target.entityId) {
+        adjacent.get(target.entityId).push(edge);
+      }
+    }
+    for (const [entityId, rows] of adjacent) {
+      for (let i = 0; i < Math.max(1, rows.length); i++) {
+        const complete = i + 1 >= rows.length;
+        const path = 'adjacent/e_' + key(entityId) + '/' + (i ? 'c_' + key(String(i)) : 'first');
+        write(path, {
+          kind: 'adjacent',
+          version,
+          entityId,
+          cursor: i ? String(i) : null,
+          status: 'page',
+          edges: rows.slice(i, i + 1),
+          complete,
+          nextCursor: complete ? null : String(i + 1),
+        });
+      }
+    }
     const descriptor = {
       root,
       rootId: 'R',

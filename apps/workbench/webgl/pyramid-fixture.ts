@@ -10,6 +10,7 @@ import {
   buildLayoutPyramid,
   type LayoutGraph,
   type LayoutOptions,
+  type PyramidEdgeQuery,
   type PyramidLimits,
   type PyramidLocation,
   type PyramidRef,
@@ -76,6 +77,7 @@ export function delivery(...args: Parameters<typeof fullDelivery>): Delivery {
 interface PyramidLab {
   readonly scene: PyramidScene;
   readonly calls: { ref: PyramidRef; signal: AbortSignal; presented: boolean }[];
+  readonly edgeReads: { query: PyramidEdgeQuery; signal: AbortSignal }[];
   readonly locates: { id: string; signal: AbortSignal }[];
   readonly selections: SelectionChangeEvent[];
   readonly focus: FocusChangeEvent[];
@@ -118,6 +120,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
       hold,
     }) => {
       const calls: PyramidLab['calls'] = [];
+      const edgeReads: PyramidLab['edgeReads'] = [];
       const locates: PyramidLab['locates'] = [];
       const selections: SelectionChangeEvent[] = [];
       const focus: FocusChangeEvent[] = [];
@@ -140,6 +143,10 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
           cache,
           source: {
             root,
+            loadEntityEdges(query, signal) {
+              edgeReads.push({ query, signal });
+              return Promise.reject(new Error('Unexpected edge request'));
+            },
             locate(id, signal) {
               locates.push({ id, signal });
               signal.throwIfAborted();
@@ -172,7 +179,17 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
         };
       }
       const scene = prepare(initial, cache);
-      window.pyramidLab = { scene, calls, locates, selections, focus, states, prepare, release };
+      window.pyramidLab = {
+        scene,
+        calls,
+        edgeReads,
+        locates,
+        selections,
+        focus,
+        states,
+        prepare,
+        release,
+      };
       window.runtimeLab.mount({
         scene,
         viewMode: mode,

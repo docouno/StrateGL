@@ -1,15 +1,23 @@
-import { check, hasPlainObject } from '../guards.js';
+import { check, own } from '../guards.js';
 import { snapshotPyramidVersion } from '../layout/pyramid-format.js';
 import { checkId, uint32 } from '../layout/validation.js';
-import type { PyramidLocation } from '../layout/pyramid.js';
-import { listenForAbort, validateAbortSignal } from '../progressive/abort.js';
+import type { PyramidEdge, PyramidLocation } from '../layout/pyramid.js';
+import { listenForAbort } from '../progressive/abort.js';
 import { fitBoundsPose, type ViewportCamera } from '../viewport/camera.js';
 import type { PyramidCache, PyramidDestination } from './pyramid-cache.js';
 import { sourceError, type PyramidNavigation, type PyramidRevealResult } from './pyramid-source.js';
+import {
+  commandError,
+  commandKeys,
+  commandSignal,
+  createEdgeAccess,
+} from './pyramid-edge-access.js';
 import { OPEN_PITCH } from './selector.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 
 interface Host {
+  live(): boolean;
+  selectEdge(this: void, edge: PyramidEdge | null): void;
   available(phase: 'start' | 'continue'): boolean;
   publishing(): boolean;
   begin(): void;
@@ -31,6 +39,15 @@ interface Intent {
 // after revocation must not retain the installation, supplier or engine.
 function capability(receiver: PyramidNavigation | null) {
   const installation: PyramidNavigation = Object.freeze({
+    loadEntityEdges(input, options) {
+      return (
+        receiver?.loadEntityEdges(input, options) ??
+        Promise.resolve({ status: 'cancelled' } as const)
+      );
+    },
+    setEdgeHighlight(edge) {
+      receiver?.setEdgeHighlight(edge);
+    },
     reveal(id, options) {
       return receiver?.reveal(id, options) ?? Promise.resolve('cancelled' as const);
     },
@@ -47,8 +64,10 @@ function capability(receiver: PyramidNavigation | null) {
 }
 
 function copyHint(location: PyramidLocation): PyramidLocation {
-  check(hasPlainObject(location), 'Expected a pyramid location');
-  const { id, terminal, version } = location;
+  check(commandKeys(location).length === 3, 'Expected a pyramid location');
+  const id = own(location, 'id')!;
+  const terminal = own(location, 'terminal')!;
+  const version = own(location, 'version')!;
   checkId(id, 'location.id');
   uint32(terminal, 'location.terminal');
   return { id, terminal, version: snapshotPyramidVersion(version) };
@@ -96,7 +115,8 @@ export interface NavigationSession {
   cancel(this: void, activation?: string | null): void;
   prepare(camera: ViewportCamera): void;
   commit(frame: NavigationFrame): void;
-  dispose(releasePublished?: () => void): void;
+  revoke(): void;
+  abort(releasePublished?: () => void): void;
 }
 
 export function createPyramidNavigation(cache: PyramidCache, host: Host): NavigationSession {
@@ -160,25 +180,36 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
     }
   }
 
+  const edges = createEdgeAccess(
+    cache.source,
+    cache.root,
+    () => !revoked && host.live(),
+    host.selectEdge,
+  );
   const handle = capability({
-    async reveal(id, options = {}) {
+    loadEntityEdges: edges.loadEntityEdges,
+    setEdgeHighlight: edges.setEdgeHighlight,
+    async reveal(target, options = {}) {
       const before = revision;
       let hint: PyramidLocation | undefined;
-      let signal: ReturnType<typeof validateAbortSignal>;
+      let signal: ReturnType<typeof commandSignal>;
+      let id: string;
       try {
-        checkId(id, 'target');
-        check(hasPlainObject(options), 'Expected reveal options');
-        const { location } = options;
-        hint = location === undefined ? undefined : copyHint(location);
-        signal = validateAbortSignal(options.signal);
+        if (typeof target === 'string') {
+          checkId(target, 'target');
+          id = target;
+        } else {
+          hint = edges.owns(target)
+            ? { id: target.entityId, terminal: target.terminal, version: cache.source.ref.version }
+            : copyHint(target);
+          id = hint.id;
+        }
+        signal = commandSignal(options);
         if (signal?.aborted) {
           return 'cancelled';
         }
       } catch {
-        // A retained rejection must not keep the installation through its lazy stack.
-        const error = new TypeError('Invalid pyramid target ID, location or abort signal');
-        error.stack = error.toString();
-        throw error;
+        throw commandError('Invalid pyramid target, location or abort signal');
       }
       if (revoked || !host.available('start') || before !== revision) {
         return 'cancelled';
@@ -263,15 +294,22 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
         }
       }
     },
-    dispose(releasePublished) {
+    revoke() {
       revoked = true;
       handle.detach();
-      cache.dispose(() => {
-        cancel();
-        // Revocation can interrupt an active descendant's description.
-        // Its ARIA tree is gone, so also finish any queued cancellations.
-        releasePublished?.();
-      });
+      edges.revoke();
+    },
+    abort(releasePublished) {
+      try {
+        cache.dispose(() => {
+          cancel();
+          // Revocation can interrupt an active descendant's description.
+          // Its ARIA tree is gone, so also finish any queued cancellations.
+          releasePublished?.();
+        });
+      } finally {
+        edges.drain();
+      }
     },
   };
 }

@@ -144,3 +144,60 @@ it('rejects oversize headers, decoded bodies and truncated parts', async () => {
   await source.loadPart(source.root, retry);
   expect(observe).toHaveBeenCalledExactlyOnceWith({ type: 'part', signal: retry });
 });
+
+const version = { source: 'source', view: 'v', access: 'a', layout: 'l', data: 'd' };
+const limits = { maxBytes: 32, maxRecords: 20 };
+const edge = { kind: 'edge', edgeId: '.', version, limits } as const;
+const adjacent = { kind: 'adjacent', entityId: '..', cursor: null, version, limits } as const;
+
+it('separates direct, initial and continuation paths and limits 404 to authoritative misses', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockImplementation(() => Promise.resolve(new Response(null, { status: 404 })));
+  await expect(source.loadEntityEdges(edge, signal)).resolves.toEqual({
+    kind: 'edge',
+    edgeId: '.',
+    version,
+    status: 'missing',
+  });
+  await expect(source.loadEntityEdges(adjacent, signal)).resolves.toEqual({
+    kind: 'adjacent',
+    entityId: '..',
+    cursor: null,
+    version,
+    status: 'page',
+    edges: [],
+    complete: true,
+    nextCursor: null,
+  });
+  await expect(source.loadEntityEdges({ ...adjacent, cursor: 'a/b' }, signal)).rejects.toThrow(
+    'continuation',
+  );
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    '/maps/one/edges/by-id/..json',
+    '/maps/one/edges/adjacent/e_../first.json',
+    '/maps/one/edges/adjacent/e_../c_a%2Fb.json',
+  ]);
+  for (const [, init] of fetch.mock.calls) {expect(init?.signal).toBe(signal);}
+});
+
+it('bounds decoded bodies, rejects truncated JSON, transport errors and late successes', async () => {
+  const { fetch, source, signal } = setup();
+  for (const [body, message] of [
+    [new Response('{}', { headers: { 'content-length': '3' } }), 'Truncated'],
+    [new Response('{}', { headers: { 'content-length': '1' } }), 'Oversized'],
+    [new Response(' '.repeat(31) + '{}', { headers: { 'content-encoding': 'gzip' } }), 'Oversized'],
+    [new Response('{}', { status: 206 }), 'unavailable'],
+    [new Response(null, { status: 503 }), 'unavailable'],
+    [new Response('{'), 'JSON'],
+  ] as const) {
+    fetch.mockResolvedValueOnce(body);
+    await expect(source.loadEntityEdges(edge, signal)).rejects.toThrow(message);
+  }
+  fetch.mockRejectedValueOnce(new Error('offline'));
+  await expect(source.loadEntityEdges(adjacent, signal)).rejects.toThrow('offline');
+  const controller = new AbortController();
+  fetch.mockResolvedValueOnce(new Response('{}'));
+  const late = source.loadEntityEdges(edge, controller.signal);
+  controller.abort();
+  await expect(late).rejects.toHaveProperty('name', 'AbortError');
+});

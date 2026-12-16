@@ -46,6 +46,9 @@ interface CacheFrame {
 }
 
 export interface PyramidCache {
+  readonly source: CapturedSource;
+  readonly root: PyramidPart;
+  readonly store: PyramidResidency;
   readonly parts: ReadonlyMap<number, PyramidPart>;
   readonly revision: number;
   detail(): PyramidDetail;
@@ -1016,6 +1019,9 @@ export function createPyramidCache(
   }
 
   return {
+    source,
+    root,
+    store,
     parts: store.parts,
     get revision() {
       return store.revision;

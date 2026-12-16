@@ -418,6 +418,7 @@ test('distinguishes a missing roof from clickable background outside the map', a
           cache: initial.cache,
           source: {
             root: initial.root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: (id) => Promise.resolve(initial.locations.find((row) => row.id === id) ?? null),
             loadPart({ partId }, signal) {
               if (partId === held) {

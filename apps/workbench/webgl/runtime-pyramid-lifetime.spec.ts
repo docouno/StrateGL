@@ -28,6 +28,7 @@ test('a retained cancellation listener and stalled lookup release every revoked 
     for (let i = 0; i < 12; i++) {
       const source: PyramidSource = {
         ...scene.source,
+        loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
         locate(_id, signal) {
           lookups.push(new WeakRef(signal));
           return stalled;
@@ -81,6 +82,7 @@ test('rejects invalid source options before reading accents or calling the host'
     let iterations = 0;
     const source: PyramidSource = {
       root,
+      loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
       locate: () => Promise.resolve(null),
       loadPart() {
         calls++;
@@ -547,6 +549,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
             cache: payload.cache,
             source: {
               root: payload.root,
+              loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
               locate: () => Promise.resolve(null),
               loadPart() {
                 mountCalls++;
@@ -573,6 +576,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
           cache: payload.cache,
           source: {
             root: payload.root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart() {
               return new Promise<ArrayBuffer>((resolve) => {
@@ -607,6 +611,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
           cache: payload.cache,
           source: {
             root: payload.root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
           },
@@ -640,6 +645,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
         },
         source: {
           root: customRoot,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () => Promise.resolve(customBytes.slice(0)),
         },
@@ -665,6 +671,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
           cache: payload.cache,
           source: {
             root: payload.root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
           },
@@ -755,6 +762,7 @@ test('aborts pending pyramid request and rotates interaction before onStateChang
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             pendingSignal = signal;
@@ -803,6 +811,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
           cache,
           source: {
             root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
           },
@@ -862,6 +871,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
@@ -903,6 +913,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
@@ -942,6 +953,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
         },
@@ -967,6 +979,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {
@@ -995,6 +1008,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
@@ -1062,6 +1076,7 @@ test('rejects active scene commands while a staged pyramid waits for its first f
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
@@ -1153,6 +1168,7 @@ test('rejects active scene commands while a staged pyramid waits for its first f
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
@@ -1234,6 +1250,7 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             loadingSignal = signal;
@@ -1288,6 +1305,7 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal2 = signal;
@@ -1342,6 +1360,7 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
           cache,
           source: {
             root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
           },
@@ -1361,6 +1380,7 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
         cache,
         source: {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {

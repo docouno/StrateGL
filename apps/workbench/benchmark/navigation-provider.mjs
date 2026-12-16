@@ -88,6 +88,10 @@ async function listen(host, maps) {
       return respond(response, 200, asset.body, asset.type);
     }
 
+    if (/^\/maps\/[^/]+\/edges\//.test(pathname)) {
+      requests.push({ seq: ++seq, operation: 'edges', status: 'unexpected', pathname });
+      return respond(response, 400);
+    }
     const path = /^\/maps\/(initial|regrouped)\/(?:(\d+)\.bin|location\/([^/]+)\.json)$/.exec(
       pathname,
     );

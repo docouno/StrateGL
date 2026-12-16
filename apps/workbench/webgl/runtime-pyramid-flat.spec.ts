@@ -55,6 +55,7 @@ for (const [mode, raised] of [
         let reads = 0;
         const source: PyramidSource = {
           root,
+          loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
           locate: () => Promise.resolve(null),
           loadPart(ref) {
             if (++reads !== 1 || ref.partId !== root.partId) {

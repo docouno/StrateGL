@@ -12,7 +12,7 @@ it('ignores a superseded result and leaves DOM focus alone after the user leaves
   reveal.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   render(
     <MapActions
-      navigation={{ reveal, retry: vi.fn() }}
+      navigation={{ reveal, retry: vi.fn(), loadEntityEdges: vi.fn(), setEdgeHighlight: vi.fn() }}
       partial={false}
       onFocused={onFocused}
       onReopen={vi.fn()}

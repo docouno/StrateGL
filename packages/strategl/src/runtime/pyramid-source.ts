@@ -6,6 +6,8 @@ import {
 } from '../layout/pyramid-codec.js';
 import { checkBudget } from '../layout/pyramid-format.js';
 import type {
+  PyramidEdge,
+  PyramidEdgeEnd,
   PyramidLimits,
   PyramidLocation,
   PyramidPart,
@@ -17,7 +19,7 @@ import type { AbortSignalLike } from '../progressive/source.js';
 
 export interface PyramidScene {
   readonly source: PyramidSource;
-  /** Bounds a single packet (including the descriptor for the root) or location. */
+  /** Bounds a single packet (including the descriptor for the root) or a single location or edge message. */
   readonly limits: PyramidLimits;
   /** Bounds all resident packets plus reservations for in-flight reads. */
   readonly cache: PyramidLimits;
@@ -25,11 +27,40 @@ export interface PyramidScene {
 
 export type PyramidRevealResult = 'focused' | 'missing' | 'cancelled' | 'budget' | 'error';
 
+declare const continuation: unique symbol;
+
+export interface PyramidEdgeContinuation {
+  readonly [continuation]: 'pyramid-edge-continuation';
+}
+
+export type PyramidEdgeRequest =
+  | { readonly kind: 'edge'; readonly edgeId: string }
+  | { readonly kind: 'adjacent'; readonly entityId: string }
+  | { readonly kind: 'continue'; readonly continuation: PyramidEdgeContinuation };
+
+export type PyramidEdgeResult =
+  | { readonly status: 'found'; readonly edge: PyramidEdge }
+  | { readonly status: 'missing' }
+  | ({ readonly status: 'page'; readonly edges: readonly PyramidEdge[] } & (
+      | { readonly complete: false; readonly continuation: PyramidEdgeContinuation }
+      | { readonly complete: true; readonly continuation: null }
+    ))
+  | { readonly status: 'cancelled' }
+  | { readonly status: 'budget' }
+  | { readonly status: 'error'; readonly error: Error };
+
 export interface PyramidNavigation {
+  /** A new request supersedes a pending edge read, independently of camera navigation. */
+  loadEntityEdges(
+    request: PyramidEdgeRequest,
+    options?: { readonly signal?: AbortSignalLike },
+  ): Promise<PyramidEdgeResult>;
+  /** Only rows returned by this installation can be selected. */
+  setEdgeHighlight(edge: PyramidEdge | null): void;
   /** Move the camera and focus to the confirmed target without changing selection. */
   reveal(
-    id: string,
-    options?: { readonly location?: PyramidLocation; readonly signal?: AbortSignalLike },
+    target: string | PyramidLocation | PyramidEdgeEnd,
+    options?: { readonly signal?: AbortSignalLike },
   ): Promise<PyramidRevealResult>;
   /** Retry failed requests that are still needed by the current view. */
   retry(): void;
@@ -87,6 +118,7 @@ export interface CapturedSource {
   readonly limits: PyramidLimits;
   readonly cache: PyramidLimits;
   readonly read: PyramidSource['loadPart'];
+  readonly loadEntityEdges: PyramidSource['loadEntityEdges'];
   readonly locate: PyramidSource['locate'];
 }
 
@@ -99,12 +131,17 @@ export function captureSource(input: PyramidScene): CapturedSource {
   checkBudget(ref, cache, true);
   const read: unknown = Reflect.get(source, 'loadPart');
   const locate: unknown = Reflect.get(source, 'locate');
-  check(typeof read === 'function' && typeof locate === 'function', 'Missing pyramid supplier');
+  const edges: unknown = Reflect.get(source, 'loadEntityEdges');
+  check(
+    typeof edges === 'function' && typeof read === 'function' && typeof locate === 'function',
+    'Missing pyramid supplier',
+  );
   return {
     limits,
     cache,
     ref,
     read: (read as PyramidSource['loadPart']).bind(source),
+    loadEntityEdges: (edges as PyramidSource['loadEntityEdges']).bind(source),
     locate: (locate as PyramidSource['locate']).bind(source),
   };
 }

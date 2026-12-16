@@ -675,7 +675,12 @@ it.each(['hover', 'sync'])(
 );
 
 function navigation() {
-  const installation: PyramidNavigation = { reveal: vi.fn(), retry: vi.fn() };
+  const installation: PyramidNavigation = {
+    reveal: vi.fn(),
+    retry: vi.fn(),
+    loadEntityEdges: vi.fn(),
+    setEdgeHighlight: vi.fn(),
+  };
   return {
     installation,
     onIntent: vi.fn(),
@@ -1119,6 +1124,7 @@ async function focusTransfer(budget: number, accept: boolean) {
       limits,
       cache: limits,
       read: ({ partId }) => Promise.resolve(buffers.get(partId)!.slice(0)),
+      loadEntityEdges: vi.fn(),
       locate: vi.fn(),
     },
     part,
@@ -1135,6 +1141,8 @@ async function focusTransfer(budget: number, accept: boolean) {
   expect(cache.parts.size).toBe(1 + demand.length);
   const resident = scene.stage(cache.parts);
   const nav = createPyramidNavigation(cache, {
+    live: () => true,
+    selectEdge: vi.fn(),
     publishing: () => presentation.publishing,
     available: () => true,
     begin: () => presentation.beginReveal(),

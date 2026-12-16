@@ -125,7 +125,12 @@ it('cancels a pending navigation from an empty view and drops stale text while b
     {
       interaction: {},
       pyramid: {
-        installation: { reveal: vi.fn(), retry: vi.fn() },
+        installation: {
+          reveal: vi.fn(),
+          retry: vi.fn(),
+          loadEntityEdges: vi.fn(),
+          setEdgeHighlight: vi.fn(),
+        },
         onIntent,
         onSelection: vi.fn(),
       },
@@ -186,7 +191,12 @@ it('rebinds hidden pyramid deliveries without repeating the focused name', () =>
     {
       interaction: {},
       pyramid: {
-        installation: { reveal: vi.fn(), retry: vi.fn() },
+        installation: {
+          reveal: vi.fn(),
+          retry: vi.fn(),
+          loadEntityEdges: vi.fn(),
+          setEdgeHighlight: vi.fn(),
+        },
         onIntent: vi.fn(),
         onSelection: vi.fn(),
       },

@@ -22,6 +22,7 @@ import {
 } from 'strategl';
 import type {
   LayoutGraph,
+  PyramidEdgeReply,
   PyramidLocation,
   PyramidRef,
   PyramidSource,
@@ -168,6 +169,15 @@ const source: PyramidSource = {
     const response = await fetch('/parts/' + ref.partId, { signal: abort });
     return response.arrayBuffer();
   },
+  async loadEntityEdges(query, signal) {
+    const abort: AbortSignal = signal;
+    const response = await fetch('/edges', {
+      method: 'POST',
+      body: JSON.stringify(query),
+      signal: abort,
+    });
+    return (await response.json()) as PyramidEdgeReply;
+  },
   async locate(id, signal) {
     const abort: AbortSignal = signal;
     const response = await fetch('/location/' + encodeURIComponent(id), { signal: abort });
@@ -212,6 +222,12 @@ if (navigation) {
     signal: new AbortController().signal,
   });
   await pending;
+  const page = await navigation.loadEntityEdges({ kind: 'adjacent', entityId: 'node' });
+  if (page.status === 'page' && !page.complete) {
+    navigation.setEdgeHighlight(page.edges[0]!);
+    await navigation.reveal(page.edges[0]!.target);
+    await navigation.loadEntityEdges({ kind: 'continue', continuation: page.continuation });
+  }
   explorer.interaction.sync({ installation: navigation, selection: ['node'] });
 }
 // @ts-expect-error The current navigation handle is owned by the engine.

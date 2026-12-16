@@ -119,6 +119,7 @@ function openCache(
   const locate = vi.fn((id: string) => Promise.resolve(locations.get(id) ?? null));
   const source: PyramidSource = {
     root,
+    loadEntityEdges: vi.fn(),
     locate,
     loadPart({ partId: id }, signal) {
       return new Promise<ArrayBuffer>((resolve, reject) => {
