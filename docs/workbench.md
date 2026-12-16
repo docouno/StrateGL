@@ -32,6 +32,10 @@ Open `/?scene=precomputed&mode=plan&drawer=controls` or choose **Precomputed map
 
 Enter `n13` in **Map ID** and press Enter or **Go**. If the command succeeds while the form still has focus, Workbench moves browser focus to the graph. Press Space to select the target. Then go to `n1` and check that moving keyboard focus preserves selection. Try a container such as `A1`, zoom out and repeat in isometric view. The preset accepts `n0` through `n35` and containers `R`, `A`, `A1`, `A2` and `B`. A cold lookup fetches one `/assets/precomputed/location/<id>.json` file. A resident exact target needs no lookup.
 
+To follow an edge, enter `n1` in **Map ID** and choose **List edges**. Select the `e13` row, then choose **Next page**. The first trace stays selected until you choose `e14` or **Off**. Alternatively enter `e14` in **Edge ID**, choose **Find edge** and select the result. The second link enters `n14.door14` from the right in plan view. The first enters `n13.door13` from above. When B is still loading both traces use the same entrance. **Last frame** reports the submitted path separately from the lookup result.
+
+Choose **Go to n14** to follow the selected endpoint. Listing `n14` instead lets you follow the incoming link back to `n1`. Edge files live under `/assets/precomputed/edges/`. Neither lookup changes the camera. Following a returned end uses its terminal directly. **Retry edges** repeats a failed lookup. Closing the drawer preserves the current page and trace. Reopening the map clears both.
+
 If a detail request fails, you can still use any visible ancestor. Restore connectivity and choose **Retry details** for the current view. The HUD refreshes map warnings when a frame is presented or a map state or error changes. A temporary limit during an outstanding request may appear only on the next update. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
 
 ## Selectable spatial summaries

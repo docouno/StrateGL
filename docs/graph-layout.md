@@ -70,6 +70,8 @@ At large origins a fractional offset can round to a different position even insi
 
 Preparation takes linear space and at most O(N log N) time for the input records, including ports and edges. A request looks up one edge and two owners. It walks only their branches up to the meeting point. With h traversed links and s returned segments, expected query time and temporary space are O(1 + h + s). The headless check uses only the extreme cells of each segment. [Rendering](engine.md#highlight-one-edge) adds work proportional to the number of submitted sections. See [measurements and ADR 03 controls](edge-routing-measurements.md).
 
+[Precomputed maps](precomputed-maps.md#trace-one-edge) use the same physical links and endpoint rules. The two terminal addresses select the relevant branches. A grouping step can partition a leaf or group siblings without adding a physical portal. A temporary entrance on an enclosing region is approached from inside, so the trace stays within the common ancestor. When the destination opens, the path extends to its real port. This does not turn an edge addressed to an enclosing container into a valid exact route.
+
 ## Spacing and free cells
 
 All corners and spans use absolute world units with equal scale on both axes. Coordinates identify lower corners. The grid uses integer units. Use [explicit placements](spatial-snapshots.md#placed-input) for fractional object sizes. A unit footprint occupies one world unit and adjacent slot origins are two units apart. Pass `lod: { maxInstances: 32_000 }` when mounting the packed scene for [adaptive detail](spatial-summaries.md). The engine groups packed rows by their primary and spatial position. A direct block and child containers can expand independently.

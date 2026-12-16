@@ -105,3 +105,9 @@ Each invocation prints a fresh directory under `.artifacts/27-load-map-regions/`
 - Frame and submission intervals cover adjacent active frames, measured at the engine frame clock and the submission callback respectively. Compare p50, p95 and maximum independently from provider elapsed time and time from submitting an ID to the command result.
 - The memory sampler requests Chromium heap and backing storage through CDP and measures the provider process every 20 ms, skipping overlapping probes. Samples can miss short peaks. Provider high-water RSS comes from Linux `maxRSS` in KiB. Chromium memory traces supply renderer high-water RSS.
 - Logical WebGL storage includes the transition targets and charges three bytes per depth pixel for D24. Buffer and vertex array identities, writes, draws and deletions track geometry reuse and disposal. These figures include instrumentation costs, have different scopes and can peak at different times. Keep them separate. They do not measure physical VRAM or GPU completion.
+
+## Tracing precomputed edges
+
+Run `make benchmark-edges` for direct lookup, full adjacency scans, deterministic retries, endpoint navigation in both projections and an isolated memory replay. The target generates the original ADR 03 balanced input and a star with one million objects each. It builds and serves each map in separate Node processes. Chromium consumes the built package through public entry points over loopback HTTP. The inputs, packet store, indexes and `report.json` stay under `.artifacts/29/edges/run.*/`. Use `EDGE_ARTIFACTS_DIR` to choose another output directory.
+
+Read the [procedure and measured results](../../../docs/precomputed-edge-measurements.md) for message accounting, scan verification and memory limitations.
