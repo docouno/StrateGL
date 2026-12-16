@@ -1699,7 +1699,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function clearSceneBindings(nextFit: Fit | null): {
     readonly previous: SceneBinding | null;
     readonly edge: RequestedEdge | undefined;
-    disposeHighlights(): void;
+    readonly disposeHighlights: () => void;
     readonly pending: { abort(): void } | undefined;
     readonly pose: CameraPose | undefined;
   } {
