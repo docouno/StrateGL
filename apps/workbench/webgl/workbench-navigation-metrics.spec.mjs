@@ -50,7 +50,7 @@ test('requires a completed client read for every expansion in this installation'
     };
     const x = { root: 0, child: 1, peak: 0, exact: 2 }[kind];
     const side = { instances: 1, buffers: [1], draws: [kind === 'peak' ? 2 : 0, 0, 1, 6] };
-    const handle = { kind: 'volume', object: kind === 'peak' || kind === 'exact' };
+    const handle = { installation, kind: 'volume', object: kind === 'peak' || kind === 'exact' };
     const geometry = new Map([[1, { handle, anchors: [x, 0, 1, 1, 1] }]]);
     checkCoverage(frame, side, geometry, root, () => null, null, packets(frame));
   }
@@ -76,11 +76,11 @@ test('tracks a terminal across a reversal until its buffer is released', () => {
   const geometry = new Map();
   const owner = residentPages(root, 'plan', null, geometry);
   function upload(id, offset) {
-    const handle = { id, kind: 'volume', object: true };
+    const handle = { id, installation: 1, kind: 'volume', object: true };
     geometry.set(id, { handle, anchors: [offset, 0, 1, 1, 1] });
   }
-  function draw(id, centerU, origin) {
-    const frame = { mode: 'plan', pose: { centerU, centerV: 0, zoom: 16 } };
+  function draw(id, centerU, origin, installation = 1) {
+    const frame = { installation, mode: 'plan', pose: { centerU, centerV: 0, zoom: 16 } };
     const side = { instances: 1, buffers: [id], draws: [origin - centerU, 0, 1, 6] };
     checkCoverage(frame, side, geometry, root, owner, null, () => true);
   }
@@ -92,10 +92,13 @@ test('tracks a terminal across a reversal until its buffer is released', () => {
   draw(2, 1, 2);
   upload(3, 2);
   draw(1, 0, 0);
-  expect(() => releasePage(geometry, 3)).toThrow('Never submitted geometry buffer 3');
+  expect(() => releasePage(geometry, 3, 1)).toThrow('Never submitted geometry buffer 3');
   expect(() => draw(3, 0, 0)).toThrow('Reuploaded a resident object page');
   geometry.delete(3);
-  expect(releasePage(geometry, 1)).toBeNull();
+  // Identical packet coordinates cannot justify carrying an old page across installations.
+  expect(() => draw(1, 0, 0, 2)).toThrow('Drew geometry from another installation');
+  expect(() => releasePage(geometry, 1, 2)).toThrow('Retained geometry across installations');
+  expect(releasePage(geometry, 1, 1)).toBeNull();
   upload(4, 2);
   draw(4, 0, 0);
   expect(() => draw(4, 0, 1)).toThrow('Moved a resident object page');

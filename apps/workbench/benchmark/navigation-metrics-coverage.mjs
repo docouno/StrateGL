@@ -168,9 +168,10 @@ export function residentPages(root, mode, target, geometry) {
   };
 }
 
-export function releasePage(geometry, id, pinned) {
+export function releasePage(geometry, id, installation, pinned) {
   const page = geometry.get(id);
   assert.ok(page, 'Released an unregistered page');
+  assert.equal(page.handle.installation, installation, 'Retained geometry across installations');
   // The first draw determines the owner. An unprotected page has a null owner.
   assert.notEqual(page.owner, undefined, 'Never submitted geometry buffer ' + id);
   assert.ok(!pinned || !page.owner, 'Deleted a page of the selected branch');
@@ -212,6 +213,11 @@ export function checkCoverage(frame, side, geometry, root, owner, target, availa
       continue;
     }
     const { handle, anchors } = op;
+    assert.equal(
+      handle.installation,
+      frame.installation,
+      'Drew geometry from another installation',
+    );
     if (handle.kind === 'perimeter') {
       assert.equal(count, 4);
       assert.ok(fields.has(handle.field), 'Perimeter without its field');

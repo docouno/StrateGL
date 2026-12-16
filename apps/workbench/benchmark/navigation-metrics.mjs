@@ -138,7 +138,7 @@ function checkFrames(windows, profiles, trees, host) {
           continue;
         }
         if (method === 'deleteBuffer') {
-          const protection = releasePage(geometry, handle.id, pinned);
+          const protection = releasePage(geometry, handle.id, op.installation, pinned);
           releasedRoot ||= !!protection?.permanent;
           released++;
         } else {
@@ -191,6 +191,14 @@ function checkFrames(windows, profiles, trees, host) {
           previous?.installation !== installation ||
           previous.storage.generation !== frame.storage.generation
         ) {
+          // A page can outlive its installation without ever being drawn again.
+          for (const { handle } of geometry.values()) {
+            assert.equal(
+              handle.installation,
+              installation,
+              'Retained geometry across installations',
+            );
+          }
           owner = residentPages(
             tree,
             frame.mode,

@@ -120,7 +120,7 @@ export function observeNavigation() {
 
   tap('createBuffer', (_, buffer) => {
     if (buffer) {
-      handles.set(buffer, { id: ++serial });
+      handles.set(buffer, { id: ++serial, installation });
       liveBuffers++;
     }
   });
@@ -148,7 +148,7 @@ export function observeNavigation() {
   tap('deleteBuffer', ([buffer]) => {
     const handle = handles.get(buffer);
     if (handle) {
-      out.writes.push({ method: 'deleteBuffer', handle });
+      out.writes.push({ method: 'deleteBuffer', handle, installation });
       handles.delete(buffer);
       liveBuffers--;
     }
