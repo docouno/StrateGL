@@ -252,7 +252,7 @@ interface ProbeView extends CameraView {
   readonly focusRevision: number;
   readonly focusOrigin: string | null;
   readonly reveal: string | null;
-  readonly selection: readonly string[];
+  readonly selectionRevision: number;
   readonly revision: number;
   readonly cost: number;
   readonly refused: boolean;
@@ -290,7 +290,7 @@ export function createLodFrame(
   highlights: RuntimeHighlights,
   interaction: Pick<
     InteractionPresentation,
-    'intent' | 'focusOrigin' | 'selected' | 'selection' | 'reveal' | 'focusAncestors'
+    'intent' | 'focusOrigin' | 'selected' | 'selectionRevision' | 'reveal' | 'focusAncestors'
   >,
   fromOverview = false,
   isCurrent: () => boolean = () => true,
@@ -838,7 +838,7 @@ export function createLodFrame(
       view.focusRevision === interaction.intent.revision &&
       view.focusOrigin === interaction.focusOrigin &&
       view.reveal === interaction.reveal &&
-      view.selection === interaction.selection
+      view.selectionRevision === interaction.selectionRevision
     );
   }
 
@@ -858,8 +858,7 @@ export function createLodFrame(
     focusRevision: 0,
     focusOrigin: null as string | null,
     reveal: null as string | null,
-    // Only a committed pyramid probe needs to remember the selection.
-    selection: [] as readonly string[],
+    selectionRevision: 0,
     revision: 0,
     cost: 0,
     refused: false,
@@ -878,7 +877,7 @@ export function createLodFrame(
     snapshot.focusRevision = interaction.intent.revision;
     snapshot.focusOrigin = interaction.focusOrigin;
     snapshot.reveal = interaction.reveal;
-    snapshot.selection = interaction.selection;
+    snapshot.selectionRevision = interaction.selectionRevision;
     snapshot.revision = demandKey;
     snapshot.cost = choice.cost;
     snapshot.refused = selector.roofRefused;

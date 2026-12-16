@@ -123,7 +123,7 @@ it.each(['plan', 'isometric'] as const)(
       focusOrigin: 'n1',
       reveal: null,
       focusAncestors: ['A1', 'A', 'R'],
-      selection: [],
+      selectionRevision: 0,
       selected: new Set<string>(),
     };
     const cold = first.replay(camera, 1, 32_000, { interaction: old })(0);
@@ -142,7 +142,7 @@ it.each(['plan', 'isometric'] as const)(
       focusOrigin: null,
       focusAncestors: [],
       reveal: 'n13',
-      selection: [],
+      selectionRevision: 0,
       selected: new Set<string>(),
     };
     const exact = full.replay(camera, 1, 32_000, { interaction })();
@@ -151,7 +151,7 @@ it.each(['plan', 'isometric'] as const)(
     const price = exact.choice.cost;
     expect(exact.count).toBe(price);
     const shared = full.replay(camera, 1, 32_000, {
-      interaction: { ...interaction, selection: ['n13'], selected: new Set(['n13']) },
+      interaction: { ...interaction, selectionRevision: 1, selected: new Set(['n13']) },
     })();
     expect(shared.choice.cost).toBe(price);
 
@@ -256,7 +256,7 @@ it('continues past invisible intermediate summaries to a late exact roof', () =>
     focusOrigin: 'n0',
     reveal: null,
     focusAncestors: ['B', 'A', 'R'],
-    selection: [],
+    selectionRevision: 0,
     selected: new Set<string>(),
   };
   const focused = exact.replay(camera, 1, 32_000, { interaction })();
@@ -355,7 +355,7 @@ it('keeps an exact roof when a retained intermediate summary starts fitting the 
     focusOrigin: null as string | null,
     reveal: null,
     focusAncestors: ['D', 'C', 'A', 'R'],
-    selection: [],
+    selectionRevision: 0,
     selected: new Set<string>(),
   };
   // A costs 11 plus one row of reserve on entry and 11 on replay.
@@ -569,7 +569,7 @@ it.each(['selection', 'focus'])(
       focusOrigin,
       focusAncestors: [],
       reveal: null,
-      selection,
+      selectionRevision: selection.length,
       selected: new Set(selection),
     };
     const options = { interaction, history: warm.lod.history! };
@@ -643,7 +643,7 @@ function isolatedRoof(count = 50) {
     focusOrigin: null as string | null,
     focusAncestors: ['A', 'R'],
     reveal: null,
-    selection: [] as string[],
+    selectionRevision: 0,
     selected: new Set<string>(),
   };
   return {
@@ -665,7 +665,7 @@ it.each([false, true])(
     const draw = model.replay(camera, 1, 11, { interaction });
     aim(6);
     expect(draw().view.targets.visible('B0')).toBe(true);
-    interaction.selection = ['R'];
+    interaction.selectionRevision++;
     interaction.selected.add('R');
     aim(5.5, 8);
     const shown = draw();
@@ -736,7 +736,7 @@ it.each([55, 56])(
     const { camera, interaction, aim, model, partId } = isolatedRoof();
     const draw = model.replay(camera, 1, budget, { interaction });
     expect(draw().view.targets.visible('B49')).toBe(true);
-    interaction.selection = ['B0'];
+    interaction.selectionRevision++;
     interaction.selected.add('B0');
     interaction.intent = { id: 'B', revision: 1 };
     interaction.focusOrigin = 'B';
@@ -757,7 +757,7 @@ it.each([55, 56])(
     expect(withoutFocus.view.targets.unsupported).toBe(budget === 55);
     expect(withoutFocus.count).toBe(budget === 56 ? 56 : 0);
 
-    interaction.selection = [];
+    interaction.selectionRevision++;
     interaction.selected.clear();
     const resume = model.replay(camera, 1, budget, {
       interaction,
@@ -779,23 +779,23 @@ it.each([55, 56])(
 it('requires a fresh opening after an unpaid probe or a drop below the retention threshold', () => {
   const { camera, interaction, aim, model } = isolatedRoof();
   const draw = model.replay(camera, 1, 55, { interaction });
-  interaction.selection = ['B0'];
+  interaction.selectionRevision++;
   interaction.selected.add('B0');
   aim(6);
   expect(draw().choice.requiredInstances).toBe(58);
-  interaction.selection = [];
+  interaction.selectionRevision++;
   interaction.selected.clear();
   aim(5.5);
   expect(draw().view.targets.visible('B0')).toBe(false);
   aim(6);
   expect(draw().count).toBe(50);
-  interaction.selection = ['B0'];
+  interaction.selectionRevision++;
   interaction.selected.add('B0');
   aim(5.1);
   expect(draw().view.targets.unsupported).toBe(true);
   aim(5.1 - 1e-10);
   expect(draw().view.targets.unsupported).toBe(false);
-  interaction.selection = [];
+  interaction.selectionRevision++;
   interaction.selected.clear();
   aim(5.5);
   expect(draw().view.targets.visible('B0')).toBe(false);
@@ -948,7 +948,7 @@ it('keeps the minimum roof price while the cache probes another branch at the sa
     focusOrigin: null,
     focusAncestors: [],
     reveal: null,
-    selection: ['B0'],
+    selectionRevision: 1,
     selected: new Set(['B0']),
   };
   const changed = partial.replay(camera, 1, 12, {
@@ -1032,7 +1032,7 @@ it('extends the focus path when a technical frontier acquires children', () => {
     focusOrigin: 'R',
     focusAncestors: [],
     reveal: null,
-    selection: [],
+    selectionRevision: 0,
     selected: new Set<string>(),
   };
   const cold = project().replay(camera, 1, 122, { interaction })();

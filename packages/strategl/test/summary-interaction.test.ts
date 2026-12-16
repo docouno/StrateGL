@@ -782,14 +782,51 @@ function pyramidFixture(graph = summaryGraph(), controlled = false) {
   };
 }
 
+it('publishes ordered selection changes without repinning the same map paths', () => {
+  const { controller, installation, show, onSelection, presentation } = pyramidFixture(
+    summaryGraph(),
+    true,
+  );
+  show(true);
+  controller.sync({ installation, selection: ['A', 'B'] });
+  const selected = presentation.selected;
+  const revision = presentation.selectionRevision;
+  const highlights = controller.getHighlights();
+  const published: string[][] = [];
+  controller.subscribe(() => published.push([...controller.selection]));
+  controller.sync({ installation, selection: ['B', 'A'] });
+  expect(published).toEqual([['B', 'A']]);
+  expect(controller.getHighlights()).toBe(highlights);
+  expect(presentation.selected).toBe(selected);
+  expect(presentation.selectionRevision).toBe(revision);
+  expect(onSelection).toHaveBeenCalledOnce();
+  controller.sync({ installation, selection: ['B', 'R'] });
+  expect(onSelection).toHaveBeenCalledTimes(2);
+  expect(presentation.selected).toEqual(new Set(['B', 'R']));
+  expect(presentation.selectionRevision).toBeGreaterThan(revision);
+});
+
+it('invalidates map costs on a selection delta in the same set', () => {
+  const { controller, show, onSelection, presentation } = pyramidFixture();
+  show(true);
+  controller.select('A');
+  const selected = presentation.selected;
+  const revision = presentation.selectionRevision;
+  controller.select('B', 'add');
+  expect(presentation.selected).toBe(selected);
+  expect(presentation.selectionRevision).toBeGreaterThan(revision);
+  expect(onSelection).toHaveBeenCalledTimes(2);
+  expect(onSelection).toHaveBeenLastCalledWith(new Set(['A', 'B']));
+});
+
 it('binds proposals to their installation and pins only the accepted IDs', () => {
   const { controller, presentation, installation, selection, hover, onSelection, show } =
     pyramidFixture(summaryGraph(), true);
   show(true);
-  const initial = presentation.selection;
+  const initial = presentation.selectionRevision;
   controller.select('n0');
   controller.setHover('A');
-  expect(presentation.selection).toBe(initial);
+  expect(presentation.selectionRevision).toBe(initial);
   expect(controller.installation).toBe(installation);
   expect(selection.mock.calls[0]![0].installation).toBe(installation);
   expect(hover.mock.calls[0]![0].installation).toBe(installation);
@@ -809,8 +846,7 @@ it('binds proposals to their installation and pins only the accepted IDs', () =>
   controller.sync({ installation, selection: ['n0'] });
   expect(onSelection).toHaveLastReturnedWith(new Set(['n0']));
   expect(onSelection.mock.calls[0]![0]).toBe(presentation.selected);
-  expect(presentation.selection).toBe(controller.selection);
-  expect(presentation.selection).not.toBe(initial);
+  expect(presentation.selectionRevision).not.toBe(initial);
   controller.sync({ installation, selection: [] });
   expect(onSelection).toHaveLastReturnedWith(new Set());
 });

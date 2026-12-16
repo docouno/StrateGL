@@ -3,18 +3,12 @@ import type { ViewMode } from 'strategl';
 import { openPyramidPart } from 'strategl/layout';
 import { fullDelivery, limits, pyramidPage, readState, ready, version } from './pyramid-fixture.js';
 
-// Each visit sees one whole leaf. The fitted root is below the request threshold
-// even in plan. Read the expected packet IDs from the producer, never from calls.
-async function openLeaves(
-  page: Page,
-  mode: ViewMode,
-  { owners = ['A', 'B', 'C'], controlled = false, motion = false } = {},
-) {
+function leaves(owners: string[], size: number, gap: number) {
   const initial = fullDelivery(
     {
       containers: [{ id: 'R', parentId: null }, ...owners.map((id) => ({ id, parentId: 'R' }))],
       nodes: owners.flatMap((containerId) =>
-        Array.from({ length: 8 }, (_, i) => ({
+        Array.from({ length: size }, (_, i) => ({
           id: containerId + i,
           containerId,
           heightEnvelope: i === 0 ? 4 : 1,
@@ -25,9 +19,9 @@ async function openLeaves(
       edges: [],
     },
     version,
-    { gap: 400 },
+    { gap },
   );
-  const { root, bytes, rootCache } = initial;
+  const { root, bytes } = initial;
   const { children } = openPyramidPart(
     Uint8Array.from(bytes).buffer,
     { kind: 'root', ref: root },
@@ -36,6 +30,18 @@ async function openLeaves(
   expect(children.map(({ summary }) => summary.peak!.id).sort()).toEqual(
     owners.map((id) => id + '0').sort(),
   );
+  return { initial, children };
+}
+
+// Each visit sees one whole leaf. The fitted root is below the request threshold
+// even in plan. Read the expected packet IDs from the producer, never from calls.
+async function openLeaves(
+  page: Page,
+  mode: ViewMode,
+  { owners = ['A', 'B', 'C'], controlled = false, motion = false } = {},
+) {
+  const { initial, children } = leaves(owners, 8, 400);
+  const { root, rootCache } = initial;
   // Grid allocation need not follow input order. Derive traversal from the
   // delivered coordinates, independently of the mounted keyboard index.
   const entry = children.find(({ summary }) => summary.id === 'B')!;
@@ -163,6 +169,48 @@ async function keyboard(page: Page, center: string) {
 }
 
 for (const mode of ['plan', 'isometric'] as const) {
+  test(
+    'keeps rejected detail asleep when controlled selection changes order in ' + mode,
+    async ({ page }) => {
+      const { initial, children } = leaves(['A', 'B'], 48, 1);
+      // Either region fits on its own. Both selected containers live in the root.
+      const cache = {
+        maxRecords:
+          initial.rootCache.maxRecords + Math.max(...children.map(({ ref }) => ref.recordCount)),
+        maxBytes:
+          initial.rootCache.maxBytes + Math.max(...children.map(({ ref }) => ref.byteLength)),
+      };
+      await pyramidPage(page, { initial, cache, mode, controlled: true, maxInstances: 80 });
+      await page.evaluate(() => {
+        const { engine } = window.runtimeLab;
+        window.pyramidLab.onFrame = () => {
+          const { interaction, pyramid } = engine;
+          const selection = interaction.getTarget('A4') ? ['A', 'B'] : ['B', 'A'];
+          interaction.sync({ installation: pyramid!, selection });
+        };
+      });
+      await ready(page);
+      const settled = await settle(page);
+      expect(settled.evictions).toBe(1);
+      expect(settled.selection).toEqual(settled.resident.includes('A4') ? ['A', 'B'] : ['B', 'A']);
+      await page.evaluate(() => {
+        const { engine } = window.runtimeLab;
+        delete window.pyramidLab.onFrame;
+        const { interaction, pyramid } = engine;
+        interaction.sync({
+          installation: pyramid!,
+          selection: [...interaction.selection].reverse(),
+        });
+        engine.setTheme('dark');
+      });
+      expect(await settle(page)).toMatchObject({
+        selection: [...settled.selection].reverse(),
+        evictions: 1,
+      });
+      expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(3);
+    },
+  );
+
   test(
     'restores a suppressed resident hover only after confirmation in ' + mode,
     async ({ page }) => {

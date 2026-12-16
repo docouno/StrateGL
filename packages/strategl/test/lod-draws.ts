@@ -23,7 +23,6 @@ import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 
 const templates = summaryTemplates();
-const emptySelection: readonly string[] = [];
 
 // Small dense fixture grids allow a complete coverage audit without
 // thousands of temporary keyed records for each intermediate camera.
@@ -157,7 +156,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
         focusOrigin: null,
         focusAncestors: [],
         reveal: null,
-        selection: emptySelection,
+        selectionRevision: 0,
         selected: new Set<string>(),
       },
       false,

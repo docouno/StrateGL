@@ -460,8 +460,8 @@ export interface InteractionPresentation {
   readonly focusOrigin: string | null;
   readonly focusAncestors: readonly string[];
   readonly reveal: string | null;
-  /** Stable cache key for selection costs. The selected set can mutate in place. */
-  readonly selection: readonly string[];
+  /** Membership determines cost. The public order can change and the set can mutate in place. */
+  readonly selectionRevision: number;
   readonly selected: ReadonlySet<string>;
   beginReveal(): void;
   setReveal(id: string | null): void;
@@ -589,6 +589,7 @@ export function createInteractionControllerWithLifetime(
     hoverControlled,
   } = parsed;
   let selection = parsed.selection;
+  let selectionRevision = 0;
   let selectionSet = parsed.selectionSet ?? new Set(selection);
   let hoveredId = parsed.hoveredId;
   let focusedId: string | null = null;
@@ -891,8 +892,13 @@ export function createInteractionControllerWithLifetime(
       return true;
     }
 
+    const membershipChanged =
+      selectionChanged &&
+      (!pyramid ||
+        nextSelection.length !== selection.length ||
+        nextSelection.some((id) => !selectionSet.has(id)));
     const selectionDelta =
-      !sceneChanged && selectionChanged
+      !sceneChanged && membershipChanged
         ? (knownDelta ?? findSingleSelectionDelta(selection, nextSelection))
         : undefined;
 
@@ -907,7 +913,7 @@ export function createInteractionControllerWithLifetime(
     } else if (frame) {
       highlightPatch = frame.patch;
       highlightsChanged = highlightPatch !== null;
-    } else if (!sceneChanged && (!selectionChanged || selectionDelta !== undefined)) {
+    } else if (!sceneChanged && (!membershipChanged || selectionDelta !== undefined)) {
       highlightPatch = patchHighlights(
         index,
         highlightState,
@@ -938,6 +944,9 @@ export function createInteractionControllerWithLifetime(
     index = nextIndex;
     if (selectionChanged) {
       selection = nextSelection;
+    }
+    if (membershipChanged) {
+      selectionRevision = revision;
       if (nextSelectionSet !== undefined) {
         selectionSet = nextSelectionSet;
       } else if (nextSelection.length === 0) {
@@ -973,7 +982,7 @@ export function createInteractionControllerWithLifetime(
       highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
     }
     dirtySubscribe = true;
-    if (selectionChanged) {
+    if (membershipChanged) {
       pyramid?.onSelection(selectionSet);
     }
     return true;
@@ -1252,8 +1261,8 @@ export function createInteractionControllerWithLifetime(
       intent = { id, revision: intent.revision + 1 };
       revision++;
     },
-    get selection() {
-      return staged?.selection ?? selection;
+    get selectionRevision() {
+      return selectionRevision;
     },
     get selected() {
       return staged?.selected ?? selectionSet;
