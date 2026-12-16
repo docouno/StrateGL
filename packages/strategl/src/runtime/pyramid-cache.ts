@@ -51,7 +51,7 @@ export interface PyramidCache {
   detail(): PyramidDetail;
   awaitingCoverage(this: void, ids: readonly number[], key: number): boolean;
   commit(frame: CacheFrame): void;
-  select(ids: readonly string[]): void;
+  select(ids: ReadonlySet<string>): void;
   resolve(
     id: string,
     location: PyramidLocation | undefined,
@@ -127,7 +127,6 @@ export function createPyramidCache(
   const arrivals = new Set<number>();
   const demand = new Set<number>();
   const ordered: number[] = [];
-  let selected: readonly string[] = [];
   let route: Route | undefined;
   let disposed = false;
   let lastKey: number | undefined;
@@ -167,7 +166,7 @@ export function createPyramidCache(
   }
 
   function protect(forView: boolean): Protection {
-    const charge = store.protect(root, used, selected);
+    const charge = store.protect(root, used);
     // Give visible replies one frame to compete for coverage. An explicit
     // route can reclaim them until that frame actually uses them.
     if (forView) {
@@ -669,11 +668,9 @@ export function createPyramidCache(
     }
   }
 
-  // The controller publishes a frozen list as soon as selection changes.
-  // Admission can use it even between frames without copying it on every pan.
-  function select(ids: readonly string[]): void {
+  function select(ids: ReadonlySet<string>): void {
     if (!disposed) {
-      selected = ids;
+      store.select(ids);
     }
   }
 
@@ -993,7 +990,6 @@ export function createPyramidCache(
     collapsed.clear();
     frontier.clear();
     refusals.clear();
-    selected = [];
     lastError = null;
     reported = null;
     store.clear();

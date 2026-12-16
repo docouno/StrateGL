@@ -63,7 +63,8 @@ it.each([
   const { root, store, id } = prepare();
   const target = store.entries.get(id('T'))!;
   const parent = store.parts.get(id('D'))!;
-  const charge = store.protect(root, [], ['C0']);
+  store.select(new Set(['C0']));
+  const charge = store.protect(root, []);
   store.retain(charge, id('F'));
   const cache = {
     maxBytes: charge.total.bytes + parent.ref.byteLength + target.ref.byteLength,
@@ -113,7 +114,7 @@ it('prices shared ancestors once per admission pass across different parents', (
   const tight = { maxBytes: store.residentBytes, maxRecords: store.residentRecords };
   const deepest = leaves.at(-1)!.parentPartId!;
   const reads = vi.spyOn(store.parts, 'get');
-  const charge = store.protect(root, [], []);
+  const charge = store.protect(root, []);
   for (const held of [false, true]) {
     reads.mockClear();
     if (held) {
@@ -135,7 +136,7 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     const { root, store, id } = prepare();
     const target = store.entries.get(id('T'))!;
     const sibling = store.parts.get(id('Z'))!;
-    const charge = store.protect(root, [], []);
+    const charge = store.protect(root, []);
     expect(store.admission(target, limits, charge)).toBe('ready');
     store.retain(charge, sibling.ref.partId);
     const cache = {

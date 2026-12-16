@@ -406,6 +406,66 @@ it('uses committed access order instead of arrival order and releases old branch
   expect(runtime.detail().evictions).toBe(31);
 });
 
+it.each([
+  { reason: 'cache capacity', capacity: 1, pending: 0, budgetBlocked: 4 },
+  { reason: 'read slots', capacity: 5, pending: 3, budgetBlocked: 0 },
+])(
+  'reuses selection costs across frames waiting for $reason',
+  async ({ capacity, pending, budgetBlocked }) => {
+    const { runtime, ids, reads } = prepare(leaves(), capacity);
+    const [a, ...others] = ids;
+    runtime.commit(cut(0, [a!]));
+    reads[0]!.succeed();
+    await settle();
+    const selected = new Set(['A0', 'A1']);
+    const scans = vi.spyOn(selected, Symbol.iterator);
+    runtime.select(selected);
+    runtime.commit(cut(1, others));
+    scans.mockClear();
+    for (let turn = 2; turn < 6; turn++) {
+      runtime.commit(cut(turn, others));
+      expect(runtime.detail()).toMatchObject({ pending, budgetBlocked, evictions: 0 });
+    }
+    expect(reads).toHaveLength(pending + 1);
+    expect(scans).not.toHaveBeenCalled();
+    runtime.dispose();
+  },
+);
+
+it('keeps a promoted peak pinned while its neighbors replace one another', async () => {
+  const { runtime, ids, reads } = prepare(leaves(), 2);
+  const a = ids[0]!;
+  const b = ids[1]!;
+  const c = ids[2]!;
+  const selected = new Set(['A0']);
+  const scans = vi.spyOn(selected, Symbol.iterator);
+  runtime.select(selected);
+  runtime.commit(cut(0, [a, b, c]));
+  expect(reads.map((read) => read.id)).toEqual([a, b]);
+  scans.mockClear();
+  for (const read of reads) {
+    read.succeed();
+  }
+  await settle();
+  for (const next of [c, b, c]) {
+    runtime.commit(cut(reads.length, [next]));
+    expect(reads.at(-1)!.id).toBe(next);
+    reads.at(-1)!.succeed();
+    await settle();
+    expect(runtime.parts.has(a)).toBe(true);
+  }
+  expect(runtime.detail().evictions).toBe(3);
+  expect(scans).not.toHaveBeenCalled();
+  // A toggle can publish the same set after removing the peak.
+  selected.clear();
+  selected.add('C0');
+  runtime.select(selected);
+  runtime.commit(cut(5, [b]));
+  expect(runtime.parts.has(a)).toBe(false);
+  expect(runtime.parts.has(c)).toBe(true);
+  runtime.dispose();
+});
+
 it.each(['A1', 'A0'])(
   'pins %s to its deepest available carrier, but never pins a primary’s children',
   async (selected) => {
@@ -413,17 +473,17 @@ it.each(['A1', 'A0'])(
     const a = ids[0]!;
     const b = ids[1]!;
     if (selected === 'A0') {
-      runtime.select([selected]);
+      runtime.select(new Set([selected]));
     }
     runtime.commit(cut(1, [a]));
     reads[0]!.succeed();
     await settle();
-    runtime.select([selected]);
+    runtime.select(new Set([selected]));
     runtime.commit(cut(2, [b]));
     expect(reads).toHaveLength(1);
     expect(runtime.detail().budgetBlocked).toBe(1);
     expect(await reveal('B1').result).toBe('budget');
-    runtime.select(['A']);
+    runtime.select(new Set(['A']));
     const target = reveal('B1');
     expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([a]);
     reads[1]!.succeed();
@@ -879,10 +939,10 @@ it('retains the path under an active request and evicts a child before its paren
   expect(await first.result).toMatchObject({ object: { id: 'one' } });
   first.cancel();
 
-  runtime.select(['one']);
+  runtime.select(new Set(['one']));
   runtime.commit(cut(2, [b]));
   expect(runtime.detail().budgetBlocked).toBe(1);
-  runtime.select([]);
+  runtime.select(new Set());
   const second = reveal('two');
   expect(hooks.evict).toHaveBeenCalledExactlyOnceWith([a1]);
   reads[2]!.succeed();
@@ -1225,7 +1285,7 @@ it.each(['selected', 'presented'])(
   async (owner) => {
     const map = routeAndProbe('maxBytes', owner === 'presented');
     if (owner === 'selected') {
-      map.runtime.select(['A2']); // Pin the peak before its exact row arrives.
+      map.runtime.select(new Set(['A2'])); // Pin the peak before its exact row arrives.
     }
     const target = map.revealRow();
     await map.reply('A');
@@ -1991,7 +2051,7 @@ it('shares the protection calculation across refusals, then refreshes it on the 
     runtime.commit(cut(1, ids));
     expect(runtime.detail().budgetBlocked).toBe(ids.length);
     expect(protect).toHaveBeenCalledTimes(1);
-    runtime.select(['A0']);
+    runtime.select(new Set(['A0']));
     runtime.commit(cut(2, ids));
     expect(protect).toHaveBeenCalledTimes(2);
   } finally {

@@ -443,7 +443,7 @@ interface PreparedInteraction {
 interface PyramidInteraction {
   readonly installation: PyramidNavigation;
   onIntent(activation?: string | null): void;
-  onSelection(selection: readonly string[]): void;
+  onSelection(selected: ReadonlySet<string>): void;
 }
 
 interface PyramidFocus {
@@ -974,7 +974,7 @@ export function createInteractionControllerWithLifetime(
     }
     dirtySubscribe = true;
     if (selectionChanged) {
-      pyramid?.onSelection(selection);
+      pyramid?.onSelection(selectionSet);
     }
     return true;
   }

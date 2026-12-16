@@ -21,10 +21,28 @@ const EMPTY_PATH: PathCost = { fixedBytes: 0, fixedRecords: 0, totalBytes: 0, to
 /** Common charge for one admission pass. A temporary pin (false) can end
  * when an in-flight read or a navigation command releases its reservation. */
 export interface Protection {
+  readonly selected: ReadonlyMap<number, boolean> | undefined;
   readonly pins: Map<number, boolean>;
   readonly paths: Map<number, PathCost>;
   readonly fixed: Charge;
   readonly total: Charge;
+}
+
+function protection(root: PyramidPart, selection?: Protection): Protection {
+  const fixed = selection
+    ? { ...selection.fixed }
+    : { bytes: refBytes(root.ref.version), records: REF_RECORDS };
+  return {
+    selected: selection?.pins,
+    pins: new Map(),
+    paths: new Map(),
+    fixed,
+    total: { ...fixed },
+  };
+}
+
+function pin(charge: Protection, id: number): boolean | undefined {
+  return charge.pins.get(id) ?? charge.selected?.get(id);
 }
 
 /** Rows supplied by this packet, excluding its own repeated summary. */
@@ -58,6 +76,7 @@ export class PyramidResidency {
   private readonly ranks = new Set<number>();
   private readonly recent = new Map<number, number>();
   private readonly depths = new Map<number, number>();
+  private selection: { ids: ReadonlySet<string>; charge?: Protection } | undefined;
   private tick = 0;
   revision = 0;
   residentBytes: number;
@@ -104,6 +123,11 @@ export class PyramidResidency {
     this.revision++;
     this.residentBytes += byteLength;
     this.residentRecords += recordCount;
+    // Of the IDs already available for selection, only an inherited peak
+    // can move to a deeper carrier. Its pinned ancestors cannot be evicted.
+    if (inherited && this.selection?.charge && this.selection.ids.has(inherited.id)) {
+      this.retain(this.selection.charge, partId, true);
+    }
     for (const entry of part.children) {
       this.entries.set(entry.ref.partId, entry);
       if (entry.summary.kind === 'primary') {
@@ -194,25 +218,30 @@ export class PyramidResidency {
     return interval.firstTerminal <= terminal && terminal < interval.endTerminal;
   }
 
+  // The controller updates its set in place and publishes every change.
+  select(ids: ReadonlySet<string>): void {
+    this.selection = ids.size ? { ids } : undefined;
+  }
+
   /** Shared by all denied candidates until admission or a callback changes
    * ownership. Only a candidate's own path needs to be priced separately. */
-  protect(root: PyramidPart, used: Iterable<number>, selected: Iterable<string>): Protection {
-    const fixed = { bytes: refBytes(root.ref.version), records: REF_RECORDS };
-    const charge: Protection = {
-      pins: new Map<number, boolean>(),
-      paths: new Map(),
-      fixed,
-      total: { ...fixed },
-    };
+  protect(root: PyramidPart, used: Iterable<number>): Protection {
+    // Price selection paths only when admission needs them. A pan or an
+    // unrelated arrival changes the other pins, not this part of the cost.
+    const selection = this.selection;
+    if (selection && !selection.charge) {
+      selection.charge = protection(root);
+      for (const id of selection.ids) {
+        const carrier = this.carriers.get(id);
+        if (typeof carrier === 'number') {
+          this.retain(selection.charge, carrier, true);
+        }
+      }
+    }
+    const charge = protection(root, selection?.charge);
     this.retain(charge, root.ref.partId, true);
     for (const id of used) {
       this.retain(charge, id, true);
-    }
-    for (const id of selected) {
-      const carrier = this.carriers.get(id);
-      if (typeof carrier === 'number') {
-        this.retain(charge, carrier, true);
-      }
     }
     return charge;
   }
@@ -222,7 +251,7 @@ export class PyramidResidency {
       charge.paths.clear();
     }
     let part = this.parts.get(id);
-    while (part && !charge.pins.has(part.ref.partId)) {
+    while (part && pin(charge, part.ref.partId) === undefined) {
       charge.pins.set(part.ref.partId, fixed);
       charge.total.bytes += part.ref.byteLength;
       charge.total.records += part.ref.recordCount;
@@ -243,7 +272,7 @@ export class PyramidResidency {
     let id = entry.parentPartId!;
     let path = charge.paths.get(id);
     let branch: PyramidPart[] | undefined;
-    while (!path && !charge.pins.get(id)) {
+    while (!path && !pin(charge, id)) {
       const part = this.parts.get(id)!;
       (branch ??= []).push(part);
       id = part.parentPartId!;
@@ -253,7 +282,7 @@ export class PyramidResidency {
     while (branch?.length) {
       const { ref: parent } = branch.pop()!;
       // Temporary pins already cover this part and all its ancestors in total.
-      const held = charge.pins.has(parent.partId);
+      const held = pin(charge, parent.partId) !== undefined;
       path = {
         fixedBytes: path.fixedBytes + parent.byteLength,
         fixedRecords: path.fixedRecords + parent.recordCount,
@@ -296,7 +325,7 @@ export class PyramidResidency {
     // whose bounded child list is cheap to check again.
     const available = (candidate: PyramidPart) =>
       candidate.ref.partId !== entry.parentPartId &&
-      !charge.pins.has(candidate.ref.partId) &&
+      pin(charge, candidate.ref.partId) === undefined &&
       !candidate.children.some((child) => this.parts.has(child.ref.partId));
     const older = (a: number, b: number) =>
       (this.recent.get(a)! - this.recent.get(b)! || a - b) < 0;
@@ -339,6 +368,7 @@ export class PyramidResidency {
   }
 
   clear(): void {
+    this.selection = undefined;
     this.parts.clear();
     this.depths.clear();
     this.entries.clear();

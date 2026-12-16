@@ -500,7 +500,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           pyramid: {
             installation: navigation.installation,
             onIntent: navigation.cancel,
-            onSelection(ids: readonly string[]) {
+            onSelection(ids: ReadonlySet<string>) {
               if (token === lifetime) {
                 cache?.select(ids);
               }

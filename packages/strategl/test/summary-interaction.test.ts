@@ -678,7 +678,7 @@ function navigation() {
   return {
     installation,
     onIntent: vi.fn(),
-    onSelection: vi.fn((ids: readonly string[]) => ids),
+    onSelection: vi.fn((ids: ReadonlySet<string>) => ids),
   };
 }
 
@@ -807,12 +807,12 @@ it('binds proposals to their installation and pins only the accepted IDs', () =>
   }
   expect(read).not.toHaveBeenCalled();
   controller.sync({ installation, selection: ['n0'] });
-  expect(onSelection).toHaveLastReturnedWith(['n0']);
-  expect(onSelection.mock.calls[0]![0]).toBe(controller.selection);
+  expect(onSelection).toHaveLastReturnedWith(new Set(['n0']));
+  expect(onSelection.mock.calls[0]![0]).toBe(presentation.selected);
   expect(presentation.selection).toBe(controller.selection);
   expect(presentation.selection).not.toBe(initial);
   controller.sync({ installation, selection: [] });
-  expect(onSelection).toHaveLastReturnedWith([]);
+  expect(onSelection).toHaveLastReturnedWith(new Set());
 });
 
 it.each([false, true])(
