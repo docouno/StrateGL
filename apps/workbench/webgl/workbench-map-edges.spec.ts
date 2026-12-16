@@ -1,0 +1,180 @@
+import { readFile } from 'node:fs/promises';
+import { layoutGraph } from 'strategl/layout';
+import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
+import { summaryGraph } from './summary-graph.js';
+import { traceDelivery, traceGraph } from './trace-fixture.js';
+
+const first = 'e13 · n1.door1 → n13.door13';
+const last = 'e14 · n1.door1 → n14.door14';
+
+for (const mode of ['plan', 'isometric'] as const) {
+  test(
+    'traces two edges through a held map branch and follows the selected end in ' + mode,
+    async ({ page }, info) => {
+      const html = await readFile('dist/index.html', 'utf8');
+      expect(html).not.toContain('door13');
+      expect(layoutGraph(traceGraph()).scene.placements).toEqual(
+        layoutGraph(summaryGraph()).scene.placements,
+      );
+      const reads: string[] = [];
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      let resume!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      await page.route(
+        '**/assets/precomputed/' + traceDelivery().target + '.bin',
+        async (route) => {
+          await pending;
+          await route.fallback();
+        },
+        { times: 1 },
+      );
+      page.on('request', (req) => {
+        const path = new URL(req.url()).pathname;
+        if (path.includes('/edges/') || path.includes('/location/')) {
+          reads.push(path.replace('/assets/precomputed/', ''));
+        }
+      });
+      await openApp(page, 'scene=precomputed&motion=reduce&drawer=controls&mode=' + mode);
+      await page.waitForFunction(() => window.appTrace.readTarget?.('n1'));
+      expect(
+        await page.evaluate(() =>
+          ['n1', 'n12', 'n13', 'n14'].map((id) => !!window.appTrace.readTarget?.(id)),
+        ),
+      ).toEqual([true, true, false, false]);
+      const initial = await frame(page);
+      expect(reads).toEqual([]);
+      const input = page.getByLabel('Map ID');
+      await input.fill('n1');
+      await button('List edges').click();
+      await expect(button(first)).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.getByText('More edges available')).toBeVisible();
+      await button(first).click();
+      await expect(page.getByText('Last frame · e13 · portal')).toBeVisible();
+      await button('Next page').click();
+      await expect(button(last)).toBeVisible();
+      await expect(page.getByText('Last page', { exact: true })).toBeVisible();
+      await expect(button('Go to n13')).toBeVisible();
+      await button(last).click();
+      await expect(page.getByText('Last frame · e14 · portal')).toBeVisible();
+      await page.screenshot({ path: info.outputPath('portal.png') });
+      await button('Controls').click();
+      await button('Controls').click();
+      await expect(button(last)).toHaveAttribute('aria-pressed', 'true');
+      await expect(button('Go to n14')).toBeVisible();
+      expect((await frame(page)).origin).toEqual(initial.origin);
+      resume();
+      await expect(page.getByText('Last frame · e14 · shown')).toBeVisible();
+      await waitIdle(page);
+      await button('Off').click();
+      await expect(page.getByText('Last frame · Off')).toBeVisible();
+      const field = page.getByLabel('Edge ID');
+      await field.fill('e13');
+      await field.press('Enter');
+      await expect(button(first)).toHaveAttribute('aria-pressed', 'false');
+      await button(first).click();
+      await expect(page.getByText('Last frame · e13 · shown')).toBeVisible();
+      const current = await frame(page);
+      expect(current).toMatchObject({
+        selection: [],
+        focusedId: null,
+        origin: initial.origin,
+        unit: initial.unit,
+      });
+      const p = projection(current).project(5.5, 3.5, 0.36);
+      await page.mouse.click(p.x, p.y);
+      await expect.poll(async () => (await frame(page)).selection).toEqual(['n13']);
+      await button('Go to n13').click();
+      await expect(page.getByRole('application')).toBeFocused();
+      await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Node n13, in B');
+      expect(reads).toEqual([
+        'edges/adjacent/e_n1/first.json',
+        'edges/adjacent/e_n1/c_1.json',
+        'edges/by-id/e13.json',
+      ]);
+      await input.fill('n13');
+      await button('List edges').click();
+      await expect(page.getByText('Last page', { exact: true })).toBeVisible();
+      await button(first).click();
+      await button('Go to n1').click();
+      await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Node n1, in A1');
+      expect(reads.filter((r) => r.startsWith('location/'))).toEqual([]);
+      await input.fill('n0');
+      await button('List edges').click();
+      await expect(page.getByText('No adjacent edges.')).toBeVisible();
+      await expect(button('Go to n1')).toBeVisible();
+      await button('Reopen map').click();
+      await expect(field).toBeVisible();
+      await expect(button('Go to n1')).toHaveCount(0);
+      await expect(page.getByText('No adjacent edges.')).toHaveCount(0);
+      await waitIdle(page);
+      expect((await frame(page)).stats.edgeHighlight).toBeNull();
+    },
+  );
+}
+
+test('retries broken JSON and preserves input and a pending edge lookup across WebGL recovery', async ({
+  page,
+}) => {
+  const path = '**/edges/by-id/e13.json';
+  await page.route(
+    path,
+    (route) => route.fulfill({ status: 200, body: '{', contentType: 'application/json' }),
+    { times: 1 },
+  );
+  await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
+  const field = page.getByLabel('Edge ID');
+  await field.fill('e13');
+  await field.press('Enter');
+  const retry = page.getByRole('button', { name: 'Retry edges' });
+  await expect(retry).toBeVisible();
+  expect(await page.getByText('No adjacent edges.').count()).toBe(0);
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    path,
+    async (route) => {
+      await waiting;
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  await retry.click();
+  await expect(page.getByText('Loading edges…')).toBeVisible();
+  await field.focus();
+  const ext = await page.evaluateHandle(() =>
+    [...window.appTrace.contexts][0]!.getExtension('WEBGL_lose_context')!,
+  );
+  await ext.evaluate((e) => e.loseContext());
+  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+    'CONTEXT LOST',
+  );
+  await expect(field).toBeFocused();
+  release();
+  const edge = page.getByRole('button', { name: first });
+  await expect(edge).toBeEnabled();
+  await edge.click();
+  await expect(edge).toHaveAttribute('aria-pressed', 'true');
+  await ext.evaluate((e) => e.restoreContext());
+  await expect(page.getByText('Last frame · e13 · shown')).toBeVisible();
+  await expect(field).toHaveValue('e13');
+  await expect(edge).toBeFocused();
+  expect(
+    await page.evaluate(() => {
+      const trace = window.appTrace;
+      const [context] = trace.contexts;
+      const errors = trace.errors.filter((e) => e !== context!.CONTEXT_LOST_WEBGL);
+      const result = { errors, losses: trace.losses };
+      trace.losses = trace.errors.length = 0;
+      return result;
+    }),
+  ).toEqual({ errors: [], losses: 1 });
+  await waitIdle(page);
+  await page.getByLabel('Scene preset').selectOption('spatial-summaries');
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  await expect(field).toHaveValue('');
+  await expect(edge).toHaveCount(0);
+});

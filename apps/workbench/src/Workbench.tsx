@@ -4,6 +4,7 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { MapActions } from './MapActions.js';
+import { useMapEdges } from './use-map-edges.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type MapState, type WorkbenchSession } from './session.js';
@@ -56,6 +57,11 @@ export function Workbench({
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
+  const mapEdges = useMapEdges(
+    settings.scene === 'precomputed' && mapState === 'ready'
+      ? (session?.engine.pyramid ?? null)
+      : null,
+  );
   const [hud] = useState(() => new PerfMonitor());
   const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
@@ -366,10 +372,14 @@ export function Workbench({
                 mapActions={
                   settings.scene === 'precomputed' &&
                   session &&
-                  backend === 'ready' &&
-                  !mapLoading && (
+                  mapState !== null &&
+                  mapState !== 'loading' && (
                     <MapActions
-                      navigation={session.engine.pyramid}
+                      key={session.sceneFrameId}
+                      edges={mapEdges}
+                      monitor={hud}
+                      sceneFrameId={session.sceneFrameId}
+                      disabled={backend === 'failed' || backend === 'disposed'}
                       partial={partial}
                       onReopen={() => session.apply(latest.current, 'reopen')}
                       onFocused={() => {

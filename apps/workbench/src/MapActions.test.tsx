@@ -1,9 +1,34 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { PyramidNavigation, PyramidRevealResult } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
+import { PerfMonitor } from './perf-monitor.js';
 import { MapActions } from './MapActions.js';
+import { useMapEdges } from './use-map-edges.js';
 
 afterEach(cleanup);
+
+const monitor = new PerfMonitor();
+
+function Panel({
+  navigation,
+  onFocused = vi.fn(),
+}: {
+  navigation: PyramidNavigation | null;
+  onFocused?: () => void;
+}) {
+  const edges = useMapEdges(navigation);
+  return (
+    <MapActions
+      edges={edges}
+      partial={false}
+      onFocused={onFocused}
+      onReopen={vi.fn()}
+      disabled={false}
+      monitor={monitor}
+      sceneFrameId={0}
+    />
+  );
+}
 
 it('ignores a superseded result and leaves DOM focus alone after the user leaves the form', async () => {
   const reveal = vi.fn<PyramidNavigation['reveal']>();
@@ -11,11 +36,9 @@ it('ignores a superseded result and leaves DOM focus alone after the user leaves
   const waiting: ((value: PyramidRevealResult) => void)[] = [];
   reveal.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   render(
-    <MapActions
+    <Panel
       navigation={{ reveal, retry: vi.fn(), loadEntityEdges: vi.fn(), setEdgeHighlight: vi.fn() }}
-      partial={false}
       onFocused={onFocused}
-      onReopen={vi.fn()}
     />,
   );
   const field = screen.getByLabelText('Map ID');
@@ -32,4 +55,76 @@ it('ignores a superseded result and leaves DOM focus alone after the user leaves
   await act(() => Promise.resolve(waiting[1]!('focused')));
   expect(document.activeElement).toBe(other);
   expect(onFocused).not.toHaveBeenCalled();
+});
+
+const a = { entityId: 'a', terminal: 0, portId: 'east' };
+const b = { entityId: 'b', terminal: 1, portId: 'west' };
+const row = { id: 'ab', directed: false, source: a, target: b };
+
+function map() {
+  return {
+    loadEntityEdges: vi.fn<PyramidNavigation['loadEntityEdges']>(),
+    reveal: vi.fn<PyramidNavigation['reveal']>().mockResolvedValue('focused'),
+    retry: vi.fn(),
+    setEdgeHighlight: vi.fn<PyramidNavigation['setEdgeHighlight']>(),
+  };
+}
+
+it.each([false, true])(
+  'follows the accepted opposite endpoint of an incoming undirected edge, loop=%s',
+  async (loop) => {
+    const navigation = map();
+    const edge = { ...row, target: loop ? { ...a, portId: 'west' } : b };
+    navigation.loadEntityEdges.mockResolvedValue({
+      status: 'page',
+      edges: [edge],
+      complete: true,
+      continuation: null,
+    });
+    render(<Panel navigation={navigation} />);
+    fireEvent.change(screen.getByLabelText('Map ID'), { target: { value: edge.target.entityId } });
+    fireEvent.click(screen.getByText('List edges'));
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: loop ? 'ab · a.east — a.west' : 'ab · a.east — b.west',
+      }),
+    );
+    expect(navigation.setEdgeHighlight.mock.calls[0]![0]).toBe(edge);
+    expect(navigation.reveal).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Go to a'));
+    await screen.findByText('Map target focused.');
+    expect(navigation.reveal.mock.calls[0]![0]).toBe(edge.source);
+    expect(navigation.loadEntityEdges).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('Off'));
+    expect(navigation.setEdgeHighlight).toHaveBeenLastCalledWith(null);
+  },
+);
+
+it('retries the same failed lookup, retains the selection separately and resets on replacement', async () => {
+  const navigation = map();
+  navigation.loadEntityEdges
+    .mockResolvedValueOnce({ status: 'error', error: new Error('Unreadable response') })
+    .mockResolvedValueOnce({ status: 'found', edge: row })
+    .mockResolvedValueOnce({ status: 'missing' })
+    .mockImplementationOnce(() => new Promise(() => {}));
+  const panel = render(<Panel navigation={navigation} />);
+  const field = screen.getByLabelText('Edge ID');
+  fireEvent.change(field, { target: { value: 'ab' } });
+  fireEvent.click(screen.getByText('Find edge'));
+  await screen.findByText('Unreadable response');
+  fireEvent.change(field, { target: { value: 'other' } });
+  fireEvent.click(screen.getByText('Retry edges'));
+  const button = await screen.findByRole('button', { name: 'ab · a.east — b.west' });
+  expect(navigation.loadEntityEdges.mock.calls[1]![0]).toEqual({ kind: 'edge', edgeId: 'ab' });
+  expect(navigation.setEdgeHighlight).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  fireEvent.click(screen.getByText('Find edge'));
+  await screen.findByText('No edge found for this ID.');
+  expect(screen.getByText('Go to b')).toBeTruthy();
+  fireEvent.click(screen.getByText('Find edge'));
+  expect(screen.getByText('Loading edges…')).toBeTruthy();
+  panel.rerender(<Panel navigation={map()} />);
+  expect(navigation.loadEntityEdges.mock.calls.at(-1)![1]!.signal!.aborted).toBe(true);
+  expect(screen.queryByText('Go to b')).toBeNull();
+  expect(screen.queryByText('Loading edges…')).toBeNull();
 });

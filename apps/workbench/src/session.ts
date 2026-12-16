@@ -186,6 +186,7 @@ export function openSession(
             hud.clearFrame();
           }
         } else if (prepared.kind === 'precomputed') {
+          sceneFrameId = engine.getStats().frameId;
           engine.setScene(prepared.scene, prepared.options);
         } else {
           try {

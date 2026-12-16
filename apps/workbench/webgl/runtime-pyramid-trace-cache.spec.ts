@@ -96,13 +96,13 @@ for (const mode of ['plan', 'isometric'] as const) {
         far();
         const freeze = Object.freeze;
         const packets: WeakRef<PyramidPart>[] = [];
-        Object.freeze = ((value: unknown) => {
+        Object.freeze = (value: unknown) => {
           const packet = value as PyramidPart;
           if (packet?.ref?.partId === ids.B && packet.objects && packet.children) {
             packets.push(new WeakRef(packet));
           }
           return freeze(value);
-        });
+        };
         engine.setScene(prepare(data, cache), { lod: { maxInstances: 32000 } });
         async function settle() {
           for (let i = 0; i < 20; i++) {
