@@ -128,14 +128,18 @@ export function request<T>(
   if (!current() || signal.aborted) {
     return;
   }
+  // The pending chain must also release the signal. A supplier's own
+  // abort listener can otherwise keep its entire source reachable.
+  let listening: AbortSignal | undefined = signal;
   const detach = () => {
     receiver = undefined;
+    listening = undefined;
   };
   signal.addEventListener('abort', detach, { once: true });
   void invoke(start)
     .then((value) => current()?.install(value))
     .catch((error) => current()?.fail(error))
-    .finally(() => signal.removeEventListener('abort', detach));
+    .finally(() => listening?.removeEventListener('abort', detach));
 }
 
 export function requestRoot(

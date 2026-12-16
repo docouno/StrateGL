@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import type { AbortSignalLike } from 'strategl';
 import type { PyramidSource } from 'strategl/layout';
 import {
   cleared,
@@ -19,41 +20,55 @@ test('a retained cancellation listener and stalled lookup release every revoked 
   const proof = await page.evaluateHandle(async () => {
     const { engine, step, ticks } = window.runtimeLab;
     const { scene } = window.pyramidLab;
-    const watched: WeakRef<PyramidSource>[] = [];
+    const sources: WeakRef<PyramidSource>[] = [];
+    const inputs: WeakRef<AbortSignalLike>[] = [];
+    const lookups: WeakRef<AbortSignal>[] = [];
     const queued: (() => void)[] = [];
     const stalled = new Promise<null>(() => {});
     for (let i = 0; i < 12; i++) {
-      const source = { ...scene.source, locate: () => stalled };
-      watched.push(new WeakRef(source));
+      const source: PyramidSource = {
+        ...scene.source,
+        locate(_id, signal) {
+          lookups.push(new WeakRef(signal));
+          return stalled;
+        },
+      };
+      sources.push(new WeakRef(source));
       engine.setScene({ ...scene, source }, { lod: { maxInstances: 32_000 } });
       await ticks(1);
       step();
-      const pending = engine.pyramid!.reveal('unknown', {
-        signal: {
-          aborted: false,
-          addEventListener(_type, listener) {
-            queued.push(listener);
-          },
-          removeEventListener() {},
+      const signal: AbortSignalLike = {
+        aborted: false,
+        addEventListener(_type, listener) {
+          queued.push(listener);
         },
-      });
+        removeEventListener() {},
+      };
+      inputs.push(new WeakRef(signal));
+      const pending = engine.pyramid!.reveal('unknown', { signal });
       engine.setScene(null);
       if ((await pending) !== 'cancelled') {
         throw new Error('Expected a pending lookup at revocation');
       }
     }
     engine.dispose();
-    return { watched, queued, stalled };
+    return { sources, inputs, lookups, queued, stalled };
   });
   const session = await page.context().newCDPSession(page);
   await session.send('HeapProfiler.collectGarbage');
   await session.detach();
   expect(
-    await proof.evaluate(({ watched, queued }) => ({
-      listeners: queued.length,
-      live: watched.flatMap((ref, i) => (ref.deref() ? [i] : [])),
-    })),
-  ).toEqual({ listeners: 12, live: [] });
+    await proof.evaluate(({ sources, inputs, lookups, queued }) => {
+      const live = (refs: WeakRef<object>[]) => refs.filter((ref) => ref.deref()).length;
+      return {
+        listeners: queued.length,
+        requests: lookups.length,
+        sources: live(sources),
+        inputs: live(inputs),
+        lookups: live(lookups),
+      };
+    }),
+  ).toEqual({ listeners: 12, requests: 12, sources: 0, inputs: 0, lookups: 0 });
 });
 
 test('rejects invalid source options before reading accents or calling the host', async ({

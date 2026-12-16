@@ -28,6 +28,16 @@ function dependentSignal(source: AbortSignalLike): AbortSignalLike {
   }
 }
 
+interface AbortSlot {
+  notify: (() => void) | undefined;
+}
+
+// A host can keep the listener after removal. Keep its closure separate
+// from the registration, which owns both signals until release.
+function abortListener(slot: AbortSlot): () => void {
+  return () => slot.notify?.();
+}
+
 /** Observe external cancellation via a private dependent AbortSignal when possible. */
 export function listenForAbort(
   source: AbortSignalLike | undefined,
@@ -46,15 +56,13 @@ export function listenForAbort(
     abort();
     return;
   }
-  // A host can retain or queue its listener even after removal. Disconnect
-  // the callback (and the work it owns) before calling back into the host.
-  let notify: (() => void) | undefined = abort;
-  const listener = () => notify?.();
+  const slot: AbortSlot = { notify: abort };
+  const listener = abortListener(slot);
   function release(): void {
-    if (!notify) {
+    if (!slot.notify) {
       return;
     }
-    notify = undefined;
+    slot.notify = undefined;
     lifetime.removeEventListener('abort', release);
     detach();
   }
@@ -74,17 +82,17 @@ export function listenForAbort(
     try {
       dependent.addEventListener('abort', listener, { once: true });
     } finally {
-      if (!notify) {
+      if (!slot.notify) {
         detach();
       }
     }
-    cancelled = !!notify && dependent.aborted;
+    cancelled = !!slot.notify && dependent.aborted;
   } catch (error) {
     // Registration owns both listeners until the last host read succeeds.
     release();
     throw error;
   }
-  if (!notify) {
+  if (!slot.notify) {
     return;
   }
   if (cancelled) {
