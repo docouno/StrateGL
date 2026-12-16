@@ -185,6 +185,9 @@ export function createEdgeAccess(
           return { status: 'cancelled' };
         }
       } catch {
+        if (!live() || revision !== before) {
+          return { status: 'cancelled' };
+        }
         throw commandError('Invalid edge request or abort signal');
       }
       if (!live() || revision !== before) {
@@ -199,6 +202,11 @@ export function createEdgeAccess(
       const query: PyramidEdgeQuery = Object.freeze({ ...key, limits });
       const { bytes, records } = pyramidEdgeHeaderCost(query);
       if (bytes > limits.maxBytes || records > limits.maxRecords) {
+        // The previous supplier may have cancelled this caller while we
+        // drained its abort. Normal reads check again in listenForAbort.
+        if (signal?.aborted || !live() || owner !== revision) {
+          return { status: 'cancelled' };
+        }
         return { status: 'budget' };
       }
       let complete!: Read['complete'];

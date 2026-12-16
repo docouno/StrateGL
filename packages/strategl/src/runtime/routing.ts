@@ -8,6 +8,8 @@ import type { Bounds } from '../layout/snapshot.js';
 import type { RenderBackend } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import { routeSections, type RouteCell } from './ground.js';
+import { sameAnchor, type AnchorKey, type PyramidTrace } from './pyramid-route.js';
+import type { PyramidView } from './pyramid-view.js';
 import type { RegionView } from './region-view.js';
 import { intersects } from './visibility.js';
 
@@ -15,13 +17,14 @@ export type RouteBackend = Pick<RenderBackend, 'setChunk' | 'setOverlay'>;
 
 export interface EdgeHighlight {
   readonly edgeId: string;
-  readonly status: 'shown' | 'hidden' | 'budget' | 'blocked';
+  readonly status: 'shown' | 'portal' | 'hidden' | 'budget' | 'blocked';
 }
 
 export interface RequestedEdge {
   readonly edgeId: string;
   readonly cost: number;
-  install(backend: RouteBackend): void;
+  anchors: { source: AnchorKey; target: AnchorKey } | undefined;
+  install(backend: RouteBackend, isCurrent: () => boolean): void;
   release(backend: RouteBackend): void;
   admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
   append(out: string[]): void;
@@ -77,49 +80,109 @@ export function prepareHighlight(
   const target = endpointBounds(routing, index, targetId);
   const sliced = route ? routeSections(route, routing.origin, budget) : undefined;
   const cost = sliced?.cost ?? 0;
+  return routePages(resolvedId, sliced, (camera, available, view) => {
+    if (blocked) {
+      return 'blocked';
+    }
+    const visible =
+      intersects(camera, source) &&
+      intersects(camera, target) &&
+      (!view ||
+        (!view.targets.unsupported &&
+          revealed(sourceId, index, view) &&
+          revealed(targetId, index, view)));
+    if (!visible) {
+      return 'hidden';
+    }
+    return cost > available ? 'budget' : 'shown';
+  });
+}
+
+/** Reprice against the mandatory rows of this specific cut before uploading.
+ * Identical portals can share GPU pages across distinct selected rows. */
+export function preparePyramidHighlight(
+  trace: PyramidTrace,
+  snapshot: PyramidView,
+  view: RegionView,
+  camera: CameraView,
+  available: number,
+  resident: RequestedEdge | undefined,
+): RequestedEdge | 'budget' | 'blocked' | 'hidden' {
+  const status = trace.resolve(snapshot, view, camera);
+  if (status === 'hidden' || status === 'blocked') {
+    return status;
+  }
+  const { source, target } = trace;
+  if (
+    resident?.anchors &&
+    sameAnchor(source, resident.anchors.source) &&
+    sameAnchor(target, resident.anchors.target)
+  ) {
+    return resident.cost <= available ? resident : 'budget';
+  }
+  const route = trace.route();
+  if (!route) {
+    return 'blocked';
+  }
+  const sliced = routeSections(route, snapshot.part.summary.fragment, available);
+  if (sliced.cost > available) {
+    return 'budget';
+  }
+  return routePages(route.edgeId, sliced, status === 'portal' ? portal : shown, {
+    source: { ...source },
+    target: { ...target },
+  });
+}
+
+function portal(): 'portal' {
+  return 'portal';
+}
+function shown(): 'shown' {
+  return 'shown';
+}
+
+function routePages(
+  edgeId: string,
+  sliced: ReturnType<typeof routeSections> | undefined,
+  admit: RequestedEdge['admit'],
+  anchors?: RequestedEdge['anchors'],
+): RequestedEdge {
   let pending: Map<string, RouteCell> | undefined = sliced?.cells;
   const pages: string[] = [];
-
   return {
-    edgeId: resolvedId,
-    cost,
-    install(backend) {
+    edgeId,
+    cost: sliced?.cost ?? 0,
+    admit,
+    anchors,
+    install(backend, isCurrent) {
       if (!pending) {
         return;
       }
       for (const [key, { originU, originV, rows }] of pending) {
+        if (!isCurrent()) {
+          return;
+        }
         const id = 'route:' + key;
+        pages.push(id);
         backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+        if (!isCurrent()) {
+          return;
+        }
         backend.setOverlay(id, {
           revision: 0,
           polylines: [
             { segments: new Float64Array(rows), color: 'accent', widthUnit: 'css', width: 3 },
           ],
         });
-        pages.push(id);
       }
       pending = undefined;
     },
     release(backend) {
-      for (let i = 0; i < pages.length; i++) {
-        backend.setChunk(pages[i]!, null);
+      pending = undefined;
+      this.anchors = undefined;
+      while (pages.length) {
+        backend.setChunk(pages.pop()!, null);
       }
-    },
-    admit(camera, available, view) {
-      if (blocked) {
-        return 'blocked';
-      }
-      const visible =
-        intersects(camera, source) &&
-        intersects(camera, target) &&
-        (!view ||
-          (!view.targets.unsupported &&
-            revealed(sourceId, index, view) &&
-            revealed(targetId, index, view)));
-      if (!visible) {
-        return 'hidden';
-      }
-      return cost > available ? 'budget' : 'shown';
     },
     append(out) {
       for (let i = 0; i < pages.length; i++) {

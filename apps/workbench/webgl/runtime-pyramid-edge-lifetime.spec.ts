@@ -1,0 +1,579 @@
+import { expect, test } from '@playwright/test';
+import type { PyramidEdgeRequest } from 'strategl';
+import { cleared, readState } from './pyramid-fixture.js';
+import { openTrace, traceRows } from './trace-fixture.js';
+
+for (const kind of ['edge', 'adjacent'] as const) {
+  test(
+    'keeps ' + kind + ' commands live through context loss, zero size and concurrent navigation',
+    async ({ page }) => {
+      await openTrace(page);
+      const rows = await page.evaluateHandle(traceRows);
+      const result = await rows.evaluate(async ({ first, last, map, token }, kind) => {
+        const { engine, step, gl, host, ticks, canvas, trace } = window.runtimeLab;
+        const lab = window.pyramidLab;
+        const command: PyramidEdgeRequest =
+          kind === 'edge' ? { kind, edgeId: 'e14' } : { kind, entityId: 'n1' };
+        const outcomes: string[] = [];
+        const replay = [];
+        function delay() {
+          let resume!: () => void;
+          lab.onEdges = (reply) =>
+            new Promise((resolve) => {
+              resume = () => resolve(reply);
+            });
+          const read = map.loadEntityEdges(command);
+          delete lab.onEdges;
+          return async () => {
+            resume();
+            outcomes.push((await read).status, (await map.loadEntityEdges(command)).status);
+          };
+        }
+        function event(name: string) {
+          return new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+        }
+        for (const row of [null, first]) {
+          map.setEdgeHighlight(row);
+          const before = step();
+          const ext = gl.getExtension('WEBGL_lose_context')!;
+          const eventLost = event('webglcontextlost');
+          const finish = delay();
+          ext.loseContext();
+          await finish();
+          const early = engine.getStats().state;
+          await eventLost;
+          const late = delay();
+          await late();
+          map.setEdgeHighlight(last);
+          const paused = step(500);
+          const requests = trace.requests;
+          await map.loadEntityEdges(command);
+          const quiet = requests === trace.requests;
+          const start = trace.writes.length;
+          const restored = event('webglcontextrestored');
+          await ticks(1);
+          ext.restoreContext();
+          await restored;
+          for (let i = 0; i < 60 && engine.getStats().state === 'pending'; i++) {
+            await ticks(1);
+          }
+          const retained = trace.writes.slice(start).map((w) => w.bytes);
+          const current = step();
+          replay.push({
+            early,
+            paused: paused.state,
+            frames: paused.frameId - before.frameId,
+            quiet,
+            retained,
+            shown: current.edgeHighlight,
+            changed: trace.writes.slice(start + retained.length).map((w) => w.bytes),
+          });
+        }
+        const zero = delay();
+        host.style.height = '0px';
+        await ticks(3);
+        await zero();
+        map.setEdgeHighlight(first);
+        const zeroFrames = step().frameId;
+        host.style.height = '420px';
+        await ticks(3);
+        const resized = step();
+        const changing = delay();
+        engine.setViewMode('isometric');
+        await changing();
+        const continuation = await map.loadEntityEdges({ kind: 'continue', continuation: token });
+        step();
+        const concurrent = delay();
+        const focused = map.reveal(last.target);
+        await concurrent();
+        await ticks(2);
+        step();
+        return {
+          outcomes,
+          replay,
+          zeroFrames,
+          resized: resized.frameId,
+          display: resized.edgeHighlight,
+          continuation: continuation.status,
+          focused: await focused,
+          id: engine.interaction.focusedId,
+          locates: lab.locates.length,
+          cancelled: lab.edgeReads.some((r) => r.signal.aborted),
+        };
+      }, kind);
+      expect(result.outcomes).toEqual(Array(14).fill(kind === 'edge' ? 'found' : 'page'));
+      for (const run of result.replay) {
+        expect(run).toMatchObject({
+          early: 'ready',
+          paused: 'lost',
+          frames: 0,
+          quiet: true,
+          shown: { status: 'shown', edgeId: 'e14' },
+        });
+        expect(run.changed.length).toBeGreaterThan(1);
+      }
+      expect(result.replay[1]!.retained).toEqual(result.replay[0]!.retained);
+      expect(result.replay[1]!.changed).toEqual(result.replay[0]!.changed);
+      expect(result.resized).toBeGreaterThan(result.zeroFrames);
+      expect(result).toMatchObject({
+        display: { edgeId: 'e13', status: 'shown' },
+        continuation: 'page',
+        focused: 'focused',
+        id: 'n14',
+        locates: 0,
+        cancelled: false,
+      });
+      await rows.dispose();
+    },
+  );
+}
+
+for (const scenario of ['idle', 'blend', 'loss', 'abort'] as const) {
+  test('revokes the visible route synchronously during ' + scenario, async ({ page }) => {
+    await openTrace(page, { controlled: true });
+    const rows = await page.evaluateHandle(traceRows);
+    const proof = await rows.evaluate(async ({ first, map, token }, scenario) => {
+      const { engine, step, canvas, gl, ticks, host } = window.runtimeLab;
+      const lab = window.pyramidLab;
+      const { interaction } = engine;
+      interaction.sync({ installation: map, selection: ['n1'], hover: 'n1' });
+      interaction.setFocus('n1');
+      map.setEdgeHighlight(first);
+      step();
+      if (scenario === 'blend') {
+        engine.flyTo({ centerU: 10, centerV: 14, zoom: 4 }, 0);
+        step();
+        engine.setReducedMotion(false);
+        engine.flyTo({ centerU: 10, centerV: 14, zoom: 2.2 }, 0);
+        step();
+        step(90);
+      }
+      const before = engine.getStats();
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      if (scenario === 'loss') {
+        const lost = new Promise((resolve) =>
+          canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+        );
+        ext.loseContext();
+        await lost;
+      }
+      let complete!: () => void;
+      let during: unknown;
+      lab.onEdges = (reply, signal) =>
+        new Promise((resolve) => {
+          complete = () => resolve(reply);
+          signal.addEventListener('abort', () => {
+            if (scenario === 'abort') {
+              engine.setScene(null);
+            }
+            map.setEdgeHighlight(first);
+            during = [engine.highlightedEdgeId, engine.pyramid, engine.getStats().edgeHighlight];
+          });
+        });
+      const work = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+      const reads = lab.edgeReads.length;
+      engine.setScene(null);
+      const immediate = {
+        active: engine.pyramid,
+        edge: engine.highlightedEdgeId,
+        display: engine.getStats().edgeHighlight,
+        visible: canvas.checkVisibility({ visibilityProperty: true }),
+        aria: host.querySelectorAll('[role=treeitem]').length,
+        stale: interaction.getTarget('n1'),
+        selected: interaction.selection,
+        focus: interaction.focusedId,
+        hover: interaction.hoveredId,
+      };
+      complete();
+      map.retry();
+      map.setEdgeHighlight(first);
+      const next = await map.loadEntityEdges({ kind: 'continue', continuation: token });
+      if (scenario === 'loss') {
+        await ticks(1);
+        const restored = new Promise((resolve) =>
+          canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+        );
+        ext.restoreContext();
+        await restored;
+        for (let i = 0; i < 60 && engine.getStats().state === 'pending'; i++) {
+          await ticks(1);
+        }
+      }
+      step(1000);
+      return {
+        before: before.edgeHighlight,
+        blend: before.detailTransition?.weightB,
+        during,
+        immediate,
+        late: (await work).status,
+        next: next.status,
+        reads: lab.edgeReads.length - reads,
+        edge: engine.getStats().edgeHighlight,
+        highlighted: engine.highlightedEdgeId,
+      };
+    }, scenario);
+    expect(proof.before?.edgeId).toBe('e13');
+    if (scenario === 'blend') {
+      expect(proof.blend).toBe(0.5);
+    }
+    expect(proof).toMatchObject({
+      during: [null, null, null],
+      immediate: {
+        active: null,
+        edge: null,
+        display: null,
+        visible: false,
+        aria: 0,
+        stale: null,
+        selected: [],
+        focus: null,
+        hover: null,
+      },
+      late: 'cancelled',
+      next: 'cancelled',
+      reads: 0,
+      edge: null,
+      highlighted: null,
+    });
+    expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+    await rows.dispose();
+  });
+}
+
+for (const action of ['clear', 'replace', 'dispose', 'loss', 'switch', 'failure'] as const) {
+  test('interrupts a multi-page route upload with ' + action, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const proof = await rows.evaluate(async ({ first, last, map }, action) => {
+      const lab = window.runtimeLab;
+      const { engine, step, gl, canvas, trace, ticks } = lab;
+      const { scene } = window.pyramidLab;
+      const lost = new Promise((resolve) =>
+        canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+      );
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      let interrupted = 0;
+      let seen: unknown;
+      let old: Promise<unknown> | undefined;
+      const initial = engine.getStats().frameId;
+      lab.afterUpload = ({ method }) => {
+        if (method !== 'bufferData' || ++interrupted < 2) {
+          return;
+        }
+        delete lab.afterUpload;
+        if (action === 'switch') {
+          map.setEdgeHighlight(last);
+          return;
+        }
+        if (action === 'loss') {
+          ext.loseContext();
+          map.setEdgeHighlight(last);
+          return;
+        }
+        if (action === 'failure') {
+          gl.enable(0);
+          return;
+        }
+        if (action === 'clear') {
+          engine.setScene(null);
+        }
+        if (action === 'replace') {
+          engine.setScene(scene, { lod: { maxInstances: 32000 } });
+        }
+        if (action === 'dispose') {
+          engine.dispose();
+        }
+        map.setEdgeHighlight(first);
+        old = map.loadEntityEdges({ kind: 'edge', edgeId: 'e13' });
+        seen = [engine.pyramid, engine.highlightedEdgeId, engine.getStats().edgeHighlight];
+      };
+      map.setEdgeHighlight(first);
+      const during = step();
+      // Probe the interrupted upload before the next draw can bind a new VAO.
+      const clean =
+        gl.isContextLost() ||
+        (gl.getParameter(gl.VERTEX_ARRAY_BINDING) === null &&
+          gl.getParameter(gl.ARRAY_BUFFER_BINDING) === null &&
+          gl.getError() === 0);
+      if (action === 'loss') {
+        await lost;
+        await ticks(1);
+        const restored = new Promise((resolve) =>
+          canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+        );
+        ext.restoreContext();
+        await restored;
+        for (let i = 0; i < 60 && engine.getStats().state === 'pending'; i++) {
+          await ticks(1);
+        }
+      }
+      for (let i = 0; i < 10; i++) {
+        const frame = step();
+        if (
+          frame.idle &&
+          frame.pyramid?.state !== 'loading' &&
+          (frame.pyramid?.state !== 'ready' || !frame.pyramid.detail.pending)
+        ) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      if (action === 'replace') {
+        const active = engine.pyramid!;
+        const result = await active.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+        if (result.status !== 'found') {
+          throw Error('Missing replacement row');
+        }
+        active.setEdgeHighlight(result.edge);
+        step();
+      }
+      const after = engine.getStats();
+      const glError = gl.isContextLost() ? 0 : gl.getError();
+      engine.dispose();
+      return {
+        interrupted,
+        seen,
+        glError,
+        old: await old,
+        clean,
+        frames: during.frameId - initial,
+        commit: during.edgeHighlight,
+        states: lab.states.map((s) => s.event),
+        state: after.state,
+        edge: after.edgeHighlight,
+        extra: trace.createdBuffers - trace.deletedBuffers,
+      };
+    }, action);
+    expect(proof.interrupted).toBe(2);
+    expect(proof.clean).toBe(true);
+    expect(proof.glError).toBe(0);
+    expect(proof.commit).toBeNull();
+    if (action !== 'failure') {
+      expect(proof.states).not.toContain('failed');
+    }
+    if (action !== 'loss') {
+      expect(proof.extra).toBe(0);
+    }
+    if (action === 'replace' || action === 'clear' || action === 'dispose') {
+      expect(proof).toMatchObject({ seen: [null, null, null], old: { status: 'cancelled' } });
+    }
+    if (action === 'loss' || action === 'switch' || action === 'replace') {
+      expect(proof).toMatchObject({ state: 'ready', edge: { status: 'shown', edgeId: 'e14' } });
+    } else {
+      expect(proof).toMatchObject({
+        state: action === 'dispose' ? 'disposed' : action === 'failure' ? 'failed' : 'ready',
+        edge: null,
+      });
+    }
+    await rows.dispose();
+  });
+}
+
+for (const action of ['clear', 'dispose'] as const) {
+  test(
+    'drains the superseded edge signal before reentrant ' + action + ' returns',
+    async ({ page }) => {
+      await openTrace(page);
+      const rows = await page.evaluateHandle(traceRows);
+      const proof = await rows.evaluate(async ({ map, first }, action) => {
+        const { engine, step, host } = window.runtimeLab;
+        const lab = window.pyramidLab;
+        const order: string[] = [];
+        map.setEdgeHighlight(first);
+        step();
+        lab.onEdges = (_reply, signal) => {
+          signal.addEventListener('abort', () => {
+            order.push('abort');
+          });
+          return new Promise(() => {});
+        };
+        const count = lab.edgeReads.length;
+        const request = { kind: 'edge', edgeId: 'e13' } as const;
+        const removed: (this: Element) => void = Reflect.get(Element.prototype, 'remove');
+        Element.prototype.remove = function () {
+          map.setEdgeHighlight(first);
+          if (engine.pyramid !== null || engine.highlightedEdgeId !== null) {
+            order.push('live');
+          }
+          if (this.contains(host.querySelector('canvas')) && host.querySelector('canvas')) {
+            order.push('surface');
+          }
+          removed.call(this);
+        };
+        const a = map.loadEntityEdges(request, {
+          signal: {
+            aborted: false,
+            addEventListener() {},
+            removeEventListener() {
+              order.push('remove');
+              if (action === 'dispose') {
+                engine.dispose();
+              } else {
+                engine.setScene(null);
+              }
+              order.push('returned');
+            },
+          },
+        });
+        const b = map.loadEntityEdges(request);
+        Element.prototype.remove = removed;
+        return {
+          order,
+          reads: lab.edgeReads.length - count,
+          a: (await a).status,
+          b: (await b).status,
+        };
+      }, action);
+      const order =
+        action === 'dispose'
+          ? ['remove', 'abort', 'surface', 'returned']
+          : ['remove', 'abort', 'returned'];
+      expect(proof).toEqual({ order, reads: 1, a: 'cancelled', b: 'cancelled' });
+      await rows.dispose();
+    },
+  );
+}
+
+test('drops queued work and ownership before reporting a terminal backend failure', async ({
+  page,
+}) => {
+  await openTrace(page);
+  const rows = await page.evaluateHandle(traceRows);
+  const proof = await rows.evaluate(async ({ map, first }) => {
+    const { engine, gl, step, canvas } = window.runtimeLab;
+    const lab = window.pyramidLab;
+    map.setEdgeHighlight(first);
+    step();
+    let observed: unknown;
+    lab.onEdges = () => new Promise(() => {});
+    const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+    const signal = lab.edgeReads.at(-1)!.signal;
+    lab.onFailure = () => {
+      map.setEdgeHighlight(first);
+      observed = [
+        engine.pyramid,
+        engine.highlightedEdgeId,
+        engine.getStats().edgeHighlight,
+        signal.aborted,
+        canvas.style.visibility,
+        engine.interaction.getTarget('n1'),
+      ];
+    };
+    gl.enable(0);
+    engine.setPreviews([
+      {
+        key: 'trigger',
+        specimenId: engine.specimens[0]!.id,
+        mode: 'plan',
+        rectCss: { x: 0, y: 0, width: 64, height: 64 },
+      },
+    ]);
+    return { observed, outcome: (await pending).status, state: engine.getStats().state };
+  });
+  expect(proof).toEqual({
+    observed: [null, null, null, true, 'hidden', null],
+    outcome: 'cancelled',
+    state: 'failed',
+  });
+  await rows.dispose();
+});
+
+for (const action of ['clear', 'replace', 'dispose', 'loss'] as const) {
+  test(
+    'handles ' + action + ' while restoring a retained selection below the route',
+    async ({ page }) => {
+      await openTrace(page);
+      const rows = await page.evaluateHandle(traceRows);
+      const proof = await rows.evaluate(async ({ first, last, map }, action) => {
+        const lab = window.runtimeLab;
+        const { engine, step, gl, canvas, trace, ticks } = lab;
+        const { scene } = window.pyramidLab;
+        const start = trace.writes.length;
+        engine.interaction.select('n1');
+        step();
+        const marker = trace.writes.slice(start).find((w) => w.method === 'bufferData')!;
+        map.setEdgeHighlight(first);
+        step();
+        function event(name: string) {
+          return new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+        }
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const firstLoss = event('webglcontextlost');
+        ext.loseContext();
+        await firstLoss;
+        await ticks(1);
+        map.setEdgeHighlight(last);
+        const restored = event('webglcontextrestored');
+        const secondLoss = event('webglcontextlost');
+        lab.resetTrace();
+        let interrupted = false;
+        lab.afterUpload = ({ bytes, method }) => {
+          if (bytes !== marker.bytes || method !== marker.method) {
+            return;
+          }
+          delete lab.afterUpload;
+          interrupted = true;
+          if (action === 'clear') {
+            engine.setScene(null);
+          }
+          if (action === 'replace') {
+            engine.setScene(scene, { lod: { maxInstances: 32000 } });
+          }
+          if (action === 'dispose') {
+            engine.dispose();
+          }
+          if (action === 'loss') {
+            gl.getExtension('WEBGL_lose_context')!.loseContext();
+          }
+          map.setEdgeHighlight(first);
+        };
+        ext.restoreContext();
+        await restored;
+        for (let i = 0; i < 60 && engine.getStats().state === 'pending'; i++) {
+          await ticks(1);
+        }
+        if (action === 'loss' && interrupted) {
+          await secondLoss;
+        }
+        const clean =
+          gl.isContextLost() ||
+          (gl.getParameter(gl.VERTEX_ARRAY_BINDING) === null &&
+            gl.getParameter(gl.ARRAY_BUFFER_BINDING) === null &&
+            gl.getError() === 0);
+        if (action === 'replace') {
+          for (let i = 0; i < 20 && !engine.pyramid; i++) {
+            await ticks(1);
+            step();
+          }
+        }
+        const { state, edgeHighlight, error } = engine.getStats();
+        const active = !!engine.pyramid;
+        const id = engine.highlightedEdgeId;
+        engine.dispose();
+        return {
+          interrupted,
+          state,
+          clean,
+          active,
+          error: error?.message ?? null,
+          id,
+          edgeHighlight,
+          extra: trace.createdBuffers - trace.deletedBuffers,
+        };
+      }, action);
+      expect(proof).toMatchObject({
+        interrupted: true,
+        error: null,
+        clean: true,
+        active: action === 'replace' || action === 'loss',
+        id: action === 'loss' ? 'e13' : null,
+        state: action === 'loss' ? 'lost' : action === 'dispose' ? 'disposed' : 'ready',
+      });
+      if (action !== 'loss') {
+        expect(proof.edgeHighlight).toBeNull();
+        expect(proof.extra).toBe(0);
+      }
+      await rows.dispose();
+    },
+  );
+}

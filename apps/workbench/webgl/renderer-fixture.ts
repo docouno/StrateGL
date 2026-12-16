@@ -44,6 +44,8 @@ interface Lab {
   backend: WebGL2Backend;
   states: string[];
   trace: Trace;
+  afterUpload?: (write: Write) => void;
+  bindingsClear(): boolean;
   ready: Promise<void>;
   frame(camera: ViewportCamera, chunks: string[], color?: SrgbColor): RenderFrame;
   image(): number[];
@@ -176,7 +178,9 @@ export async function mountRenderer(
           handle: ids.get(handle) ?? -1,
           bytes: typeof input === 'number' ? input : input.byteLength,
         });
-        return next();
+        const result = next();
+        lab.afterUpload?.(trace.writes.at(-1)!);
+        return result;
       });
     }
     for (const name of ['texImage2D', 'texSubImage2D'] as const) {
@@ -188,7 +192,9 @@ export async function mountRenderer(
           handle: ids.get(handle) ?? -1,
           bytes: data?.byteLength ?? 0,
         });
-        return next();
+        const result = next();
+        lab.afterUpload?.(trace.writes.at(-1)!);
+        return result;
       });
     }
     wrap('drawElementsInstanced', (args, next) => {
@@ -277,6 +283,9 @@ export async function mountRenderer(
       create(options = {}) {
         lab.backend = api.createWebGL2Backend(canvas, options);
         return lab.backend;
+      },
+      bindingsClear() {
+        return bound(gl.VERTEX_ARRAY_BINDING) === null && bound(gl.ARRAY_BUFFER_BINDING) === null;
       },
       reset() {
         trace.writes.length =

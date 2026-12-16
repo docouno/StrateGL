@@ -1,4 +1,9 @@
-import { prepareHighlight, type EdgeHighlight, type RequestedEdge } from './routing.js';
+import {
+  prepareHighlight,
+  preparePyramidHighlight,
+  type EdgeHighlight,
+  type RequestedEdge,
+} from './routing.js';
 import { check, isPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
@@ -1298,17 +1303,36 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Reconcile requests once, outside drawing and context restoration.
       // Commands during upload invalidate this frame and win on the next one.
-      const edge = requested;
+      const trace = binding.storage === 'pyramid' ? cache!.trace : undefined;
+      const selected = trace?.edge;
+      const prepared =
+        binding.storage === 'pyramid' && selected
+          ? preparePyramidHighlight(
+              trace,
+              binding.snapshot,
+              candidate!,
+              camera,
+              preparedLod!.mandatoryRemaining,
+              residentEdge,
+            )
+          : requested;
+      const edge = typeof prepared === 'string' ? undefined : prepared;
+      let edgeStatus: EdgeHighlight['status'] | undefined =
+        typeof prepared === 'string' ? prepared : undefined;
       if (edge !== residentEdge) {
         renderer.batchSceneChunks(() => {
           const previous = residentEdge;
           residentEdge = undefined;
           previous?.release(renderer);
-          if (edge && requested === edge) {
-            edge.install(renderer);
-            if (requested === edge) {
-              residentEdge = edge;
-            } else {
+          const isCurrent = () =>
+            stillCurrent() &&
+            !backendFailed() &&
+            (trace ? trace.edge === selected && frameViewIntact() : requested === edge);
+          if (edge && isCurrent()) {
+            residentEdge = edge;
+            edge.install(renderer, isCurrent);
+            if (residentEdge === edge && !isCurrent()) {
+              residentEdge = undefined;
               edge.release(renderer);
             }
           }
@@ -1321,7 +1345,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
       }
-      let edgeStatus: EdgeHighlight['status'] | undefined;
       let expected: number | undefined;
       if (candidate) {
         let rows: number | null = null;
@@ -1335,7 +1358,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }
           return;
         }
-        edgeStatus = preparedLod!.edgeStatus;
+        edgeStatus ??= preparedLod!.edgeStatus;
         expected = rows;
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
@@ -1456,8 +1479,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       sample.frameId++;
       sample.frameAtMs = now;
       sample.cpuFramePrepMs = prepMs;
-      if (edge) {
-        edgeStats.edgeId = edge.edgeId;
+      if (selected || edge) {
+        edgeStats.edgeId = selected?.id ?? edge!.edgeId;
         edgeStats.status = edgeStatus!;
         sample.edgeHighlight = edgeStats;
       } else {
@@ -2233,6 +2256,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
                 const renderer = backend!;
                 renderer.batchSceneChunks(() => {
                   for (const id of partIds) {
+                    const anchors = residentEdge?.anchors;
+                    if (
+                      anchors &&
+                      (anchors.source.partId === id ||
+                        anchors.source.carrierPartId === id ||
+                        anchors.target.partId === id ||
+                        anchors.target.carrierPartId === id)
+                    ) {
+                      residentEdge!.anchors = undefined;
+                    }
                     active.evict(id, renderer);
                   }
                 }, true);
@@ -2921,9 +2954,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       beforeSceneUpload() {
         // The request may have changed while frames were suspended. Only the
         // next frame should install new pages, including after context loss.
-        if (backend && residentEdge && residentEdge !== requested) {
-          residentEdge.release(backend);
+        if (
+          backend &&
+          residentEdge &&
+          (scene?.storage === 'pyramid' || residentEdge !== requested)
+        ) {
+          const previous = residentEdge;
           residentEdge = undefined;
+          previous.release(backend);
         }
       },
     });

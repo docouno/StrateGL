@@ -167,6 +167,7 @@ function createBackend(
   let batchedGpuOps = false;
   let epoch = 0;
   let atlas: AtlasData | null = null;
+  let retainedRevision = 0;
   let pendingChunkUploads = 0;
   let pendingPreviewUploads = 0;
   let chunkUploads = 0;
@@ -202,8 +203,13 @@ function createBackend(
     pendingChunkUploads = pendingPreviewUploads = 0;
   }
 
-  function uploadChunk(active: WebGLRenderer, id: ResourceId, chunk: RegisteredChunk): void {
-    if (active.setChunk(id, chunk)) {
+  function uploadChunk(
+    active: WebGLRenderer,
+    id: ResourceId,
+    chunk: RegisteredChunk,
+    isCurrent?: () => boolean,
+  ): void {
+    if (active.setChunk(id, chunk, isCurrent)) {
       if (chunk.preview) {
         pendingPreviewUploads++;
       } else {
@@ -213,6 +219,7 @@ function createBackend(
   }
 
   function clearDescriptors(): void {
+    retainedRevision++;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -233,6 +240,91 @@ function createBackend(
         : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
     error.stack = error.toString();
     transition('failed');
+  }
+
+  // During restoration only the CPU descriptors are live. A host may
+  // revoke or replace them synchronously inside an upload. Reconcile
+  // just the differences before publishing this renderer generation.
+  function syncRetained(generation: WebGLRenderer): void {
+    let uploadedAtlas: AtlasData | null = null;
+    const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
+    const uploadedChunks = new Map<ResourceId, RegisteredChunk>();
+    const uploadedOverlays = new Map<ResourceId, RenderOverlay>();
+    const current = () =>
+      state === 'pending' && renderer === generation && !context.isContextLost();
+    sync: while (current()) {
+      const revision = retainedRevision;
+      const stillSyncing = () => retainedRevision === revision && current();
+      for (const id of uploadedOverlays.keys()) {
+        if (!overlays.has(id)) {
+          generation.setOverlay(id, null);
+          uploadedOverlays.delete(id);
+        }
+      }
+      // Release dependent meshes before their atlas or templates change.
+      for (const [id, chunk] of uploadedChunks) {
+        if (chunks.get(id) !== chunk) {
+          generation.setChunk(id, null);
+          uploadedChunks.delete(id);
+        }
+      }
+      for (const id of uploadedTemplates.keys()) {
+        if (!templates.has(id)) {
+          generation.setTemplate(id, null);
+          uploadedTemplates.delete(id);
+        }
+      }
+      if (!stillSyncing()) {
+        continue;
+      }
+      if (uploadedAtlas !== atlas) {
+        const target: AtlasData | null = atlas;
+        generation.setAtlas(target, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedAtlas = null;
+          continue;
+        }
+        uploadedAtlas = target;
+      }
+      for (const [id, template] of templates) {
+        if (uploadedTemplates.get(id) === template) {
+          continue;
+        }
+        generation.setTemplate(id, template, stillSyncing);
+        if (!stillSyncing()) {
+          if (uploadedTemplates.has(id)) {
+            uploadedTemplates.set(id, null);
+          }
+          continue sync;
+        }
+        uploadedTemplates.set(id, template);
+      }
+      for (const [id, chunk] of chunks) {
+        if (uploadedChunks.get(id) === chunk) {
+          continue;
+        }
+        uploadChunk(generation, id, chunk, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedChunks.delete(id);
+          continue sync;
+        }
+        uploadedChunks.set(id, chunk);
+      }
+      for (const [id, overlay] of overlays) {
+        if (uploadedOverlays.get(id) === overlay) {
+          continue;
+        }
+        generation.setOverlay(id, overlay, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedOverlays.delete(id);
+          continue sync;
+        }
+        uploadedOverlays.set(id, overlay);
+      }
+      if (stillSyncing()) {
+        return;
+      }
+    }
   }
 
   function start(): void {
@@ -299,16 +391,7 @@ function createBackend(
           maxHeight = Math.min(viewport[1]!, texture, depth);
           options.beforeSceneUpload?.();
         }
-        generation.setAtlas(atlas);
-        for (const [id, template] of templates) {
-          generation.setTemplate(id, template);
-        }
-        for (const [id, chunk] of chunks) {
-          uploadChunk(generation, id, chunk);
-        }
-        for (const [id, overlay] of overlays) {
-          generation.setOverlay(id, overlay);
-        }
+        syncRetained(generation);
         if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
           return;
         }
@@ -362,11 +445,15 @@ function createBackend(
   function updateGpu(apply: (active: WebGLRenderer) => void, chunkOperation?: string): void {
     if (state === 'ready' && renderer && !context.isContextLost()) {
       try {
-        apply(renderer);
+        const active = renderer;
+        apply(active);
+        if (renderer !== active || state !== 'ready' || context.isContextLost()) {
+          return;
+        }
         if (batchingSceneChunks) {
           batchedGpuOps = true;
         } else if (chunkOperation) {
-          renderer.resources.check(chunkOperation);
+          active.resources.check(chunkOperation);
         }
       } catch (cause) {
         fail(cause);
@@ -438,13 +525,27 @@ function createBackend(
   }
 
   function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
+    retainedRevision++;
     chunks.set(id, chunk);
     updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
   }
 
   function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
+    retainedRevision++;
     overlays.set(id, overlay);
-    updateGpu((active) => active.setOverlay(id, overlay), 'Update render overlay');
+    updateGpu(
+      (active) =>
+        active.setOverlay(
+          id,
+          overlay,
+          () =>
+            renderer === active &&
+            state === 'ready' &&
+            !context.isContextLost() &&
+            overlays.get(id) === overlay,
+        ),
+      'Update render overlay',
+    );
   }
 
   function installSceneChunk(id: ResourceId, data: ChunkData, overlay?: RenderOverlay): void {
@@ -532,6 +633,7 @@ function createBackend(
       } else if (!templates.delete(id)) {
         return;
       }
+      retainedRevision++;
       for (const [chunk, value] of bounds) {
         chunk.bounds = value;
       }
@@ -561,6 +663,7 @@ function createBackend(
           }
         }
       }
+      retainedRevision++;
       atlas = next;
       updateGpu((active) => active.setAtlas(next), 'Upload material atlas');
     },
@@ -571,6 +674,7 @@ function createBackend(
       }
       if (!source) {
         if (chunks.delete(id)) {
+          retainedRevision++;
           const hadOverlay = overlays.delete(id);
           updateGpu((active) => {
             if (hadOverlay) {
@@ -618,6 +722,11 @@ function createBackend(
       }
       validateInstancePatches(owner.source, ranges, templates, atlas);
       applyInstancePatches(owner.source, ranges);
+      retainedRevision++;
+      // A pending upload may already have consumed the old instance data.
+      if (state === 'pending') {
+        chunks.set(id, { ...owner });
+      }
       updateGpu((active) => active.patchInstances(id, owner.source, ranges));
     },
 
@@ -627,6 +736,7 @@ function createBackend(
       }
       if (!overlay) {
         if (overlays.delete(id)) {
+          retainedRevision++;
           updateGpu((active) => active.setOverlay(id, null), 'Remove render overlay');
         }
         return;

@@ -52,18 +52,20 @@ export type PyramidEdgeResult =
 export interface PyramidNavigation {
   /** A new request supersedes a pending edge read, independently of camera navigation. */
   loadEntityEdges(
+    this: void,
     request: PyramidEdgeRequest,
     options?: { readonly signal?: AbortSignalLike },
   ): Promise<PyramidEdgeResult>;
   /** Only rows returned by this installation can be selected. */
-  setEdgeHighlight(edge: PyramidEdge | null): void;
+  setEdgeHighlight(this: void, edge: PyramidEdge | null): void;
   /** Move the camera and focus to the confirmed target without changing selection. */
   reveal(
+    this: void,
     target: string | PyramidLocation | PyramidEdgeEnd,
     options?: { readonly signal?: AbortSignalLike },
   ): Promise<PyramidRevealResult>;
   /** Retry failed requests that are still needed by the current view. */
-  retry(): void;
+  retry(this: void): void;
 }
 
 export interface PyramidDetail {

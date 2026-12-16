@@ -5,6 +5,7 @@ import {
   createEdgeRouter,
   layoutGraph,
   openPyramidPart,
+  type EdgeEnd,
   type LayoutGraph,
   type LayoutOptions,
   type PyramidEdge,
@@ -364,7 +365,7 @@ it('matches a complete layout for landmarks, named ports, parallel rows, coincid
       ],
     })),
   };
-  const endpoints = [
+  const endpoints: EdgeEnd[] = [
     ...[...base.nodes, ...base.containers].map(({ id }) => ({ entityId: id })),
     ...graph.landmarks.flatMap(({ id }) =>
       ['far', 'side'].map((portId) => ({ entityId: id, portId })),
@@ -382,8 +383,8 @@ it('matches a complete layout for landmarks, named ports, parallel rows, coincid
     const row = {
       id,
       directed,
-      source: end(source.entityId, 'portId' in source ? source.portId : undefined),
-      target: end(target.entityId, 'portId' in target ? target.portId : undefined),
+      source: end(source.entityId, source.portId),
+      target: end(target.entityId, target.portId),
     };
     const expected = router.route(id);
     const actual = cut.show(row);

@@ -177,7 +177,9 @@ it('separates direct, initial and continuation paths and limits 404 to authorita
     '/maps/one/edges/adjacent/e_../first.json',
     '/maps/one/edges/adjacent/e_../c_a%2Fb.json',
   ]);
-  for (const [, init] of fetch.mock.calls) {expect(init?.signal).toBe(signal);}
+  for (const [, init] of fetch.mock.calls) {
+    expect(init?.signal).toBe(signal);
+  }
 });
 
 it('bounds decoded bodies, rejects truncated JSON, transport errors and late successes', async () => {

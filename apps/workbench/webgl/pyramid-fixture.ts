@@ -11,6 +11,7 @@ import {
   type LayoutGraph,
   type LayoutOptions,
   type PyramidEdgeQuery,
+  type PyramidEdgeReply,
   type PyramidLimits,
   type PyramidLocation,
   type PyramidRef,
@@ -63,7 +64,14 @@ export function fullDelivery(
     cache.maxBytes += ref.byteLength;
     cache.maxRecords += ref.recordCount;
   }
-  return { root, bytes, cache, rootCache, parts, locations };
+  const terminals = new Map(locations.map(({ id, terminal }) => [id, terminal]));
+  const edges = graph.edges.map(({ id, directed, source, target }) => ({
+    id,
+    directed,
+    source: { ...source, terminal: terminals.get(source.entityId)! },
+    target: { ...target, terminal: terminals.get(target.entityId)! },
+  }));
+  return { root, bytes, cache, rootCache, parts, locations, edges };
 }
 
 type Delivery = ReturnType<typeof fullDelivery>;
@@ -84,6 +92,7 @@ interface PyramidLab {
   readonly states: PyramidState['state'][];
   prepare(this: void, payload: Delivery, cache?: PyramidLimits): PyramidScene;
   release(this: void, partId: number): void;
+  onEdges?: (reply: PyramidEdgeReply, signal: AbortSignal) => Promise<PyramidEdgeReply>;
   onFrame?: () => void;
   onFailure?: () => void;
   onState?: (state: PyramidState['state']) => void;
@@ -97,6 +106,7 @@ declare global {
 }
 
 interface Settings {
+  accent?: boolean;
   motion?: boolean;
   controlled?: boolean;
   maxInstances?: number;
@@ -112,6 +122,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
     ({
       mode = 'plan',
       maxInstances = 32_000,
+      accent,
       motion,
       controlled,
       initial,
@@ -145,7 +156,31 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
             root,
             loadEntityEdges(query, signal) {
               edgeReads.push({ query, signal });
-              return Promise.reject(new Error('Unexpected edge request'));
+              if (!payload.edges.length) {
+                return Promise.reject(new Error('Unexpected edge request'));
+              }
+              const version = root.version;
+              let reply: PyramidEdgeReply;
+              if (query.kind === 'edge') {
+                const { kind, edgeId } = query;
+                const edge = payload.edges.find((e) => e.id === edgeId);
+                reply = edge
+                  ? { kind, edgeId, version, status: 'found', edge }
+                  : { kind, edgeId, version, status: 'missing' };
+              } else {
+                const { kind, entityId, cursor } = query;
+                const rows = payload.edges.filter(
+                  (e) => e.source.entityId === entityId || e.target.entityId === entityId,
+                );
+                const start = Number(cursor);
+                const edges = rows.slice(start, start + 1);
+                const header = { kind, entityId, cursor, version, status: 'page', edges } as const;
+                reply =
+                  start + 1 < rows.length
+                    ? { ...header, complete: false, nextCursor: String(start + 1) }
+                    : { ...header, complete: true, nextCursor: null };
+              }
+              return window.pyramidLab.onEdges?.(reply, signal) ?? Promise.resolve(reply);
             },
             locate(id, signal) {
               locates.push({ id, signal });
@@ -190,7 +225,18 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
         prepare,
         release,
       };
+      const base = window.runtimeLab.api.Prisms;
       window.runtimeLab.mount({
+        ...(accent && {
+          worldPack: {
+            ...base,
+            palettes: {
+              ...base.palettes,
+              dark: { ...base.palettes.dark, accent: [1, 0, 1, 1] as const },
+            },
+            field: { ...base.field, hairline: { ...base.field.hairline, modes: [] } },
+          },
+        }),
         scene,
         viewMode: mode,
         reducedMotion: !motion,

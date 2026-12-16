@@ -982,6 +982,9 @@ export function createLodFrame(
     get blend(): DetailBlend | undefined {
       return step?.weightB ? blend : undefined;
     },
+    get mandatoryRemaining(): number {
+      return budget - activeCost;
+    },
     get remaining(): number {
       return remaining;
     },
@@ -1133,7 +1136,7 @@ export function createLodFrame(
         );
         if (edge) {
           edgeStatus = edge.admit(camera, budget - count, view);
-          if (edgeStatus === 'shown') {
+          if (edgeStatus === 'shown' || edgeStatus === 'portal') {
             count += edge.cost;
           }
         }
@@ -1195,7 +1198,7 @@ export function createLodFrame(
         }
         remaining = budget - count;
         // Reserve the route ahead of hover and debug, then draw it over their strokes.
-        if (edge && edgeStatus === 'shown') {
+        if (edge && (edgeStatus === 'shown' || edgeStatus === 'portal')) {
           edge.append(lines);
         }
         rowsB = a ? secondary : count;

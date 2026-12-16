@@ -82,14 +82,17 @@ interface Mesh {
 function retainMesh<K extends object, T extends Mesh>(
   cache: WeakMap<K, T>,
   key: K,
-  create: () => T,
-): T {
+  create: () => T | undefined,
+): T | undefined {
   const existing = cache.get(key);
   if (existing?.owners) {
     existing.owners++;
     return existing;
   }
   const mesh = create();
+  if (!mesh) {
+    return;
+  }
   mesh.owners = 1;
   cache.set(key, mesh);
   return mesh;
@@ -480,7 +483,7 @@ export class WebGLRenderer {
     return texture;
   }
 
-  setAtlas(atlas: AtlasData | null): void {
+  setAtlas(atlas: AtlasData | null, isCurrent?: () => boolean): void {
     const { gl, resources } = this;
     if (this.albedo) {
       resources.remove(this.albedo);
@@ -494,7 +497,7 @@ export class WebGLRenderer {
     if (atlas) {
       const { width, height, albedo, masks } = atlas.source;
       gl.activeTexture(gl.TEXTURE0);
-      this.albedo = this.texture(gl.LINEAR);
+      const albedoTex = this.texture(gl.LINEAR);
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
@@ -506,9 +509,23 @@ export class WebGLRenderer {
         gl.UNSIGNED_BYTE,
         albedo,
       );
-      this.masks = this.texture(gl.LINEAR);
+      if (isCurrent && !isCurrent()) {
+        resources.remove(albedoTex);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        this.atlas = null;
+        return;
+      }
+      const masksTex = this.texture(gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, masks);
       gl.bindTexture(gl.TEXTURE_2D, null);
+      if (isCurrent && !isCurrent()) {
+        resources.remove(albedoTex);
+        resources.remove(masksTex);
+        this.atlas = null;
+        return;
+      }
+      this.albedo = albedoTex;
+      this.masks = masksTex;
       for (const chunk of this.chunks.values()) {
         for (const mesh of chunk.volumes) {
           if (typeof mesh.material !== 'string') {
@@ -520,6 +537,13 @@ export class WebGLRenderer {
                 4 * mesh.regionOffset,
                 this.packRegions(mesh.material, rows),
               );
+              if (isCurrent && !isCurrent()) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, null);
+                resources.remove(albedoTex);
+                resources.remove(masksTex);
+                this.albedo = this.masks = this.atlas = null;
+                return;
+              }
             }
           }
         }
@@ -584,7 +608,7 @@ export class WebGLRenderer {
     return packed;
   }
 
-  setTemplate(id: ResourceId, data: TemplateData | null): void {
+  setTemplate(id: ResourceId, data: TemplateData | null, isCurrent?: () => boolean): void {
     const { gl, resources } = this;
     const old = this.templates.get(id);
     if (data) {
@@ -596,23 +620,43 @@ export class WebGLRenderer {
           ? new Uint32Array(indices)
           : indices;
       const indexType = elementData.BYTES_PER_ELEMENT === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
-      if (old) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, old.vertices);
-        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, old.indices);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
-        old.indexType = indexType;
-        old.count = elementData.length;
-      } else {
-        this.templates.set(id, {
-          vertices: this.upload(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW),
-          indices: this.upload(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW),
-          indexType,
-          count: elementData.length,
-        });
+      try {
+        if (old) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, old.vertices);
+          gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+          if (isCurrent && !isCurrent()) {
+            return;
+          }
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, old.indices);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
+          if (isCurrent && !isCurrent()) {
+            return;
+          }
+          old.indexType = indexType;
+          old.count = elementData.length;
+        } else {
+          const vertexBuffer = this.upload(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+          if (isCurrent && !isCurrent()) {
+            resources.remove(vertexBuffer);
+            return;
+          }
+          const indexBuffer = this.upload(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
+          if (isCurrent && !isCurrent()) {
+            resources.remove(vertexBuffer);
+            resources.remove(indexBuffer);
+            return;
+          }
+          this.templates.set(id, {
+            vertices: vertexBuffer,
+            indices: indexBuffer,
+            indexType,
+            count: elementData.length,
+          });
+        }
+      } finally {
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
       }
-      gl.bindBuffer(gl.ARRAY_BUFFER, null);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
     } else if (old) {
       this.templates.delete(id);
       resources.remove(old.vertices);
@@ -650,7 +694,18 @@ export class WebGLRenderer {
     return { vao, buffer, count };
   }
 
-  private lineMesh(source: PolylineBatch, dynamic = false, previous?: LineMesh): LineMesh {
+  // A nested upload can change both bindings while bufferData is running.
+  private bindMesh(mesh: Mesh): void {
+    this.gl.bindVertexArray(mesh.vao);
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, mesh.buffer);
+  }
+
+  private lineMesh(
+    source: PolylineBatch,
+    dynamic = false,
+    previous?: LineMesh,
+    isCurrent?: () => boolean,
+  ): LineMesh {
     const rows = source.segments;
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {
@@ -724,6 +779,19 @@ export class WebGLRenderer {
       storage.set(data);
     }
     const mesh = this.mesh(storage, count, dynamic);
+    const line = {
+      ...mesh,
+      source,
+      capacity,
+      ...(dynamic ? { retainedData: data } : {}),
+      linearColor: prepareColor(source.color),
+    };
+    if (isCurrent) {
+      if (!isCurrent()) {
+        return line;
+      }
+      this.bindMesh(mesh);
+    }
     this.attribute(0, 3, stride, 0, 1);
     this.attribute(1, 3, stride, 3, 1);
     this.attribute(2, 3, stride, 15, 1);
@@ -738,13 +806,7 @@ export class WebGLRenderer {
       this.attribute(10, 3, stride, cutOffset + 6, 1);
       this.attribute(11, 3, stride, cutOffset + 9, 1);
     }
-    return {
-      ...mesh,
-      source,
-      capacity,
-      ...(dynamic ? { retainedData: data } : {}),
-      linearColor: prepareColor(source.color),
-    };
+    return line;
   }
 
   private updateLineRange(mesh: LineMesh, data: Float32Array, stride: number): void {
@@ -844,7 +906,7 @@ export class WebGLRenderer {
     this.resources.check('Update retained instance ranges');
   }
 
-  setChunk(id: ResourceId, data: ChunkData | null): boolean {
+  setChunk(id: ResourceId, data: ChunkData | null, isCurrent?: () => boolean): boolean {
     const gl = this.gl;
     let uploaded = false;
     const old = this.chunks.get(id);
@@ -856,22 +918,56 @@ export class WebGLRenderer {
     }
     if (data) {
       const { source } = data;
-      const ground = (source.ground ?? EMPTY).map((batch) =>
-        retainMesh(this.groundMeshes, batch, () => {
+      const ground: GroundMesh[] = [];
+      const lines: LineMesh[] = [];
+      const volumes: VolumeMesh[] = [];
+      const interrupt = (mesh: Mesh) => {
+        if (!isCurrent || isCurrent()) {
+          return false;
+        }
+        // This mesh has not been published or shared yet.
+        this.resources.remove(mesh.vao);
+        this.resources.remove(mesh.buffer);
+        this.removeMeshes(ground);
+        this.removeMeshes(lines);
+        this.removeMeshes(volumes);
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        return true;
+      };
+      for (const batch of source.ground ?? EMPTY) {
+        const item = retainMesh(this.groundMeshes, batch, () => {
           const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
+          if (interrupt(mesh)) {
+            return;
+          }
+          if (isCurrent) {
+            this.bindMesh(mesh);
+          }
           this.attribute(0, 4, GROUND_STRIDE, 0, 1);
           uploaded ||= mesh.count > 0;
           return { ...mesh, linearColor: prepareColor(batch.color) };
-        }),
-      );
-      const lines = (source.polylines ?? EMPTY).map((batch) =>
-        retainMesh(this.chunkLineMeshes, batch, () => {
-          const mesh = this.lineMesh(batch);
+        });
+        if (!item) {
+          return false;
+        }
+        ground.push(item);
+      }
+      for (const batch of source.polylines ?? EMPTY) {
+        const item = retainMesh(this.chunkLineMeshes, batch, () => {
+          const mesh = this.lineMesh(batch, false, undefined, isCurrent);
+          if (interrupt(mesh)) {
+            return;
+          }
           uploaded ||= mesh.count > 0;
           return mesh;
-        }),
-      );
-      const volumes = (source.volumes ?? EMPTY).map((batch) => {
+        });
+        if (!item) {
+          return false;
+        }
+        lines.push(item);
+      }
+      for (const batch of source.volumes ?? EMPTY) {
         const capacity = batch.geometry.length / INSTANCE_STRIDE;
         const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;
         if (slots) {
@@ -890,6 +986,12 @@ export class WebGLRenderer {
           this.packRegions(batch.material, rows, data.subarray(regionOffset));
         }
         const mesh = this.mesh(data, drawnRows(rows), true);
+        if (interrupt(mesh)) {
+          return false;
+        }
+        if (isCurrent) {
+          this.bindMesh(mesh);
+        }
         uploaded ||= data.byteLength > 0;
         this.attribute(3, 3, VOLUME_INSTANCE_STRIDE, 0, 1);
         this.attribute(4, 3, VOLUME_INSTANCE_STRIDE, 3, 1);
@@ -902,15 +1004,15 @@ export class WebGLRenderer {
         }
         const template = this.templates.get(batch.template)!;
         this.templateInputs(template);
-        return {
+        volumes.push({
           ...mesh,
           slots,
           attributeOffset,
           template,
           material: batch.material,
           regionOffset,
-        };
-      });
+        });
+      }
       gl.bindVertexArray(null);
       this.chunks.set(id, { ground, lines, volumes });
     }
@@ -918,43 +1020,75 @@ export class WebGLRenderer {
     return uploaded;
   }
 
-  setOverlay(id: ResourceId, overlay: RenderOverlay | null): void {
+  private releaseOverlay(entry: OverlayMesh): void {
+    if (--entry.owners === 0) {
+      this.staticOverlays.delete(entry.source);
+      this.removeMeshes(entry.lines);
+    }
+  }
+
+  setOverlay(id: ResourceId, overlay: RenderOverlay | null, isCurrent?: () => boolean): void {
     const old = this.overlays.get(id);
     if (old?.source === overlay) {
       return;
     }
     let reusable: LineMesh[] | undefined;
-    if (old && --old.owners === 0) {
-      this.staticOverlays.delete(old.source);
-      if (old.source.dynamic && overlay?.dynamic) {
+    if (old) {
+      // Detach before upload. A nested change to this slot must never
+      // decrement the same owner twice or reuse its in-flight buffers.
+      this.overlays.delete(id);
+      if (old.owners === 1 && old.source.dynamic && overlay?.dynamic) {
+        old.owners--;
         reusable = old.lines;
       } else {
-        this.removeMeshes(old.lines);
+        this.releaseOverlay(old);
       }
     }
-    if (overlay) {
-      // Only engine-owned scene pages share descriptor identity. The public
-      // backend snapshots each registration into a separate descriptor.
-      let entry = this.staticOverlays.get(overlay);
+    try {
+      if (!overlay) {
+        return;
+      }
+      let entry = !overlay.dynamic ? this.staticOverlays.get(overlay) : undefined;
       if (!entry) {
-        const lines = overlay.polylines.map((batch, index) =>
-          this.lineMesh(batch, overlay.dynamic, reusable?.[index]),
-        );
+        const lines: LineMesh[] = [];
+        for (const batch of overlay.polylines) {
+          lines.push(this.lineMesh(batch, overlay.dynamic, reusable?.[lines.length], isCurrent));
+          if (isCurrent && !isCurrent()) {
+            if (reusable) {
+              this.removeMeshes(reusable.slice(lines.length));
+            }
+            this.removeMeshes(lines);
+            return;
+          }
+        }
         if (reusable) {
           this.removeMeshes(reusable.slice(lines.length));
         }
-        entry = { source: overlay, lines, owners: 0 };
-        if (!overlay.dynamic) {
-          this.staticOverlays.set(overlay, entry);
+        // An intervening upload can have installed the same immutable
+        // descriptor on a different chunk, or even in this very slot.
+        const shared = !overlay.dynamic ? this.staticOverlays.get(overlay) : undefined;
+        if (shared) {
+          this.removeMeshes(lines);
+          entry = shared;
+        } else {
+          entry = { source: overlay, lines, owners: 0 };
+          if (!overlay.dynamic) {
+            this.staticOverlays.set(overlay, entry);
+          }
         }
       }
-      entry.owners++;
-      this.overlays.set(id, entry);
-    } else {
-      this.overlays.delete(id);
+      const current = this.overlays.get(id);
+      if (current !== entry) {
+        if (current) {
+          this.releaseOverlay(current);
+        }
+        entry.owners++;
+        this.overlays.set(id, entry);
+      }
+    } finally {
+      this.gl.bindVertexArray(null);
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
     }
-    this.gl.bindVertexArray(null);
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
   }
 
   private colorTarget(): ColorTarget {
@@ -1264,7 +1398,7 @@ export class WebGLRenderer {
     iso: boolean,
   ): number {
     const { far, near, originU, originV } = this.depthRange;
-    if (!this.atlas || far === Infinity) {
+    if (!this.atlas || !this.albedo || !this.masks || far === Infinity) {
       return 0;
     }
     const { gl } = this;

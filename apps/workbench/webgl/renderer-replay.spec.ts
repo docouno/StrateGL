@@ -1,0 +1,142 @@
+import { expect, test } from '@playwright/test';
+import { mountRenderer } from './renderer-fixture.js';
+
+for (const stage of ['atlas', 'template', 'chunk', 'overlay', 'loss', 'replace'] as const) {
+  test('reconciles an interruption during retained scene replay — ' + stage, async ({ page }) => {
+    await mountRenderer(page);
+    const proof = await page.evaluate(async (stage) => {
+      const lab = window.renderLab;
+      const { backend, gl, canvas, trace } = lab;
+      await lab.ready;
+      const marker = () => ({ ...trace.writes.at(-1)! });
+      backend.setMaterialAtlas(lab.atlas());
+      const atlas = marker();
+      backend.setTemplate('box', lab.box());
+      const template = marker();
+      backend.setTemplate('unused', lab.box());
+      const page = lab.chunk([
+        {
+          ...lab.volume([-1, -1, 0, 2, 2, 1], [1, 1, 1, 0]),
+          material: ['plain'],
+          bounds: { minU: -1, minV: -1, minZ: 0, maxU: 1, maxV: 1, maxHeightZ: 1 },
+        },
+      ]);
+      backend.setChunk('edited', page);
+      const chunk = marker();
+      function line(y: number, rows = 1) {
+        return {
+          ...lab.line(
+            Array.from({ length: rows }, () => [-2, y, 0, 2, y, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            3,
+          ),
+          revision: y + 4,
+        };
+      }
+      for (const id of ['removed', 'clear', 'moved', 'target']) {
+        backend.setChunk(id, id === 'removed' ? page : lab.chunk());
+        backend.setOverlay(id, line(-2, id === 'target' ? 3 : 1));
+      }
+      const overlay = marker();
+      const trigger = { atlas, template, chunk, overlay, loss: overlay, replace: overlay }[stage];
+      function event(name: string) {
+        return new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+      }
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      const lost = event('webglcontextlost');
+      ext.loseContext();
+      await lost;
+      await new Promise(requestAnimationFrame);
+      lab.reset();
+      let interrupted = false;
+      const duringLoss = event('webglcontextlost');
+      lab.afterUpload = ({ path, bytes }) => {
+        if (path !== trigger.path || bytes !== trigger.bytes) {
+          return;
+        }
+        delete lab.afterUpload;
+        interrupted = true;
+        if (stage === 'loss') {
+          gl.getExtension('WEBGL_lose_context')!.loseContext();
+        } else if (stage !== 'replace') {
+          backend.dispose();
+        } else {
+          backend.setChunk('removed', null);
+          backend.setTemplate('unused', null);
+          backend.setOverlay('clear', null);
+          backend.setOverlay('moved', line(1));
+          backend.setOverlay('target', line(2));
+          backend.setChunk('added', lab.chunk());
+          backend.setOverlay('added', line(3));
+          const next = lab.atlas();
+          backend.setMaterialAtlas({
+            ...next,
+            materials: next.materials.map((m) => (m.id === 'neighbor' ? { ...m, id: 'new' } : m)),
+          });
+          backend.patchInstances('edited', [{ batch: 0, offset: 0, materials: ['new'] }]);
+        }
+      };
+      const restored = event('webglcontextrestored');
+      ext.restoreContext();
+      await restored;
+      while (backend.state === 'pending') {
+        await new Promise(requestAnimationFrame);
+      }
+      if (stage === 'loss' && interrupted) {
+        await duringLoss;
+      }
+      const clean = gl.isContextLost() || lab.bindingsClear();
+      const state = backend.state;
+      const samples = [];
+      if (stage === 'replace' && state === 'ready') {
+        backend.setChunk('removed', lab.chunk());
+        for (const id of ['removed', 'clear', 'moved', 'target', 'added', 'edited']) {
+          if (!backend.draw(lab.frame(lab.camera('plan', 16), [id]))) {
+            throw Error('Replay failed: ' + id);
+          }
+          samples.push(
+            [-2, 0, 1, 2, 3].map((y) =>
+              lab
+                .pixel(64, 64 + y * 16)
+                .slice(0, 3)
+                .join(','),
+            ),
+          );
+        }
+        backend.dispose();
+      }
+      return {
+        interrupted,
+        state,
+        clean,
+        error: backend.error?.message ?? null,
+        glError: gl.isContextLost() ? 0 : gl.getError(),
+        samples,
+        created: trace.created.sort(),
+        deleted: trace.deleted.sort(),
+      };
+    }, stage);
+    expect(proof.interrupted).toBe(true);
+    expect(proof.error).toBeNull();
+    expect(proof.glError).toBe(0);
+    expect(proof.clean).toBe(true);
+    expect(proof.state).toBe(
+      stage === 'loss' ? 'lost' : stage === 'replace' ? 'ready' : 'disposed',
+    );
+    if (stage !== 'loss') {
+      expect(proof.deleted).toEqual(proof.created);
+    }
+    if (stage === 'replace') {
+      const black = '0,0,0';
+      const white = '255,255,255';
+      const none = [black, black, black, black, black];
+      expect(proof.samples.slice(0, 5)).toEqual([
+        none,
+        none,
+        [black, black, white, black, black],
+        [black, black, black, white, black],
+        [black, black, black, black, white],
+      ]);
+      expect(proof.samples[5]![1]).toBe('255,0,255');
+    }
+  });
+}

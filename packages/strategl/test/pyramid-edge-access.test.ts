@@ -307,3 +307,14 @@ it('lets a newer read win from an argument getter, abort or local budget refusal
   expect(reads).toHaveLength(2);
   expect(reads[1]!.signal.aborted).toBe(true);
 });
+
+it('honors an external cancellation fired by the outgoing supplier before local budget refusal', async () => {
+  const { map, reads } = open();
+  const controller = new AbortController();
+  const original = map.loadEntityEdges(first);
+  reads[0]!.signal.addEventListener('abort', () => controller.abort());
+  const oversized = { ...key, edgeId: 'x'.repeat(limits.maxBytes) };
+  expect(await map.loadEntityEdges(oversized, { signal: controller.signal })).toEqual(cancelled);
+  expect(await original).toEqual(cancelled);
+  expect(reads).toHaveLength(1);
+});
