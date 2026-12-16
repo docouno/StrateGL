@@ -201,14 +201,6 @@ export function createEdgeAccess(
       }
       const query: PyramidEdgeQuery = Object.freeze({ ...key, limits });
       const { bytes, records } = pyramidEdgeHeaderCost(query);
-      if (bytes > limits.maxBytes || records > limits.maxRecords) {
-        // The previous supplier may have cancelled this caller while we
-        // drained its abort. Normal reads check again in listenForAbort.
-        if (signal?.aborted || !live() || owner !== revision) {
-          return { status: 'cancelled' };
-        }
-        return { status: 'budget' };
-      }
       let complete!: Read['complete'];
       const result = new Promise<PyramidEdgeResult>((resolve) => {
         complete = resolve;
@@ -234,6 +226,12 @@ export function createEdgeAccess(
         );
         if (listener) {
           read.unsubscribe = listener.release;
+        }
+        // Draining the previous supplier's abort can change this caller's
+        // signal. Apply the same cancellation checks even for a local refusal.
+        if (bytes > limits.maxBytes || records > limits.maxRecords) {
+          finish(read, { status: 'budget' });
+          return result;
         }
         request(() => source.loadEntityEdges(query, owned), owned, {
           available: () => current(read),

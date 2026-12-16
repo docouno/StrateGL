@@ -318,3 +318,33 @@ it('honors an external cancellation fired by the outgoing supplier before local 
   expect(await original).toEqual(cancelled);
   expect(reads).toHaveLength(1);
 });
+
+it('isolates a signal that fails after superseding a read, even at the header limit', async () => {
+  const { map, reads } = open();
+  const original = map.loadEntityEdges(first);
+  let broken = false;
+  reads[0]!.signal.addEventListener('abort', () => {
+    broken = true;
+  });
+  const oversized = { ...key, edgeId: 'x'.repeat(limits.maxBytes) };
+  const result = await map.loadEntityEdges(oversized, {
+    signal: {
+      get aborted() {
+        if (broken) {
+          throw Object.assign(new Error('signal expired'), { payload: map });
+        }
+        return false;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  expect(await original).toEqual(cancelled);
+  expect(reads).toHaveLength(1);
+  expect(result.status).toBe('error');
+  if (result.status === 'error') {
+    expect(result.error.message).toBe('signal expired');
+    expect(result.error.stack).toBe(result.error.toString());
+    expect(result.error).not.toHaveProperty('payload');
+  }
+});
