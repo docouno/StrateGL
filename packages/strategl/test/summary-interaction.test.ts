@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import {
   acceptsKeyboardInput,
@@ -954,7 +955,8 @@ async function focusTransfer(budget: number, accept: boolean) {
     },
     [],
   );
-  await Promise.resolve();
+  await setImmediate();
+  expect(cache.parts.size).toBe(1 + demand.length);
   const resident = scene.stage(cache.parts);
   const nav = createPyramidNavigation(cache, {
     publishing: () => presentation.publishing,
