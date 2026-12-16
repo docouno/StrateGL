@@ -11,9 +11,15 @@ interface MapDescriptor {
   readonly base: string;
 }
 
+// Free the connection without delaying or replacing the original result.
+function discard(stream: { cancel(): Promise<void> } | null) {
+  stream?.cancel().catch(() => {});
+}
+
 // Bound the decoded response even when the network length is compressed or absent.
 async function read(response: Response, limit: number) {
   if (!response.ok || !response.body) {
+    discard(response.body);
     throw new Error('Map data unavailable (' + response.status + ')');
   }
   const length = response.headers.has('content-encoding')
@@ -21,7 +27,7 @@ async function read(response: Response, limit: number) {
     : response.headers.get('content-length');
   const size = length === null ? limit : Number(length);
   if (!Number.isSafeInteger(size) || size <= 0 || size > limit) {
-    await response.body.cancel();
+    discard(response.body);
     throw new Error('Invalid map response length');
   }
   const data = new Uint8Array(size);
@@ -33,7 +39,7 @@ async function read(response: Response, limit: number) {
       return data.subarray(0, offset);
     }
     if (value.length > size - offset) {
-      await reader.cancel();
+      discard(reader);
       throw new Error('Oversized map response');
     }
     data.set(value, offset);
@@ -67,6 +73,7 @@ export function precomputedScene() {
         cache: 'no-store',
       });
       if (response.status === 404) {
+        discard(response.body);
         return null;
       }
       const data = await read(response, limits.maxBytes);

@@ -50,6 +50,45 @@ it('reports a missing ID instead of parsing the preview server HTML shell', asyn
   });
 });
 
+it.each([404, 503])('cancels unread HTTP %i bodies without masking the status', async (status) => {
+  const { fetch, source, signal } = setup();
+  const cancel = vi.fn(() => Promise.reject(new Error('Cancellation failed')));
+  fetch.mockImplementation(() =>
+    Promise.resolve(new Response(new ReadableStream({ cancel }), { status })),
+  );
+
+  const lookup = source.locate('a', signal);
+  if (status === 404) {
+    await expect(lookup).resolves.toBeNull();
+  } else {
+    await expect(lookup).rejects.toThrow('Map data unavailable (503)');
+  }
+  expect(cancel).toHaveBeenCalledOnce();
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow(
+    'Map data unavailable (' + status + ')',
+  );
+  expect(cancel).toHaveBeenCalledTimes(2);
+});
+
+it('reports the original size error even if discarding the stream fails', async () => {
+  const { fetch, source, signal } = setup();
+  const cancel = vi.fn(() => Promise.reject(new Error('Cancellation failed')));
+  function body() {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4));
+      },
+      cancel,
+    });
+  }
+
+  fetch.mockResolvedValueOnce(new Response(body(), { headers: { 'content-length': '4' } }));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Invalid map response length');
+  fetch.mockResolvedValueOnce(new Response(body()));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Oversized map response');
+  expect(cancel).toHaveBeenCalledTimes(2);
+});
+
 it('rejects oversize headers, decoded bodies and truncated parts', async () => {
   const { fetch, source, signal } = setup();
   const observe = vi.fn();

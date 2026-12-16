@@ -76,15 +76,17 @@ const source = {
   root,
   async loadPart(ref, signal) {
     const response = await fetch('./' + ref.partId + '.bin', { signal });
-    if (!response.ok) throw new Error('Map unavailable');
-    return response.arrayBuffer();
+    if (response.ok) return response.arrayBuffer();
+    response.body?.cancel().catch(() => {});
+    throw new Error('Map unavailable');
   },
   async locate(id, signal) {
     if (!/^(R|A|B|n[0-9]{1,2})$/.test(id)) return null;
     const response = await fetch('./id-' + id + '.json', { signal });
+    if (response.ok) return response.json();
+    response.body?.cancel().catch(() => {});
     if (response.status === 404) return null;
-    if (!response.ok) throw new Error('Location unavailable');
-    return response.json();
+    throw new Error('Location unavailable');
   },
 };
 const host = document.body.appendChild(document.createElement('div'));
@@ -102,7 +104,9 @@ const engine = mount(host, {
 });
 ```
 
-Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open. Forward the signal supplied to each `loadPart` or `locate` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt.
+Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
+
+Forward the signal supplied to each `loadPart` or `locate` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 
 ## Return to an ID
 
