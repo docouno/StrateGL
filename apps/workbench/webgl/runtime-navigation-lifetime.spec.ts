@@ -688,6 +688,51 @@ test('keeps useful replies when a theme change interrupts a draw with a live con
   });
 });
 
+test('clearing focus during a warm reveal preserves the pages used by the draw', async ({
+  page,
+}) => {
+  const probe = await delayed(page, { motion: true });
+  const result = await probe.evaluate(async ({ draw, far, move, parts, onNextDraw }) => {
+    const { engine, ticks, canvas, step } = window.runtimeLab;
+    const nav = engine.pyramid!;
+    const warm = nav.reveal('n13');
+    await ticks(1);
+    parts[0]!.send();
+    await draw();
+    await draw();
+    const first = await warm;
+    move(far);
+    await draw();
+    engine.interaction.setFocus('R');
+    await draw();
+    const before = engine.getStats().frameId;
+    const command = nav.reveal('n13');
+    await ticks(1);
+    onNextDraw(() => engine.interaction.setFocus(null));
+    const interrupted = step().frameId === before;
+    await draw();
+    return {
+      first,
+      interrupted,
+      outcome: await command,
+      state: engine.getStats().state,
+      recovered:
+        engine.getStats().frameId > before && getComputedStyle(canvas).visibility === 'visible',
+      focus: engine.interaction.focusedId,
+      reads: parts.length,
+    };
+  });
+  expect(result).toEqual({
+    first: 'focused',
+    interrupted: true,
+    outcome: 'cancelled',
+    state: 'ready',
+    recovered: true,
+    focus: null,
+    reads: 1,
+  });
+});
+
 test('cancels a terminal request at keyboard intent and again inside the first draw', async ({
   page,
 }) => {

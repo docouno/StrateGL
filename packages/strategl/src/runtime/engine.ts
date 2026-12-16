@@ -420,6 +420,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
+  let drawingHighlights: typeof highlights;
   let generation = 0;
   // A nested rename (even set then clear) supersedes pending names. It
   // does not invalidate camera commands or replace the scene geometry.
@@ -1095,7 +1096,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       deferredSurfaceFrame = true;
       return;
     }
-    let stagedHighlights = false;
+    let stagedHighlights: typeof highlights;
     let committedFrame = false;
     let preparedLod = replacement ? undefined : lodFrame;
     let nextMap: PyramidBinding | undefined;
@@ -1274,7 +1275,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       if (updates) {
-        stagedHighlights = true;
+        stagedHighlights = overlay;
         batchHighlights(() => overlay!.apply(updates));
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -1374,7 +1375,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const expectedB =
         (preparedLod?.expectedB ?? 0) + (blend?.active === 'b' ? (text?.screenCount ?? 0) : 0);
       const prepMs = clock.now() - prepStart;
-      if (!canSubmit() || !renderer.draw(submission, blend, text) || !canSubmit()) {
+      // Input may revoke the prepared frame between passes. Keep its GPU
+      // pages alive until draw returns, then reconcile the surviving owner.
+      let drawn: boolean;
+      drawingHighlights = stagedHighlights = highlights;
+      try {
+        drawn = canSubmit() && renderer.draw(submission, blend, text);
+      } finally {
+        drawingHighlights = undefined;
+      }
+      if (!drawn || !canSubmit()) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
           if (binding.storage === 'pyramid') {
@@ -1394,7 +1404,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           (expected === renderer.submittedInstances && expectedB === submittedB),
         'Unexpected main view submission',
       );
-      stagedHighlights = false;
+      stagedHighlights = undefined;
       const previous = scene;
       const oldHighlights = highlights;
       if (replacement) {
@@ -1588,7 +1598,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       candidate = undefined;
       preparing = false;
       continuous = committedFrame && frameQueued;
-      if (stagedHighlights && scene === binding) {
+      if (stagedHighlights && stagedHighlights === highlights) {
         batchHighlights(() => highlights!.sync(controller!.getHighlights()));
       }
     }
@@ -2263,7 +2273,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function connectSurface(owner: ActiveController) {
-    unsubscribe = subscribeHighlightChanges(owner, (changes) =>
+    unsubscribe = subscribeHighlightChanges(owner, (changes) => {
+      if (drawingHighlights && drawingHighlights === highlights) {
+        return;
+      }
       mutate(() =>
         batchHighlights(() => {
           if (changes) {
@@ -2272,8 +2285,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             highlights?.sync(controller!.getHighlights());
           }
         }),
-      ),
-    );
+      );
+    });
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
     accessibility = attachRuntimeAccessibility(
