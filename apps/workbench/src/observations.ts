@@ -4,17 +4,21 @@ import type {
   GraphState,
   MapLabel,
   PlacedScene,
+  PyramidRevealResult,
   RenderBackendState,
   ScreenPoint,
   SelectionChangeEvent,
   SpecimenPreview,
 } from 'strategl';
+import type { PyramidLocation } from 'strategl/layout';
 import type { preparePreset } from './scenes.js';
 import type { ScenePreset, Settings } from './settings.js';
 
 export type WorkbenchObservation =
   | { type: 'selection'; event: SelectionChangeEvent }
-  | { type: 'mount'; readStats: () => EngineStats; readTarget: Engine['interaction']['getTarget'] }
+  | { type: 'reveal'; id: string; result: PyramidRevealResult }
+  | { type: 'part'; signal: AbortSignal }
+  | { type: 'mount'; engine: Engine }
   | {
       type: 'graph';
       stage: GraphState['stage'];
@@ -48,6 +52,7 @@ export type WorkbenchObservation =
 // Installed by the browser harness before mounting. Keep observation off the normal frame path.
 declare global {
   interface Window {
+    __navigationLocation?: (id: string) => PyramidLocation | undefined;
     __observeWorkbench?: (event: WorkbenchObservation) => void;
   }
 }

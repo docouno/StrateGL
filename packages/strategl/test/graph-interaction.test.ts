@@ -3,6 +3,8 @@ import {
   createInteractionControllerWithLifetime,
   subscribeAccessibility,
   type InteractionControllerOptions,
+  type SelectionChangeEvent,
+  type HoverChangeEvent,
 } from '../src/interaction/controller.js';
 import { buildFocusTraversal, focusTargetInfo } from '../src/interaction/focus-traversal.js';
 import { pickScene } from '../src/interaction/pick.js';
@@ -392,9 +394,11 @@ it('clears a pending return, accessibility and queued events synchronously durin
 });
 
 it('exposes controller.installation and includes installation on selection and hover events', () => {
-  const selectionEvents: { installation: GraphInstallation | undefined; ids: readonly string[] }[] =
-    [];
-  const hoverEvents: { installation: GraphInstallation | undefined; id: string | null }[] = [];
+  const selectionEvents: {
+    installation: SelectionChangeEvent['installation'];
+    ids: readonly string[];
+  }[] = [];
+  const hoverEvents: { installation: HoverChangeEvent['installation']; id: string | null }[] = [];
   const { controller, presentation, installation, stage } = fixture({
     onSelectionChange(event) {
       selectionEvents.push({ installation: event.installation, ids: event.next });

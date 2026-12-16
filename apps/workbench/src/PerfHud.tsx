@@ -29,7 +29,7 @@ export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: Graph
   const [expanded, setExpanded] = useState(false);
   const panel = useId();
   const statusId = useId();
-  const { activity, maxInstances, frame, fps, p95 } = reading;
+  const { activity, maxInstances, frame, mapWarning, fps, p95 } = reading;
   const blend = frame?.detailTransition;
   const unavailable =
     graph?.stage === 'revoked' || graph?.stage === 'failed' || graph?.stage === 'cancelled';
@@ -44,6 +44,13 @@ export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: Graph
       {graph && (
         <div className="perf-hud-graph" role="status">
           {graphStatus(graph)}
+        </div>
+      )}
+      {mapWarning && (
+        <div className="perf-hud-budget" role="status">
+          {mapWarning === 'failed'
+            ? 'Some details failed to load. Retry in Controls.'
+            : 'Map data limits prevent loading some details.'}
         </div>
       )}
       {frame && maxInstances !== null && frame.requiredInstances !== null && (

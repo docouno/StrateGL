@@ -8,7 +8,7 @@ Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `ma
 
 **Controls** selects the preset, projection, color and motion preference. The two small-scene presets at the origin and at (+1,000,000, −1,000,000) use the same graph with matching sub-cell offsets. Multi-footprint presents a 1×1 node, a 3×1 node, and a 3×2 landmark. Press D to toggle the drawer or Escape to close it.
 
-Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the per-view limit and deferred expansions. During a blend the HUD shows the total submitted, the two view counts and which one controls interaction. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
+Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the per-view limit and deferred expansions. During a blend the HUD shows the total submitted, the two view counts and which one controls interaction. When the engine can price a fresh attempt, the budget warning shows the required and available instance counts. If the only visible roof costs too much below the 6 CSS px entry threshold, `requiredInstances` can be `null` and the HUD shows no budget warning. [Zoom in to the threshold](spatial-summaries.md#budget-and-recovery) to try opening it again. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
@@ -26,11 +26,13 @@ Choose **Progressive · Flat 100k** or open `/?scene=progressive-100k`. This use
 
 Pan or zoom while the graph opens. The **Assets** tab displays a status message while loading or overviewing and shows the specimen catalog once detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
 
-## Precomputed overview
+## Precomputed map
 
-Open `/?scene=precomputed&mode=plan` or choose **Precomputed map · Overview only**. Vite builds the 36-object map in Node. The page carries the root descriptor and loads only `/assets/precomputed.bin`. Zoom, switch projection and change the theme with the network panel open. No detail files are served. The performance panel reports loading, readiness or failure.
+Open `/?scene=precomputed&mode=plan&drawer=controls` or choose **Precomputed map · Load regions**. Vite builds the 36-object `spatial-summaries` fixture in Node. Watch the network panel as you zoom. The HTML carries the root descriptor. Workbench fetches each required part at `/assets/precomputed/<partId>.bin`. The first interactive frame needs only the root. A close initial view can load more parts immediately.
 
-Focus the surface. Press Home and then `]` to reach B. End reaches n0. Space selects it. Its physical owner is A1 and the accessible parent on screen is A. Repeat with `mode=isometric`. Compare with the local view at the same detail in [selectable spatial summaries](#selectable-spatial-summaries). For the million-object trials see [opening precomputed maps](../apps/workbench/benchmark/README.md#opening-precomputed-maps).
+Enter `n13` in **Map ID** and press Enter or **Go**. If the command succeeds while the form still has focus, Workbench moves browser focus to the graph. Press Space to select the target. Then go to `n1` and check that moving keyboard focus preserves selection. Try a container such as `A1`, zoom out and repeat in isometric view. The preset accepts `n0` through `n35` and containers `R`, `A`, `A1`, `A2` and `B`. A cold lookup fetches one `/assets/precomputed/location/<id>.json` file. A resident exact target needs no lookup.
+
+If a detail request fails, you can still use any visible ancestor. Restore connectivity and choose **Retry details** for the current view. The HUD refreshes map warnings when a frame is presented or a map state or error changes. A temporary limit during an outstanding request may appear only on the next update. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
 
 ## Selectable spatial summaries
 

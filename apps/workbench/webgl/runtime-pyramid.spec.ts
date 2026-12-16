@@ -3,6 +3,7 @@ import { layoutGraph } from 'strategl/layout';
 import {
   cleared,
   delivery,
+  descriptor,
   limits,
   pyramidPage,
   readState,
@@ -246,7 +247,7 @@ for (const mode of ['plan', 'isometric'] as const) {
 test('repaints a color-only data change with the same geometry and hit', async ({ page }) => {
   await runtimePage(page);
   const probe = await page.evaluateHandle(
-    ({ graph, limits, version }) => {
+    ({ graph, limits, version, overhead }) => {
       const { pack, layout, mount } = window.runtimeLab;
       const worldPack = pack();
       function prepare(color: string, data: string) {
@@ -262,7 +263,18 @@ test('repaints a color-only data change with the same geometry and hit', async (
             bytes = buffer;
           },
         );
-        return { source: { root, loadPart: () => Promise.resolve(bytes) }, limits };
+        return {
+          source: {
+            root,
+            locate: () => Promise.resolve(null),
+            loadPart: () => Promise.resolve(bytes),
+          },
+          limits,
+          cache: {
+            maxBytes: root.byteLength + overhead.maxBytes,
+            maxRecords: root.recordCount + overhead.maxRecords,
+          },
+        };
       }
       const lod = { maxInstances: 32_000 };
       const engine = mount({ scene: prepare('#b02020', '1'), worldPack, lod, viewMode: 'plan' });
@@ -282,7 +294,7 @@ test('repaints a color-only data change with the same geometry and hit', async (
         return value;
       };
     },
-    { graph: summaryGraph(), limits, version },
+    { graph: summaryGraph(), limits, version, overhead: descriptor(version) },
   );
   await rendered(page);
   const a = await probe.evaluate((sample) => sample());

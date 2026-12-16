@@ -70,7 +70,27 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
   function wheel(deltaY: number) {
     host.dispatchEvent(new WheelEvent('wheel', { deltaY }));
   }
-  return { monitor, frame, pointer, wheel };
+  function publishDemand(budgetBlocked: number, failed = 0) {
+    current = {
+      ...current,
+      pyramid: {
+        state: 'ready',
+        error: null,
+        detail: {
+          residentBytes: 1024,
+          residentRecords: 32,
+          reservedBytes: 0,
+          reservedRecords: 0,
+          pending: 0,
+          evictions: 0,
+          budgetBlocked,
+          failed,
+          lastError: null,
+        },
+      },
+    };
+  }
+  return { monitor, frame, pointer, wheel, publishDemand };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -201,6 +221,29 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
   monitor.detach();
 });
 
+it('uses the final demand of each idle frame for the map data warning', async () => {
+  const { monitor, frame, publishDemand } = setup();
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
+  publishDemand(0);
+  for (const [index, budgetBlocked] of [0, 4, 0].entries()) {
+    await act(() => {
+      const completed = frame(10 + index * 16, null, true);
+      // The engine updates demand after onFrame, then sleeps without another draw.
+      publishDemand(budgetBlocked);
+      return completed;
+    });
+    expect(monitor.snapshot()).toMatchObject({
+      activity: 'idle',
+      frame: { frameId: index + 1, pyramid: { detail: { budgetBlocked } } },
+    });
+    expect(screen.queryByRole('status')?.textContent).toBe(
+      budgetBlocked ? 'Map data limits prevent loading some details.' : undefined,
+    );
+  }
+  hud.unmount();
+  monitor.detach();
+});
+
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
   const hud = render(createElement(PerfHud, { monitor, graph: null }));
@@ -225,6 +268,55 @@ it('shows per-view costs and ownership changes inside one HUD sampling interval'
   hud.unmount();
   monitor.detach();
 });
+
+it.each([true, false])(
+  'switches from a failed read to a budget warning without a new frame (idle %s)',
+  async (idle) => {
+    const { monitor, frame, publishDemand } = setup();
+    const hud = render(createElement(PerfHud, { monitor, graph: null }));
+    await act(() => frame(10, null, idle));
+    publishDemand(0, 1);
+    await act(() => frame(26, 16, idle));
+    expect(monitor.needsMapRetry()).toBe(true);
+    expect(screen.getByRole('status').textContent).toBe(
+      'Some details failed to load. Retry in Controls.',
+    );
+
+    // Retrying A clears the failure, but B occupies the one available slot.
+    await act(() => {
+      publishDemand(1);
+      monitor.refreshFrame();
+      return Promise.resolve();
+    });
+    expect(monitor.needsMapRetry()).toBe(false);
+    expect(screen.getByRole('status').textContent).toBe(
+      'Map data limits prevent loading some details.',
+    );
+    expect(monitor.snapshot()).toMatchObject({
+      activity: idle ? 'idle' : 'drawing',
+      fps: idle ? 0 : 62.5,
+      frame: { frameId: 2, pyramid: { detail: { budgetBlocked: 1, pending: 0 } } },
+    });
+
+    await act(() => {
+      publishDemand(0);
+      monitor.refreshFrame();
+      return Promise.resolve();
+    });
+    expect(screen.queryByRole('status')).toBeNull();
+
+    await act(() => {
+      publishDemand(0, 1);
+      monitor.refreshFrame();
+      monitor.clearFrame();
+      return Promise.resolve();
+    });
+    expect(monitor.snapshot().frame).toBeNull();
+    expect(monitor.needsMapRetry()).toBe(false);
+    hud.unmount();
+    monitor.detach();
+  },
+);
 
 it('publishes route and visibility changes between performance samples', async () => {
   const { monitor, frame } = setup();

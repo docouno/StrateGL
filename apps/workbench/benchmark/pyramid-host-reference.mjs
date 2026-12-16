@@ -198,7 +198,7 @@ export function reference({ scene, leaves, portalLinks }) {
   assert.equal(portals.size, fragments.length - 1);
   verifyPassages(fragments, portals);
 
-  return function audit(root, readChild, nodes, partCount, changed) {
+  return function audit(root, readChild, nodes, partCount, changed, onPart) {
     const heights = resolveHeights(nodes);
     const seen = new Uint8Array(nodes.length);
     const seenParts = new Uint8Array(partCount);
@@ -239,6 +239,7 @@ export function reference({ scene, leaves, portalLinks }) {
       const { bounds, kind, fragment, id } = summary;
       assert.equal(seenParts[ref.partId], 0);
       seenParts[ref.partId] = 1;
+      onPart?.(part, depth);
       count++;
       assert.equal(firstTerminal, terminals);
       const local = byId.get(id);

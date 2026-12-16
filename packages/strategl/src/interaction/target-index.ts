@@ -1,6 +1,7 @@
 import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
+import type { PyramidAddress } from '../layout/pyramid.js';
 import { samePyramidVersion } from '../layout/pyramid-format.js';
 import type {
   Bounds,
@@ -20,7 +21,7 @@ import type {
   InteractionTarget,
 } from './controller.js';
 
-/** Changes identity with the presented targets or their accessible parents. */
+/** Changes identity with the presented targets, addresses or accessible parents. */
 export interface TargetView {
   /** Resident slots, each listed once, in no particular order. */
   readonly slots: ArrayLike<number>;
@@ -28,6 +29,8 @@ export interface TargetView {
   visible(id: string): boolean;
   /** Presented container slot, or -1 at the root. */
   parent(slot: number): number;
+  /** Address of the displayed pyramid row, keyed by its dense object rank. */
+  address?(rank: number): PyramidAddress | undefined;
 }
 
 export type TargetCatalog = Pick<
@@ -102,6 +105,7 @@ export function resolveVisibleFocus(
   index: TargetIndex,
   view: TargetView | undefined,
   id: string | null,
+  ancestors?: readonly string[],
 ): string | null {
   let steps = 0;
   while (id !== null && view && !view.visible(id)) {
@@ -110,7 +114,18 @@ export function resolveVisibleFocus(
       id = idAtSlot(index.snapshot, 0);
     } else {
       const slot = index.slots.get(id);
-      id = slot === undefined ? null : logicalParentId(index, slot);
+      if (slot === undefined) {
+        // A cold return may have restored only a prefix of the physical path.
+        if (ancestors) {
+          for (const ancestor of ancestors) {
+            if (view.visible(ancestor)) {
+              return ancestor;
+            }
+          }
+        }
+        return null;
+      }
+      id = logicalParentId(index, slot);
     }
   }
   return id;
@@ -377,7 +392,10 @@ export function assertAttached(index: TargetIndex): void {
 
 export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
-  check(slot !== undefined, 'Unknown interaction target');
+  check(
+    slot !== undefined && (index.storage !== 'pyramid' || hasPyramidSlot(index, slot)),
+    'Unknown interaction target',
+  );
   if (!isContainerSlot(index, slot)) {
     assertSlotAttached(index, slot);
   }
@@ -458,15 +476,33 @@ function peakTarget(peak: SummaryPeak): InteractionTarget {
     : Object.freeze({ kind: 'landmark' as const, ...object, landmarkKind: kind });
 }
 
-function pyramidTarget(index: PyramidTargets, slot: number, id: string) {
+function primaryCarrier(snapshot: PyramidView, fragment: number): number {
+  const { model } = snapshot;
+  return model.regions[model.regionByFragment[fragment]!]!.carrierId!;
+}
+
+// Eviction takes effect synchronously, before the next projection replaces
+// the committed slot table. A promoted row may still have another carrier.
+function hasPyramidSlot(index: PyramidTargets, slot: number): boolean {
   const { snapshot } = index;
-  const { version, partId } = snapshot.part.ref;
+  return isContainerSlot(index, slot)
+    ? snapshot.parts.has(primaryCarrier(snapshot, index.primaryFragments[slot]!))
+    : snapshot.addressAt(slot - index.containerCount) !== undefined;
+}
+
+function pyramidAddress(snapshot: PyramidView, rank: number, view: TargetIndex['view']) {
+  return view?.address?.(rank) ?? snapshot.addressAt(rank);
+}
+
+function pyramidTarget(index: PyramidTargets, slot: number, id: string, view: TargetIndex['view']) {
+  const { snapshot } = index;
+  const { version } = snapshot.part.ref;
   if (isContainerSlot(index, slot)) {
     const fi = index.primaryFragments[slot]!;
     return {
       storage: 'pyramid' as const,
       version,
-      partId,
+      partId: primaryCarrier(snapshot, fi),
       kind: 'container' as const,
       id,
       parentId: snapshot.containers[slot]!.parentId,
@@ -475,19 +511,20 @@ function pyramidTarget(index: PyramidTargets, slot: number, id: string) {
     };
   }
   const rank = slot - index.containerCount;
+  const address = pyramidAddress(snapshot, rank, view)!;
   const { containerId, fragmentId, landmarkKind, u, v, spanU, spanV, heightEnvelope } =
     snapshot.objects[rank]!;
   return {
     storage: 'pyramid' as const,
     version,
-    partId,
+    partId: address.partId,
     id,
     ...(landmarkKind === undefined
       ? { kind: 'node' as const }
       : { kind: 'landmark' as const, landmarkKind }),
     containerId,
     fragmentId,
-    address: snapshot.addresses[rank]!,
+    address,
     bounds: Object.freeze({
       minU: u,
       minV: v,
@@ -499,7 +536,11 @@ function pyramidTarget(index: PyramidTargets, slot: number, id: string) {
   };
 }
 
-export function targetFor(index: TargetIndex, id: string | null): InteractionTarget | null {
+export function targetFor(
+  index: TargetIndex,
+  id: string | null,
+  view: TargetIndex['view'] = index.view,
+): InteractionTarget | null {
   if (id === null) {
     return null;
   }
@@ -509,7 +550,7 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
   }
   if (index.storage === 'pyramid') {
     assertPyramidAttached(index.snapshot);
-    return Object.freeze(pyramidTarget(index, slot, id));
+    return hasPyramidSlot(index, slot) ? Object.freeze(pyramidTarget(index, slot, id, view)) : null;
   }
   const { snapshot } = index;
   if (isContainerSlot(index, slot)) {
@@ -581,7 +622,10 @@ export function validateHit(
     assertPyramidAttached(index.snapshot);
     const { partId, version } = index.snapshot.part.ref;
     check(
-      hit.partId === partId && samePyramidVersion(hit.version, version),
+      typeof hit.partId === 'number' &&
+        index.snapshot.parts.has(hit.partId) &&
+        (hit.kind !== 'background' || hit.partId === partId) &&
+        samePyramidVersion(hit.version, version),
       'Pick result belongs to another pyramid part',
     );
   } else {
@@ -617,6 +661,7 @@ export function validateHit(
   if (kind === 'container' && index.storage === 'pyramid') {
     check(
       isContainerSlot(index, slot) &&
+        hit.partId === primaryCarrier(index.snapshot, index.primaryFragments[slot]!) &&
         hit.fragmentId === index.snapshot.fragments[index.primaryFragments[slot]!]!.fragmentId,
       'Pick result does not match the scene container',
     );
@@ -663,9 +708,11 @@ export function validateHit(
   const entityOffset = slot - index.containerCount;
   if (index.storage === 'pyramid') {
     const object = index.snapshot.objects[entityOffset]!;
-    const expected = index.snapshot.addresses[entityOffset]!;
+    const expected = pyramidAddress(index.snapshot, entityOffset, index.view);
     check(
-      address.partId === expected.partId &&
+      expected !== undefined &&
+        hit.partId === expected.partId &&
+        address.partId === expected.partId &&
         samePyramidVersion(address.version, expected.version) &&
         address.source === expected.source &&
         address.row === expected.row &&
@@ -716,17 +763,18 @@ function highlightFor(
   slot: number,
   mask: number,
   checkAttached = true,
+  view: TargetIndex['view'] = index.view,
 ): HighlightTarget {
   const roles = ROLES_BY_MASK[mask]!;
   if (index.storage === 'pyramid') {
     const { snapshot } = index;
-    const { version, partId } = snapshot.part.ref;
+    const { version } = snapshot.part.ref;
     if (isContainerSlot(index, slot)) {
       const fi = index.primaryFragments[slot]!;
       return Object.freeze({
         storage: 'pyramid',
         version,
-        partId,
+        partId: primaryCarrier(snapshot, fi),
         kind: 'container',
         id,
         roles,
@@ -745,7 +793,8 @@ function highlightFor(
       maxV: v + spanV,
       maxHeightZ: heightEnvelope,
     });
-    const address = snapshot.addresses[rank]!;
+    const address = pyramidAddress(snapshot, rank, view)!;
+    const { partId } = address;
     if (landmarkKind === undefined) {
       return Object.freeze({
         storage: 'pyramid',
@@ -847,6 +896,7 @@ export function buildHighlights(
   selection: readonly string[],
   hoveredId: string | null,
   focusedId: string | null,
+  view: TargetIndex['view'] = index.view,
 ): HighlightState {
   if (index.storage === 'pyramid') {
     assertPyramidAttached(index.snapshot);
@@ -872,7 +922,7 @@ export function buildHighlights(
       sawFocus = true;
     }
     if (index.storage === 'pyramid' || isContainerSlot(index, slot) || index.peak) {
-      result.push(highlightFor(index, id, slot, mask, false));
+      result.push(highlightFor(index, id, slot, mask, false, view));
       continue;
     }
     const entityOffset = slot - index.containerCount;
@@ -891,24 +941,87 @@ export function buildHighlights(
       if (sameFocus) {
         sawFocus = true;
       }
-      result.push(highlightFor(index, hoveredId, slot, sameFocus ? 6 : 2));
+      result.push(highlightFor(index, hoveredId, slot, sameFocus ? 6 : 2, true, view));
     }
   }
   if (focusedId !== null && !sawFocus) {
     const slot = index.slots.get(focusedId);
     if (slot !== undefined) {
-      result.push(highlightFor(index, focusedId, slot, 4));
+      result.push(highlightFor(index, focusedId, slot, 4, true, view));
     }
   }
   if (result.length === 0) {
     return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: EMPTY_CHUNK_COUNTS };
   }
-  result.sort((left, right) => compareSlotToHighlight(index, index.slots.get(left.id)!, right));
+  sortHighlights(index, result);
   return {
     targets: Object.freeze(result),
     selectionChunkCounts:
       selectionChunkCounts.size === 0 ? EMPTY_CHUNK_COUNTS : selectionChunkCounts,
   };
+}
+
+function sortHighlights(index: TargetIndex, targets: HighlightTarget[]): void {
+  targets.sort((left, right) => compareSlotToHighlight(index, index.slots.get(left.id)!, right));
+}
+
+// Within one installation a row is immutable. A new cut can still replace
+// its carrier or move its slot. Roles change separately at frame preparation.
+export function restagePyramidHighlights(
+  index: PyramidTargets,
+  current: HighlightState,
+  selected: ReadonlySet<string>,
+  hover: string | null,
+  focus: string | null,
+): HighlightState {
+  const { targets } = current;
+  const expected =
+    selected.size +
+    Number(hover !== null && !selected.has(hover)) +
+    Number(focus !== null && focus !== hover && !selected.has(focus));
+  if (targets.length !== expected) {
+    // A formerly absent ID may have just arrived.
+    return buildHighlights(index, [...selected], hover, focus);
+  }
+  const { snapshot, containerCount } = index;
+  assertPyramidAttached(snapshot);
+  let changed: HighlightTarget[] | undefined;
+  let last = -1;
+  let reordered = false;
+  for (let i = 0; i < targets.length; i++) {
+    const item = targets[i]!;
+    const slot = index.slots.get(item.id);
+    if (slot === undefined) {
+      changed ??= targets.slice(0, i);
+      continue;
+    }
+    const rank = slot - containerCount;
+    const order = rank < 0 ? snapshot.objects.length + slot : rank;
+    reordered ||= order < last;
+    last = order;
+    if (
+      item.storage === 'pyramid' &&
+      item.version === snapshot.part.ref.version &&
+      (item.kind === 'container'
+        ? rank < 0 && item.partId === primaryCarrier(snapshot, slot)
+        : rank >= 0 && sameRow(item.address, snapshot.addresses[rank]!))
+    ) {
+      changed?.push(item);
+    } else {
+      changed ??= targets.slice(0, i);
+      changed.push(highlightFor(index, item.id, slot, ROLES_BY_MASK.indexOf(item.roles), false));
+    }
+  }
+  if (reordered) {
+    sortHighlights(index, (changed ??= [...targets]));
+  }
+  return changed
+    ? { targets: Object.freeze(changed), selectionChunkCounts: EMPTY_CHUNK_COUNTS }
+    : current;
+}
+
+function sameRow(a: PyramidAddress, b: PyramidAddress): boolean {
+  return a === b || (a.partId === b.partId && a.source === b.source && a.row === b.row);
 }
 
 /**
@@ -925,11 +1038,12 @@ export function patchHighlights(
   prevFocus: string | null,
   nextFocus: string | null,
   selectionDelta?: SelectionDelta,
+  view: TargetIndex['view'] = index.view,
+  staged = false,
 ): HighlightPatch | null {
   let chunkKey = -1;
   let chunkDelta = 0;
-  // All delivered rows share one checked backing. Only resident scenes
-  // need attachment bookkeeping for each independently transferable chunk.
+  // Only snapshots need attachment bookkeeping by independently transferable chunk.
   if (index.storage === 'pyramid') {
     assertPyramidAttached(index.snapshot);
   } else if (selectionDelta !== undefined) {
@@ -977,6 +1091,57 @@ export function patchHighlights(
     prevFocus !== nextFocus ? nextFocus : null,
     selectionDelta?.id ?? null,
   ];
+  // An unchanged ID can move from a summary in the parent to the exact
+  // row in its child. Role changes are handled by the regular patch below.
+  if (index.storage === 'pyramid' && view !== index.view && current.targets.length) {
+    const { snapshot, view: previous } = index;
+    function rebind(i: number, rank: number) {
+      const item = (merged ?? current.targets)[i]!;
+      if (item.storage !== 'pyramid' || item.kind === 'container' || candidates.includes(item.id)) {
+        return;
+      }
+      const address = pyramidAddress(snapshot, rank, view)!;
+      if (sameRow(item.address, address)) {
+        return;
+      }
+      merged ??= [...current.targets];
+      const replacement = Object.freeze({ ...item, partId: address.partId, address });
+      merged[i] = replacement;
+      changes.push(replacement);
+    }
+
+    // A staged index starts at the default addresses. A reset can also
+    // clear the previous view, but may still have departing peak overrides.
+    if (
+      view &&
+      (previous || staged) &&
+      (previous?.slots.length ?? 0) + view.slots.length < current.targets.length
+    ) {
+      for (const shown of previous ? [previous, view] : [view]) {
+        for (let i = 0; i < shown.slots.length; i++) {
+          const slot = shown.slots[i]!;
+          const rank = slot - index.containerCount;
+          if (
+            rank < 0 ||
+            pyramidAddress(snapshot, rank, previous) === pyramidAddress(snapshot, rank, view)
+          ) {
+            continue;
+          }
+          const id = snapshot.objects[rank]!.id;
+          if (selectedIds.has(id) || id === prevHover || id === prevFocus) {
+            rebind(lowerBoundHighlight(current.targets, index, slot), rank);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < current.targets.length; i++) {
+        const item = current.targets[i]!;
+        if (item.kind !== 'container') {
+          rebind(i, index.slots.get(item.id)! - index.containerCount);
+        }
+      }
+    }
+  }
   for (let i = 0; i < candidates.length; i++) {
     const id = candidates[i]!;
     if (id === null || candidates.indexOf(id) !== i) {
@@ -1000,7 +1165,7 @@ export function patchHighlights(
       merged.splice(pos, 1);
       changes.push(id);
     } else {
-      const item = highlightFor(index, id, slot, newMask, false);
+      const item = highlightFor(index, id, slot, newMask, false, view);
       changes.push(item);
       if (oldMask !== 0) {
         merged[pos] = item;
@@ -1123,10 +1288,16 @@ export function sameHighlights(
   a: readonly HighlightTarget[],
   b: readonly HighlightTarget[],
 ): boolean {
+  if (a === b) {
+    return true;
+  }
   return (
     a.length === b.length &&
     a.every((left, i) => {
       const right = b[i]!;
+      if (left === right) {
+        return true;
+      }
       if (
         left.kind !== right.kind ||
         left.id !== right.id ||
@@ -1135,14 +1306,14 @@ export function sameHighlights(
       ) {
         return false;
       }
-      // A pyramid controller belongs to exactly one immutable part, so an
-      // ID already fixes the complete physical address within its lifetime.
       if (left.storage === 'pyramid' || right.storage === 'pyramid') {
         return (
           left.storage === 'pyramid' &&
           right.storage === 'pyramid' &&
           left.partId === right.partId &&
-          samePyramidVersion(left.version, right.version)
+          samePyramidVersion(left.version, right.version) &&
+          (left.kind === 'container' ||
+            (right.kind !== 'container' && sameRow(left.address, right.address)))
         );
       }
       if (left.kind === 'container' || right.kind === 'container') {

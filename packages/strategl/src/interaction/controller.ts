@@ -1,6 +1,7 @@
 import { check, isPlainObject } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { PyramidAddress, PyramidVersion } from '../layout/pyramid.js';
+import type { PyramidNavigation } from '../runtime/pyramid-source.js';
 import { isPyramidView, type SceneData } from '../runtime/pyramid-view.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -16,10 +17,12 @@ import {
   findSingleSelectionDelta,
   isPresented,
   isResident,
+  logicalParentId,
   patchHighlights,
   registerControllerIndex,
   requireTarget,
   resolveVisibleFocus,
+  restagePyramidHighlights,
   sameArray,
   sameHighlights,
   targetFor,
@@ -46,7 +49,7 @@ type TargetBounds = {
   readonly bounds: Bounds;
 };
 
-type PyramidLocation = {
+type PyramidCarrier = {
   readonly storage: 'pyramid';
   readonly version: PyramidVersion;
   readonly partId: number;
@@ -62,12 +65,12 @@ type ObjectLocation = (
         /** Null while only the promoted object is available. */
         readonly address: RowAddress | null;
       }
-    | (PyramidLocation & { readonly fragmentId: string; readonly address: PyramidAddress })
+    | (PyramidCarrier & { readonly fragmentId: string; readonly address: PyramidAddress })
   );
 
 type ContainerLocation = { readonly kind: 'container' } & (
   | { readonly storage: 'snapshot'; readonly fragmentIndices: readonly number[] }
-  | (PyramidLocation & { readonly fragmentIds: readonly string[] })
+  | (PyramidCarrier & { readonly fragmentIds: readonly string[] })
 );
 
 export type InteractionTarget = TargetBounds &
@@ -80,8 +83,8 @@ export type InteractionTarget = TargetBounds &
   );
 
 export interface HoverChangeEvent {
-  /** Present while a progressive graph installation is active. */
-  readonly installation?: GraphInstallation;
+  /** Capture the current graph or pyramid installation with the proposal. */
+  readonly installation?: GraphInstallation | PyramidNavigation;
   /** Previous hovered ID; remains set even when a controlled ID is absent from the scene. */
   readonly previousId: string | null;
   readonly previous: InteractionTarget | null;
@@ -91,8 +94,8 @@ export interface HoverChangeEvent {
 }
 
 export interface SelectionChangeEvent {
-  /** Present while a progressive graph installation is active. */
-  readonly installation?: GraphInstallation;
+  /** Capture the current graph or pyramid installation with the proposal. */
+  readonly installation?: GraphInstallation | PyramidNavigation;
   readonly previous: readonly string[];
   readonly next: readonly string[];
   readonly target: InteractionTarget | null;
@@ -122,8 +125,8 @@ export type HighlightTarget = TargetBounds &
   };
 
 export interface ControlledInteractionState {
-  /** Required for a graph. Capture the installation with the proposal. */
-  readonly installation?: GraphInstallation;
+  /** Required for a graph or pyramid. Use the token from the proposal. */
+  readonly installation?: GraphInstallation | PyramidNavigation;
   readonly selection?: readonly string[];
   readonly hover?: string | null;
 }
@@ -192,8 +195,8 @@ export interface InteractionController {
 }
 
 export interface ActiveController extends BaseController {
-  /** Active progressive graph installation, or null for an explicit scene or pyramid. */
-  readonly installation: GraphInstallation | null;
+  /** A snapshot has no installation token. */
+  readonly installation: GraphInstallation | PyramidNavigation | null;
   sync(state: ControlledInteractionState): void;
   applyHoverHit(hit: PickResult, source?: InteractionSource): void;
   applyClickHit(hit: PickResult, mode?: SelectionMode, source?: InteractionSource): void;
@@ -425,6 +428,7 @@ interface PreparedInteraction {
   readonly revision: number;
   readonly view: TargetView | undefined;
   readonly focus: string | null;
+  readonly focusedReveal: boolean;
   readonly restore: string | null;
   readonly hover: string | null;
   readonly displayedHover: string | null;
@@ -437,6 +441,17 @@ interface PreparedInteraction {
   readonly patch: HighlightPatch | null;
 }
 
+interface PyramidInteraction {
+  readonly installation: PyramidNavigation;
+  onIntent(activation?: string | null): void;
+  onSelection(selected: ReadonlySet<string>): void;
+}
+
+interface PyramidFocus {
+  readonly focusId: string | null;
+  readonly focusedReveal: boolean;
+}
+
 export interface InteractionPresentation {
   /** Includes controlled ID changes that leave the current highlights unchanged. */
   readonly revision: number;
@@ -444,7 +459,13 @@ export interface InteractionPresentation {
   readonly intent: { readonly id: string | null; readonly revision: number };
   /** A fallback can carry a focus contour without claiming expansion priority. */
   readonly focusOrigin: string | null;
+  readonly focusAncestors: readonly string[];
+  readonly reveal: string | null;
+  /** Membership determines cost. The public order can change and the set can mutate in place. */
+  readonly selectionRevision: number;
   readonly selected: ReadonlySet<string>;
+  beginReveal(): void;
+  setReveal(id: string | null): void;
   reset(waitForFrame: boolean, restoreHover?: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
@@ -456,9 +477,14 @@ export interface InteractionPresentation {
   prepare(
     view: TargetView | undefined,
     hover?: PickResult | null,
+    pyramidFocus?: PyramidFocus,
   ): readonly (HighlightTarget | string)[] | null | false;
   isPrepared(): boolean;
   commit(): void;
+  readonly publishing: boolean;
+  /** Run even on teardown or a failed observer, after publishing any pending ARIA changes. */
+  afterAccessibility(release: () => void): void;
+  releasePublished(this: void): void;
   flush(): void;
 }
 
@@ -532,11 +558,13 @@ export function createInteractionControllerWithLifetime(
     snapshot,
     validatedTargets,
     invalidate: invalidateOverride,
+    pyramid,
   }: {
     readonly interaction: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'> | undefined;
     readonly snapshot: SceneData | null;
     readonly validatedTargets?: ValidatedTargetData | undefined;
     readonly invalidate?: (() => void) | undefined;
+    readonly pyramid?: PyramidInteraction | undefined;
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
@@ -562,6 +590,7 @@ export function createInteractionControllerWithLifetime(
     hoverControlled,
   } = parsed;
   let selection = parsed.selection;
+  let selectionRevision = 0;
   let selectionSet = parsed.selectionSet ?? new Set(selection);
   let hoveredId = parsed.hoveredId;
   let focusedId: string | null = null;
@@ -589,12 +618,13 @@ export function createInteractionControllerWithLifetime(
         ? buildPyramidTargetIndex(snapshot)
         : buildTargetIndex(snapshot, validatedTargets);
   if (index.storage === 'pyramid') {
+    check(pyramid !== undefined, 'Missing pyramid installation');
     check(
       selection.length === 0 && hoveredId === null,
       'Expected empty initial pyramid interaction',
     );
   }
-  let installation: GraphInstallation | null = null;
+  let installation: GraphInstallation | PyramidNavigation | null = pyramid?.installation ?? null;
   let staged: StagedTargets | undefined;
   let initial = snapshot === null ? { selection, hover: hoveredId } : undefined;
   if (initial) {
@@ -603,6 +633,9 @@ export function createInteractionControllerWithLifetime(
     hoveredId = null;
   }
   let restoreId: string | null = null;
+  let focusAncestors: readonly string[] = EMPTY_SELECTION;
+  let pendingReveal = false;
+  let reveal: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
   let preparedOwner = -1;
@@ -625,25 +658,60 @@ export function createInteractionControllerWithLifetime(
   const listeners = new Set<ListenerEntry>();
   const overlayListeners = new Set<HighlightListener>();
   const accessibilityListeners = new Set<AccessibilityListener>();
+  const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
   let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
+  let refreshingAccessibility = false;
   let highlightChanges: readonly (HighlightTarget | string)[] | null | undefined;
   let drainFailed = false;
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function hoverTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
-    return onHoverChange && (next !== index || id !== hoveredId)
-      ? targetFor(next, id)
+  // Keep the deepest known path, without retaining its slots or packet.
+  // A higher peak can remain visible after the terminal has been evicted.
+  function rememberFocus(id: string | null, sameOrigin = false): void {
+    if (!sameOrigin) {
+      focusAncestors = EMPTY_SELECTION;
+    }
+    if (index.storage !== 'pyramid' || id === null) {
+      return;
+    }
+    const parents: string[] = [];
+    let slot = index.slots.get(id);
+    while (slot !== undefined) {
+      const parent = logicalParentId(index, slot);
+      if (parent === null) {
+        break;
+      }
+      check(parents.length < index.containerCount, 'Cyclic container parent chain');
+      parents.push(parent);
+      slot = index.slots.get(parent);
+    }
+    if (parents.length > focusAncestors.length) {
+      focusAncestors = parents;
+    }
+  }
+
+  function hoverTargetFor(
+    next: TargetIndex,
+    id: string | null,
+    view = next.view,
+  ): InteractionTarget | null {
+    return onHoverChange && (next !== index || id !== hoveredId || (pyramid && view !== index.view))
+      ? targetFor(next, id, view)
       : hoveredTarget;
   }
 
-  function focusTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
-    return onFocusChange && (next !== index || id !== focusedId)
-      ? targetFor(next, id)
+  function focusTargetFor(
+    next: TargetIndex,
+    id: string | null,
+    view = next.view,
+  ): InteractionTarget | null {
+    return onFocusChange && (next !== index || id !== focusedId || (pyramid && view !== index.view))
+      ? targetFor(next, id, view)
       : focusedTarget;
   }
 
@@ -681,6 +749,14 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function releasePublished(): void {
+    // Aborting a request can itself move focus. Publish that move before
+    // another abort listener or subscriber is allowed to see the new state.
+    while (pendingReleases.length && (!dirtySubscribe || !isLive())) {
+      pendingReleases.shift()!();
+    }
+  }
+
   function drain(): void {
     if (draining) {
       return;
@@ -713,9 +789,12 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
+          refreshingAccessibility = true;
           for (const refresh of accessibilityListeners) {
             runDrained(refresh);
           }
+          refreshingAccessibility = false;
+          releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
           if (dirtySubscribe) {
@@ -754,6 +833,7 @@ export function createInteractionControllerWithLifetime(
       drainFailed = false;
       drainError = undefined;
       draining = false;
+      releasePublished();
     }
   }
 
@@ -803,13 +883,23 @@ export function createInteractionControllerWithLifetime(
       !selectionChanged &&
       !hoverChanged &&
       !focusChanged &&
+      !frame?.patch &&
       displayedHover === nextDisplayedHover
     ) {
+      if (pyramid && frame) {
+        hoveredTarget = frame.hoverTarget;
+        focusedTarget = frame.focusTarget;
+      }
       return true;
     }
 
+    const membershipChanged =
+      selectionChanged &&
+      (!pyramid ||
+        nextSelection.length !== selection.length ||
+        nextSelection.some((id) => !selectionSet.has(id)));
     const selectionDelta =
-      !sceneChanged && selectionChanged
+      !sceneChanged && membershipChanged
         ? (knownDelta ?? findSingleSelectionDelta(selection, nextSelection))
         : undefined;
 
@@ -824,7 +914,7 @@ export function createInteractionControllerWithLifetime(
     } else if (frame) {
       highlightPatch = frame.patch;
       highlightsChanged = highlightPatch !== null;
-    } else if (!sceneChanged && (!selectionChanged || selectionDelta !== undefined)) {
+    } else if (!sceneChanged && (!membershipChanged || selectionDelta !== undefined)) {
       highlightPatch = patchHighlights(
         index,
         highlightState,
@@ -855,6 +945,9 @@ export function createInteractionControllerWithLifetime(
     index = nextIndex;
     if (selectionChanged) {
       selection = nextSelection;
+    }
+    if (membershipChanged) {
+      selectionRevision = revision;
       if (nextSelectionSet !== undefined) {
         selectionSet = nextSelectionSet;
       } else if (nextSelection.length === 0) {
@@ -890,7 +983,29 @@ export function createInteractionControllerWithLifetime(
       highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
     }
     dirtySubscribe = true;
+    if (membershipChanged) {
+      pyramid?.onSelection(selectionSet);
+    }
     return true;
+  }
+
+  function activate(id: string | null): void {
+    // During a reveal, the old focus may still be represented by an ancestor.
+    // Activating either destination only supersedes the other one.
+    const cancelReturn = restoreId !== null && id !== restoreId;
+    const cancelIntent = intent.id !== null && id !== intent.id;
+    if (cancelReturn) {
+      restoreId = null;
+      rememberFocus(focusedId);
+    }
+    if (cancelIntent) {
+      intent = { id: null, revision: intent.revision + 1 };
+    }
+    if (cancelReturn || cancelIntent) {
+      revision++;
+      dirtyInvalidate = true;
+    }
+    pyramid?.onIntent(id);
   }
 
   function changeSelection(
@@ -925,16 +1040,6 @@ export function createInteractionControllerWithLifetime(
         return false;
       }
     }
-    const activated = id !== null || hit !== null;
-    if (
-      activated &&
-      ((restoreId !== null && id !== restoreId) || (intent.id !== null && id !== intent.id))
-    ) {
-      restoreId = null;
-      intent = { id: null, revision: intent.revision + 1 };
-      revision++;
-      dirtyInvalidate = true;
-    }
     if (notify) {
       enqueue(
         notify,
@@ -942,6 +1047,9 @@ export function createInteractionControllerWithLifetime(
         hit !== null,
         recoverSelection,
       );
+    }
+    if (id !== null) {
+      activate(id);
     }
     return true;
   }
@@ -1131,6 +1239,32 @@ export function createInteractionControllerWithLifetime(
     get focusOrigin() {
       return restoreId ?? focusedId;
     },
+    get focusAncestors() {
+      return focusAncestors;
+    },
+    get reveal() {
+      return reveal;
+    },
+    beginReveal() {
+      pendingReveal = true;
+      reveal = null;
+      restoreId = null;
+      rememberFocus(focusedId);
+      intent = { id: null, revision: intent.revision + 1 };
+      revision++;
+    },
+    setReveal(id) {
+      if (!pendingReveal && id === null) {
+        return;
+      }
+      pendingReveal = id !== null;
+      reveal = id;
+      intent = { id, revision: intent.revision + 1 };
+      revision++;
+    },
+    get selectionRevision() {
+      return selectionRevision;
+    },
     get selected() {
       return staged?.selected ?? selectionSet;
     },
@@ -1200,7 +1334,7 @@ export function createInteractionControllerWithLifetime(
       throw new RangeError('Scene changed during preparation');
     },
     stage(next) {
-      check(installation !== null, 'No active graph');
+      check(installation !== null, 'No active installation');
       const before = revision;
       const ids = initial
         ? mintSelection(initial.selection.filter((id) => next.slots.has(id)))
@@ -1208,7 +1342,10 @@ export function createInteractionControllerWithLifetime(
       const selected = initial ? new Set(ids) : selectionSet;
       const hover = initial ? knownId(next, initial.hover) : hoveredId;
       const display = initial ? hover : displayedHover;
-      const highlights = buildHighlights(next, ids, display, focusedId);
+      const highlights =
+        next.storage === 'pyramid'
+          ? restagePyramidHighlights(next, highlightState, selected, display, focusedId)
+          : buildHighlights(next, ids, display, focusedId);
       staged = {
         revision: before,
         index: next,
@@ -1231,6 +1368,9 @@ export function createInteractionControllerWithLifetime(
       revision++;
       pendingHoverProposal = undefined;
       restoreId = null;
+      focusAncestors = EMPTY_SELECTION;
+      pendingReveal = false;
+      reveal = null;
       presentation.discard();
       index.view = wait ? null : undefined;
       if (restoreHover && displayedHover !== hoveredId) {
@@ -1238,7 +1378,7 @@ export function createInteractionControllerWithLifetime(
       }
       dirtySubscribe = true;
     },
-    prepare(view, hit) {
+    prepare(view, hit, pyramidFocus) {
       prepared = undefined;
       preparedOwner = -1;
       if (staged && staged.revision !== revision) {
@@ -1246,7 +1386,12 @@ export function createInteractionControllerWithLifetime(
       }
       const owner = generation;
       const before = readRevision();
-      if (!staged && view === index.view && hit === undefined) {
+      if (
+        !staged &&
+        view === index.view &&
+        hit === undefined &&
+        (!pyramidFocus || (!pyramidFocus.focusedReveal && pyramidFocus.focusId === focusedId))
+      ) {
         preparedOwner = owner;
         preparedRevision = before;
         return null;
@@ -1255,12 +1400,24 @@ export function createInteractionControllerWithLifetime(
       const next = staged?.index ?? index;
       const currentHover = staged ? staged.hover : hoveredId;
       const currentDisplay = staged ? staged.displayedHover : displayedHover;
-      const origin = restoreId ?? focusedId;
-      const focus = resolveVisibleFocus(next, view, origin);
+      const focusedReveal = pyramidFocus?.focusedReveal ?? false;
+      const origin = focusedReveal ? reveal : (restoreId ?? focusedId);
+      const focus = pyramidFocus
+        ? pyramidFocus.focusId
+        : resolveVisibleFocus(next, view, origin, focusAncestors);
+      if (pyramidFocus) {
+        check(
+          (focus === null || view?.visible(focus) === true) &&
+            (!focusedReveal || (reveal !== null && focus === reveal)),
+          'Invalid presented pyramid focus',
+        );
+      }
       const restore = focus === origin ? null : origin;
 
       const hidden =
-        currentHover !== null && next.slots.has(currentHover) && !isPresented(view, currentHover);
+        currentHover !== null &&
+        (next.storage === 'pyramid' || next.slots.has(currentHover)) &&
+        !isPresented(view, currentHover);
       const hitId = hit && hit.kind !== 'background' ? hit.id : null;
       let proposal = currentHover;
       if (hit !== undefined) {
@@ -1268,12 +1425,16 @@ export function createInteractionControllerWithLifetime(
       } else if (hidden && currentDisplay !== null) {
         proposal = null;
       }
-      const hover = hoverControlled ? currentHover : proposal;
+      const hover = hoverControlled
+        ? pyramid
+          ? knownId(next, currentHover)
+          : currentHover
+        : proposal;
       const verified = hitId !== null && hitId === hover;
       const suppressed = hoverControlled && (hidden || (currentDisplay === null && !verified));
       const display = suppressed ? null : hover;
       const patch =
-        focus === focusedId && display === currentDisplay
+        focus === focusedId && display === currentDisplay && (!pyramid || view === next.view)
           ? null
           : patchHighlights(
               next,
@@ -1283,14 +1444,17 @@ export function createInteractionControllerWithLifetime(
               display,
               focusedId,
               focus,
+              undefined,
+              view,
+              staged !== undefined,
             );
-      const hoverTarget = hoverTargetFor(next, hover);
-      const focusTarget = focusTargetFor(next, focus);
+      const hoverTarget = hoverTargetFor(next, hover, view);
+      const focusTarget = focusTargetFor(next, focus, view);
       const notifyHover = onHoverChange && currentHover !== proposal;
       const previousHover =
         notifyHover && initial && staged ? targetFor(next, currentHover) : hoveredTarget;
       const proposalTarget =
-        notifyHover && hoverControlled ? targetFor(next, proposal) : hoverTarget;
+        notifyHover && hoverControlled ? targetFor(next, proposal, view) : hoverTarget;
       if (!isCurrent(owner, before)) {
         return false;
       }
@@ -1299,6 +1463,7 @@ export function createInteractionControllerWithLifetime(
         revision: before,
         view,
         focus,
+        focusedReveal,
         restore,
         hover,
         displayedHover: display,
@@ -1330,6 +1495,7 @@ export function createInteractionControllerWithLifetime(
       preparedOwner = -1;
       const previousFocus = focusedTarget;
       const previousFocusId = focusedId;
+      const changedIndex = staged !== undefined;
       const next = staged?.index ?? index;
       const previousHoverId = staged ? staged.hover : hoveredId;
       if (next.view !== frame.view) {
@@ -1348,11 +1514,22 @@ export function createInteractionControllerWithLifetime(
       }
       staged = undefined;
       initial = undefined;
+      if (frame.focusedReveal) {
+        rememberFocus(focusedId);
+        pendingReveal = false;
+        reveal = null;
+      } else if (pyramid && changedIndex) {
+        rememberFocus(restoreId ?? focusedId, true);
+      }
       if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
         recordHover?.(frame.proposal);
       }
       if (previousFocusId !== focusedId && onFocusChange !== undefined) {
-        enqueue(onFocusChange, { previous: previousFocus, next: focusedTarget, source: 'scene' });
+        enqueue(onFocusChange, {
+          previous: previousFocus,
+          next: focusedTarget,
+          source: frame.focusedReveal ? 'programmatic' : 'scene',
+        });
       }
       if (previousHoverId !== frame.proposal && onHoverChange !== undefined) {
         enqueueHover({
@@ -1365,6 +1542,17 @@ export function createInteractionControllerWithLifetime(
         });
       }
     },
+    get publishing() {
+      return dirtySubscribe || refreshingAccessibility;
+    },
+    afterAccessibility(release) {
+      if (presentation.publishing) {
+        pendingReleases.push(release);
+      } else {
+        release();
+      }
+    },
+    releasePublished,
     flush: drain,
   };
 
@@ -1418,6 +1606,9 @@ export function createInteractionControllerWithLifetime(
               true,
             );
           }
+          if (pyramid || mode === 'replace') {
+            activate(null);
+          }
         } else {
           changeSelection(native, targetId, mode, source, hit);
         }
@@ -1470,7 +1661,9 @@ export function createInteractionControllerWithLifetime(
           return;
         }
         const changed = id !== focusedId;
-        const explicit = index.view && (id !== null || restoreId !== null || intent.id !== null);
+        const explicit =
+          pendingReveal ||
+          (index.view && (id !== null || restoreId !== null || intent.id !== null));
         if (!changed && !explicit) {
           return;
         }
@@ -1484,18 +1677,23 @@ export function createInteractionControllerWithLifetime(
           }
         }
         restoreId = null;
+        rememberFocus(id);
+        pendingReveal = false;
+        reveal = null;
         if (explicit) {
           intent = { id, revision: intent.revision + 1 };
           revision++;
           dirtyInvalidate = true;
         }
+        pyramid?.onIntent();
         drain();
       },
     };
   }
 
-  const controller: ActiveController = {
-    ...commands(false),
+  // Spreading commands before a getter can keep its closed-over scene in
+  // V8's cached allocation site after the controller has been released.
+  const properties: Omit<ActiveController, keyof InputCommands> = {
     get snapshot() {
       const { snapshot } = index;
       return index.storage === 'snapshot' && isResident(snapshot)
@@ -1529,7 +1727,7 @@ export function createInteractionControllerWithLifetime(
       check(
         installation
           ? token === installation
-          : token === undefined && (index.storage === 'pyramid' || isResident(index.snapshot)),
+          : token === undefined && index.storage === 'snapshot' && isResident(index.snapshot),
         'Invalid interaction installation',
       );
       const { selection: syncedSelection, hover: syncedHover } = state;
@@ -1573,10 +1771,15 @@ export function createInteractionControllerWithLifetime(
           revision++;
         }
       }
-      const changedHover = nextHover !== hoveredId;
+      // A resident ID may have lost its highlight while off screen.
+      // Only a new, validated confirmation can restore it without a hit.
+      const refreshHover =
+        index.storage === 'pyramid' && syncedHover !== undefined && nextHover !== displayedHover;
+      const changedHover = nextHover !== hoveredId || refreshHover;
       if (
         !commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
           nextSelectionSet: nextSel?.set,
+          refreshHover,
         })
       ) {
         return;
@@ -1606,6 +1809,7 @@ export function createInteractionControllerWithLifetime(
       return createUnsubscribe(listeners, entry);
     },
   };
+  const controller: ActiveController = Object.assign(properties, commands(false));
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
     input: commands(true),
@@ -1613,13 +1817,16 @@ export function createInteractionControllerWithLifetime(
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
     hasPresentation,
-    awaitingFocus: () => restoreId !== null,
+    awaitingFocus: () => restoreId !== null || pendingReveal,
   });
   return {
     controller,
     presentation,
     clearListeners() {
       restoreId = null;
+      focusAncestors = EMPTY_SELECTION;
+      reveal = null;
+      pendingReveal = false;
       initial = undefined;
       presentation.discard();
       for (const entry of listeners) {

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test as base, type Page } from '@playwright/test';
-import type { EngineStats, RenderBackendState, SpecimenPreview } from 'strategl';
+import type { Engine, EngineStats, RenderBackendState, SpecimenPreview } from 'strategl';
 import type { WorkbenchObservation } from '../src/observations.js';
 
 type Frame = Extract<WorkbenchObservation, { type: 'frame' }>;
@@ -8,7 +8,7 @@ type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
 
 interface AppTrace {
   readStats?: () => EngineStats;
-  readTarget?: Extract<WorkbenchObservation, { type: 'mount' }>['readTarget'];
+  readTarget?: Engine['interaction']['getTarget'];
   graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
   frames: Frame[];
   states: RenderBackendState[];
@@ -66,8 +66,8 @@ function observeApp(): void {
   window.__observeWorkbench = (event) => {
     switch (event.type) {
       case 'mount':
-        trace.readStats = event.readStats;
-        trace.readTarget = event.readTarget;
+        trace.readStats = () => event.engine.getStats();
+        trace.readTarget = (id) => event.engine.interaction.getTarget(id);
         break;
       case 'graph':
         if (event.stage === 'loading' || event.stage === 'revoked') {
@@ -186,9 +186,9 @@ export const test = base.extend({
       const path = new URL(route.request().url()).pathname;
       const mime =
         path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
-      if (path === '/assets/precomputed.bin') {
+      if (/^\/assets\/precomputed\/(?:\d+\.bin|location\/\w+\.json)$/.test(path)) {
         await route.fulfill({
-          contentType: 'application/octet-stream',
+          contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
           body: await readFile('dist' + path),
         });
         return;

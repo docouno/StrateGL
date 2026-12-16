@@ -129,14 +129,6 @@ export function sourceBudget(options?: {
   return budget;
 }
 
-export function sourceError(error: unknown): Error {
-  try {
-    return error instanceof Error ? error : new Error(String(error));
-  } catch {
-    return new Error('Pyramid source failed');
-  }
-}
-
 export function prepareInteractionSettings(
   raw: EngineOptions['interaction'],
   isPyramid: boolean,

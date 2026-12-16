@@ -10,7 +10,7 @@ function observe(memory) {
   window.__observeWorkbench = (event) => {
     switch (event.type) {
       case 'mount':
-        window.readStats = event.readStats;
+        window.readStats = () => event.engine.getStats();
         break;
       case 'scene':
         trace.scene = {

@@ -196,6 +196,28 @@ export function visibleFrontier(
 
 /** Above the ground only rendered surfaces count. A port or a tall
  * culling envelope alone is insufficient. */
+export function visibleRegionVolume(
+  camera: CameraView,
+  snapshot: PyramidView,
+  region: SummaryRegion,
+  level: number,
+  margin: number,
+): boolean {
+  const { rows, peak, fragment, cells } = region;
+  if (level === COARSE) {
+    for (let r = 0; r < rows.length; r++) {
+      if (visiblePyramidObject(camera, snapshot, rows[r]!, margin)) {
+        return true;
+      }
+    }
+  }
+  return (
+    level === SUMMARY &&
+    ((peak !== null && visiblePyramidObject(camera, snapshot, peak.rank, margin)) ||
+      visibleSummaryRuns(camera, fragment.u, fragment.v, cells, margin))
+  );
+}
+
 export function visiblePyramidVolume(
   camera: CameraView,
   snapshot: PyramidView,
@@ -205,23 +227,7 @@ export function visiblePyramidVolume(
   const { regions } = snapshot.model;
   for (let a = 0; a < view.active.length; a++) {
     const part = view.active[a]!;
-    const { rows, peak, fragment, cells } = regions[part]!;
-    const level = view.level[part];
-    if (level === COARSE) {
-      for (let r = 0; r < rows.length; r++) {
-        if (visiblePyramidObject(camera, snapshot, rows[r]!, margin)) {
-          return true;
-        }
-      }
-      continue;
-    }
-    if (level !== SUMMARY) {
-      continue;
-    }
-    if (peak && visiblePyramidObject(camera, snapshot, peak.rank, margin)) {
-      return true;
-    }
-    if (visibleSummaryRuns(camera, fragment.u, fragment.v, cells, margin)) {
+    if (visibleRegionVolume(camera, snapshot, regions[part]!, view.level[part]!, margin)) {
       return true;
     }
   }

@@ -95,6 +95,10 @@ if (process.argv[2] === '--serve') {
   const dir = process.argv[3];
   const host = JSON.parse(await readFile(dir + '/host.json', 'utf8'));
   const server = await startServer(dir, host);
+  registerProvider(server, { io: server.io, originals: server.originals });
+}
+
+export function registerProvider(server, properties) {
   process.on('message', (message) => {
     if (message.type === 'sample') {
       process.send({
@@ -107,6 +111,9 @@ if (process.argv[2] === '--serve') {
       process.send({ id: message.id });
     } else if (message.type === 'getRequests') {
       process.send({ id: message.id, requests: [...server.requests] });
+    } else if (message.type === 'control') {
+      const result = server.control(message.command, message.partId);
+      process.send({ id: message.id, result });
     } else if (message.type === 'close') {
       server.close();
       process.send({ id: message.id }, () => process.exit(0));
@@ -116,18 +123,26 @@ if (process.argv[2] === '--serve') {
     type: 'ready',
     url: server.url,
     buildSha: server.buildSha,
-    io: server.io,
-    originals: server.originals,
+    ...properties,
   });
 }
 
 // Run the HTTP provider in its own Node process so provider heap/RSS samples
 // never include Playwright or the benchmark runner.
 export async function serve(dir, host) {
-  const child = fork(fileURLToPath(new URL('pyramid-provider.mjs', import.meta.url)), [
-    '--serve',
-    dir,
-  ]);
+  const { provider } = await startProvider(import.meta.url, ['--serve', dir]);
+  return {
+    ...provider,
+    async copyRoot(phase) {
+      const bytes = await readFile(dir + '/' + phase + '.bin');
+      assert.equal(bytes.length, host[phase].root.byteLength);
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
+    },
+  };
+}
+
+export async function startProvider(url, args, options) {
+  const child = fork(fileURLToPath(url), args, options);
   const pending = new Map();
   let nextId = 1;
   const ready = Promise.withResolvers();
@@ -152,20 +167,20 @@ export async function serve(dir, host) {
     pending.clear();
   });
 
-  function ask(type) {
+  async function ask(type, payload) {
+    if (!child.connected) {
+      throw new Error('Provider disconnected');
+    }
     const id = nextId++;
     const deferred = Promise.withResolvers();
     pending.set(id, deferred);
-    child.send({ type, id });
+    child.send({ type, id, ...payload });
     return deferred.promise;
   }
 
   const info = await ready.promise;
-  return {
-    url: info.url,
-    buildSha: info.buildSha,
-    io: info.io,
-    originals: info.originals,
+  const provider = {
+    ...info,
     async sampleMemory() {
       const { memoryUsage, highWaterRssKiB } = await ask('sample');
       return { memoryUsage, highWaterRssKiB };
@@ -176,11 +191,6 @@ export async function serve(dir, host) {
     async getRequests() {
       return (await ask('getRequests')).requests;
     },
-    async copyRoot(phase) {
-      const bytes = await readFile(dir + '/' + phase + '.bin');
-      assert.equal(bytes.length, host[phase].root.byteLength);
-      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
-    },
     async close() {
       if (child.connected) {
         await ask('close').catch(() => {});
@@ -190,4 +200,5 @@ export async function serve(dir, host) {
       }
     },
   };
+  return { provider, control: (command, partId) => ask('control', { command, partId }) };
 }

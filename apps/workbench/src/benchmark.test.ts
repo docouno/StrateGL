@@ -261,6 +261,7 @@ async function runSimulatedFrames(
     invalidate,
   });
   const engine: Engine = {
+    pyramid: null,
     specimens: [],
     highlightedEdgeId: null,
     setEdgeHighlight: vi.fn(),

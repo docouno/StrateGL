@@ -1,24 +1,93 @@
 import { expect, test } from '@playwright/test';
+import type { AbortSignalLike } from 'strategl';
 import type { PyramidSource } from 'strategl/layout';
-import { cleared, delivery, pyramidPage, readState, ready, version } from './pyramid-fixture.js';
+import {
+  cleared,
+  delivery,
+  descriptor,
+  pyramidPage,
+  readState,
+  ready,
+  version,
+} from './pyramid-fixture.js';
 import { runtimePage } from './runtime-fixture.js';
+
+test('a retained cancellation listener and stalled lookup release every revoked map', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const proof = await page.evaluateHandle(async () => {
+    const { engine, step, ticks } = window.runtimeLab;
+    const { scene } = window.pyramidLab;
+    const sources: WeakRef<PyramidSource>[] = [];
+    const inputs: WeakRef<AbortSignalLike>[] = [];
+    const lookups: WeakRef<AbortSignal>[] = [];
+    const queued: (() => void)[] = [];
+    const stalled = new Promise<null>(() => {});
+    for (let i = 0; i < 12; i++) {
+      const source: PyramidSource = {
+        ...scene.source,
+        locate(_id, signal) {
+          lookups.push(new WeakRef(signal));
+          return stalled;
+        },
+      };
+      sources.push(new WeakRef(source));
+      engine.setScene({ ...scene, source }, { lod: { maxInstances: 32_000 } });
+      await ticks(1);
+      step();
+      const signal: AbortSignalLike = {
+        aborted: false,
+        addEventListener(_type, listener) {
+          queued.push(listener);
+        },
+        removeEventListener() {},
+      };
+      inputs.push(new WeakRef(signal));
+      const pending = engine.pyramid!.reveal('unknown', { signal });
+      engine.setScene(null);
+      if ((await pending) !== 'cancelled') {
+        throw new Error('Expected a pending lookup at revocation');
+      }
+    }
+    engine.dispose();
+    return { sources, inputs, lookups, queued, stalled };
+  });
+  const session = await page.context().newCDPSession(page);
+  await session.send('HeapProfiler.collectGarbage');
+  await session.detach();
+  expect(
+    await proof.evaluate(({ sources, inputs, lookups, queued }) => {
+      const live = (refs: WeakRef<object>[]) => refs.filter((ref) => ref.deref()).length;
+      return {
+        listeners: queued.length,
+        requests: lookups.length,
+        sources: live(sources),
+        inputs: live(inputs),
+        lookups: live(lookups),
+      };
+    }),
+  ).toEqual({ listeners: 12, requests: 12, sources: 0, inputs: 0, lookups: 0 });
+});
 
 test('rejects invalid source options before reading accents or calling the host', async ({
   page,
 }) => {
   await runtimePage(page);
-  const proof = await page.evaluate(({ root }) => {
+  const proof = await page.evaluate(({ root, cache }) => {
     const { host, api } = window.runtimeLab;
     let calls = 0;
     let iterations = 0;
     const source: PyramidSource = {
       root,
+      locate: () => Promise.resolve(null),
       loadPart() {
         calls++;
         return Promise.resolve(new ArrayBuffer(0));
       },
     };
-    const scene = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
+    const scene = { source, cache, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
     const containerAccents = {
       [Symbol.iterator]() {
         iterations++;
@@ -27,6 +96,8 @@ test('rejects invalid source options before reading accents or calling the host'
     };
     const rejected = [
       { containerAccents },
+      { routing: true },
+      { labels: [] },
       { lod: undefined },
       { lod: { maxInstances: 0 } },
       { interaction: { defaultSelection: ['n0'] } },
@@ -52,7 +123,7 @@ test('rejects invalid source options before reading accents or calling the host'
     });
     return { calls, iterations, rejected };
   }, delivery());
-  expect(proof).toEqual({ calls: 0, iterations: 0, rejected: Array(12).fill(true) });
+  expect(proof).toEqual({ calls: 0, iterations: 0, rejected: Array(14).fill(true) });
 });
 
 test('rejects each stale version and part address, then retries explicitly', async ({ page }) => {
@@ -92,23 +163,25 @@ test('rejects each stale version and part address, then retries explicitly', asy
       ]);
     }
     const before = calls.length;
-    for (const limits of [
-      { maxRecords: root.recordCount + 5, maxBytes: 2_097_152 },
-      { maxRecords: 32_768, maxBytes: root.byteLength + 41 },
-    ]) {
-      engine.setScene({ ...prepare(payload), limits }, { lod });
-      await ticks(1);
-      failures.push([
-        engine.getStats().state,
-        engine.getStats().pyramid?.state,
-        engine.getStats().pyramid?.error instanceof Error,
-        engine.getStats().submittedInstances,
-      ]);
+    for (const budget of ['limits', 'cache']) {
+      for (const axis of ['maxBytes', 'maxRecords'] as const) {
+        const cost = payload.rootCache;
+        const short = { ...cost, [axis]: cost[axis] - 1 };
+        engine.setScene({ ...prepare(payload), [budget]: short }, { lod });
+        await ticks(1);
+        const stats = step();
+        failures.push([
+          stats.state,
+          stats.pyramid?.state,
+          stats.pyramid?.error instanceof Error,
+          stats.submittedInstances,
+        ]);
+      }
     }
     return { rejected, failures, before, after: calls.length };
   }, initial);
   expect(proof.rejected).toEqual([true, true]);
-  expect(proof.failures).toEqual(Array(8).fill(['ready', 'error', true, 0]));
+  expect(proof.failures).toEqual(Array(10).fill(['ready', 'error', true, 0]));
   expect(proof.before).toBe(7);
   expect(proof.after).toBe(7);
   expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'error' });
@@ -164,13 +237,13 @@ for (const controlled of [false, true]) {
           const { engine, step } = window.runtimeLab;
           const interaction = engine.interaction;
           if (controlled) {
-            interaction.sync({ selection: ['n0'], hover: 'n0' });
+            interaction.sync({ installation: engine.pyramid!, selection: ['n0'], hover: 'n0' });
           } else {
             interaction.select('n0');
             interaction.setHover('n0');
           }
           step();
-          return interaction;
+          return { interaction, installation: engine.pyramid! };
         },
         { controlled },
       );
@@ -195,12 +268,15 @@ for (const controlled of [false, true]) {
       );
       await ready(page);
       await page.mouse.up();
-      const attempts = await old.evaluate((stale) => {
+      const attempts = await old.evaluate(({ interaction: stale, installation }) => {
+        const { interaction } = window.runtimeLab.engine;
         const sync = stale.sync;
         return [
-          () => sync({ selection: ['n0'], hover: 'n0' }),
+          () => sync({ installation, selection: ['n0'], hover: 'n0' }),
           () => stale.select('n0'),
           () => stale.setFocus('n0'),
+          () => interaction.sync({ installation, selection: ['n0'], hover: 'n0' }),
+          () => interaction.sync({ selection: ['n0'], hover: 'n0' }),
         ].map((attempt) => {
           try {
             attempt();
@@ -210,7 +286,7 @@ for (const controlled of [false, true]) {
           }
         });
       });
-      expect(attempts).toEqual([true, true, true]);
+      expect(attempts).toEqual(Array(5).fill(true));
       expect(await page.evaluate(readState)).toMatchObject({
         visible: true,
         root: 'R',
@@ -225,6 +301,16 @@ for (const controlled of [false, true]) {
         previous: [],
         next: ['n0'],
       });
+      expect(
+        await page.evaluate(() => {
+          const { engine } = window.runtimeLab;
+          return (
+            engine.pyramid !== null &&
+            engine.interaction.installation === engine.pyramid &&
+            window.pyramidLab.selections.at(-1)?.installation === engine.pyramid
+          );
+        }),
+      ).toBe(true);
       expect((await page.evaluate(readState)).selection).toEqual(controlled ? [] : ['n0']);
     },
   );
@@ -241,6 +327,7 @@ test('ignores a late success and rejection across A → B → A and after dispos
     const signals: AbortSignal[] = [];
     const replies: { resolve(value: ArrayBuffer): void; reject(reason: Error): void }[] = [];
     const source: PyramidSource = {
+      ...scene.source,
       root,
       loadPart(_, signal) {
         signals.push(signal);
@@ -281,11 +368,19 @@ test('ignores a late success and rejection across A → B → A and after dispos
     replies[3]!.resolve(Uint8Array.from(bytes).buffer);
     await ticks(2);
     step();
-    return { before, late, ended, disposed: observe(), aborted: signals.map((s) => s.aborted) };
+    return {
+      before,
+      late,
+      ended,
+      disposed: observe(),
+      primitiveReasons: signals.every((s) => typeof s.reason === 'string'),
+      aborted: signals.map((s) => s.aborted),
+    };
   }, delivery());
   expect(proof.before.version).toMatchObject({ id: 'n0', version });
   expect(proof.late).toEqual(proof.before);
   expect(proof.disposed).toEqual(proof.ended);
+  expect(proof.primitiveReasons).toBe(true);
   expect(proof.aborted).toEqual([true, true, true, true]);
 });
 
@@ -298,7 +393,7 @@ test('gives a nested installation from abort priority over the outer request', a
       const { scene, prepare } = window.pyramidLab;
       const lod = { maxInstances: 32_000 };
       const source: PyramidSource = {
-        root: scene.source.root,
+        ...scene.source,
         loadPart(_, signal) {
           signal.addEventListener('abort', () => engine.setScene(prepare(next), { lod }), {
             once: true,
@@ -426,7 +521,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
 }) => {
   await runtimePage(page, { manual: true });
   const proof = await page.evaluate(
-    async ({ payload }) => {
+    async ({ payload, overhead }) => {
       const { host, api, mount, pack, layout, step, ticks } = window.runtimeLab;
       async function waitReady(target: ReturnType<typeof api.mount>) {
         for (let i = 0; i < 60; i++) {
@@ -449,8 +544,10 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
         api.mount(host, {
           scene: {
             limits,
+            cache: payload.cache,
             source: {
               root: payload.root,
+              locate: () => Promise.resolve(null),
               loadPart() {
                 mountCalls++;
                 return Promise.resolve(Uint8Array.from(payload.bytes).buffer);
@@ -473,8 +570,10 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
       const engine = mount({
         scene: {
           limits,
+          cache: payload.cache,
           source: {
             root: payload.root,
+            locate: () => Promise.resolve(null),
             loadPart() {
               return new Promise<ArrayBuffer>((resolve) => {
                 resolvePart = resolve;
@@ -505,8 +604,10 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
       try {
         (engine as { setScene(scene: unknown): void }).setScene({
           limits,
+          cache: payload.cache,
           source: {
             root: payload.root,
+            locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
           },
         });
@@ -533,8 +634,13 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
       );
       const customScene = {
         limits,
+        cache: {
+          maxBytes: customRoot.byteLength + overhead.maxBytes,
+          maxRecords: customRoot.recordCount + overhead.maxRecords,
+        },
         source: {
           root: customRoot,
+          locate: () => Promise.resolve(null),
           loadPart: () => Promise.resolve(customBytes.slice(0)),
         },
       };
@@ -556,8 +662,10 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
       engine.setScene(
         {
           limits,
+          cache: payload.cache,
           source: {
             root: payload.root,
+            locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
           },
         },
@@ -580,7 +688,7 @@ test('supports loading subscribe, frozen empty selection, explicit lod, WorldPac
         restoredState,
       };
     },
-    { payload: delivery() },
+    { payload: delivery(), overhead: descriptor({ ...version, view: 'custom' }) },
   );
   expect(proof).toEqual({
     mountCalls: 0,
@@ -602,7 +710,7 @@ test('aborts pending pyramid request and rotates interaction before onStateChang
   page,
 }) => {
   await runtimePage(page, { manual: true });
-  const proof = await page.evaluate(async ({ root }) => {
+  const proof = await page.evaluate(async ({ root, cache }) => {
     const { host, api, layout, scene } = window.runtimeLab;
     const events: string[] = [];
     let pendingSignal: AbortSignal | null = null;
@@ -644,8 +752,10 @@ test('aborts pending pyramid request and rotates interaction before onStateChang
     engine.setScene(
       {
         limits: { maxBytes: 2_097_152, maxRecords: 32_768 },
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             pendingSignal = signal;
             signal.addEventListener('abort', () => events.push('abort'));
@@ -678,7 +788,7 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
   page,
 }) => {
   await runtimePage(page, { manual: true });
-  const proof = await page.evaluate(async ({ root, bytes }) => {
+  const proof = await page.evaluate(async ({ root, bytes, cache }) => {
     const { host, api, mount, pack, layout, scene, step, ticks } = window.runtimeLab;
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     const lod = { maxInstances: 32_000 };
@@ -690,7 +800,12 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
       api.mount(host, {
         scene: {
           limits,
-          source: { root, loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer) },
+          cache,
+          source: {
+            root,
+            locate: () => Promise.resolve(null),
+            loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
+          },
         },
         lod,
         onStateChange: (state) => mountBackendStates.push(state),
@@ -744,8 +859,10 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     const subEngine = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
               resolveSub = resolve;
@@ -783,8 +900,10 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     const failEngine = api.mount(detachedHost, {
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
               resolveDetached = resolve;
@@ -820,7 +939,12 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
           },
           maxRecords: limits.maxRecords,
         },
-        source: { root, loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer) },
+        cache,
+        source: {
+          root,
+          locate: () => Promise.resolve(null),
+          loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
+        },
       },
       { lod, worldPack: api.Prisms },
     );
@@ -840,8 +964,10 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     reEngine.setScene(
       {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {
               reEngine.setWorldPack(packB);
@@ -866,8 +992,10 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     const lostEngine = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
               resolveLost = resolve;
@@ -924,15 +1052,17 @@ test('rejects active scene commands while a staged pyramid waits for its first f
   page,
 }) => {
   await runtimePage(page, { manual: true });
-  const proof = await page.evaluate(async ({ root, bytes }) => {
+  const proof = await page.evaluate(async ({ root, bytes, cache }) => {
     const { host, mount, step, ticks } = window.runtimeLab;
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     let resolveLoad!: (buffer: ArrayBuffer) => void;
     const engine = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
               resolveLoad = resolve;
@@ -1020,8 +1150,10 @@ test('rejects active scene commands while a staged pyramid waits for its first f
     engine.setScene(
       {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart: () =>
             new Promise<ArrayBuffer>((resolve) => {
               resolveFail = resolve;
@@ -1080,12 +1212,12 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
   page,
 }) => {
   await runtimePage(page, { manual: true });
-  const proof = await page.evaluate(async ({ root, bytes }) => {
+  const proof = await page.evaluate(async ({ root, bytes, cache }) => {
     const { host, mount, layout, scene, step, ticks } = window.runtimeLab;
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     const lod = { maxInstances: 32_000 };
 
-    // 1. Terminal backend failure during loading pyramid (when install() flushes GL chunks)
+    // 1. Terminal backend failure while staging the first visible pages
     // aborts loadPart, rotates interaction, hides canvas, clears pyramid state without emitting 'error'.
     let resolveLoading!: (buffer: ArrayBuffer) => void;
     let loadingSignal: AbortSignal | null = null;
@@ -1099,8 +1231,10 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     const engine = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             loadingSignal = signal;
             return new Promise<ArrayBuffer>((resolve) => {
@@ -1126,10 +1260,13 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     loadingInteraction = engine.interaction;
     await ticks(2);
     const gl = host.querySelector('canvas')!.getContext('webgl2')!;
-    // Inject a real GL error before loadPart resolves so install()'s chunk batch fails the backend.
+    // The first upload is deferred until the initial frame has selected its pages.
     gl.enable(0);
     resolveLoading(Uint8Array.from(bytes).buffer);
-    await ticks(4);
+    for (let i = 0; i < 60 && !failedSeen; i++) {
+      await ticks(1);
+      step();
+    }
     engine.dispose();
 
     // 2. Terminal backend failure while pyramid is ready revokes it and rejects subsequent setScene(pyramid).
@@ -1148,8 +1285,10 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     const engine2 = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal2 = signal;
             return Promise.resolve(Uint8Array.from(bytes).buffer);
@@ -1200,7 +1339,12 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
       engine2.setScene(
         {
           limits,
-          source: { root, loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer) },
+          cache,
+          source: {
+            root,
+            locate: () => Promise.resolve(null),
+            loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer),
+          },
         },
         { lod },
       );
@@ -1214,8 +1358,10 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     const engine3 = mount({
       scene: {
         limits,
+        cache,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {
               const buf = replacement.chunks[0]!.origin.buffer;

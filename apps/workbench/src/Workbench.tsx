@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
+import { MapActions } from './MapActions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type MapState, type WorkbenchSession } from './session.js';
@@ -56,6 +57,7 @@ export function Workbench({
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const [hud] = useState(() => new PerfMonitor());
+  const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
@@ -361,6 +363,27 @@ export function Workbench({
                 backend={backend}
                 available={available}
                 mapLoading={mapLoading}
+                mapActions={
+                  settings.scene === 'precomputed' &&
+                  session &&
+                  backend === 'ready' &&
+                  !mapLoading && (
+                    <MapActions
+                      navigation={session.engine.pyramid}
+                      partial={partial}
+                      onReopen={() => session.apply(latest.current, 'reopen')}
+                      onFocused={() => {
+                        if (
+                          panel.current &&
+                          panel.current.getBoundingClientRect().left <= window.innerWidth / 2
+                        ) {
+                          change({ drawer: 'closed' });
+                        }
+                        returnFocus();
+                      }}
+                    />
+                  )
+                }
                 isGraph={session?.isGraph ?? false}
                 graph={graph}
                 onRevoke={() => session?.revoke()}

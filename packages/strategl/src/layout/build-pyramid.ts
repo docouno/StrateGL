@@ -151,7 +151,8 @@ export function buildLayoutPyramid(
 ): PyramidRef {
   const version = snapshotPyramidVersion(options.version);
   const limits = snapshotPyramidLimits(options.limits);
-  const { worldPack } = options;
+  const { worldPack, onLocation } = options;
+  check(onLocation === undefined || typeof onLocation === 'function', 'Invalid location callback');
   const world = worldPack === undefined ? defaultPrismsHeightSpec() : extractHeightSpec(worldPack);
   const { leaves, parents, fragments, order, members, starts, rowCounts, terminal } = prepare(
     graph,
@@ -230,6 +231,14 @@ export function buildLayoutPyramid(
       partId,
       limits,
     );
+    if (onLocation) {
+      if (kind === 'primary') {
+        onLocation(summary.id, entry.firstTerminal);
+      }
+      for (const object of objects) {
+        onLocation(object.id, entry.firstTerminal);
+      }
+    }
     emit(ref, buffer);
     ready.push({ ...entry, ref });
   }

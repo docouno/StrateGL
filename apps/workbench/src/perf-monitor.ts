@@ -8,6 +8,7 @@ interface Reading {
   activity: Activity;
   maxInstances: number | null;
   frame: EngineStats | null;
+  mapWarning: 'failed' | 'budget' | null;
   fps: number | null;
   p95: number | null;
 }
@@ -19,6 +20,7 @@ export class PerfMonitor {
     activity: 'pending',
     maxInstances: null,
     frame: null,
+    mapWarning: null,
     fps: null,
     p95: null,
   };
@@ -38,6 +40,7 @@ export class PerfMonitor {
   private lastDisplayAt = -Infinity;
 
   readonly snapshot = (): Reading => this.reading;
+  readonly needsMapRetry = (): boolean => this.reading.mapWarning === 'failed';
   readonly subscribe = (fn: () => void): (() => void) => {
     this.subscribers.add(fn);
     return () => this.subscribers.delete(fn);
@@ -192,12 +195,26 @@ export class PerfMonitor {
       this.scheduleQuiet();
     }
 
-    // The engine clears its in-progress flag after returning from onFrame.
+    this.refreshFrame();
+  }
+
+  // Demand is published after onFrame. A failed read or a retry can also
+  // change the same frame's diagnostics while the renderer stays idle.
+  refreshFrame(): void {
+    const source = this.source;
+    const stats = this.frameStats;
+    if (!source || !stats || this.quiet) {
+      return;
+    }
     queueMicrotask(() => {
       if (this.source !== source || this.frameStats !== stats || this.quiet) {
         return;
       }
-      this.refresh(source.getStats());
+      const completed = source.getStats();
+      if (completed.frameId === stats.frameId) {
+        this.frameStats = completed;
+        this.refresh(completed);
+      }
     });
   }
 
@@ -272,9 +289,13 @@ export class PerfMonitor {
   private publish(activity: Activity): void {
     const at = this.frameStats?.frameAtMs ?? 0;
     const samples = this.intervals;
+    const map = this.frameStats?.pyramid;
+    const detail = !this.quiet && map?.state === 'ready' ? map.detail : null;
+    const mapWarning = detail?.failed ? 'failed' : detail?.budgetBlocked ? 'budget' : null;
     if (
       activity === 'drawing' &&
       this.reading.activity === activity &&
+      this.reading.mapWarning === mapWarning &&
       // Reversals and route changes can complete within one HUD sampling interval.
       this.reading.frame?.detailTransition?.active === this.frameStats?.detailTransition?.active &&
       this.reading.frame?.edgeHighlight?.edgeId === this.frameStats?.edgeHighlight?.edgeId &&
@@ -292,7 +313,14 @@ export class PerfMonitor {
       ? [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1]!
       : null;
     this.lastDisplayAt = at;
-    this.reading = { activity, maxInstances: this.maxInstances, frame: this.frameStats, fps, p95 };
+    this.reading = {
+      activity,
+      maxInstances: this.maxInstances,
+      frame: this.frameStats,
+      mapWarning,
+      fps,
+      p95,
+    };
     for (const fn of this.subscribers) {
       fn();
     }

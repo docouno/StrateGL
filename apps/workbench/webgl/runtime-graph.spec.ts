@@ -1592,8 +1592,10 @@ test('handles reentrant setScene(snapshot) inside pyramid abort during setGraph 
     const engine = lab.mount({
       scene: {
         limits,
+        cache: limits,
         source: {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(_ref, signal) {
             signal.addEventListener('abort', () => {
               engine.setScene(replacement);
@@ -1806,12 +1808,14 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       scene: {
         source: {
           root: pyramidRoot,
+          locate: () => Promise.resolve(null),
           loadPart() {
             loadStarted = true;
             return new Promise<ArrayBuffer>(() => {});
           },
         },
         limits: pyramidLimits,
+        cache: pyramidLimits,
       },
       lod: { maxInstances: 4096 },
       onStateChange(state) {

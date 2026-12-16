@@ -1177,46 +1177,91 @@ it('validates AbortSignalLike and reads signal/worldPack once in createWorkerTra
   expect(completed).toBe(false);
 });
 
-it.each([false, true])(
-  'cleans up when the host throws after registration (reentrant cancellation: %s)',
-  (cancel) => {
+it.each([
+  { failure: 'add', cancel: 'none' },
+  { failure: 'add', cancel: 'before' },
+  { failure: 'add', cancel: 'after' },
+  { failure: 'read', cancel: 'none' },
+])(
+  'cleans up when the host throws during registration ($failure, cancellation: $cancel)',
+  ({ failure, cancel }) => {
     const lifetime = new AbortController();
     const listeners = new Set<() => void>();
     const abort = vi.fn();
+    const observed: number[] = [];
     const signal = {
-      aborted: false,
-      addEventListener(_type: 'abort', listener: () => void) {
-        if (cancel) {
+      get aborted() {
+        if (failure === 'read' && listeners.size) {
+          throw new Error('Registration failed');
+        }
+        return false;
+      },
+      addEventListener: vi.fn((_type: 'abort', listener: () => void) => {
+        if (cancel === 'before') {
           lifetime.abort();
         }
         listeners.add(listener);
-        throw new Error('Registration failed');
-      },
+        if (cancel === 'after') {
+          lifetime.abort();
+          observed.push(listeners.size);
+        }
+        if (failure === 'add') {
+          throw new Error('Registration failed');
+        }
+      }),
       removeEventListener: vi.fn((_type: 'abort', listener: () => void) => {
         listeners.delete(listener);
       }),
     };
     expect(() => listenForAbort(signal, abort, lifetime.signal)).toThrow('Registration failed');
-    expect(signal.removeEventListener).toHaveBeenCalledOnce();
-    expect(signal.removeEventListener).toHaveBeenCalledWith('abort', abort);
+    expect(abort).not.toHaveBeenCalled();
+    expect(observed).toEqual(cancel === 'after' ? [0] : []);
+    expect(signal.removeEventListener).toHaveBeenCalledTimes(cancel === 'none' ? 1 : 2);
+    expect(signal.removeEventListener).toHaveBeenCalledWith(
+      'abort',
+      signal.addEventListener.mock.calls[0]![1],
+    );
     expect(listeners.size).toBe(0);
     expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
   },
 );
+
+it.each([1, 2])('stops when the host ends the lifetime on signal read %i', (at) => {
+  const lifetime = new AbortController();
+  let reads = 0;
+  const signal = {
+    get aborted() {
+      if (++reads === at) {
+        lifetime.abort();
+      }
+      return false;
+    },
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
+  const abort = vi.fn();
+  expect(listenForAbort(signal, abort, lifetime.signal)).toBeUndefined();
+  expect(signal.addEventListener).toHaveBeenCalledTimes(at - 1);
+  expect(signal.removeEventListener).toHaveBeenCalledTimes(at - 1);
+  expect(abort).not.toHaveBeenCalled();
+});
 
 it('catches a silent abort just before the adapter registers its listener', () => {
   const lifetime = new AbortController();
   const abort = vi.fn();
   const adapter = {
     aborted: false,
-    addEventListener() {
-      this.aborted = true;
-    },
+    addEventListener: vi.fn<(type: 'abort', listener: () => void) => void>(() => {
+      adapter.aborted = true;
+    }),
     removeEventListener: vi.fn(),
   };
   expect(listenForAbort(adapter, abort, lifetime.signal)).toBeUndefined();
   expect(abort).toHaveBeenCalledOnce();
-  expect(adapter.removeEventListener).toHaveBeenCalledWith('abort', abort);
+  expect(adapter.removeEventListener).toHaveBeenCalledWith(
+    'abort',
+    adapter.addEventListener.mock.calls[0]![1],
+  );
   expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
 });
 
@@ -1243,6 +1288,8 @@ it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, 
   expect(() => bound!.release()).not.toThrow();
   expect(() => lifetime1.abort()).not.toThrow();
   expect(removals).toBe(1);
+  // The host can still invoke its saved listener after a failed removal.
+  onAbort!();
   expect(abortCalls).toBe(0);
 
   // Synchronous abort during dependent.addEventListener cleans up without returning a stale binding.
@@ -1260,7 +1307,8 @@ it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, 
   const syncBound = listenForAbort(syncSignal, () => lifetime2.abort(), lifetime2.signal);
   expect(syncBound).toBeUndefined();
   expect(lifetime2.signal.aborted).toBe(true);
-  expect(syncRemovals).toBe(1);
+  // The host can attach the listener on either side of the nested cancellation.
+  expect(syncRemovals).toBe(2);
 });
 
 it('rejects container ports above MAX_VOLUME_EXTENT consistently before overview on worker and main paths', async () => {

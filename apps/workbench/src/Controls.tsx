@@ -1,8 +1,7 @@
-import { useId, useState, useSyncExternalStore, type Ref } from 'react';
-import type { EdgeEnd } from 'strategl';
+import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import type { EdgeEnd, GraphState, RenderBackendState } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { WorkbenchSession } from './session.js';
-import type { GraphState, RenderBackendState } from 'strategl';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
@@ -72,6 +71,7 @@ export function Controls({
   backend,
   available = true,
   mapLoading = false,
+  mapActions,
   isGraph,
   graph,
   onRevoke,
@@ -85,6 +85,7 @@ export function Controls({
   backend: RenderBackendState;
   available?: boolean;
   mapLoading?: boolean;
+  mapActions?: ReactNode;
   isGraph?: boolean;
   graph: GraphState | null;
   onRevoke: () => void;
@@ -138,6 +139,7 @@ export function Controls({
           <dt>World pack</dt>
           <dd>Prisms</dd>
         </dl>
+        {mapActions}
         {(graph || isGraph) && (
           <div className="choices graph-actions">
             <button disabled={failed || graph?.stage === 'revoked'} onClick={onRevoke}>

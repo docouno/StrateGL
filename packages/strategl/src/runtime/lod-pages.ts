@@ -13,16 +13,30 @@ import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
-import type { ViewportCamera } from '../viewport/camera.js';
+import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
-import { createDetailTransition, type Cut } from './detail-transition.js';
+import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
+import type { PyramidCache } from './pyramid-cache.js';
 import { createRegionView, type RegionView } from './region-view.js';
-import { createSelector, type Selection } from './selector.js';
+import {
+  createSelector,
+  remapSelection,
+  type ProbeConditions,
+  type RuntimeSummaryTree,
+  type Selection,
+} from './selector.js';
 import { EMPTY_BLOCKS, type LazyTilePrice, type SummaryPages } from './summary-pages.js';
-import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
+import {
+  intersects,
+  pyramidMargin,
+  reserveMargin,
+  visibleGround as intersectsGround,
+  visiblePyramidVolume,
+  visibleRank,
+} from './visibility.js';
 
 export interface GroundPage extends GroundContour {
   readonly id: string;
@@ -72,12 +86,18 @@ export interface LazyGraphPages {
   readonly ensureDetailPage: DetailPageAction<void>;
 }
 
+export interface DeferredPages {
+  price(id: string, palette: RenderFrame['palette']): number | undefined;
+  ensure(ids: readonly string[], ready: () => boolean): void;
+}
+
 export interface LodPages {
   readonly budget: number;
   readonly summary: SummaryPages;
   readonly ground: readonly (readonly GroundPage[] | undefined)[];
   readonly detail: readonly (readonly DetailPage[] | undefined)[];
   readonly lazy?: LazyGraphPages;
+  readonly deferred?: DeferredPages;
 }
 
 export interface LodPageBuilder {
@@ -222,6 +242,43 @@ function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
   };
 }
 
+// The same view determines which probes may be repeated and which
+// refusal still explains a missing roof after its packet was evicted.
+interface ProbeView extends CameraView {
+  readonly budget: number;
+  readonly surfaceMargin: number;
+  readonly stroke: number;
+  readonly outline: boolean;
+  readonly focusRevision: number;
+  readonly focusOrigin: string | null;
+  readonly reveal: string | null;
+  readonly selectionRevision: number;
+  readonly revision: number;
+  readonly cost: number;
+  readonly refused: boolean;
+  readonly requiredInstances: number | null;
+}
+
+export interface LodHistory {
+  readonly model: RuntimeSummaryTree;
+  readonly selection: Selection;
+  readonly transition: DetailHistory | undefined;
+  readonly probe: ProbeView | undefined;
+}
+
+function resumeHistory(
+  history: LodHistory,
+  index: TargetIndex,
+  transition: ReturnType<typeof createDetailTransition>,
+) {
+  check(index.storage === 'pyramid', 'Expected pyramid history');
+  const { selection, remap } = remapSelection(history.selection, history.model, index.snapshot);
+  if (history.transition) {
+    transition.restore(history.transition, selection, remap);
+  }
+  return selection;
+}
+
 /** All stages refer to the same resident pages. Price a proposed step locally,
  * then submit just the final active parts in stable depth-tie order. */
 export function createLodFrame(
@@ -231,18 +288,27 @@ export function createLodFrame(
   frame: RenderFrame,
   camera: ViewportCamera,
   highlights: RuntimeHighlights,
-  interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
+  interaction: Pick<
+    InteractionPresentation,
+    'intent' | 'focusOrigin' | 'selected' | 'selectionRevision' | 'reveal' | 'focusAncestors'
+  >,
   fromOverview = false,
   isCurrent: () => boolean = () => true,
+  history?: LodHistory,
+  awaitingCoverage?: PyramidCache['awaitingCoverage'],
 ) {
-  const { summary, ground, detail, budget, lazy } = pages;
-  const { model } = summary.overview;
+  const { summary, ground, detail, budget, lazy, deferred } = pages;
+  const model: RuntimeSummaryTree = summary.overview.model;
   const { regions } = model;
   const selector = createSelector(index, model);
   const views = createRegionView(index, summary.overview);
   const blocks: string[] = [];
   const transition = createDetailTransition(index, model);
-  if (fromOverview) {
+  let committed = history && resumeHistory(history, index, transition);
+  let probe = history?.probe;
+  let demandKey = probe?.revision ?? 0;
+  let surfaceMargin = 0;
+  if (!history && fromOverview) {
     // Rebind the successful summary by its identity in the new model.
     // Neither target slots nor part ordinals survive the handoff.
     const level = new Uint8Array(regions.length);
@@ -271,18 +337,52 @@ export function createLodFrame(
 
   // Only one path can change the focused outline. Advance the cursor with
   // accepted replacements, including when a promoted entity changes parent.
-  const next = new Int32Array(regions.length);
+  const path: number[] = [];
+  const fallback: number[] = [];
+  let deepest = 0;
   let origin: string | null = null;
   let rank = -1;
   let cursor = -1;
   let pending = -1;
   let focused = false;
+  let reveal: string | null = null;
+  let revealRegion = -1;
+  let revealObject = false;
+  let focusId: string | null = null;
+  let focusedReveal = false;
   function resetFocus() {
     cursor = pending = model.root;
-    const id = interaction.focusOrigin;
+    let id = interaction.focusOrigin;
+    if (index.storage === 'pyramid') {
+      if (id !== null && !index.slots.has(id)) {
+        id = null;
+        for (const ancestor of interaction.focusAncestors) {
+          if (index.slots.has(ancestor)) {
+            id = ancestor;
+            break;
+          }
+        }
+      }
+      reveal = interaction.reveal;
+      const slot = reveal === null ? undefined : index.slots.get(reveal);
+      revealRegion = -1;
+      if (slot !== undefined) {
+        const row = slot - index.containerCount;
+        revealObject = row >= 0;
+        if (!revealObject) {
+          revealRegion = model.regionByFragment[index.primaryFragments[slot]!]!;
+        } else if (
+          index.snapshot.addresses[row]!.source === 'object' &&
+          visibleRank(index, camera, row)
+        ) {
+          revealRegion = model.regionByRank[row]!;
+        }
+      }
+    }
     if (id !== origin) {
       origin = id;
       rank = -1;
+      path.length = 0;
       const slot = id === null ? undefined : index.slots.get(id);
       if (slot !== undefined) {
         const row = slot - index.containerCount;
@@ -291,14 +391,14 @@ export function createLodFrame(
           rank < 0
             ? model.regionByFragment[index.primaryFragments[slot]!]!
             : model.regionByRank[row]!;
-        next[part] = -1;
         while (part !== model.root) {
-          const parent = regions[part]!.parent;
-          next[parent] = part;
-          part = parent;
+          path.push(part);
+          part = regions[part]!.parent;
         }
+        path.push(model.root);
       }
     }
+    deepest = path.length;
     focused = id !== null && index.slots.has(id) && rank >= 0 && visibleRank(index, camera, rank);
   }
 
@@ -325,6 +425,9 @@ export function createLodFrame(
   function hasField(part: number): boolean {
     return lazy ? regions[part]!.kind === 'primary' : fields[part] !== undefined;
   }
+  function pageCost(id: string): number {
+    return deferred?.price(id, frame.palette) ?? renderer.instanceCount(id, frame);
+  }
   function field(part: number, needPages = false): FieldState {
     const child = part !== model.root ? lazy : undefined;
     const surfaces = ground[part] ?? EMPTY_GROUND;
@@ -344,7 +447,7 @@ export function createLodFrame(
           continue;
         }
         const built = child ? child.getGroundTile(part, idx) : surfaces[idx]!;
-        const cost = built ? renderer.instanceCount(built.id, frame) : entry!.count;
+        const cost = built ? pageCost(built.id) : entry!.count;
         const perimeter = built
           ? (built.perimeter?.length ?? 0) / SEGMENT_STRIDE
           : entry!.perimeter;
@@ -395,8 +498,8 @@ export function createLodFrame(
     }
     return highlights.objectCost(id, level === FULL ? 'full' : 'coarse', camera.mode, index);
   }
-  const accepted = { cost: 0, reserve: 0, fallback: 0 };
-  const proposal = { cost: 0, reserve: 0, fallback: 0 };
+  const accepted = { cost: 0, reserve: 0 };
+  const proposal = { cost: 0, reserve: 0 };
   function focusOutline(id: string, state: number, margin: number): number {
     return interaction.selected.has(id) ? 0 : outline(id, state, margin);
   }
@@ -410,40 +513,94 @@ export function createLodFrame(
     );
   }
 
-  function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
+  function presentsReveal(state: number | undefined): boolean {
+    return revealObject ? state === COARSE : !!state;
+  }
+
+  function focusedId(part: number, state: number): string {
+    return focused && presentsObject(part, state) ? origin! : regions[part]!.id;
+  }
+
+  function representative(level: Uint8Array, part: number): string | null {
+    if (presentsReveal(level[revealRegion])) {
+      return reveal;
+    }
+    if (!path.length || !level[part]) {
+      return null;
+    }
+    return focusedId(part, level[part]);
+  }
+
+  function focusPart(cut: Cut) {
+    if (presentsReveal(cut.level[revealRegion])) {
+      return revealRegion;
+    }
+    let at = path.length - 1;
+    while (at > 0 && cut.level[path[at - 1]!]) {
+      at--;
+    }
+    return path[at] ?? model.root;
+  }
+
+  function focusCost(
+    levelOf: (i: number) => number,
+    changed: number,
+    inBand: (i: number) => boolean,
+  ) {
     pending = cursor;
-    proposal.fallback = accepted.fallback;
-    if (origin === null || !index.slots.has(origin)) {
+    const revealed = revealRegion >= 0 ? levelOf(revealRegion) : 0;
+    if (presentsReveal(revealed)) {
+      proposal.cost = focusOutline(reveal!, revealed, 0);
+      proposal.reserve = focusOutline(reveal!, revealed, band) - proposal.cost;
+    } else if (origin === null || !index.slots.has(origin)) {
       proposal.cost = proposal.reserve = 0;
     } else if (changed !== cursor) {
       proposal.cost = accepted.cost;
       proposal.reserve = accepted.reserve;
     } else {
-      const child = next[cursor]!;
-      if (child >= 0 && level[child]) {
-        pending = child;
+      // The path runs from the target to the root. Cache each physical
+      // fallback once, even if a series of probes cannot afford it.
+      while (deepest > 0 && levelOf(path[deepest - 1]!)) {
+        const part = path[--deepest]!;
+        const owner = regions[part]!;
+        const prior = part === model.root ? 0 : fallback[deepest + 1]!;
+        if (owner.kind === 'primary' || part === model.root) {
+          const perimeter = focusOutline(owner.id, SUMMARY, band);
+          fallback[deepest] = intersects(camera, owner.bounds, -band)
+            ? perimeter
+            : Math.max(prior, perimeter);
+        } else {
+          fallback[deepest] = prior;
+        }
       }
-      const state = level[pending]!;
-      const exact = focused && presentsObject(pending, state);
-      const id = exact ? origin : regions[pending]!.id;
+      // A sibling probe can expose a shorter prefix than the previous one.
+      let at = deepest;
+      if (!levelOf(path[at]!)) {
+        let end = path.length - 1;
+        while (at < end) {
+          const mid = (at + end) >>> 1;
+          if (levelOf(path[mid]!)) {
+            end = mid;
+          } else {
+            at = mid + 1;
+          }
+        }
+      }
+      pending = path[at]!;
+      const child = path[at - 1] ?? -1;
+      const state = levelOf(pending);
+      const id = focusedId(pending, state);
+      const exact = rank >= 0 && id === origin;
       proposal.cost = focusOutline(id, state, 0);
       // At the edge the target can leave or return. Carry the largest
       // fallback on the active path up to the nearest primary that cannot
       // leave during this pan. Technical parts keep their logical owner.
-      const owner = regions[pending]!;
-      if (pending === model.root || (pending !== cursor && owner.kind === 'primary')) {
-        const perimeter = focusOutline(owner.id, state, band);
-        proposal.fallback =
-          pending === model.root || intersects(camera, owner.bounds, -band)
-            ? perimeter
-            : Math.max(accepted.fallback, perimeter);
-      }
       let wide =
         exact && visibleRank(index, camera, rank, -band)
           ? proposal.cost
-          : Math.max(proposal.cost, proposal.fallback);
+          : Math.max(proposal.cost, fallback[at]!);
       // A child and then its peak can enter under an already open parent.
-      const incoming = pending === cursor && state === OPEN && child >= 0 && inBand(child);
+      const incoming = state === OPEN && child >= 0 && inBand(child);
       if (incoming) {
         wide = Math.max(wide, focusOutline(regions[child]!.id, SUMMARY, band));
       }
@@ -499,7 +656,7 @@ export function createLodFrame(
       out.push(id);
       return 0;
     }
-    return renderer.instanceCount(id, frame);
+    return pageCost(id);
   }
   function visit(
     part: number,
@@ -536,7 +693,7 @@ export function createLodFrame(
         } else if (lazy) {
           count += 1;
         } else {
-          count += renderer.instanceCount(summary.peakPage(part, camera.mode), frame);
+          count += pageCost(summary.peakPage(part, camera.mode));
         }
       }
       if (lazy && !out) {
@@ -622,7 +779,6 @@ export function createLodFrame(
       cursor = pending;
       accepted.cost = proposal.cost;
       accepted.reserve = proposal.reserve;
-      accepted.fallback = proposal.fallback;
     },
   };
   function total(ids: readonly string[], start = 0): number {
@@ -665,6 +821,85 @@ export function createLodFrame(
   let rowsB = 0;
   let remaining = 0;
   let edgeStatus: EdgeHighlight['status'] | undefined;
+  const used: number[] = [];
+
+  function sameView(view: ProbeView): boolean {
+    return (
+      view.mode === camera.mode &&
+      view.centerU === camera.centerU &&
+      view.centerV === camera.centerV &&
+      view.zoom === camera.zoom &&
+      view.widthCss === camera.widthCss &&
+      view.heightCss === camera.heightCss &&
+      view.budget === budget &&
+      view.surfaceMargin === surfaceMargin &&
+      view.stroke === stroke &&
+      view.outline === (frame.palette?.outline[3] !== 0) &&
+      view.focusRevision === interaction.intent.revision &&
+      view.focusOrigin === interaction.focusOrigin &&
+      view.reveal === interaction.reveal &&
+      view.selectionRevision === interaction.selectionRevision
+    );
+  }
+
+  // This storage belongs to the new projection. A staged replacement must
+  // never edit the previous frame's view before it has drawn successfully.
+  const snapshot = {
+    mode: camera.mode,
+    centerU: 0,
+    centerV: 0,
+    zoom: 0,
+    widthCss: 0,
+    heightCss: 0,
+    budget,
+    surfaceMargin: 0,
+    stroke: 0,
+    outline: false,
+    focusRevision: 0,
+    focusOrigin: null as string | null,
+    reveal: null as string | null,
+    selectionRevision: 0,
+    revision: 0,
+    cost: 0,
+    refused: false,
+    requiredInstances: null as number | null,
+  };
+  function commitView(): void {
+    snapshot.mode = camera.mode;
+    snapshot.centerU = camera.centerU;
+    snapshot.centerV = camera.centerV;
+    snapshot.zoom = camera.zoom;
+    snapshot.widthCss = camera.widthCss;
+    snapshot.heightCss = camera.heightCss;
+    snapshot.surfaceMargin = surfaceMargin;
+    snapshot.stroke = stroke;
+    snapshot.outline = frame.palette?.outline[3] !== 0;
+    snapshot.focusRevision = interaction.intent.revision;
+    snapshot.focusOrigin = interaction.focusOrigin;
+    snapshot.reveal = interaction.reveal;
+    snapshot.selectionRevision = interaction.selectionRevision;
+    snapshot.revision = demandKey;
+    snapshot.cost = choice.cost;
+    snapshot.refused = selector.roofRefused;
+    snapshot.requiredInstances = choice.requiredInstances;
+    probe = snapshot;
+  }
+
+  // An open part supplies all child summaries. A closed summary needs
+  // only its parent's packet, except at the root. Keep both sides and
+  // the admitted destination until the last frame of a reversal.
+  function retain(cut: Cut, first?: Cut, second?: Cut) {
+    for (const i of cut.active) {
+      const threshold = i === model.root ? 0 : SUMMARY;
+      if (
+        cut.level[i]! > threshold &&
+        !(first && first.level[i]! > threshold) &&
+        !(second && second.level[i]! > threshold)
+      ) {
+        used.push(regions[i]!.partId!);
+      }
+    }
+  }
 
   // A retained cut can now be too expensive, even at the same camera.
   // Reserve its projected focus as if it were about to take control.
@@ -676,14 +911,10 @@ export function createLodFrame(
     for (const i of cut.active) {
       count += prices.cost(i, cut.level[i]!, false);
     }
-    if (origin !== null && index.slots.has(origin)) {
-      let i = model.root;
-      while (next[i]! >= 0 && cut.level[next[i]!]) {
-        i = next[i]!;
-      }
-      const state = cut.level[i]!;
-      const id = focused && presentsObject(i, state) ? origin : regions[i]!.id;
-      count += focusOutline(id, state, 0);
+    const part = focusPart(cut);
+    const id = representative(cut.level, part);
+    if (id !== null) {
+      count += focusOutline(id, cut.level[part]!, 0);
     }
     return count;
   }
@@ -709,6 +940,7 @@ export function createLodFrame(
     for (const id of blocks) {
       out.push(id);
     }
+    deferred?.ensure(out, ready);
   }
 
   function prepend(out: string[], grid: string[]) {
@@ -720,6 +952,30 @@ export function createLodFrame(
   }
 
   return {
+    get history(): LodHistory | undefined {
+      return committed && { model, selection: committed, transition: transition.history, probe };
+    },
+    get coverage(): ProbeConditions {
+      return selector.coverage;
+    },
+    get demandKey(): number {
+      return demandKey;
+    },
+    get used(): readonly number[] {
+      return used;
+    },
+    get demand(): readonly number[] {
+      return selector.demand;
+    },
+    get focusId(): string | null {
+      return focusId;
+    },
+    get focusedReveal(): boolean {
+      return focusedReveal;
+    },
+    get revealDeferred(): boolean {
+      return choice.requiredInstances !== null || selector.focusDeferred;
+    },
     get selection(): Selection {
       return choice;
     },
@@ -742,6 +998,10 @@ export function createLodFrame(
       return transition.running;
     },
     commit(): void {
+      committed = choice;
+      if (index.storage === 'pyramid') {
+        commitView();
+      }
       transition.commit(choice, step);
     },
     prepare(
@@ -755,15 +1015,31 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
+      surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
+      const prior = probe && sameView(probe) ? probe : undefined;
       choice = selector.select(
         camera,
         budget,
         interaction.intent,
         prices,
-        previous,
-        index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0,
+        previous ?? committed,
+        surfaceMargin,
+        prior?.refused ? prior : undefined,
       );
+      // The first visible roof changes which paths may be explored.
+      // Later price changes only affect probes that exceeded the budget.
+      demandKey = (probe?.revision ?? 0) + Number(!prior || (!prior.cost && choice.cost > 0));
       step = transition.prepare(camera, choice, now, reduced);
+      if (
+        step &&
+        index.storage === 'pyramid' &&
+        camera.mode === 'isometric' &&
+        !intersectsGround(camera, regions[model.root]!.bounds, surfaceMargin) &&
+        (!visiblePyramidVolume(camera, index.snapshot, step.a, surfaceMargin) ||
+          !visiblePyramidVolume(camera, index.snapshot, step.b, surfaceMargin))
+      ) {
+        step = undefined;
+      }
       if (step) {
         const costA = mandatory(step.a);
         const costB = mandatory(step.b);
@@ -776,6 +1052,20 @@ export function createLodFrame(
         }
       }
       const activeCut = step ? (step.active === 'a' ? step.a : step.b) : choice;
+      if (index.storage === 'pyramid') {
+        focusId = representative(activeCut.level, focusPart(activeCut));
+        focusedReveal = presentsReveal(activeCut.level[revealRegion]);
+        used.length = 0;
+        retain(choice);
+        if (step) {
+          if (step.a !== choice) {
+            retain(step.a, choice);
+          }
+          if (step.b !== choice) {
+            retain(step.b, choice, step.a);
+          }
+        }
+      }
       if (lazy) {
         for (let i = 0; i < activeCut.active.length; i++) {
           const part = activeCut.active[i]!;
@@ -791,7 +1081,12 @@ export function createLodFrame(
         return views.prepare(camera, a ? step.a : step.b, shown);
       }
       activeCost = choice.cost;
-      return views.prepare(camera, choice, shown);
+      // Both an unanswered probe and a refused roof suspend background clicks.
+      const uncovered =
+        !choice.active.length &&
+        (selector.roofRefused ||
+          (awaitingCoverage?.(selector.demand, demandKey) ?? selector.demand.length > 0));
+      return views.prepare(camera, choice, shown, uncovered);
     },
     append(
       view: RegionView,

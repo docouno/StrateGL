@@ -11,7 +11,7 @@ export const sceneLabels = {
   'shared-corridors': 'Shared corridors',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
-  precomputed: 'Precomputed map · Overview only',
+  precomputed: 'Precomputed map · Load regions',
   'spatial-summaries': 'Spatial summaries',
   'lod-regions': 'LOD · Neighboring regions',
   'lod-uneven': 'LOD · Uneven branches',

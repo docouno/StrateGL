@@ -44,7 +44,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
   const elements = useRef(new Map<string, HTMLSpanElement>());
   const catalog = engine.specimens;
   const targets = scene && specimenTargets(scene);
-  const absent = scene ? 'No matching instance in this scene' : 'Overview only';
+  const absent = scene ? 'No matching instance in this scene' : 'Use Map ID in Controls';
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 

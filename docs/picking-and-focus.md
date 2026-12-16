@@ -45,7 +45,22 @@ Call `pick({ part, camera, world, xCss, yCss })` with an [opened part](precomput
 
 Narrow hits, targets and highlights by `storage`. A pyramid result has `storage: 'pyramid'`, `version` and `partId`. For a node or landmark, `address` holds the same identity plus `source` (`'object' | 'peak'`) and a local `row`. Read `part.objects[row]` when `source` is `'object'` on a terminal or `part.children[row].summary.peak` when `source` is `'peak'` on a composite. Check the version and part before dereferencing. A peak retains its original `containerId` and `fragmentId`. Only snapshot addresses use chunks and only snapshot hits can have `fragmentIndex`.
 
-Mounted maps expose the current view through `engine.interaction`. For an undelivered ID, `getTarget` returns null, `select` rejects the ID and `flyToEntity` returns false. Initialize selection and hover empty. You may call `engine.interaction.subscribe()` immediately while `pyramid.state === 'loading'`; queued listeners attach on the first ready frame and are dropped if that loading attempt fails or is revoked. Capture the interaction object at event time for deferred controlled updates. Clear host-owned values before switching publications. A stale interaction object rejects writes and subscriptions even when IDs coincide. Obtain the current object and subscribe again after replacement.
+For a mounted map, the active view's pick identifies the part carrying the row. A root peak points to the matching child peak or to the exact row of a terminal root. A block or ground hit identifies the nearest presented primary and the part carrying that primary. Background belongs to the root. The same object can move from a peak to an exact row without changing its ID. Recheck `getTarget(id)` before using its address.
+
+| Operation | Available targets on a ready map |
+| --- | --- |
+| `engine.interaction.getTarget(id)` | Resident IDs. Returns the active representation first, otherwise the exact row or the peak nearest the root. Returns `null` after the last representation is evicted. |
+| `select(id)`, `engine.flyToEntity(id)` | Resident IDs. Selection rejects an unknown ID. The camera call returns `false`. |
+| `setFocus(id)`, `setHover(id)`, keyboard traversal | Targets presented in the active frame. Reaching the end of the visible set stops traversal. |
+| [`engine.pyramid.reveal(id)`](precomputed-maps.md#return-to-an-id) | Any authorized ID. The engine can fetch missing parts before moving the camera and focus. |
+
+An accepted selection protects its known path, including the terminal once available. Selecting a primary leaves its descendants eligible for eviction. A hidden focus can return after eviction because the engine remembers the ID and its ancestor chain. Automatic recovery follows the nearest presented ancestor and restores the target when it reappears. It never requests data or moves the camera. Starting a new `reveal` cancels this recovery.
+
+### Controlled map interaction
+
+Initialize selection and hover empty. During loading, `engine.interaction.subscribe(listener)` queues the listener until the first successful frame. Failure or revocation drops these listeners. For a ready map, `engine.interaction.installation === engine.pyramid`. Capture the `installation` token with each controlled selection or hover proposal, as in the [graph example](#controlled-graph-interaction). Pass that exact token to `sync({ installation, selection })` or `sync({ installation, hover })`. Confirm only IDs still available for the requested operation. A pending proposal grants no protection against eviction.
+
+A missing or stale token fails even when the new map contains identical IDs. Clear host-owned values before switching publications. A stale interaction handle rejects writes and subscriptions. Obtain the current handle and subscribe again after replacement.
 
 ## Mounted summaries
 
@@ -94,7 +109,7 @@ export function replaceGraph(next: GraphSource) {
 
 The backend's `failed` and `disposed` states end interaction. A `failed` or `cancelled` event from `onGraphState` can leave an authorized overview interactive, so keep its token.
 
-The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit scenes reject graph tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked.
+The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit snapshots reject installation tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked.
 
 `revokeGraph()` synchronously clears the engine's graph, highlights, held and pending gestures, hover, selection, focus and pending focus return. Both live regions and hidden tree entries lose their labels even when the surface lacks DOM focus. Cancelling unfinished work can preserve a previously displayed authorized overview.
 

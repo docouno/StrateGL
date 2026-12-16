@@ -99,9 +99,25 @@ function pair(size: number): Pair {
 
 interface DetailTransition {
   readonly running: boolean;
+  readonly history: DetailHistory | undefined;
+  restore(history: DetailHistory, goal: Cut, remap: (i: number) => number): void;
   prepare(camera: CameraView, goal: Cut, now: number, reduced: boolean): Pair | undefined;
   commit(goal: Cut, step: Pair | undefined): void;
   reset(): void;
+}
+
+export interface DetailHistory {
+  readonly shown: Pair | undefined;
+}
+
+function copyCut(from: Cut, into: CutBuffer, remap: (i: number) => number) {
+  for (const old of from.active) {
+    const i = remap(old);
+    if (i >= 0) {
+      into.active.push(i);
+      into.level[i] = from.level[old]!;
+    }
+  }
 }
 
 /** Only the last submitted pair advances time. The selector owns the goal
@@ -162,6 +178,23 @@ export function createDetailTransition(index: TargetIndex, model: SummaryTree): 
 
   return {
     prepare,
+    get history() {
+      return settled ? { shown } : undefined;
+    },
+    restore({ shown: old }, goal, remap) {
+      settled = goal;
+      if (old) {
+        buffers = [pair(model.regions.length), pair(model.regions.length)];
+        shown = buffers[0];
+        copyCut(old.a, shown.left, remap);
+        copyCut(old.b, shown.right, remap);
+        shown.at = old.at;
+        shown.elapsed = old.elapsed;
+        shown.forward = old.forward;
+        shown.weightB = old.weightB;
+        shown.active = old.active;
+      }
+    },
     get running() {
       // A committed pair at weight zero has started but still draws one view.
       return shown !== undefined;

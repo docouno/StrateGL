@@ -59,6 +59,7 @@ main {
   letter-spacing: 0.01em;
 }
 button,
+input,
 select {
   font: inherit;
   color: inherit;
@@ -71,6 +72,7 @@ button:disabled {
   opacity: 0.5;
 }
 button:focus-visible,
+input:focus-visible,
 select:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
@@ -164,6 +166,7 @@ a:focus-visible {
   color: var(--text);
   accent-color: var(--accent);
 }
+.map-jump input,
 .controls select {
   width: 100%;
   padding: 9px;
@@ -201,6 +204,17 @@ a:focus-visible {
 .choices button {
   flex: 1;
   padding-inline: 5px;
+}
+.map-jump {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+  margin-top: 14px;
+}
+.map-jump label,
+.map-jump [role='status'] {
+  grid-column: 1 / -1;
+  color: var(--muted);
 }
 .graph-actions {
   margin-top: 12px;

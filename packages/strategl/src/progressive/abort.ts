@@ -18,6 +18,26 @@ export function stopWork(controller: AbortController): void {
   controller.abort('Graph work ended');
 }
 
+function dependentSignal(source: AbortSignalLike): AbortSignalLike {
+  // The native brand check accepts signals from other realms. A structural
+  // adapter can inherit AbortSignal.prototype without being a native signal.
+  try {
+    return AbortSignal.any([source as AbortSignal]);
+  } catch {
+    return source;
+  }
+}
+
+interface AbortSlot {
+  notify: (() => void) | undefined;
+}
+
+// A host can keep the listener after removal. Keep its closure separate
+// from the registration, which owns both signals until release.
+function abortListener(slot: AbortSlot): () => void {
+  return () => slot.notify?.();
+}
+
 /** Observe external cancellation via a private dependent AbortSignal when possible. */
 export function listenForAbort(
   source: AbortSignalLike | undefined,
@@ -27,43 +47,55 @@ export function listenForAbort(
   if (source === undefined || lifetime.aborted) {
     return;
   }
-  const dependent: AbortSignalLike =
-    typeof AbortSignal !== 'undefined' && source instanceof AbortSignal
-      ? AbortSignal.any([source])
-      : source;
+  const dependent = dependentSignal(source);
+  const aborted = dependent.aborted;
   if (lifetime.aborted) {
     return;
   }
-  if (dependent.aborted) {
+  if (aborted) {
     abort();
     return;
   }
-  let released = false;
+  const slot: AbortSlot = { notify: abort };
+  const listener = abortListener(slot);
   function release(): void {
-    if (released) {
+    if (!slot.notify) {
       return;
     }
-    released = true;
+    slot.notify = undefined;
     lifetime.removeEventListener('abort', release);
+    detach();
+  }
+  function detach(): void {
     try {
-      dependent.removeEventListener('abort', abort);
+      dependent.removeEventListener('abort', listener);
     } catch {
       // A broken host signal must not block teardown or release of owned resources.
     }
   }
+  // The host can end the lifetime inside addEventListener, before or
+  // after attaching the listener. Detach immediately and cover a late
+  // attachment once the call returns, even if it throws.
+  lifetime.addEventListener('abort', release, { once: true });
+  let cancelled: boolean;
   try {
-    // A custom signal can end the lifetime before it finishes registering the listener.
-    dependent.addEventListener('abort', abort, { once: true });
-    lifetime.addEventListener('abort', release, { once: true });
+    try {
+      dependent.addEventListener('abort', listener, { once: true });
+    } finally {
+      if (!slot.notify) {
+        detach();
+      }
+    }
+    cancelled = !!slot.notify && dependent.aborted;
   } catch (error) {
+    // Registration owns both listeners until the last host read succeeds.
     release();
     throw error;
   }
-  if (lifetime.aborted) {
-    release();
+  if (!slot.notify) {
     return;
   }
-  if (dependent.aborted) {
+  if (cancelled) {
     release();
     abort();
     return;

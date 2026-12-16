@@ -6,7 +6,7 @@ Use `lod.maxInstances` to let neighboring regions of a grid scene show different
 import { mount } from 'strategl';
 import { layoutGraph, packScene } from 'strategl/layout';
 
-const { scene } = layoutGraph({
+const layout = layoutGraph({
   containers: [
     { id: 'root', parentId: null },
     { id: 'A', parentId: 'root' },
@@ -21,7 +21,7 @@ const { scene } = layoutGraph({
   landmarks: [],
   edges: [],
 });
-const snapshot = packScene(scene);
+const snapshot = packScene(layout);
 const engine = mount(document.querySelector<HTMLElement>('#graph')!, {
   scene: snapshot,
   lod: { maxInstances: 32_000 },
@@ -35,7 +35,7 @@ engine.patchAttribute('n0', 'metric', 1);
 
 ## Scene contract
 
-Supply either a local snapshot or a [precomputed overview](precomputed-maps.md). The following installation rules apply to snapshots. Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
+The engine accepts a local snapshot, an in-memory graph or a [precomputed map](precomputed-maps.md). The following installation rules apply to snapshots. Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and static edge paths throw before replacing the current scene.
 
@@ -49,9 +49,17 @@ For progressive graphs, the engine stages the root ground (without guides) and r
 
 The engine borrows input records for the lifetime of the graph. Keep them immutable until replacement, revocation or disposal. To change attributes or layout, supply a new graph version through `setGraph`. The in-place attribute edits below apply to explicitly placed scenes.
 
+## Loading visible regions
+
+A precomputed map opens with one packet. If the root contains summaries of A and B, both can appear before either child packet arrives. A camera pose that exposes more detail can trigger reads immediately after the first interactive frame. The engine considers the full projected height and the largest possible child extent before requesting a missing part. The reserve band alone never triggers a read.
+
+Opening A replaces its summary with **all** its visible immediate summaries or, for a terminal, all its visible Coarse objects. A child summary already contains enough geometry and picking data to stand on its own. If B is slow, damaged or too expensive, it keeps its current coverage while A expands. An elevated roof alone can be visible above ground. The engine can look through intermediate summaries that miss the viewport to find a complete view of that roof.
+
+A successful frame publishes geometry, CPU picks, keyboard targets and accessible parents together. Receiving another packet preserves the current transition. When a region leaves view, another consumer such as an explicit [return to an ID](precomputed-maps.md#return-to-an-id) can keep its read active. Waiting for I/O alone leaves the frame loop idle.
+
 ## Choosing detail
 
-The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Coarse objects can then acquire Full geometry and decoration together. A single frame can contain all three levels. A proposed replacement that exceeds the limit leaves the previous representation in place.
+The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Local scenes and complete in-memory graphs can then acquire Full geometry and decoration together, so a single frame can contain all three levels. Precomputed terminals stop at Coarse with exact object IDs and positions. A proposed replacement that exceeds the limit leaves the previous representation in place.
 
 | Step | Measure in CSS pixels | Enter at | Leave below |
 | --- | --- | ---: | ---: |
@@ -77,7 +85,7 @@ Installing a scene or pack, changing projection, losing the graphics context or 
 
 ## Label ownership
 
-Only a primary region in summary shows its [container title](engine.md#map-labels). Opening it gives the space to visible child summaries and named objects in Coarse or Full parts. Promoted peaks, density blocks and technical groups get no separate names. An open parent stays untitled even when the host supplied no child names. During a reversal the active view controls both input and names, including the tie at half weight. Use direct scenes for prepared corridors and routes.
+On a local snapshot, only a primary region in summary shows its [container title](engine.md#map-labels). Opening it gives the space to visible child summaries and named objects in Coarse or Full parts. Promoted peaks, density blocks and technical groups get no separate names. An open parent stays untitled even when the host supplied no child names. During a reversal the active view controls both input and names, including the tie at half weight. Use direct scenes for prepared corridors and routes.
 
 ## Budget and recovery
 
@@ -85,9 +93,11 @@ The limit counts actual main-view instance rows, including complete intersecting
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 
-A [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection. Each chunk section costs one instance, including sections clipped by the viewport. A transition charges the active side once and draws the line after mixing. The renderer draws an admitted path above hover contours and diagnostic marks so a crossing stays visible. For example, with 31 mandatory rows and nine sections, a cap of 40 shows the line and 39 omits it entirely.
+On a routable snapshot, a [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection. Each chunk section costs one instance, including sections clipped by the viewport. A transition charges the active side once and draws the line after mixing. The renderer draws an admitted path above hover contours and diagnostic marks so a crossing stays visible. For example, with 31 mandatory rows and nine sections, a cap of 40 shows the line and 39 omits it entirely.
 
-When coverage costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. For a precomputed map, an expanded roof can remain visible above the last overview block. When only the expansion is visible, the minimum includes any reserve needed to admit it. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, reinstall the source or increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
+When coverage costs too much, the main view clears and ignores object and background clicks. The backend remains ready and the frame loop can idle. A numeric `engine.getStats().requiredInstances` gives the minimum for a fresh attempt at this pose, including mandatory highlights and any reserve needed to show the only visible surface. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. You can raise the limit with `setScene`.
+
+On a precomputed map, an expanded roof can remain in view above the last overview block. At a pitch of at least 5.1 but less than 6 CSS px, only a previously opened step can show that roof. If it exceeds the budget, `requiredInstances` can be `null` because a fresh attempt at this pitch cannot open the step at any limit. Changing focus or selection reprices the retained step. Press Escape to clear focus, then again to clear selection if needed. To try a fresh expansion, zoom in until the measure reaches 6 CSS px.
 
 ## What the overview preserves
 
@@ -102,7 +112,7 @@ Cells count each object at its footprint center. A center on an internal boundar
 - **Near.** A part with at most 256 objects fitting within 16 × 16 cells of the primary's eight-unit grid preserves individual footprints and gaps. Runs compress repeated rectangles. An instanced mesh can draw two to four unit supports at two-unit spacing. A plan cell with residual members can have a base under its peak.
 - **Far.** The grid begins at the part's corner. The square step is `max(8, ceil(max(spanU, spanV) / 16))`. The renderer bounds the occupied intersections within each cell, excluding the peak, so small gaps inside the block can merge. It cuts out the peak footprint, leaving up to four rectangles. A single intersecting object keeps its exact clipped rectangle and height. A block uses the mean height of nonpeak objects centered in its cell. If only intersections remain it averages the intersecting nonpeak objects. The CPU tests the same supports. Outer margins, empty cells and gaps between displayed physical regions stay open.
 
-An edit within the envelope updates the affected group and the chain of ancestor totals through bounded reductions. A change of peak can also affect a second group. The placement, geometry revision, detail index and overview index stay fixed. Only the source chunk's attribute revision advances.
+On a placed snapshot, an edit within the envelope updates the affected group and the chain of ancestor totals through bounded reductions. A change of peak can also affect a second group. The placement, geometry revision, detail index and overview index stay fixed. Only the source chunk's attribute revision advances.
 
 ## Grid measurements
 

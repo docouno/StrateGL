@@ -1,0 +1,146 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { precomputedScene } from './precomputed.js';
+
+function setup() {
+  const descriptor = document.createElement('script');
+  descriptor.type = 'application/json';
+  descriptor.id = 'precomputed-root';
+  descriptor.textContent = JSON.stringify({
+    base: '/maps/one',
+    root: { partId: 0, byteLength: 3 },
+    limits: { maxBytes: 32, maxRecords: 20 },
+  });
+  document.head.append(descriptor);
+  const fetch = vi.fn<typeof window.fetch>();
+  vi.stubGlobal('fetch', fetch);
+  return { fetch, source: precomputedScene().scene.source, signal: new AbortController().signal };
+}
+
+afterEach(() => {
+  document.getElementById('precomputed-root')?.remove();
+  vi.unstubAllGlobals();
+});
+
+it('requests only the addressed resource and forwards the live signal', async () => {
+  const { fetch, source, signal } = setup();
+  expect(fetch).not.toHaveBeenCalled();
+  fetch.mockResolvedValueOnce(new Response('abc'));
+  const child = { ...source.root, partId: 7 };
+  expect(new Uint8Array(await source.loadPart(child, signal))).toEqual(
+    new Uint8Array([97, 98, 99]),
+  );
+  expect(fetch).toHaveBeenLastCalledWith('/maps/one/7.bin', { signal, cache: 'no-store' });
+});
+
+it('reports a missing ID instead of parsing the preview server HTML shell', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockImplementationOnce((_, options) => {
+    const accept = new Headers(options?.headers).get('accept');
+    return Promise.resolve(
+      accept === 'application/json'
+        ? new Response(null, { status: 404 })
+        : new Response('<!doctype html>'),
+    );
+  });
+  expect(await source.locate('a/b', signal)).toBeNull();
+  expect(fetch).toHaveBeenLastCalledWith('/maps/one/location/a%2Fb.json', {
+    headers: { Accept: 'application/json' },
+    signal,
+    cache: 'no-store',
+  });
+});
+
+it.each([404, 503])('cancels unread HTTP %i bodies without masking the status', async (status) => {
+  const { fetch, source, signal } = setup();
+  const cancel = vi.fn(() => Promise.reject(new Error('Cancellation failed')));
+  fetch.mockImplementation(() =>
+    Promise.resolve(new Response(new ReadableStream({ cancel }), { status })),
+  );
+
+  const lookup = source.locate('a', signal);
+  if (status === 404) {
+    await expect(lookup).resolves.toBeNull();
+  } else {
+    await expect(lookup).rejects.toThrow('Map data unavailable (503)');
+  }
+  expect(cancel).toHaveBeenCalledOnce();
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow(
+    'Map data unavailable (' + status + ')',
+  );
+  expect(cancel).toHaveBeenCalledTimes(2);
+});
+
+it('reports the original size error even if discarding the stream fails', async () => {
+  const { fetch, source, signal } = setup();
+  const cancel = vi.fn(() => Promise.reject(new Error('Cancellation failed')));
+  function body() {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4));
+      },
+      cancel,
+    });
+  }
+
+  fetch.mockResolvedValueOnce(new Response(body(), { headers: { 'content-length': '4' } }));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Invalid map response length');
+  fetch.mockResolvedValueOnce(new Response(body()));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Oversized map response');
+  expect(cancel).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  { length: '2', encoding: undefined },
+  { length: '4', encoding: 'IDENTITY' },
+])(
+  'rejects a declared part length of $length before reading the body',
+  async ({ length, encoding }) => {
+    const { fetch, source, signal } = setup();
+    const headers = new Headers({ 'content-length': length });
+    if (encoding) {
+      headers.set('content-encoding', encoding);
+    }
+    const pull = vi.fn(() => {
+      throw new Error('Unexpected body read');
+    });
+    const cancel = vi.fn();
+    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    fetch.mockResolvedValueOnce(new Response(body, { headers }));
+
+    await expect(source.loadPart(source.root, signal)).rejects.toThrow(
+      'Invalid map response length',
+    );
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  },
+);
+
+it('checks decoded part sizes and allows smaller location responses', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockResolvedValueOnce(
+    new Response('abc', { headers: { 'content-length': '2', 'content-encoding': 'gzip' } }),
+  );
+  expect((await source.loadPart(source.root, signal)).byteLength).toBe(3);
+  fetch.mockResolvedValueOnce(new Response('null', { headers: { 'content-length': '4' } }));
+  await expect(source.locate('a', signal)).resolves.toBeNull();
+});
+
+it('rejects oversize headers, decoded bodies and truncated parts', async () => {
+  const { fetch, source, signal } = setup();
+  const observe = vi.fn();
+  vi.stubGlobal('__observeWorkbench', observe);
+  fetch.mockResolvedValueOnce(new Response('abc', { headers: { 'content-length': '4' } }));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Invalid map response length');
+  fetch.mockResolvedValueOnce(new Response('abcd'));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Oversized map response');
+  fetch.mockResolvedValueOnce(new Response('ab'));
+  await expect(source.loadPart(source.root, signal)).rejects.toThrow('Truncated map part');
+  fetch.mockResolvedValueOnce(new Response(' '.repeat(30) + 'null'));
+  await expect(source.locate('a', signal)).rejects.toThrow('Oversized map response');
+  expect(observe).not.toHaveBeenCalled();
+
+  const retry = new AbortController().signal;
+  fetch.mockResolvedValueOnce(new Response('abc'));
+  await source.loadPart(source.root, retry);
+  expect(observe).toHaveBeenCalledExactlyOnceWith({ type: 'part', signal: retry });
+});

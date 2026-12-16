@@ -5,6 +5,7 @@ import {
   createViewportCamera,
   pick,
   queryFrustumChunks,
+  type AbortSignalLike,
   type AssemblyDetail,
   type AssemblyLocalBox,
   type AssemblyRole,
@@ -36,6 +37,8 @@ import {
   type InteractionTarget,
   type PickFace,
   type PickResult,
+  type PyramidNavigation,
+  type PyramidRevealResult,
   type RenderBackend,
   type RenderFrame,
   type SelectionChangeEvent,
@@ -65,6 +68,7 @@ import {
   createEdgeRouter,
   openPyramidPart,
   type PyramidIndexInfo,
+  type PyramidLocation,
   type PyramidSource,
   type PyramidVersion,
   getTransferList,
@@ -174,9 +178,17 @@ const revision: number = result.geometryRevision;
 declare const pyramidVersion: PyramidVersion;
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const parts = new Map<number, ArrayBuffer>();
+const locations = new Map<string, PyramidLocation>();
 const root = buildLayoutPyramid(
   input,
-  { version: pyramidVersion, limits, layout: options },
+  {
+    version: pyramidVersion,
+    limits,
+    layout: options,
+    onLocation(id, terminal) {
+      locations.set(id, { version: pyramidVersion, id, terminal });
+    },
+  },
   (ref, part) => {
     parts.set(ref.partId, part);
   },
@@ -205,8 +217,23 @@ const source: PyramidSource = {
     void signal;
     return Promise.resolve(parts.get(ref.partId)!.slice());
   },
+  locate(id, signal) {
+    void signal;
+    return Promise.resolve(locations.get(id) ?? null);
+  },
 };
-void source;
+declare const signal: AbortSignalLike;
+runtime.setScene({ source, limits, cache: limits }, { lod: { maxInstances: 32_000 } });
+const navigation: PyramidNavigation | null = runtime.pyramid;
+if (navigation) {
+  const location = locations.get('node')!;
+  const pending: Promise<PyramidRevealResult> = navigation.reveal('node', { location, signal });
+  await pending;
+  navigation.retry();
+  runtime.interaction.sync({ installation: navigation, selection: ['node'] });
+  // @ts-expect-error Addresses belong to an immutable publication.
+  location.terminal = 2;
+}
 // @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.
 result.worldPoint.u = 0;
 const face: PickFace | undefined =
@@ -214,11 +241,11 @@ const face: PickFace | undefined =
 const controller = createInteractionController({
   snapshot,
   onHoverChange: (event: HoverChangeEvent) => {
-    const token: GraphInstallation | undefined = event.installation;
+    const token: GraphInstallation | PyramidNavigation | undefined = event.installation;
     void [event.previousId, event.previous, event.next, event.hit, event.source, token];
   },
   onSelectionChange: (event: SelectionChangeEvent) => {
-    const token: GraphInstallation | undefined = event.installation;
+    const token: GraphInstallation | PyramidNavigation | undefined = event.installation;
     void [event.previous, event.next, event.target, event.hit, event.mode, event.source, token];
   },
   onBackgroundClick: (event: BackgroundClickEvent) => {
@@ -313,6 +340,9 @@ export function runtimeTargetProbe(id: string) {
 }
 export function runtimeInteractionProbe() {
   return runtime.interaction;
+}
+export function navigationProbe() {
+  return runtime.pyramid;
 }
 export function failedGraphStateProbe(state: GraphState) {
   return state.stage === 'failed' ? state : null;

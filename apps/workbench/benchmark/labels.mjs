@@ -17,7 +17,7 @@ function observe() {
   };
   window.__observeWorkbench = (event) => {
     if (event.type === 'mount') {
-      window.readStats = event.readStats;
+      window.readStats = () => event.engine.getStats();
     } else if (event.type === 'scene') {
       const { preset, maxInstances, labels, nodes } = event;
       trace.scene = {

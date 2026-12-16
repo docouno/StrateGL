@@ -12,8 +12,15 @@ import {
 } from '../src/interaction/controller.js';
 import { getControllerTargetIndex } from '../src/interaction/target-index.js';
 import { packScene } from '../src/layout/pack.js';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import { buildPyramidTargetIndex } from '../src/interaction/target-index.js';
+import { buildLayoutPyramid, openPyramidPart, type PyramidPart } from '../src/layout.js';
+import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { createPyramidView } from '../src/runtime/pyramid-view.js';
+import { createRegionView } from '../src/runtime/region-view.js';
 import { prepareAccessibilitySettings } from '../src/runtime/interaction-slot.js';
 import { sampleScene } from './scene-fixture.js';
+import { summaryGraph } from './summary-fixture.js';
 
 const camera = { mode: 'plan', centerU: 0, centerV: 0 } as const;
 
@@ -100,6 +107,161 @@ function onRead<T>(record: T, key: keyof T, callback: () => void) {
     },
   });
 }
+
+it('cancels a pending navigation from an empty view and drops stale text while blurred', () => {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  let root!: ArrayBuffer;
+  const ref = buildLayoutPyramid(
+    { containers: [{ id: 'r', parentId: null }], nodes: [], edges: [], landmarks: [] },
+    { version, limits },
+    (_, buffer) => {
+      root = buffer;
+    },
+  );
+  const part = openPyramidPart(root, { kind: 'root', ref }, limits);
+  const onIntent = vi.fn();
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      interaction: {},
+      pyramid: {
+        installation: { reveal: vi.fn(), retry: vi.fn() },
+        onIntent,
+        onSelection: vi.fn(),
+      },
+      snapshot: createPyramidView(part, compileWorldPack(Prisms)),
+    },
+    () => true,
+  );
+  function show(visible: boolean) {
+    presentation.prepare({
+      slots: visible ? [0] : [],
+      visible: (id) => visible && id === 'r',
+      parent: () => -1,
+      unsupported: false,
+    });
+    presentation.commit();
+    presentation.flush();
+  }
+  const element = new Element();
+  const handle = attachRuntimeAccessibility(element as unknown as HTMLElement, {
+    controller,
+    camera,
+  });
+  show(false);
+  for (const key of ['Escape', 'Home']) {
+    presentation.beginReveal();
+    onIntent.mockClear();
+    element.key(key);
+    expect(onIntent).toHaveBeenCalledExactlyOnceWith();
+  }
+  show(true);
+  element.key('Home');
+  element.key('Enter');
+  const [tree, a, b] = element.children[0]!.children;
+  expect(a!.textContent + b!.textContent).toContain('Container r');
+  vi.spyOn(element, 'matches').mockReturnValue(false);
+  element.dispatchEvent(new Event('blur'));
+  expect(controller.focusedId).toBe('r');
+  controller.setFocus(null);
+  expect(a!.textContent + b!.textContent).toBe('');
+  expect(element.getAttribute('aria-activedescendant')).toBeNull();
+  expect(tree!.children.every((entry) => !entry.hasAttribute('aria-label'))).toBe(true);
+  handle.dispose();
+});
+
+it('rebinds hidden pyramid deliveries without repeating the focused name', () => {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  const graph = summaryGraph();
+  const nodes = graph.nodes.filter(({ id }) => id === 'n0' || id === 'n12');
+  const buffers = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid({ ...graph, nodes }, { version, limits }, (entry, buffer) => {
+    buffers.set(entry.partId, buffer);
+  });
+  const root = openPyramidPart(buffers.get(ref.partId)!, { kind: 'root', ref }, limits);
+  const parts = new Map<number, PyramidPart>();
+  const world = compileWorldPack(Prisms);
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      interaction: {},
+      pyramid: {
+        installation: { reveal: vi.fn(), retry: vi.fn() },
+        onIntent: vi.fn(),
+        onSelection: vi.fn(),
+      },
+      snapshot: createPyramidView(root, world),
+    },
+    () => true,
+  );
+  const element = new Element();
+  const formatAnnouncement = vi.fn((event: FocusAnnouncementEvent) =>
+    event.type === 'focus' ? event.target.id : '',
+  );
+  const handle = attachRuntimeAccessibility(element as unknown as HTMLElement, {
+    controller,
+    camera,
+    formatAnnouncement,
+  });
+  function show(visible: Record<string, number>) {
+    const snapshot = createPyramidView(root, world, parts);
+    const index = buildPyramidTargetIndex(snapshot);
+    presentation.stage(index);
+    const { model, silhouettes } = snapshot;
+    const level = Uint8Array.from(model.regions, (region) => visible[region.id] ?? 0);
+    const active = model.regions.map((_, i) => i).filter((i) => level[i]);
+    const view = createRegionView(index, {
+      model,
+      index: snapshot.part.index,
+      silhouettes,
+    }).prepare(
+      { ...camera, zoom: 1, widthCss: 1280, heightCss: 720 },
+      { level, active, requiredInstances: null },
+    );
+    presentation.prepare(view.targets);
+    presentation.commit();
+    presentation.flush();
+  }
+  const active = () => element.getAttribute('aria-activedescendant');
+  show({ R: SUMMARY });
+  element.key('Home');
+  const first = active();
+  const notified = vi.fn();
+  const unsubscribe = controller.subscribe(notified);
+  let parent = root;
+  for (const id of ['A', 'A1']) {
+    const entry = parent.children.find((child) => child.summary.id === id)!;
+    parent = openPyramidPart(buffers.get(entry.ref.partId)!, { kind: 'child', entry }, limits);
+    parts.set(entry.ref.partId, parent);
+    show({ R: SUMMARY });
+    expect(active()).toBe(first);
+  }
+  expect(notified).toHaveBeenCalledTimes(2);
+  expect(formatAnnouncement).toHaveBeenCalledOnce();
+  const [tree, a, b] = element.children[0]!.children;
+  expect(a!.textContent + b!.textContent).toBe('R');
+  element.key('End');
+  expect(controller.focusedId).toBe('n0');
+  show({ R: OPEN, A: OPEN, A1: SUMMARY });
+  const peak = active();
+  expect(tree!.children.find((item) => item.id === peak)?.getAttribute('aria-label')).toBe(
+    'Node n0, in A1',
+  );
+  // Same IDs and parent, now at the terminal address.
+  show({ R: OPEN, A: OPEN, A1: COARSE });
+  expect(active()).not.toBe(peak);
+  expect(formatAnnouncement).toHaveBeenCalledTimes(4);
+  // Equal target counts can contain entirely different branches.
+  controller.setFocus('R');
+  show({ R: OPEN, A: SUMMARY });
+  const branch = active();
+  show({ R: OPEN, B: SUMMARY });
+  expect(active()).not.toBe(branch);
+  element.key('End');
+  expect(controller.focusedId).toBe('n12');
+  unsubscribe();
+  handle.dispose();
+});
 
 it.each(['End', 'ArrowDown'])(
   'drops %s when a target getter replaces the scene with matching IDs',

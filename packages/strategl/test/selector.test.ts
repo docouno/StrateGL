@@ -344,8 +344,8 @@ it('prices focus with the entire trial, including the minimum, and retries after
       }
       return level === SUMMARY || i === right ? 20 : 74;
     },
-    focusCost(level) {
-      return { cost: level[right] === COARSE ? 4 : 6, reserve: 0 };
+    focusCost(levelOf) {
+      return { cost: levelOf(right) === COARSE ? 4 : 6, reserve: 0 };
     },
     accept(i) {
       accepted.push(i);
@@ -525,11 +525,11 @@ it('replays the accepted sequence through intermediate discounts before a larger
     cost(i, level) {
       return table[model.regions[i]!.id]![Number(level !== SUMMARY)]!;
     },
-    focusCost(levels) {
-      candidate = levels.reduce(
-        (sum, level, i) => (level ? sum + prices.cost(i, level, false) : sum),
-        0,
-      );
+    focusCost(levelOf) {
+      candidate = model.regions.reduce((sum, _, i) => {
+        const level = levelOf(i);
+        return level ? sum + prices.cost(i, level, false) : sum;
+      }, 0);
       return { cost: 0, reserve: 0 };
     },
     accept() {

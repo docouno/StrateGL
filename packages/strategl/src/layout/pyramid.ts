@@ -27,6 +27,15 @@ export interface PyramidOptions {
   readonly limits: PyramidLimits;
   readonly layout?: LayoutOptions;
   readonly worldPack?: WorldPack;
+  /** Stage one index entry per container or object. Publish only after the build succeeds. */
+  readonly onLocation?: (id: string, terminal: number) => void;
+}
+
+export interface PyramidLocation {
+  readonly version: PyramidVersion;
+  readonly id: string;
+  /** First terminal under the primary, or the terminal holding the exact object. */
+  readonly terminal: number;
 }
 
 type Signal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
@@ -34,6 +43,7 @@ type Signal = typeof globalThis extends { AbortSignal: { prototype: infer S } } 
 export interface PyramidSource {
   readonly root: PyramidRef;
   loadPart(ref: PyramidRef, signal: Signal): Promise<ArrayBuffer>;
+  locate(id: string, signal: Signal): Promise<PyramidLocation | null>;
 }
 
 /** Local record address within an open part: objects[row] or children[row].summary.peak. */

@@ -4,34 +4,61 @@ import { devkitWorkspaceSource } from '@docouno/env/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { lodPresets } from './src/lod-presets.ts';
-import { overviewFile, overviewLimits } from './src/precomputed.ts';
 
-// Keep just the last emission (the root). No descendant is served to this preset.
-function overview() {
-  let root;
-  let bytes;
+// Serve the same small, immutable map in dev and production. Only the root
+// descriptor belongs in HTML. Parts and locations are requested individually.
+function precomputedMap() {
+  const base = '/assets/precomputed';
   let dev;
+  let map;
   function build({ buildLayoutPyramid }) {
+    const files = new Map();
     const graph = lodPresets['spatial-summaries'].graph();
     const version = { source: 'workbench', view: 'prisms', data: '1', access: 'all', layout: '1' };
-    let last;
-    const nextRoot = buildLayoutPyramid(graph, { limits: overviewLimits, version }, (_, buffer) => {
-      last = new Uint8Array(buffer);
-    });
-    root = nextRoot;
-    bytes = last;
+    const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    const cache = { maxBytes: 33_554_432, maxRecords: 1_048_576 };
+    const root = buildLayoutPyramid(
+      graph,
+      {
+        limits,
+        version,
+        onLocation(id, terminal) {
+          files.set(
+            '/location/' + encodeURIComponent(id) + '.json',
+            JSON.stringify({ version, id, terminal }),
+          );
+        },
+      },
+      (ref, buffer) => files.set('/' + ref.partId + '.bin', new Uint8Array(buffer)),
+    );
+    const descriptor = {
+      root,
+      rootId: 'R',
+      peakId: 'n0',
+      limits,
+      cache,
+      maxInstances: 32_000,
+      base,
+    };
+    return { descriptor, files };
   }
   return {
     name: 'precomputed-map',
     configureServer(server) {
       dev = server;
-      server.middlewares.use('/' + overviewFile, async (_, response, next) => {
+      server.middlewares.use(base, async (request, response, next) => {
         try {
-          if (!bytes) {
-            build(await dev.ssrLoadModule('strategl/layout'));
+          map ??= build(await dev.ssrLoadModule('strategl/layout'));
+          const file = map.files.get(request.url);
+          if (!file) {
+            response.writeHead(404).end();
+            return;
           }
-          response.setHeader('Content-Type', 'application/octet-stream');
-          response.end(bytes);
+          response.setHeader(
+            'Content-Type',
+            typeof file === 'string' ? 'application/json' : 'application/octet-stream',
+          );
+          response.end(file);
         } catch (error) {
           next(error);
         }
@@ -40,19 +67,21 @@ function overview() {
     buildStart() {
       if (!dev) {
         // Resolve dist only for production. A fresh dev checkout runs the workspace source.
-        build(createRequire(import.meta.url)('strategl/layout'));
-        this.emitFile({ type: 'asset', fileName: overviewFile, source: bytes });
+        map = build(createRequire(import.meta.url)('strategl/layout'));
+        for (const [path, source] of map.files) {
+          this.emitFile({ type: 'asset', fileName: base.slice(1) + path, source });
+        }
       }
     },
     async transformIndexHtml() {
       if (dev) {
-        build(await dev.ssrLoadModule('strategl/layout'));
+        map = build(await dev.ssrLoadModule('strategl/layout'));
       }
       return [
         {
           tag: 'script',
           attrs: { id: 'precomputed-root', type: 'application/json' },
-          children: JSON.stringify(root),
+          children: JSON.stringify(map.descriptor),
         },
       ];
     },
@@ -63,7 +92,7 @@ export default defineConfig({
   plugins: [
     devkitWorkspaceSource(),
     react(),
-    overview(),
+    precomputedMap(),
     {
       name: 'map-font-license',
       apply: 'build',

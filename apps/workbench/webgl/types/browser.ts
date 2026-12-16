@@ -15,11 +15,14 @@ import {
   type GraphState,
   type InteractionController,
   type MapLabel,
+  type PyramidNavigation,
+  type PyramidRevealResult,
   type PyramidSceneOptions,
   type ViewportNavigationHandle,
 } from 'strategl';
 import type {
   LayoutGraph,
+  PyramidLocation,
   PyramidRef,
   PyramidSource,
   SceneSnapshot,
@@ -165,16 +168,28 @@ const source: PyramidSource = {
     const response = await fetch('/parts/' + ref.partId, { signal: abort });
     return response.arrayBuffer();
   },
+  async locate(id, signal) {
+    const abort: AbortSignal = signal;
+    const response = await fetch('/location/' + encodeURIComponent(id), { signal: abort });
+    return (await response.json()) as PyramidLocation | null;
+  },
 };
-const map = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
+const map = {
+  source,
+  limits: { maxBytes: 2_097_152, maxRecords: 32_768 },
+  cache: { maxBytes: 33_554_432, maxRecords: 1_048_576 },
+};
 const lod = { maxInstances: 32_000 };
 const layoutWorldPack: WorldPack = Prisms;
 const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
 const named = { lod, labels };
+const routed = { lod, routing: true };
 // @ts-expect-error Graph sources do not accept snapshot labels, even through a variable.
 live.setGraph(graph, named);
 // @ts-expect-error Only a placed snapshot accepts map labels.
 mount(host, { scene: map, ...named });
+// @ts-expect-error A precomputed map does not provide a complete routing layout.
+mount(host, { scene: map, ...routed });
 // @ts-expect-error The graph mount has no snapshot owners.
 mount(host, { graph, ...named });
 const explorer = mount(document.createElement('div'), {
@@ -184,13 +199,37 @@ const explorer = mount(document.createElement('div'), {
     const state: 'loading' | 'ready' | 'error' = status.state;
     const error: Error | null = status.error;
     void [state, error];
+    if (status.state === 'ready') {
+      const active: number = status.detail.pending;
+      const operation: 'locate' | 'part' | undefined = status.detail.lastError?.operation;
+      void [active, operation];
+    }
   },
 });
+const navigation: PyramidNavigation | null = explorer.pyramid;
+if (navigation) {
+  const pending: Promise<PyramidRevealResult> = navigation.reveal('node', {
+    signal: new AbortController().signal,
+  });
+  await pending;
+  explorer.interaction.sync({ installation: navigation, selection: ['node'] });
+}
+// @ts-expect-error The current navigation handle is owned by the engine.
+explorer.pyramid = null;
+// @ts-expect-error Per-part limits do not define the cache capacity.
+explorer.setScene({ source, limits: map.limits }, pyramidOptions);
+explorer.setScene(
+  // @ts-expect-error An ID lookup is required even if callers can supply a location.
+  { ...map, source: { root, loadPart: source.loadPart.bind(source) } },
+  pyramidOptions,
+);
 explorer.setScene(null);
 explorer.setWorldPack(layoutWorldPack);
 explorer.setScene(map, pyramidOptions);
 // @ts-expect-error Precomputed maps do not accept names for local owners.
 explorer.setScene(map, named);
+// @ts-expect-error A replacement map cannot opt in to snapshot routing.
+explorer.setScene(map, routed);
 // @ts-expect-error Replacing with a pyramid map requires an explicit lod budget.
 explorer.setScene(map);
 const target = explorer.interaction.getTarget('peak');

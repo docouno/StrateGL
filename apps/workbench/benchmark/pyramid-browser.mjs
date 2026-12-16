@@ -296,6 +296,9 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       );
     }
     for (const phase of ['initial', 'replacement']) {
+      // Isolate opening by admitting exactly the root and its external descriptor.
+      const { byteLength: maxBytes, recordCount: maxRecords } = host[phase].start;
+      const cache = { maxBytes, maxRecords };
       const proof = await run(phase, () =>
         page.evaluate(
           async ({ phase, options }) => {
@@ -303,12 +306,16 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
             if (phase === 'initial') {
               return (await import('./client.mjs')).start(options);
             }
-            return window.trial.replace();
+            return window.trial.replace(options.cache);
           },
-          { phase, options: { mode, limits, maxInstances } },
+          { phase, options: { mode, limits, maxInstances, cache } },
         ),
       );
       assert.equal(proof.stats.viewMode, mode, 'Unexpected pyramid projection');
+      const detail = proof.stats.pyramid.detail;
+      assert.equal(detail.residentBytes, maxBytes);
+      assert.equal(detail.residentRecords, maxRecords);
+      assert.equal(detail.pending, 0);
       const capture = async () => {
         const png = await page.screenshot({
           path: path + '-' + phase + '.png',
