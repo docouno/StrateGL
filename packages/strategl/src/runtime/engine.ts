@@ -774,32 +774,46 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     observer?.(state);
   }
 
+  function finishRevocations(): void {
+    for (const pending of revoking) {
+      pending.abort();
+    }
+  }
+
   function flushStateNotification(): void {
     try {
+      // An abort listener can call dispose while an earlier batch is
+      // unwinding. Finish every detached request before notifying the host.
+      if (stateNotification === 'failed') {
+        finishRevocations();
+      }
       graphHost.flushFailure();
     } finally {
-      flushBackendState();
+      if (stateNotification !== undefined) {
+        flushBackendState();
+      }
     }
   }
 
   function flushBackendState(): void {
-    if (stateNotification !== undefined) {
-      const state = stateNotification;
-      stateNotification = undefined;
-      let teardownError: unknown;
-      let hasTeardownError = false;
-      try {
-        if (state === 'failed' && !graphHost.active) {
-          if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
-            revoke(undefined, false, true);
-          } else if (scene) {
-            releaseScene(undefined, undefined, null, true);
-          }
+    // Leave the terminal event queued during teardown. A nested dispose
+    // must deliver it before removing the surface and reporting disposal.
+    try {
+      if (stateNotification === 'failed' && !graphHost.active) {
+        if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
+          revoke(undefined, false, true);
+        } else if (scene) {
+          releaseScene(undefined, undefined, null, true);
         }
-      } catch (error) {
-        teardownError = error;
-        hasTeardownError = true;
-      } finally {
+      }
+    } finally {
+      const state = stateNotification;
+      if (state !== undefined) {
+        stateNotification = undefined;
+        if (state === 'failed' && !controller) {
+          // A failure can interrupt the handoff to a new controller.
+          interaction = createInteractionSlot(false);
+        }
         try {
           deliverState(state);
         } finally {
@@ -807,9 +821,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             presentation?.flush();
           }
         }
-      }
-      if (hasTeardownError) {
-        throw teardownError;
       }
     }
   }
@@ -1688,7 +1699,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function clearSceneBindings(nextFit: Fit | null): {
     readonly previous: SceneBinding | null;
     readonly edge: RequestedEdge | undefined;
-    readonly overlay: ReturnType<typeof createHighlights> | undefined;
+    disposeHighlights(): void;
     readonly pending: { abort(): void } | undefined;
     readonly pose: CameraPose | undefined;
   } {
@@ -1717,8 +1728,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     scene = null;
     dynamicText?.retain(undefined);
     const overlay = highlights;
+    const staged = stagedOverlay;
     highlights = undefined;
-    stagedOverlay?.dispose();
     stagedOverlay = undefined;
     const pose = poseBeforeFit;
     poseBeforeFit = undefined;
@@ -1738,7 +1749,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const edge = residentEdge;
     residentEdge = undefined;
     requested = undefined;
-    return { previous, overlay, pending, pose, edge };
+    // Both layers may still own GPU pages during a frame publication.
+    // Release them in the same backend batch as the outgoing scene.
+    function disposeHighlights(): void {
+      staged?.dispose();
+      overlay?.dispose();
+    }
+    return { previous, disposeHighlights, pending, pose, edge };
   }
 
   function clearGraph(
@@ -1767,7 +1784,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const {
       previous: former,
       edge,
-      overlay,
+      disposeHighlights,
       pending: pendingPyramid,
       pose,
     } = clearSceneBindings(nextFit);
@@ -1790,7 +1807,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         renderer?.batchSceneChunks(() => {
           graphHost.dropPending();
-          overlay?.dispose();
+          disposeHighlights();
           if (clearPreviews || switchingMode) {
             previews?.clear();
             previews?.resetCommitted();
@@ -2041,7 +2058,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const detachedGraph = graphHost.takeForExplicitScene();
     graphHost.clearTransient();
-    const { previous, edge, overlay, pending, pose } = clearSceneBindings(null);
+    const { previous, edge, disposeHighlights, pending, pose } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
     // Cover a still-composited canvas before any observer, including abort.
@@ -2056,7 +2073,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         renderer.batchSceneChunks(() => {
           graphHost.dropPending();
-          overlay?.dispose();
+          disposeHighlights();
           previews?.clear();
           previews?.resetCommitted();
           edge?.release(renderer);
@@ -2070,7 +2087,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             detachedGraph?.stop();
           }
         } finally {
-          if (!disposed && id === lifetime) {
+          if (!disposed && id === lifetime && stateNotification !== 'failed') {
             interaction = createInteractionSlot(false);
           }
         }
@@ -2091,12 +2108,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     // A failed attempt can be retried on the same map. Explicit revocation
     // and changes of source or view still discard the camera association.
     const id = revoke(cameraMap);
-    if (disposed || id !== lifetime) {
+    if (disposed || id !== lifetime || backendFailed()) {
       return;
     }
     // A rejection reason can reenter setScene even during conversion.
     const reason = sourceError(error);
-    if (!disposed && id === lifetime) {
+    if (!disposed && id === lifetime && !backendFailed()) {
       sample.requiredInstances = required;
       setPyramidState({ state: 'error', error: reason });
     }
@@ -2398,7 +2415,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       attached.canvas.style.visibility = 'hidden';
     }
     const { opening, pendingHighlights } = graphHost.dispose();
-    const { overlay, previous } = clearSceneBindings(null);
+    const { disposeHighlights, previous } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
     loop.dispose();
@@ -2423,16 +2440,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           if (previous?.storage === 'pyramid' && renderer) {
             renderer.batchSceneChunks(() => {
-              overlay?.dispose();
+              disposeHighlights();
               previous.release(renderer);
             }, true);
           }
         } finally {
           const releasingPyramid = revoking.size > 0;
           try {
-            for (const pending of revoking) {
-              pending.abort();
-            }
+            finishRevocations();
           } finally {
             // Removing a focused surface fires blur and focusout synchronously.
             // Its observers must see a disposed engine and a fully revoked map.
@@ -2453,7 +2468,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           pendingHighlights?.dispose();
         } finally {
-          overlay?.dispose();
+          disposeHighlights();
         }
       }
     }

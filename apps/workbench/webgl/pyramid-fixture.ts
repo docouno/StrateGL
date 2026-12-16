@@ -83,6 +83,7 @@ interface PyramidLab {
   prepare(this: void, payload: Delivery, cache?: PyramidLimits): PyramidScene;
   release(this: void, partId: number): void;
   onFrame?: () => void;
+  onFailure?: () => void;
   onState?: (state: PyramidState['state']) => void;
   onDescribe?: () => void;
 }
@@ -177,6 +178,11 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
         viewMode: mode,
         reducedMotion: !motion,
         lod: { maxInstances },
+        onStateChange(state) {
+          if (state === 'failed') {
+            window.pyramidLab.onFailure?.();
+          }
+        },
         onPyramidStateChange(status) {
           states.push(status.state);
           window.pyramidLab.onState?.(status.state);

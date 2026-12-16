@@ -628,29 +628,65 @@ test('revocation from a label formatter detaches the completed command before re
   expect(proof).toEqual({ result: 'focused', sequence: ['detached', 'revoked'] });
 });
 
-test('releases the previous highlight during a reentrant map replacement', async ({ page }) => {
-  const probe = await delayed(page);
-  const proof = await probe.evaluate(async ({ move, near, parts, draw }) => {
-    const { engine, ticks, trace } = window.runtimeLab;
-    move(near);
-    await ticks(1);
-    engine.interaction.setFocus('B');
-    await draw();
-    const command = engine.pyramid!.reveal('n13');
-    await ticks(1);
-    parts[0]!.send();
-    let atRevoke = -1;
-    window.pyramidLab.onDescribe = () => {
-      delete window.pyramidLab.onDescribe;
-      engine.setScene(null);
-      atRevoke = trace.deletedBuffers;
-    };
-    await draw();
-    return { result: await command, atRevoke, after: trace.deletedBuffers };
+for (const fail of [false, true]) {
+  test(
+    fail
+      ? 'revokes both contour owners before a failed observer can dispose the engine'
+      : 'releases the previous highlight during a reentrant map replacement',
+    async ({ page }) => {
+      const probe = await delayed(page);
+      const proof = await probe.evaluate(async ({ move, near, parts, draw }, fail) => {
+        const { engine, ticks, trace, gl } = window.runtimeLab;
+        const lab = window.pyramidLab;
+        move(near);
+        await ticks(1);
+        engine.interaction.setFocus('B');
+        await draw();
+        const events: string[] = [];
+        const root = lab.calls.filter((call) => !call.presented).at(-1)!.signal;
+        root.addEventListener('abort', () => events.push('abort'));
+        const command = engine.pyramid!.reveal('n13');
+        await ticks(1);
+        parts[0]!.send();
+        let atRevoke = -1;
+        lab.onFailure = () => {
+          events.push('failed');
+          engine.dispose();
+        };
+        lab.onDescribe = () => {
+          delete lab.onDescribe;
+          // The visible terminal is replacing B's contour in this very frame.
+          if (fail) {
+            gl.enable(0);
+          }
+          engine.setScene(null);
+          atRevoke = trace.deletedBuffers;
+        };
+        await draw();
+        return { result: await command, events, atRevoke, after: trace.deletedBuffers };
+      }, fail);
+      expect(proof.result).toBe('focused');
+      expect(proof.events).toEqual(fail ? ['abort', 'failed'] : ['abort']);
+      expect(proof.atRevoke).toBeGreaterThan(0);
+      expect(proof.after).toBe(proof.atRevoke);
+    },
+  );
+}
+
+test('does not publish an invalid map after a terminal backend failure', async ({ page }) => {
+  await pyramidPage(page);
+  await ready(page);
+  const proof = await page.evaluate(() => {
+    const { engine, gl, states } = window.runtimeLab;
+    const { scene, states: changes } = window.pyramidLab;
+    gl.enable(0);
+    engine.setScene(
+      { ...scene, cache: { maxBytes: 1, maxRecords: 1 } },
+      { lod: { maxInstances: 32_000 } },
+    );
+    return { backend: states.at(-1)?.event, map: engine.getStats().pyramid, changes };
   });
-  expect(proof.result).toBe('focused');
-  expect(proof.atRevoke).toBeGreaterThan(0);
-  expect(proof.after).toBe(proof.atRevoke);
+  expect(proof).toEqual({ backend: 'failed', map: null, changes: ['loading', 'ready'] });
 });
 
 test('keeps useful replies when a theme change interrupts a draw with a live context', async ({
@@ -1085,6 +1121,8 @@ for (const trigger of [
   'lookup abort',
   'read abort',
   'unsubscribe',
+  'unsubscribe during failed revoke',
+  'lookup abort after backend failure',
   'describeTarget',
 ] as const) {
   test('dispose cancels work before blur and focusout (' + trigger + ')', async ({ page }) => {
@@ -1103,7 +1141,7 @@ for (const trigger of [
           },
           removeEventListener(_type, listener) {
             listeners.delete(listener);
-            if (trigger === 'unsubscribe') {
+            if (trigger === 'unsubscribe' || trigger === 'unsubscribe during failed revoke') {
               dispose();
             }
           },
@@ -1121,6 +1159,12 @@ for (const trigger of [
         };
       }
       const events = [inspect('before')];
+      const previous = engine.interaction;
+      let rotatedAtFailure: boolean | undefined;
+      window.pyramidLab.onFailure = () => {
+        rotatedAtFailure = previous !== engine.interaction;
+        events.push(inspect('failed'));
+      };
       const atAbort: { lookup?: number; read?: number } = {};
       let hiddenAtAbort = false;
       function dispose() {
@@ -1130,7 +1174,7 @@ for (const trigger of [
       lookup.addEventListener('abort', () => {
         atAbort.lookup = listeners.size;
         hiddenAtAbort = !canvas.checkVisibility({ visibilityProperty: true });
-        if (trigger === 'lookup abort') {
+        if (trigger === 'lookup abort' || trigger === 'lookup abort after backend failure') {
           dispose();
         }
       });
@@ -1150,7 +1194,20 @@ for (const trigger of [
           dispose();
         };
         engine.interaction.setFocus('A');
+      } else if (trigger === 'lookup abort after backend failure') {
+        window.runtimeLab.gl.enable(0);
+        engine.setPreviews([
+          {
+            key: 'preview',
+            specimenId: engine.specimens[0]!.id,
+            mode: 'plan',
+            rectCss: { x: 0, y: 0, width: 64, height: 64 },
+          },
+        ]);
       } else if (trigger !== 'direct') {
+        if (trigger === 'unsubscribe during failed revoke') {
+          window.runtimeLab.gl.enable(0);
+        }
         engine.setScene(null);
       }
       if (trigger === 'direct' || trigger === 'after revoke') {
@@ -1159,11 +1216,15 @@ for (const trigger of [
       return {
         events,
         atAbort,
+        rotatedAtFailure,
         hiddenAtAbort,
         removed: !surface.isConnected && !canvas.isConnected,
         outcome: await command,
       };
     }, trigger);
+    const failed =
+      trigger === 'unsubscribe during failed revoke' ||
+      trigger === 'lookup abort after backend failure';
     const stopped = {
       visible: false,
       state: 'disposed',
@@ -1181,11 +1242,13 @@ for (const trigger of [
           locating: true,
           listening: true,
         },
+        ...(failed ? [{ ...stopped, type: 'failed', state: 'failed' }] : []),
         { type: 'blur', ...stopped },
         { type: 'focusout', ...stopped },
         { type: 'returned', ...stopped },
       ],
       atAbort: { lookup: 0, read: 0 },
+      rotatedAtFailure: failed ? true : undefined,
       hiddenAtAbort: true,
       removed: true,
       outcome: 'cancelled',
