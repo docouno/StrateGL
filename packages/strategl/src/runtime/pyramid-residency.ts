@@ -1,6 +1,23 @@
 import { check } from '../guards.js';
 import { REF_RECORDS, refBytes } from '../layout/pyramid-format.js';
 import type { PyramidEntry, PyramidLimits, PyramidObject, PyramidPart } from '../layout/pyramid.js';
+import { physicalRegion, type PhysicalRegion } from './pyramid-region.js';
+
+/** The packet validator proves contiguous, sorted terminal intervals. */
+export function childAt(part: PyramidPart, terminal: number): PyramidEntry {
+  const { children } = part;
+  let lower = 0;
+  let upper = children.length;
+  while (lower < upper) {
+    const mid = Math.floor((lower + upper) / 2);
+    if (terminal < children[mid]!.endTerminal) {
+      upper = mid;
+    } else {
+      lower = mid + 1;
+    }
+  }
+  return children[lower]!;
+}
 
 export interface Charge {
   bytes: number;
@@ -69,6 +86,10 @@ function hiddenOwner({ summary }: PyramidEntry): string | undefined {
 export class PyramidResidency {
   readonly parts: Map<number, PyramidPart> = new Map();
   readonly entries: Map<number, PyramidEntry> = new Map();
+  readonly regions: Map<number, PhysicalRegion> = new Map();
+  readonly revisions: Map<number, number> = new Map();
+  readonly objects: Map<string, PyramidObject> = new Map();
+  private readonly peaks = new Map<string, PyramidEntry>();
   readonly terminals: Map<string, number> = new Map();
   // Only a resident representation has a packet ID. Hidden peak owners
   // have an interval for validation, but cannot pin anything.
@@ -87,6 +108,7 @@ export class PyramidResidency {
     this.residentBytes = refBytes(root.ref.version);
     this.residentRecords = REF_RECORDS;
     this.entries.set(root.ref.partId, root);
+    this.regions.set(root.ref.partId, physicalRegion(root));
     this.terminals.set(root.summary.id, root.firstTerminal);
     this.carriers.set(root.summary.id, root.ref.partId);
     this.insert(root);
@@ -120,7 +142,7 @@ export class PyramidResidency {
     this.parts.set(partId, part);
     this.depths.set(partId, part.parentPartId === null ? 0 : this.depth(part.parentPartId) + 1);
     this.recent.set(partId, 0);
-    this.revision++;
+    this.revisions.set(partId, ++this.revision);
     this.residentBytes += byteLength;
     this.residentRecords += recordCount;
     // Of the IDs already available for selection, only an inherited peak
@@ -130,6 +152,10 @@ export class PyramidResidency {
     }
     for (const entry of part.children) {
       this.entries.set(entry.ref.partId, entry);
+      this.regions.set(entry.ref.partId, physicalRegion(entry, this.regions.get(partId)));
+      if (entry.summary.peak) {
+        this.peaks.set(entry.summary.peak.id, entry);
+      }
       if (entry.summary.kind === 'primary') {
         this.terminals.set(entry.summary.id, entry.firstTerminal);
         this.carriers.set(entry.summary.id, partId);
@@ -139,11 +165,13 @@ export class PyramidResidency {
         this.carriers.set(owner, entry);
       }
     }
-    visitPyramidRows(part, ({ id, rank }) => {
+    visitPyramidRows(part, (row) => {
+      const { id, rank } = row;
       this.carriers.set(id, partId);
       this.ranks.add(rank);
       if (!part.childCount) {
         this.terminals.set(id, part.firstTerminal);
+        this.objects.set(id, row);
       }
     });
   }
@@ -151,6 +179,7 @@ export class PyramidResidency {
   private remove(part: PyramidPart): void {
     const { byteLength, recordCount, partId } = part.ref;
     this.parts.delete(partId);
+    this.revisions.delete(partId);
     this.depths.delete(partId);
     this.recent.delete(partId);
     this.residentBytes -= byteLength;
@@ -160,6 +189,10 @@ export class PyramidResidency {
     for (const entry of part.children) {
       const { ref, summary } = entry;
       this.entries.delete(ref.partId);
+      this.regions.delete(ref.partId);
+      if (summary.peak) {
+        this.peaks.delete(summary.peak.id);
+      }
       if (summary.kind === 'primary') {
         this.terminals.delete(summary.id);
         this.carriers.delete(summary.id);
@@ -175,7 +208,9 @@ export class PyramidResidency {
     }
     visitPyramidRows(part, ({ id, rank }) => {
       this.terminals.delete(id);
+      this.objects.delete(id);
       if (id === part.summary.peak?.id) {
+        this.peaks.set(id, this.entries.get(partId)!);
         this.carriers.set(id, part.parentPartId!);
       } else {
         this.ranks.delete(rank);
@@ -211,10 +246,7 @@ export class PyramidResidency {
       // The parent already names every ID in an empty or singleton terminal.
       return entry.childCount > 0 || entry.summary.count > 1;
     }
-    const interval =
-      typeof carrier === 'number'
-        ? this.parts.get(carrier)!.children.find(({ summary }) => summary.peak?.id === id)!
-        : carrier;
+    const interval = typeof carrier === 'number' ? this.peaks.get(id)! : carrier;
     return interval.firstTerminal <= terminal && terminal < interval.endTerminal;
   }
 
@@ -372,6 +404,10 @@ export class PyramidResidency {
     this.parts.clear();
     this.depths.clear();
     this.entries.clear();
+    this.regions.clear();
+    this.revisions.clear();
+    this.objects.clear();
+    this.peaks.clear();
     this.recent.clear();
     this.terminals.clear();
     this.carriers.clear();

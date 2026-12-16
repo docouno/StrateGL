@@ -28,7 +28,7 @@ import { prepareLabels } from '../labels/placement.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
-import type { PyramidEdge, PyramidVersion } from '../layout/pyramid.js';
+import type { PyramidVersion } from '../layout/pyramid.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { GraphSource, GraphState, WorkerLike } from '../progressive/source.js';
@@ -555,7 +555,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     heightCss: 0,
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
-  let selectedPyramidEdge: PyramidEdge | null = null;
   let requested: RequestedEdge | undefined;
   let residentEdge: RequestedEdge | undefined;
   let patchGeneration = 0;
@@ -1707,7 +1706,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const loading = request;
     const outgoing = navigation;
     outgoing?.revoke();
-    selectedPyramidEdge = null;
+    cache?.trace.revoke();
     sample.edgeHighlight = null;
     edgeStats.edgeId = '';
     edgeStats.status = 'hidden';
@@ -2245,10 +2244,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             live: () =>
               token === lifetime && !disposed && pyramid?.state === 'ready' && !backendFailed(),
             selectEdge(edge) {
-              if (edge === selectedPyramidEdge) {
+              if (edge === cache!.trace.edge) {
                 return;
               }
-              selectedPyramidEdge = edge;
+              cache!.trace.select(edge);
               if (preparing) {
                 framePatched = true;
               }
@@ -2634,7 +2633,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return disposed ? [] : world.specimens;
     },
     get highlightedEdgeId() {
-      return selectedPyramidEdge?.id ?? requested?.edgeId ?? null;
+      return cache?.trace.edge?.id ?? requested?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
       alive();

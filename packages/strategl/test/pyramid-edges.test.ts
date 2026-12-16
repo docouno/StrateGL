@@ -145,12 +145,15 @@ it('accepts loops with independent ports and parallel incoming undirected rows i
   const edges = [loop, incoming, { ...incoming, id: 'p' }];
   const reply = readEdgeReply({ ...partial, edges }, query, root).reply;
   expect(reply).toEqual({ ...partial, edges });
-  if (reply.status !== 'page') throw new Error('Missing page');
+  if (reply.status !== 'page') {
+    throw new Error('Missing page');
+  }
   expect(reply.edges).not.toBe(edges);
   for (const [i, row] of reply.edges.entries()) {
     expect(row).not.toBe(edges[i]);
-    for (const value of [reply.edges, row, row.source, row.target])
+    for (const value of [reply.edges, row, row.source, row.target]) {
       expect(Object.isFrozen(value)).toBe(true);
+    }
   }
 });
 

@@ -1,4 +1,5 @@
 import { check } from '../guards.js';
+import { PyramidTrace } from './pyramid-route.js';
 import type { ProbeConditions } from './selector.js';
 import { openPyramidPart } from '../layout/pyramid-codec.js';
 import { keys, samePyramidVersion, snapshotPyramidVersion } from '../layout/pyramid-format.js';
@@ -9,6 +10,7 @@ import type {
   PyramidPart,
 } from '../layout/pyramid.js';
 import {
+  childAt,
   PyramidResidency,
   type Admission,
   type Charge,
@@ -48,7 +50,7 @@ interface CacheFrame {
 export interface PyramidCache {
   readonly source: CapturedSource;
   readonly root: PyramidPart;
-  readonly store: PyramidResidency;
+  readonly trace: PyramidTrace;
   readonly parts: ReadonlyMap<number, PyramidPart>;
   readonly revision: number;
   detail(): PyramidDetail;
@@ -116,6 +118,7 @@ export function createPyramidCache(
 ): PyramidCache {
   const available = hooks.available ?? (() => true);
   const store = new PyramidResidency(root);
+  const trace = new PyramidTrace(store, root);
   const pending = new Map<number, Attempt>();
   // A failure identifies a read, not the whole branch that carries it.
   // Its terminal lets us find the next edge when that branch opens again.
@@ -307,9 +310,7 @@ export function createPyramidCache(
     if (failures) {
       for (const id of failures) {
         const terminal = failed.get(id)!;
-        const edge = part.children.find(
-          (entry) => entry.firstTerminal <= terminal && terminal < entry.endTerminal,
-        )!.ref.partId;
+        const edge = childAt(part, terminal).ref.partId;
         if (edge !== id) {
           suspend(edge, id);
         }
@@ -376,6 +377,7 @@ export function createPyramidCache(
     }
     const id = part.ref.partId;
     store.insert(part);
+    trace.check();
     resume(part);
     release(attempt);
     if (demand.has(id)) {
@@ -862,7 +864,7 @@ export function createPyramidCache(
       path.waiting = null;
       path.carrier = part.ref.partId;
       if (!part.childCount) {
-        const object = part.objects.find((row) => row.id === id);
+        const object = store.objects.get(id);
         if (!object) {
           failNavigation(new Error('Pyramid location does not contain target'), path);
           return;
@@ -871,9 +873,7 @@ export function createPyramidCache(
         path.finish({ entry, object });
         return;
       }
-      entry = part.children.find(
-        (child) => child.firstTerminal <= terminal && terminal < child.endTerminal,
-      )!;
+      entry = childAt(part, terminal);
     }
   }
 
@@ -1021,7 +1021,7 @@ export function createPyramidCache(
   return {
     source,
     root,
-    store,
+    trace,
     parts: store.parts,
     get revision() {
       return store.revision;

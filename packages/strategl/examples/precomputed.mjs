@@ -47,7 +47,9 @@ for (const { id, source, target, directed } of graph.edges) {
   const entry = { edge, cost: pyramidEdgeRowCost(edge) };
   edges.set(id, entry);
   for (const owner of new Set([source.entityId, target.entityId])) {
-    if (!adjacent.has(owner)) adjacent.set(owner, []);
+    if (!adjacent.has(owner)) {
+      adjacent.set(owner, []);
+    }
     adjacent.get(owner).push(entry);
   }
 }
@@ -70,7 +72,9 @@ const source = {
     const budget = { ...key, status: 'budget' };
     if (key.kind === 'edge') {
       const row = edges.get(key.edgeId);
-      if (!row) return { ...key, status: 'missing' };
+      if (!row) {
+        return { ...key, status: 'missing' };
+      }
       if (!fits({ bytes: base.bytes + row.cost.bytes, records: base.records + row.cost.records })) {
         return budget;
       }
@@ -95,7 +99,9 @@ const source = {
           records: header.records + records + row.cost.records,
         })
       ) {
-        if (!page.length) return budget;
+        if (!page.length) {
+          return budget;
+        }
         return { ...key, status: 'page', edges: page, complete: false, nextCursor: String(i) };
       }
       bytes += row.cost.bytes;

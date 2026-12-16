@@ -89,7 +89,9 @@ async function start(map: PyramidNavigation, reads: ReturnType<typeof open>['rea
   const request = map.loadEntityEdges(first);
   reads.at(-1)!.resolve(page);
   const result = await request;
-  if (result.status !== 'page' || result.complete) throw new Error('Expected partial page');
+  if (result.status !== 'page' || result.complete) {
+    throw new Error('Expected partial page');
+  }
   return result;
 }
 
@@ -110,15 +112,13 @@ it('reads without touching detail state, and accepts only its own immutable snap
   for (let i = 0; i < 2; i++) {
     const result = map.loadEntityEdges({ kind: 'continue', continuation });
     expect(reads.at(-1)!.query).toEqual({ ...first, cursor: 'next', version, limits });
-    reads
-      .at(-1)!
-      .resolve({
-        ...page,
-        cursor: 'next',
-        complete: true,
-        nextCursor: null,
-        edges: [{ ...edge, id: 'other' }],
-      });
+    reads.at(-1)!.resolve({
+      ...page,
+      cursor: 'next',
+      complete: true,
+      nextCursor: null,
+      edges: [{ ...edge, id: 'other' }],
+    });
     expect(await result).toEqual({
       status: 'page',
       complete: true,
@@ -243,10 +243,15 @@ it('returns isolated diagnostics and preserves the map on rejection or a bad rep
   for (const failure of [true, false]) {
     const result = map.loadEntityEdges(key);
     const read = reads.at(-1)!;
-    if (failure) read.reject(Object.assign(new Error('offline'), { payload: map }));
-    else read.resolve({ ...found, edge: { ...edge, id: 'wrong' } });
+    if (failure) {
+      read.reject(Object.assign(new Error('offline'), { payload: map }));
+    } else {
+      read.resolve({ ...found, edge: { ...edge, id: 'wrong' } });
+    }
     const reply = await result;
-    if (reply.status !== 'error') throw new Error('Unexpected outcome');
+    if (reply.status !== 'error') {
+      throw new Error('Unexpected outcome');
+    }
     expect(reply.error.stack).toBe(reply.error.toString());
     expect(reply.error).not.toHaveProperty('payload');
     expect(read.signal.aborted).toBe(false);
