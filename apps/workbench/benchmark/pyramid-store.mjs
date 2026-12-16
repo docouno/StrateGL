@@ -121,7 +121,7 @@ export function writePyramid(file, graph, options, sample) {
     return data.buffer;
   }
 
-  return { result, read, refFor };
+  return { result, read, refFor, offsetFor: (partId) => offsets[partId] };
 }
 
 export function measureBuild(report) {
