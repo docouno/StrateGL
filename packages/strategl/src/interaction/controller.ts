@@ -22,6 +22,7 @@ import {
   registerControllerIndex,
   requireTarget,
   resolveVisibleFocus,
+  restagePyramidHighlights,
   sameArray,
   sameHighlights,
   targetFor,
@@ -1341,7 +1342,10 @@ export function createInteractionControllerWithLifetime(
       const selected = initial ? new Set(ids) : selectionSet;
       const hover = initial ? knownId(next, initial.hover) : hoveredId;
       const display = initial ? hover : displayedHover;
-      const highlights = buildHighlights(next, ids, display, focusedId);
+      const highlights =
+        next.storage === 'pyramid'
+          ? restagePyramidHighlights(next, highlightState, selected, display, focusedId)
+          : buildHighlights(next, ids, display, focusedId);
       staged = {
         revision: before,
         index: next,
@@ -1442,6 +1446,7 @@ export function createInteractionControllerWithLifetime(
               focus,
               undefined,
               view,
+              staged !== undefined,
             );
       const hoverTarget = hoverTargetFor(next, hover, view);
       const focusTarget = focusTargetFor(next, focus, view);

@@ -16,6 +16,7 @@ import {
   type FocusTraversal,
 } from '../src/interaction/focus-traversal.js';
 import {
+  buildHighlights,
   buildPyramidTargetIndex,
   buildTargetIndex,
   isResident,
@@ -894,6 +895,97 @@ it.each([false, true])(
   },
 );
 
+it('keeps unchanged selection descriptors across a staged map and a discarded promotion', () => {
+  const { controller, installation, presentation, scene, part, load, publish } = pyramidFixture(
+    summaryGraph(),
+    true,
+  );
+  const branch = load(part, 'A');
+  const terminal = load(branch, 'A1');
+  const leaf = load(part, 'B');
+  const current = publish([leaf]);
+  if (current.storage !== 'pyramid') {
+    throw new Error('Expected a pyramid');
+  }
+  const previous = current.snapshot;
+  const selection = ['B', 'n0', ...leaf.objects.map(({ id }) => id).reverse()];
+  controller.sync({ installation, selection });
+  const before = controller.getHighlights();
+  function stage(parts: PyramidPart[]) {
+    const resident = new Map(parts.map((p) => [p.ref.partId, p]));
+    const next = buildPyramidTargetIndex(createPyramidView(part, scene.world, resident, previous));
+    const staged = presentation.stage(next);
+    expect(staged).toEqual(buildHighlights(next, selection, null, null).targets);
+    const lookups = vi.spyOn(next.slots, 'get');
+    try {
+      presentation.prepare({
+        slots: [],
+        visible: () => false,
+        parent: () => -1,
+        unsupported: false,
+      });
+      expect(lookups.mock.calls.length).toBeLessThan(leaf.objects.length);
+    } finally {
+      lookups.mockRestore();
+    }
+    return staged;
+  }
+  expect(stage([leaf, branch])).toBe(before);
+  presentation.discard();
+  const promoted = stage([leaf, branch, terminal]);
+  for (const target of promoted) {
+    if (target.id === 'n0') {
+      expect(target).toMatchObject({ address: { source: 'object' } });
+    } else {
+      expect(target).toBe(before.find(({ id }) => id === target.id));
+    }
+  }
+  presentation.discard();
+  expect(controller.getHighlights()).toBe(before);
+  expect(before.find(({ id }) => id === 'n0')).toMatchObject({ address: { source: 'peak' } });
+});
+
+it('reorders surviving highlights after compaction and restores absent rows', () => {
+  const graph = summaryGraph();
+  const { controller, installation, presentation, scene, part, load, publish } = pyramidFixture(
+    { ...graph, nodes: graph.nodes.slice(0, 20) },
+    true,
+  );
+  const branch = load(part, 'A');
+  const terminal = load(branch, 'A2');
+  const leaf = load(part, 'B');
+  const parts = [branch, terminal, leaf];
+  const current = publish(parts);
+  if (current.storage !== 'pyramid') {
+    throw new Error('Expected a pyramid');
+  }
+  const selection = ['A1', 'B', 'n9', 'n10', ...leaf.objects.map(({ id }) => id)];
+  controller.sync({ installation, selection, hover: 'n12' });
+  controller.setFocus('B');
+  const before = controller.getHighlights();
+  const remaining = buildPyramidTargetIndex(
+    createPyramidView(
+      part,
+      scene.world,
+      new Map([
+        [leaf.ref.partId, leaf],
+        [branch.ref.partId, branch],
+      ]),
+      current.snapshot,
+    ),
+  );
+  const staged = presentation.stage(remaining);
+  expect(staged).toEqual(buildHighlights(remaining, selection, 'n12', 'B').targets);
+  const order = (items: typeof before) => items.map(({ id }) => id).filter((id) => id !== 'n10');
+  expect(order(staged)).not.toEqual(order(before));
+  expect(staged.find(({ id }) => id === 'n9')).toMatchObject({ address: { source: 'peak' } });
+  presentation.discard();
+  publish([leaf]);
+  expect(controller.getHighlights().some(({ id }) => id === 'n10')).toBe(false);
+  publish(parts);
+  expect(controller.getHighlights()).toEqual(before);
+});
+
 it('updates selected peak addresses without scanning offscreen highlights', () => {
   const { controller, installation, presentation, part, load, publish } = pyramidFixture(
     summaryGraph(),
@@ -934,6 +1026,10 @@ it('updates selected peak addresses without scanning offscreen highlights', () =
   } finally {
     lookups.mockRestore();
   }
+  show(overview);
+  presentation.reset(true);
+  show(empty);
+  expect(selected()).toMatchObject({ address: { source: 'object' } });
   show(overview);
   show(exact);
   expect(selected()).toMatchObject({ address: { source: 'object' } });

@@ -953,12 +953,75 @@ export function buildHighlights(
   if (result.length === 0) {
     return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: EMPTY_CHUNK_COUNTS };
   }
-  result.sort((left, right) => compareSlotToHighlight(index, index.slots.get(left.id)!, right));
+  sortHighlights(index, result);
   return {
     targets: Object.freeze(result),
     selectionChunkCounts:
       selectionChunkCounts.size === 0 ? EMPTY_CHUNK_COUNTS : selectionChunkCounts,
   };
+}
+
+function sortHighlights(index: TargetIndex, targets: HighlightTarget[]): void {
+  targets.sort((left, right) => compareSlotToHighlight(index, index.slots.get(left.id)!, right));
+}
+
+// Within one installation a row is immutable. A new cut can still replace
+// its carrier or move its slot. Roles change separately at frame preparation.
+export function restagePyramidHighlights(
+  index: PyramidTargets,
+  current: HighlightState,
+  selected: ReadonlySet<string>,
+  hover: string | null,
+  focus: string | null,
+): HighlightState {
+  const { targets } = current;
+  const expected =
+    selected.size +
+    Number(hover !== null && !selected.has(hover)) +
+    Number(focus !== null && focus !== hover && !selected.has(focus));
+  if (targets.length !== expected) {
+    // A formerly absent ID may have just arrived.
+    return buildHighlights(index, [...selected], hover, focus);
+  }
+  const { snapshot, containerCount } = index;
+  assertPyramidAttached(snapshot);
+  let changed: HighlightTarget[] | undefined;
+  let last = -1;
+  let reordered = false;
+  for (let i = 0; i < targets.length; i++) {
+    const item = targets[i]!;
+    const slot = index.slots.get(item.id);
+    if (slot === undefined) {
+      changed ??= targets.slice(0, i);
+      continue;
+    }
+    const rank = slot - containerCount;
+    const order = rank < 0 ? snapshot.objects.length + slot : rank;
+    reordered ||= order < last;
+    last = order;
+    if (
+      item.storage === 'pyramid' &&
+      item.version === snapshot.part.ref.version &&
+      (item.kind === 'container'
+        ? rank < 0 && item.partId === primaryCarrier(snapshot, slot)
+        : rank >= 0 && sameRow(item.address, snapshot.addresses[rank]!))
+    ) {
+      changed?.push(item);
+    } else {
+      changed ??= targets.slice(0, i);
+      changed.push(highlightFor(index, item.id, slot, ROLES_BY_MASK.indexOf(item.roles), false));
+    }
+  }
+  if (reordered) {
+    sortHighlights(index, (changed ??= [...targets]));
+  }
+  return changed
+    ? { targets: Object.freeze(changed), selectionChunkCounts: EMPTY_CHUNK_COUNTS }
+    : current;
+}
+
+function sameRow(a: PyramidAddress, b: PyramidAddress): boolean {
+  return a === b || (a.partId === b.partId && a.source === b.source && a.row === b.row);
 }
 
 /**
@@ -976,6 +1039,7 @@ export function patchHighlights(
   nextFocus: string | null,
   selectionDelta?: SelectionDelta,
   view: TargetIndex['view'] = index.view,
+  staged = false,
 ): HighlightPatch | null {
   let chunkKey = -1;
   let chunkDelta = 0;
@@ -1037,7 +1101,7 @@ export function patchHighlights(
         return;
       }
       const address = pyramidAddress(snapshot, rank, view)!;
-      if (item.address === address) {
+      if (sameRow(item.address, address)) {
         return;
       }
       merged ??= [...current.targets];
@@ -1046,10 +1110,14 @@ export function patchHighlights(
       changes.push(replacement);
     }
 
-    // On a stable index only visible rows can override the default address.
-    // Include departing peaks so a hidden selection returns to its exact row.
-    if (previous && view && previous.slots.length + view.slots.length < current.targets.length) {
-      for (const shown of [previous, view]) {
+    // A staged index starts at the default addresses. A reset can also
+    // clear the previous view, but may still have departing peak overrides.
+    if (
+      view &&
+      (previous || staged) &&
+      (previous?.slots.length ?? 0) + view.slots.length < current.targets.length
+    ) {
+      for (const shown of previous ? [previous, view] : [view]) {
         for (let i = 0; i < shown.slots.length; i++) {
           const slot = shown.slots[i]!;
           const rank = slot - index.containerCount;
@@ -1220,10 +1288,16 @@ export function sameHighlights(
   a: readonly HighlightTarget[],
   b: readonly HighlightTarget[],
 ): boolean {
+  if (a === b) {
+    return true;
+  }
   return (
     a.length === b.length &&
     a.every((left, i) => {
       const right = b[i]!;
+      if (left === right) {
+        return true;
+      }
       if (
         left.kind !== right.kind ||
         left.id !== right.id ||
@@ -1239,9 +1313,7 @@ export function sameHighlights(
           left.partId === right.partId &&
           samePyramidVersion(left.version, right.version) &&
           (left.kind === 'container' ||
-            (right.kind !== 'container' &&
-              left.address.source === right.address.source &&
-              left.address.row === right.address.row))
+            (right.kind !== 'container' && sameRow(left.address, right.address)))
         );
       }
       if (left.kind === 'container' || right.kind === 'container') {

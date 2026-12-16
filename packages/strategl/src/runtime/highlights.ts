@@ -66,10 +66,10 @@ interface RetainedContour {
 }
 
 // The installation owns page IDs. Each projection indexes only the entries
-// it has acquired, by immutable source records that survive slot changes.
+// it has acquired and checks their immutable source before reusing them.
 interface PyramidContours {
   readonly ids: { readonly namespace: string; next: number };
-  readonly entries: WeakMap<PyramidObject | PackedFragment, Entry>;
+  readonly entries: ReadonlyMap<string, Entry>;
   debug: DebugFlags;
 }
 
@@ -92,6 +92,7 @@ interface Piece {
 
 interface Entry {
   target: HighlightTarget;
+  readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
   readonly contours: Piece[];
   ground?: Map<GroundContour, RetainedContour>;
@@ -190,7 +191,7 @@ export function createHighlights(
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const retained: PyramidContours | undefined = pyramid
-    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries: new WeakMap(), debug }
+    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries, debug }
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
@@ -610,6 +611,7 @@ export function createHighlights(
     } else {
       entry = {
         target,
+        source: pyramid && sourceOf(target),
         patchRevision: 0,
         contours: [],
         decorations: [],
@@ -617,7 +619,6 @@ export function createHighlights(
         isoShapes: new Map(),
       };
       entries.set(target.id, entry);
-      retained?.entries.set(sourceOf(target), entry);
       forgetEstimate(target.id);
     }
     return entry;
@@ -626,8 +627,12 @@ export function createHighlights(
   // Transfer all ready variants at selection sync, including the ones outside
   // the new cut. Each side can still add, drop or roll back its own pieces.
   function inherit(target: HighlightTarget, prior: PyramidContours): void {
-    const old = prior.entries.get(sourceOf(target));
-    if (!old || dominantRole(old.target) !== dominantRole(target)) {
+    const old = prior.entries.get(target.id);
+    if (
+      !old ||
+      old.source !== sourceOf(target) ||
+      dominantRole(old.target) !== dominantRole(target)
+    ) {
       return;
     }
     const entry = upsert(target);
@@ -697,7 +702,7 @@ export function createHighlights(
         targets?.set(change.id, change);
         if (!lod || entries.has(change.id)) {
           upsert(change);
-        } else if (retained && prior) {
+        } else if (retained && prior?.entries.size) {
           inherit(change, prior);
         }
       }
@@ -732,7 +737,6 @@ export function createHighlights(
 
   function evict(id: string, entry: Entry): void {
     entries.delete(id);
-    retained?.entries.delete(sourceOf(entry.target));
     releaseGround(entry);
     remove(entry.contours);
     remove(entry.decorations);
@@ -955,10 +959,13 @@ export function createHighlights(
       if (disposed) {
         return;
       }
-      const next = new Set(incoming.map((target) => target.id));
-      for (const id of (targets ?? entries).keys()) {
-        if (!next.has(id)) {
-          drop(id);
+      const active = targets ?? entries;
+      if (active.size) {
+        const next = new Set(incoming.map((target) => target.id));
+        for (const id of active.keys()) {
+          if (!next.has(id)) {
+            drop(id);
+          }
         }
       }
       apply(incoming);
