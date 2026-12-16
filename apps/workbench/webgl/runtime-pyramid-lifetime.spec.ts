@@ -11,6 +11,51 @@ import {
 } from './pyramid-fixture.js';
 import { runtimePage } from './runtime-fixture.js';
 
+test('a retained cancellation listener and stalled lookup release every revoked map', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const proof = await page.evaluateHandle(async () => {
+    const { engine, step, ticks } = window.runtimeLab;
+    const { scene } = window.pyramidLab;
+    const watched: WeakRef<PyramidSource>[] = [];
+    const queued: (() => void)[] = [];
+    const stalled = new Promise<null>(() => {});
+    for (let i = 0; i < 12; i++) {
+      const source = { ...scene.source, locate: () => stalled };
+      watched.push(new WeakRef(source));
+      engine.setScene({ ...scene, source }, { lod: { maxInstances: 32_000 } });
+      await ticks(1);
+      step();
+      const pending = engine.pyramid!.reveal('unknown', {
+        signal: {
+          aborted: false,
+          addEventListener(_type, listener) {
+            queued.push(listener);
+          },
+          removeEventListener() {},
+        },
+      });
+      engine.setScene(null);
+      if ((await pending) !== 'cancelled') {
+        throw new Error('Expected a pending lookup at revocation');
+      }
+    }
+    engine.dispose();
+    return { watched, queued, stalled };
+  });
+  const session = await page.context().newCDPSession(page);
+  await session.send('HeapProfiler.collectGarbage');
+  await session.detach();
+  expect(
+    await proof.evaluate(({ watched, queued }) => ({
+      listeners: queued.length,
+      live: watched.flatMap((ref, i) => (ref.deref() ? [i] : [])),
+    })),
+  ).toEqual({ listeners: 12, live: [] });
+});
+
 test('rejects invalid source options before reading accents or calling the host', async ({
   page,
 }) => {

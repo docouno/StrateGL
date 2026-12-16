@@ -1677,8 +1677,9 @@ export function createInteractionControllerWithLifetime(
     };
   }
 
-  const controller: ActiveController = {
-    ...commands(false),
+  // Spreading commands before a getter can keep its closed-over scene in
+  // V8's cached allocation site after the controller has been released.
+  const properties: Omit<ActiveController, keyof InputCommands> = {
     get snapshot() {
       const { snapshot } = index;
       return index.storage === 'snapshot' && isResident(snapshot)
@@ -1794,6 +1795,7 @@ export function createInteractionControllerWithLifetime(
       return createUnsubscribe(listeners, entry);
     },
   };
+  const controller: ActiveController = Object.assign(properties, commands(false));
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
     input: commands(true),
