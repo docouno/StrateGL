@@ -381,6 +381,11 @@ function renderer() {
     batchSceneChunks(apply: () => void) {
       apply();
     },
+    clearSceneChunks() {
+      pages.clear();
+      costs.clear();
+      contacts.clear();
+    },
     installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
       pages.set(id, chunk.source);
       let rows = 0;
@@ -463,7 +468,7 @@ function graphSurface() {
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
-    releaseSceneChunks: batch,
+    commitSceneChunks: batch,
     visitPages() {
       throw new Error('Progressive graphs have no ground labels');
     },

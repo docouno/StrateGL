@@ -270,6 +270,67 @@ for (const mode of ['plan', 'isometric'] as const) {
   );
 }
 
+test('releases both projections of an evicted terminal before switching materials', async ({
+  page,
+}) => {
+  const { data, cache, centers } = leaves();
+  await pyramidPage(page, { initial: data, cache: data.rootCache, mode: 'plan' });
+  await ready(page);
+  const result = await page.evaluate(
+    async ({ data, cache, centers }) => {
+      const { engine, gl, pack, step, ticks } = window.runtimeLab;
+      const source = window.pyramidLab;
+      const lod = { maxInstances: 32000 };
+      async function settle() {
+        for (let i = 0; i < 30; i++) {
+          const stats = step(200);
+          if (stats.pyramid?.state === 'ready' && !stats.pyramid.detail.pending && stats.idle) {
+            return;
+          }
+          await ticks(1);
+        }
+        throw Error('Map did not settle');
+      }
+      engine.flyTo({ centerU: 12, centerV: 12, zoom: 0.2 }, 0);
+      step();
+      engine.setScene(source.prepare(data, cache), { lod });
+      await settle();
+      const map = engine.pyramid!;
+      const edge = await map.loadEntityEdges({ kind: 'edge', edgeId: 'e1' });
+      if (edge.status !== 'found') {
+        throw Error('Missing edge');
+      }
+      map.setEdgeHighlight(edge.edge);
+      for (const id of ['B', 'A']) {
+        engine.flyTo({ ...centers[id]!, zoom: 256 }, 0);
+        await settle();
+        engine.setViewMode('isometric');
+        await settle();
+      }
+      const remove = gl.deleteBuffer.bind(gl);
+      let replaced = false;
+      gl.deleteBuffer = (buffer) => {
+        remove(buffer);
+        const state = engine.getStats().pyramid;
+        if (state?.state === 'ready' && state.detail.evictions) {
+          gl.deleteBuffer = remove;
+          engine.setScene(null);
+          engine.setWorldPack(pack());
+          replaced = true;
+        }
+      };
+      engine.flyTo({ ...centers.C!, zoom: 256 }, 0);
+      for (let i = 0; i < 30 && !replaced; i++) {
+        step(200);
+        await ticks(1);
+      }
+      return { replaced, state: engine.getStats().state, edge: engine.highlightedEdgeId };
+    },
+    { data, cache, centers },
+  );
+  expect(result).toEqual({ replaced: true, state: 'ready', edge: null });
+});
+
 test('resolves a regrouped terminal only through a fresh edge from the new map', async ({
   page,
 }) => {

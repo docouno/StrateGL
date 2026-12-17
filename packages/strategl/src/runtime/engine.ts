@@ -843,6 +843,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function mutatePages(update: () => void): void {
+    mutate(() => backend!.commitSceneChunks(update, true));
+  }
+
   function batchHighlights(update: () => void): void {
     if (backend) {
       backend.batchSceneChunks(update, true);
@@ -1519,7 +1523,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         if (oldHighlights || previous) {
-          renderer.batchSceneChunks(() => {
+          renderer.commitSceneChunks(() => {
             oldHighlights?.dispose();
             previous?.release(renderer);
           }, true);
@@ -1561,7 +1565,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         failure ??= { error };
       }
       if (nextMap) {
-        renderer.batchSceneChunks(() => {
+        renderer.commitSceneChunks(() => {
           nextMap!.commit(renderer);
           oldHighlights?.dispose();
         }, true);
@@ -1625,7 +1629,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (nextMap && staging === nextMap) {
         const abandoned = stagedOverlay;
         staging = stagedOverlay = undefined;
-        renderer.batchSceneChunks(() => {
+        renderer.commitSceneChunks(() => {
           abandoned?.dispose();
           nextMap!.rollback(renderer);
         }, true);
@@ -1805,7 +1809,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearPreviews: boolean,
   ): void {
     try {
-      renderer?.releaseSceneChunks(() => {
+      renderer?.commitSceneChunks(() => {
         graphHost.dropPending();
         outgoing.disposeHighlights();
         if (clearPreviews) {
@@ -1814,6 +1818,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         outgoing.edge?.release(renderer);
         outgoing.previous?.release(renderer);
+        // A progressive upload can be interrupted before handing its
+        // binding to the host. Its pages also belong to the outgoing scene.
+        renderer.clearSceneChunks();
       });
     } finally {
       // Removing a focused tree can synchronously close the engine or install
@@ -2000,7 +2007,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (presented.mode === 'isometric' || next.overview) {
           shapeRevision++;
         }
-        previews!.clear();
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
         discardPresentation();
@@ -2012,7 +2018,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      renderer.batchSceneChunks(() => {
+      renderer.commitSceneChunks(() => {
+        if (changingPack) {
+          previews!.clear();
+        }
         highlights?.dispose();
         if (debug !== initialDebug) {
           nextHighlights.setDebug(debug);
@@ -2089,15 +2098,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     generation++;
     world = nextWorld;
     worldPack = getWorldPackSnapshot(nextWorld);
-    mutate(() => {
-      renderer.batchSceneChunks(() => {
-        previews?.clear();
-        previews?.resetCommitted();
-        for (const id of previousWorld.templates.keys()) {
-          renderer.setTemplate(id, null);
-        }
-        registerPack(renderer, nextWorld);
-      });
+    mutatePages(() => {
+      previews?.clear();
+      previews?.resetCommitted();
+      for (const id of previousWorld.templates.keys()) {
+        renderer.setTemplate(id, null);
+      }
+      registerPack(renderer, nextWorld);
     });
   }
 
@@ -2270,7 +2277,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
               if (token === lifetime && scene?.storage === 'pyramid') {
                 const active = scene;
                 const renderer = backend!;
-                renderer.batchSceneChunks(() => {
+                renderer.commitSceneChunks(() => {
                   for (const id of partIds) {
                     if (residentEdge?.anchors && usesPart(residentEdge.anchors, id)) {
                       residentEdge.anchors = undefined;
@@ -2353,15 +2360,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (drawingHighlights && drawingHighlights === highlights) {
         return;
       }
-      mutate(() =>
-        batchHighlights(() => {
-          if (changes) {
-            highlights?.apply(changes);
-          } else {
-            highlights?.sync(controller!.getHighlights());
-          }
-        }),
-      );
+      mutatePages(() => {
+        if (changes) {
+          highlights?.apply(changes);
+        } else {
+          highlights?.sync(owner.getHighlights());
+        }
+      });
     });
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
@@ -2450,7 +2455,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         nextHighlights.setDebug(debug);
       }
       highlights = nextHighlights;
-      renderer.batchSceneChunks(() => {
+      renderer.commitSceneChunks(() => {
         binding.install(renderer);
         if (highlights === nextHighlights && !backendFailed()) {
           nextHighlights.sync(owner.getHighlights());
@@ -2734,7 +2739,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           : 'patchAttribute is only supported on explicit scenes mounted via scene/setScene, not progressive graphs',
       );
       const current = scene;
-      return mutate(() => {
+      let applied: AttributePatch | null = null;
+      mutatePages(() => {
         const expectedPatch = ++patchGeneration;
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
@@ -2763,13 +2769,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           shapeRevision++;
         }
         if (reshaped.length > 0) {
-          batchHighlights(() => highlights?.patch(id, displayed));
+          highlights?.patch(id, displayed);
         }
         if (visualChanged || changedSummary) {
           invalidate();
         }
-        return patch;
+        applied = patch;
       });
+      return applied;
     },
     setWorldPack(pack) {
       const renderer = alive();
@@ -2903,7 +2910,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ) {
         return;
       }
-      mutate(() => {
+      mutatePages(() => {
         previews!.set(next, world, debug);
         previewRevision++;
         previewsDirty = true;
@@ -2918,14 +2925,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
         return;
       }
-      mutate(() => {
+      mutatePages(() => {
         debug = next;
-        batchHighlights(() => {
-          highlights?.setDebug(next);
-          if (!disposed && debug === next) {
-            graphHost.setDebug(next);
-          }
-        });
+        highlights?.setDebug(next);
+        if (!disposed && debug === next) {
+          graphHost.setDebug(next);
+        }
         if (!disposed && debug === next) {
           previews?.setDebug(next);
           invalidate();

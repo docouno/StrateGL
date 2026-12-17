@@ -21,7 +21,6 @@ export interface ShaderSource<U extends string> {
 
 export class GLResources {
   private readonly owned = new Map<object, () => void>();
-  private retiring: object[] | undefined;
 
   constructor(readonly gl: WebGL2RenderingContext) {}
 
@@ -34,36 +33,9 @@ export class GLResources {
   }
 
   remove(resource: object): void {
-    if (this.retiring) {
-      this.retiring.push(resource);
-    } else {
-      this.release(resource);
-    }
-  }
-
-  private release(resource: object): void {
     const free = this.owned.get(resource);
     this.owned.delete(resource);
     free?.();
-  }
-
-  /** Unlink a scene before the first GL deletion can run a host callback.
-   * Disposal can still claim every object left in the batch. */
-  deferRemovals(update: () => void): void {
-    if (this.retiring) {
-      update();
-      return;
-    }
-    const pending: object[] = [];
-    this.retiring = pending;
-    try {
-      update();
-    } finally {
-      this.retiring = undefined;
-      for (const resource of pending) {
-        this.release(resource);
-      }
-    }
   }
 
   dispose(): void {
@@ -74,7 +46,7 @@ export class GLResources {
         gl.useProgram(null);
       }
       for (const resource of this.owned.keys()) {
-        this.release(resource);
+        this.remove(resource);
       }
     }
     this.owned.clear();

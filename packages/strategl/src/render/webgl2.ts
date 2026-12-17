@@ -66,7 +66,10 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
-  releaseSceneChunks(update: () => void): void;
+  /** Publish all registrations in a scene edit before its first WebGL call. */
+  commitSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  /** Drop every scene registration, including pages still being prepared. */
+  clearSceneChunks(): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
@@ -110,14 +113,8 @@ export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
 ): OwnedWebGL2Backend {
-  const { backend, batchSceneChunks, releaseSceneChunks, installSceneChunk, visitPages } =
-    createBackend(canvas, options, true);
-  return Object.assign(backend, {
-    batchSceneChunks,
-    releaseSceneChunks,
-    installSceneChunk,
-    visitPages,
-  });
+  const { backend, scene } = createBackend(canvas, options, true);
+  return Object.assign(backend, scene);
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -619,12 +616,26 @@ function createBackend(
     }
   }
 
-  function releaseSceneChunks(update: () => void): void {
+  function commitSceneChunks(update: () => void, onlyIfMutated = false): void {
     const active = renderer;
-    if (active && state === 'ready') {
-      batchSceneChunks(() => active.resources.deferRemovals(update));
-    } else {
-      update();
+    if (bindingOwner || state !== 'ready' || !active) {
+      batchSceneChunks(update, onlyIfMutated);
+      return;
+    }
+    // Even a context query can synchronously install another scene. Give
+    // nested edits the complete set of pages, templates and overlays. Their
+    // writes join the same queue behind the edit they observed.
+    bindingOwner = active;
+    try {
+      batchSceneChunks(update, onlyIfMutated);
+    } finally {
+      try {
+        flushGpu(active);
+      } catch (cause) {
+        fail(cause);
+      } finally {
+        releaseBindings(active);
+      }
     }
   }
 
@@ -638,6 +649,14 @@ function createBackend(
       (active) => uploadChunk(active, id, source, preview, () => chunks.get(id) === chunk),
       'Update render chunk',
     );
+  }
+
+  function clearSceneChunks(): void {
+    for (const [id, chunk] of chunks) {
+      if (!chunk.preview) {
+        backend.setChunk(id, null);
+      }
+    }
   }
 
   function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
@@ -672,10 +691,14 @@ function createBackend(
     }
   };
 
-  type Backend = Omit<
-    OwnedWebGL2Backend,
-    'batchSceneChunks' | 'releaseSceneChunks' | 'installSceneChunk' | 'visitPages'
-  >;
+  const scene = {
+    batchSceneChunks,
+    commitSceneChunks,
+    clearSceneChunks,
+    installSceneChunk,
+    visitPages,
+  };
+  type Backend = Omit<OwnedWebGL2Backend, keyof typeof scene>;
   const backend: Backend = {
     get contextLost() {
       return context.isContextLost();
@@ -843,7 +866,10 @@ function createBackend(
         // A patch keeps the registration alive for earlier queued writes.
         owner.source = source;
       }
-      updateGpu((active) => active.patchInstances(id, source, ranges));
+      updateGpu(
+        (active) => active.patchInstances(id, source, ranges),
+        'Update retained instance ranges',
+      );
     },
 
     setOverlay(id, overlay) {
@@ -981,12 +1007,5 @@ function createBackend(
       ...(clipCss ? { clipCss: readRect(clipCss) } : {}),
     });
   }
-  return {
-    backend,
-    batchSceneChunks,
-    releaseSceneChunks,
-    installSceneChunk,
-    visitPages,
-    drawTransition,
-  };
+  return { backend, scene, drawTransition };
 }

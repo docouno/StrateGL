@@ -913,7 +913,6 @@ export class WebGLRenderer {
       }
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    this.resources.check('Update retained instance ranges');
   }
 
   setChunk(id: ResourceId, source: RenderChunk | null, isCurrent?: () => boolean): boolean {
