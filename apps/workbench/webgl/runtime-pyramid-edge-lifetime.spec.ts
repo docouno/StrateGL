@@ -244,7 +244,14 @@ for (const trigger of ['blur', 'deleteBuffer'] as const) {
   }
 }
 
-for (const stage of ['clear', 'drawArraysInstanced', 'drawElementsInstanced'] as const) {
+for (const stage of [
+  'clear',
+  'uniform4f',
+  'uniform1f',
+  'bindVertexArray',
+  'drawArraysInstanced',
+  'drawElementsInstanced',
+] as const) {
   test('stops both sides of a revoked blend during ' + stage, async ({ page }) => {
     await openTrace(page);
     const rows = await page.evaluateHandle(traceRows);
@@ -265,6 +272,9 @@ for (const stage of ['clear', 'drawArraysInstanced', 'drawElementsInstanced'] as
         value: new Proxy(original, {
           apply(target, receiver, args) {
             const value: unknown = Reflect.apply(target, receiver, args);
+            if (stage === 'bindVertexArray' && !gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING)) {
+              return value;
+            }
             Object.defineProperty(gl, stage, { value: original });
             if (stage === 'clear') {
               engine.setScene(null);
@@ -307,6 +317,76 @@ for (const stage of ['clear', 'drawArraysInstanced', 'drawElementsInstanced'] as
       state: 'ready',
       edge: null,
       replaced: true,
+      remaining: 0,
+    });
+    await rows.dispose();
+  });
+}
+
+for (const stage of ['bindBuffer', 'bindVertexArray', 'vertexAttribPointer'] as const) {
+  test('keeps route bindings private across replacement in ' + stage, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(async ({ first, map }, stage) => {
+      const { engine, step, gl, ticks, trace } = window.runtimeLab;
+      const original = gl[stage].bind(gl);
+      let armed = stage !== 'bindVertexArray';
+      if (!armed) {
+        window.runtimeLab.afterUpload = () => {
+          delete window.runtimeLab.afterUpload;
+          armed = true;
+        };
+      }
+      let interrupted = false;
+      Object.defineProperty(gl, stage, {
+        configurable: true,
+        value: new Proxy(original, {
+          apply(target, receiver, args) {
+            const value: unknown = Reflect.apply(target, receiver, args);
+            if (!armed || (stage !== 'vertexAttribPointer' && args.includes(null))) {
+              return value;
+            }
+            Object.defineProperty(gl, stage, { value: original });
+            interrupted = true;
+            engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32000 } });
+            return value;
+          },
+        }),
+      });
+      map.setEdgeHighlight(first);
+      const during = step();
+      const clean =
+        gl.getParameter(gl.VERTEX_ARRAY_BINDING) === null &&
+        gl.getParameter(gl.ARRAY_BUFFER_BINDING) === null &&
+        Array.from(
+          { length: 12 },
+          (_, i) => gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_ENABLED) as boolean,
+        ).every((enabled) => !enabled);
+      for (let i = 0; i < 10 && !engine.pyramid; i++) {
+        await ticks(1);
+        step();
+      }
+      const state = engine.getStats().state;
+      const replaced = engine.pyramid !== null && engine.pyramid !== map;
+      const error = gl.getError();
+      engine.dispose();
+      return {
+        interrupted,
+        clean,
+        edge: during.edgeHighlight,
+        state,
+        replaced,
+        error,
+        remaining: trace.createdBuffers - trace.deletedBuffers,
+      };
+    }, stage);
+    expect(result).toEqual({
+      interrupted: true,
+      clean: true,
+      edge: null,
+      state: 'ready',
+      replaced: true,
+      error: 0,
       remaining: 0,
     });
     await rows.dispose();

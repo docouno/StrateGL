@@ -36,6 +36,7 @@ import { WebGL2Error } from './webgl-resources.js';
 export type { DetailBlend };
 
 type Canvas = typeof globalThis extends { HTMLCanvasElement: { prototype: infer E } } ? E : never;
+type GpuUpdate = (active: WebGLRenderer) => void;
 
 export interface WebGL2Backend extends RenderBackend {
   readonly error: WebGL2Error | null;
@@ -168,6 +169,8 @@ function createBackend(
   let viewNumber = 0;
   let batchingSceneChunks = false;
   let batchedGpuOps = false;
+  let bindingOwner: WebGLRenderer | null = null;
+  let deferred: GpuUpdate[] | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -200,10 +203,33 @@ function createBackend(
   function releaseRenderer(): void {
     epoch++;
     cancelPoll();
-    renderer?.dispose();
+    const active = renderer;
     renderer = null;
     gpuRenderer = null;
     pendingChunkUploads = pendingPreviewUploads = 0;
+    if (active && bindingOwner === active) {
+      active.interruptDraw();
+    } else {
+      active?.dispose();
+    }
+  }
+
+  function releaseContext(): void {
+    if (ownsContext && !context.isContextLost()) {
+      context.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+
+  function releaseBindings(active: WebGLRenderer): void {
+    deferred = undefined;
+    bindingOwner = null;
+    // Disposal can detach a generation while its VAO is still being set up.
+    if (renderer !== active) {
+      active.dispose();
+      if (state === 'disposed') {
+        releaseContext();
+      }
+    }
   }
 
   function uploadChunk(
@@ -386,6 +412,7 @@ function createBackend(
         return;
       }
       pollTimer = null;
+      bindingOwner = generation;
       try {
         if (!generation.poll(completionEnum)) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
@@ -409,6 +436,8 @@ function createBackend(
       } catch (cause) {
         fail(cause);
         return;
+      } finally {
+        releaseBindings(generation);
       }
       try {
         transition('ready');
@@ -445,22 +474,46 @@ function createBackend(
     return state !== 'disposed' && state !== 'failed';
   }
 
-  function updateGpu(apply: (active: WebGLRenderer) => void, chunkOperation?: string): void {
-    if (state === 'ready' && renderer && !context.isContextLost()) {
-      try {
-        const active = renderer;
-        active.interruptDraw();
+  // A host can replace the scene inside a GL call. Descriptors change
+  // immediately, but the current upload or draw still owns the bindings.
+  // Drain nested writes in order before returning to the outer caller.
+  function flushGpu(active: WebGLRenderer): void {
+    if (deferred) {
+      for (const apply of deferred) {
+        if (context.isContextLost() || renderer !== active || state !== 'ready') {
+          break;
+        }
         apply(active);
-        if (renderer !== active || state !== 'ready' || context.isContextLost()) {
-          return;
+      }
+    }
+  }
+
+  function updateGpu(apply: GpuUpdate, chunkOperation?: string): void {
+    const active = renderer;
+    if (state === 'ready' && active && !context.isContextLost() && renderer === active) {
+      const operation = batchingSceneChunks ? undefined : chunkOperation;
+      if (batchingSceneChunks) {
+        batchedGpuOps = true;
+      }
+      if (bindingOwner) {
+        active.interruptDraw();
+        (deferred ??= []).push(apply);
+        if (operation) {
+          deferred.push((target) => target.resources.check(operation));
         }
-        if (batchingSceneChunks) {
-          batchedGpuOps = true;
-        } else if (chunkOperation) {
-          active.resources.check(chunkOperation);
+        return;
+      }
+      bindingOwner = active;
+      try {
+        apply(active);
+        if (operation && !context.isContextLost() && renderer === active && state === 'ready') {
+          active.resources.check(operation);
         }
+        flushGpu(active);
       } catch (cause) {
         fail(cause);
+      } finally {
+        releaseBindings(active);
       }
     }
   }
@@ -787,8 +840,8 @@ function createBackend(
       canvas.removeEventListener('webglcontextrestored', onRestored);
       releaseRenderer();
       clearDescriptors();
-      if (ownsContext && !context.isContextLost()) {
-        context.getExtension('WEBGL_lose_context')?.loseContext();
+      if (!bindingOwner) {
+        releaseContext();
       }
       transition('disposed');
     },
@@ -799,7 +852,7 @@ function createBackend(
     blend?: DetailBlend,
     labels?: LabelBatches,
   ): boolean {
-    if (state !== 'ready' || !renderer || context.isContextLost()) {
+    if (bindingOwner || state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
     }
     // The engine supplies its own reusable frame. Standalone callers can
@@ -847,9 +900,11 @@ function createBackend(
         checkView(view);
       }
     }
+    bindingOwner = active;
     try {
       const submitted = active.draw(frame, chunks, transition, blend, labels);
-      if (submitted === undefined || renderer !== active || context.isContextLost()) {
+      if (submitted === undefined || context.isContextLost() || renderer !== active || deferred) {
+        flushGpu(active);
         return false;
       }
       submittedInstances = submitted;
@@ -861,6 +916,8 @@ function createBackend(
     } catch (cause) {
       fail(cause);
       return false;
+    } finally {
+      releaseBindings(active);
     }
   }
 

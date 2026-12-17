@@ -164,7 +164,7 @@ test('rebinds the interrupted mesh after uploading a different chunk or overlay'
   expect(proof.deleted).toEqual(proof.created);
 });
 
-for (const operation of ['dispose', 'loss']) {
+for (const operation of ['dispose', 'dispose during bind', 'dispose during setup', 'loss']) {
   test('keeps standalone overlay ' + operation + ' terminal during upload', async ({ page }) => {
     await mountRenderer(page);
     const proof = await page.evaluate(async (operation) => {
@@ -178,14 +178,30 @@ for (const operation of ['dispose', 'loss']) {
       const lost = new Promise((resolve) =>
         canvas.addEventListener('webglcontextlost', resolve, { once: true }),
       );
-      lab.afterUpload = () => {
-        delete lab.afterUpload;
-        if (operation === 'dispose') {
+      if (operation === 'dispose during bind') {
+        const bind = gl.bindBuffer.bind(gl);
+        gl.bindBuffer = (target, buffer) => {
+          gl.bindBuffer = bind;
           backend.dispose();
-        } else {
-          gl.getExtension('WEBGL_lose_context')!.loseContext();
-        }
-      };
+          bind(target, buffer);
+        };
+      } else if (operation === 'dispose during setup') {
+        const pointer = gl.vertexAttribPointer.bind(gl);
+        gl.vertexAttribPointer = (...args) => {
+          gl.vertexAttribPointer = pointer;
+          pointer(...args);
+          backend.dispose();
+        };
+      } else {
+        lab.afterUpload = () => {
+          delete lab.afterUpload;
+          if (operation === 'dispose') {
+            backend.dispose();
+          } else {
+            gl.getExtension('WEBGL_lose_context')!.loseContext();
+          }
+        };
+      }
       backend.setOverlay('a', lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]));
       if (operation === 'loss') {
         await lost;
