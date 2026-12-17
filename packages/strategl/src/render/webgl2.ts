@@ -657,9 +657,8 @@ function createBackend(
       return submittedInstances;
     },
     instanceCount(id, frame) {
-      return state === 'ready' && !context.isContextLost()
-        ? renderer!.instanceCount(id, frame.palette)
-        : 0;
+      // Pricing uses CPU metadata. Check the context at frame boundaries, never per page.
+      return state === 'ready' && renderer ? renderer.instanceCount(id, frame.palette) : 0;
     },
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);

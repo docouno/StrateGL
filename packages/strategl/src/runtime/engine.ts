@@ -1645,7 +1645,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function presentedView(): CameraView | null {
-    return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
+    if (!shown || backend?.state !== 'ready') {
+      return null;
+    }
+    // The context query can synchronously hide or replace the displayed scene.
+    const binding = scene;
+    return !backend.contextLost && shown && scene === binding ? presented : null;
   }
 
   function canResolve(): boolean {

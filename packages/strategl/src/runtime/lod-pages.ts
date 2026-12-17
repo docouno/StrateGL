@@ -807,11 +807,11 @@ export function createLodFrame(
   }
   let appendIntact: (() => boolean) | undefined;
   function ready() {
+    // The engine's submission guard already checks the context. A query can
+    // withdraw this cut, so verify its owner after the last external call.
     return (
-      isCurrent() &&
-      (!appendIntact || appendIntact()) &&
-      renderer.state === 'ready' &&
-      !renderer.contextLost
+      (appendIntact ? appendIntact() : renderer.state === 'ready' && !renderer.contextLost) &&
+      isCurrent()
     );
   }
   let choice: Selection;

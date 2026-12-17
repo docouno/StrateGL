@@ -394,6 +394,81 @@ for (const stage of [
   });
 }
 
+for (const stage of ['LOD preparation', 'canvas reveal', 'frame notification'] as const) {
+  test('keeps the previous route withdrawn during ' + stage, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(
+      ({ first, map }, { stage, graph }) => {
+        const { engine, canvas, gl, layout, frames, step, trace } = window.runtimeLab;
+        const lab = window.pyramidLab;
+        if (stage === 'canvas reveal') {
+          engine.setScene(layout.packScene(layout.layoutGraph(graph)), { routing: true });
+          engine.setEdgeHighlight('e13');
+          engine.flyTo({ centerU: 10, centerV: 14, zoom: 10 }, 0);
+        } else {
+          map.setEdgeHighlight(first);
+        }
+        step();
+        // Locate the last two checks before onFrame on an unchanged view.
+        const lost = gl.isContextLost.bind(gl);
+        let checks = 0;
+        let notify = 0;
+        gl.isContextLost = () => {
+          checks++;
+          return lost();
+        };
+        lab.onFrame = () => {
+          notify = checks;
+        };
+        engine.setTheme('light');
+        const before = step();
+        delete lab.onFrame;
+        const published = frames.length;
+        checks = 0;
+        // The first two checks on a map guard frame entry and navigation.
+        const stopAt = stage === 'LOD preparation' ? 3 : notify - Number(stage === 'canvas reveal');
+        gl.isContextLost = () => {
+          const value = lost();
+          if (++checks === stopAt) {
+            gl.isContextLost = lost;
+            if (stage === 'LOD preparation') {
+              engine.dispose();
+            } else if (stage === 'canvas reveal') {
+              engine.setScene(lab.scene, { lod: { maxInstances: 32000 } });
+            } else {
+              engine.setScene(null);
+            }
+          }
+          return value;
+        };
+        engine.setTheme('dark');
+        const after = step();
+        const visible = canvas.checkVisibility({ visibilityProperty: true });
+        engine.dispose();
+        return {
+          edge: before.edgeHighlight?.edgeId,
+          interrupted: checks === stopAt && stopAt > 0,
+          published: frames.length - published,
+          remaining: trace.createdBuffers - trace.deletedBuffers,
+          stale: after.edgeHighlight,
+          visible,
+        };
+      },
+      { stage, graph: traceGraph() },
+    );
+    expect(result).toEqual({
+      edge: 'e13',
+      interrupted: true,
+      published: 0,
+      remaining: 0,
+      stale: null,
+      visible: false,
+    });
+    await rows.dispose();
+  });
+}
+
 for (const stage of ['bindBuffer', 'bindVertexArray', 'vertexAttribPointer'] as const) {
   test('keeps route bindings private across replacement in ' + stage, async ({ page }) => {
     await openTrace(page);
