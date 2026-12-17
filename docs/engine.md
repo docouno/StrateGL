@@ -88,12 +88,12 @@ export function dispose() {
 
 ## Opening and revoking a map
 
-Pass `scene: { source, limits, cache }` with a positive `lod.maxInstances`. The [map guide](precomputed-maps.md) covers the host's `loadPart` and `locate` methods and the separate limits for a single packet, the cache and each rendered view. Read `engine.getStats().pyramid` for current state. `onPyramidStateChange` reports state and error changes, so a ready map can emit more than one `ready` notification.
+Pass `scene: { source, limits, cache }` with a positive `lod.maxInstances`. The [map guide](precomputed-maps.md) covers the host's `loadPart`, `locate` and `loadEntityEdges` methods and the separate limits for a single packet, the cache and each rendered view. Read `engine.getStats().pyramid` for current state. `onPyramidStateChange` reports state and error changes, so a ready map can emit more than one `ready` notification.
 
 | State | Behavior |
 | --- | --- |
 | `loading` | The engine requests the root and waits for a successful frame. Subscriptions on the current interaction handle attach when this frame commits. |
-| `ready` | A complete frame with working input has been submitted. `engine.pyramid` now exposes [`reveal`](precomputed-maps.md#return-to-an-id) and `retry`. A detail failure keeps the map ready, with `error: null` and diagnostic information in `detail`. |
+| `ready` | A complete frame with working input has been submitted. `engine.pyramid` now exposes [`reveal`](precomputed-maps.md#return-to-an-id), `retry` and [edge lookup and highlighting](precomputed-maps.md#trace-one-edge). A detail failure keeps the map ready, with `error: null` and diagnostic information in `detail`. |
 | `error` | Opening failed. The view is empty. Inspect `pyramid.error` and, for an instance limit failure, `requiredInstances`. Retry by installing the scene again. |
 
 On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do next.
@@ -102,7 +102,7 @@ On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do 
 - `evictions` counts parts removed in this installation. `budgetBlocked` counts regions where a packet limit or the current cache budget prevents further loading. Resuming an evicted path includes the cost of reaching the next untested part. Waiting for a free request slot alone does not count. The [rendering diagnostics](#retained-data-and-diagnostics) separately describe the instance budget.
 - `failed` counts failed visible reads. `lastError` is either `null` or `{ operation, partId, error }`, with operation `'locate'` or `'part'` and a nullable part ID. Call `engine.pyramid.retry()` to repeat failed reads still needed by the current view. Leaving a region and returning also allows a fresh attempt. To retry a failed ID lookup, issue a new `reveal` command.
 
-Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle returns `'cancelled'` from `reveal` and ignores `retry`.
+Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle cancels `reveal` and `loadEntityEdges` and ignores `retry` and `setEdgeHighlight`. An edge read reports its own outcome, independently of `pyramid.detail`. To retry it, repeat the edge command.
 
 To revoke access, stop serving the old publication, drop host-owned values and pending confirmations, then call `engine.setScene(null)`. This synchronously hides the canvas, releases cached data and removes input, selections, pending work and accessibility labels, even without browser focus. Revocation also detaches subscriptions queued during loading. Late responses and WebGL context restoration cannot bring back the withdrawn map.
 
@@ -153,7 +153,9 @@ Map labels have no interaction targets. Picking through a plaque, changing names
 
 ## Highlight one edge
 
-Pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
+On a [precomputed map](precomputed-maps.md#trace-one-edge), use `map.loadEntityEdges` and pass the returned row to `map.setEdgeHighlight(edge)`. Clear it with `map.setEdgeHighlight(null)`. The map resolves the route from the current view. It requests no extra parts for the trace. Use `map.reveal(edge.target)` to move to the real destination. Calling `engine.setEdgeHighlight` on a loading or ready map throws.
+
+For a **local snapshot**, pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
 
 ```js
 import { mount } from 'strategl';
@@ -168,16 +170,17 @@ const engine = mount(host, {
 engine.setEdgeHighlight('cross');
 ```
 
-Use a known edge ID from the installed graph. Requesting the same ID again does nothing. Pass `null` to clear the request. Setting an unknown ID or requesting an edge without routing throws synchronously and preserves any previous request. Read `engine.highlightedEdgeId` for the active request (`string | null`) synchronously. It updates immediately on `setEdgeHighlight`, clears on scene replacement and `dispose`, and survives context loss. Route lookup is synchronous. The next drawable frame uploads only the last request, so intermediate selections allocate no GPU buffers. A successful `setScene` clears the request even for the same snapshot; supply `routing: true` again for the new installation. Enabling `routing: true` on a snapshot without physical leaves or with static corridors or routes throws before replacement. Scalar attribute edits, camera changes, themes and `setWorldPack` preserve the request.
+Use a known edge ID from the installed snapshot. Requesting the same ID again does nothing. Pass `null` to clear the request. Setting an unknown ID or requesting an edge without routing throws synchronously and preserves any previous request. Read `engine.highlightedEdgeId` for the active request (`string | null`) synchronously. It updates immediately on `setEdgeHighlight`, clears on scene replacement and `dispose`, and survives context loss. Route lookup is synchronous. The next drawable frame uploads only the last request, so intermediate selections allocate no GPU buffers. A successful `setScene` clears the request even for the same snapshot. Supply `routing: true` again for the new installation. Enabling `routing: true` on a snapshot without physical leaves or with static corridors or routes throws before replacement. Scalar attribute edits, camera changes, themes and `setWorldPack` preserve the request.
 
 Read `engine.getStats().edgeHighlight` after a successful frame. It is `null` before the first frame and for a frame with no request. Otherwise it reports `{ edgeId, status }` for that frame.
 
 | Status | Meaning |
 | --- | --- |
 | `blocked` | No valid route. Any previous line has been removed. |
-| `hidden` | An endpoint is offscreen, unavailable or still summarized in the active view. |
-| `budget` | Both ends are revealed but the whole line cannot fit after mandatory content. |
-| `shown` | The active view admits every section. Normal viewport clipping still applies. |
+| `hidden` | A snapshot endpoint is unavailable in this view. On a map, an end has no eligible entrance or both ends share one temporary entrance. |
+| `portal` | At least one end uses a temporary physical entrance on a precomputed map. The whole current path is admitted. |
+| `budget` | The current line cannot fit after mandatory content. |
+| `shown` | Both ends are exact and the active view admits every section. Normal viewport clipping still applies. |
 
 Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 
@@ -197,7 +200,7 @@ Finish edits before installing a placed scene. If a synchronous callback edits t
 
 In a local snapshot a scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. A height change updates the affected cells, totals and promoted objects along the path from the terminal part to the root. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
 
-`getStats()` reads the last successful composite frame and the current backend state. A terminal backend failure preserves that frame's statistics even as the engine clears its targets. Replacing or revoking a graph clears its detail and instance counts immediately. Polling does not start the render loop.
+`getStats()` reads the last successful composite frame and the current backend state. A terminal backend failure clears `edgeHighlight` and the interaction targets immediately. The other statistics from that frame remain available for diagnosis. Replacing or revoking a graph clears its detail and instance counts immediately. Polling does not start the render loop.
 
 - `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
 - `cpuFramePrepMs` covers the successful frame's viewport check, camera updates, and submission preparation. It excludes GPU submission, earlier resize attempts and observer delivery, work done by setters outside the frame, and asynchronous context restore.

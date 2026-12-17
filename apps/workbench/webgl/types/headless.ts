@@ -37,6 +37,9 @@ import {
   type InteractionTarget,
   type PickFace,
   type PickResult,
+  type PyramidEdgeEnd,
+  type PyramidEdgeRequest,
+  type PyramidEdgeResult,
   type PyramidNavigation,
   type PyramidRevealResult,
   type RenderBackend,
@@ -67,7 +70,14 @@ import {
   buildSpatialIndex,
   createEdgeRouter,
   openPyramidPart,
+  type PyramidEdge,
+  type PyramidEdgeCost,
+  type PyramidEdgeHeader,
+  type PyramidEdgeReply,
   type PyramidIndexInfo,
+  pyramidEdgeHeaderCost,
+  pyramidEdgeRowCost,
+  pyramidEdgeReplyCost,
   type PyramidLocation,
   type PyramidSource,
   type PyramidVersion,
@@ -217,6 +227,13 @@ const source: PyramidSource = {
     void signal;
     return Promise.resolve(parts.get(ref.partId)!.slice());
   },
+  loadEntityEdges(query, signal) {
+    void signal;
+    const header: PyramidEdgeHeader = query;
+    const cost: PyramidEdgeCost = pyramidEdgeHeaderCost(header);
+    void cost;
+    return Promise.reject(new Error('No edge reads expected'));
+  },
   locate(id, signal) {
     void signal;
     return Promise.resolve(locations.get(id) ?? null);
@@ -227,7 +244,25 @@ runtime.setScene({ source, limits, cache: limits }, { lod: { maxInstances: 32_00
 const navigation: PyramidNavigation | null = runtime.pyramid;
 if (navigation) {
   const location = locations.get('node')!;
-  const pending: Promise<PyramidRevealResult> = navigation.reveal('node', { location, signal });
+  const pending: Promise<PyramidRevealResult> = navigation.reveal(location, { signal });
+  // @ts-expect-error A location is a target, never an option.
+  await navigation.reveal('node', { location, signal });
+  const request: PyramidEdgeRequest = { kind: 'edge', edgeId: 'e' };
+  const result: PyramidEdgeResult = await navigation.loadEntityEdges(request, { signal });
+  if (result.status === 'found') {
+    const end: PyramidEdgeEnd = result.edge.target;
+    navigation.setEdgeHighlight(result.edge);
+    await navigation.reveal(end, { signal });
+    const row: PyramidEdgeCost = pyramidEdgeRowCost(result.edge);
+    const total: PyramidEdgeCost = pyramidEdgeReplyCost({
+      ...result,
+      ...request,
+      version: location.version,
+    });
+    void [row, total];
+    // @ts-expect-error The engine takes a local snapshot edge ID.
+    runtime.setEdgeHighlight(result.edge);
+  }
   await pending;
   navigation.retry();
   runtime.interaction.sync({ installation: navigation, selection: ['node'] });
@@ -344,6 +379,24 @@ export function runtimeInteractionProbe() {
 export function navigationProbe() {
   return runtime.pyramid;
 }
+export function edgeHeaderProbe(header: PyramidEdgeHeader) {
+  return pyramidEdgeHeaderCost(header);
+}
+export function edgeRowProbe(row: PyramidEdge) {
+  return pyramidEdgeRowCost(row);
+}
+export function edgeReplyProbe(reply: PyramidEdgeReply) {
+  return pyramidEdgeReplyCost(reply);
+}
 export function failedGraphStateProbe(state: GraphState) {
   return state.stage === 'failed' ? state : null;
 }
+
+// @ts-expect-error Pricing functions are available only on the layout subpath.
+import type { pyramidEdgeHeaderCost as RootHeader } from 'strategl';
+// @ts-expect-error Pricing functions are available only on the layout subpath.
+import type { pyramidEdgeRowCost as RootRow } from 'strategl';
+// @ts-expect-error Pricing functions are available only on the layout subpath.
+import type { pyramidEdgeReplyCost as RootReply } from 'strategl';
+declare const leakedCosts: [RootHeader, RootRow, RootReply];
+void leakedCosts;

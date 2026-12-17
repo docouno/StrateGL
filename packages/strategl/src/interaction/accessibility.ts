@@ -77,18 +77,31 @@ const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
 const LAZY_SCAN_CHUNK_OVERHEAD = 16;
 const LAZY_SCAN_BUILD_FACTOR = 4;
-const MAX_ANNOUNCEMENT_PASSES = 8;
+const MAX_FORMAT_PASSES = 8;
 let nextTreeId = 0;
 
-function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
-  let release: (() => void) | null = cleanup;
+export interface RuntimeAccessibilityHandle extends AccessibilityHandle {
+  detach(): HTMLElement | undefined;
+}
+
+function createAccessibilityHandle(
+  binding: { clear(): void; root: HTMLElement } | undefined,
+): RuntimeAccessibilityHandle {
+  function detach(): HTMLElement | undefined {
+    const current = binding;
+    binding = undefined;
+    try {
+      current?.clear();
+    } catch (error) {
+      current?.root.remove();
+      throw error;
+    }
+    return current?.root;
+  }
   return {
+    detach,
     dispose() {
-      const fn = release;
-      if (fn !== null) {
-        release = null;
-        fn();
-      }
+      detach()?.remove();
     },
   };
 }
@@ -386,7 +399,8 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  return attachRuntimeAccessibility(surface, options);
+  const handle = attachRuntimeAccessibility(surface, options);
+  return { dispose: () => handle.dispose() };
 }
 
 export function attachRuntimeAccessibility(
@@ -394,7 +408,8 @@ export function attachRuntimeAccessibility(
   options: RuntimeAccessibilityOptions,
   keys?: SurfaceKeys,
   explicitReceiver?: object,
-): AccessibilityHandle {
+  onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
   check(
@@ -472,7 +487,9 @@ export function attachRuntimeAccessibility(
   let refreshing = false;
   let refreshPending = false;
 
+  const handle = createAccessibilityHandle({ clear, root });
   activeSurfaces.add(surface);
+  let owned = false;
   try {
     borrowed.push(['aria-activedescendant', surface.getAttribute('aria-activedescendant')]);
     borrowAttribute('role', 'application');
@@ -491,17 +508,25 @@ export function attachRuntimeAccessibility(
     );
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
-    refresh(false);
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
+    // Finish attaching input before the first description. A nested scene
+    // can keep the controller even if the old description then throws.
+    if (onAttach) {
+      onAttach(handle);
+      owned = true;
+    }
+    refresh(false);
   } catch (error) {
-    dispose();
+    if (!owned) {
+      handle.dispose();
+    }
     throw error;
   }
 
-  return createAccessibilityHandle(dispose);
+  return handle;
 
   function borrowAttribute(name: string, value: string): void {
     const prior = surface.getAttribute(name);
@@ -743,16 +768,27 @@ export function attachRuntimeAccessibility(
       refreshPending = true;
       return;
     }
+    let failure: { error: unknown } | undefined;
     refreshing = true;
     try {
-      syncDom(notify);
-      while (refreshPending && !disposed) {
+      for (let pass = 0; pass <= MAX_FORMAT_PASSES; pass++) {
         refreshPending = false;
-        syncDom(true);
+        try {
+          syncDom(notify, pass === MAX_FORMAT_PASSES);
+        } catch (error) {
+          // Reconcile any newer focus before reporting the original error.
+          failure ??= { error };
+        }
+        if (!refreshPending || disposed) {
+          break;
+        }
+        notify = true;
       }
     } finally {
       refreshing = false;
-      refreshPending = false;
+    }
+    if (failure) {
+      throw failure.error;
     }
   }
 
@@ -765,7 +801,7 @@ export function attachRuntimeAccessibility(
     );
   }
 
-  function syncDom(notify: boolean): void {
+  function syncDom(notify: boolean, fallback: boolean): void {
     const owner = revision;
     const nextIndex = getControllerTargetIndex(controller);
     const nextSnapshot = nextIndex?.snapshot ?? controller.snapshot;
@@ -850,17 +886,22 @@ export function attachRuntimeAccessibility(
         return;
       }
       try {
-        name = displayName(target);
+        name = fallback ? defaultDescription(target) : displayName(target);
       } catch (error) {
-        if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
-          throw error;
-        }
         descriptionFailure = { error };
-        name = defaultDescription(target);
       }
     }
     if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
+      // The controller can queue the next notification until we return.
+      // Settle the active item before propagating a failed description.
+      refreshPending ||= owner === revision;
+      if (descriptionFailure) {
+        throw descriptionFailure.error;
+      }
       return;
+    }
+    if (target && descriptionFailure) {
+      name = defaultDescription(target);
     }
     renderActive(target, focusUpdated, name);
     activeViewDirty = false;
@@ -887,14 +928,17 @@ export function attachRuntimeAccessibility(
     focusedId = nextFocus;
     const retry = pendingAnnouncement;
     pendingAnnouncement = undefined;
-    if (descriptionFailure) {
-      // The fallback entry already reflects this selection. Retry its label
-      // on refresh and compare the next action with the state just shown.
+    activeDomDirty = !!descriptionFailure;
+    if (descriptionFailure || fallback) {
+      // A stable failure can retry its label on refresh. Stop oscillating
+      // descriptions at the default label until the next real change.
       lives[0].textContent = '';
       lives[1].textContent = '';
-      throw descriptionFailure.error;
+      if (descriptionFailure) {
+        throw descriptionFailure.error;
+      }
+      return;
     }
-    activeDomDirty = false;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
       if (nextIndex?.storage === 'pyramid' && (focusChanged || selectionChanged)) {
         lives[0].textContent = '';
@@ -903,7 +947,7 @@ export function attachRuntimeAccessibility(
       return;
     }
     const passes = retry?.passes ?? 0;
-    if (passes >= MAX_ANNOUNCEMENT_PASSES) {
+    if (passes >= MAX_FORMAT_PASSES) {
       // An oscillating host formatter must not block input or leave a stale
       // message behind. The active item already reflects the latest state.
       lives[0].textContent = '';
@@ -1091,10 +1135,7 @@ export function attachRuntimeAccessibility(
     }
   }
 
-  function dispose(): void {
-    if (disposed) {
-      return;
-    }
+  function clear(): void {
     disposed = true;
     const unsub = unsubscribe;
     unsubscribe = noop;
@@ -1107,7 +1148,6 @@ export function attachRuntimeAccessibility(
       index = null;
       targets = undefined;
       selection = EMPTY_SELECTION;
-      root.remove();
       for (let i = borrowed.length - 1; i >= 0; i--) {
         const [attr, value] = borrowed[i]!;
         if (value === null) {
@@ -1117,6 +1157,7 @@ export function attachRuntimeAccessibility(
         }
       }
       borrowed.length = 0;
+      // A blur handler may reattach to this surface during removal.
       activeSurfaces.delete(surface);
     }
   }

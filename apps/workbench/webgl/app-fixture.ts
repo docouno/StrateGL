@@ -186,11 +186,22 @@ export const test = base.extend({
       const path = new URL(route.request().url()).pathname;
       const mime =
         path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
-      if (/^\/assets\/precomputed\/(?:\d+\.bin|location\/\w+\.json)$/.test(path)) {
-        await route.fulfill({
-          contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
-          body: await readFile('dist' + path),
-        });
+      if (
+        /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
+          path,
+        )
+      ) {
+        try {
+          await route.fulfill({
+            contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+            body: await readFile('dist' + path),
+          });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+          await route.fulfill({ status: 404, body: 'Unknown map asset' });
+        }
         return;
       }
       if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {
@@ -224,6 +235,15 @@ async function checkGL(page: Page): Promise<void> {
 export async function openApp(page: Page, query = ''): Promise<void> {
   await page.goto('https://workbench.test/' + (query ? '?' + query.replace(/^\?/, '') : ''));
   await waitIdle(page);
+}
+
+// Idle frames can still have outstanding reads. Before a move or replacement,
+// wait for one target per leaf (A1, A2, B) except any deliberately held branch.
+export async function waitForMapDetails(page: Page, targets = ['n1', 'n10', 'n13']): Promise<void> {
+  await page.waitForFunction(
+    (ids) => ids.every((id) => !!window.appTrace.readTarget?.(id)),
+    targets,
+  );
 }
 
 export async function waitIdle(page: Page): Promise<void> {

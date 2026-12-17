@@ -266,6 +266,7 @@ test('repaints a color-only data change with the same geometry and hit', async (
         return {
           source: {
             root,
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
             locate: () => Promise.resolve(null),
             loadPart: () => Promise.resolve(bytes),
           },

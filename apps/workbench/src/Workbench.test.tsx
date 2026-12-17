@@ -4,8 +4,8 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfMonitor } from './perf-monitor.js';
-import type { MapState, openSession } from './session.js';
-import { defaultSettings, type Settings } from './settings.js';
+import type { SourceState, openSession } from './session.js';
+import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
 const openSessionMock = vi.fn<typeof openSession>();
@@ -29,12 +29,11 @@ describe('loading the benchmark', () => {
   async function startLoading() {
     history.replaceState(null, '', '?scene=progressive-100k&drawer=controls');
     const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
-    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onGraph) => {
+    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
       onState('ready');
-      onGraph({ stage: 'ready', execution: 'main' } as GraphState);
+      onSource({ kind: 'graph', state: { stage: 'ready', execution: 'main' } as GraphState });
       return {
         engine: { getStats: () => ({ state: 'ready' }) },
-        isGraph: true,
         apply,
         dispose() {},
       } as unknown as ReturnType<typeof openSession>;
@@ -146,30 +145,21 @@ it('treats a restarting graph with graph===null as preparing in Assets and Contr
   try {
     history.replaceState(null, '', '?drawer=assets');
     const specimenSource = { kind: 'prisms' };
-    openSessionMock.mockImplementation(
-      (
-        _host: HTMLElement,
-        _initial: Settings,
-        _hud: PerfMonitor,
-        onState: (state: RenderBackendState) => void,
-        onGraph: (state: GraphState | null) => void,
-      ) => {
-        onState('ready');
-        onGraph(null);
-        return {
-          engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
-          canvas: document.createElement('canvas'),
-          surface: document.createElement('div'),
-          specimenSource,
-          isGraph: true,
-          revoke() {},
-          apply() {},
-          subscribeFrame: () => () => {},
-          subscribeState: () => () => {},
-          dispose() {},
-        } as unknown as ReturnType<typeof openSession>;
-      },
-    );
+    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+      onState('ready');
+      onSource({ kind: 'graph', state: null });
+      return {
+        engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
+        canvas: document.createElement('canvas'),
+        surface: document.createElement('div'),
+        specimenSource,
+        revoke() {},
+        apply() {},
+        subscribeFrame: () => () => {},
+        subscribeState: () => () => {},
+        dispose() {},
+      } as unknown as ReturnType<typeof openSession>;
+    });
     render(<Workbench />);
     expect(await screen.findByText('Specimens will appear when the graph is ready.')).toBeTruthy();
 
@@ -185,8 +175,7 @@ it('treats a restarting graph with graph===null as preparing in Assets and Contr
         }}
         runButton={{ current: null }}
         backend="ready"
-        isGraph={true}
-        graph={null}
+        source={{ kind: 'graph', state: null }}
         onRevoke={() => {}}
         onReopen={() => {}}
         onChange={() => {}}
@@ -210,39 +199,29 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
   try {
     history.replaceState(null, '', '?scene=precomputed&drawer=assets');
     let emitState: ((state: RenderBackendState) => void) | undefined;
-    let emitMapState: ((state: MapState) => void) | undefined;
-    openSessionMock.mockImplementation(
-      (
-        _host: HTMLElement,
-        _initial: Settings,
-        _hud: PerfMonitor,
-        onState: (state: RenderBackendState) => void,
-        _onGraph: (state: GraphState | null) => void,
-        onMapState?: (state: MapState) => void,
-      ) => {
-        emitState = onState;
-        emitMapState = onMapState;
-        onState('ready');
-        onMapState?.('loading');
-        return {
-          engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
-          canvas: document.createElement('canvas'),
-          surface: document.createElement('div'),
-          specimenSource: null,
-          isGraph: false,
-          revoke() {},
-          apply() {},
-          subscribeFrame: () => () => {},
-          subscribeState: () => () => {},
-          dispose() {},
-        } as unknown as ReturnType<typeof openSession>;
-      },
-    );
+    let emitSourceState: ((state: SourceState) => void) | undefined;
+    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+      emitState = onState;
+      emitSourceState = onSource;
+      onState('ready');
+      onSource({ kind: 'precomputed', state: 'loading' });
+      return {
+        engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
+        canvas: document.createElement('canvas'),
+        surface: document.createElement('div'),
+        specimenSource: null,
+        revoke() {},
+        apply() {},
+        subscribeFrame: () => () => {},
+        subscribeState: () => () => {},
+        dispose() {},
+      } as unknown as ReturnType<typeof openSession>;
+    });
     render(<Workbench />);
     expect(
       await screen.findByText('Specimens will appear when the precomputed overview is ready.'),
     ).toBeTruthy();
-    expect(emitMapState).toBeTypeOf('function');
+    expect(emitSourceState).toBeTypeOf('function');
     expect(emitState).toBeTypeOf('function');
 
     // Switch to Controls tab inside <Workbench /> to verify real state transitions end-to-end.
@@ -255,14 +234,14 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
 
     // Map error clears loading state so Run benchmark becomes truly disabled.
     act(() => {
-      emitMapState!('error');
+      emitSourceState!({ kind: 'precomputed', state: 'error' });
     });
     expect(runBtn.disabled).toBe(true);
     expect(runBtn.getAttribute('aria-disabled')).toBeNull();
 
     // Map reset to null re-enters loading while backend is ready.
     act(() => {
-      emitMapState!(null);
+      emitSourceState!(null);
     });
     expect(runBtn.disabled).toBe(false);
     expect(runBtn.getAttribute('aria-disabled')).toBe('true');

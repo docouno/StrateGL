@@ -228,11 +228,99 @@ function drawable(points: Point[], origin: Point): boolean {
   return true;
 }
 
+// A Region denotes its entrance. An Endpoint denotes the actual entity,
+// including a container which must leave on its own outward normal.
+type Anchor = Region | Endpoint;
+
+function start(anchor: Anchor, port: string | undefined, origin: Point): Branch | undefined {
+  if ('region' in anchor) {
+    return exit(anchor, port, origin);
+  }
+  const u = anchor.u + 0.5;
+  const v = anchor.v - 0.5;
+  if (Number.isInteger(u) || Number.isInteger(v)) {
+    return;
+  }
+  return {
+    region: anchor,
+    points: [
+      { u, v: anchor.v },
+      { u, v },
+    ],
+    onBoundary: true,
+    side: 'vMin',
+    unit: false,
+    left: anchor.u,
+  };
+}
+
+function encloses(boundary: Region, region: Region): boolean {
+  while (region.depth > boundary.depth) {
+    region = region.parent!;
+  }
+  return region === boundary;
+}
+
+/** Reach the entrance from inside the common region. Its outer lane may
+ * not exist or even be representable, so never construct that exit. */
+function inside(region: Region, inner: Branch | undefined): Point[] | undefined {
+  const u = region.u + 0.5;
+  if (!inner || Number.isInteger(u)) {
+    return;
+  }
+  while (inner.region !== region) {
+    if (!ascend(inner)) {
+      return;
+    }
+  }
+  if (inner.onBoundary) {
+    return;
+  }
+  const points = inner.points;
+  points.push({ u, v: points[points.length - 1]!.v }, { u, v: region.v });
+  compact(points);
+  if (
+    points.length > 1 &&
+    points[points.length - 2]!.v > region.v &&
+    outward(inner.side, points[0]!, points[1]!)
+  ) {
+    return points;
+  }
+}
+
+/** Expand only the two physical branches. Both map and snapshot callers
+ * use the same lane, normal and chunk-precision checks. */
+export function traceAnchors(
+  origin: Point,
+  source: Anchor,
+  sourcePort: string | undefined,
+  target: Anchor,
+  targetPort: string | undefined,
+): Point[] | undefined {
+  let points: Point[] | undefined;
+  if (!('region' in source) && encloses(source, 'region' in target ? target.region : target)) {
+    points = inside(source, start(target, targetPort, origin))?.reverse();
+  } else if (
+    !('region' in target) &&
+    encloses(target, 'region' in source ? source.region : source)
+  ) {
+    points = inside(target, start(source, sourcePort, origin));
+  } else {
+    const a = start(source, sourcePort, origin);
+    const b = start(target, targetPort, origin);
+    points = a && b && join(a, b);
+  }
+  return points && drawable(points, origin) ? points : undefined;
+}
+
 function trace(index: RouteIndex, entry: RouteEdgeEntry): Point[] | undefined {
-  const a = exit(index.ends.get(entry.sourceId)!, entry.sourcePort, index.origin);
-  const b = exit(index.ends.get(entry.targetId)!, entry.targetPort, index.origin);
-  const points = a && b && join(a, b);
-  return points && drawable(points, index.origin) ? points : undefined;
+  return traceAnchors(
+    index.origin,
+    index.ends.get(entry.sourceId)!,
+    entry.sourcePort,
+    index.ends.get(entry.targetId)!,
+    entry.targetPort,
+  );
 }
 
 function lookupEdge(index: RouteIndex, edgeId: string): RouteEdgeEntry {

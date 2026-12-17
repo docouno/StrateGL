@@ -205,6 +205,36 @@ a:focus-visible {
   flex: 1;
   padding-inline: 5px;
 }
+.controls .map-actions {
+  min-width: 0;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.map-actions legend {
+  margin-bottom: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+.map-actions button:not(.primary, .choices button) {
+  padding: 8px;
+  color: var(--text);
+  background: var(--panel-raised);
+  border: 1px solid var(--stroke);
+  border-radius: 5px;
+}
+.map-actions button.map-edge {
+  display: block;
+  width: 100%;
+  margin: 6px 0;
+  text-align: left;
+}
+.map-actions button:not(.primary, .choices button):is(:enabled:hover, [aria-pressed='true']) {
+  color: var(--accent);
+  background: var(--active);
+}
+.map-jump:has([name='adjacent']) {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
 .map-jump {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

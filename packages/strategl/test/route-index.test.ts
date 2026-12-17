@@ -307,7 +307,7 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
   }
   const observed = { ...index, edges: watch(index.edges, ['ab']), ends: watch(ends, ['a', 'b']) };
   expect(routeEdge(observed, 'ab').status).toBe('routed');
-  expect(reads).toEqual(['ab', 'a', 'p', 'b', 'p', 'up', 'up', 'up']);
+  expect(reads).toEqual(['ab', 'a', 'b', 'p', 'p', 'up', 'up', 'up']);
   expect(() => observed.edges.get('other')).toThrow(/Unrelated/);
   expect(() => observed.ends.values()).toThrow(/scan/);
   expect(() => lca.parent).toThrow(/Above/);

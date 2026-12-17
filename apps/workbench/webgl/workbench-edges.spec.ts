@@ -127,17 +127,27 @@ test('follows route visibility across zoom and resets on preset installation', a
 test('keeps the active edge controls disabled after an upload fails', async ({ page }) => {
   await openApp(page, 'scene=shared-corridors&drawer=controls');
   const controls = page.getByRole('group', { name: 'Highlight edge' });
-  await page.evaluate(() => {
+  const enabled = await controls.evaluateHandle((group) => {
+    const observed: number[] = [];
+    const observe = window.__observeWorkbench;
+    window.__observeWorkbench = (event) => {
+      if (event.type === 'state' && event.state === 'failed') {
+        observed.push(group.querySelectorAll('button:enabled').length);
+      }
+      observe?.(event);
+    };
     const [context] = window.appTrace.contexts;
     Object.defineProperty(context!, 'bufferData', {
       value() {
         throw new Error('Injected upload failure');
       },
     });
+    return observed;
   });
   const a = controls.getByRole('button', { name: 'A', exact: true });
   await a.click();
   await expect(controls.getByRole('status')).toHaveText('Renderer unavailable.');
+  expect(await enabled.jsonValue()).toEqual([0]);
   await expect(a).toBeDisabled();
   await expect(controls.getByRole('button', { name: 'Off' })).toBeDisabled();
 });

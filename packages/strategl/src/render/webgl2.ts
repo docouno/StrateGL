@@ -20,6 +20,7 @@ import {
   checkLines,
   checkRevision,
   chunkBounds,
+  forkPatchedMaterials,
   prepareAtlas,
   prepareTemplate,
   readChunk,
@@ -36,6 +37,7 @@ import { WebGL2Error } from './webgl-resources.js';
 export type { DetailBlend };
 
 type Canvas = typeof globalThis extends { HTMLCanvasElement: { prototype: infer E } } ? E : never;
+type GpuUpdate = (active: WebGLRenderer) => void;
 
 export interface WebGL2Backend extends RenderBackend {
   readonly error: WebGL2Error | null;
@@ -50,7 +52,12 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
-  draw(frame: RenderFrame, blend?: DetailBlend, labels?: LabelBatches): boolean;
+  draw(
+    frame: RenderFrame,
+    blend?: DetailBlend,
+    labels?: LabelBatches,
+    canSubmit?: () => boolean,
+  ): boolean;
   /** Visit exactly the pages in this submission for CPU occlusion tests. */
   visitPages(
     ids: readonly ResourceId[],
@@ -59,6 +66,10 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  /** Publish all registrations in a scene edit before its first WebGL call. */
+  commitSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  /** Drop every scene registration, including pages still being prepared. */
+  clearSceneChunks(): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
@@ -102,12 +113,8 @@ export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
 ): OwnedWebGL2Backend {
-  const { backend, batchSceneChunks, installSceneChunk, visitPages } = createBackend(
-    canvas,
-    options,
-    true,
-  );
-  return Object.assign(backend, { batchSceneChunks, installSceneChunk, visitPages });
+  const { backend, scene } = createBackend(canvas, options, true);
+  return Object.assign(backend, scene);
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -165,8 +172,11 @@ function createBackend(
   let viewNumber = 0;
   let batchingSceneChunks = false;
   let batchedGpuOps = false;
+  let bindingOwner: WebGLRenderer | null = null;
+  let deferred: GpuUpdate[] | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
+  let retainedRevision = 0;
   let pendingChunkUploads = 0;
   let pendingPreviewUploads = 0;
   let chunkUploads = 0;
@@ -180,8 +190,26 @@ function createBackend(
   const overlays = new Map<ResourceId, RenderOverlay>();
 
   function transition(next: RenderBackendState): void {
-    if (next !== state) {
-      state = next;
+    if (next === state || (next !== 'disposed' && !canUpdate())) {
+      return;
+    }
+    // Retire the generation before cleanup can call back into the backend.
+    // A nested disposal also supersedes the notification in progress.
+    state = next;
+    if (next === 'disposed') {
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+    }
+    if (next === 'lost' || next === 'failed' || next === 'disposed') {
+      releaseRenderer();
+      if (next !== 'lost') {
+        clearDescriptors();
+      }
+      if (next === 'disposed' && !bindingOwner) {
+        releaseContext();
+      }
+    }
+    if (state === next) {
       options.onStateChange?.(next);
     }
   }
@@ -196,15 +224,44 @@ function createBackend(
   function releaseRenderer(): void {
     epoch++;
     cancelPoll();
-    renderer?.dispose();
+    const active = renderer;
     renderer = null;
     gpuRenderer = null;
     pendingChunkUploads = pendingPreviewUploads = 0;
+    if (active && bindingOwner === active) {
+      active.interruptDraw();
+    } else {
+      active?.dispose();
+    }
   }
 
-  function uploadChunk(active: WebGLRenderer, id: ResourceId, chunk: RegisteredChunk): void {
-    if (active.setChunk(id, chunk)) {
-      if (chunk.preview) {
+  function releaseContext(): void {
+    if (ownsContext && !context.isContextLost()) {
+      context.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+
+  function releaseBindings(active: WebGLRenderer): void {
+    deferred = undefined;
+    bindingOwner = null;
+    // Disposal can detach a generation while its VAO is still being set up.
+    if (renderer !== active) {
+      active.dispose();
+      if (state === 'disposed') {
+        releaseContext();
+      }
+    }
+  }
+
+  function uploadChunk(
+    active: WebGLRenderer,
+    id: ResourceId,
+    source: RenderChunk,
+    preview: boolean,
+    isCurrent: () => boolean,
+  ): void {
+    if (active.setChunk(id, source, isCurrent)) {
+      if (preview) {
         pendingPreviewUploads++;
       } else {
         pendingChunkUploads++;
@@ -213,6 +270,7 @@ function createBackend(
   }
 
   function clearDescriptors(): void {
+    retainedRevision++;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -220,26 +278,123 @@ function createBackend(
   }
 
   function fail(cause: unknown): void {
+    const token = epoch;
     if (!canUpdate() || context.isContextLost()) {
       return;
     }
-    releaseRenderer();
-    clearDescriptors();
     // Keep diagnostics after disposal without retaining the interrupted
     // upload's generator and scene through a lazily captured stack.
-    error =
+    const failure =
       cause instanceof WebGL2Error
         ? new WebGL2Error(cause.code, cause.message, cause.program)
         : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
-    error.stack = error.toString();
-    transition('failed');
+    failure.stack = failure.toString();
+    if (token === epoch) {
+      error = failure;
+      transition('failed');
+    }
+  }
+
+  // During restoration only the CPU descriptors are live. A host may
+  // revoke or replace them synchronously inside an upload. Reconcile
+  // just the differences before publishing this renderer generation.
+  function syncRetained(generation: WebGLRenderer, current: () => boolean): boolean {
+    let uploadedAtlas: AtlasData | null | undefined = null;
+    const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
+    const uploadedChunks = new Map<ResourceId, RegisteredChunk | null>();
+    const uploadedOverlays = new Map<ResourceId, RenderOverlay | null>();
+    sync: while (current()) {
+      const revision = retainedRevision;
+      const stillSyncing = () => current() && retainedRevision === revision;
+      for (const id of uploadedOverlays.keys()) {
+        if (!overlays.has(id)) {
+          generation.setOverlay(id, null);
+          uploadedOverlays.delete(id);
+        }
+      }
+      // Release dependent meshes before their atlas or templates change.
+      for (const [id, chunk] of uploadedChunks) {
+        if (chunks.get(id) !== chunk) {
+          generation.setChunk(id, null);
+          uploadedChunks.delete(id);
+        }
+      }
+      for (const id of uploadedTemplates.keys()) {
+        if (!templates.has(id)) {
+          generation.setTemplate(id, null);
+          uploadedTemplates.delete(id);
+        }
+      }
+      if (!stillSyncing()) {
+        continue;
+      }
+      if (uploadedAtlas !== atlas) {
+        const target: AtlasData | null = atlas;
+        generation.setAtlas(target, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedAtlas = undefined;
+          continue;
+        }
+        uploadedAtlas = target;
+      }
+      for (const [id, template] of templates) {
+        if (uploadedTemplates.get(id) === template) {
+          continue;
+        }
+        generation.setTemplate(id, template, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedTemplates.set(id, null);
+          continue sync;
+        }
+        uploadedTemplates.set(id, template);
+      }
+      for (const [id, chunk] of chunks) {
+        if (uploadedChunks.get(id) === chunk) {
+          continue;
+        }
+        uploadChunk(generation, id, chunk.source, chunk.preview, stillSyncing);
+        if (!stillSyncing()) {
+          uploadedChunks.set(id, null);
+          continue sync;
+        }
+        uploadedChunks.set(id, chunk);
+      }
+      for (const [id, overlay] of overlays) {
+        if (uploadedOverlays.get(id) === overlay) {
+          continue;
+        }
+        generation.setOverlay(id, overlay, stillSyncing);
+        if (!stillSyncing()) {
+          // Interruption can happen on unbind, after the mesh was installed.
+          // Keep the slot in the removal pass even if the CPU entry is gone.
+          uploadedOverlays.set(id, null);
+          continue sync;
+        }
+        uploadedOverlays.set(id, overlay);
+      }
+      if (!stillSyncing()) {
+        continue;
+      }
+      generation.resources.check('Upload retained scene chunks');
+      if (stillSyncing()) {
+        const name = rendererName(context);
+        if (stillSyncing()) {
+          gpuRenderer = name;
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   function start(): void {
-    if (state !== 'pending' || context.isContextLost()) {
+    if (state !== 'pending') {
       return;
     }
     const token = ++epoch;
+    if (context.isContextLost() || token !== epoch) {
+      return;
+    }
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
     try {
@@ -277,19 +432,26 @@ function createBackend(
     }
 
     let pollDelay = 1;
+    // A context query itself can retire the generation. Check ownership last.
+    const current = () => !context.isContextLost() && renderer === generation;
     function waitForPrograms(): void {
-      if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+      if (token !== epoch || !current()) {
         return;
       }
       pollTimer = null;
+      bindingOwner = generation;
       try {
-        if (!generation.poll(completionEnum)) {
+        const complete = generation.poll(completionEnum);
+        if (renderer !== generation) {
+          return;
+        }
+        if (!complete) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
           pollDelay = Math.min(16, pollDelay * 2);
           return;
         }
         generation.finish();
-        if (ownsContext) {
+        if (ownsContext && renderer === generation) {
           const viewport: Int32Array = context.getParameter(
             context.MAX_VIEWPORT_DIMS,
           ) as Int32Array;
@@ -297,38 +459,24 @@ function createBackend(
           const depth = context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number;
           maxWidth = Math.min(viewport[0]!, texture, depth);
           maxHeight = Math.min(viewport[1]!, texture, depth);
-          options.beforeSceneUpload?.();
+          if (renderer === generation) {
+            options.beforeSceneUpload?.();
+          }
         }
-        generation.setAtlas(atlas);
-        for (const [id, template] of templates) {
-          generation.setTemplate(id, template);
-        }
-        for (const [id, chunk] of chunks) {
-          uploadChunk(generation, id, chunk);
-        }
-        for (const [id, overlay] of overlays) {
-          generation.setOverlay(id, overlay);
-        }
-        if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+        if (!syncRetained(generation, current)) {
           return;
         }
-        generation.resources.check('Upload retained scene chunks');
       } catch (cause) {
         fail(cause);
         return;
+      } finally {
+        releaseBindings(generation);
       }
-      const name =
-        state === 'pending' && renderer === generation && !context.isContextLost()
-          ? rendererName(context)
-          : null;
-      if (state === 'pending' && renderer === generation && !context.isContextLost()) {
-        gpuRenderer = name;
-        try {
-          transition('ready');
-        } finally {
-          if (renderer === generation && !context.isContextLost()) {
-            options.invalidate?.();
-          }
+      try {
+        transition('ready');
+      } finally {
+        if (token === epoch && current()) {
+          options.invalidate?.();
         }
       }
     }
@@ -341,12 +489,11 @@ function createBackend(
       return;
     }
     event.preventDefault();
-    releaseRenderer();
     transition('lost');
   }
 
   function onRestored(): void {
-    if (state === 'lost' && !context.isContextLost()) {
+    if (!context.isContextLost() && state === 'lost') {
       try {
         transition('pending');
       } finally {
@@ -359,17 +506,49 @@ function createBackend(
     return state !== 'disposed' && state !== 'failed';
   }
 
-  function updateGpu(apply: (active: WebGLRenderer) => void, chunkOperation?: string): void {
-    if (state === 'ready' && renderer && !context.isContextLost()) {
-      try {
-        apply(renderer);
-        if (batchingSceneChunks) {
-          batchedGpuOps = true;
-        } else if (chunkOperation) {
-          renderer.resources.check(chunkOperation);
+  // A host can replace the scene inside a GL call. Descriptors change
+  // immediately, but the current upload or draw still owns the bindings.
+  // Drain nested writes in order before returning to the outer caller.
+  function flushGpu(active: WebGLRenderer): void {
+    if (deferred) {
+      for (const apply of deferred) {
+        if (context.isContextLost() || renderer !== active || state !== 'ready') {
+          break;
         }
+        apply(active);
+      }
+    }
+  }
+
+  function updateGpu(apply: GpuUpdate, chunkOperation?: string): void {
+    const active = renderer;
+    if (state === 'ready' && active) {
+      const operation = batchingSceneChunks ? undefined : chunkOperation;
+      if (batchingSceneChunks) {
+        batchedGpuOps = true;
+      }
+      if (bindingOwner) {
+        active.interruptDraw();
+        (deferred ??= []).push(apply);
+        if (operation) {
+          deferred.push((target) => target.resources.check(operation));
+        }
+        return;
+      }
+      bindingOwner = active;
+      try {
+        if (context.isContextLost() || renderer !== active) {
+          return;
+        }
+        apply(active);
+        if (operation && !context.isContextLost() && renderer === active && state === 'ready') {
+          active.resources.check(operation);
+        }
+        flushGpu(active);
       } catch (cause) {
         fail(cause);
+      } finally {
+        releaseBindings(active);
       }
     }
   }
@@ -437,22 +616,70 @@ function createBackend(
     }
   }
 
+  function commitSceneChunks(update: () => void, onlyIfMutated = false): void {
+    const active = renderer;
+    if (bindingOwner || state !== 'ready' || !active) {
+      batchSceneChunks(update, onlyIfMutated);
+      return;
+    }
+    // Even a context query can synchronously install another scene. Give
+    // nested edits the complete set of pages, templates and overlays. Their
+    // writes join the same queue behind the edit they observed.
+    bindingOwner = active;
+    try {
+      batchSceneChunks(update, onlyIfMutated);
+    } finally {
+      try {
+        flushGpu(active);
+      } catch (cause) {
+        fail(cause);
+      } finally {
+        releaseBindings(active);
+      }
+    }
+  }
+
   function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
+    retainedRevision++;
     chunks.set(id, chunk);
-    updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
+    // Keep this write's material IDs, but borrow its geometry only until
+    // release. The host can immediately reuse both the ID and the revision.
+    const { source, preview } = chunk;
+    updateGpu(
+      (active) => uploadChunk(active, id, source, preview, () => chunks.get(id) === chunk),
+      'Update render chunk',
+    );
+  }
+
+  function clearSceneChunks(): void {
+    for (const [id, chunk] of chunks) {
+      if (!chunk.preview) {
+        backend.setChunk(id, null);
+      }
+    }
   }
 
   function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
+    retainedRevision++;
     overlays.set(id, overlay);
-    updateGpu((active) => active.setOverlay(id, overlay), 'Update render overlay');
+    updateGpu((active) => {
+      if (overlays.get(id) === overlay) {
+        active.setOverlay(
+          id,
+          overlay,
+          () => !context.isContextLost() && renderer === active && overlays.get(id) === overlay,
+        );
+      }
+    }, 'Update render overlay');
   }
 
   function installSceneChunk(id: ResourceId, data: ChunkData, overlay?: RenderOverlay): void {
     if (!canUpdate()) {
       return;
     }
-    storeChunk(id, { ...data, preview: false });
-    if (overlay && canUpdate()) {
+    const chunk = { ...data, preview: false };
+    storeChunk(id, chunk);
+    if (overlay && chunks.get(id) === chunk) {
       storeOverlay(id, overlay);
     }
   }
@@ -464,7 +691,14 @@ function createBackend(
     }
   };
 
-  type Backend = Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk' | 'visitPages'>;
+  const scene = {
+    batchSceneChunks,
+    commitSceneChunks,
+    clearSceneChunks,
+    installSceneChunk,
+    visitPages,
+  };
+  type Backend = Omit<OwnedWebGL2Backend, keyof typeof scene>;
   const backend: Backend = {
     get contextLost() {
       return context.isContextLost();
@@ -473,9 +707,8 @@ function createBackend(
       return submittedInstances;
     },
     instanceCount(id, frame) {
-      return state === 'ready' && !context.isContextLost()
-        ? renderer!.instanceCount(id, frame.palette)
-        : 0;
+      // Pricing uses CPU metadata. Check the context at frame boundaries, never per page.
+      return state === 'ready' && renderer ? renderer.instanceCount(id, frame.palette) : 0;
     },
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);
@@ -532,10 +765,14 @@ function createBackend(
       } else if (!templates.delete(id)) {
         return;
       }
+      retainedRevision++;
       for (const [chunk, value] of bounds) {
         chunk.bounds = value;
       }
-      updateGpu((active) => active.setTemplate(id, template), 'Update volume template');
+      updateGpu(
+        (active) => active.setTemplate(id, template, () => templates.get(id) === template),
+        'Update volume template',
+      );
     },
 
     setMaterialAtlas(source) {
@@ -561,8 +798,9 @@ function createBackend(
           }
         }
       }
+      retainedRevision++;
       atlas = next;
-      updateGpu((active) => active.setAtlas(next), 'Upload material atlas');
+      updateGpu((active) => active.setAtlas(next, () => atlas === next), 'Upload material atlas');
     },
 
     setChunk(id, source, registration) {
@@ -571,6 +809,7 @@ function createBackend(
       }
       if (!source) {
         if (chunks.delete(id)) {
+          retainedRevision++;
           const hadOverlay = overlays.delete(id);
           updateGpu((active) => {
             if (hadOverlay) {
@@ -617,8 +856,20 @@ function createBackend(
         throw new RangeError(`Unknown instance chunk: ${id}`);
       }
       validateInstancePatches(owner.source, ranges, templates, atlas);
-      applyInstancePatches(owner.source, ranges);
-      updateGpu((active) => active.patchInstances(id, owner.source, ranges));
+      const source = bindingOwner ? forkPatchedMaterials(owner.source, ranges) : owner.source;
+      applyInstancePatches(source, ranges);
+      retainedRevision++;
+      if (state === 'pending') {
+        // Replay may already have consumed the old instance data.
+        chunks.set(id, { ...owner, source });
+      } else {
+        // A patch keeps the registration alive for earlier queued writes.
+        owner.source = source;
+      }
+      updateGpu(
+        (active) => active.patchInstances(id, source, ranges),
+        'Update retained instance ranges',
+      );
     },
 
     setOverlay(id, overlay) {
@@ -627,6 +878,7 @@ function createBackend(
       }
       if (!overlay) {
         if (overlays.delete(id)) {
+          retainedRevision++;
           updateGpu((active) => active.setOverlay(id, null), 'Remove render overlay');
         }
         return;
@@ -649,21 +901,11 @@ function createBackend(
       storeOverlay(id, data);
     },
 
-    draw(input, blend, labels) {
-      return ownsContext ? submit(input, undefined, blend, labels) : submit(input);
+    draw(input, blend, labels, canSubmit) {
+      return ownsContext ? submit(input, undefined, blend, labels, canSubmit) : submit(input);
     },
 
     dispose() {
-      if (state === 'disposed') {
-        return;
-      }
-      canvas.removeEventListener('webglcontextlost', onLost);
-      canvas.removeEventListener('webglcontextrestored', onRestored);
-      releaseRenderer();
-      clearDescriptors();
-      if (ownsContext && !context.isContextLost()) {
-        context.getExtension('WEBGL_lose_context')?.loseContext();
-      }
       transition('disposed');
     },
   };
@@ -672,8 +914,9 @@ function createBackend(
     transition?: LodTransition,
     blend?: DetailBlend,
     labels?: LabelBatches,
+    canSubmit?: () => boolean,
   ): boolean {
-    if (state !== 'ready' || !renderer || context.isContextLost()) {
+    if (bindingOwner || state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
     }
     // The engine supplies its own reusable frame. Standalone callers can
@@ -687,7 +930,13 @@ function createBackend(
     if (!widthPx || !heightPx || !camera.widthCss || !camera.heightCss) {
       return false;
     }
-    if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
+    const matches =
+      widthPx === context.drawingBufferWidth && heightPx === context.drawingBufferHeight;
+    // The host can withdraw both sides of a blend during a context query.
+    if (renderer !== active || (canSubmit && !canSubmit())) {
+      return false;
+    }
+    if (!matches) {
       throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
     }
     checkView(frame, frame.chunks, blend?.active === 'a' ? blend.highlights : undefined);
@@ -721,9 +970,18 @@ function createBackend(
         checkView(view);
       }
     }
+    bindingOwner = active;
     try {
       const submitted = active.draw(frame, chunks, transition, blend, labels);
-      if (renderer !== active || context.isContextLost()) {
+      // Only a frame the engine can publish ends the upload interval.
+      if (
+        submitted === undefined ||
+        context.isContextLost() ||
+        (canSubmit && !canSubmit()) ||
+        renderer !== active ||
+        deferred
+      ) {
+        flushGpu(active);
         return false;
       }
       submittedInstances = submitted;
@@ -735,6 +993,8 @@ function createBackend(
     } catch (cause) {
       fail(cause);
       return false;
+    } finally {
+      releaseBindings(active);
     }
   }
 
@@ -747,5 +1007,5 @@ function createBackend(
       ...(clipCss ? { clipCss: readRect(clipCss) } : {}),
     });
   }
-  return { backend, batchSceneChunks, installSceneChunk, visitPages, drawTransition };
+  return { backend, scene, drawTransition };
 }

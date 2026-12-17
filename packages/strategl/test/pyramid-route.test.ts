@@ -1,0 +1,475 @@
+import { expect, it, vi } from 'vitest';
+import { compileWorldPack, createViewportCamera, Prisms } from '../src/index.js';
+import {
+  buildLayoutPyramid,
+  createEdgeRouter,
+  layoutGraph,
+  openPyramidPart,
+  type EdgeEnd,
+  type LayoutGraph,
+  type LayoutOptions,
+  type PyramidEdge,
+  type PyramidEntry,
+} from '../src/layout.js';
+import { buildPyramidTargetIndex } from '../src/interaction/target-index.js';
+import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { physicalRegion } from '../src/runtime/pyramid-region.js';
+import { PyramidResidency } from '../src/runtime/pyramid-residency.js';
+import { PyramidTrace } from '../src/runtime/pyramid-route.js';
+import { createRegionView } from '../src/runtime/region-view.js';
+import { preparePyramidHighlight } from '../src/runtime/routing.js';
+import { preparePyramidScene } from '../src/runtime/scene.js';
+import { visibleGround } from '../src/runtime/visibility.js';
+import { broad, summaryGraph } from './summary-fixture.js';
+
+const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+const world = compileWorldPack(Prisms);
+
+function fixture(graph: LayoutGraph, layout: LayoutOptions = {}, skip?: string) {
+  const buffers = new Map<number, ArrayBuffer>();
+  const locations = new Map<string, number>();
+  const ref = buildLayoutPyramid(
+    graph,
+    { limits, version, layout, onLocation: (id, terminal) => locations.set(id, terminal) },
+    ({ partId }, buffer) => buffers.set(partId, buffer),
+  );
+  const root = openPyramidPart(buffers.get(0)!, { kind: 'root', ref }, limits);
+  const store = new PyramidResidency(root);
+  function insert(entry: PyramidEntry) {
+    const part = openPyramidPart(
+      buffers.get(entry.ref.partId)!.slice(0),
+      { kind: 'child', entry },
+      limits,
+    );
+    store.insert(part);
+  }
+  for (const entry of store.entries.values()) {
+    if (entry !== root && entry.summary.id !== skip) {
+      insert(entry);
+    }
+  }
+  const scene = preparePyramidScene(root, world, 'test', { maxInstances: 32_000 });
+  const trace = new PyramidTrace(store, root);
+  const end = (entityId: string, portId?: string) => ({
+    entityId,
+    terminal: locations.get(entityId)!,
+    ...(portId && { portId }),
+  });
+  const edge = (from: string, to: string): PyramidEdge => ({
+    id: from + '-' + to,
+    source: end(from),
+    target: end(to),
+    directed: false,
+  });
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 900, heightCss: 700 });
+  camera.fitBounds(root.summary.bounds, { durationMs: 0 });
+  function frame(closed: readonly number[] = [], detail = FULL) {
+    const { snapshot, overview } = scene.stage(store.parts);
+    const { regions } = snapshot.model;
+    const level = new Uint8Array(regions.length);
+    const active: number[] = [];
+    for (const [i, region] of regions.entries()) {
+      if (region.parent >= 0 && level[region.parent] !== OPEN) {
+        continue;
+      }
+      level[i] =
+        region.unloaded || closed.includes(region.partId!) || !region.count
+          ? SUMMARY
+          : region.children.length
+            ? OPEN
+            : detail;
+      active.push(i);
+    }
+    const view = createRegionView(buildPyramidTargetIndex(snapshot), overview).prepare(camera, {
+      active,
+      level,
+      requiredInstances: null,
+    });
+    return {
+      snapshot,
+      view,
+      show(row: PyramidEdge) {
+        trace.select(row);
+        const status = trace.resolve(snapshot, view, camera);
+        return {
+          status,
+          points: status === 'portal' || status === 'shown' ? trace.route()?.points : undefined,
+        };
+      },
+    };
+  }
+  const entry = (id: string) =>
+    [...store.entries.values()].find((e) => e.summary.kind === 'primary' && e.summary.id === id)!;
+  return { root, store, insert, entry, frame, trace, camera, edge, end };
+}
+
+function doors(): LayoutGraph {
+  const graph = summaryGraph();
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node, i) =>
+      [1, 13, 14].includes(i)
+        ? {
+            ...node,
+            ports: [
+              {
+                id: 'door' + i,
+                side: i === 14 ? 'uMax' : 'vMin',
+                u: i === 14 ? 1 : 0.5,
+                v: 0,
+                z: 0,
+              },
+            ],
+          }
+        : node,
+    ),
+    edges: [13, 14].map((i) => ({
+      id: 'e' + i,
+      directed: true,
+      source: { entityId: 'n1', portId: 'door1' },
+      target: { entityId: 'n' + i, portId: 'door' + i },
+    })),
+  };
+}
+
+it('shares a temporary entrance then matches both full routes exactly, including their direction', () => {
+  const graph = doors();
+  const router = createEdgeRouter(layoutGraph(graph));
+  const { frame, end, entry, insert, trace, edge } = fixture(graph, {}, 'B');
+  const b = entry('B');
+  const rows = graph.edges.map(({ id, source, target, directed }) => ({
+    id,
+    directed,
+    source: end(source.entityId, source.portId),
+    target: end(target.entityId, target.portId),
+  }));
+  const cold = frame();
+  const line = cold.show(rows[0]!);
+  expect(line.status).toBe('portal');
+  expect(line.points?.at(0)).toEqual({ u: 6.5, v: 19 });
+  expect(line.points?.at(-1)).toEqual({ u: 2.5, v: 2 });
+  expect(cold.show(rows[1]!)).toEqual(line);
+  expect(cold.show(edge('n13', 'n14')).status).toBe('hidden');
+  expect(cold.show(edge('n1', 'n12')).status).toBe('portal');
+  expect(trace.target.entityId).toBe('');
+  expect(cold.show(edge('n1', 'B')).status).toBe('portal');
+  expect(cold.show(edge('B', 'n13')).status).toBe('blocked');
+  insert(b);
+  expect(frame([b.ref.partId]).show(rows[0]!)).toEqual(line);
+  const full = frame([], COARSE);
+  for (const row of rows) {
+    const expected = router.route(row.id);
+    if (expected.status !== 'routed') {
+      throw new Error('Unroutable reference');
+    }
+    expect(full.show(row)).toEqual({ status: 'shown', points: expected.route.points });
+    const reverse = { ...row, source: row.target, target: row.source, directed: false };
+    expect(full.show(reverse).points).toEqual(expected.route.points.toReversed());
+    expect(cold.show(reverse).points).toEqual(line.points?.toReversed());
+  }
+  expect(full.show(rows[1]!).points?.slice(-2)).toEqual([
+    { u: 8.5, v: 3 },
+    { u: 8, v: 3 },
+  ]);
+  expect(full.show(edge('n1', 'B')).status).toBe('shown');
+  expect(full.show(edge('n1', 'A1')).status).toBe('blocked');
+  const summary = frame([entry('A').ref.partId, b.ref.partId]);
+  expect(summary.show(rows[0]!).status).toBe('portal');
+  expect([trace.source.kind, trace.target.kind]).toEqual(['portal', 'portal']);
+  expect(summary.show(edge('n1', 'n10')).status).toBe('hidden');
+});
+
+it('ignores technical tiles and approaches the enclosing root from inside at the Float64 edge', () => {
+  const graph = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 600 }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
+    landmarks: [],
+    edges: [],
+  };
+  const v = -(2 ** 52);
+  const { store, root, trace, frame, edge } = fixture(graph, { origin: { u: 0, v } });
+  const parts = [...store.parts.values()].filter((p) => !p.childCount);
+  const a = parts[0]!;
+  const b = parts.at(-1)!;
+  const row = edge(a.objects[0]!.id, b.objects[0]!.id);
+  const cut = frame([b.ref.partId]);
+  const { points, status } = cut.show(row);
+  expect(status).toBe('portal');
+  expect(trace.target.partId).toBe(root.ref.partId);
+  expect(points?.at(-1)).toEqual({ u: 0.5, v });
+  expect(points?.at(-2)!.v).toBeGreaterThan(v);
+  expect(points?.every((point) => point.v >= v)).toBe(true);
+  expect(cut.show({ ...row, source: row.target, target: row.source }).points).toEqual(
+    points?.toReversed(),
+  );
+  expect(cut.show(edge('R', row.target.entityId)).status).toBe('blocked');
+});
+
+it('uses the mixed direct block, never its tight hull, grouping tiles or hidden children', () => {
+  const graph = broad(90);
+  const { store, trace, frame, edge } = fixture(graph);
+  const mixed = [...store.entries.values()].find(
+    (e) => e.summary.kind === 'direct' && e.summary.leaf,
+  )!;
+  const leaf = mixed.summary.leaf!;
+  expect(mixed.summary.bounds.minU).toBeGreaterThan(leaf.u);
+  const row = edge('c0-0', 'R-0');
+  const cut = frame([mixed.ref.partId]);
+  expect(cut.show(row).points?.at(-1)).toEqual({ u: leaf.u + 0.5, v: leaf.v });
+  expect(trace.target.partId).toBe(mixed.ref.partId);
+  const group = [...store.entries.values()].find(
+    (e) =>
+      e.summary.kind === 'group' &&
+      e.firstTerminal <= row.source.terminal &&
+      row.source.terminal < e.endTerminal,
+  )!;
+  expect(frame([group.ref.partId]).show(row).status).toBe('portal');
+  expect(trace.source.partId).toBe(0);
+  expect(frame([0]).show(row).status).toBe('hidden');
+  const full = frame();
+  const expected = createEdgeRouter(layoutGraph({ ...graph, edges: [row] })).route(row.id);
+  if (expected.status !== 'routed') {
+    throw new Error('Unroutable reference');
+  }
+  expect(full.show(row).points).toEqual(expected.route.points);
+});
+
+it('reuses the price of an unaffordable or impossible path until its anchors change', () => {
+  const { trace, camera, edge, entry, frame, store } = fixture(doors());
+  const { snapshot, view } = frame();
+  const build = vi.spyOn(trace, 'route');
+  const prepare = (available: number) =>
+    preparePyramidHighlight(trace, snapshot, view, camera, available, undefined);
+  const row = edge('n1', 'n13');
+  trace.select(row);
+  const line = prepare(32_000);
+  if (typeof line === 'string') {
+    throw new Error('Expected a visible route');
+  }
+  const { cost } = line;
+  const inspect = vi.spyOn(store, 'allowsTerminal');
+  expect(preparePyramidHighlight(trace, snapshot, view, camera, cost - 1, line)).toBe('budget');
+  for (let i = 0; i < 10; i++) {
+    expect(prepare(i % cost)).toBe('budget');
+  }
+  expect(build).toHaveBeenCalledTimes(1);
+  expect(prepare(cost)).toMatchObject({ cost });
+  expect(build).toHaveBeenCalledTimes(2);
+  expect(inspect).not.toHaveBeenCalled();
+  trace.select(edge('n1', 'n1'));
+  expect(inspect).toHaveBeenCalled();
+  for (let i = 0; i < 10; i++) {
+    expect(prepare(32_000)).toBe('blocked');
+  }
+  expect(build).toHaveBeenCalledTimes(3);
+  trace.select(row);
+  expect(prepare(0)).toBe('budget');
+  const closed = frame([entry('B').ref.partId]);
+  expect(preparePyramidHighlight(trace, closed.snapshot, closed.view, camera, 0, undefined)).toBe(
+    'budget',
+  );
+  expect(build).toHaveBeenCalledTimes(5);
+});
+
+it('retains a blocked verdict after evidence leaves the cache, even across a selection change', () => {
+  const { store, root, frame, trace, entry, edge, end, insert } = fixture(doors(), {}, 'B');
+  const invalid = { ...edge('n1', 'n13'), target: end('n13', 'not-a-port') };
+  const valid = edge('n1', 'n13');
+  const cold = frame();
+  expect(cold.show({ ...valid, target: end('n12', 'bad') }).status).toBe('blocked');
+  expect(cold.show({ ...valid, target: end('B', 'bad') }).status).toBe('blocked');
+  expect(
+    cold.show({ ...valid, target: { ...end('B'), terminal: end('A1').terminal } }).status,
+  ).toBe('blocked');
+  expect(cold.show(invalid).status).toBe('portal');
+  const b = entry('B');
+  insert(b);
+  trace.check();
+  const charge = store.protect(root, []);
+  store.retain(charge, entry('A1').ref.partId);
+  const spare = entry('A2');
+  const evictions: number[] = [];
+  store.makeRoom(
+    spare,
+    { maxBytes: charge.total.bytes + spare.ref.byteLength, maxRecords: limits.maxRecords },
+    0,
+    0,
+    charge,
+    (p) => evictions.push(p.ref.partId),
+  );
+  expect(evictions).toContain(b.ref.partId);
+  expect(cold.show(valid).status).toBe('portal');
+  expect(cold.show(invalid).status).toBe('blocked');
+  expect(cold.show({ ...invalid }).status).toBe('portal');
+});
+
+it('checks physical links without making them required for packet decoding', () => {
+  const { root, store, entry } = fixture(summaryGraph());
+  const parent = store.regions.get(0)!;
+  const child = entry('A');
+  const summary = child.summary;
+  expect(physicalRegion(child, parent).connected).toBe(true);
+  expect(
+    physicalRegion(
+      { ...child, summary: { ...summary, portalLink: { ...summary.portalLink!, points: [] } } },
+      parent,
+    ).connected,
+  ).toBe(false);
+  expect(
+    physicalRegion({ ...child, summary: { ...summary, parentOrigin: { u: 42, v: 0 } } }, parent)
+      .connected,
+  ).toBe(false);
+  expect(
+    physicalRegion(
+      {
+        ...child,
+        summary: { ...summary, fragment: { ...summary.fragment, u: root.summary.fragment.u } },
+      },
+      parent,
+    ).connected,
+  ).toBe(false);
+});
+
+it('keeps hidden empty primaries out of the route and accepts active empty leaves', () => {
+  const graph = summaryGraph();
+  const { frame, entry, edge, trace } = fixture({
+    ...graph,
+    containers: [...graph.containers, { id: 'empty', parentId: 'A' }],
+  });
+  const row = edge('n14', 'empty');
+  expect(frame().show(row).status).toBe('shown');
+  const a = entry('A').ref.partId;
+  expect(frame([a]).show(row).status).toBe('portal');
+  expect(trace.target.partId).toBe(a);
+});
+
+it('does not climb above a common region whose ground is invisible below a visible roof', () => {
+  const graph = summaryGraph();
+  const { entry, frame, camera, edge, root, store, trace } = fixture({
+    ...graph,
+    nodes: graph.nodes.map((n) =>
+      n.id === 'n1' ? { ...n, heightEnvelope: 10, attributes: { metric: 1 } } : n,
+    ),
+  });
+  const a = entry('A1');
+  const row = store.objects.get('n1')!;
+  camera.setViewMode('isometric');
+  camera.resize(32, 32);
+  camera.flyTo({ centerU: row.u - 3, centerV: row.v - 3, zoom: 128 }, 0);
+  expect(visibleGround(camera, root.summary.bounds, 0)).toBe(true);
+  expect(visibleGround(camera, a.summary.bounds, 0)).toBe(false);
+  const cut = frame();
+  expect(cut.view.targets.visible('n1')).toBe(true);
+  expect(cut.show(edge('n1', 'n2')).status).toBe('hidden');
+  const visible = trace.source;
+  expect(visible.entityId).toBe('n1');
+  expect(trace.resolve(cut.snapshot, cut.view, camera)).toBe('hidden');
+  expect(trace.source).toBe(visible);
+  expect(trace.cost).toBeUndefined();
+  expect(cut.show(edge('n1', 'A1')).status).toBe('blocked');
+});
+
+it('uses only indexed rows and the two terminal paths even for unrelated large branches', () => {
+  const { store, frame, edge } = fixture(broad(130));
+  const cut = frame();
+  const row = edge('c0-0', 'c129-0');
+  const reads = vi.spyOn(store.parts, 'get');
+  const touched = vi.spyOn(store, 'touch');
+  for (const table of [store.objects, store.entries, store.parts]) {
+    vi.spyOn(table, 'values').mockImplementation(() => {
+      throw new Error('Unexpected index scan');
+    });
+  }
+  expect(cut.show(row).points?.length).toBeGreaterThan(1);
+  expect(reads.mock.calls.length).toBeLessThanOrEqual(4 * 6);
+  expect(touched).not.toHaveBeenCalled();
+  expect(cut.view.level[0]).not.toBe(HIDDEN);
+});
+
+it('matches a complete layout for landmarks, named ports, parallel rows, coincident wrappers and loops', () => {
+  const base = broad(12, 4);
+  const owners = ['c0', 'c1', 'c3', 'c11', 'R'];
+  const graph: LayoutGraph = {
+    ...base,
+    containers: [
+      ...base.containers.map((c) => (c.id === 'R' ? { ...c, parentId: 'outer' } : c)),
+      { id: 'outer', parentId: null },
+    ],
+    landmarks: owners.map((containerId, i) => ({
+      id: 'land' + i,
+      kind: 'marker',
+      containerId,
+      footprint: [3, 2],
+      heightEnvelope: 2,
+      ports: [
+        { id: 'far', u: 1, v: 2, z: 1, side: 'vMax' },
+        { id: 'side', u: 3, v: 0, z: 0, side: 'uMax' },
+      ],
+    })),
+  };
+  const endpoints: EdgeEnd[] = [
+    ...[...base.nodes, ...base.containers].map(({ id }) => ({ entityId: id })),
+    ...graph.landmarks.flatMap(({ id }) =>
+      ['far', 'side'].map((portId) => ({ entityId: id, portId })),
+    ),
+  ];
+  const pairs = endpoints.flatMap((source, i) =>
+    endpoints.map((target, j) => ({ id: i + '-' + j, source, target, directed: i % 2 === 0 })),
+  );
+  const input = { ...graph, edges: pairs };
+  const options = { origin: { u: 2 ** 36, v: -(2 ** 39) } };
+  const router = createEdgeRouter(layoutGraph(input, options));
+  const { frame, end } = fixture(input, options);
+  const cut = frame();
+  for (const { source, target, id, directed } of pairs) {
+    const row = {
+      id,
+      directed,
+      source: end(source.entityId, source.portId),
+      target: end(target.entityId, target.portId),
+    };
+    const expected = router.route(id);
+    const actual = cut.show(row);
+    expect(actual.points, id).toEqual(
+      expected.status === 'routed' ? expected.route.points : undefined,
+    );
+  }
+});
+
+it('rejects altered grid slots, missing insets and touching sites in the selected paths', () => {
+  const shape = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: [
+      { id: 'a', containerId: 'R' },
+      { id: 'b', containerId: 'R' },
+    ],
+    landmarks: [
+      { id: 'p', containerId: 'R', kind: 'marker', footprint: [3, 2] as const },
+      { id: 'q', containerId: 'R', kind: 'marker', footprint: [3, 2] as const },
+    ],
+    edges: [],
+  };
+  const { store, edge, frame, root } = fixture(shape);
+  const cut = frame();
+  const a = store.objects.get('a')!;
+  const leaf = root.summary.leaf!;
+  store.objects.set('a', { ...a, u: leaf.u });
+  expect(cut.show(edge('a', 'b')).status).toBe('blocked');
+  store.objects.set('a', { ...a, u: a.u + 1 });
+  expect(cut.show(edge('a', 'b')).status).toBe('blocked');
+  store.objects.set('a', a);
+  const p = store.objects.get('p')!;
+  const q = store.objects.get('q')!;
+  store.objects.set('q', { ...q, u: p.u, v: p.v });
+  expect(cut.show(edge('p', 'q')).status).toBe('blocked');
+  const grid = leaf.grid!;
+  store.regions.set(
+    0,
+    physicalRegion({
+      ...root,
+      summary: { ...root.summary, leaf: { ...leaf, grid: { ...grid, u: leaf.u } } },
+    }),
+  );
+  expect(cut.show(edge('a', 'b')).status).toBe('blocked');
+});

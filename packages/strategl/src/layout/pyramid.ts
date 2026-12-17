@@ -1,5 +1,13 @@
 import type { WorldPack } from '../world/types.js';
-import type { Attributes, LayoutLeaf, LayoutOptions, Point, PortalLink, Port } from './model.js';
+import type {
+  Attributes,
+  EdgeEnd,
+  LayoutLeaf,
+  LayoutOptions,
+  Point,
+  PortalLink,
+  Port,
+} from './model.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 
 export interface PyramidVersion {
@@ -38,11 +46,55 @@ export interface PyramidLocation {
   readonly terminal: number;
 }
 
+/** The actual endpoint and its route through this edition of the map. */
+export interface PyramidEdgeEnd extends EdgeEnd {
+  readonly terminal: number;
+}
+
+export interface PyramidEdge {
+  readonly id: string;
+  readonly directed: boolean;
+  readonly source: PyramidEdgeEnd;
+  readonly target: PyramidEdgeEnd;
+}
+
+export interface PyramidEdgeCost {
+  readonly bytes: number;
+  readonly records: number;
+}
+
+type Lookup = {
+  readonly kind: 'edge';
+  readonly version: PyramidVersion;
+  readonly edgeId: string;
+};
+
+type Adjacency = {
+  readonly kind: 'adjacent';
+  readonly version: PyramidVersion;
+  readonly entityId: string;
+  readonly cursor: string | null;
+};
+
+export type PyramidEdgeHeader = Lookup | Adjacency;
+
+export type PyramidEdgeQuery = PyramidEdgeHeader & { readonly limits: PyramidLimits };
+
+export type PyramidEdgeReply =
+  | (Lookup &
+      ({ readonly status: 'found'; readonly edge: PyramidEdge } | { readonly status: 'missing' }))
+  | (Adjacency & { readonly status: 'page'; readonly edges: readonly PyramidEdge[] } & (
+        | { readonly complete: false; readonly nextCursor: string }
+        | { readonly complete: true; readonly nextCursor: null }
+      ))
+  | (PyramidEdgeHeader & { readonly status: 'budget' });
+
 type Signal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
 
 export interface PyramidSource {
   readonly root: PyramidRef;
   loadPart(ref: PyramidRef, signal: Signal): Promise<ArrayBuffer>;
+  loadEntityEdges(query: PyramidEdgeQuery, signal: Signal): Promise<PyramidEdgeReply>;
   locate(id: string, signal: Signal): Promise<PyramidLocation | null>;
 }
 

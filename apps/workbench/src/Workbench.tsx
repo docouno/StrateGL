@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
-import type { GraphState, RenderBackendState } from 'strategl';
+import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { MapActions } from './MapActions.js';
+import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type MapState, type WorkbenchSession } from './session.js';
+import { openSession, type SourceState, type WorkbenchSession } from './session.js';
 import { parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
@@ -51,11 +52,17 @@ export function Workbench({
   const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
-  const [graph, setGraph] = useState<GraphState | null>(null);
-  const [mapState, setMapState] = useState<MapState>(null);
+  const [source, setSource] = useState<SourceState>(null);
+  const graph = source?.kind === 'graph' ? source.state : null;
+  const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
+  const mapActions = useMapActions(
+    settings.scene === 'precomputed' && mapState === 'ready'
+      ? (session?.engine.pyramid ?? null)
+      : null,
+  );
   const [hud] = useState(() => new PerfMonitor());
   const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
@@ -72,8 +79,35 @@ export function Workbench({
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapState);
-        setSession(owned);
+        const initial = latest.current;
+        owned = openSession(
+          host.current,
+          initial,
+          hud,
+          (state) => {
+            if (state === 'failed') {
+              flushSync(() => setBackend(state));
+            } else {
+              setBackend(state);
+            }
+          },
+          (next) => {
+            // Remove the previous actions before the source can observe the
+            // first root read, or an outgoing map can observe cancellation.
+            if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
+              flushSync(() => setSource(next));
+            } else {
+              setSource(next);
+            }
+          },
+        );
+        // The first root read can navigate before openSession returns.
+        // Bind the history listener before applying that navigation, since
+        // cancelling the old read can itself change the location.
+        flushSync(() => setSession(owned));
+        if (initial !== latest.current) {
+          owned.apply(latest.current, 'navigate');
+        }
       } catch (failure) {
         hud.state('failed');
         setBackend('failed');
@@ -103,10 +137,10 @@ export function Workbench({
         return;
       }
       const next = { ...latest.current, ...patch };
-      session?.apply(next);
       latest.current = next;
       setSettings(next);
       writeLocation(next);
+      session?.apply(next);
     },
     [session],
   );
@@ -121,10 +155,10 @@ export function Workbench({
       measurement.current?.abort();
       const next = parseSettings(location.search);
       latest.current = next;
+      setSettings(next);
       if (!measurement.current) {
         session?.apply(next, 'navigate');
       }
-      setSettings(next);
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -333,7 +367,8 @@ export function Workbench({
                   </p>
                 </div>
               )
-            ) : session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
+            ) : session.specimenSource &&
+              (source?.kind === 'placed' || graph?.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
                 scene={session.specimenSource}
@@ -345,7 +380,7 @@ export function Workbench({
             ) : (
               <div className="controls-scroll">
                 <p className="assets-wait">
-                  {(session.isGraph && !graph) ||
+                  {(source?.kind === 'graph' && !graph) ||
                   graph?.stage === 'overview' ||
                   graph?.stage === 'loading'
                     ? 'Specimens will appear when the graph is ready.'
@@ -366,10 +401,14 @@ export function Workbench({
                 mapActions={
                   settings.scene === 'precomputed' &&
                   session &&
-                  backend === 'ready' &&
-                  !mapLoading && (
+                  mapState !== null &&
+                  mapState !== 'loading' && (
                     <MapActions
-                      navigation={session.engine.pyramid}
+                      key={session.sceneFrameId}
+                      actions={mapActions}
+                      monitor={hud}
+                      sceneFrameId={session.sceneFrameId}
+                      disabled={backend === 'failed' || backend === 'disposed'}
                       partial={partial}
                       onReopen={() => session.apply(latest.current, 'reopen')}
                       onFocused={() => {
@@ -384,8 +423,7 @@ export function Workbench({
                     />
                   )
                 }
-                isGraph={session?.isGraph ?? false}
-                graph={graph}
+                source={source}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}

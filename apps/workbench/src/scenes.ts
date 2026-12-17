@@ -62,9 +62,9 @@ function mixedGraph(): LayoutGraph {
 }
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
-export function prepareSource(scene: ScenePreset, access: number) {
+export function prepareSource(scene: ScenePreset, access: number, onMapAbort: () => void) {
   if (scene === 'precomputed') {
-    return precomputedScene();
+    return precomputedScene(onMapAbort);
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
     return { kind: 'placed' as const, ...preparePreset(scene) };

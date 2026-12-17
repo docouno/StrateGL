@@ -14,6 +14,7 @@ it('captures the exact version, method and limits before notifying the outgoing 
   const control = new AbortController();
   const source: PyramidSource = {
     root: { ...root, version },
+    loadEntityEdges: vi.fn(),
     locate: () => Promise.resolve(null),
     loadPart(ref, signal) {
       expect(this).toBe(source);
@@ -50,7 +51,7 @@ it('does not consume a late response from a supplier that ignored cancellation',
   const loadPart = vi.fn(() => Promise.resolve(bytes));
   const result = { install: vi.fn(), fail: vi.fn() };
   const request = captureSource({
-    source: { root, loadPart, locate: () => Promise.resolve(null) },
+    source: { root, loadPart, loadEntityEdges: vi.fn(), locate: () => Promise.resolve(null) },
     limits,
     cache: limits,
   });
@@ -70,8 +71,16 @@ it('reads each supplier getter once and keeps its receiver', async () => {
   const root = buildLayoutPyramid(summaryGraph(), { version, limits }, () => {});
   let reads = 0;
   let lookups = 0;
+  let edges = 0;
   const source: PyramidSource = {
     root,
+    get loadEntityEdges() {
+      edges++;
+      return function (this: PyramidSource) {
+        expect(this).toBe(source);
+        return Promise.resolve({ kind: 'edge', version, edgeId: 'x', status: 'missing' } as const);
+      };
+    },
     get locate() {
       lookups++;
       return function (this: PyramidSource) {
@@ -91,7 +100,12 @@ it('reads each supplier getter once and keeps its receiver', async () => {
   await request.read(root, new AbortController().signal);
   await request.locate('A', new AbortController().signal);
   expect(reads).toBe(1);
+  await request.loadEntityEdges(
+    { kind: 'edge', version, edgeId: 'x', limits },
+    new AbortController().signal,
+  );
   expect(lookups).toBe(1);
+  expect(edges).toBe(1);
 });
 
 it.each(['maxBytes', 'maxRecords'] as const)(
@@ -101,7 +115,12 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
     const root = buildLayoutPyramid(summaryGraph(), { version, limits }, () => {});
     const loadPart = vi.fn(() => Promise.reject(new Error('Unexpected root read')));
-    const source = { root, loadPart, locate: () => Promise.resolve(null) };
+    const source = {
+      root,
+      loadPart,
+      loadEntityEdges: vi.fn(),
+      locate: () => Promise.resolve(null),
+    };
     const cache = { maxBytes: root.byteLength + 42, maxRecords: root.recordCount + 6 };
     const captured = captureSource({ limits, cache, source });
     expect(captured.cache).toEqual(cache);

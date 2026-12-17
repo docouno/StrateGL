@@ -2,7 +2,7 @@
 
 Prepare a map on the host. A browser can show and select objects after receiving one root descriptor and one bounded binary response, even when detail requests are blocked. As you zoom, the engine loads visible regions. Use [`reveal`](#return-to-an-id) to return to a specific object after its region leaves the cache. The host owns storage, authorization and delivery.
 
-Use a [local snapshot](spatial-snapshots.md) for in-place edits, [map labels](engine.md#map-labels) or [edge highlighting](engine.md#highlight-one-edge). A precomputed map rejects the `labels` and `routing` options. Switching from a snapshot to a map clears its labels and highlighted edge.
+Use the map handle to [trace one edge](#trace-one-edge) before both endpoints are visible. A [local snapshot](spatial-snapshots.md) supports in-place edits, [labels](engine.md#map-labels) and [routing by ID](engine.md#highlight-one-edge) over a complete layout. A precomputed map rejects the `labels` and `routing` options. Switching from a snapshot to a map clears its labels and highlighted edge.
 
 ## Build and publish
 
@@ -14,14 +14,16 @@ make build package=strategl
 make exec package=strategl command='node examples/precomputed.mjs'
 ```
 
-The example stores parts and locations in memory, opens the root, then looks up and picks an ordinary object in each of two terminals. To try the same map in a browser, run the following in a Node ESM project with `strategl` installed. Use a fresh directory per publication and serve the files alongside the browser example after the whole build succeeds.
+The Node example builds location, edge and adjacency indexes, finds a link both directly and on a second page and picks an object in each of two terminals.
+
+The browser example below publishes a smaller dataset with just one edge, `e13`. It uses a different `data` key because the Node example also has `e14`. Run the following in a Node ESM project with `strategl` installed. Use a fresh directory per publication and serve the files alongside the browser example after the whole build succeeds.
 
 ```js
 import { writeFileSync } from 'node:fs';
-import { buildLayoutPyramid } from 'strategl/layout';
+import { buildLayoutPyramid, pyramidEdgeReplyCost } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: 'single-edge', access: 'public', layout: 'grid' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -34,21 +36,42 @@ const graph = {
     attributes: { metric: Number(i === 0 || i === 12) },
   })),
   landmarks: [],
-  edges: [],
+  edges: [{
+    id: 'e13', directed: true,
+    source: { entityId: 'n1' }, target: { entityId: 'n13' },
+  }],
 };
 // These demo IDs are short ASCII names suitable for filenames.
+const locations = new Map();
 function onLocation(id, terminal) {
+  locations.set(id, terminal);
   writeFileSync('id-' + id + '.json', JSON.stringify({ version, id, terminal }));
 }
 const root = buildLayoutPyramid(graph, { limits, version, onLocation }, (ref, bytes) => {
   writeFileSync(ref.partId + '.bin', new Uint8Array(bytes));
 });
+// The demo has one link and one complete page for each of its two ends.
+function store(name, reply) {
+  const { bytes, records } = pyramidEdgeReplyCost(reply);
+  if (bytes > limits.maxBytes || records > limits.maxRecords) throw new Error('Over budget');
+  writeFileSync(name + '.json', JSON.stringify(reply));
+}
+const end = ref => ({ ...ref, terminal: locations.get(ref.entityId) });
+const [link] = graph.edges;
+const edge = { ...link, source: end(link.source), target: end(link.target) };
+store('edge-' + edge.id, { kind: 'edge', version, edgeId: edge.id, status: 'found', edge });
+for (const { entityId } of [edge.source, edge.target]) {
+  store('list-' + entityId, {
+    kind: 'adjacent', version, entityId, cursor: null,
+    status: 'page', edges: [edge], complete: true, nextCursor: null,
+  });
+}
 writeFileSync('root.json', JSON.stringify(root));
 ```
 
 `buildLayoutPyramid(graph, { version, limits, layout?, worldPack?, onLocation? }, emit)` runs synchronously. It uses [the grid layout](graph-layout.md) and the resolved [WorldPack](world-packs.md) heights, with Prisms as the default. It calls `emit(ref, buffer)` once per part, children before parent. Each buffer is independent and can be transferred immediately.
 
-The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the index, parts and root atomically. If either callback throws, discard the entire build.
+The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the indexes, edge rows, parts and root atomically. If either callback throws, discard the entire build.
 
 A `PyramidRef` names a packet by `version` and unsigned 32-bit `partId`, with the exact `byteLength` and `recordCount`. Five opaque nonempty strings identify one immutable authorization and layout.
 
@@ -56,7 +79,7 @@ A `PyramidRef` names a packet by `version` and unsigned 32-bit `partId`, with th
 | --- | --- |
 | `source` | Switching datasets |
 | `view` | Changing the logical view or the recipe used to resolve objects |
-| `data` | Changing a fact, including a color or height attribute |
+| `data` | Adding or removing an edge or changing a fact such as a color or height attribute |
 | `access` | Changing permissions |
 | `layout` | Changing placement, grouping or geometry |
 
@@ -85,6 +108,20 @@ const source = {
     response.body?.cancel().catch(() => {});
     throw new Error('Map unavailable');
   },
+  async loadEntityEdges({ limits, ...key }, signal) {
+    // Serve files built for this exact edition and limits.
+    const direct = key.kind === 'edge';
+    if (!direct && key.cursor !== null) throw new Error('Invalid continuation');
+    const file = direct ? 'edge-' + encodeURIComponent(key.edgeId)
+                        : 'list-' + encodeURIComponent(key.entityId);
+    const response = await fetch('./' + file + '.json', { signal });
+    if (response.status === 200) return response.json();
+    response.body?.cancel().catch(() => {});
+    if (response.status !== 404) throw new Error('Edge index unavailable');
+    return direct
+      ? { ...key, status: 'missing' }
+      : { ...key, status: 'page', edges: [], complete: true, nextCursor: null };
+  },
   async locate(id, signal) {
     if (!/^(R|A|B|n[0-9]{1,2})$/.test(id)) return null;
     const response = await fetch('./id-' + id + '.json', { signal });
@@ -111,9 +148,9 @@ const engine = mount(host, {
 
 Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
 
-Forward the signal supplied to each `loadPart` or `locate` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
+Forward the signal supplied to each `loadPart`, `locate` or `loadEntityEdges` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 
-Reject an uncompressed part as soon as its declared length differs from `ref.byteLength`. For compressed responses, `Content-Length` measures the encoded bytes. A streaming provider should bound the decoded bytes as they arrive and verify the final part size.
+Reject any declared `Content-Length` over the transport limit before reading the body. For an uncompressed part it must also equal `ref.byteLength`. Compression can make a small packet larger on the wire. Bound decoded bytes as they arrive and verify the final part size. Fetch exposes decoded chunks, so the server must enforce the wire limit even when it sends no length header.
 
 ## Return to an ID
 
@@ -129,7 +166,7 @@ if (map) {
 }
 ```
 
-`reveal(id, { location?, signal? })` reuses a resident exact row or primary. For a cold target it accepts a `PyramidLocation` hint with `{ version, id, terminal }` or calls `source.locate(id, signal)` once. To cancel a pending return, pass an `AbortController`'s `signal` to `reveal` and call `abort()`. The engine discards a hint from a different version. After regrouping, publish a new `layout` key and issue the command on the new handle. The same terminal number can now identify a different object.
+Pass a nonempty ID, a `PyramidLocation` object with `{ version, id, terminal }` or the original `source` or `target` of an [accepted edge](#trace-one-edge) to `map.reveal(target, { signal? })`. A current location or accepted endpoint takes the address directly. For an ID or a location from another edition, the engine uses a resident exact row or primary, then calls `source.locate(id, signal)` once if needed. Abort the signal to cancel. After regrouping, publish a new `layout` key, get the new handle and look the edge up again. The same terminal number can now identify a different object.
 
 Starting at the root, the engine follows the single child interval containing the terminal number. A successful lookup reads at most one packet per missing level. Visible neighbors may load independently. A container needs only its primary. A promoted object still needs its exact row. Once the path confirms the ID, the engine frames the target without a camera flight. Normal detail transitions still apply.
 
@@ -141,7 +178,89 @@ Starting at the root, the engine follows the single child interval containing th
 | `budget` | A request, the protected path or the required rendering exceeds a limit. |
 | `error` | The provider failed, the current address or packet was invalid, or the camera could not expose the target. |
 
-Invalid arguments reject the promise with `TypeError` before interrupting an existing command. A hint must include a nonempty ID, a Uint32 terminal number and all five nonempty version keys. A well-formed hint for the current version returns `error` if its ID differs or its terminal falls outside the map. A new valid reveal supersedes the previous one, even for the same ID. Camera commands, changing projection, moving or clearing focus and activating a different target also cancel the pending return. Blurring the surface preserves it. See [picking and focus](picking-and-focus.md#open-parts) for keyboard traversal and [the engine lifecycle](engine.md#opening-and-revoking-a-map) for diagnostics, retry and revocation.
+Invalid arguments reject the promise with `TypeError` before interrupting an existing command. A hint must include a nonempty ID, a Uint32 terminal number and all five nonempty version keys. A current address returns `error` if the path contradicts its ID or the terminal falls outside the map. A new valid reveal supersedes the previous one, even for the same ID. Camera commands, changing projection, moving or clearing focus and activating a different target also cancel the pending return. Blurring the surface preserves it. See [picking and focus](picking-and-focus.md#open-parts) for keyboard traversal and [the engine lifecycle](engine.md#opening-and-revoking-a-map) for diagnostics, retry and revocation.
+
+## Trace one edge
+
+Keep the handle that issued a read. In a click handler, look up a known ID directly, even if its owner has thousands of pages. Choose when to highlight the result and when to follow it.
+
+```js
+async function trace(engine, edgeId, signal) {
+  const map = engine.pyramid;
+  if (!map) return;
+  const result = await map.loadEntityEdges({ kind: 'edge', edgeId }, { signal });
+  if (engine.pyramid !== map || signal?.aborted) return;
+  if (result.status === 'found') {
+    map.setEdgeHighlight(result.edge);
+    // Attach this callback to a separate action in the UI.
+    return () => map.reveal(result.edge.target);
+  }
+  if (result.status === 'error') console.warn(result.error.message);
+}
+const follow = await trace(engine, 'e13');
+```
+
+For discovery, start with `{ kind: 'adjacent', entityId: 'n1' }`. Use the original continuation for the next page. Retrying the same input replaces that page. Keep only the rows your UI still needs.
+
+```js
+async function list(map, input, signal) {
+  const result = await map.loadEntityEdges(input, { signal });
+  if (engine.pyramid !== map || signal?.aborted) return;
+  if (result.status !== 'page') return result;
+  const { edges, continuation } = result;
+  return {
+    edges,
+    retry: () => list(map, input, signal),
+    next: continuation && (() => list(map, { kind: 'continue', continuation }, signal)),
+  };
+}
+```
+
+| `PyramidEdgeResult.status` | What the application receives |
+| --- | --- |
+| `found` | One `edge` with `id`, `directed`, `source` and `target`. Each end has an `entityId`, a `terminal` and an optional `portId`. |
+| `missing` | No accessible edge with the requested ID. |
+| `page` | Frozen `edges` in host order. When `complete` is false, `continuation` is an opaque object. On the final page it is `null`. Only a successful full traversal establishes absence in the list. |
+| `budget` | The request header or the next indivisible row exceeds the message limits. |
+| `cancelled` | An abort, a newer read, an invalidated installation or a foreign continuation ended the request. |
+| `error` | The source failed or returned invalid data. Inspect `result.error.message` and retry the same input. |
+
+Each valid read supersedes the pending edge read, including a retry or a local budget refusal. A pre-aborted signal or a copied or foreign continuation leaves that read alone. Invalid arguments reject with `TypeError`. Reads do not change camera, selection, focus, detail counters or the chosen edge. They can finish during WebGL context loss. The engine retains no page history.
+
+Use `map.setEdgeHighlight(edge)` with a returned row and `map.setEdgeHighlight(null)` to clear it. A copied or foreign row throws synchronously. A copied endpoint or one from a different installation rejects `reveal` with `TypeError`. The engine recognizes rows, endpoints and continuations by object identity, even when two installations have identical versions. On replacement or revocation, release your references, clear your UI and discard pending results. A detached handle ignores selection changes and cancels reads and returns.
+
+The request ID is visible immediately in `engine.highlightedEdgeId`. Inspect [`edgeHighlight`](engine.md#highlight-one-edge) after the next frame. The line follows the active side of a detail transition. An exposed object uses its exact port. A summarized or offscreen end can use the nearest visible physical entrance on its branch, up to the common ancestor. A promoted peak and a technical group cannot substitute for an exact endpoint. Two ends behind the same temporary entrance produce `hidden` until the branches separate. Expanding, collapsing or evicting a region updates the line without reading the edge again or pinning a packet.
+
+### Edge provider contract
+
+All three source methods are required. The root and part packets carry no list of edges. Prepare two indexes over the authorized graph during publication. Map each edge ID to one row, and each entity ID to an ordered sequence of row references. Use `onLocation` for the terminal of each real end. An edge read should never traverse the adjacency list to find one ID. A page should seek directly to its cursor and visit only a bounded prefix. See the [complete provider example](../packages/strategl/examples/precomputed.mjs).
+
+`source.loadEntityEdges(query, signal)` receives a frozen `PyramidEdgeQuery` with `limits` and a `PyramidEdgeHeader`. Every reply echoes exactly that header, including the five version keys, without `limits`.
+
+| Header fields besides `version` | Fields added in the reply |
+| --- | --- |
+| `kind: 'edge', edgeId` | `status: 'found', edge` with the requested ID, or `status: 'missing'` |
+| `kind: 'adjacent', entityId, cursor` | `status: 'page', edges, complete, nextCursor` |
+| Either header | `status: 'budget'` if even the first row cannot fit with its required header |
+
+Use `cursor: null` for the first page. Include incoming and outgoing edges, each loop once and each parallel edge separately. Keep the order, page boundaries and cursor tokens stable for the same query. Every partial page needs at least one row and a nonempty `nextCursor` different from `cursor`. A final page has `complete: true, nextCursor: null`. Only a complete first page may be empty, including for an unknown or inaccessible entity. Reject transport failures. The host must enforce authorization, hidden membership, global uniqueness, complete coverage and acyclic cursors.
+
+Use ordinary records with own enumerable data properties, dense arrays and nonempty string IDs. Omit an absent port. Each terminal is a Uint32 within the root interval and must agree across all occurrences of its entity in the reply. The engine checks the entire message, including the echo on a miss or budget refusal, before publishing immutable copies. A duplicate edge ID within a page, an unrelated row, a malformed cursor or an oversized reply fails the whole read. This validation is independent of the cache. Contradictions found in resident geometry or port data block the selected row even if the contradicting part is later evicted.
+
+### Pricing a message
+
+`strategl/layout` exports `pyramidEdgeHeaderCost(header, nextCursor?)`, `pyramidEdgeRowCost(edge)` and `pyramidEdgeReplyCost(reply)`. Each returns a `PyramidEdgeCost` with `{ bytes, records }`. Apply both limits independently to the request and response. For each candidate prefix, charge the cursor needed **after** it if more rows remain. If the next row would exceed either limit, return the accepted prefix and its cursor or `budget` when the prefix is empty.
+
+Let `S(s) = 4 + 2 * s.length` for a JavaScript string. Charge each occurrence in UTF-16 code units, even if strings repeat.
+
+| Item | Logical bytes | Records |
+| --- | --- | --- |
+| Header | 16 + sum of S for the five keys + S for the requested ID + S for a non-null input cursor | 7 |
+| Partial page | Add S for the next cursor | 0 |
+| Edge | 8 + S for its ID | 1 |
+| Each of its two ends | 4 + S for the entity ID + S for a present port ID | 1 |
+
+Cap actual wire and decoded bytes separately before parsing. Retained application rows, temporary validation copies and the selected line are outside the packet cache.
 
 ## Reading one part
 
@@ -171,8 +290,8 @@ An open consumes one attached fixed-length ArrayBuffer. Treat it as transferred 
 
 Supply positive Uint32 values for both `maxBytes` and `maxRecords` in each of `limits` and `cache`. Both budgets must accommodate the root plus its external descriptor. Charge the descriptor once at six records and `32 + 2 * sum(version string lengths)` bytes. JSON and HTTP overhead depend on the host. The values in the example are the navigation benchmark profile. Set your own before generation.
 
-- `limits` bounds one packet or location request or response. A long ID, attributes or port list can exceed a limit even for one object. A location request costs one record and `4 + 2 * id.length` bytes. A successful response costs seven records for the ID, five version strings (each string priced like the ID) and a four-byte terminal number. A null result costs one record and four bytes.
-- `cache` bounds resident packets plus active reservations on both axes. Space is reserved before each read. Multiple consumers of one packet share a single request. Up to three visible reads can run at once, leaving a fourth slot for the path to an ID. The host handles one active location lookup separately.
+- `limits` bounds one packet or one location or edge message. A long ID, attributes or port list can exceed a limit even for one object. A location request costs one record and `4 + 2 * id.length` bytes. A successful response costs seven records for the ID, five version strings (each string priced like the ID) and a four-byte terminal number. A null result costs one record and four bytes.
+- `cache` bounds resident packets plus active reservations on both axes. Space is reserved before each read. Multiple consumers of one packet share a single request. Up to three visible reads can run at once, leaving a fourth slot for the path to an ID. One location lookup and one edge read can proceed independently.
 - The engine protects the root, both sides of a transition, active paths and accepted selections. Under pressure it evicts the least recently used unprotected leaves first. Deselect to release a branch. Focus and hover alone do not keep an offscreen part resident. If space still falls short, the engine keeps the available coverage. Packet budgets exclude host storage, JavaScript objects and GPU allocations.
 - `lod.maxInstances` independently bounds each [rendered view](spatial-summaries.md#budget-and-recovery). It counts the submitted pages and mandatory contours.
 
@@ -185,6 +304,8 @@ Supply positive Uint32 values for both `maxBytes` and `maxRecords` in each of `l
 - Each child entry records its `PyramidRef`, `parentPartId`, `childCount`, summary and half-open terminal interval `[firstTerminal, endTerminal)`. Ordered child intervals partition their parent's interval. Empty terminals also have an ordinal. The root starts at zero and has no parent. When a child part arrives, the reader verifies that its header, totals, pack, summary and interval match its parent entry and fit the declared limits. Client validation stays layout-neutral and bounded to the delivered packet. The host audits hidden levels and membership across the whole tree.
 
 ## Measurement
+
+Run [`make benchmark-edges`](precomputed-edge-measurements.md) to check one direct lookup, full pagination, bounded retries and a cold return on two million-object maps.
 
 Try the [Workbench preset](workbench.md#precomputed-map) or run [`make benchmark-navigation`](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) to measure repeated trips in both projections, including cold paths, cache hits and returns after eviction.
 

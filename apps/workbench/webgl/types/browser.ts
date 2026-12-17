@@ -22,6 +22,7 @@ import {
 } from 'strategl';
 import type {
   LayoutGraph,
+  PyramidEdgeReply,
   PyramidLocation,
   PyramidRef,
   PyramidSource,
@@ -168,6 +169,15 @@ const source: PyramidSource = {
     const response = await fetch('/parts/' + ref.partId, { signal: abort });
     return response.arrayBuffer();
   },
+  async loadEntityEdges(query, signal) {
+    const abort: AbortSignal = signal;
+    const response = await fetch('/edges', {
+      method: 'POST',
+      body: JSON.stringify(query),
+      signal: abort,
+    });
+    return (await response.json()) as PyramidEdgeReply;
+  },
   async locate(id, signal) {
     const abort: AbortSignal = signal;
     const response = await fetch('/location/' + encodeURIComponent(id), { signal: abort });
@@ -212,17 +222,25 @@ if (navigation) {
     signal: new AbortController().signal,
   });
   await pending;
+  const page = await navigation.loadEntityEdges({ kind: 'adjacent', entityId: 'node' });
+  if (page.status === 'page' && !page.complete) {
+    navigation.setEdgeHighlight(page.edges[0]!);
+    await navigation.reveal(page.edges[0]!.target);
+    await navigation.loadEntityEdges({ kind: 'continue', continuation: page.continuation });
+  }
   explorer.interaction.sync({ installation: navigation, selection: ['node'] });
 }
 // @ts-expect-error The current navigation handle is owned by the engine.
 explorer.pyramid = null;
 // @ts-expect-error Per-part limits do not define the cache capacity.
 explorer.setScene({ source, limits: map.limits }, pyramidOptions);
-explorer.setScene(
-  // @ts-expect-error An ID lookup is required even if callers can supply a location.
-  { ...map, source: { root, loadPart: source.loadPart.bind(source) } },
-  pyramidOptions,
-);
+const loadPart = source.loadPart.bind(source);
+const locate = source.locate.bind(source);
+const loadEntityEdges = source.loadEntityEdges.bind(source);
+// @ts-expect-error An ID lookup is required even if callers can supply a location.
+explorer.setScene({ ...map, source: { root, loadPart, loadEntityEdges } }, pyramidOptions);
+// @ts-expect-error Even a map without edges must provide explicit empty replies.
+explorer.setScene({ ...map, source: { root, loadPart, locate } }, pyramidOptions);
 explorer.setScene(null);
 explorer.setWorldPack(layoutWorldPack);
 explorer.setScene(map, pyramidOptions);

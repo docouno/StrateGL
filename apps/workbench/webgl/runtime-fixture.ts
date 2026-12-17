@@ -64,6 +64,7 @@ interface RuntimeLab {
   readonly canvas: HTMLCanvasElement;
   readonly engine: Engine;
   readonly trace: Trace;
+  afterUpload?: (write: BufferWrite) => void;
   readonly submissions: Submission[];
   readonly frames: ReturnType<Engine['getStats']>[];
   readonly states: { event: string; stats: ReturnType<Engine['getStats']> }[];
@@ -245,7 +246,9 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
             offset: whole ? 0 : (args[1] as number),
             bytes,
           });
-          return next();
+          const result = next();
+          lab.afterUpload?.(trace.writes.at(-1)!);
+          return result;
         });
       }
       const fonts = new Map<WebGLTexture, LabelTexture>();

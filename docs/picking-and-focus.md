@@ -52,7 +52,9 @@ For a mounted map, the active view's pick identifies the part carrying the row. 
 | `engine.interaction.getTarget(id)` | Resident IDs. Returns the active representation first, otherwise the exact row or the peak nearest the root. Returns `null` after the last representation is evicted. |
 | `select(id)`, `engine.flyToEntity(id)` | Resident IDs. Selection rejects an unknown ID. The camera call returns `false`. |
 | `setFocus(id)`, `setHover(id)`, keyboard traversal | Targets presented in the active frame. Reaching the end of the visible set stops traversal. |
-| [`engine.pyramid.reveal(id)`](precomputed-maps.md#return-to-an-id) | Any authorized ID. The engine can fetch missing parts before moving the camera and focus. |
+| [`engine.pyramid.reveal(target)`](precomputed-maps.md#return-to-an-id) | An authorized ID, a location or an original end of a returned edge. The engine can fetch missing parts before moving the camera and focus. |
+
+A [highlighted edge](precomputed-maps.md#trace-one-edge) adds no pick or keyboard targets. Its temporary entrance cannot receive focus. Following either real endpoint preserves selection.
 
 An accepted selection protects its known path, including the terminal once available. Selecting a primary leaves its descendants eligible for eviction. A hidden focus can return after eviction because the engine remembers the ID and its ancestor chain. Automatic recovery follows the nearest presented ancestor and restores the target when it reappears. It never requests data or moves the camera. Starting a new `reveal` cancels this recovery.
 

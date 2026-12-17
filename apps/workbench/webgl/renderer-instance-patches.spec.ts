@@ -147,3 +147,147 @@ test('patches ordered instance streams transactionally and replays their latest 
     error: 0,
   });
 });
+
+for (const stage of [
+  'chunk',
+  'atlas',
+  'replay',
+  'attributes',
+  'template',
+  'pixels',
+  'retired',
+] as const) {
+  test('keeps instance data valid across a nested update — ' + stage, async ({ page }) => {
+    await mountRenderer(page);
+    const result = await page.evaluate(async (stage) => {
+      const lab = window.renderLab;
+      const { backend, canvas, gl, trace } = lab;
+      await lab.ready;
+      backend.setTemplate('box', lab.box());
+      backend.setMaterialAtlas(lab.atlas());
+      const target = {
+        ...lab.volume([-1, -1, 0, 2, 2, 1], [1, 1, 1, 0]),
+        material: ['plain'],
+        bounds: { minU: -1, minV: -1, minZ: 0, maxU: 1, maxV: 1, maxHeightZ: 1 },
+      };
+      const chunk = lab.chunk([lab.volume([-3, -1, 0, 1, 2, 1], [1, 1, 1, 0]), target]);
+      backend.setChunk('page', chunk);
+      const frame = lab.frame(lab.camera('plan', 16), ['page']);
+      const uploads = () => trace.writes.filter((write) => write.path === 'bufferData').length;
+      const initialUploads = uploads();
+      const atlas = lab.atlas();
+      const next = {
+        ...atlas,
+        materials: atlas.materials.map((m) => (m.id === 'neighbor' ? { ...m, id: 'new' } : m)),
+      };
+      let interrupted = false;
+      function edit() {
+        interrupted = true;
+        if (stage === 'chunk') {
+          backend.setChunk('page', { ...chunk, geometryRevision: chunk.geometryRevision + 1 });
+        }
+        if (stage === 'chunk' || stage === 'atlas' || stage === 'replay') {
+          backend.setMaterialAtlas(next);
+          backend.patchInstances('page', [{ batch: 1, offset: 0, materials: ['new'] }]);
+          return;
+        }
+        if (stage === 'template') {
+          const box = lab.box();
+          backend.setTemplate('temp', box);
+          backend.setTemplate('temp', null);
+          structuredClone(box, { transfer: [box.vertices.buffer, box.indices.buffer] });
+        } else if (stage === 'pixels') {
+          const temp = lab.atlas();
+          backend.setMaterialAtlas(temp);
+          backend.setMaterialAtlas(atlas);
+          structuredClone(temp, { transfer: [temp.albedo.buffer, temp.masks.buffer] });
+        } else if (stage === 'retired') {
+          // Both the registration and its patch expire before the queue drains.
+          backend.setChunk('temp', lab.chunk([target]));
+          backend.patchInstances('temp', [{ batch: 0, offset: 0, materials: ['neighbor'] }]);
+          backend.setChunk('temp', null);
+        }
+        const attributes = new Float32Array([1, 0, 0, 0]);
+        backend.patchInstances('page', [{ batch: 1, offset: 0, attributes }]);
+        structuredClone(attributes, { transfer: [attributes.buffer] });
+      }
+      if (stage === 'replay') {
+        const event = (name: string) =>
+          new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const lost = event('webglcontextlost');
+        ext.loseContext();
+        await lost;
+        await new Promise(requestAnimationFrame);
+        lab.reset();
+        // Change the second batch while the first one's VAO is being configured.
+        const pointer = gl.vertexAttribPointer.bind(gl);
+        gl.vertexAttribPointer = (...args) => {
+          pointer(...args);
+          gl.vertexAttribPointer = pointer;
+          edit();
+        };
+        const restored = event('webglcontextrestored');
+        ext.restoreContext();
+        await restored;
+        while (backend.state === 'pending') {
+          await new Promise(requestAnimationFrame);
+        }
+      } else if (stage === 'atlas') {
+        const temp = lab.atlas();
+        lab.afterUpload = () => {
+          delete lab.afterUpload;
+          edit();
+          structuredClone(temp, { transfer: [temp.albedo.buffer, temp.masks.buffer] });
+        };
+        backend.setMaterialAtlas(temp);
+      } else {
+        const draw = gl.drawElementsInstanced.bind(gl);
+        Object.defineProperty(gl, 'drawElementsInstanced', {
+          value(...args: Parameters<typeof draw>) {
+            draw(...args);
+            Object.defineProperty(gl, 'drawElementsInstanced', { value: draw });
+            edit();
+          },
+        });
+        backend.draw(frame);
+      }
+      const drew = backend.draw(frame);
+      const first = lab.pixel(64, 64);
+      backend.setMaterialAtlas(next);
+      const drewAgain = backend.draw(frame);
+      const second = lab.pixel(64, 64);
+      const state = backend.state;
+      backend.dispose();
+      return {
+        interrupted,
+        newUploads: uploads() - initialUploads,
+        drew,
+        first,
+        drewAgain,
+        second,
+        state,
+        error: gl.getError(),
+        created: trace.created.sort(),
+        deleted: trace.deleted.sort(),
+      };
+    }, stage);
+    const pixel =
+      stage === 'chunk' || stage === 'atlas' || stage === 'replay'
+        ? [255, 0, 255, 255]
+        : [255, 0, 0, 255];
+    expect(result).toMatchObject({
+      interrupted: true,
+      drew: true,
+      first: pixel,
+      drewAgain: true,
+      second: pixel,
+      state: 'ready',
+      error: 0,
+    });
+    if (stage === 'retired') {
+      expect(result.newUploads).toBe(0);
+    }
+    expect(result.deleted).toEqual(result.created);
+  });
+}

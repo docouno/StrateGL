@@ -1,4 +1,10 @@
-import type { PyramidLimits, PyramidLocation, PyramidRef, PyramidSource } from 'strategl/layout';
+import type {
+  PyramidEdgeReply,
+  PyramidLimits,
+  PyramidLocation,
+  PyramidRef,
+  PyramidSource,
+} from 'strategl/layout';
 
 interface MapDescriptor {
   readonly root: PyramidRef;
@@ -16,39 +22,77 @@ function discard(stream: { cancel(): Promise<void> } | null) {
   stream?.cancel().catch(() => {});
 }
 
-// A part has an exact decoded size. A location only has an upper bound.
-async function read(response: Response, kind: 'part' | 'location', limit: number) {
-  if (!response.ok || !response.body) {
+// A compressed length bounds the wire payload only. Fetch exposes decoded
+// chunks, so check their size separately even with a Content-Length.
+async function read(response: Response, signal: AbortSignal, limit: number, partBytes?: number) {
+  if (response.status !== 200 || !response.body) {
     discard(response.body);
     throw new Error('Map data unavailable (' + response.status + ')');
   }
   const encoding = response.headers.get('content-encoding')?.toLowerCase();
-  const length =
-    !encoding || encoding === 'identity' ? response.headers.get('content-length') : null;
-  const size = length === null ? limit : Number(length);
-  const mismatch = kind === 'part' ? size !== limit : size > limit;
-  if (!Number.isSafeInteger(size) || size <= 0 || mismatch) {
+  const length = response.headers.get('content-length');
+  const declared = length === null ? null : Number(length);
+  const decoded = !encoding || encoding === 'identity' ? declared : null;
+  const exact = partBytes ?? decoded;
+  const invalid = (bytes: number) => !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limit;
+  if (
+    (length !== null && !/^\d+$/.test(length)) ||
+    (declared !== null && invalid(declared)) ||
+    (partBytes !== undefined && (invalid(partBytes) || (decoded !== null && decoded !== partBytes)))
+  ) {
     discard(response.body);
     throw new Error('Invalid map response length');
   }
-  const data = new Uint8Array(size);
   const reader = response.body.getReader();
+  const size = exact ?? limit;
+  let data = new Uint8Array(partBytes ?? 0);
   let offset = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      return data.subarray(0, offset);
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        if (exact !== null && offset !== exact) {
+          throw new Error(partBytes === undefined ? 'Truncated map JSON' : 'Truncated map part');
+        }
+        return data.subarray(0, offset);
+      }
+      if (value.length > size - offset) {
+        throw new Error('Oversized map response');
+      }
+      if (offset + value.length > data.length) {
+        const grown = new Uint8Array(
+          Math.min(size, Math.max(offset + value.length, 2 * data.length)),
+        );
+        grown.set(data);
+        data = grown;
+      }
+      data.set(value, offset);
+      offset += value.length;
     }
-    if (value.length > size - offset) {
-      discard(reader);
-      throw new Error('Oversized map response');
-    }
-    data.set(value, offset);
-    offset += value.length;
+  } catch (error) {
+    discard(reader);
+    throw error;
   }
 }
 
-export function precomputedScene() {
+async function json(path: string, signal: AbortSignal, limit: number): Promise<unknown> {
+  const response = await fetch(path, {
+    headers: { Accept: 'application/json' },
+    signal,
+    cache: 'no-store',
+  });
+  if (response.status === 404) {
+    discard(response.body);
+    signal.throwIfAborted();
+    return undefined;
+  }
+  const data = await read(response, signal, limit);
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+}
+
+export function precomputedScene(onAbort: () => void) {
   const descriptor = document.querySelector<HTMLScriptElement>('#precomputed-root');
   if (!descriptor) {
     throw new Error('Missing precomputed map descriptor');
@@ -56,29 +100,60 @@ export function precomputedScene() {
   const { root, limits, cache, rootId, peakId, maxInstances, base } = JSON.parse(
     descriptor.textContent,
   ) as MapDescriptor;
+  // Let the session withdraw stale controls before the transport observes
+  // a cancellation. A completed read must not retain the session.
+  async function request<T>(signal: AbortSignal, start: () => Promise<T>) {
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await start();
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
   const source: PyramidSource = {
     root,
-    async loadPart(ref, signal) {
-      const response = await fetch(base + '/' + ref.partId + '.bin', { signal, cache: 'no-store' });
-      const data = await read(response, 'part', ref.byteLength);
-      if (data.byteLength !== ref.byteLength) {
-        throw new Error('Truncated map part');
-      }
-      window.__observeWorkbench?.({ type: 'part', signal });
-      return data.buffer;
+    loadPart(ref, signal) {
+      return request(signal, async () => {
+        const response = await fetch(base + '/' + ref.partId + '.bin', {
+          signal,
+          cache: 'no-store',
+        });
+        const data = await read(response, signal, limits.maxBytes, ref.byteLength);
+        window.__observeWorkbench?.({ type: 'part', signal });
+        return data.buffer;
+      });
     },
     async locate(id, signal) {
-      const response = await fetch(base + '/location/' + encodeURIComponent(id) + '.json', {
-        headers: { Accept: 'application/json' },
-        signal,
-        cache: 'no-store',
-      });
-      if (response.status === 404) {
-        discard(response.body);
-        return null;
+      const result = await request(signal, () =>
+        json(base + '/location/' + encodeURIComponent(id) + '.json', signal, limits.maxBytes),
+      );
+      return result === undefined ? null : (result as PyramidLocation | null);
+    },
+    async loadEntityEdges({ limits: requested, ...header }, signal) {
+      const path =
+        header.kind === 'edge'
+          ? 'by-id/' + encodeURIComponent(header.edgeId)
+          : 'adjacent/e_' +
+            encodeURIComponent(header.entityId) +
+            '/' +
+            (header.cursor === null ? 'first' : 'c_' + encodeURIComponent(header.cursor));
+      const result = await request(signal, () =>
+        json(
+          base + '/edges/' + path + '.json',
+          signal,
+          Math.min(limits.maxBytes, requested.maxBytes),
+        ),
+      );
+      if (result !== undefined) {
+        return result as PyramidEdgeReply;
       }
-      const data = await read(response, 'location', limits.maxBytes);
-      return JSON.parse(new TextDecoder().decode(data)) as PyramidLocation | null;
+      if (header.kind === 'edge') {
+        return { ...header, status: 'missing' };
+      }
+      if (header.cursor !== null) {
+        throw new Error('Missing adjacency continuation');
+      }
+      return { ...header, status: 'page', edges: [], complete: true, nextCursor: null };
     },
   };
   return {

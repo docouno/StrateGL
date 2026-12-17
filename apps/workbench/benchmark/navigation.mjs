@@ -535,6 +535,8 @@ async function trial(browser, provider, mode, directory, run) {
     assert.deepEqual(checks, { faults: [], idle: true, cleared: true });
     assert.deepEqual(faults, []);
     run.metrics = await metrics.stop();
+    run.edgeRequests = (await provider.getRequests()).filter((r) => r.operation === 'edges').length;
+    assert.equal(run.edgeRequests, 0);
   } catch (error) {
     run.faults = faults;
     run.state = await page.evaluate(() => window.journey?.engine?.getStats()).catch(() => null);

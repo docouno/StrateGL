@@ -77,6 +77,50 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
 
 for (const adaptive of [false, true]) {
   test(
+    'keeps the first route upload through a pack change with adaptive=' + adaptive,
+    async ({ page }) => {
+      const fixture = await openEdges(page, 'plan', adaptive);
+      const result = await fixture.evaluate(({ sample }) => {
+        const lab = window.runtimeLab;
+        const { engine, api, trace } = lab;
+        const before = sample();
+        let changed = false;
+        lab.afterUpload = ({ method }) => {
+          if (method === 'bufferData') {
+            delete lab.afterUpload;
+            changed = true;
+            engine.setWorldPack(api.Prisms);
+          }
+        };
+        engine.setEdgeHighlight('objects');
+        const interrupted = sample();
+        const retry = sample();
+        engine.setEdgeHighlight(null);
+        const off = sample();
+        engine.setEdgeHighlight('objects');
+        const fresh = sample();
+        engine.dispose();
+        return {
+          changed,
+          published: interrupted.frameId !== before.frameId,
+          retry,
+          off,
+          fresh,
+          remaining: trace.createdBuffers - trace.deletedBuffers,
+        };
+      });
+      expect(result).toMatchObject({ changed: true, published: false, remaining: 0 });
+      expect(result.retry).toMatchObject({
+        edgeHighlight: { edgeId: 'objects', status: 'shown' },
+        center: result.fresh.center,
+        actual: result.fresh.actual,
+      });
+      expect(result.retry.actual).toBeGreaterThan(result.off.actual);
+      expect(result.retry.center).not.toEqual(result.off.center);
+    },
+  );
+
+  test(
     'prioritizes nested clears over pending names with adaptive=' + adaptive,
     async ({ page }) => {
       const fixture = await openEdges(page, 'plan', adaptive);

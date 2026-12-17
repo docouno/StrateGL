@@ -8,6 +8,7 @@ import {
   pixelDiff,
   projection,
   test,
+  waitForMapDetails,
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
@@ -226,7 +227,7 @@ test('keeps visible specimens when history replaces the overview with a snapshot
   page,
 }) => {
   await openApp(page, 'scene=precomputed&drawer=assets');
-  await expect.poll(() => page.evaluate(() => !!window.appTrace.readTarget?.('n1'))).toBe(true);
+  await waitForMapDetails(page);
   const tile = page.locator('.specimen-view').first();
   await expect(tile).toBeVisible();
   await waitIdle(page);

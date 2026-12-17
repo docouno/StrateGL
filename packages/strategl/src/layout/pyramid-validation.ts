@@ -2,7 +2,7 @@ import { check } from '../guards.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import type { Box } from './graph.js';
 import { groundAxisRange } from './grid.js';
-import type { LayoutLeaf, Point } from './model.js';
+import type { LayoutLeaf, Point, Port } from './model.js';
 import type { PyramidObject } from './pyramid.js';
 import { validateNearChildVotes, validatePyramidCells } from './pyramid-cells.js';
 import {
@@ -21,6 +21,16 @@ import {
 } from './summary-partition.js';
 import { reduceSummary } from './summary.js';
 import { indexPorts, uint32 } from './validation.js';
+
+// Decoded port lists are frozen. Reuse the index built during validation
+// for as long as a resident summary or terminal owns the list.
+const portMaps = /* @__PURE__ */ new WeakMap<readonly Port[], Map<string, Port>>();
+
+export function pyramidPorts(
+  ports: readonly Port[] | undefined,
+): ReadonlyMap<string, Port> | undefined {
+  return ports && portMaps.get(ports);
+}
 
 function box(b: Bounds): Box {
   return { u: b.minU, v: b.minV, spanU: b.maxU - b.minU, spanV: b.maxV - b.minV };
@@ -87,7 +97,7 @@ function checkPhysical(s: InternalPyramidSummary): void {
   const vs = groundAxisRange(f.v, f.v, f.v + f.spanV);
   uint32((us.last + 1) * (vs.last + 1), 'ground chunk count');
   if (f.ports?.length) {
-    indexPorts(f.ports, f.spanU, f.spanV, id);
+    portMaps.set(f.ports, indexPorts(f.ports, f.spanU, f.spanV, id));
     for (const port of f.ports) {
       check(port.z <= f.bounds.maxHeightZ, 'Pyramid primary excludes a port');
     }
@@ -143,7 +153,7 @@ function checkObject(s: InternalPyramidSummary, row: PyramidObject, local: boole
     'Invalid pyramid object geometry or owner',
   );
   if (ports.length) {
-    indexPorts(ports, spanU, spanV, id);
+    portMaps.set(ports, indexPorts(ports, spanU, spanV, id));
     for (const port of ports) {
       check(
         Math.fround(port.z) <= heightEnvelope && port.z <= s.bounds.maxHeightZ,

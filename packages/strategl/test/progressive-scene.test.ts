@@ -17,6 +17,7 @@ import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
+import { WebGLRenderer } from '../src/render/webgl-renderer.js';
 import * as webgl from '../src/render/webgl2.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { mount, type EngineInteraction, type PyramidScene } from '../src/runtime/engine.js';
@@ -44,6 +45,7 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
     }
     finish() {}
     setAtlas() {}
+    interruptDraw() {}
     dispose() {}
   },
 }));
@@ -58,8 +60,12 @@ vi.mock('../src/runtime/input.js', () => ({
     dispose() {},
   }),
 }));
-vi.mock('../src/interaction/accessibility.js', () => ({
-  attachRuntimeAccessibility: () => ({ dispose() {} }),
+vi.mock(import('../src/interaction/accessibility.js'), () => ({
+  attachRuntimeAccessibility(_surface, _options, _keys, _receiver, onAttach) {
+    const handle = { detach: () => undefined, dispose() {} };
+    onAttach?.(handle);
+    return handle;
+  },
 }));
 
 const world = assemblies.compileWorldPack(Prisms);
@@ -67,6 +73,7 @@ const lod = { maxInstances: 10_000 };
 
 it('stays disposed when a renderer query disposes the backend', () => {
   vi.useFakeTimers();
+  const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
   try {
     const states: string[] = [];
     const gl = {
@@ -87,7 +94,9 @@ it('stays disposed when a renderer query disposes the backend', () => {
     vi.runAllTimers();
     expect(states).toEqual(['disposed']);
     expect(backend.state).toBe('disposed');
+    expect(release).toHaveBeenCalledOnce();
   } finally {
+    release.mockRestore();
     vi.useRealTimers();
   }
 });
@@ -150,6 +159,7 @@ function pendingPyramid(onAbort: () => void): PyramidScene {
     cache: { maxBytes: 2_097_152, maxRecords: 32_768 },
     source: {
       root: { version, partId: 0, byteLength: 16_384, recordCount: 512 },
+      loadEntityEdges: vi.fn(),
       locate: () => Promise.resolve(null),
       loadPart(_ref, signal) {
         signal.addEventListener('abort', onAbort);
@@ -375,6 +385,11 @@ function renderer() {
     batchSceneChunks(apply: () => void) {
       apply();
     },
+    clearSceneChunks() {
+      pages.clear();
+      costs.clear();
+      contacts.clear();
+    },
     installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
       pages.set(id, chunk.source);
       let rows = 0;
@@ -457,6 +472,7 @@ function graphSurface() {
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
+    commitSceneChunks: batch,
     visitPages() {
       throw new Error('Progressive graphs have no ground labels');
     },

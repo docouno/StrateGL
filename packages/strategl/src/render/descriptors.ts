@@ -192,11 +192,13 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
     'Expected Uint16 or Uint32 template indices',
   );
   checkArray(vertices, VERTEX_STRIDE, 'template vertex');
-  check(indices.length > 0 && indices.length % 3 === 0, 'Expected indexed triangles');
+  const indexCount = typedArrayLength(indices);
+  const vertexWords = typedArrayLength(vertices);
+  check(indexCount > 0 && indexCount % 3 === 0, 'Expected indexed triangles');
   const bounds = emptyBounds();
-  for (let i = 0; i < indices.length; i++) {
+  for (let i = 0; i < indexCount; i++) {
     const j = indices[i]! * VERTEX_STRIDE;
-    check(j < vertices.length, 'Index outside template vertices');
+    check(j < vertexWords, 'Index outside template vertices');
     bounds.minU = Math.min(bounds.minU, vertices[j]!);
     bounds.maxU = Math.max(bounds.maxU, vertices[j]!);
     bounds.minV = Math.min(bounds.minV, vertices[j + 1]!);
@@ -204,7 +206,7 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
     bounds.minZ = Math.min(bounds.minZ, vertices[j + 2]!);
     bounds.maxZ = Math.max(bounds.maxZ, vertices[j + 2]!);
   }
-  for (let i = 0; i < vertices.length; i += VERTEX_STRIDE) {
+  for (let i = 0; i < vertexWords; i += VERTEX_STRIDE) {
     check(
       (vertices[i + 3]! !== 0 || vertices[i + 4]! !== 0 || vertices[i + 5]! !== 0) &&
         vertices[i + 6]! >= 0 &&
@@ -228,8 +230,8 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
       width > 0 &&
       Number.isSafeInteger(height) &&
       height > 0 &&
-      albedo.length === width * height * 4 &&
-      masks.length === width * height * 2,
+      typedArrayLength(albedo) === width * height * 4 &&
+      typedArrayLength(masks) === width * height * 2,
     'Invalid atlas dimensions or pixel lengths',
   );
   const uvRegions = new Map<ResourceId, MaterialUvRect>();
@@ -538,7 +540,10 @@ export function readChunk(source: RenderChunk, geometryRevision: number): Render
     ...(ground === undefined
       ? {}
       : {
-          ground: ground.map(({ rectangles, color }) => ({ rectangles, color: readPaint(color) })),
+          ground: ground.map(({ rectangles, color }) => ({
+            rectangles,
+            color: readPaint(color),
+          })),
         }),
     ...(polylines === undefined ? {} : { polylines: readPolylines(polylines) }),
     ...(volumes === undefined
@@ -567,7 +572,7 @@ export function readChunk(source: RenderChunk, geometryRevision: number): Render
   };
 }
 
-export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
+function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
   if (geometry !== undefined) {
     return typedArrayLength(geometry) / INSTANCE_STRIDE;
   }
@@ -577,8 +582,12 @@ export function instancePatchLength({ geometry, attributes, materials }: Instanc
   return materials?.length ?? 0;
 }
 
-export function readInstancePatches(input: readonly InstancePatch[]): InstancePatch[] {
-  const updates: InstancePatch[] = [];
+export interface InstanceRange extends InstancePatch {
+  count: number;
+}
+
+export function readInstancePatches(input: readonly InstancePatch[]): InstanceRange[] {
+  const updates: InstanceRange[] = [];
   forEachDense(input, 'instance patches', (raw) => {
     check(isPlainObject(raw), 'Invalid instance patch');
     const { batch, offset, geometry, attributes, materials } = raw as unknown as InstancePatch;
@@ -602,6 +611,7 @@ export function readInstancePatches(input: readonly InstancePatch[]): InstancePa
     updates.push({
       batch,
       offset,
+      count: 0,
       ...(geometry === undefined ? {} : { geometry }),
       ...(attributes === undefined ? {} : { attributes }),
       ...(materialRows === undefined ? {} : { materials: materialRows }),
@@ -648,8 +658,30 @@ export function validateInstancePatches(
   }
 }
 
-export function applyInstancePatches(source: RenderChunk, updates: readonly InstancePatch[]): void {
-  for (const { batch, offset, geometry, attributes, materials } of updates) {
+// A nested edit can name a material that only exists in a queued atlas.
+// Leave the current upload and any earlier queued writes on their own IDs.
+export function forkPatchedMaterials(
+  source: RenderChunk,
+  updates: readonly InstancePatch[],
+): RenderChunk {
+  let volumes: VolumeBatch[] | undefined;
+  for (const { batch, materials } of updates) {
+    if (materials) {
+      const page = source.volumes![batch]!;
+      volumes ??= source.volumes!.slice();
+      if (volumes[batch] === page) {
+        volumes[batch] = { ...page, material: [...page.material] };
+      }
+    }
+  }
+  return volumes ? { ...source, volumes } : source;
+}
+
+export function applyInstancePatches(source: RenderChunk, updates: readonly InstanceRange[]): void {
+  for (const update of updates) {
+    // GPU writes use the retained streams. The caller can detach a patch on return.
+    update.count = instancePatchLength(update);
+    const { batch, offset, geometry, attributes, materials } = update;
     const page = source.volumes![batch]!;
     if (geometry) {
       page.geometry.set(geometry, offset * INSTANCE_STRIDE);

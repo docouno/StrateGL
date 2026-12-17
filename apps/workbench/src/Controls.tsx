@@ -1,14 +1,22 @@
 import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
-import type { EdgeEnd, GraphState, RenderBackendState } from 'strategl';
+import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
-import type { WorkbenchSession } from './session.js';
+import type { SourceState, WorkbenchSession } from './session.js';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
 }
 
-function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor: PerfMonitor }) {
+function EdgeControls({
+  session,
+  monitor,
+  edges,
+}: {
+  session: WorkbenchSession;
+  monitor: PerfMonitor;
+  edges: SceneSnapshot['edges'];
+}) {
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [, setRevision] = useState(0);
   const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
@@ -16,7 +24,6 @@ function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor
   const currentFrame =
     reading.frame && reading.frame.frameId > session.sceneFrameId ? reading.frame : null;
   const highlight = currentFrame?.edgeHighlight;
-  const edges = session.routeEdges ?? [];
   const current = edges.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {
     session.engine.setEdgeHighlight(edgeId);
@@ -72,8 +79,7 @@ export function Controls({
   available = true,
   mapLoading = false,
   mapActions,
-  isGraph,
-  graph,
+  source,
   onRevoke,
   onReopen,
 }: {
@@ -86,8 +92,7 @@ export function Controls({
   available?: boolean;
   mapLoading?: boolean;
   mapActions?: ReactNode;
-  isGraph?: boolean;
-  graph: GraphState | null;
+  source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
   onRun: () => void;
@@ -95,6 +100,8 @@ export function Controls({
   status: string | null;
 }) {
   const statusId = useId();
+  const isGraph = source?.kind === 'graph';
+  const graph = isGraph ? source.state : null;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
   const preparing =
@@ -134,13 +141,15 @@ export function Controls({
             Labels
           </label>
         )}
-        {session?.routeEdges && <EdgeControls session={session} monitor={monitor} />}
+        {session && source?.kind === 'placed' && source.routes && (
+          <EdgeControls session={session} monitor={monitor} edges={source.routes} />
+        )}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>
         </dl>
         {mapActions}
-        {(graph || isGraph) && (
+        {isGraph && (
           <div className="choices graph-actions">
             <button disabled={failed || graph?.stage === 'revoked'} onClick={onRevoke}>
               Revoke access

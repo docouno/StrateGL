@@ -1,8 +1,13 @@
-import { prepareHighlight, type EdgeHighlight, type RequestedEdge } from './routing.js';
+import {
+  prepareHighlight,
+  preparePyramidHighlight,
+  type EdgeHighlight,
+  type RequestedEdge,
+} from './routing.js';
 import { check, isPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
-  type AccessibilityHandle,
+  type RuntimeAccessibilityHandle,
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
 import {
@@ -108,6 +113,7 @@ import {
 
 import { createPyramidCache, type PyramidCache } from './pyramid-cache.js';
 import { createPyramidNavigation, type NavigationSession } from './pyramid-navigation.js';
+import { usesPart } from './pyramid-route.js';
 import {
   type PyramidNavigation,
   captureSource,
@@ -412,7 +418,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let published = false;
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
-  let accessibility: AccessibilityHandle | undefined;
+  let accessibility: RuntimeAccessibilityHandle | undefined;
   let surfaceSize: ReturnType<typeof observeRuntimeSurface> | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
@@ -513,7 +519,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       (id) => input?.recordHover(id),
       () => presentedView() !== null,
     );
-    controller = binding.controller;
+    // A snapshot can receive interaction during its first GPU upload,
+    // after the initial highlight sync but before DOM input is attached.
+    const owner = binding.controller;
+    controller = owner;
+    unsubscribe = subscribeHighlightChanges(owner, (changes) => {
+      const current = highlights;
+      if (controller !== owner || !current || current === drawingHighlights) {
+        return;
+      }
+      mutatePages(() => {
+        if (changes) {
+          current.apply(changes);
+        } else {
+          current.sync(owner.getHighlights());
+        }
+      });
+    });
     if (pyramid?.state !== 'loading') {
       interaction.set(controller);
     }
@@ -837,6 +859,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function mutatePages(update: () => void): void {
+    mutate(() => backend!.commitSceneChunks(update, true));
+  }
+
   function batchHighlights(update: () => void): void {
     if (backend) {
       backend.batchSceneChunks(update, true);
@@ -1089,10 +1115,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let overlay = replacement?.highlights ?? highlights;
     const owner = graphHost.opening;
     const renderer = backend;
+    const stillCurrent = () =>
+      !disposed &&
+      (replacement
+        ? graphHost.pending === replacement && graphHost.opening === owner
+        : scene === binding || staging === binding);
     if (
       !binding ||
       renderer?.state !== 'ready' ||
       renderer.contextLost ||
+      !stillCurrent() ||
       !camera.widthCss ||
       !camera.heightCss
     ) {
@@ -1111,19 +1143,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let committedFrame = false;
     let preparedLod = replacement ? undefined : lodFrame;
     let nextMap: PyramidBinding | undefined;
-    const stillCurrent = () =>
-      !disposed &&
-      (replacement
-        ? graphHost.pending === replacement && graphHost.opening === owner
-        : scene === binding || staging === binding);
-    const frameReady = () => stillCurrent() && renderer.state === 'ready' && !renderer.contextLost;
+    // A context query can itself release the scene. Check ownership last.
+    const frameReady = () => renderer.state === 'ready' && !renderer.contextLost && stillCurrent();
     const canSubmit = () => frameReady() && frameViewIntact() && presentation!.isPrepared();
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
       renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
       const { width: widthPx, height: heightPx } = drawingBuffer;
-      if (!widthPx || !heightPx) {
+      if (!widthPx || !heightPx || !stillCurrent()) {
         return;
       }
       const opening = binding.storage === 'pyramid' && pyramid?.state === 'loading';
@@ -1298,17 +1326,39 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       // Reconcile requests once, outside drawing and context restoration.
       // Commands during upload invalidate this frame and win on the next one.
-      const edge = requested;
+      const trace = binding.storage === 'pyramid' ? cache!.trace : undefined;
+      const selected = trace?.edge;
+      const prepared =
+        binding.storage === 'pyramid' && selected
+          ? preparePyramidHighlight(
+              trace,
+              binding.snapshot,
+              candidate!,
+              camera,
+              preparedLod!.mandatoryRemaining,
+              residentEdge,
+            )
+          : requested;
+      const edge = typeof prepared === 'string' ? undefined : prepared;
+      let edgeStatus: EdgeHighlight['status'] | undefined =
+        typeof prepared === 'string' ? prepared : undefined;
       if (edge !== residentEdge) {
         renderer.batchSceneChunks(() => {
           const previous = residentEdge;
           residentEdge = undefined;
           previous?.release(renderer);
-          if (edge && requested === edge) {
-            edge.install(renderer);
-            if (requested === edge) {
-              residentEdge = edge;
-            } else {
+          // A pack change replaces the local binding but preserves the
+          // requested path. Map pages belong to this particular detail cut.
+          const isCurrent = () =>
+            !backendFailed() &&
+            (trace
+              ? stillCurrent() && trace.edge === selected && frameViewIntact()
+              : requested === edge);
+          if (edge && isCurrent()) {
+            residentEdge = edge;
+            edge.install(renderer, isCurrent);
+            if (residentEdge === edge && !isCurrent()) {
+              residentEdge = undefined;
               edge.release(renderer);
             }
           }
@@ -1321,7 +1371,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
       }
-      let edgeStatus: EdgeHighlight['status'] | undefined;
       let expected: number | undefined;
       if (candidate) {
         let rows: number | null = null;
@@ -1335,7 +1384,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }
           return;
         }
-        edgeStatus = preparedLod!.edgeStatus;
+        edgeStatus ??= preparedLod!.edgeStatus;
         expected = rows;
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
@@ -1391,11 +1440,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let drawn: boolean;
       drawingHighlights = stagedHighlights = highlights;
       try {
-        drawn = canSubmit() && renderer.draw(submission, blend, text);
+        drawn = renderer.draw(submission, blend, text, canSubmit);
       } finally {
         drawingHighlights = undefined;
       }
-      if (!drawn || !canSubmit()) {
+      if (!drawn) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
           if (binding.storage === 'pyramid') {
@@ -1456,8 +1505,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       sample.frameId++;
       sample.frameAtMs = now;
       sample.cpuFramePrepMs = prepMs;
-      if (edge) {
-        edgeStats.edgeId = edge.edgeId;
+      if (selected || edge) {
+        edgeStats.edgeId = selected?.id ?? edge!.edgeId;
         edgeStats.status = edgeStatus!;
         sample.edgeHighlight = edgeStats;
       } else {
@@ -1490,7 +1539,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         if (oldHighlights || previous) {
-          renderer.batchSceneChunks(() => {
+          renderer.commitSceneChunks(() => {
             oldHighlights?.dispose();
             previous?.release(renderer);
           }, true);
@@ -1532,7 +1581,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         failure ??= { error };
       }
       if (nextMap) {
-        renderer.batchSceneChunks(() => {
+        renderer.commitSceneChunks(() => {
           nextMap!.commit(renderer);
           oldHighlights?.dispose();
         }, true);
@@ -1596,7 +1645,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (nextMap && staging === nextMap) {
         const abandoned = stagedOverlay;
         staging = stagedOverlay = undefined;
-        renderer.batchSceneChunks(() => {
+        renderer.commitSceneChunks(() => {
           abandoned?.dispose();
           nextMap!.rollback(renderer);
         }, true);
@@ -1616,7 +1665,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function presentedView(): CameraView | null {
-    return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
+    if (!shown || backend?.state !== 'ready') {
+      return null;
+    }
+    // The context query can synchronously hide or replace the displayed scene.
+    const binding = scene;
+    return !backend.contextLost && shown && scene === binding ? presented : null;
   }
 
   function canResolve(): boolean {
@@ -1682,18 +1736,19 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     sample.previewChunkUploads = 0;
   }
 
-  function detachSurfaceAndController(): void {
+  function detachController(): HTMLElement | undefined {
     unsubscribe?.();
     unsubscribe = undefined;
     clearListeners?.();
     clearListeners = undefined;
-    accessibility?.dispose();
+    const tree = accessibility;
     accessibility = undefined;
-    input?.dispose();
-    input = undefined;
     interaction.revoke();
     controller = null;
     presentation = undefined;
+    input?.dispose();
+    input = undefined;
+    return tree?.detach();
   }
 
   function clearSceneBindings(nextFit: Fit | null): {
@@ -1705,11 +1760,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   } {
     const loading = request;
     const outgoing = navigation;
+    outgoing?.revoke();
+    cache?.trace.revoke();
+    sample.edgeHighlight = null;
+    edgeStats.edgeId = '';
+    edgeStats.status = 'hidden';
     const releasePublished = presentation?.releasePublished;
     const pending = loading && {
       abort() {
         try {
-          outgoing?.dispose(releasePublished);
+          outgoing?.abort(releasePublished);
         } finally {
           loading.abort('Pyramid installation ended');
           revoking.delete(this);
@@ -1758,6 +1818,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { previous, disposeHighlights, pending, pose, edge };
   }
 
+  function releaseSceneResources(
+    renderer: OwnedWebGL2Backend | null,
+    outgoing: ReturnType<typeof clearSceneBindings>,
+    tree: HTMLElement | undefined,
+    clearPreviews: boolean,
+  ): void {
+    try {
+      renderer?.commitSceneChunks(() => {
+        graphHost.dropPending();
+        outgoing.disposeHighlights();
+        if (clearPreviews) {
+          previews?.clear();
+          previews?.resetCommitted();
+        }
+        outgoing.edge?.release(renderer);
+        outgoing.previous?.release(renderer);
+        // A progressive upload can be interrupted before handing its
+        // binding to the host. Its pages also belong to the outgoing scene.
+        renderer.clearSceneChunks();
+      });
+    } finally {
+      // Removing a focused tree can synchronously close the engine or install
+      // a replacement. Relinquish the controller and all its pages first.
+      tree?.remove();
+    }
+  }
+
   function clearGraph(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
@@ -1781,18 +1868,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
     const expectedLifetime = switchingMode ? ++lifetime : lifetime;
-    const {
-      previous: former,
-      edge,
-      disposeHighlights,
-      pending: pendingPyramid,
-      pose,
-    } = clearSceneBindings(nextFit);
+    const outgoing = clearSceneBindings(nextFit);
+    const { pending: pendingPyramid, pose } = outgoing;
     previews?.resetCommitted();
+    let tree: HTMLElement | undefined;
     if (switchingMode) {
       pyramid = null;
       cameraMap = undefined;
-      detachSurfaceAndController();
+      tree = detachController();
     } else {
       input?.reset(true);
       presentation?.clear(next?.installation ?? null, !previous && !next);
@@ -1805,16 +1888,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend;
     mutate(() => {
       try {
-        renderer?.batchSceneChunks(() => {
-          graphHost.dropPending();
-          disposeHighlights();
-          if (clearPreviews || switchingMode) {
-            previews?.clear();
-            previews?.resetCommitted();
-          }
-          edge?.release(renderer);
-          former?.release(renderer);
-        });
+        releaseSceneResources(renderer, outgoing, tree, clearPreviews || switchingMode);
       } finally {
         try {
           previous?.stop();
@@ -1842,7 +1916,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         presentation!.clear(next?.installation ?? null, !next);
       } catch (error) {
-        detachSurfaceAndController();
+        detachController()?.remove();
         if (!disposed) {
           interaction = createInteractionSlot(false);
         }
@@ -1949,7 +2023,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (presented.mode === 'isometric' || next.overview) {
           shapeRevision++;
         }
-        previews!.clear();
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
         discardPresentation();
@@ -1961,7 +2034,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      renderer.batchSceneChunks(() => {
+      renderer.commitSceneChunks(() => {
+        if (changingPack) {
+          previews!.clear();
+        }
         highlights?.dispose();
         if (debug !== initialDebug) {
           nextHighlights.setDebug(debug);
@@ -2038,15 +2114,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     generation++;
     world = nextWorld;
     worldPack = getWorldPackSnapshot(nextWorld);
-    mutate(() => {
-      renderer.batchSceneChunks(() => {
-        previews?.clear();
-        previews?.resetCommitted();
-        for (const id of previousWorld.templates.keys()) {
-          renderer.setTemplate(id, null);
-        }
-        registerPack(renderer, nextWorld);
-      });
+    mutatePages(() => {
+      previews?.clear();
+      previews?.resetCommitted();
+      for (const id of previousWorld.templates.keys()) {
+        renderer.setTemplate(id, null);
+      }
+      registerPack(renderer, nextWorld);
     });
   }
 
@@ -2058,12 +2132,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const detachedGraph = graphHost.takeForExplicitScene();
     graphHost.clearTransient();
-    const { previous, edge, disposeHighlights, pending, pose } = clearSceneBindings(null);
+    const outgoing = clearSceneBindings(null);
     pyramid = null;
-    detachSurfaceAndController();
     // Cover a still-composited canvas before any observer, including abort.
     attachment!.canvas.style.visibility = 'hidden';
-    camera.flyTo(pose ?? camera, 0);
+    const tree = detachController();
+    camera.flyTo(outgoing.pose ?? camera, 0);
     stopFrames();
     if (!preserveStats) {
       clearSampleStats();
@@ -2071,18 +2145,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend!;
     mutate(() => {
       try {
-        renderer.batchSceneChunks(() => {
-          graphHost.dropPending();
-          disposeHighlights();
-          previews?.clear();
-          previews?.resetCommitted();
-          edge?.release(renderer);
-          previous?.release(renderer);
-        });
+        releaseSceneResources(renderer, outgoing, tree, true);
       } finally {
         try {
           try {
-            pending?.abort();
+            outgoing.pending?.abort();
           } finally {
             detachedGraph?.stop();
           }
@@ -2121,6 +2188,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function install(binding: ExplicitSceneBinding | PyramidBinding): void {
     const token = lifetime;
+    const revision = generation;
     mutate(() => {
       try {
         scene = binding;
@@ -2132,16 +2200,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (binding.overview) {
           presentation!.reset(true);
         }
-        connect(binding);
+        // Upload and accessibility callbacks can already move the camera.
         if (binding.storage === 'snapshot' && scene === binding && !backendFailed()) {
           fit = autoFit(binding.bounds);
           if (confirmSurfaceSize()) {
             applyFit();
           }
         }
+        if (token !== lifetime) {
+          return;
+        }
+        connect(binding);
         invalidate();
       } catch (error) {
-        if (!disposed && token === lifetime && scene === binding) {
+        // Reinstalling the same snapshot keeps both the binding and the controller.
+        if (!disposed && token === lifetime && revision === generation && scene === binding) {
           if (binding.storage === 'pyramid') {
             failSource(error);
             return;
@@ -2226,8 +2299,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
               if (token === lifetime && scene?.storage === 'pyramid') {
                 const active = scene;
                 const renderer = backend!;
-                renderer.batchSceneChunks(() => {
+                renderer.commitSceneChunks(() => {
                   for (const id of partIds) {
+                    if (residentEdge?.anchors && usesPart(residentEdge.anchors, id)) {
+                      residentEdge.anchors = undefined;
+                    }
                     active.evict(id, renderer);
                   }
                 }, true);
@@ -2236,6 +2312,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           });
           residentRevision = cache.revision;
           navigation = createPyramidNavigation(cache, {
+            live: () =>
+              token === lifetime && !disposed && pyramid?.state === 'ready' && !backendFailed(),
+            selectEdge(edge) {
+              if (edge === cache!.trace.edge) {
+                return;
+              }
+              cache!.trace.select(edge);
+              if (preparing) {
+                framePatched = true;
+              }
+              invalidate();
+            },
             publishing: () => preparing || !!presentation?.publishing,
             // A reentrant draw can hide the surface for a frame. Only
             // starting a command requires a published view in that gap.
@@ -2290,23 +2378,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function connectSurface(owner: ActiveController) {
-    unsubscribe = subscribeHighlightChanges(owner, (changes) => {
-      if (drawingHighlights && drawingHighlights === highlights) {
-        return;
-      }
-      mutate(() =>
-        batchHighlights(() => {
-          if (changes) {
-            highlights?.apply(changes);
-          } else {
-            highlights?.sync(controller!.getHighlights());
-          }
-        }),
-      );
-    });
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
-    accessibility = attachRuntimeAccessibility(
+    attachRuntimeAccessibility(
       surface,
       {
         ...(accessibilityOptions?.label !== undefined && { label: accessibilityOptions.label }),
@@ -2321,48 +2395,53 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       keys,
       accessibilityOptions?.receiver,
+      attachInput,
     );
-    input = attachRuntimeInput(
-      surface,
-      {
-        get widthCss() {
-          return camera.widthCss;
+
+    function attachInput(handle: RuntimeAccessibilityHandle) {
+      accessibility = handle;
+      input = attachRuntimeInput(
+        surface,
+        {
+          get widthCss() {
+            return camera.widthCss;
+          },
+          get heightCss() {
+            return camera.heightCss;
+          },
+          get zoom() {
+            return camera.zoom;
+          },
+          panBy,
+          zoomAt,
         },
-        get heightCss() {
-          return camera.heightCss;
+        {
+          controller: owner,
+          size: surfaceSize!.readSize,
+          scale: surfaceSize!.readInputScale,
+          zoomAt: zoomFromPointer,
+          view: presentedView,
+          blocked: (x, y, isPending) => previews!.contains(x, y, isPending),
+          canResolve,
+          canPick,
+          shapeRevision: () => shapeRevision,
+          resolve(source, xCss, yCss, needsHit, detail) {
+            const next = source === 'candidate';
+            return pickScene(
+              (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
+              next ? camera : presented,
+              xCss,
+              yCss,
+              next ? detail : directDetail,
+              needsHit,
+              next ? candidate : regions,
+              source === 'pressed' ? pressed : undefined,
+            );
+          },
         },
-        get zoom() {
-          return camera.zoom;
-        },
-        panBy,
-        zoomAt,
-      },
-      {
-        controller: owner,
-        size: surfaceSize!.readSize,
-        scale: surfaceSize!.readInputScale,
-        zoomAt: zoomFromPointer,
-        view: presentedView,
-        blocked: (x, y, isPending) => previews!.contains(x, y, isPending),
-        canResolve,
-        canPick,
-        shapeRevision: () => shapeRevision,
-        resolve(source, xCss, yCss, needsHit, detail) {
-          const next = source === 'candidate';
-          return pickScene(
-            (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
-            next ? camera : presented,
-            xCss,
-            yCss,
-            next ? detail : directDetail,
-            needsHit,
-            next ? candidate : regions,
-            source === 'pressed' ? pressed : undefined,
-          );
-        },
-      },
-      keys,
-    );
+        keys,
+      );
+    }
   }
 
   function connect(binding: ExplicitSceneBinding | PyramidBinding) {
@@ -2380,21 +2459,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
     }
-    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
-      return;
+    if (scene === binding && controller === owner && !backendFailed()) {
+      if (debug !== initialDebug) {
+        nextHighlights.setDebug(debug);
+      }
+      highlights = nextHighlights;
+      renderer.commitSceneChunks(() => {
+        binding.install(renderer);
+        if (highlights === nextHighlights && !backendFailed()) {
+          nextHighlights.sync(owner.getHighlights());
+        }
+      }, true);
     }
-    if (debug !== initialDebug) {
-      nextHighlights.setDebug(debug);
+    // A replacement snapshot can reuse this controller during installation.
+    // Its input and accessibility still need to be attached exactly once.
+    if (controller === owner && !backendFailed()) {
+      connectSurface(owner);
     }
-    highlights = nextHighlights;
-    renderer.batchSceneChunks(() => {
-      binding.install(renderer);
-      highlights!.sync(owner.getHighlights());
-    }, true);
-    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
-      return;
-    }
-    connectSurface(owner);
   }
 
   function close(): void {
@@ -2415,9 +2496,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       attached.canvas.style.visibility = 'hidden';
     }
     const { opening, pendingHighlights } = graphHost.dispose();
-    const { disposeHighlights, previous } = clearSceneBindings(null);
+    const { disposeHighlights, previous, edge } = clearSceneBindings(null);
     pyramid = null;
-    detachSurfaceAndController();
+    detachController()?.remove();
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
@@ -2438,8 +2519,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     try {
       try {
         try {
-          if (previous?.storage === 'pyramid' && renderer) {
+          if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
             renderer.batchSceneChunks(() => {
+              edge?.release(renderer);
               disposeHighlights();
               previous.release(renderer);
             }, true);
@@ -2615,10 +2697,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return disposed ? [] : world.specimens;
     },
     get highlightedEdgeId() {
-      return requested?.edgeId ?? null;
+      return cache?.trace.edge?.id ?? requested?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
       alive();
+      check(
+        pyramid?.state !== 'loading' && pyramid?.state !== 'ready' && scene?.storage !== 'pyramid',
+        'Use the map handle to highlight a pyramid edge',
+      );
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
       if ((requested?.edgeId ?? null) === edgeId) {
         return;
@@ -2662,7 +2748,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           : 'patchAttribute is only supported on explicit scenes mounted via scene/setScene, not progressive graphs',
       );
       const current = scene;
-      return mutate(() => {
+      let applied: AttributePatch | null = null;
+      mutatePages(() => {
         const expectedPatch = ++patchGeneration;
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
@@ -2691,13 +2778,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           shapeRevision++;
         }
         if (reshaped.length > 0) {
-          batchHighlights(() => highlights?.patch(id, displayed));
+          highlights?.patch(id, displayed);
         }
         if (visualChanged || changedSummary) {
           invalidate();
         }
-        return patch;
+        applied = patch;
       });
+      return applied;
     },
     setWorldPack(pack) {
       const renderer = alive();
@@ -2831,7 +2919,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ) {
         return;
       }
-      mutate(() => {
+      mutatePages(() => {
         previews!.set(next, world, debug);
         previewRevision++;
         previewsDirty = true;
@@ -2846,14 +2934,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
         return;
       }
-      mutate(() => {
+      mutatePages(() => {
         debug = next;
-        batchHighlights(() => {
-          highlights?.setDebug(next);
-          if (!disposed && debug === next) {
-            graphHost.setDebug(next);
-          }
-        });
+        highlights?.setDebug(next);
+        if (!disposed && debug === next) {
+          graphHost.setDebug(next);
+        }
         if (!disposed && debug === next) {
           previews?.setDebug(next);
           invalidate();
@@ -2899,9 +2985,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       beforeSceneUpload() {
         // The request may have changed while frames were suspended. Only the
         // next frame should install new pages, including after context loss.
-        if (backend && residentEdge && residentEdge !== requested) {
-          residentEdge.release(backend);
+        cache?.trace.resetAnchors();
+        if (
+          backend &&
+          residentEdge &&
+          (scene?.storage === 'pyramid' || residentEdge !== requested)
+        ) {
+          const previous = residentEdge;
           residentEdge = undefined;
+          previous.release(backend);
         }
       },
     });

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { compileWorldPack, createViewportCamera, pick, Prisms } from 'strategl';
-import { buildLayoutPyramid, openPyramidPart } from 'strategl/layout';
+import {
+  buildLayoutPyramid,
+  openPyramidPart,
+  pyramidEdgeHeaderCost,
+  pyramidEdgeRowCost,
+  pyramidEdgeReplyCost,
+} from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' };
@@ -16,7 +22,12 @@ const graph = {
     attributes: { metric: Number(i === 0 || i === 12) },
   })),
   landmarks: [],
-  edges: [],
+  edges: [13, 14].map((n) => ({
+    id: 'e' + n,
+    source: { entityId: 'n1' },
+    target: { entityId: 'n' + n },
+    directed: true,
+  })),
 };
 
 // Stage parts and the ID index together. Publish only after the build succeeds.
@@ -27,6 +38,21 @@ const root = buildLayoutPyramid(
   { limits, version, onLocation: (id, terminal) => locations.set(id, terminal) },
   (ref, bytes) => parts.set(ref.partId, { ref, bytes }),
 );
+// Keep row sizes next to the index so even an oversized row need not be read.
+const edges = new Map();
+const adjacent = new Map();
+for (const { id, source, target, directed } of graph.edges) {
+  const end = (ref) => ({ ...ref, terminal: locations.get(ref.entityId) });
+  const edge = { id, source: end(source), target: end(target), directed };
+  const entry = { edge, cost: pyramidEdgeRowCost(edge) };
+  edges.set(id, entry);
+  for (const owner of new Set([source.entityId, target.entityId])) {
+    if (!adjacent.has(owner)) {
+      adjacent.set(owner, []);
+    }
+    adjacent.get(owner).push(entry);
+  }
+}
 const versionBytes = Object.values(root.version).reduce((n, key) => n + 4 + 2 * key.length, 0);
 const source = {
   root,
@@ -36,6 +62,54 @@ const source = {
     assert.deepEqual(ref, stored.ref);
     assert.ok(ref.byteLength <= limits.maxBytes && ref.recordCount <= limits.maxRecords);
     return stored.bytes.slice(0);
+  },
+  async loadEntityEdges({ limits, ...key }, signal) {
+    signal.throwIfAborted();
+    assert.deepEqual(key.version, root.version);
+    const fits = ({ bytes, records }) => bytes <= limits.maxBytes && records <= limits.maxRecords;
+    const base = pyramidEdgeHeaderCost(key);
+    assert.ok(fits(base));
+    const budget = { ...key, status: 'budget' };
+    if (key.kind === 'edge') {
+      const row = edges.get(key.edgeId);
+      if (!row) {
+        return { ...key, status: 'missing' };
+      }
+      if (!fits({ bytes: base.bytes + row.cost.bytes, records: base.records + row.cost.records })) {
+        return budget;
+      }
+      return { ...key, status: 'found', edge: row.edge };
+    }
+    const rows = adjacent.get(key.entityId) ?? [];
+    let i = Number(key.cursor);
+    assert.ok(
+      key.cursor === null ||
+        (Number.isSafeInteger(i) && i > 0 && i < rows.length && String(i) === key.cursor),
+    );
+    const page = [];
+    let bytes = 0;
+    let records = 0;
+    while (i < rows.length) {
+      const row = rows[i];
+      const next = i + 1 === rows.length ? null : String(i + 1);
+      const header = pyramidEdgeHeaderCost(key, next);
+      if (
+        !fits({
+          bytes: header.bytes + bytes + row.cost.bytes,
+          records: header.records + records + row.cost.records,
+        })
+      ) {
+        if (!page.length) {
+          return budget;
+        }
+        return { ...key, status: 'page', edges: page, complete: false, nextCursor: String(i) };
+      }
+      bytes += row.cost.bytes;
+      records += row.cost.records;
+      page.push(row.edge);
+      i++;
+    }
+    return { ...key, status: 'page', edges: page, complete: true, nextCursor: null };
   },
   async locate(id, signal) {
     signal.throwIfAborted();
@@ -51,6 +125,21 @@ const source = {
 };
 
 const { signal } = new AbortController();
+const found = await source.loadEntityEdges(
+  { kind: 'edge', version, edgeId: 'e14', limits },
+  signal,
+);
+assert.equal(found.edge.target.terminal, locations.get('n14'));
+const key = { kind: 'adjacent', version, entityId: 'n1', cursor: null };
+const first = await source.loadEntityEdges(
+  { ...key, limits: { ...limits, maxRecords: 10 } },
+  signal,
+);
+assert.equal(first.complete, false);
+assert.equal(pyramidEdgeReplyCost(first).records, 10);
+const last = await source.loadEntityEdges({ ...key, cursor: first.nextCursor, limits }, signal);
+assert.equal(last.complete, true);
+assert.deepEqual(last.edges, [found.edge]);
 const packet = await source.loadPart(root, signal);
 const overview = openPyramidPart(packet, { kind: 'root', ref: root }, limits);
 assert.equal(packet.byteLength, 0);

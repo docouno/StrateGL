@@ -11,7 +11,7 @@ For a hierarchy without coordinates, start with [nested graph layout](docs/graph
 
 Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.
 
-To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=controls`, enter `n13` in **Map ID** and press Enter. The [precomputed map guide](docs/precomputed-maps.md) covers building a host index, opening from one packet, returning to an ID after eviction and revoking access. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.
+To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=controls`, enter `n1` in **Map ID** and choose **List edges**. Select `e13` to see the available path and **Go to n13** to follow it. The [precomputed map guide](docs/precomputed-maps.md) covers building a host index, opening from one packet, tracing a link to an unloaded region, returning to an ID after eviction and revoking access. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.
 
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 
@@ -47,13 +47,14 @@ Use `make test-opening` to [interact before placement finishes](docs/opening-mat
 
 Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
 
-Run the small opening probe, the [opening audit](apps/workbench/benchmark/README.md#opening-precomputed-maps) or [repeat navigation through a million objects](apps/workbench/benchmark/README.md#navigating-precomputed-maps) with the commands below. The full runs process inputs sequentially and need several GiB of RAM and temporary disk space.
+Use these commands for [opening](apps/workbench/benchmark/README.md#opening-precomputed-maps), [repeated navigation](apps/workbench/benchmark/README.md#navigating-precomputed-maps) and [edge access](docs/precomputed-edge-measurements.md) on large maps. The full runs process inputs sequentially and need several GiB of RAM and temporary disk space.
 
 ```sh
-make test-webgl WEBGL_OPTIONS='runtime-pyramid runtime-navigation workbench-precomputed'
+make test-webgl WEBGL_OPTIONS='runtime-pyramid runtime-navigation workbench-precomputed workbench-map-edges'
 make benchmark-pyramid pyramid_cases=balanced:36
 make benchmark-pyramid
 make benchmark-navigation
+make benchmark-edges
 make benchmark-detail
 ```
 

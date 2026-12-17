@@ -1,4 +1,10 @@
-import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
+import {
+  mount,
+  type GraphState,
+  type PyramidState,
+  type RenderBackendState,
+  type SceneSnapshot,
+} from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
@@ -12,25 +18,61 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
-export type MapState = PyramidState['state'] | null;
+// Commands belong to the installed source. A prepared replacement may still
+// be waiting for the old source's requests to be cancelled.
+export type SourceState =
+  | { kind: 'graph'; state: GraphState | null }
+  | { kind: 'precomputed'; state: PyramidState['state'] }
+  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
+  | null;
+
+type Action = 'change' | 'navigate' | 'restore' | 'reopen';
 
 export function openSession(
   host: HTMLElement,
   initial: Settings,
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
-  onGraph: (state: GraphState | null) => void,
-  onMapState?: (state: MapState) => void,
+  onSource: (source: SourceState) => void,
 ) {
   let grant = 1;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
-  const routeList = () =>
-    prepared?.kind === 'placed' && prepared.options.routing ? prepared.snapshot.edges : null;
-  let failedEdges: ReturnType<typeof routeList> = null;
-  let graphStage: GraphState['stage'] | null = null;
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
+    initial.scene,
+    grant,
+    onMapAbort,
+  );
+  let source: SourceState = null;
+  function publish(next: SourceState) {
+    if (
+      next?.kind === 'precomputed' &&
+      source?.kind === 'precomputed' &&
+      source.state === next.state
+    ) {
+      return;
+    }
+    source = next;
+    onSource(next);
+  }
+  function publishInstalled() {
+    if (prepared?.kind === 'placed') {
+      publish({
+        kind: 'placed',
+        routes: prepared.options.routing ? prepared.snapshot.edges : null,
+      });
+    } else if (prepared?.kind === 'graph') {
+      publish({ kind: 'graph', state: null });
+    }
+  }
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
+  // The engine aborts pending reads before notifying us of terminal failure.
+  // Ordinary cancellations on a live map must leave its controls alone.
+  function onMapAbort() {
+    if (active && !engine.pyramid) {
+      publish(null);
+    }
+  }
   const engine = mount(host, {
     ...(prepared.kind === 'graph'
       ? { graph: prepared.graph, ...prepared.options }
@@ -63,17 +105,18 @@ export function openSession(
       if (state.stage === 'loading' || state.stage === 'revoked') {
         hud.clearFrame();
       }
-      graphStage = state.stage;
+      if (state.stage !== 'revoked' || source?.kind === 'graph') {
+        publish({ kind: 'graph', state });
+      }
       window.__observeWorkbench?.({
         type: 'graph',
         stage: state.stage,
         execution: state.stage === 'revoked' ? null : state.execution,
       });
-      onGraph(state);
     },
     onPyramidStateChange(map) {
       if (active) {
-        onMapState?.(map.state);
+        publish({ kind: 'precomputed', state: map.state });
         if (map.state === 'ready') {
           hud.refreshFrame();
         } else {
@@ -83,21 +126,24 @@ export function openSession(
     },
     onStateChange(state) {
       if (active) {
+        // Leaving the source can synchronously render its disabled controls.
+        hud.state(
+          state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
+        );
         if (state === 'failed') {
-          failedEdges = routeList();
           prepared = null;
-          onMapState?.(null);
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
-          if (graphStage && graphStage !== 'failed') {
-            graphStage = null;
-            onGraph(null);
+          if (
+            source?.kind === 'precomputed' ||
+            (source?.kind === 'graph' && source.state?.stage !== 'failed')
+          ) {
+            publish(null);
           }
         }
+        onState(state);
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
-        hud.state(state);
-        onState(state);
       }
     },
   });
@@ -126,12 +172,127 @@ export function openSession(
   window.__observeWorkbench?.({ type: 'mount', engine });
   hud.attach(engine, host);
   onState(engine.getStats().state);
+  publishInstalled();
   if (prepared.kind === 'placed') {
     observeScene(initial, prepared);
   }
   resetView(initial);
   let applied = initial;
   let sceneFrameId = engine.getStats().frameId;
+  let pending: { settings: Settings; action: Action } | null = null;
+
+  function installSource(settings: Settings, replace: boolean) {
+    const wasPrecomputed = prepared?.kind === 'precomputed';
+    publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    if (replace) {
+      const next = prepareSource(settings.scene, ++grant, onMapAbort);
+      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
+      if (prepared?.kind === 'placed' && next.kind === 'placed') {
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+        engine.interaction.setHover(null);
+      }
+      prepared = next;
+    }
+    if (!prepared) {
+      return;
+    }
+    if (prepared.kind === 'graph') {
+      engine.setGraph(prepared.graph, prepared.options);
+      if (active && engine.getStats().state !== 'failed') {
+        hud.clearFrame();
+        publishInstalled();
+      }
+    } else if (prepared.kind === 'precomputed') {
+      sceneFrameId = engine.getStats().frameId;
+      engine.setScene(prepared.scene, prepared.options);
+    } else {
+      engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
+      if (!prepared) {
+        return;
+      }
+      if (wasPrecomputed) {
+        hud.clearFrame();
+      }
+      sceneFrameId = engine.getStats().frameId;
+      publishInstalled();
+      observeScene(settings, prepared);
+    }
+  }
+
+  function applySettings(settings: Settings, action: Action) {
+    // History and benchmark cleanup can bypass the disabled controls.
+    if (!active || engine.getStats().state === 'failed') {
+      return;
+    }
+    const restoreScene = action === 'restore';
+    const changed = applied.scene !== settings.scene;
+    const replace = changed || action === 'reopen';
+    const hasLabels = prepared?.kind === 'placed' && prepared.labels;
+    const renamed = hasLabels && applied.names !== settings.names;
+    const toggled = hasLabels && applied.labels !== settings.labels;
+    if (replace || (restoreScene && prepared)) {
+      try {
+        installSource(settings, replace);
+      } catch (error) {
+        if (!active || engine.getStats().state === 'failed') {
+          return;
+        }
+        if (settings.scene !== 'precomputed') {
+          throw error;
+        }
+        // A bad descriptor or budget can fail before the engine withdraws
+        // the previous scene. Leave only the option to reopen the map.
+        prepared = null;
+        engine.setScene(null);
+        if (!active || engine.getStats().state === 'failed') {
+          return;
+        }
+        hud.state('unavailable');
+        publish({ kind: 'precomputed', state: 'error' });
+      }
+    } else if (prepared?.kind === 'placed' && prepared.labels) {
+      if (toggled || (settings.labels && renamed)) {
+        engine.setLabels(settings.labels ? prepared.labels[settings.names] : []);
+      }
+      if (renamed) {
+        observeScene(settings, prepared);
+      }
+    }
+    if (applied.mode !== settings.mode || restoreScene) {
+      engine.setViewMode(settings.mode);
+    }
+    if (applied.night !== settings.night || applied.mono !== settings.mono || restoreScene) {
+      engine.setTheme(settings.night ? 'dark' : 'light', settings.mono);
+    }
+    if (applied.motion !== settings.motion || restoreScene) {
+      engine.setReducedMotion(reducedMotion(settings));
+    }
+    if (
+      action === 'navigate' &&
+      !changed &&
+      (prepared?.kind === 'graph' || prepared?.kind === 'precomputed')
+    ) {
+      // A pending first frame still owns its automatic fit. After that,
+      // combine the ground footprint and peak envelope without reopening.
+      const root = engine.interaction.getTarget(prepared.rootId);
+      const peak = engine.interaction.getTarget(prepared.peakId);
+      if (root && peak) {
+        engine.fitBounds(
+          { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
+          { paddingCss: 8, durationMs: 0 },
+        );
+      }
+    } else if (
+      replace ||
+      restoreScene ||
+      (action === 'navigate' && (!(renamed || toggled) || applied.mode !== settings.mode))
+    ) {
+      resetView(settings);
+    }
+    applied = settings;
+  }
+
   return {
     engine,
     canvas,
@@ -139,14 +300,8 @@ export function openSession(
     get specimenSource(): SpecimenSource | null {
       return prepared?.specimenSource ?? null;
     },
-    get routeEdges() {
-      return failedEdges ?? routeList();
-    },
     get sceneFrameId() {
       return sceneFrameId;
-    },
-    get isGraph(): boolean {
-      return prepared?.kind === 'graph';
     },
     revoke() {
       if (prepared?.kind === 'graph') {
@@ -154,97 +309,23 @@ export function openSession(
         engine.revokeGraph();
       }
     },
-    apply(settings: Settings, action: 'change' | 'navigate' | 'restore' | 'reopen' = 'change') {
-      // History and benchmark cleanup can bypass the disabled controls.
-      if (!active || engine.getStats().state === 'failed') {
+    apply(settings: Settings, action: Action = 'change') {
+      // A root read or cancellation can synchronously navigate again.
+      // Finish the installation before comparing the latest settings.
+      const nested = pending !== null;
+      pending = { settings, action };
+      if (nested) {
         return;
       }
-      const restoreScene = action === 'restore';
-      const changed = applied.scene !== settings.scene;
-      const replace = changed || action === 'reopen';
-      const hasLabels = prepared?.kind === 'placed' && prepared.labels;
-      const renamed = hasLabels && applied.names !== settings.names;
-      const toggled = hasLabels && applied.labels !== settings.labels;
-      const wasPrecomputed = prepared?.kind === 'precomputed';
-      if (replace) {
-        const next = prepareSource(settings.scene, ++grant);
-        // Local presets have independent IDs. Switching sources or graphs already clears interaction.
-        if (prepared?.kind === 'placed' && next.kind === 'placed') {
-          engine.interaction.clearSelection();
-          engine.interaction.setFocus(null);
-          engine.interaction.setHover(null);
-        }
-        prepared = next;
+      try {
+        let current;
+        do {
+          current = pending;
+          applySettings(current.settings, current.action);
+        } while (pending !== current);
+      } finally {
+        pending = null;
       }
-      if (prepared && (replace || restoreScene)) {
-        graphStage = null;
-        onGraph(null);
-        onMapState?.(prepared.kind === 'precomputed' ? 'loading' : null);
-        if (prepared.kind === 'graph') {
-          engine.setGraph(prepared.graph, prepared.options);
-          if (active && engine.getStats().state !== 'failed') {
-            hud.clearFrame();
-          }
-        } else if (prepared.kind === 'precomputed') {
-          engine.setScene(prepared.scene, prepared.options);
-        } else {
-          try {
-            engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
-          } catch (error) {
-            if (engine.getStats().state !== 'failed') {
-              throw error;
-            }
-            return;
-          }
-          if (!prepared) {
-            return;
-          }
-          if (wasPrecomputed) {
-            hud.clearFrame();
-          }
-          sceneFrameId = engine.getStats().frameId;
-          observeScene(settings, prepared);
-        }
-      } else if (prepared?.kind === 'placed' && prepared.labels) {
-        if (toggled || (settings.labels && renamed)) {
-          engine.setLabels(settings.labels ? prepared.labels[settings.names] : []);
-        }
-        if (renamed) {
-          observeScene(settings, prepared);
-        }
-      }
-      if (applied.mode !== settings.mode || restoreScene) {
-        engine.setViewMode(settings.mode);
-      }
-      if (applied.night !== settings.night || applied.mono !== settings.mono || restoreScene) {
-        engine.setTheme(settings.night ? 'dark' : 'light', settings.mono);
-      }
-      if (applied.motion !== settings.motion || restoreScene) {
-        engine.setReducedMotion(reducedMotion(settings));
-      }
-      if (
-        action === 'navigate' &&
-        !changed &&
-        (prepared?.kind === 'graph' || prepared?.kind === 'precomputed')
-      ) {
-        // A pending first frame still owns its automatic fit. After that,
-        // combine the ground footprint and peak envelope without reopening.
-        const root = engine.interaction.getTarget(prepared.rootId);
-        const peak = engine.interaction.getTarget(prepared.peakId);
-        if (root && peak) {
-          engine.fitBounds(
-            { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
-            { paddingCss: 8, durationMs: 0 },
-          );
-        }
-      } else if (
-        replace ||
-        restoreScene ||
-        (action === 'navigate' && (!(renamed || toggled) || applied.mode !== settings.mode))
-      ) {
-        resetView(settings);
-      }
-      applied = settings;
     },
     subscribeFrame(listener: (time: number) => void) {
       frameListener = listener;

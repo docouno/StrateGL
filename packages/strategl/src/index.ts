@@ -103,3 +103,8 @@ export type {
   WorkerMessageEvent,
 } from './progressive/source.js';
 export type * from './layout/pyramid.js';
+export type {
+  PyramidEdgeContinuation,
+  PyramidEdgeRequest,
+  PyramidEdgeResult,
+} from './runtime/pyramid-source.js';

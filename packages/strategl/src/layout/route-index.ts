@@ -191,7 +191,7 @@ function checkBox(box: Box): void {
   checkSafeInt(box.v + box.spanV, 'far v');
 }
 
-function sameBox(a: Box, b: Box): boolean {
+export function sameBox(a: Box, b: Box): boolean {
   return a.u === b.u && a.v === b.v && a.spanU === b.spanU && a.spanV === b.spanV;
 }
 
@@ -272,6 +272,21 @@ function shelves(parent: Box, boxes: Box[]): number {
   return bottom;
 }
 
+export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, item: Box): number {
+  const x = (item.u - grid.u) / SLOT_PITCH;
+  const y = (item.v - grid.v) / SLOT_PITCH;
+  const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
+  return Number.isInteger(x) &&
+    Number.isInteger(y) &&
+    x >= 0 &&
+    x < grid.columns &&
+    y >= 0 &&
+    y < grid.rows &&
+    slot < grid.occupied
+    ? slot
+    : -1;
+}
+
 function checkLeaf(leaf: LayoutLeaf, items: readonly Box[] | undefined): void {
   const { grid } = leaf;
   if (!items || items.length === 0) {
@@ -295,20 +310,8 @@ function checkLeaf(leaf: LayoutLeaf, items: readonly Box[] | undefined): void {
       continue;
     }
     check(grid !== null, 'Missing routing grid');
-    const x = (item.u - grid.u) / SLOT_PITCH;
-    const y = (item.v - grid.v) / SLOT_PITCH;
-    const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
-    check(
-      Number.isInteger(x) &&
-        Number.isInteger(y) &&
-        x >= 0 &&
-        x < grid.columns &&
-        y >= 0 &&
-        y < grid.rows &&
-        slot < grid.occupied &&
-        occupied![slot] === 0,
-      'Invalid routing slot',
-    );
+    const slot = routingSlot(grid, item);
+    check(slot >= 0 && occupied![slot] === 0, 'Invalid routing slot');
     occupied![slot] = 1;
     occupiedCount++;
   }

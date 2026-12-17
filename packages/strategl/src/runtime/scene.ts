@@ -289,6 +289,7 @@ function prepareResources(world: CompiledWorldPack, summaries: boolean) {
       for (const id of registrations.keys()) {
         backend.setChunk(id, null);
       }
+      registrations.clear();
     },
   };
   return { resources, register, registrations, templates, atlas };

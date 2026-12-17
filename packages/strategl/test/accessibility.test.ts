@@ -125,7 +125,12 @@ it('cancels a pending navigation from an empty view and drops stale text while b
     {
       interaction: {},
       pyramid: {
-        installation: { reveal: vi.fn(), retry: vi.fn() },
+        installation: {
+          reveal: vi.fn(),
+          retry: vi.fn(),
+          loadEntityEdges: vi.fn(),
+          setEdgeHighlight: vi.fn(),
+        },
         onIntent,
         onSelection: vi.fn(),
       },
@@ -170,6 +175,67 @@ it('cancels a pending navigation from an empty view and drops stale text while b
   handle.dispose();
 });
 
+it.each([
+  ['attach', true],
+  ['attach', false],
+  ['update', true],
+  ['update', false],
+] as const)(
+  'bounds a description that keeps moving focus during %s, throws=%s',
+  (phase, throws) => {
+    const { controller, surface, element } = fixture();
+    let attempts = 0;
+    let moving = true;
+    let dispose: () => void;
+    function attach() {
+      attachRuntimeAccessibility(
+        surface,
+        {
+          controller,
+          camera,
+          describeTarget(target) {
+            if (moving && ++attempts <= 32) {
+              controller.setFocus(target.id === 'a' ? 'b' : 'a');
+              if (throws) {
+                throw new Error('Interrupted ' + attempts);
+              }
+            }
+            return 'Item ' + target.id;
+          },
+        },
+        undefined,
+        undefined,
+        (handle) => {
+          dispose = () => handle.dispose();
+        },
+      );
+    }
+    if (phase === 'attach') {
+      controller.setFocus('a');
+    } else {
+      attach();
+    }
+    const start = phase === 'attach' ? attach : () => controller.setFocus('a');
+    if (throws) {
+      expect(start).toThrow('Interrupted 1');
+    } else {
+      start();
+    }
+    expect(attempts).toBeLessThan(32);
+    const [tree, first, second] = element.children[0]!.children;
+    const name = () =>
+      tree!.children
+        .find((item) => item.id === surface.getAttribute('aria-activedescendant'))
+        ?.getAttribute('aria-label');
+    expect(name()).toContain(' ' + controller.focusedId);
+    expect(first!.textContent + second!.textContent).toBe('');
+    moving = false;
+    controller.setFocus('root');
+    expect(name()).toBe('Item root');
+    dispose!();
+  },
+);
+
 it('rebinds hidden pyramid deliveries without repeating the focused name', () => {
   const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
   const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
@@ -186,7 +252,12 @@ it('rebinds hidden pyramid deliveries without repeating the focused name', () =>
     {
       interaction: {},
       pyramid: {
-        installation: { reveal: vi.fn(), retry: vi.fn() },
+        installation: {
+          reveal: vi.fn(),
+          retry: vi.fn(),
+          loadEntityEdges: vi.fn(),
+          setEdgeHighlight: vi.fn(),
+        },
         onIntent: vi.fn(),
         onSelection: vi.fn(),
       },

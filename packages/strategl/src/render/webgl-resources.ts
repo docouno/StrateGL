@@ -33,8 +33,9 @@ export class GLResources {
   }
 
   remove(resource: object): void {
-    this.owned.get(resource)?.();
+    const free = this.owned.get(resource);
     this.owned.delete(resource);
+    free?.();
   }
 
   dispose(): void {
@@ -44,8 +45,8 @@ export class GLResources {
       if (current && this.owned.has(current)) {
         gl.useProgram(null);
       }
-      for (const free of this.owned.values()) {
-        free();
+      for (const resource of this.owned.keys()) {
+        this.remove(resource);
       }
     }
     this.owned.clear();

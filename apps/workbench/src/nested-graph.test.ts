@@ -3,7 +3,7 @@ import { layoutGraph, packScene } from 'strategl/layout';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { PerfMonitor } from './perf-monitor';
 import { specimenTargets } from './scenes';
-import { openSession } from './session';
+import { openSession, type SourceState } from './session';
 import { defaultSettings, parseSettings, serializeSettings } from './settings';
 
 vi.mock(import('strategl/layout'), async (original) => {
@@ -89,8 +89,8 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     host.append(document.createElement('canvas'));
     const settings = parseSettings('?scene=' + preset);
     expect(serializeSettings(settings)).toBe('?scene=' + preset);
-    const onGraph = vi.fn();
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onGraph);
+    const onSource = vi.fn();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
     const source = vi.mocked(runtime.mount).mock.calls[0]![1];
     if (!('graph' in source) || !source.graph) {
       throw new Error('Expected a graph');
@@ -132,7 +132,7 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     expect(engine.fitBounds).not.toHaveBeenCalled();
     session.apply({ ...settings, scene: 'prisms-100' });
     expect(engine.setScene).toHaveBeenCalledOnce();
-    expect(onGraph).toHaveBeenLastCalledWith(null);
+    expect(onSource).toHaveBeenLastCalledWith({ kind: 'placed', routes: null });
     session.apply(settings);
     expect(engine.setGraph).toHaveBeenCalledTimes(2);
     expect(runtime.mount).toHaveBeenCalledOnce();
@@ -182,7 +182,8 @@ it('keeps routing and labels local when switching to and restoring a precomputed
   document.head.append(descriptor);
   try {
     const settings = parseSettings('?scene=precomputed&labels=0');
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+    const onSource = vi.fn<(state: SourceState) => void>();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
     const map = { source: { root }, limits, cache };
     const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
     expect(initial).toMatchObject({ scene: map, lod });
@@ -190,9 +191,14 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     expect(initial).not.toHaveProperty('routing');
 
     session.apply({ ...settings, scene: 'shared-corridors' });
-    expect(session.routeEdges?.map((edge) => edge.id)).toEqual(['A', 'B', 'Blocked']);
+    const placed = onSource.mock.lastCall?.[0];
+    expect(placed?.kind === 'placed' && placed.routes?.map((edge) => edge.id)).toEqual([
+      'A',
+      'B',
+      'Blocked',
+    ]);
     session.apply(settings);
-    expect(session.routeEdges).toBeNull();
+    expect(onSource).toHaveBeenLastCalledWith({ kind: 'precomputed', state: 'loading' });
     const restoredMap: unknown = engine.setScene.mock.calls[1]![0];
     expect(restoredMap).toMatchObject(map);
     expect(engine.setScene).toHaveBeenLastCalledWith(restoredMap, { lod });

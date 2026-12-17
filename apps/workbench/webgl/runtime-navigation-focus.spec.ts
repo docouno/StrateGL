@@ -477,7 +477,7 @@ test('checks WebGL once when one reservation evicts multiple drawn leaves', asyn
         checks++;
         return getError();
       };
-      const command = engine.pyramid!.reveal(location.id, { location });
+      const command = engine.pyramid!.reveal(location);
       gl.getError = getError;
       const { pyramid } = engine.getStats();
       const evictions = pyramid?.state === 'ready' && pyramid.detail.evictions;

@@ -48,3 +48,8 @@ export type { ResourceId, SrgbColor } from './render/backend.js';
 export type { ViewMode } from './viewport/geometry.js';
 export { buildLayoutPyramid } from './layout/build-pyramid.js';
 export { openPyramidPart } from './layout/pyramid-codec.js';
+export {
+  pyramidEdgeHeaderCost,
+  pyramidEdgeRowCost,
+  pyramidEdgeReplyCost,
+} from './layout/pyramid-edges.js';
