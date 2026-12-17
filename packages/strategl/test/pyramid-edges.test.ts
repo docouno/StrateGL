@@ -206,3 +206,32 @@ it('reads only own enumerable data without invoking accessors', () => {
   const plain = Object.assign(Object.create(null) as object, found);
   expect(pyramidEdgeReplyCost(plain)).toEqual({ bytes: 86, records: 10 });
 });
+
+it('matches key names independently of descriptor lookup and key order', () => {
+  function replace<T extends object>(row: T, key: string, extra: string | symbol = Symbol()): T {
+    return new Proxy(row, {
+      ownKeys: (value) => Reflect.ownKeys(value).map((name) => (name === key ? extra : name)),
+    });
+  }
+  const row = replace(edge, 'directed');
+  expect(() => pyramidEdgeRowCost(row)).toThrow(RangeError);
+  for (const reply of [
+    replace(found, 'edge'),
+    replace(partial, 'complete'),
+    replace({ ...lookup, status: 'missing' } as const, 'edgeId'),
+    replace({ ...first, status: 'budget' } as const, 'cursor'),
+    { ...found, version: replace(version, 'layout', 'other') },
+    { ...found, edge: row },
+    { ...found, edge: { ...edge, source: replace(edge.source, 'entityId') } },
+    { ...found, edge: { ...edge, target: replace({ ...edge.target, portId: 'p' }, 'terminal') } },
+    { ...partial, edges: replace([edge], '0') },
+    { ...partial, edges: replace([edge], '0', '00') },
+  ]) {
+    expect(() => pyramidEdgeReplyCost(reply)).toThrow(RangeError);
+  }
+  function reverse<T extends object>(value: T) {
+    return new Proxy(value, { ownKeys: (target) => Reflect.ownKeys(target).reverse() });
+  }
+  const unordered = reverse({ ...partial, edges: reverse([reverse(edge)]) });
+  expect(readEdgeReply(unordered, query, root).reply).toEqual(partial);
+});

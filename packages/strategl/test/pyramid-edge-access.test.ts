@@ -139,6 +139,11 @@ it('reads without touching detail state, and accepts only its own immutable snap
     expect.any(AbortSignal),
   );
   await expect(map.reveal({ ...accepted.target })).rejects.toThrow(TypeError);
+  const invalidHint = new Proxy(
+    { id: 'n13', terminal: 2, version },
+    { ownKeys: () => ['id', 'terminal', Symbol()] },
+  );
+  await expect(map.reveal(invalidHint)).rejects.toThrow(TypeError);
   await expect(map.reveal('x', { location: undefined } as never)).rejects.toThrow(TypeError);
   await expect(
     map.reveal('x', Object.create({ signal: new AbortController().signal }) as object),
@@ -240,13 +245,14 @@ it.each([key, first])(
 it('returns isolated diagnostics and preserves the map on rejection or a bad reply', async () => {
   const { map, cache, hooks, reads } = open();
   const before = cache.detail();
-  for (const failure of [true, false]) {
+  const malformed = new Proxy(edge, { ownKeys: () => ['id', 'source', 'target', Symbol()] });
+  for (const replyEdge of [null, { ...edge, id: 'wrong' }, malformed]) {
     const result = map.loadEntityEdges(key);
     const read = reads.at(-1)!;
-    if (failure) {
+    if (!replyEdge) {
       read.reject(Object.assign(new Error('offline'), { payload: map }));
     } else {
-      read.resolve({ ...found, edge: { ...edge, id: 'wrong' } });
+      read.resolve({ ...found, edge: replyEdge });
     }
     const reply = await result;
     if (reply.status !== 'error') {

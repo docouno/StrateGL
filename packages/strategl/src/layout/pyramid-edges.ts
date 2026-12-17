@@ -84,16 +84,27 @@ function record(value: object): void {
   check(proto === null || proto === Object.prototype, 'Invalid edge prototype');
 }
 
-// Read each required field once. Counting all keys then excludes any other
-// property, including symbols, without invoking accessors or toStringTag.
+// The host can report different keys to ownKeys and descriptor lookup.
+// Check the names and read each data property once, without invoking getters.
+const rowFields = ['id', 'directed', 'source', 'target'];
+const endFields = ['entityId', 'terminal'];
+const portFields = [...endFields, 'portId'];
+const edgeFields = ['kind', 'version', 'edgeId', 'status'];
+const foundFields = [...edgeFields, 'edge'];
+const adjacentFields = ['kind', 'version', 'entityId', 'cursor', 'status'];
+const pageFields = [...adjacentFields, 'edges', 'complete', 'nextCursor'];
+
+function checkFields(actual: PropertyKey[], expected: readonly string[]): void {
+  check(actual.length === expected.length, 'Unexpected edge fields');
+  for (const key of expected) {
+    check(actual.includes(key), 'Unexpected edge fields');
+  }
+}
+
 function field<T extends object, K extends keyof T>(row: T, key: K): T[K] {
   const descriptor = Object.getOwnPropertyDescriptor(row, key);
   check(!!descriptor?.enumerable && Object.hasOwn(descriptor, 'value'), 'Invalid edge field');
   return descriptor.value as T[K];
-}
-
-function count(row: object, expected: number): void {
-  check(Reflect.ownKeys(row).length === expected, 'Unexpected edge fields');
 }
 
 function copyEnd(end: PyramidEdgeEnd): PyramidEdgeEnd {
@@ -102,16 +113,16 @@ function copyEnd(end: PyramidEdgeEnd): PyramidEdgeEnd {
   const terminal = field(end, 'terminal');
   const fields = Reflect.ownKeys(end);
   if (fields.includes('portId')) {
-    check(fields.length === 3, 'Unexpected endpoint fields');
+    checkFields(fields, portFields);
     return Object.freeze({ entityId, terminal, portId: field(end, 'portId')! });
   }
-  check(fields.length === 2, 'Unexpected endpoint fields');
+  checkFields(fields, endFields);
   return Object.freeze({ entityId, terminal });
 }
 
 function copyRow(value: PyramidEdge): PyramidEdge {
   record(value);
-  count(value, 4);
+  checkFields(Reflect.ownKeys(value), rowFields);
   return Object.freeze({
     id: field(value, 'id'),
     directed: field(value, 'directed'),
@@ -124,7 +135,7 @@ function copyHeader(reply: PyramidEdgeHeader, expected?: PyramidEdgeHeader): Pyr
   record(reply);
   const version = field(reply, 'version');
   record(version);
-  count(version, keys.length);
+  checkFields(Reflect.ownKeys(version), keys);
   const edition = {} as Record<keyof PyramidVersion, string>;
   for (const key of keys) {
     const value = field(version, key);
@@ -166,14 +177,14 @@ export function readEdgeReply(
 ): Receipt {
   const header = copyHeader(input, query);
   const status = field(input, 'status');
-  const fields = header.kind === 'edge' ? 4 : 5;
+  const fields = Reflect.ownKeys(input);
   const maxBytes = query?.limits.maxBytes ?? Number.MAX_SAFE_INTEGER;
   const maxRecords = query?.limits.maxRecords ?? Number.MAX_SAFE_INTEGER;
   let nextCursor: string | null = null;
   let complete = true;
   if (status === 'page') {
     check(header.kind === 'adjacent', 'Unexpected adjacency page');
-    count(input, fields + 3);
+    checkFields(fields, pageFields);
     const page = input as PyramidEdgeReply & { status: 'page' };
     complete = field(page, 'complete');
     nextCursor = field(page, 'nextCursor');
@@ -183,7 +194,10 @@ export function readEdgeReply(
       'Invalid page continuation',
     );
   } else {
-    count(input, fields + Number(status === 'found'));
+    checkFields(
+      fields,
+      header.kind === 'adjacent' ? adjacentFields : status === 'found' ? foundFields : edgeFields,
+    );
   }
   const base = headerCost(header, nextCursor);
   check(base.bytes <= maxBytes && base.records <= maxRecords, 'Oversized edge header');
@@ -240,7 +254,19 @@ export function readEdgeReply(
       (length > 0 || (header.cursor === null && complete)),
     'Invalid edge page length',
   );
-  count(values, length + 1);
+  // ownKeys guarantees uniqueness. Check the dense index set in linear time
+  // even when a host supplies the names in a different order.
+  const names = Reflect.ownKeys(values);
+  check(names.length === length + 1, 'Unexpected edge list fields');
+  for (const name of names) {
+    if (name !== 'length') {
+      const index = typeof name === 'string' ? Number(name) : -1;
+      check(
+        Number.isInteger(index) && index >= 0 && index < length && String(index) === name,
+        'Invalid edge index',
+      );
+    }
+  }
   const edges: PyramidEdge[] = [];
   for (let i = 0; i < length; i++) {
     const edge = row(field(values, i));

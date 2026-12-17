@@ -64,7 +64,14 @@ function capability(receiver: PyramidNavigation | null) {
 }
 
 function copyHint(location: PyramidLocation): PyramidLocation {
-  check(commandKeys(location).length === 3, 'Expected a pyramid location');
+  const keys = commandKeys(location);
+  check(
+    keys.length === 3 &&
+      keys.includes('id') &&
+      keys.includes('terminal') &&
+      keys.includes('version'),
+    'Expected a pyramid location',
+  );
   const id = own(location, 'id')!;
   const terminal = own(location, 'terminal')!;
   const version = own(location, 'version')!;
