@@ -52,6 +52,10 @@ export class TextCache {
         this.dynamic++;
       }
     }
+    return this.retain(entry, kind, prior);
+  }
+
+  retain(entry: TextEntry, kind: MapLabel['kind'], prior?: TextEntry): TextEntry {
     entry.refs++;
     if (!entry.base && entry.drawable) {
       const key = kind === 'container' ? 'title' : 'normal';
@@ -67,8 +71,7 @@ export class TextCache {
     return entry;
   }
 
-  remove({ text, kind }: MapLabel): void {
-    const entry = this.entries.get(text)!;
+  remove({ text, kind }: MapLabel, entry: TextEntry): void {
     const key = kind === 'container' ? 'title' : 'normal';
     const measurement = entry[key];
     if (measurement && --measurement.refs === 0) {

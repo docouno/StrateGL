@@ -291,6 +291,51 @@ it('shares one base measurement across 257 owners and two sizes, without large w
   expect(measure).toHaveBeenCalledOnce();
 });
 
+it('looks up each shared name once per decoded terminal and releases it by reference', () => {
+  const long = 'Ф'.repeat(100_000);
+  const short = '東京';
+  const graph = {
+    ...broad(2),
+    nodes: Array.from({ length: 512 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: i < 256 ? 'c0' : 'c1',
+    })),
+  };
+  const { root, parts } = packets(graph, (id, kind) => ({
+    text: kind === 'node' && Number(id.slice(1)) % 2 === 0 ? long : short,
+    priority: 0,
+  }));
+  const base = preparePyramidScene(root, world, 'map', lod);
+  base.install(backend);
+  const { cache } = base.labels!;
+  const reads = vi.spyOn(cache['entries'], 'get');
+  const scene = base.stage(parts);
+  scene.install(backend);
+  scene.commit(renderer);
+  // Both terminals refer to the same two strings in their own dictionaries.
+  expect(reads.mock.calls.length).toBe(4);
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 1280, heightCss: 720 });
+  camera.fitBounds(scene.bounds, { durationMs: 0 });
+  const owners = candidates(scene, camera, cut(scene, camera, [OPEN, COARSE, COARSE]));
+  const shared = owners.find((o) => o.label.text === short)!.text!;
+  expect(owners).toHaveLength(512);
+  expect(shared.title!.refs).toBe(3);
+  expect(shared.normal!.refs).toBe(256);
+  reads.mockClear();
+  scene.evict(root.children[0]!.ref.partId, renderer);
+  expect(shared.normal!.refs).toBe(128);
+  expect(cache.size).toBe(2);
+  scene.evict(root.children[1]!.ref.partId, renderer);
+  expect(shared.normal).toBeUndefined();
+  expect(shared.refs).toBe(3);
+  expect(cache.has(long)).toBe(false);
+  scene.release(renderer);
+  expect(reads.mock.calls.length).toBe(0);
+  expect(shared.refs).toBe(0);
+  expect(shared.title).toBeUndefined();
+  expect(cache.size).toBe(0);
+});
+
 it('keeps platform metrics per size and snapshots previous cache values without retaining its owners', () => {
   const prior = new TextCache();
   const title = { kind: 'container', id: 't', text: '東京', priority: 0 } as const;
@@ -304,7 +349,7 @@ it('keeps platform metrics per size and snapshots previous cache values without 
   expect(copy.normal!.revision).toBe(7);
   expect(copy.title).toBeUndefined();
   expect(copy.normal).not.toBe(entry.normal);
-  prior.remove(node);
+  prior.remove(node, entry);
   expect(entry.normal).toBeUndefined();
   expect(prior.has(node.text)).toBe(true);
   prior.clear();

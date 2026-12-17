@@ -6,7 +6,7 @@ import type { RuntimeSummaryRegion } from '../runtime/selector.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { AssemblyDetail } from '../world/types.js';
 import { compareLabels, LabelProjection, type LabelSource, type Owner } from './owners.js';
-import { TextCache } from './text-cache.js';
+import { TextCache, type TextEntry } from './text-cache.js';
 
 interface PacketOwner extends Owner {
   readonly row: number;
@@ -102,15 +102,25 @@ export class PyramidLabels implements LabelSource {
   ) {}
 
   install(packet: PacketLabels): void {
+    // A packet shares its decoded strings. Comparing them with equal strings
+    // from other packets can scan the entire name on each cache lookup.
+    const local = new Map<string, TextEntry>();
     for (const owner of packet.owners) {
-      owner.text = this.cache.add(owner.label);
+      const { label } = owner;
+      const entry = local.get(label.text);
+      if (entry) {
+        owner.text = this.cache.retain(entry, label.kind);
+      } else {
+        owner.text = this.cache.add(label);
+        local.set(label.text, owner.text);
+      }
     }
   }
 
   remove(packet: PacketLabels): void {
     this.setVisibleCount(0);
     for (const owner of packet.owners) {
-      this.cache.remove(owner.label);
+      this.cache.remove(owner.label, owner.text!);
       owner.text = undefined;
     }
   }
