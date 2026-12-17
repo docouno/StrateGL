@@ -14,14 +14,16 @@ make build package=strategl
 make exec package=strategl command='node examples/precomputed.mjs'
 ```
 
-The example builds location, edge and adjacency indexes, finds a link both directly and on a second page and picks an object in each of two terminals. To try the same map in a browser, run the following in a Node ESM project with `strategl` installed. Use a fresh directory per publication and serve the files alongside the browser example after the whole build succeeds.
+The Node example builds location, edge and adjacency indexes, finds a link both directly and on a second page and picks an object in each of two terminals.
+
+The browser example below publishes a smaller dataset with just one edge, `e13`. It uses a different `data` key because the Node example also has `e14`. Run the following in a Node ESM project with `strategl` installed. Use a fresh directory per publication and serve the files alongside the browser example after the whole build succeeds.
 
 ```js
 import { writeFileSync } from 'node:fs';
 import { buildLayoutPyramid, pyramidEdgeReplyCost } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: 'single-edge', access: 'public', layout: 'grid' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -77,7 +79,7 @@ A `PyramidRef` names a packet by `version` and unsigned 32-bit `partId`, with th
 | --- | --- |
 | `source` | Switching datasets |
 | `view` | Changing the logical view or the recipe used to resolve objects |
-| `data` | Changing a fact, including a color or height attribute |
+| `data` | Adding or removing an edge or changing a fact such as a color or height attribute |
 | `access` | Changing permissions |
 | `layout` | Changing placement, grouping or geometry |
 
@@ -148,7 +150,7 @@ Mount returns immediately. After checking both limits, the engine calls `loadPar
 
 Forward the signal supplied to each `loadPart`, `locate` or `loadEntityEdges` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 
-Reject an uncompressed part as soon as its declared length differs from `ref.byteLength`. For compressed responses, `Content-Length` measures the encoded bytes. A streaming provider should bound the decoded bytes as they arrive and verify the final part size.
+Reject any declared `Content-Length` over the transport limit before reading the body. For an uncompressed part it must also equal `ref.byteLength`. Compression can make a small packet larger on the wire. Bound decoded bytes as they arrive and verify the final part size. Fetch exposes decoded chunks, so the server must enforce the wire limit even when it sends no length header.
 
 ## Return to an ID
 

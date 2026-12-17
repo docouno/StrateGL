@@ -22,28 +22,30 @@ function discard(stream: { cancel(): Promise<void> } | null) {
   stream?.cancel().catch(() => {});
 }
 
-// Only a part has a fixed decoded size. Compressed responses may declare
-// their smaller wire length, so enforce the ceiling again while decoding.
-async function read(response: Response, kind: 'part' | 'json', limit: number, signal: AbortSignal) {
+// A compressed length bounds the wire payload only. Fetch exposes decoded
+// chunks, so check their size separately even with a Content-Length.
+async function read(response: Response, signal: AbortSignal, limit: number, partBytes?: number) {
   if (response.status !== 200 || !response.body) {
     discard(response.body);
     throw new Error('Map data unavailable (' + response.status + ')');
   }
   const encoding = response.headers.get('content-encoding')?.toLowerCase();
-  const length =
-    !encoding || encoding === 'identity' ? response.headers.get('content-length') : null;
-  const size = length === null ? limit : Number(length);
+  const length = response.headers.get('content-length');
+  const declared = length === null ? null : Number(length);
+  const decoded = !encoding || encoding === 'identity' ? declared : null;
+  const exact = partBytes ?? decoded;
+  const invalid = (bytes: number) => !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limit;
   if (
-    !Number.isSafeInteger(size) ||
-    size <= 0 ||
-    size > limit ||
-    (kind === 'part' && size !== limit)
+    (length !== null && !/^\d+$/.test(length)) ||
+    (declared !== null && invalid(declared)) ||
+    (partBytes !== undefined && (invalid(partBytes) || (decoded !== null && decoded !== partBytes)))
   ) {
     discard(response.body);
     throw new Error('Invalid map response length');
   }
   const reader = response.body.getReader();
-  let data = new Uint8Array(kind === 'part' ? size : 0);
+  const size = exact ?? limit;
+  let data = new Uint8Array(partBytes ?? 0);
   let offset = 0;
   try {
     for (;;) {
@@ -51,8 +53,8 @@ async function read(response: Response, kind: 'part' | 'json', limit: number, si
       const { done, value } = await reader.read();
       signal.throwIfAborted();
       if (done) {
-        if ((length !== null || kind === 'part') && offset !== size) {
-          throw new Error('Truncated map ' + kind);
+        if (exact !== null && offset !== exact) {
+          throw new Error(partBytes === undefined ? 'Truncated map JSON' : 'Truncated map part');
         }
         return data.subarray(0, offset);
       }
@@ -86,7 +88,7 @@ async function json(path: string, signal: AbortSignal, limit: number): Promise<u
     signal.throwIfAborted();
     return undefined;
   }
-  const data = await read(response, 'json', limit, signal);
+  const data = await read(response, signal, limit);
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
 }
 
@@ -102,7 +104,7 @@ export function precomputedScene() {
     root,
     async loadPart(ref, signal) {
       const response = await fetch(base + '/' + ref.partId + '.bin', { signal, cache: 'no-store' });
-      const data = await read(response, 'part', ref.byteLength, signal);
+      const data = await read(response, signal, limits.maxBytes, ref.byteLength);
       window.__observeWorkbench?.({ type: 'part', signal });
       return data.buffer;
     },

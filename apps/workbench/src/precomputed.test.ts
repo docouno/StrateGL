@@ -92,6 +92,8 @@ it('reports the original size error even if discarding the stream fails', async 
 it.each([
   { length: '2', encoding: undefined },
   { length: '4', encoding: 'IDENTITY' },
+  { length: '33', encoding: 'gzip' },
+  { length: '3e0', encoding: 'gzip' },
 ])(
   'rejects a declared part length of $length before reading the body',
   async ({ length, encoding }) => {
@@ -115,12 +117,15 @@ it.each([
   },
 );
 
-it('checks decoded part sizes and allows smaller location responses', async () => {
+it('distinguishes the wire length from the exact decoded part size', async () => {
   const { fetch, source, signal } = setup();
-  fetch.mockResolvedValueOnce(
-    new Response('abc', { headers: { 'content-length': '2', 'content-encoding': 'gzip' } }),
-  );
-  expect((await source.loadPart(source.root, signal)).byteLength).toBe(3);
+  for (const length of ['2', '32']) {
+    const headers = { 'content-length': length, 'content-encoding': 'gzip' };
+    fetch.mockResolvedValueOnce(new Response('abc', { headers }));
+    expect((await source.loadPart(source.root, signal)).byteLength).toBe(3);
+    fetch.mockResolvedValueOnce(new Response('ab', { headers }));
+    await expect(source.loadPart(source.root, signal)).rejects.toThrow('Truncated map part');
+  }
   fetch.mockResolvedValueOnce(new Response('null', { headers: { 'content-length': '4' } }));
   await expect(source.locate('a', signal)).resolves.toBeNull();
 });
@@ -149,6 +154,24 @@ const version = { source: 'source', view: 'v', access: 'a', layout: 'l', data: '
 const limits = { maxBytes: 32, maxRecords: 20 };
 const edge = { kind: 'edge', edgeId: '.', version, limits } as const;
 const adjacent = { kind: 'adjacent', entityId: '..', cursor: null, version, limits } as const;
+
+it('rejects compressed JSON over the negotiated limit before pulling the body', async () => {
+  const { fetch, source, signal } = setup();
+  const pull = vi.fn(() => {
+    throw new Error('Unexpected body read');
+  });
+  const cancel = vi.fn();
+  const headers = { 'content-encoding': 'gzip', 'content-length': '32' };
+  const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+  fetch.mockResolvedValueOnce(new Response(body, { headers }));
+  await expect(
+    source.loadEntityEdges({ ...edge, limits: { ...limits, maxBytes: 31 } }, signal),
+  ).rejects.toThrow('Invalid map response length');
+  expect(pull).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledOnce();
+  fetch.mockResolvedValueOnce(new Response('{}', { headers }));
+  await expect(source.loadEntityEdges(edge, signal)).resolves.toEqual({});
+});
 
 it('separates direct, initial and continuation paths and limits 404 to authoritative misses', async () => {
   const { fetch, source, signal } = setup();
