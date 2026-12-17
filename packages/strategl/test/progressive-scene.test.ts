@@ -60,8 +60,12 @@ vi.mock('../src/runtime/input.js', () => ({
     dispose() {},
   }),
 }));
-vi.mock('../src/interaction/accessibility.js', () => ({
-  attachRuntimeAccessibility: () => ({ detach: () => undefined, dispose() {} }),
+vi.mock(import('../src/interaction/accessibility.js'), () => ({
+  attachRuntimeAccessibility(_surface, _options, _keys, _receiver, onAttach) {
+    const handle = { detach: () => undefined, dispose() {} };
+    onAttach?.(handle);
+    return handle;
+  },
 }));
 
 const world = assemblies.compileWorldPack(Prisms);
