@@ -51,7 +51,12 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
-  draw(frame: RenderFrame, blend?: DetailBlend, labels?: LabelBatches): boolean;
+  draw(
+    frame: RenderFrame,
+    blend?: DetailBlend,
+    labels?: LabelBatches,
+    canSubmit?: () => boolean,
+  ): boolean;
   /** Visit exactly the pages in this submission for CPU occlusion tests. */
   visitPages(
     ids: readonly ResourceId[],
@@ -828,8 +833,8 @@ function createBackend(
       storeOverlay(id, data);
     },
 
-    draw(input, blend, labels) {
-      return ownsContext ? submit(input, undefined, blend, labels) : submit(input);
+    draw(input, blend, labels, canSubmit) {
+      return ownsContext ? submit(input, undefined, blend, labels, canSubmit) : submit(input);
     },
 
     dispose() {
@@ -851,6 +856,7 @@ function createBackend(
     transition?: LodTransition,
     blend?: DetailBlend,
     labels?: LabelBatches,
+    canSubmit?: () => boolean,
   ): boolean {
     if (bindingOwner || state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
@@ -866,7 +872,13 @@ function createBackend(
     if (!widthPx || !heightPx || !camera.widthCss || !camera.heightCss) {
       return false;
     }
-    if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
+    const matches =
+      widthPx === context.drawingBufferWidth && heightPx === context.drawingBufferHeight;
+    // The host can withdraw both sides of a blend during a context query.
+    if (renderer !== active || (canSubmit && !canSubmit())) {
+      return false;
+    }
+    if (!matches) {
       throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
     }
     checkView(frame, frame.chunks, blend?.active === 'a' ? blend.highlights : undefined);
@@ -903,7 +915,14 @@ function createBackend(
     bindingOwner = active;
     try {
       const submitted = active.draw(frame, chunks, transition, blend, labels);
-      if (submitted === undefined || context.isContextLost() || renderer !== active || deferred) {
+      // Only a frame the engine can publish ends the upload interval.
+      if (
+        submitted === undefined ||
+        context.isContextLost() ||
+        (canSubmit && !canSubmit()) ||
+        renderer !== active ||
+        deferred
+      ) {
         flushGpu(active);
         return false;
       }

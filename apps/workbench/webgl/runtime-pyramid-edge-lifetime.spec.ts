@@ -244,7 +244,55 @@ for (const trigger of ['blur', 'deleteBuffer'] as const) {
   }
 }
 
+test('carries scene and preview uploads across an interrupted map frame', async ({ page }) => {
+  await openTrace(page, { mode: 'plan' });
+  const rows = await page.evaluateHandle(traceRows);
+  const result = await rows.evaluate(({ first, last, map }) => {
+    const { engine, step, gl } = window.runtimeLab;
+    engine.flyTo({ centerU: 10, centerV: 14, zoom: 10 }, 0);
+    step();
+    map.setEdgeHighlight(first);
+    const before = step();
+    engine.setPreviews([
+      {
+        key: 'preview',
+        specimenId: engine.specimens[0]!.id,
+        mode: 'plan',
+        rectCss: { x: 0, y: 0, width: 72, height: 72 },
+      },
+    ]);
+    engine.setViewMode('isometric');
+    const uniform = gl.uniform4f.bind(gl);
+    gl.uniform4f = (location, r, g, b, a) => {
+      uniform(location, r, g, b, a);
+      if (r === 1 && g === 0 && b === 1) {
+        gl.uniform4f = uniform;
+        map.setEdgeHighlight(last);
+      }
+    };
+    const interrupted = step();
+    const published = step();
+    map.setEdgeHighlight(null);
+    const cleared = step();
+    return {
+      frames: [interrupted, published, cleared].map((frame) => frame.frameId - before.frameId),
+      shown: published.edgeHighlight,
+      chunks: [published.chunkUploads, published.previewChunkUploads],
+      next: [cleared.chunkUploads, cleared.previewChunkUploads],
+    };
+  });
+  expect(result).toEqual({
+    frames: [0, 1, 2],
+    shown: { edgeId: 'e14', status: 'shown' },
+    chunks: [3, 1],
+    next: [0, 0],
+  });
+  await rows.dispose();
+});
+
 for (const stage of [
+  'isContextLost',
+  'submission preflight',
   'clear',
   'uniform4f',
   'uniform1f',
@@ -265,17 +313,40 @@ for (const stage of [
       pose(4);
       step();
       const before = step(45);
-      const original = gl[stage].bind(gl);
+      const method = stage === 'submission preflight' ? 'isContextLost' : stage;
+      const original = gl[method].bind(gl);
+      let skip = 0;
+      if (stage === 'submission preflight') {
+        // Repeat the same blend position and interrupt the last context
+        // check before the first framebuffer bind, independent of LOD work.
+        const lost = gl.isContextLost.bind(gl);
+        const bind = gl.bindFramebuffer.bind(gl);
+        gl.isContextLost = () => {
+          skip++;
+          return lost();
+        };
+        gl.bindFramebuffer = (target, buffer) => {
+          gl.isContextLost = lost;
+          gl.bindFramebuffer = bind;
+          bind(target, buffer);
+        };
+        step(0);
+        skip--;
+      }
       let during: unknown;
-      Object.defineProperty(gl, stage, {
+      Object.defineProperty(gl, method, {
         configurable: true,
         value: new Proxy(original, {
           apply(target, receiver, args) {
             const value: unknown = Reflect.apply(target, receiver, args);
+            if (skip > 0) {
+              skip--;
+              return value;
+            }
             if (stage === 'bindVertexArray' && !gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING)) {
               return value;
             }
-            Object.defineProperty(gl, stage, { value: original });
+            Object.defineProperty(gl, method, { value: original });
             if (stage === 'clear') {
               engine.setScene(null);
             } else {
@@ -291,7 +362,7 @@ for (const stage of [
           },
         }),
       });
-      const after = step(45);
+      const after = step(stage === 'submission preflight' ? 0 : 45);
       if (stage === 'clear' && after.state === 'ready') {
         engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32000 } });
       }

@@ -1095,10 +1095,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let overlay = replacement?.highlights ?? highlights;
     const owner = graphHost.opening;
     const renderer = backend;
+    const stillCurrent = () =>
+      !disposed &&
+      (replacement
+        ? graphHost.pending === replacement && graphHost.opening === owner
+        : scene === binding || staging === binding);
     if (
       !binding ||
       renderer?.state !== 'ready' ||
       renderer.contextLost ||
+      !stillCurrent() ||
       !camera.widthCss ||
       !camera.heightCss
     ) {
@@ -1117,19 +1123,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let committedFrame = false;
     let preparedLod = replacement ? undefined : lodFrame;
     let nextMap: PyramidBinding | undefined;
-    const stillCurrent = () =>
-      !disposed &&
-      (replacement
-        ? graphHost.pending === replacement && graphHost.opening === owner
-        : scene === binding || staging === binding);
-    const frameReady = () => stillCurrent() && renderer.state === 'ready' && !renderer.contextLost;
+    // A context query can itself release the scene. Check ownership last.
+    const frameReady = () => renderer.state === 'ready' && !renderer.contextLost && stillCurrent();
     const canSubmit = () => frameReady() && frameViewIntact() && presentation!.isPrepared();
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
       renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
       const { width: widthPx, height: heightPx } = drawingBuffer;
-      if (!widthPx || !heightPx) {
+      if (!widthPx || !heightPx || !stillCurrent()) {
         return;
       }
       const opening = binding.storage === 'pyramid' && pyramid?.state === 'loading';
@@ -1418,11 +1420,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let drawn: boolean;
       drawingHighlights = stagedHighlights = highlights;
       try {
-        drawn = canSubmit() && renderer.draw(submission, blend, text);
+        drawn = renderer.draw(submission, blend, text, canSubmit);
       } finally {
         drawingHighlights = undefined;
       }
-      if (!drawn || !canSubmit()) {
+      if (!drawn) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
           if (binding.storage === 'pyramid') {
