@@ -17,6 +17,7 @@ import { physicalRegion } from '../src/runtime/pyramid-region.js';
 import { PyramidResidency } from '../src/runtime/pyramid-residency.js';
 import { PyramidTrace } from '../src/runtime/pyramid-route.js';
 import { createRegionView } from '../src/runtime/region-view.js';
+import { preparePyramidHighlight } from '../src/runtime/routing.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { visibleGround } from '../src/runtime/visibility.js';
 import { broad, summaryGraph } from './summary-fixture.js';
@@ -232,6 +233,43 @@ it('uses the mixed direct block, never its tight hull, grouping tiles or hidden 
     throw new Error('Unroutable reference');
   }
   expect(full.show(row).points).toEqual(expected.route.points);
+});
+
+it('reuses the price of an unaffordable or impossible path until its anchors change', () => {
+  const { trace, camera, edge, entry, frame, store } = fixture(doors());
+  const { snapshot, view } = frame();
+  const build = vi.spyOn(trace, 'route');
+  const prepare = (available: number) =>
+    preparePyramidHighlight(trace, snapshot, view, camera, available, undefined);
+  const row = edge('n1', 'n13');
+  trace.select(row);
+  const line = prepare(32_000);
+  if (typeof line === 'string') {
+    throw new Error('Expected a visible route');
+  }
+  const { cost } = line;
+  const inspect = vi.spyOn(store, 'allowsTerminal');
+  expect(preparePyramidHighlight(trace, snapshot, view, camera, cost - 1, line)).toBe('budget');
+  for (let i = 0; i < 10; i++) {
+    expect(prepare(i % cost)).toBe('budget');
+  }
+  expect(build).toHaveBeenCalledTimes(1);
+  expect(prepare(cost)).toMatchObject({ cost });
+  expect(build).toHaveBeenCalledTimes(2);
+  expect(inspect).not.toHaveBeenCalled();
+  trace.select(edge('n1', 'n1'));
+  expect(inspect).toHaveBeenCalled();
+  for (let i = 0; i < 10; i++) {
+    expect(prepare(32_000)).toBe('blocked');
+  }
+  expect(build).toHaveBeenCalledTimes(3);
+  trace.select(row);
+  expect(prepare(0)).toBe('budget');
+  const closed = frame([entry('B').ref.partId]);
+  expect(preparePyramidHighlight(trace, closed.snapshot, closed.view, camera, 0, undefined)).toBe(
+    'budget',
+  );
+  expect(build).toHaveBeenCalledTimes(5);
 });
 
 it('retains a blocked verdict after evidence leaves the cache, even across a selection change', () => {

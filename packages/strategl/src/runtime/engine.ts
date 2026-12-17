@@ -113,6 +113,7 @@ import {
 
 import { createPyramidCache, type PyramidCache } from './pyramid-cache.js';
 import { createPyramidNavigation, type NavigationSession } from './pyramid-navigation.js';
+import { usesPart } from './pyramid-route.js';
 import {
   type PyramidNavigation,
   captureSource,
@@ -2261,15 +2262,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
                 const renderer = backend!;
                 renderer.batchSceneChunks(() => {
                   for (const id of partIds) {
-                    const anchors = residentEdge?.anchors;
-                    if (
-                      anchors &&
-                      (anchors.source.partId === id ||
-                        anchors.source.carrierPartId === id ||
-                        anchors.target.partId === id ||
-                        anchors.target.carrierPartId === id)
-                    ) {
-                      residentEdge!.anchors = undefined;
+                    if (residentEdge?.anchors && usesPart(residentEdge.anchors, id)) {
+                      residentEdge.anchors = undefined;
                     }
                     active.evict(id, renderer);
                   }
@@ -2959,6 +2953,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       beforeSceneUpload() {
         // The request may have changed while frames were suspended. Only the
         // next frame should install new pages, including after context loss.
+        cache?.trace.resetAnchors();
         if (
           backend &&
           residentEdge &&

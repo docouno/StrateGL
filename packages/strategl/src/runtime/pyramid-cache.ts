@@ -1,5 +1,5 @@
 import { check } from '../guards.js';
-import { PyramidTrace } from './pyramid-route.js';
+import { PyramidTrace, usesPart } from './pyramid-route.js';
 import type { ProbeConditions } from './selector.js';
 import { openPyramidPart } from '../layout/pyramid-codec.js';
 import { keys, samePyramidVersion, snapshotPyramidVersion } from '../layout/pyramid-format.js';
@@ -524,6 +524,9 @@ export function createPyramidCache(
         charge,
         (part) => {
           suspendProbes(part);
+          if (usesPart(trace, part.ref.partId)) {
+            trace.resetAnchors();
+          }
           evicted.push(part.ref.partId);
         },
       );

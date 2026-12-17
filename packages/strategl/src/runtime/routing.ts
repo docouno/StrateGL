@@ -8,7 +8,7 @@ import type { Bounds } from '../layout/snapshot.js';
 import type { RenderBackend } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import { routeSections, type RouteCell } from './ground.js';
-import { sameAnchor, type AnchorKey, type PyramidTrace } from './pyramid-route.js';
+import type { PyramidTrace, RouteAnchors } from './pyramid-route.js';
 import type { PyramidView } from './pyramid-view.js';
 import type { RegionView } from './region-view.js';
 import { intersects } from './visibility.js';
@@ -23,7 +23,7 @@ export interface EdgeHighlight {
 export interface RequestedEdge {
   readonly edgeId: string;
   readonly cost: number;
-  anchors: { source: AnchorKey; target: AnchorKey } | undefined;
+  anchors: RouteAnchors | undefined;
   install(backend: RouteBackend, isCurrent: () => boolean): void;
   release(backend: RouteBackend): void;
   admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
@@ -112,26 +112,27 @@ export function preparePyramidHighlight(
   if (status === 'hidden' || status === 'blocked') {
     return status;
   }
-  const { source, target } = trace;
-  if (
-    resident?.anchors &&
-    sameAnchor(source, resident.anchors.source) &&
-    sameAnchor(target, resident.anchors.target)
-  ) {
-    return resident.cost <= available ? resident : 'budget';
+  const { source, target, cost } = trace;
+  if (cost === 'blocked') {
+    return 'blocked';
+  }
+  if (cost !== undefined && cost > available) {
+    return 'budget';
+  }
+  if (resident?.anchors?.source === source && resident.anchors.target === target) {
+    return resident;
   }
   const route = trace.route();
   if (!route) {
+    trace.cost = 'blocked';
     return 'blocked';
   }
   const sliced = routeSections(route, snapshot.part.summary.fragment, available);
+  trace.cost = sliced.cost;
   if (sliced.cost > available) {
     return 'budget';
   }
-  return routePages(route.edgeId, sliced, status === 'portal' ? portal : shown, {
-    source: { ...source },
-    target: { ...target },
-  });
+  return routePages(route.edgeId, sliced, status === 'portal' ? portal : shown, { source, target });
 }
 
 function portal(): 'portal' {

@@ -560,6 +560,40 @@ it('walks only the missing half-open intervals, including a peak whose terminal 
   expect(reads).toHaveLength(2);
 });
 
+it('remembers a missing port even when its packet is evicted before the next frame', async () => {
+  const { runtime, reads, reveal, opened, locations } = prepare(leaves([2, 2, 2]), 1);
+  const { trace } = runtime;
+  const row = {
+    id: 'edge',
+    directed: true,
+    source: { entityId: 'A1', terminal: locations.get('A1')!.terminal },
+    target: { entityId: 'B1', terminal: locations.get('B1')!.terminal, portId: 'absent' },
+  };
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 640, heightCss: 420 });
+  camera.fitBounds(opened.summary.bounds, { durationMs: 0 });
+  const world = compileWorldPack(Prisms);
+  function frame() {
+    const scene = preparePyramidScene(opened, world, 'test', { maxInstances: 32_000 });
+    const binding = scene.stage(runtime.parts);
+    const { view } = drawPrepared(binding).replay(camera, 1)();
+    return trace.resolve(binding.snapshot, view, camera);
+  }
+  trace.select(row);
+  expect(frame()).toBe('portal');
+  for (const id of ['B1', 'C1']) {
+    const target = reveal(id);
+    reads.at(-1)!.succeed();
+    expect(await target.result).toMatchObject({ object: { id } });
+    target.cancel();
+  }
+  expect(runtime.detail().evictions).toBe(1);
+  expect(runtime.parts.has(reads[0]!.id)).toBe(false);
+  trace.select({ ...row });
+  expect(frame()).toBe('portal');
+  trace.select(row);
+  expect(frame()).toBe('blocked');
+});
+
 it('discards a foreign hint and asks for a current location exactly once', async () => {
   const { ids, locate, reads, reveal } = prepare();
   const target = reveal('B1', { id: 'B1', terminal: 0, version: { ...version, layout: 'old' } });

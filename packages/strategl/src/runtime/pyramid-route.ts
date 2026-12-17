@@ -118,34 +118,58 @@ type AnchorKind = 'portal' | 'exact-object' | 'exact-container';
 
 // The cache can outlive a view or packet. Never store either one here.
 export interface AnchorKey {
-  kind: AnchorKind;
-  partId: number;
-  carrierPartId: number;
-  carrierRevision: number;
-  entityId: string;
-  portId: string | undefined;
+  readonly kind: AnchorKind;
+  readonly partId: number;
+  readonly carrierPartId: number;
+  readonly carrierRevision: number;
+  readonly entityId: string;
+  readonly portId: string | undefined;
 }
 
-function emptyKey(): AnchorKey {
-  return {
-    kind: 'portal',
-    partId: 0,
-    carrierPartId: 0,
-    carrierRevision: 0,
-    entityId: '',
-    portId: undefined,
-  };
+export interface RouteAnchors {
+  readonly source: AnchorKey;
+  readonly target: AnchorKey;
 }
 
-export function sameAnchor(a: AnchorKey, b: AnchorKey): boolean {
+export function usesPart({ source, target }: RouteAnchors, id: number): boolean {
   return (
-    a.kind === b.kind &&
-    a.partId === b.partId &&
-    a.carrierPartId === b.carrierPartId &&
-    a.carrierRevision === b.carrierRevision &&
-    a.entityId === b.entityId &&
-    a.portId === b.portId
+    source.partId === id ||
+    source.carrierPartId === id ||
+    target.partId === id ||
+    target.carrierPartId === id
   );
+}
+
+const EMPTY_KEY: AnchorKey = {
+  kind: 'portal',
+  partId: 0,
+  carrierPartId: 0,
+  carrierRevision: 0,
+  entityId: '',
+  portId: undefined,
+};
+
+// Identity changes only when a physical endpoint changes. This also keeps
+// a rejected line's price valid without retaining its path or any packets.
+function resolveKey(
+  previous: AnchorKey,
+  store: PyramidResidency,
+  end: PyramidEdgeEnd,
+  kind: AnchorKind,
+  partId: number,
+  carrierPartId: number,
+): AnchorKey {
+  const carrierRevision = store.revisions.get(carrierPartId)!;
+  const entityId = kind === 'portal' ? '' : end.entityId;
+  const portId = kind === 'portal' ? undefined : end.portId;
+  return previous.kind === kind &&
+    previous.partId === partId &&
+    previous.carrierPartId === carrierPartId &&
+    previous.carrierRevision === carrierRevision &&
+    previous.entityId === entityId &&
+    previous.portId === portId
+    ? previous
+    : { kind, partId, carrierPartId, carrierRevision, entityId, portId };
 }
 
 function anchor(
@@ -157,8 +181,7 @@ function anchor(
   snapshot: PyramidView,
   view: RegionView,
   camera: CameraView,
-): boolean {
-  let region: PhysicalRegion | undefined = store.regions.get(entry.ref.partId);
+): AnchorKey | undefined {
   const rank = snapshot.ranks.get(end.entityId);
   const owner = rank === undefined ? -1 : view.ownerAt(rank);
   const level = view.level[owner];
@@ -167,40 +190,36 @@ function anchor(
     store.objects.has(end.entityId) &&
     view.targets.visible(end.entityId)
   ) {
-    key.kind = 'exact-object';
-    key.partId = key.carrierPartId = entry.ref.partId;
-  } else {
-    while (region && region.depth >= common.depth) {
-      const index = snapshot.regionByPart.get(region.entry.ref.partId);
-      if (
-        index !== undefined &&
-        view.level[index] !== HIDDEN &&
-        visibleGround(camera, region.bounds, 0)
-      ) {
-        const { summary, childCount, ref, parentPartId } = region.entry;
-        const active = view.level[index];
-        const exact =
-          summary.kind === 'primary' &&
-          summary.id === end.entityId &&
-          (active === OPEN ||
-            active === COARSE ||
-            active === FULL ||
-            (active === SUMMARY && childCount === 0 && summary.count === 0));
-        key.kind = exact ? 'exact-container' : 'portal';
-        key.partId = ref.partId;
-        key.carrierPartId = parentPartId ?? ref.partId;
-        break;
-      }
-      region = region.parent;
-    }
-    if (!region || region.depth < common.depth) {
-      return false;
-    }
+    return resolveKey(key, store, end, 'exact-object', entry.ref.partId, entry.ref.partId);
   }
-  key.carrierRevision = store.revisions.get(key.carrierPartId)!;
-  key.entityId = key.kind === 'portal' ? '' : end.entityId;
-  key.portId = key.kind === 'portal' ? undefined : end.portId;
-  return true;
+  let region: PhysicalRegion | undefined = store.regions.get(entry.ref.partId);
+  while (region && region.depth >= common.depth) {
+    const index = snapshot.regionByPart.get(region.entry.ref.partId);
+    if (
+      index !== undefined &&
+      view.level[index] !== HIDDEN &&
+      visibleGround(camera, region.bounds, 0)
+    ) {
+      const { summary, childCount, ref, parentPartId } = region.entry;
+      const active = view.level[index];
+      const exact =
+        summary.kind === 'primary' &&
+        summary.id === end.entityId &&
+        (active === OPEN ||
+          active === COARSE ||
+          active === FULL ||
+          (active === SUMMARY && childCount === 0 && summary.count === 0));
+      return resolveKey(
+        key,
+        store,
+        end,
+        exact ? 'exact-container' : 'portal',
+        ref.partId,
+        parentPartId ?? ref.partId,
+      );
+    }
+    region = region.parent;
+  }
 }
 
 function endpoint(store: PyramidResidency, key: AnchorKey): Endpoint | PhysicalRegion {
@@ -217,10 +236,12 @@ function endpoint(store: PyramidResidency, key: AnchorKey): Endpoint | PhysicalR
 /** The ID stays selected through collapse and eviction. Only evidence
  * against this particular accepted row survives eviction of that evidence. */
 export class PyramidTrace {
-  readonly source: AnchorKey = emptyKey();
-  readonly target: AnchorKey = emptyKey();
+  source: AnchorKey = EMPTY_KEY;
+  target: AnchorKey = EMPTY_KEY;
+  cost: number | 'blocked' | undefined;
   private blocked = new WeakSet<PyramidEdge>();
   private current: PyramidEdge | null = null;
+  private checkedRevision = -1;
   private sourcePart = 0;
   private targetPart = 0;
   private commonPart = 0;
@@ -236,12 +257,24 @@ export class PyramidTrace {
 
   select(edge: PyramidEdge | null): void {
     this.current = edge;
-    this.check();
+    this.checkedRevision = -1;
+    if (edge) {
+      this.check();
+    } else {
+      this.resetAnchors();
+    }
+  }
+
+  resetAnchors(): void {
+    this.source = this.target = EMPTY_KEY;
+    this.cost = undefined;
   }
 
   check(): void {
     const { current, store, root } = this;
-    if (!current || this.blocked.has(current)) {
+    // Both endpoints and the packets are immutable. Camera changes only
+    // require resolving the visible anchors on the already checked paths.
+    if (!current || this.checkedRevision === store.revision || this.blocked.has(current)) {
       return;
     }
     const a = inspect(store, root, current.source, current.target);
@@ -254,6 +287,7 @@ export class PyramidTrace {
     this.sourcePart = a.ref.partId;
     this.targetPart = b.ref.partId;
     this.commonPart = common.entry.ref.partId;
+    this.checkedRevision = store.revision;
   }
 
   resolve(
@@ -262,25 +296,30 @@ export class PyramidTrace {
     camera: CameraView,
   ): 'shown' | 'portal' | 'hidden' | 'blocked' {
     this.check();
-    const { current, source, target, store } = this;
+    const { current, store } = this;
     if (!current || this.blocked.has(current)) {
+      this.resetAnchors();
       return 'blocked';
     }
+    if (view.targets.unsupported) {
+      this.resetAnchors();
+      return 'hidden';
+    }
     const common = store.regions.get(this.commonPart)!;
-    if (
-      view.targets.unsupported ||
-      !anchor(
-        source,
-        store,
-        current.source,
-        store.entries.get(this.sourcePart)!,
-        common,
-        snapshot,
-        view,
-        camera,
-      ) ||
-      !anchor(
-        target,
+    const source = anchor(
+      this.source,
+      store,
+      current.source,
+      store.entries.get(this.sourcePart)!,
+      common,
+      snapshot,
+      view,
+      camera,
+    );
+    const target =
+      source &&
+      anchor(
+        this.target,
         store,
         current.target,
         store.entries.get(this.targetPart)!,
@@ -288,9 +327,15 @@ export class PyramidTrace {
         snapshot,
         view,
         camera,
-      )
-    ) {
+      );
+    if (!source || !target) {
+      this.resetAnchors();
       return 'hidden';
+    }
+    if (source !== this.source || target !== this.target) {
+      this.source = source;
+      this.target = target;
+      this.cost = undefined;
     }
     if (source.kind === 'portal' || target.kind === 'portal') {
       return source.kind === target.kind && source.partId === target.partId ? 'hidden' : 'portal';
@@ -311,7 +356,7 @@ export class PyramidTrace {
   }
 
   revoke(): void {
-    this.current = null;
+    this.select(null);
     this.blocked = new WeakSet();
   }
 }
