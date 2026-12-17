@@ -237,6 +237,15 @@ export async function openApp(page: Page, query = ''): Promise<void> {
   await waitIdle(page);
 }
 
+// Idle frames can still have outstanding reads. Before a move or replacement,
+// wait for one target per leaf (A1, A2, B) except any deliberately held branch.
+export async function waitForMapDetails(page: Page, targets = ['n1', 'n10', 'n13']): Promise<void> {
+  await page.waitForFunction(
+    (ids) => ids.every((id) => !!window.appTrace.readTarget?.(id)),
+    targets,
+  );
+}
+
 export async function waitIdle(page: Page): Promise<void> {
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   const hud = page.getByRole('button', { name: 'Performance and state' });

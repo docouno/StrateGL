@@ -1,12 +1,38 @@
 import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import { layoutGraph } from 'strategl/layout';
-import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
+import {
+  expect,
+  frame,
+  openApp,
+  projection,
+  test,
+  waitForMapDetails,
+  waitIdle,
+} from './app-fixture.js';
 import { summaryGraph } from './summary-graph.js';
 import { traceDelivery, traceGraph } from './trace-fixture.js';
 
 const first = 'e13 · n1.door1 → n13.door13';
 const last = 'e14 · n1.door1 → n14.door14';
+
+async function openWithHeldTarget(page: Page, query: string) {
+  let resume!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  await page.route(
+    '**/assets/precomputed/' + traceDelivery().target + '.bin',
+    async (route) => {
+      await pending;
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  await openApp(page, query);
+  await waitForMapDetails(page, ['n1', 'n10']);
+  return resume;
+}
 
 for (const mode of ['plan', 'isometric'] as const) {
   test(
@@ -19,26 +45,16 @@ for (const mode of ['plan', 'isometric'] as const) {
       );
       const reads: string[] = [];
       const button = (name: string) => page.getByRole('button', { name, exact: true });
-      let resume!: () => void;
-      const pending = new Promise<void>((resolve) => {
-        resume = resolve;
-      });
-      await page.route(
-        '**/assets/precomputed/' + traceDelivery().target + '.bin',
-        async (route) => {
-          await pending;
-          await route.fallback();
-        },
-        { times: 1 },
-      );
       page.on('request', (req) => {
         const path = new URL(req.url()).pathname;
         if (path.includes('/edges/') || path.includes('/location/')) {
           reads.push(path.replace('/assets/precomputed/', ''));
         }
       });
-      await openApp(page, 'scene=precomputed&motion=reduce&drawer=controls&mode=' + mode);
-      await page.waitForFunction(() => window.appTrace.readTarget?.('n1'));
+      const resume = await openWithHeldTarget(
+        page,
+        'scene=precomputed&motion=reduce&drawer=controls&mode=' + mode,
+      );
       expect(
         await page.evaluate(() =>
           ['n1', 'n12', 'n13', 'n14'].map((id) => !!window.appTrace.readTarget?.(id)),
@@ -117,19 +133,10 @@ for (const mode of ['plan', 'isometric'] as const) {
 
 for (const tab of ['Controls', 'Assets'] as const) {
   test('continues a cold jump after leaving the form via ' + tab, async ({ page }) => {
-    let resume!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
-    await page.route(
-      '**/assets/precomputed/' + traceDelivery().target + '.bin',
-      async (route) => {
-        await pending;
-        await route.fallback();
-      },
-      { times: 1 },
+    const resume = await openWithHeldTarget(
+      page,
+      'scene=precomputed&drawer=controls&motion=reduce',
     );
-    await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = page.getByLabel(tab === 'Controls' ? 'Map ID' : 'Edge ID');
     await field.fill(tab === 'Controls' ? 'n13' : 'e13');
@@ -181,6 +188,7 @@ async function switchThroughMap(page: Page, preset: string) {
     inspect('navigated');
     return observed;
   });
+  await waitForMapDetails(page);
   const field = page.getByLabel('Edge ID');
   await field.fill('held');
   await field.press('Enter');
@@ -293,6 +301,7 @@ async function holdLookup(page: Page, onAbort: 'navigate' | 'list') {
 
 test('honors navigation back to the map from a cancelled edge request', async ({ page }) => {
   const field = await holdLookup(page, 'navigate');
+  await waitForMapDetails(page);
   const preset = page.getByLabel('Scene preset');
   await preset.selectOption('progressive-mixed');
   await expect(preset).toHaveValue('precomputed');
@@ -314,6 +323,7 @@ test('keeps the newest list command issued while cancelling a lookup', async ({ 
 for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const) {
   test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
     await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
+    await waitForMapDetails(page);
     const field = page.getByLabel('Edge ID');
     await field.fill('e13');
     await field.press('Enter');
@@ -419,6 +429,7 @@ test('retries broken JSON and preserves input and a pending edge lookup across W
     { times: 1 },
   );
   await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
+  await waitForMapDetails(page);
   const field = page.getByLabel('Edge ID');
   await field.fill('e13');
   await field.press('Enter');
