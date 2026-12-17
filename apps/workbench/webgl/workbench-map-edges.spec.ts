@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import type { Page } from '@playwright/test';
 import { layoutGraph } from 'strategl/layout';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 import { summaryGraph } from './summary-graph.js';
@@ -148,19 +149,17 @@ for (const tab of ['Controls', 'Assets'] as const) {
   });
 }
 
-test('exposes local edge actions only while their snapshot is installed', async ({ page }) => {
-  await openApp(page, 'scene=shared-corridors&drawer=controls');
-  const local = page.getByRole('group', { name: 'Highlight edge' });
-  await local.getByRole('button', { name: 'A', exact: true }).click();
-  await expect(local.getByRole('status')).toContainText('shown');
+async function switchThroughMap(page: Page, preset: string) {
   const samples = await page.evaluateHandle(() => {
     const read = window.fetch.bind(window);
     const observed: string[] = [];
     function inspect(phase: string) {
-      const active = [...document.querySelectorAll('.controls legend')].some(
-        (node) => node.textContent === 'Highlight edge',
+      const active = [
+        ...document.querySelectorAll<HTMLElement>('.controls legend, .controls button'),
+      ].filter((node) =>
+        ['Highlight edge', 'Reopen graph', 'Revoke access'].includes(node.textContent),
       );
-      observed.push(active ? phase + ' with local actions' : phase);
+      observed.push(phase, ...active.map((node) => node.textContent));
     }
     window.fetch = (url, init) => {
       if (typeof url === 'string') {
@@ -186,9 +185,27 @@ test('exposes local edge actions only while their snapshot is installed', async 
   await field.fill('held');
   await field.press('Enter');
   await expect(page.getByText('Loading edges…')).toBeVisible();
-  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await page.getByLabel('Scene preset').selectOption(preset);
   expect(await samples.jsonValue()).toEqual(['opening', 'navigated', 'leaving']);
   await samples.dispose();
+}
+
+test('exposes graph actions only while their graph is installed', async ({ page }) => {
+  await openApp(page, 'scene=progressive-mixed&drawer=controls');
+  const reopen = page.getByRole('button', { name: 'Reopen graph' });
+  await expect(reopen).toBeEnabled();
+  await switchThroughMap(page, 'progressive-mixed');
+  await expect(reopen).toBeEnabled();
+  await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));
+  await expect(page.getByLabel('Edge ID')).toHaveCount(0);
+});
+
+test('exposes local edge actions only while their snapshot is installed', async ({ page }) => {
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  const local = page.getByRole('group', { name: 'Highlight edge' });
+  await local.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(local.getByRole('status')).toContainText('shown');
+  await switchThroughMap(page, 'shared-corridors');
   await local.getByRole('button', { name: 'B', exact: true }).click();
   await expect(local.getByRole('status')).toContainText('B ·');
   const removed = await local.evaluate((panel) => {
@@ -197,6 +214,55 @@ test('exposes local edge actions only while their snapshot is installed', async 
     return !panel.isConnected;
   });
   expect(removed).toBe(true);
+});
+
+async function holdLookup(page: Page, onAbort: 'navigate' | 'list') {
+  await openApp(page, 'scene=precomputed&drawer=controls');
+  await page.evaluate((action) => {
+    const read = window.fetch.bind(window);
+    window.fetch = (url, init) => {
+      if (typeof url === 'string' && url.endsWith('/held.json')) {
+        return new Promise<Response>((_, reject) => {
+          init!.signal!.addEventListener('abort', () => {
+            if (action === 'navigate') {
+              history.pushState(null, '', '?scene=precomputed&mode=plan&drawer=controls');
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            } else {
+              document.querySelector<HTMLButtonElement>('button[name=adjacent]')!.click();
+            }
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return read(url, init);
+    };
+  }, onAbort);
+  await page.getByLabel('Map ID').fill('n14');
+  const id = page.getByLabel('Edge ID');
+  await id.fill('held');
+  await id.press('Enter');
+  await expect(page.getByText('Loading edges…')).toBeVisible();
+  return id;
+}
+
+test('honors navigation back to the map from a cancelled edge request', async ({ page }) => {
+  const field = await holdLookup(page, 'navigate');
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('progressive-mixed');
+  await expect(preset).toHaveValue('precomputed');
+  await expect(field).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Reopen graph' })).toHaveCount(0);
+  await page.waitForFunction(() => window.appTrace.readTarget?.('n1'));
+  expect((await frame(page)).stats.viewMode).toBe('plan');
+});
+
+test('keeps the newest list command issued while cancelling a lookup', async ({ page }) => {
+  const id = await holdLookup(page, 'list');
+  await id.fill('e13');
+  await id.press('Enter');
+  await expect(page.locator('.map-edge')).toBeVisible();
+  expect(await page.locator('.map-edge').textContent()).toBe(last);
+  await expect(page.getByText('Last page', { exact: true })).toBeVisible();
 });
 
 for (const action of ['reopen', 'history', 'failure'] as const) {

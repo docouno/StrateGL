@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
-import type { GraphState, RenderBackendState } from 'strategl';
+import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { MapActions } from './MapActions.js';
@@ -52,9 +52,9 @@ export function Workbench({
   const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
-  const [graph, setGraph] = useState<GraphState | null>(null);
-  const [sourceState, setSourceState] = useState<SourceState>(null);
-  const mapState = sourceState === 'routed' ? null : sourceState;
+  const [source, setSource] = useState<SourceState>(null);
+  const graph = source?.kind === 'graph' ? source.state : null;
+  const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -73,24 +73,33 @@ export function Workbench({
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
-    let current: SourceState = null;
     // A discarded StrictMode mount should never allocate a second 10k scene or GPU context.
     queueMicrotask(() => {
       if (!active || !host.current) {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, (state) => {
-          // Remove the previous actions before the source can observe the
-          // first root read, or an outgoing map can observe cancellation.
-          const leaving = current !== state && current !== null && current !== 'loading';
-          current = state;
-          if (leaving) {
-            flushSync(() => setSourceState(state));
-          } else {
-            setSourceState(state);
-          }
-        });
+        owned = openSession(
+          host.current,
+          latest.current,
+          hud,
+          (state) => {
+            if (state === 'failed') {
+              flushSync(() => setBackend(state));
+            } else {
+              setBackend(state);
+            }
+          },
+          (next) => {
+            // Remove the previous actions before the source can observe the
+            // first root read, or an outgoing map can observe cancellation.
+            if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
+              flushSync(() => setSource(next));
+            } else {
+              setSource(next);
+            }
+          },
+        );
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
@@ -121,10 +130,10 @@ export function Workbench({
         return;
       }
       const next = { ...latest.current, ...patch };
-      session?.apply(next);
       latest.current = next;
       setSettings(next);
       writeLocation(next);
+      session?.apply(next);
     },
     [session],
   );
@@ -139,10 +148,10 @@ export function Workbench({
       measurement.current?.abort();
       const next = parseSettings(location.search);
       latest.current = next;
+      setSettings(next);
       if (!measurement.current) {
         session?.apply(next, 'navigate');
       }
-      setSettings(next);
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -351,7 +360,8 @@ export function Workbench({
                   </p>
                 </div>
               )
-            ) : session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
+            ) : session.specimenSource &&
+              (source?.kind === 'placed' || graph?.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
                 scene={session.specimenSource}
@@ -363,7 +373,7 @@ export function Workbench({
             ) : (
               <div className="controls-scroll">
                 <p className="assets-wait">
-                  {(session.isGraph && !graph) ||
+                  {(source?.kind === 'graph' && !graph) ||
                   graph?.stage === 'overview' ||
                   graph?.stage === 'loading'
                     ? 'Specimens will appear when the graph is ready.'
@@ -406,8 +416,7 @@ export function Workbench({
                     />
                   )
                 }
-                isGraph={session?.isGraph ?? false}
-                graph={graph}
+                source={source}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}

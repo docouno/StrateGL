@@ -103,6 +103,21 @@ function map() {
   };
 }
 
+it('preserves the pending status of a new jump from the previous cancellation', () => {
+  const navigation = map();
+  navigation.reveal.mockImplementation(() => new Promise(() => {}));
+  render(<Panel navigation={navigation} />);
+  const field = screen.getByLabelText('Map ID');
+  const go = screen.getByText('Go');
+  fireEvent.change(field, { target: { value: 'first' } });
+  fireEvent.click(go);
+  const previous = navigation.reveal.mock.calls[0]![1]!.signal!;
+  previous.addEventListener('abort', () => go.click());
+  fireEvent.change(field, { target: { value: 'second' } });
+  expect(navigation.reveal.mock.calls[1]![0]).toBe('second');
+  expect(screen.getByRole('status').textContent).toBe('Finding target…');
+});
+
 it.each([false, true])(
   'follows the accepted opposite endpoint of an incoming undirected edge, loop=%s',
   async (loop) => {

@@ -68,7 +68,8 @@ export function useMapActions(navigation: PyramidNavigation | null) {
     }
     const entityId =
       request.kind === 'adjacent' ? request.entityId : (state.page?.entityId ?? null);
-    readRef.current?.abort();
+    // The map cancels the last read on entry. Its supplier may submit a
+    // newer command synchronously, so publish our owner before calling it.
     const owner = new AbortController();
     readRef.current = owner;
     setState((previous) => ({ ...previous, message: 'Loading edges…', retry: null }));
@@ -127,8 +128,8 @@ export function useMapActions(navigation: PyramidNavigation | null) {
   function cancelReveal() {
     const current = revealRef.current;
     revealRef.current = null;
-    current?.abort();
     setState((previous) => (previous.status ? { ...previous, status: '' } : previous));
+    current?.abort();
   }
 
   function reveal(target: string | PyramidEdgeEnd, onFocused: () => void) {

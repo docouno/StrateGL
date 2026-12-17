@@ -55,7 +55,6 @@ function makeFixture(routing: boolean) {
   let sceneFrameId = 0;
   const session = {
     engine,
-    routeEdges: routing ? preset.snapshot.edges : null,
     get sceneFrameId() {
       return sceneFrameId;
     },
@@ -81,11 +80,12 @@ function makeFixture(routing: boolean) {
       await Promise.resolve();
     });
   }
-  return { monitor, session, settings, calls, present, markSceneReplaced };
+  const source = { kind: 'placed', routes: routing ? preset.snapshot.edges : null } as const;
+  return { monitor, session, source, settings, calls, present, markSceneReplaced };
 }
 
 it('hides edge controls when the active session has no routing enabled', () => {
-  const { monitor, session, settings } = makeFixture(false);
+  const { monitor, session, source, settings } = makeFixture(false);
   render(
     <Controls
       settings={settings}
@@ -97,7 +97,7 @@ it('hides edge controls when the active session has no routing enabled', () => {
       status={null}
       runButton={createRef()}
       backend="ready"
-      graph={null}
+      source={source}
       onRevoke={() => {}}
       onReopen={() => {}}
     />,
@@ -106,7 +106,7 @@ it('hides edge controls when the active session has no routing enabled', () => {
 });
 
 it('updates pressed state synchronously, announces waiting while lost, and disables controls on failure or disposal', async () => {
-  const { monitor, session, settings, calls, present } = makeFixture(true);
+  const { monitor, session, source, settings, calls, present } = makeFixture(true);
   render(
     <Controls
       settings={settings}
@@ -118,7 +118,7 @@ it('updates pressed state synchronously, announces waiting while lost, and disab
       status={null}
       runButton={createRef()}
       backend="ready"
-      graph={null}
+      source={source}
       onRevoke={() => {}}
       onReopen={() => {}}
     />,
@@ -161,7 +161,7 @@ it('updates pressed state synchronously, announces waiting while lost, and disab
 });
 
 it('ignores stale frame edgeHighlight from a previous scene installation until the next frame arrives', async () => {
-  const { monitor, session, settings, present, markSceneReplaced } = makeFixture(true);
+  const { monitor, session, source, settings, present, markSceneReplaced } = makeFixture(true);
   const view = render(
     <Controls
       settings={settings}
@@ -173,7 +173,7 @@ it('ignores stale frame edgeHighlight from a previous scene installation until t
       status={null}
       runButton={createRef()}
       backend="ready"
-      graph={null}
+      source={source}
       onRevoke={() => {}}
       onReopen={() => {}}
     />,
@@ -200,7 +200,7 @@ it('ignores stale frame edgeHighlight from a previous scene installation until t
       status={null}
       runButton={createRef()}
       backend="ready"
-      graph={null}
+      source={source}
       onRevoke={() => {}}
       onReopen={() => {}}
     />,
