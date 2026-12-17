@@ -384,6 +384,8 @@ for (const mode of ['plan', 'isometric'] as const) {
       const near = () => pose(page, 7, 4, 150 * scale);
       const b = partPath(ref);
       await openApp(page, 'scene=precomputed&mode=' + mode + '&motion=reduce&drawer=controls');
+      // The first idle frame can still have both leaves of A in flight.
+      await waitForMapDetails(page, ['n1', 'n10']);
       await far();
       await near();
       await waitForMapDetails(page, ['n13', 'n14']);
