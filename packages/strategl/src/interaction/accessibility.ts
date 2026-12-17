@@ -77,7 +77,7 @@ const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
 const LAZY_SCAN_CHUNK_OVERHEAD = 16;
 const LAZY_SCAN_BUILD_FACTOR = 4;
-const MAX_ANNOUNCEMENT_PASSES = 8;
+const MAX_FORMAT_PASSES = 8;
 let nextTreeId = 0;
 
 export interface RuntimeAccessibilityHandle extends AccessibilityHandle {
@@ -771,16 +771,19 @@ export function attachRuntimeAccessibility(
     let failure: { error: unknown } | undefined;
     refreshing = true;
     try {
-      do {
+      for (let pass = 0; pass <= MAX_FORMAT_PASSES; pass++) {
         refreshPending = false;
         try {
-          syncDom(notify);
+          syncDom(notify, pass === MAX_FORMAT_PASSES);
         } catch (error) {
           // Reconcile any newer focus before reporting the original error.
           failure ??= { error };
         }
+        if (!refreshPending || disposed) {
+          break;
+        }
         notify = true;
-      } while (refreshPending && !disposed);
+      }
     } finally {
       refreshing = false;
     }
@@ -798,7 +801,7 @@ export function attachRuntimeAccessibility(
     );
   }
 
-  function syncDom(notify: boolean): void {
+  function syncDom(notify: boolean, fallback: boolean): void {
     const owner = revision;
     const nextIndex = getControllerTargetIndex(controller);
     const nextSnapshot = nextIndex?.snapshot ?? controller.snapshot;
@@ -883,17 +886,22 @@ export function attachRuntimeAccessibility(
         return;
       }
       try {
-        name = displayName(target);
+        name = fallback ? defaultDescription(target) : displayName(target);
       } catch (error) {
-        if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
-          throw error;
-        }
         descriptionFailure = { error };
-        name = defaultDescription(target);
       }
     }
     if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
+      // The controller can queue the next notification until we return.
+      // Settle the active item before propagating a failed description.
+      refreshPending ||= owner === revision;
+      if (descriptionFailure) {
+        throw descriptionFailure.error;
+      }
       return;
+    }
+    if (target && descriptionFailure) {
+      name = defaultDescription(target);
     }
     renderActive(target, focusUpdated, name);
     activeViewDirty = false;
@@ -920,14 +928,17 @@ export function attachRuntimeAccessibility(
     focusedId = nextFocus;
     const retry = pendingAnnouncement;
     pendingAnnouncement = undefined;
-    if (descriptionFailure) {
-      // The fallback entry already reflects this selection. Retry its label
-      // on refresh and compare the next action with the state just shown.
+    activeDomDirty = !!descriptionFailure;
+    if (descriptionFailure || fallback) {
+      // A stable failure can retry its label on refresh. Stop oscillating
+      // descriptions at the default label until the next real change.
       lives[0].textContent = '';
       lives[1].textContent = '';
-      throw descriptionFailure.error;
+      if (descriptionFailure) {
+        throw descriptionFailure.error;
+      }
+      return;
     }
-    activeDomDirty = false;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
       if (nextIndex?.storage === 'pyramid' && (focusChanged || selectionChanged)) {
         lives[0].textContent = '';
@@ -936,7 +947,7 @@ export function attachRuntimeAccessibility(
       return;
     }
     const passes = retry?.passes ?? 0;
-    if (passes >= MAX_ANNOUNCEMENT_PASSES) {
+    if (passes >= MAX_FORMAT_PASSES) {
       // An oscillating host formatter must not block input or leave a stale
       // message behind. The active item already reflects the latest state.
       lives[0].textContent = '';
