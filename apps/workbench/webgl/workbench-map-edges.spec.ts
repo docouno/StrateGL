@@ -114,7 +114,41 @@ for (const mode of ['plan', 'isometric'] as const) {
   );
 }
 
-for (const action of ['reopen', 'history'] as const) {
+for (const tab of ['Controls', 'Assets'] as const) {
+  test('continues a cold jump after leaving the form via ' + tab, async ({ page }) => {
+    let resume!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    await page.route(
+      '**/assets/precomputed/' + traceDelivery().target + '.bin',
+      async (route) => {
+        await pending;
+        await route.fallback();
+      },
+      { times: 1 },
+    );
+    await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = page.getByLabel(tab === 'Controls' ? 'Map ID' : 'Edge ID');
+    await field.fill(tab === 'Controls' ? 'n13' : 'e13');
+    await field.press('Enter');
+    if (tab === 'Assets') {
+      await button(first).press('Enter');
+      await button('Go to n13').press('Enter');
+    }
+    await expect(page.getByText('Finding target…')).toBeVisible();
+    await button(tab).press('Enter');
+    await expect(field).toHaveCount(0);
+    resume();
+    await expect.poll(async () => (await frame(page)).focusedId).toBe('n13');
+    await expect(button(tab)).toBeFocused();
+    await button('Controls').press('Enter');
+    await expect(page.getByText('Map target focused.')).toBeVisible();
+  });
+}
+
+for (const action of ['reopen', 'history', 'failure'] as const) {
   test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
     await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
     const field = page.getByLabel('Edge ID');
@@ -140,6 +174,16 @@ for (const action of ['reopen', 'history'] as const) {
           });
         });
       };
+      const observe = window.__observeWorkbench;
+      window.__observeWorkbench = (event) => {
+        if (event.type === 'state' && event.state === 'failed') {
+          snapshots.push({
+            panel: !!document.querySelector('.map-actions'),
+            edge: window.appTrace.readStats?.().edgeHighlight?.edgeId ?? null,
+          });
+        }
+        observe?.(event);
+      };
       return snapshots;
     });
     const id = page.getByLabel('Map ID');
@@ -149,6 +193,22 @@ for (const action of ['reopen', 'history'] as const) {
     await field.fill('held');
     await field.press('Enter');
     await expect(page.getByText('Loading edges…')).toBeVisible();
+    const cleared = { panel: false, edge: null };
+    if (action === 'failure') {
+      await page.evaluate(() => {
+        const [gl] = window.appTrace.contexts;
+        Object.defineProperty(gl!, 'clear', {
+          value() {
+            throw new Error('Draw failed');
+          },
+        });
+      });
+      await page.getByRole('button', { name: 'Off', exact: true }).click();
+      await expect(page.getByRole('alert')).toContainText('Rendering failed');
+      expect(await observed.jsonValue()).toEqual([cleared, cleared, cleared]);
+      await observed.dispose();
+      return;
+    }
     const snapshot = await page.getByRole('button', { name: 'Reopen map' }).evaluate(
       (button, { action, observed }) => {
         if (action === 'reopen') {
@@ -161,7 +221,6 @@ for (const action of ['reopen', 'history'] as const) {
       },
       { action, observed },
     );
-    const cleared = { panel: false, edge: null };
     expect(snapshot).toEqual({ observed: [cleared, cleared], connected: false });
     await observed.dispose();
     if (action === 'reopen') {

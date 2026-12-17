@@ -92,7 +92,7 @@ async function json(path: string, signal: AbortSignal, limit: number): Promise<u
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
 }
 
-export function precomputedScene() {
+export function precomputedScene(onAbort: () => void) {
   const descriptor = document.querySelector<HTMLScriptElement>('#precomputed-root');
   if (!descriptor) {
     throw new Error('Missing precomputed map descriptor');
@@ -100,19 +100,32 @@ export function precomputedScene() {
   const { root, limits, cache, rootId, peakId, maxInstances, base } = JSON.parse(
     descriptor.textContent,
   ) as MapDescriptor;
+  // Let the session withdraw stale controls before the transport observes
+  // a cancellation. A completed read must not retain the session.
+  async function request<T>(signal: AbortSignal, start: () => Promise<T>) {
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await start();
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
   const source: PyramidSource = {
     root,
-    async loadPart(ref, signal) {
-      const response = await fetch(base + '/' + ref.partId + '.bin', { signal, cache: 'no-store' });
-      const data = await read(response, signal, limits.maxBytes, ref.byteLength);
-      window.__observeWorkbench?.({ type: 'part', signal });
-      return data.buffer;
+    loadPart(ref, signal) {
+      return request(signal, async () => {
+        const response = await fetch(base + '/' + ref.partId + '.bin', {
+          signal,
+          cache: 'no-store',
+        });
+        const data = await read(response, signal, limits.maxBytes, ref.byteLength);
+        window.__observeWorkbench?.({ type: 'part', signal });
+        return data.buffer;
+      });
     },
     async locate(id, signal) {
-      const result = await json(
-        base + '/location/' + encodeURIComponent(id) + '.json',
-        signal,
-        limits.maxBytes,
+      const result = await request(signal, () =>
+        json(base + '/location/' + encodeURIComponent(id) + '.json', signal, limits.maxBytes),
       );
       return result === undefined ? null : (result as PyramidLocation | null);
     },
@@ -124,10 +137,12 @@ export function precomputedScene() {
             encodeURIComponent(header.entityId) +
             '/' +
             (header.cursor === null ? 'first' : 'c_' + encodeURIComponent(header.cursor));
-      const result = await json(
-        base + '/edges/' + path + '.json',
-        signal,
-        Math.min(limits.maxBytes, requested.maxBytes),
+      const result = await request(signal, () =>
+        json(
+          base + '/edges/' + path + '.json',
+          signal,
+          Math.min(limits.maxBytes, requested.maxBytes),
+        ),
       );
       if (result !== undefined) {
         return result as PyramidEdgeReply;

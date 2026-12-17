@@ -1,15 +1,7 @@
-import { useId, useState, useSyncExternalStore } from 'react';
-import type { PyramidEdge, PyramidEdgeEnd, PyramidNavigation, PyramidRevealResult } from 'strategl';
-import { useMapRequest, type useMapEdges } from './use-map-edges.js';
+import { useId, useSyncExternalStore } from 'react';
+import type { PyramidEdge, PyramidEdgeEnd } from 'strategl';
+import type { useMapActions } from './use-map-actions.js';
 import type { PerfMonitor } from './perf-monitor.js';
-
-const feedback: Record<PyramidRevealResult, string> = {
-  focused: 'Map target focused.',
-  missing: 'No target found for this ID.',
-  cancelled: 'Navigation cancelled.',
-  budget: 'This target exceeds the current budget.',
-  error: 'Could not load this target. Try again.',
-};
 
 function describe(edge: PyramidEdge) {
   function name({ entityId, portId }: PyramidEdgeEnd) {
@@ -28,7 +20,7 @@ function TraceFrame({ monitor, sceneFrameId }: { monitor: PerfMonitor; sceneFram
 }
 
 export function MapActions({
-  edges,
+  actions,
   partial,
   onFocused,
   onReopen,
@@ -36,7 +28,7 @@ export function MapActions({
   monitor,
   sceneFrameId,
 }: {
-  edges: ReturnType<typeof useMapEdges>;
+  actions: ReturnType<typeof useMapActions>;
   partial: boolean;
   onFocused: () => void;
   onReopen: () => void;
@@ -44,38 +36,27 @@ export function MapActions({
   monitor: PerfMonitor;
   sceneFrameId: number;
 }) {
-  const { navigation, page, selection, read, select, message, retry } = edges;
+  const {
+    navigation,
+    page,
+    selection,
+    read,
+    select,
+    message,
+    retry,
+    reveal,
+    status,
+    cancelReveal,
+  } = actions;
   const field = useId();
   const edgeField = useId();
-  const activeRef = useMapRequest(navigation);
-  const [status, setStatus] = useState('');
-
-  function reveal(container: HTMLElement, map: PyramidNavigation, target: string | PyramidEdgeEnd) {
-    const id = typeof target === 'string' ? target : target.entityId;
-    const request = new AbortController();
-    activeRef.current = request;
-    setStatus('Finding target…');
-    const finish = (result: PyramidRevealResult) => {
-      window.__observeWorkbench?.({ type: 'reveal', id, result });
-      if (activeRef.current !== request) {
-        return;
-      }
-      activeRef.current = null;
-      setStatus(feedback[result]);
-      // Never steal focus if the user moved on while waiting for the host.
-      if (
-        result === 'focused' &&
-        container.isConnected &&
-        container.contains(document.activeElement)
-      ) {
+  function jump(container: HTMLElement, target: string | PyramidEdgeEnd) {
+    reveal(target, () => {
+      // Only the original form can hand its DOM focus to the canvas.
+      if (container.isConnected && container.contains(document.activeElement)) {
         onFocused();
       }
-    };
-    const location =
-      typeof target === 'string' && window.__observeWorkbench
-        ? window.__navigationLocation?.(id)
-        : undefined;
-    map.reveal(location ?? target, { signal: request.signal }).then(finish, () => finish('error'));
+    });
   }
 
   return (
@@ -95,7 +76,7 @@ export function MapActions({
               if (event.nativeEvent.submitter?.getAttribute('name') === 'adjacent') {
                 read({ kind: 'adjacent', entityId: id });
               } else {
-                reveal(form, navigation, id);
+                jump(form, id);
               }
             }}
           >
@@ -106,11 +87,7 @@ export function MapActions({
               required
               autoComplete="off"
               placeholder="e.g. n1"
-              onChange={() => {
-                activeRef.current?.abort();
-                activeRef.current = null;
-                setStatus('');
-              }}
+              onChange={cancelReveal}
             />
             <button type="submit" className="primary">
               Go
@@ -163,11 +140,7 @@ export function MapActions({
                 <p>Tracing {describe(selection.edge)}</p>
               )}
               <div className="choices">
-                <button
-                  onClick={(event) =>
-                    reveal(event.currentTarget, navigation, selection.destination)
-                  }
-                >
+                <button onClick={(event) => jump(event.currentTarget, selection.destination)}>
                   Go to {selection.destination.entityId}
                 </button>
                 <button onClick={() => select(null)}>Off</button>

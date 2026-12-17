@@ -4,7 +4,7 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { MapActions } from './MapActions.js';
-import { useMapEdges } from './use-map-edges.js';
+import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type MapState, type WorkbenchSession } from './session.js';
@@ -57,7 +57,7 @@ export function Workbench({
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
-  const mapEdges = useMapEdges(
+  const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
       ? (session?.engine.pyramid ?? null)
       : null,
@@ -72,6 +72,7 @@ export function Workbench({
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
+    let mapReady = false;
     // A discarded StrictMode mount should never allocate a second 10k scene or GPU context.
     queueMicrotask(() => {
       if (!active || !host.current) {
@@ -79,8 +80,10 @@ export function Workbench({
       }
       try {
         owned = openSession(host.current, latest.current, hud, setBackend, setGraph, (state) => {
-          // Remove actions for the old map before a supplier sees cancellation.
-          if ((state === 'loading' || state === null) && owned?.engine.pyramid) {
+          // On terminal failure the engine may already have detached the map.
+          const leaving = mapReady && state !== 'ready';
+          mapReady = state === 'ready';
+          if (leaving) {
             flushSync(() => setMapState(state));
           } else {
             setMapState(state);
@@ -383,7 +386,7 @@ export function Workbench({
                   mapState !== 'loading' && (
                     <MapActions
                       key={session.sceneFrameId}
-                      edges={mapEdges}
+                      actions={mapActions}
                       monitor={hud}
                       sceneFrameId={session.sceneFrameId}
                       disabled={backend === 'failed' || backend === 'disposed'}

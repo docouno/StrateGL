@@ -13,12 +13,42 @@ function setup() {
   document.head.append(descriptor);
   const fetch = vi.fn<typeof window.fetch>();
   vi.stubGlobal('fetch', fetch);
-  return { fetch, source: precomputedScene().scene.source, signal: new AbortController().signal };
+  const onAbort = vi.fn();
+  return {
+    fetch,
+    source: precomputedScene(onAbort).scene.source,
+    signal: new AbortController().signal,
+    onAbort,
+  };
 }
 
 afterEach(() => {
   document.getElementById('precomputed-root')?.remove();
   vi.unstubAllGlobals();
+});
+
+it('observes cancellation before fetch and stops observing settled requests', async () => {
+  const { fetch, source, onAbort } = setup();
+  const completed = new AbortController();
+  fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  await source.locate('a', completed.signal);
+  completed.abort();
+  expect(onAbort).not.toHaveBeenCalled();
+  const pending = new AbortController();
+  const seen: number[] = [];
+  fetch.mockImplementation(
+    () =>
+      new Promise((_, reject) => {
+        pending.signal.addEventListener('abort', () => {
+          seen.push(onAbort.mock.calls.length);
+          reject(new Error('Stopped'));
+        });
+      }),
+  );
+  const result = source.locate('b', pending.signal);
+  pending.abort();
+  expect(seen).toEqual([1]);
+  await expect(result).rejects.toThrow('Stopped');
 });
 
 it('requests only the addressed resource and forwards the live signal', async () => {

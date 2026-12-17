@@ -23,7 +23,11 @@ export function openSession(
   onMapState?: (state: MapState) => void,
 ) {
   let grant = 1;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
+    initial.scene,
+    grant,
+    onMapAbort,
+  );
   const routeList = () =>
     prepared?.kind === 'placed' && prepared.options.routing ? prepared.snapshot.edges : null;
   let failedEdges: ReturnType<typeof routeList> = null;
@@ -31,6 +35,13 @@ export function openSession(
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
+  // The engine aborts pending reads before notifying us of terminal failure.
+  // Ordinary cancellations on a live map must leave its controls alone.
+  function onMapAbort() {
+    if (active && !engine.pyramid) {
+      onMapState?.(null);
+    }
+  }
   const engine = mount(host, {
     ...(prepared.kind === 'graph'
       ? { graph: prepared.graph, ...prepared.options }
@@ -167,7 +178,7 @@ export function openSession(
       const toggled = hasLabels && applied.labels !== settings.labels;
       const wasPrecomputed = prepared?.kind === 'precomputed';
       if (replace) {
-        const next = prepareSource(settings.scene, ++grant);
+        const next = prepareSource(settings.scene, ++grant, onMapAbort);
         // Local presets have independent IDs. Switching sources or graphs already clears interaction.
         if (prepared?.kind === 'placed' && next.kind === 'placed') {
           engine.interaction.clearSelection();

@@ -6,26 +6,36 @@ import type {
   PyramidEdgeRequest,
   PyramidEdgeResult,
   PyramidNavigation,
+  PyramidRevealResult,
 } from 'strategl';
+
+const feedback: Record<PyramidRevealResult, string> = {
+  focused: 'Map target focused.',
+  missing: 'No target found for this ID.',
+  cancelled: 'Navigation cancelled.',
+  budget: 'This target exceeds the current budget.',
+  error: 'Could not load this target. Try again.',
+};
 
 interface Page {
   readonly entityId: string | null;
   readonly rows: readonly PyramidEdge[];
   readonly continuation: PyramidEdgeContinuation | null;
 }
-interface EdgeState {
+interface MapActionsState {
   navigation: PyramidNavigation | null;
   page: Page | null;
   selection: { edge: PyramidEdge; destination: PyramidEdgeEnd } | null;
+  status: string;
   message: string;
   retry: PyramidEdgeRequest | null;
 }
 
-function initial(navigation: PyramidNavigation | null): EdgeState {
-  return { navigation, page: null, selection: null, message: '', retry: null };
+function initial(navigation: PyramidNavigation | null): MapActionsState {
+  return { navigation, page: null, selection: null, status: '', message: '', retry: null };
 }
 
-export function useMapRequest(navigation: PyramidNavigation | null) {
+function useMapRequest(navigation: PyramidNavigation | null) {
   const pendingRef = useRef<AbortController | null>(null);
   useLayoutEffect(
     () => () => {
@@ -42,11 +52,12 @@ export function useMapRequest(navigation: PyramidNavigation | null) {
   return pendingRef;
 }
 
-// The drawer can close while a read is pending. Scope this one page and
-// selection to the installation instead of the form's DOM lifetime.
-export function useMapEdges(navigation: PyramidNavigation | null) {
+// The drawer can close during either command. The map owns both requests,
+// one page of rows and the current selection.
+export function useMapActions(navigation: PyramidNavigation | null) {
   const [state, setState] = useState(() => initial(navigation));
-  const pendingRef = useMapRequest(navigation);
+  const readRef = useMapRequest(navigation);
+  const revealRef = useMapRequest(navigation);
   if (state.navigation !== navigation) {
     setState(initial(navigation));
   }
@@ -55,15 +66,17 @@ export function useMapEdges(navigation: PyramidNavigation | null) {
     if (!navigation) {
       return;
     }
-    pendingRef.current?.abort();
+    const entityId =
+      request.kind === 'adjacent' ? request.entityId : (state.page?.entityId ?? null);
+    readRef.current?.abort();
     const owner = new AbortController();
-    pendingRef.current = owner;
+    readRef.current = owner;
     setState((previous) => ({ ...previous, message: 'Loading edges…', retry: null }));
     const finish = (result: PyramidEdgeResult) => {
-      if (owner !== pendingRef.current) {
+      if (owner !== readRef.current) {
         return;
       }
-      pendingRef.current = null;
+      readRef.current = null;
       setState((previous) => {
         if (previous.navigation !== navigation) {
           return previous;
@@ -75,9 +88,7 @@ export function useMapEdges(navigation: PyramidNavigation | null) {
               page: { rows: [result.edge], entityId: null, continuation: null },
               message: 'Edge found.',
             };
-          case 'page': {
-            const entityId =
-              request.kind === 'adjacent' ? request.entityId : previous.page!.entityId;
+          case 'page':
             return {
               ...previous,
               page: { entityId, rows: result.edges, continuation: result.continuation },
@@ -87,7 +98,6 @@ export function useMapEdges(navigation: PyramidNavigation | null) {
                   : 'More edges available'
                 : 'No adjacent edges.',
             };
-          }
           case 'missing':
             return { ...previous, page: null, message: 'No edge found for this ID.' };
           case 'budget':
@@ -113,5 +123,43 @@ export function useMapEdges(navigation: PyramidNavigation | null) {
       selection: edge && destination ? { edge, destination } : null,
     }));
   }
-  return { ...state, read, select };
+
+  function cancelReveal() {
+    const current = revealRef.current;
+    revealRef.current = null;
+    current?.abort();
+    setState((previous) => (previous.status ? { ...previous, status: '' } : previous));
+  }
+
+  function reveal(target: string | PyramidEdgeEnd, onFocused: () => void) {
+    if (!navigation) {
+      return;
+    }
+    const id = typeof target === 'string' ? target : target.entityId;
+    const request = new AbortController();
+    revealRef.current = request;
+    setState((previous) => ({ ...previous, status: 'Finding target…' }));
+    const finish = (result: PyramidRevealResult) => {
+      window.__observeWorkbench?.({ type: 'reveal', id, result });
+      if (revealRef.current !== request) {
+        return;
+      }
+      revealRef.current = null;
+      setState((previous) =>
+        previous.navigation === navigation ? { ...previous, status: feedback[result] } : previous,
+      );
+      if (result === 'focused') {
+        onFocused();
+      }
+    };
+    const location =
+      typeof target === 'string' && window.__observeWorkbench
+        ? window.__navigationLocation?.(id)
+        : undefined;
+    navigation
+      .reveal(location ?? target, { signal: request.signal })
+      .then(finish, () => finish('error'));
+  }
+
+  return { ...state, read, select, reveal, cancelReveal };
 }

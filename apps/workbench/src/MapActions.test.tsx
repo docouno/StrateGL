@@ -3,7 +3,7 @@ import type { PyramidNavigation, PyramidRevealResult } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PerfMonitor } from './perf-monitor.js';
 import { MapActions } from './MapActions.js';
-import { useMapEdges } from './use-map-edges.js';
+import { useMapActions } from './use-map-actions.js';
 
 afterEach(cleanup);
 
@@ -12,14 +12,16 @@ const monitor = new PerfMonitor();
 function Panel({
   navigation,
   onFocused = vi.fn(),
+  hidden = false,
 }: {
   navigation: PyramidNavigation | null;
   onFocused?: () => void;
+  hidden?: boolean;
 }) {
-  const edges = useMapEdges(navigation);
-  return (
+  const actions = useMapActions(navigation);
+  return hidden ? null : (
     <MapActions
-      edges={edges}
+      actions={actions}
       partial={false}
       onFocused={onFocused}
       onReopen={vi.fn()}
@@ -29,6 +31,37 @@ function Panel({
     />
   );
 }
+
+it('keeps a pending jump with the map but leaves focus ownership with the original form', async () => {
+  const navigation = map();
+  const onFocused = vi.fn();
+  let finish!: (result: PyramidRevealResult) => void;
+  navigation.reveal.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const panel = render(<Panel navigation={navigation} onFocused={onFocused} />);
+  fireEvent.change(screen.getByLabelText('Map ID'), { target: { value: 'n13' } });
+  fireEvent.click(screen.getByText('Go'));
+  const signal = navigation.reveal.mock.calls[0]![1]!.signal!;
+  panel.rerender(<Panel navigation={navigation} hidden />);
+  await Promise.resolve();
+  expect(signal.aborted).toBe(false);
+  panel.rerender(<Panel navigation={navigation} onFocused={onFocused} />);
+  screen.getByLabelText('Map ID').focus();
+  expect(screen.getByRole('status').textContent).toBe('Finding target…');
+  await act(() => Promise.resolve(finish('focused')));
+  expect(screen.getByRole('status').textContent).toBe('Map target focused.');
+  expect(onFocused).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('Map ID'), { target: { value: 'n14' } });
+  fireEvent.click(screen.getByText('Go'));
+  panel.rerender(<Panel navigation={map()} />);
+  await Promise.resolve();
+  expect(navigation.reveal.mock.calls[1]![1]!.signal!.aborted).toBe(true);
+  expect(screen.queryByRole('status')).toBeNull();
+});
 
 it('ignores a superseded result and leaves DOM focus alone after the user leaves the form', async () => {
   const reveal = vi.fn<PyramidNavigation['reveal']>();
