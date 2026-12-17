@@ -244,6 +244,75 @@ for (const trigger of ['blur', 'deleteBuffer'] as const) {
   }
 }
 
+for (const stage of ['clear', 'drawArraysInstanced', 'drawElementsInstanced'] as const) {
+  test('stops both sides of a revoked blend during ' + stage, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(async ({ first, map }, stage) => {
+      const { engine, step, gl, ticks, host, canvas, trace } = window.runtimeLab;
+      const pose = (zoom: number) => engine.flyTo({ centerU: 10, centerV: 14, zoom }, 0);
+      pose(2.2);
+      map.setEdgeHighlight(first);
+      step();
+      engine.setReducedMotion(false);
+      pose(4);
+      step();
+      const before = step(45);
+      const original = gl[stage].bind(gl);
+      let during: unknown;
+      Object.defineProperty(gl, stage, {
+        configurable: true,
+        value: new Proxy(original, {
+          apply(target, receiver, args) {
+            const value: unknown = Reflect.apply(target, receiver, args);
+            Object.defineProperty(gl, stage, { value: original });
+            if (stage === 'clear') {
+              engine.setScene(null);
+            } else {
+              engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32000 } });
+            }
+            during = {
+              intent: engine.highlightedEdgeId,
+              frame: engine.getStats().edgeHighlight,
+              hidden: canvas.style.visibility,
+              trees: host.querySelectorAll('[role=tree]').length,
+            };
+            return value;
+          },
+        }),
+      });
+      const after = step(45);
+      if (stage === 'clear' && after.state === 'ready') {
+        engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32000 } });
+      }
+      for (let i = 0; i < 10 && !engine.pyramid; i++) {
+        await ticks(1);
+        step(200);
+      }
+      const next = engine.getStats();
+      const replaced = engine.pyramid !== null && engine.pyramid !== map;
+      engine.dispose();
+      return {
+        blend: before.detailTransition?.weightB,
+        during,
+        state: next.state,
+        edge: next.edgeHighlight,
+        replaced,
+        remaining: trace.createdBuffers - trace.deletedBuffers,
+      };
+    }, stage);
+    expect(result).toEqual({
+      blend: 0.25,
+      during: { intent: null, frame: null, hidden: 'hidden', trees: 0 },
+      state: 'ready',
+      edge: null,
+      replaced: true,
+      remaining: 0,
+    });
+    await rows.dispose();
+  });
+}
+
 for (const scenario of ['idle', 'blend', 'loss', 'abort'] as const) {
   test('revokes the visible route synchronously during ' + scenario, async ({ page }) => {
     await openTrace(page, { controlled: true });

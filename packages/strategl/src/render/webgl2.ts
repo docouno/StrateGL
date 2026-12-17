@@ -248,16 +248,16 @@ function createBackend(
   // During restoration only the CPU descriptors are live. A host may
   // revoke or replace them synchronously inside an upload. Reconcile
   // just the differences before publishing this renderer generation.
-  function syncRetained(generation: WebGLRenderer): void {
-    let uploadedAtlas: AtlasData | null = null;
+  function syncRetained(generation: WebGLRenderer): boolean {
+    let uploadedAtlas: AtlasData | null | undefined = null;
     const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
-    const uploadedChunks = new Map<ResourceId, RegisteredChunk>();
-    const uploadedOverlays = new Map<ResourceId, RenderOverlay>();
+    const uploadedChunks = new Map<ResourceId, RegisteredChunk | null>();
+    const uploadedOverlays = new Map<ResourceId, RenderOverlay | null>();
     const current = () =>
-      state === 'pending' && renderer === generation && !context.isContextLost();
+      !context.isContextLost() && state === 'pending' && renderer === generation;
     sync: while (current()) {
       const revision = retainedRevision;
-      const stillSyncing = () => retainedRevision === revision && current();
+      const stillSyncing = () => current() && retainedRevision === revision;
       for (const id of uploadedOverlays.keys()) {
         if (!overlays.has(id)) {
           generation.setOverlay(id, null);
@@ -284,7 +284,7 @@ function createBackend(
         const target: AtlasData | null = atlas;
         generation.setAtlas(target, stillSyncing);
         if (!stillSyncing()) {
-          uploadedAtlas = null;
+          uploadedAtlas = undefined;
           continue;
         }
         uploadedAtlas = target;
@@ -295,9 +295,7 @@ function createBackend(
         }
         generation.setTemplate(id, template, stillSyncing);
         if (!stillSyncing()) {
-          if (uploadedTemplates.has(id)) {
-            uploadedTemplates.set(id, null);
-          }
+          uploadedTemplates.set(id, null);
           continue sync;
         }
         uploadedTemplates.set(id, template);
@@ -308,7 +306,7 @@ function createBackend(
         }
         uploadChunk(generation, id, chunk, stillSyncing);
         if (!stillSyncing()) {
-          uploadedChunks.delete(id);
+          uploadedChunks.set(id, null);
           continue sync;
         }
         uploadedChunks.set(id, chunk);
@@ -319,15 +317,26 @@ function createBackend(
         }
         generation.setOverlay(id, overlay, stillSyncing);
         if (!stillSyncing()) {
-          uploadedOverlays.delete(id);
+          // Interruption can happen on unbind, after the mesh was installed.
+          // Keep the slot in the removal pass even if the CPU entry is gone.
+          uploadedOverlays.set(id, null);
           continue sync;
         }
         uploadedOverlays.set(id, overlay);
       }
+      if (!stillSyncing()) {
+        continue;
+      }
+      generation.resources.check('Upload retained scene chunks');
       if (stillSyncing()) {
-        return;
+        const name = rendererName(context);
+        if (stillSyncing()) {
+          gpuRenderer = name;
+          return true;
+        }
       }
     }
+    return false;
   }
 
   function start(): void {
@@ -394,27 +403,18 @@ function createBackend(
           maxHeight = Math.min(viewport[1]!, texture, depth);
           options.beforeSceneUpload?.();
         }
-        syncRetained(generation);
-        if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+        if (!syncRetained(generation)) {
           return;
         }
-        generation.resources.check('Upload retained scene chunks');
       } catch (cause) {
         fail(cause);
         return;
       }
-      const name =
-        state === 'pending' && renderer === generation && !context.isContextLost()
-          ? rendererName(context)
-          : null;
-      if (state === 'pending' && renderer === generation && !context.isContextLost()) {
-        gpuRenderer = name;
-        try {
-          transition('ready');
-        } finally {
-          if (renderer === generation && !context.isContextLost()) {
-            options.invalidate?.();
-          }
+      try {
+        transition('ready');
+      } finally {
+        if (renderer === generation && !context.isContextLost()) {
+          options.invalidate?.();
         }
       }
     }
@@ -449,6 +449,7 @@ function createBackend(
     if (state === 'ready' && renderer && !context.isContextLost()) {
       try {
         const active = renderer;
+        active.interruptDraw();
         apply(active);
         if (renderer !== active || state !== 'ready' || context.isContextLost()) {
           return;
@@ -848,7 +849,7 @@ function createBackend(
     }
     try {
       const submitted = active.draw(frame, chunks, transition, blend, labels);
-      if (renderer !== active || context.isContextLost()) {
+      if (submitted === undefined || renderer !== active || context.isContextLost()) {
         return false;
       }
       submittedInstances = submitted;

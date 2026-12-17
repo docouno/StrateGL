@@ -140,3 +140,118 @@ for (const stage of ['atlas', 'template', 'chunk', 'overlay', 'loss', 'replace']
     }
   });
 }
+
+for (const stage of [
+  'shrink',
+  'replay shrink',
+  'bindVertexArray',
+  'getError',
+  'getExtension',
+] as const) {
+  test('honors an overlay removal during ' + stage, async ({ page }) => {
+    await mountRenderer(page);
+    const proof = await page.evaluate(async (stage) => {
+      const lab = window.renderLab;
+      const { backend, gl, canvas, trace } = lab;
+      await lab.ready;
+      function line(y: number) {
+        return lab.line([[-2, y, 0, 2, y, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 3);
+      }
+      const shrink = stage === 'shrink' || stage === 'replay shrink';
+      const target = shrink ? 'a' : 'b';
+      backend.setChunk('a', lab.chunk());
+      backend.setChunk('b', lab.chunk());
+      const batch = line(0).polylines[0]!;
+      backend.setOverlay('a', { revision: 1, dynamic: true, polylines: [batch, batch] });
+      backend.setOverlay('b', line(2));
+      const last = trace.writes.at(-1)!.bytes;
+      const smaller = { ...line(1), revision: 2, dynamic: true };
+      let removed: string | undefined;
+      function removeDuring(
+        method: 'deleteBuffer' | 'bindVertexArray' | 'getError' | 'getExtension',
+      ) {
+        const original = gl[method].bind(gl);
+        Object.defineProperty(gl, method, {
+          configurable: true,
+          value: new Proxy(original, {
+            apply(fn, receiver, args) {
+              const result: unknown = Reflect.apply(fn, receiver, args);
+              if (method !== 'bindVertexArray' || args[0] === null) {
+                Object.defineProperty(gl, method, { value: original });
+                removed = backend.state;
+                backend.setOverlay(target, null);
+              }
+              return result;
+            },
+          }),
+        });
+      }
+      if (stage === 'shrink') {
+        removeDuring('deleteBuffer');
+        backend.setOverlay('a', smaller);
+      } else {
+        const event = (name: string) =>
+          new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const lost = event('webglcontextlost');
+        ext.loseContext();
+        await lost;
+        await new Promise(requestAnimationFrame);
+        lab.reset();
+        lab.afterUpload = ({ path, bytes }) => {
+          if (path === 'bufferData' && bytes === last) {
+            delete lab.afterUpload;
+            if (stage === 'replay shrink') {
+              backend.setOverlay('a', smaller);
+              lab.afterUpload = (write) => {
+                if (write.path === 'bufferSubData') {
+                  delete lab.afterUpload;
+                  removeDuring('deleteBuffer');
+                }
+              };
+            } else {
+              removeDuring(stage);
+            }
+          }
+        };
+        const restored = event('webglcontextrestored');
+        ext.restoreContext();
+        await restored;
+        while (backend.state === 'pending') {
+          await new Promise(requestAnimationFrame);
+        }
+      }
+      function sample() {
+        if (!backend.draw(lab.frame(lab.camera('plan', 16), [target]))) {
+          throw Error('Draw failed');
+        }
+        return [64, 80, 96].map((y) => lab.pixel(64, y)[0]);
+      }
+      const first = sample();
+      backend.setOverlay(target, null);
+      const second = sample();
+      backend.setChunk(target, null);
+      backend.setChunk(target, lab.chunk());
+      const reused = sample();
+      const state = backend.state;
+      backend.dispose();
+      return {
+        removed,
+        first,
+        second,
+        reused,
+        state,
+        created: trace.created.sort(),
+        deleted: trace.deleted.sort(),
+      };
+    }, stage);
+    expect(proof).toMatchObject({
+      removed: stage === 'shrink' ? 'ready' : 'pending',
+      first: [0, 0, 0],
+      second: [0, 0, 0],
+      reused: [0, 0, 0],
+      state: 'ready',
+    });
+    expect(proof.deleted).toEqual(proof.created);
+  });
+}

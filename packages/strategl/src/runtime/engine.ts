@@ -1325,10 +1325,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           const previous = residentEdge;
           residentEdge = undefined;
           previous?.release(renderer);
+          // A pack change replaces the local binding but preserves the
+          // requested path. Map pages belong to this particular detail cut.
           const isCurrent = () =>
-            stillCurrent() &&
             !backendFailed() &&
-            (trace ? trace.edge === selected && frameViewIntact() : requested === edge);
+            (trace
+              ? stillCurrent() && trace.edge === selected && frameViewIntact()
+              : requested === edge);
           if (edge && isCurrent()) {
             residentEdge = edge;
             edge.install(renderer, isCurrent);

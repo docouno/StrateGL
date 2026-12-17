@@ -300,6 +300,7 @@ export class WebGLRenderer {
     accent: [1, 1, 1, 1],
   };
   private monochrome = false;
+  private drawInterrupted = false;
   // Keep the full viewport's origin and extent for SDF units when the GPU
   // viewport is cropped to the visible framebuffer.
   private readonly viewTarget = {
@@ -1048,6 +1049,10 @@ export class WebGLRenderer {
       if (!overlay) {
         return;
       }
+      if (old && !reusable && isCurrent && !isCurrent()) {
+        return;
+      }
+      let discarded: LineMesh[] | undefined;
       let entry = !overlay.dynamic ? this.staticOverlays.get(overlay) : undefined;
       if (!entry) {
         const lines: LineMesh[] = [];
@@ -1061,14 +1066,14 @@ export class WebGLRenderer {
             return;
           }
         }
-        if (reusable) {
-          this.removeMeshes(reusable.slice(lines.length));
+        if (reusable && reusable.length > lines.length) {
+          discarded = reusable.slice(lines.length);
         }
         // An intervening upload can have installed the same immutable
         // descriptor on a different chunk, or even in this very slot.
         const shared = !overlay.dynamic ? this.staticOverlays.get(overlay) : undefined;
         if (shared) {
-          this.removeMeshes(lines);
+          discarded = lines;
           entry = shared;
         } else {
           entry = { source: overlay, lines, owners: 0 };
@@ -1077,13 +1082,18 @@ export class WebGLRenderer {
           }
         }
       }
+      // Commit the owner before deletion callbacks can clear or replace
+      // this slot. A nested update must see and retire the new entry.
       const current = this.overlays.get(id);
       if (current !== entry) {
+        entry.owners++;
+        this.overlays.set(id, entry);
         if (current) {
           this.releaseOverlay(current);
         }
-        entry.owners++;
-        this.overlays.set(id, entry);
+      }
+      if (discarded) {
+        this.removeMeshes(discarded);
       }
     } finally {
       this.gl.bindVertexArray(null);
@@ -1244,7 +1254,7 @@ export class WebGLRenderer {
     const u = ground.locations;
     let submitted = 0;
     let active = false;
-    for (let i = 0; i < ids.length; i++) {
+    for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
       const meshes = this.chunks.get(id)!.ground;
       if (meshes.length === 0) {
@@ -1252,7 +1262,7 @@ export class WebGLRenderer {
       }
       const { source } = chunks.get(id)!;
       let originSent = false;
-      for (let j = 0; j < meshes.length; j++) {
+      for (let j = 0; j < meshes.length && !this.drawInterrupted; j++) {
         const mesh = meshes[j]!;
         if (mesh.count === 0) {
           continue;
@@ -1298,7 +1308,7 @@ export class WebGLRenderer {
     let submitted = 0;
     const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
     let active = false;
-    for (let i = 0; i < ids.length; i++) {
+    for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
       const meshes = (overlay ? this.overlays.get(id)?.lines : this.chunks.get(id)?.lines) ?? EMPTY;
       if (meshes.length === 0) {
@@ -1306,7 +1316,7 @@ export class WebGLRenderer {
       }
       const { source } = chunks.get(id)!;
       let originSent = false;
-      for (let j = 0; j < meshes.length; j++) {
+      for (let j = 0; j < meshes.length && !this.drawInterrupted; j++) {
         const mesh = meshes[j]!;
         const c = lineColor(mesh, this.linearPalette);
         if (!c) {
@@ -1360,6 +1370,9 @@ export class WebGLRenderer {
     ids = view.chunks,
     next: readonly ResourceId[] = EMPTY,
   ): void {
+    if (this.drawInterrupted) {
+      return;
+    }
     this.setPalette(view.palette);
     const nativeIso = view.camera.mode === 'isometric' && !this.assemblyDepth;
     const range = this.depthRange;
@@ -1398,7 +1411,8 @@ export class WebGLRenderer {
     iso: boolean,
   ): number {
     const { far, near, originU, originV } = this.depthRange;
-    if (!this.atlas || !this.albedo || !this.masks || far === Infinity) {
+    const { atlas } = this;
+    if (this.drawInterrupted || !atlas || !this.albedo || !this.masks || far === Infinity) {
       return 0;
     }
     const { gl } = this;
@@ -1442,9 +1456,8 @@ export class WebGLRenderer {
     let lastMaterial: ResourceId | null = null;
     let lastPerInstance: boolean | undefined;
     let submitted = 0;
-    for (let i = 0; i < ids.length; i++) {
+    for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
-      dither?.mask(id, u.u_mask);
       const meshes = this.chunks.get(id)!.volumes;
       if (meshes.length === 0) {
         continue;
@@ -1453,6 +1466,7 @@ export class WebGLRenderer {
       if (!bounds) {
         continue;
       }
+      dither?.mask(id, u.u_mask);
       this.origin(u, source.originU - centerU, source.originV - centerV);
       const offset = nativeIso
         ? ISO_HEIGHT * (source.originU - originU + (source.originV - originV))
@@ -1460,7 +1474,7 @@ export class WebGLRenderer {
       const shift = offset - center;
       const shiftHi = Math.fround(shift);
       gl.uniform2f(u.u_depthShift, shiftHi, shift - shiftHi);
-      for (let j = 0; j < meshes.length; j++) {
+      for (let j = 0; j < meshes.length && !this.drawInterrupted; j++) {
         const mesh = meshes[j]!;
         if (mesh.count === 0) {
           continue;
@@ -1471,7 +1485,7 @@ export class WebGLRenderer {
           lastPerInstance = perInstance;
         }
         if (typeof mesh.material === 'string' && mesh.material !== lastMaterial) {
-          const region = this.atlas.uvRegions.get(mesh.material)!;
+          const region = atlas.uvRegions.get(mesh.material)!;
           gl.uniform4f(u.u_region, region[0], region[1], region[2], region[3]);
           lastMaterial = mesh.material;
         }
@@ -1631,6 +1645,9 @@ export class WebGLRenderer {
     ids = view.chunks,
     labels?: LabelBatches,
   ): number {
+    if (this.drawInterrupted) {
+      return 0;
+    }
     const { gl } = this;
     const { background } = view;
     const { centerU, centerV, widthCss: w, heightCss: h, mode, zoom } = view.camera;
@@ -1650,12 +1667,17 @@ export class WebGLRenderer {
     // All ground comes before any corridor, including across chunk boundaries.
     let submitted = this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
-    if (labels?.groundCount) {
+    if (labels?.groundCount && !this.drawInterrupted) {
       submitted += this.labelPass(labels, 'ground', w, h);
     }
     submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
     return submitted;
+  }
+
+  /** A nested scene update can unlink the meshes of either side of a blend. */
+  interruptDraw(): void {
+    this.drawInterrupted = true;
   }
 
   private blendViews(colorB: WebGLTexture, weightB: number): void {
@@ -1682,7 +1704,8 @@ export class WebGLRenderer {
     transition?: LodTransition,
     blend?: DetailBlend,
     labels?: LabelBatches,
-  ): number {
+  ): number | undefined {
+    this.drawInterrupted = false;
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;
@@ -1705,11 +1728,17 @@ export class WebGLRenderer {
     this.prepareView(frame, chunks, ids, next);
     gl.disable(gl.SCISSOR_TEST);
     const rowsA = this.drawView(frame, chunks, ids, blend ? undefined : labels);
+    if (this.drawInterrupted) {
+      return;
+    }
     let rowsB = 0;
     let activeOverlay = 0;
     if (blend) {
       const colorB = this.secondTarget();
       rowsB = this.drawView(frame, chunks, next);
+      if (this.drawInterrupted) {
+        return;
+      }
       this.blendViews(colorB, blend.weightB);
       const { centerU, centerV, zoom, mode } = frame.camera;
       const iso = mode === 'isometric';
@@ -1734,7 +1763,7 @@ export class WebGLRenderer {
       gl.disable(gl.SCISSOR_TEST);
     }
 
-    if (labels?.screenCount) {
+    if (labels?.screenCount && !this.drawInterrupted) {
       activeOverlay += this.labelPass(labels, 'screen', widthCss, heightCss);
     }
     if (blend) {
@@ -1746,6 +1775,9 @@ export class WebGLRenderer {
       gl.enable(gl.SCISSOR_TEST);
     }
     for (let i = 0; i < views.length; i++) {
+      if (this.drawInterrupted) {
+        break;
+      }
       const view = views[i]!;
       const { rectCss: rect, clipCss: clip, camera } = view;
       if (!rect.width || !rect.height || !camera.widthCss || !camera.heightCss) {
@@ -1799,6 +1831,9 @@ export class WebGLRenderer {
       gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, widthPx, heightPx);
     }
+    if (this.drawInterrupted) {
+      return;
+    }
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.disable(gl.BLEND);
@@ -1813,10 +1848,11 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
-    return rowsA + rowsB + activeOverlay;
+    return this.drawInterrupted ? undefined : rowsA + rowsB + activeOverlay;
   }
 
   dispose(): void {
+    this.interruptDraw();
     this.attributeScratch = null;
     this.resources.dispose();
   }
