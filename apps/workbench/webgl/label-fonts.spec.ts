@@ -362,7 +362,7 @@ for (const state of ['visible', 'hidden', 'revoked'] as const) {
     const names = { n14: 'محطة Central ABC 12', n13: '👩‍🚀' };
     await openTrace(page, { initial: namedMap(names), labelsVisible: false });
     const finish = await holdFont(page, 'MapFace');
-    const before = await page.evaluate(() => {
+    const before = await page.evaluate((rowSize) => {
       const { canvas, engine, trace, resetTrace, step } = window.runtimeLab;
       canvas.parentElement!.style.fontFamily = 'MapFace, Inter, "Segoe UI", system-ui, sans-serif';
       function space(distance: number) {
@@ -374,12 +374,12 @@ for (const state of ['visible', 'hidden', 'revoked'] as const) {
       resetTrace();
       step();
       const together = trace.labelDraws[0]!.rows;
-      const distance = (together[stride + 2]! + together[4 * stride + 2]!) / 2 + 8;
+      const distance = (together[rowSize + 2]! + together[4 * rowSize + 2]!) / 2 + 8;
       space(distance);
       resetTrace();
       step();
       return { distance, rows: trace.labelDraws[0]!.rows };
-    });
+    }, stride);
     expect(before.rows).toHaveLength(6 * stride);
     expect(before.rows[0]! + 4).toBeCloseTo(320 + before.distance / 2, 3);
     const id = await page.evaluate((state) => {
