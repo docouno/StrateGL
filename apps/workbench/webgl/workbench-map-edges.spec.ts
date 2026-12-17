@@ -148,6 +148,57 @@ for (const tab of ['Controls', 'Assets'] as const) {
   });
 }
 
+test('exposes local edge actions only while their snapshot is installed', async ({ page }) => {
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  const local = page.getByRole('group', { name: 'Highlight edge' });
+  await local.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(local.getByRole('status')).toContainText('shown');
+  const samples = await page.evaluateHandle(() => {
+    const read = window.fetch.bind(window);
+    const observed: string[] = [];
+    function inspect(phase: string) {
+      const active = [...document.querySelectorAll('.controls legend')].some(
+        (node) => node.textContent === 'Highlight edge',
+      );
+      observed.push(active ? phase + ' with local actions' : phase);
+    }
+    window.fetch = (url, init) => {
+      if (typeof url === 'string') {
+        if (url.endsWith('/0.bin')) {
+          inspect('opening');
+        } else if (url.endsWith('/held.json')) {
+          return new Promise<Response>((_, reject) => {
+            init!.signal!.addEventListener('abort', () => {
+              inspect('leaving');
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+      }
+      return read(url, init);
+    };
+    history.pushState(null, '', '?scene=precomputed&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    inspect('navigated');
+    return observed;
+  });
+  const field = page.getByLabel('Edge ID');
+  await field.fill('held');
+  await field.press('Enter');
+  await expect(page.getByText('Loading edges…')).toBeVisible();
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  expect(await samples.jsonValue()).toEqual(['opening', 'navigated', 'leaving']);
+  await samples.dispose();
+  await local.getByRole('button', { name: 'B', exact: true }).click();
+  await expect(local.getByRole('status')).toContainText('B ·');
+  const removed = await local.evaluate((panel) => {
+    history.pushState(null, '', '?scene=prisms-100&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    return !panel.isConnected;
+  });
+  expect(removed).toBe(true);
+});
+
 for (const action of ['reopen', 'history', 'failure'] as const) {
   test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
     await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');

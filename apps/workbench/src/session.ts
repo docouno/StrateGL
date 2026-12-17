@@ -1,4 +1,10 @@
-import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
+import {
+  mount,
+  type GraphState,
+  type PyramidState,
+  type RenderBackendState,
+  type SceneSnapshot,
+} from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
@@ -12,7 +18,7 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
-export type MapState = PyramidState['state'] | null;
+export type SourceState = PyramidState['state'] | 'routed' | null;
 
 export function openSession(
   host: HTMLElement,
@@ -20,7 +26,7 @@ export function openSession(
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onGraph: (state: GraphState | null) => void,
-  onMapState?: (state: MapState) => void,
+  onSourceState?: (state: SourceState) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
@@ -28,9 +34,15 @@ export function openSession(
     grant,
     onMapAbort,
   );
-  const routeList = () =>
-    prepared?.kind === 'placed' && prepared.options.routing ? prepared.snapshot.edges : null;
-  let failedEdges: ReturnType<typeof routeList> = null;
+  // A prepared snapshot may still be waiting for the old map's requests.
+  // Only an installed snapshot can publish local routing actions.
+  let routeEdges: SceneSnapshot['edges'] | null = null;
+  function publishRoutes() {
+    if (prepared?.kind === 'placed' && prepared.options.routing) {
+      routeEdges = prepared.snapshot.edges;
+      onSourceState?.('routed');
+    }
+  }
   let graphStage: GraphState['stage'] | null = null;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
@@ -39,7 +51,7 @@ export function openSession(
   // Ordinary cancellations on a live map must leave its controls alone.
   function onMapAbort() {
     if (active && !engine.pyramid) {
-      onMapState?.(null);
+      onSourceState?.(null);
     }
   }
   const engine = mount(host, {
@@ -84,7 +96,7 @@ export function openSession(
     },
     onPyramidStateChange(map) {
       if (active) {
-        onMapState?.(map.state);
+        onSourceState?.(map.state);
         if (map.state === 'ready') {
           hud.refreshFrame();
         } else {
@@ -95,9 +107,8 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         if (state === 'failed') {
-          failedEdges = routeList();
           prepared = null;
-          onMapState?.(null);
+          onSourceState?.(null);
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           if (graphStage && graphStage !== 'failed') {
@@ -138,6 +149,7 @@ export function openSession(
   hud.attach(engine, host);
   onState(engine.getStats().state);
   if (prepared.kind === 'placed') {
+    publishRoutes();
     observeScene(initial, prepared);
   }
   resetView(initial);
@@ -151,7 +163,7 @@ export function openSession(
       return prepared?.specimenSource ?? null;
     },
     get routeEdges() {
-      return failedEdges ?? routeList();
+      return routeEdges;
     },
     get sceneFrameId() {
       return sceneFrameId;
@@ -188,9 +200,10 @@ export function openSession(
         prepared = next;
       }
       if (prepared && (replace || restoreScene)) {
+        routeEdges = null;
         graphStage = null;
         onGraph(null);
-        onMapState?.(prepared.kind === 'precomputed' ? 'loading' : null);
+        onSourceState?.(prepared.kind === 'precomputed' ? 'loading' : null);
         if (prepared.kind === 'graph') {
           engine.setGraph(prepared.graph, prepared.options);
           if (active && engine.getStats().state !== 'failed') {
@@ -215,6 +228,7 @@ export function openSession(
             hud.clearFrame();
           }
           sceneFrameId = engine.getStats().frameId;
+          publishRoutes();
           observeScene(settings, prepared);
         }
       } else if (prepared?.kind === 'placed' && prepared.labels) {

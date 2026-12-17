@@ -4,7 +4,7 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfMonitor } from './perf-monitor.js';
-import type { MapState, openSession } from './session.js';
+import type { SourceState, openSession } from './session.js';
 import { defaultSettings, type Settings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
@@ -210,7 +210,7 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
   try {
     history.replaceState(null, '', '?scene=precomputed&drawer=assets');
     let emitState: ((state: RenderBackendState) => void) | undefined;
-    let emitMapState: ((state: MapState) => void) | undefined;
+    let emitSourceState: ((state: SourceState) => void) | undefined;
     openSessionMock.mockImplementation(
       (
         _host: HTMLElement,
@@ -218,12 +218,12 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
         _hud: PerfMonitor,
         onState: (state: RenderBackendState) => void,
         _onGraph: (state: GraphState | null) => void,
-        onMapState?: (state: MapState) => void,
+        onSourceState?: (state: SourceState) => void,
       ) => {
         emitState = onState;
-        emitMapState = onMapState;
+        emitSourceState = onSourceState;
         onState('ready');
-        onMapState?.('loading');
+        onSourceState?.('loading');
         return {
           engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
           canvas: document.createElement('canvas'),
@@ -242,7 +242,7 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
     expect(
       await screen.findByText('Specimens will appear when the precomputed overview is ready.'),
     ).toBeTruthy();
-    expect(emitMapState).toBeTypeOf('function');
+    expect(emitSourceState).toBeTypeOf('function');
     expect(emitState).toBeTypeOf('function');
 
     // Switch to Controls tab inside <Workbench /> to verify real state transitions end-to-end.
@@ -255,14 +255,14 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
 
     // Map error clears loading state so Run benchmark becomes truly disabled.
     act(() => {
-      emitMapState!('error');
+      emitSourceState!('error');
     });
     expect(runBtn.disabled).toBe(true);
     expect(runBtn.getAttribute('aria-disabled')).toBeNull();
 
     // Map reset to null re-enters loading while backend is ready.
     act(() => {
-      emitMapState!(null);
+      emitSourceState!(null);
     });
     expect(runBtn.disabled).toBe(false);
     expect(runBtn.getAttribute('aria-disabled')).toBe('true');

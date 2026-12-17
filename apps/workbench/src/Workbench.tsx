@@ -7,7 +7,7 @@ import { MapActions } from './MapActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type MapState, type WorkbenchSession } from './session.js';
+import { openSession, type SourceState, type WorkbenchSession } from './session.js';
 import { parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
@@ -53,7 +53,8 @@ export function Workbench({
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [graph, setGraph] = useState<GraphState | null>(null);
-  const [mapState, setMapState] = useState<MapState>(null);
+  const [sourceState, setSourceState] = useState<SourceState>(null);
+  const mapState = sourceState === 'routed' ? null : sourceState;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -72,7 +73,7 @@ export function Workbench({
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
-    let mapReady = false;
+    let current: SourceState = null;
     // A discarded StrictMode mount should never allocate a second 10k scene or GPU context.
     queueMicrotask(() => {
       if (!active || !host.current) {
@@ -80,13 +81,14 @@ export function Workbench({
       }
       try {
         owned = openSession(host.current, latest.current, hud, setBackend, setGraph, (state) => {
-          // On terminal failure the engine may already have detached the map.
-          const leaving = mapReady && state !== 'ready';
-          mapReady = state === 'ready';
+          // Remove the previous actions before the source can observe the
+          // first root read, or an outgoing map can observe cancellation.
+          const leaving = current !== state && current !== null && current !== 'loading';
+          current = state;
           if (leaving) {
-            flushSync(() => setMapState(state));
+            flushSync(() => setSourceState(state));
           } else {
-            setMapState(state);
+            setSourceState(state);
           }
         });
         setSession(owned);
