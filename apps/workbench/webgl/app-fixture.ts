@@ -8,6 +8,7 @@ type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
 
 interface AppTrace {
   readStats?: () => EngineStats;
+  flyTo?: Engine['flyTo'];
   readTarget?: Engine['interaction']['getTarget'];
   graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
   frames: Frame[];
@@ -67,6 +68,7 @@ function observeApp(): void {
     switch (event.type) {
       case 'mount':
         trace.readStats = () => event.engine.getStats();
+        trace.flyTo = (pose, ms) => event.engine.flyTo(pose, ms);
         trace.readTarget = (id) => event.engine.interaction.getTarget(id);
         break;
       case 'graph':

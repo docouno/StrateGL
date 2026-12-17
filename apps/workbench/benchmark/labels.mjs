@@ -357,13 +357,6 @@ function check(run, baseline, replay, multilingual) {
     }
     const seen = new Set();
     for (const [phase, frames] of Object.entries(phases)) {
-      if (phase === 'hide') {
-        for (const entry of seen) {
-          if (entry.startsWith('runs/')) {
-            seen.delete(entry);
-          }
-        }
-      }
       for (const { gl } of frames) {
         for (const write of gl.writes) {
           if (write.kind === 'msdf') {
@@ -373,7 +366,7 @@ function check(run, baseline, replay, multilingual) {
             continue;
           }
           // No evictions at these sizes. A new pose may reveal a new key.
-          // Hiding the entire set revokes run data, leaving shared glyphs.
+          // Hiding text keeps both shaped runs and glyphs resident.
           const key = write.kind + '/' + write.hash;
           if (seen.has(key)) {
             throw new Error('Duplicate atlas transfer ' + key + ' in ' + phase);

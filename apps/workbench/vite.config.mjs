@@ -16,7 +16,18 @@ function precomputedMap() {
     const files = new Map();
     const graph = precomputedGraph();
     const locations = new Map();
-    const version = { source: 'workbench', view: 'prisms', data: '2', access: 'all', layout: '1' };
+    const version = { source: 'workbench', view: 'prisms', data: '3', access: 'all', layout: '1' };
+    const names = new Map([
+      ['R', { text: 'Haven', priority: 1 }],
+      ['A', { text: 'South', priority: 1 }],
+      ['A1', { text: 'Jetty', priority: 1 }],
+      ['A2', { text: 'Dock', priority: 1 }],
+      ['B', { text: 'Север', priority: 1 }],
+      ['n0', { text: 'Mast', priority: 2 }],
+      ['n12', { text: 'Spire', priority: 2 }],
+      ['n13', { text: 'Маяк', priority: 3 }],
+      ['n14', { text: 'باب A14', priority: 4 }],
+    ]);
     const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
     const cache = { maxBytes: 33_554_432, maxRecords: 1_048_576 };
     const root = buildLayoutPyramid(
@@ -24,6 +35,7 @@ function precomputedMap() {
       {
         limits,
         version,
+        labelFor: (id) => names.get(id),
         onLocation(id, terminal) {
           locations.set(id, terminal);
           files.set(

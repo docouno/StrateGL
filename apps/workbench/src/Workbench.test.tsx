@@ -226,6 +226,10 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
 
     // Switch to Controls tab inside <Workbench /> to verify real state transitions end-to-end.
     fireEvent.click(screen.getByRole('button', { name: 'Controls' }));
+    const toggle = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Labels' });
+    expect(toggle.disabled).toBe(false);
+    fireEvent.click(toggle);
+    expect(new URL(location.href).searchParams.get('labels')).toBe('0');
     const runBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Run benchmark' });
     expect(runBtn.disabled).toBe(false);
     expect(runBtn.getAttribute('aria-disabled')).toBe('true');
@@ -239,6 +243,10 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
     expect(runBtn.disabled).toBe(true);
     expect(runBtn.getAttribute('aria-disabled')).toBeNull();
 
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
     // Map reset to null re-enters loading while backend is ready.
     act(() => {
       emitSourceState!(null);

@@ -11,7 +11,7 @@ import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
 function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
-  return labels ? { ...options, labels: settings.labels ? labels[settings.names] : [] } : options;
+  return labels ? { ...options, labels: labels[settings.names] } : options;
 }
 
 function reducedMotion({ motion }: Settings) {
@@ -88,6 +88,7 @@ export function openSession(
     }),
     theme: initial.night ? 'dark' : 'light',
     monochrome: initial.mono,
+    labelsVisible: initial.labels,
     viewMode: initial.mode,
     reducedMotion: reducedMotion(initial),
     onFrame() {
@@ -228,9 +229,9 @@ export function openSession(
     const restoreScene = action === 'restore';
     const changed = applied.scene !== settings.scene;
     const replace = changed || action === 'reopen';
-    const hasLabels = prepared?.kind === 'placed' && prepared.labels;
-    const renamed = hasLabels && applied.names !== settings.names;
-    const toggled = hasLabels && applied.labels !== settings.labels;
+    const dictionary = prepared?.kind === 'placed' && prepared.labels;
+    const renamed = dictionary && applied.names !== settings.names;
+    const toggled = applied.labels !== settings.labels;
     if (replace || (restoreScene && prepared)) {
       try {
         installSource(settings, replace);
@@ -251,13 +252,12 @@ export function openSession(
         hud.state('unavailable');
         publish({ kind: 'precomputed', state: 'error' });
       }
-    } else if (prepared?.kind === 'placed' && prepared.labels) {
-      if (toggled || (settings.labels && renamed)) {
-        engine.setLabels(settings.labels ? prepared.labels[settings.names] : []);
-      }
-      if (renamed) {
-        observeScene(settings, prepared);
-      }
+    } else if (renamed && prepared?.kind === 'placed') {
+      engine.setLabels(dictionary[settings.names]);
+      observeScene(settings, prepared);
+    }
+    if (toggled || restoreScene) {
+      engine.setLabelsVisible(settings.labels);
     }
     if (applied.mode !== settings.mode || restoreScene) {
       engine.setViewMode(settings.mode);
@@ -271,6 +271,7 @@ export function openSession(
     if (
       action === 'navigate' &&
       !changed &&
+      applied.mode !== settings.mode &&
       (prepared?.kind === 'graph' || prepared?.kind === 'precomputed')
     ) {
       // A pending first frame still owns its automatic fit. After that,

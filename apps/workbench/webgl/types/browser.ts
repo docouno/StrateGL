@@ -57,6 +57,7 @@ createWebGL2Backend(document.createElement('div'));
 declare const scene: SceneSnapshot;
 const engine = mount(document.createElement('div'), {
   scene,
+  labelsVisible: false,
   containerAccents: new Map([['root', '#123456']]),
   lod: { maxInstances: 48_000 },
   routing: true,
@@ -65,6 +66,11 @@ const engine = mount(document.createElement('div'), {
 const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
 engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
 engine.setLabels(labels);
+engine.setLabelsVisible(true);
+// @ts-expect-error Visibility belongs to the engine, outside the installed scene.
+engine.setScene(scene, { labelsVisible: false });
+// @ts-expect-error A visibility change requires a boolean.
+engine.setLabelsVisible(1);
 engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels, routing: true });
 engine.setEdgeHighlight('edge');
 engine.setEdgeHighlight(null);
@@ -130,6 +136,7 @@ const host = document.createElement('div');
 const options: GraphOptions = { lod: { maxInstances: 48_000 } };
 const live = mount(host, {
   graph,
+  labelsVisible: false,
   ...options,
   workerFactory,
   interaction: { selection: [] },
@@ -204,6 +211,7 @@ mount(host, { scene: map, ...routed });
 mount(host, { graph, ...named });
 const explorer = mount(document.createElement('div'), {
   scene: map,
+  labelsVisible: true,
   lod,
   onPyramidStateChange(status) {
     const state: 'loading' | 'ready' | 'error' = status.state;
@@ -217,7 +225,13 @@ const explorer = mount(document.createElement('div'), {
   },
 });
 const navigation: PyramidNavigation | null = explorer.pyramid;
+// @ts-expect-error Graph installation does not set presentation preferences.
+live.setGraph(graph, { labelsVisible: true });
+// @ts-expect-error Pyramid installation does not set presentation preferences.
+explorer.setScene(map, { lod, labelsVisible: true });
 if (navigation) {
+  // @ts-expect-error Only the engine controls label visibility.
+  void navigation.setLabelsVisible;
   const pending: Promise<PyramidRevealResult> = navigation.reveal('node', {
     signal: new AbortController().signal,
   });

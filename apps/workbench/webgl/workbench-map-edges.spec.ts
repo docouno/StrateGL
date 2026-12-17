@@ -408,7 +408,16 @@ for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const
       await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
         'MAP UNAVAILABLE',
       );
+      const toggle = page.getByRole('checkbox', { name: 'Labels' });
+      await toggle.uncheck();
       await page.getByRole('button', { name: 'Reopen map' }).click();
+      await waitForMapDetails(page);
+      await waitIdle(page);
+      await expect(toggle).not.toBeChecked();
+      const hidden = (await frame(page)).stats.submittedInstances;
+      await toggle.check();
+      await waitIdle(page);
+      expect((await frame(page)).stats.submittedInstances).toBeGreaterThan(hidden);
     }
     if (action !== 'history') {
       await expect(field).toHaveValue('');
