@@ -248,6 +248,55 @@ test('conceals an old snapshot until the replacement publishes its first complet
   });
 });
 
+test('retires shaped runs for a repeated name in both themes on snapshot replacement', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const binding = await page.evaluateHandle(() => {
+    const { mount, layout, scene } = window.runtimeLab;
+    const snapshot = layout.packScene(scene());
+    const labels = [{ kind: 'node', id: 'test-1', text: 'باب A14', priority: 1 }] as const;
+    const engine = mount({ scene: snapshot, viewMode: 'plan', theme: 'dark', labels });
+    engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 80 }, 0);
+    return { snapshot, labels };
+  });
+  await startFrames(page);
+  const frames = await binding.evaluate(({ snapshot, labels }) => {
+    const { engine, layout, scene, resetTrace, step, trace } = window.runtimeLab;
+    const proto = CanvasRenderingContext2D.prototype;
+    const paint = Object.getOwnPropertyDescriptor(proto, 'fillText')!;
+    let paints = 0;
+    proto.fillText = function (...args) {
+      if (args[0] === labels[0].text) {
+        paints++;
+      }
+      return (paint.value as typeof proto.fillText).apply(this, args);
+    };
+    function present() {
+      paints = 0;
+      resetTrace();
+      step();
+      return { paints, rows: trace.labelDraws.map((draw) => draw.instances) };
+    }
+    engine.setTheme('light');
+    const light = present();
+    engine.setScene(snapshot, { labels, lod: { maxInstances: 32000 } });
+    const rebound = present();
+    engine.setTheme('dark');
+    const dark = present();
+    engine.setScene(layout.packScene(scene()), { labels });
+    const replaced = present();
+    engine.setTheme('light');
+    const switched = present();
+    Object.defineProperty(proto, 'fillText', paint);
+    return [light, rebound, dark, replaced, switched];
+  });
+  await binding.dispose();
+  const fresh = { paints: 1, rows: [3] };
+  const warm = { paints: 0, rows: [3] };
+  expect(frames).toEqual([fresh, warm, warm, fresh, fresh]);
+});
+
 for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as const) {
   test('stops label submission at the first texture transfer on ' + action, async ({ page }) => {
     await runtimePage(page, { manual: true });

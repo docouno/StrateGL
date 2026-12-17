@@ -2125,7 +2125,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         placer?.rebind(next.labels);
       }
-      dynamicText?.retain(next.labels?.cache.has);
+      dynamicText?.retain(replacingSnapshot ? undefined : next.labels?.cache.has);
       world = next.world;
       lodFrame = undefined;
       if (changingPack) {
