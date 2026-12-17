@@ -6,7 +6,6 @@ import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   GroundBatch,
-  InstancePatch,
   PolylineBatch,
   RenderOverlay,
   RenderFrame,
@@ -23,9 +22,9 @@ import {
   INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
-  instancePatchLength,
   type AtlasData,
   type ChunkData,
+  type InstanceRange,
   type TemplateData,
 } from './descriptors.js';
 import {
@@ -492,13 +491,20 @@ export class WebGLRenderer {
     if (this.masks) {
       resources.remove(this.masks);
     }
-    this.albedo = null;
-    this.masks = null;
+    this.albedo = this.masks = null;
+    // Intervening patches still use these UVs. A newer atlas supersedes the
+    // borrowed pixels and replaces any partial textures before the next draw.
     this.atlas = atlas;
-    if (atlas) {
-      const { width, height, albedo, masks } = atlas.source;
-      gl.activeTexture(gl.TEXTURE0);
-      const albedoTex = this.texture(gl.LINEAR);
+    if (!atlas || (isCurrent && !isCurrent())) {
+      return;
+    }
+    const { width, height, albedo, masks } = atlas.source;
+    gl.activeTexture(gl.TEXTURE0);
+    try {
+      this.albedo = this.texture(gl.LINEAR);
+      if (isCurrent && !isCurrent()) {
+        return;
+      }
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
@@ -511,22 +517,20 @@ export class WebGLRenderer {
         albedo,
       );
       if (isCurrent && !isCurrent()) {
-        resources.remove(albedoTex);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        this.atlas = null;
         return;
       }
-      const masksTex = this.texture(gl.LINEAR);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, masks);
-      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.masks = this.texture(gl.LINEAR);
       if (isCurrent && !isCurrent()) {
-        resources.remove(albedoTex);
-        resources.remove(masksTex);
-        this.atlas = null;
         return;
       }
-      this.albedo = albedoTex;
-      this.masks = masksTex;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, masks);
+    } finally {
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    if (isCurrent && !isCurrent()) {
+      return;
+    }
+    try {
       for (const chunk of this.chunks.values()) {
         for (const mesh of chunk.volumes) {
           if (typeof mesh.material !== 'string') {
@@ -539,30 +543,20 @@ export class WebGLRenderer {
                 this.packRegions(mesh.material, rows),
               );
               if (isCurrent && !isCurrent()) {
-                gl.bindBuffer(gl.ARRAY_BUFFER, null);
-                resources.remove(albedoTex);
-                resources.remove(masksTex);
-                this.albedo = this.masks = this.atlas = null;
                 return;
               }
             }
           }
         }
       }
+    } finally {
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
   }
 
-  private upload(
-    target: number,
-    data: Float32Array | Uint16Array | Uint32Array,
-    usage: number,
-  ): WebGLBuffer {
+  private createBuffer(): WebGLBuffer {
     const gl = this.gl;
-    const buffer = this.resources.keep(gl.createBuffer(), (b) => gl.deleteBuffer(b));
-    gl.bindBuffer(target, buffer);
-    gl.bufferData(target, data, usage);
-    return buffer;
+    return this.resources.keep(gl.createBuffer(), (b) => gl.deleteBuffer(b));
   }
 
   private decodeAttributes(
@@ -611,57 +605,50 @@ export class WebGLRenderer {
 
   setTemplate(id: ResourceId, data: TemplateData | null, isCurrent?: () => boolean): void {
     const { gl, resources } = this;
-    const old = this.templates.get(id);
-    if (data) {
-      gl.bindVertexArray(null);
-      const { vertices, indices } = data.source;
+    let mesh = this.templates.get(id);
+    if (!data) {
+      if (mesh) {
+        this.templates.delete(id);
+        resources.remove(mesh.vertices);
+        resources.remove(mesh.indices);
+      }
+      return;
+    }
+
+    // Queued chunks may already reference this slot. Keep stable buffer
+    // handles, but never read a released template's vertex or index arrays.
+    if (!mesh) {
+      mesh = {
+        vertices: this.createBuffer(),
+        indices: this.createBuffer(),
+        indexType: gl.UNSIGNED_SHORT,
+        count: 0,
+      };
+      this.templates.set(id, mesh);
+    }
+    gl.bindVertexArray(null);
+    try {
+      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vertices);
+      if (isCurrent && !isCurrent()) {
+        return;
+      }
+      gl.bufferData(gl.ARRAY_BUFFER, data.source.vertices, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indices);
+      if (isCurrent && !isCurrent()) {
+        return;
+      }
       // WebGL reserves the maximum value of the index type for primitive restart.
+      const { indices } = data.source;
       const elementData =
         indices.BYTES_PER_ELEMENT === 2 && indices.includes(0xffff)
           ? new Uint32Array(indices)
           : indices;
-      const indexType = elementData.BYTES_PER_ELEMENT === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
-      try {
-        if (old) {
-          gl.bindBuffer(gl.ARRAY_BUFFER, old.vertices);
-          gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-          if (isCurrent && !isCurrent()) {
-            return;
-          }
-          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, old.indices);
-          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
-          if (isCurrent && !isCurrent()) {
-            return;
-          }
-          old.indexType = indexType;
-          old.count = elementData.length;
-        } else {
-          const vertexBuffer = this.upload(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-          if (isCurrent && !isCurrent()) {
-            resources.remove(vertexBuffer);
-            return;
-          }
-          const indexBuffer = this.upload(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
-          if (isCurrent && !isCurrent()) {
-            resources.remove(vertexBuffer);
-            resources.remove(indexBuffer);
-            return;
-          }
-          this.templates.set(id, {
-            vertices: vertexBuffer,
-            indices: indexBuffer,
-            indexType,
-            count: elementData.length,
-          });
-        }
-      } finally {
-        gl.bindBuffer(gl.ARRAY_BUFFER, null);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-      }
-    } else if (old) {
-      this.templates.delete(id);
-      resources.remove(old.vertices);
-      resources.remove(old.indices);
+      mesh.indexType = elementData.BYTES_PER_ELEMENT === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
+      mesh.count = elementData.length;
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
+    } finally {
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
     }
   }
 
@@ -691,7 +678,9 @@ export class WebGLRenderer {
     const gl = this.gl;
     const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
     gl.bindVertexArray(vao);
-    const buffer = this.upload(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    const buffer = this.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
     return { vao, buffer, count };
   }
 
@@ -843,20 +832,22 @@ export class WebGLRenderer {
     }
   }
 
-  patchInstances(id: ResourceId, source: RenderChunk, updates: readonly InstancePatch[]): void {
+  patchInstances(id: ResourceId, source: RenderChunk, updates: readonly InstanceRange[]): void {
     const { gl } = this;
     const volumes = this.chunks.get(id)!.volumes;
     const rebuilt = new Set<number>();
     for (const update of updates) {
-      const { batch, offset, geometry, attributes, materials } = update;
+      const { batch, offset, count, geometry, attributes, materials } = update;
       if (rebuilt.has(batch)) {
         continue;
       }
       const mesh = volumes[batch]!;
       const before = mesh.slots;
       const data = source.volumes![batch]!;
+      // Retain the material IDs for the next atlas, even for an empty batch.
+      mesh.material = data.material;
       let first = offset;
-      const end = offset + instancePatchLength(update);
+      const end = offset + count;
       let last = end;
       if (geometry && before) {
         for (let row = offset; row < end; row++) {

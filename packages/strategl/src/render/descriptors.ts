@@ -272,9 +272,15 @@ function checkGround(batch: GroundBatch): void {
   }
 }
 
-export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[] {
+export function readPolylines(
+  batches: readonly PolylineBatch[],
+  copyBorrowed = false,
+): PolylineBatch[] {
   return batches.map(({ segments, width, widthUnit, color, dash }) => ({
-    segments,
+    segments:
+      copyBorrowed && isTypedArray(segments, 'Float64Array')
+        ? new Float64Array(segments)
+        : segments,
     width,
     widthUnit,
     color: readPaint(color),
@@ -529,7 +535,11 @@ export function validateChunk(
   return bounds;
 }
 
-export function readChunk(source: RenderChunk, geometryRevision: number): RenderChunk {
+export function readChunk(
+  source: RenderChunk,
+  geometryRevision: number,
+  copyBorrowed = false,
+): RenderChunk {
   const { originU, originV, ground, polylines, volumes } = source;
   return {
     originU,
@@ -538,9 +548,15 @@ export function readChunk(source: RenderChunk, geometryRevision: number): Render
     ...(ground === undefined
       ? {}
       : {
-          ground: ground.map(({ rectangles, color }) => ({ rectangles, color: readPaint(color) })),
+          ground: ground.map(({ rectangles, color }) => ({
+            rectangles:
+              copyBorrowed && isTypedArray(rectangles, 'Float32Array')
+                ? new Float32Array(rectangles)
+                : rectangles,
+            color: readPaint(color),
+          })),
         }),
-    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines) }),
+    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines, copyBorrowed) }),
     ...(volumes === undefined
       ? {}
       : {
@@ -557,7 +573,8 @@ export function readChunk(source: RenderChunk, geometryRevision: number): Render
             );
             return {
               template,
-              geometry: bounds === undefined ? geometry : new Float64Array(geometry),
+              geometry:
+                bounds === undefined && !copyBorrowed ? geometry : new Float64Array(geometry),
               attributes: new Float32Array(attributes),
               material: typeof material === 'string' ? material : [...material],
               ...(bounds === undefined ? {} : { bounds: { ...bounds } }),
@@ -567,7 +584,7 @@ export function readChunk(source: RenderChunk, geometryRevision: number): Render
   };
 }
 
-export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
+function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
   if (geometry !== undefined) {
     return typedArrayLength(geometry) / INSTANCE_STRIDE;
   }
@@ -577,8 +594,12 @@ export function instancePatchLength({ geometry, attributes, materials }: Instanc
   return materials?.length ?? 0;
 }
 
-export function readInstancePatches(input: readonly InstancePatch[]): InstancePatch[] {
-  const updates: InstancePatch[] = [];
+export interface InstanceRange extends InstancePatch {
+  count: number;
+}
+
+export function readInstancePatches(input: readonly InstancePatch[]): InstanceRange[] {
+  const updates: InstanceRange[] = [];
   forEachDense(input, 'instance patches', (raw) => {
     check(isPlainObject(raw), 'Invalid instance patch');
     const { batch, offset, geometry, attributes, materials } = raw as unknown as InstancePatch;
@@ -602,6 +623,7 @@ export function readInstancePatches(input: readonly InstancePatch[]): InstancePa
     updates.push({
       batch,
       offset,
+      count: 0,
       ...(geometry === undefined ? {} : { geometry }),
       ...(attributes === undefined ? {} : { attributes }),
       ...(materialRows === undefined ? {} : { materials: materialRows }),
@@ -648,8 +670,30 @@ export function validateInstancePatches(
   }
 }
 
-export function applyInstancePatches(source: RenderChunk, updates: readonly InstancePatch[]): void {
-  for (const { batch, offset, geometry, attributes, materials } of updates) {
+// A nested edit can name a material that only exists in a queued atlas.
+// Leave the current upload and any earlier queued writes on their own IDs.
+export function forkPatchedMaterials(
+  source: RenderChunk,
+  updates: readonly InstancePatch[],
+): RenderChunk {
+  let volumes: VolumeBatch[] | undefined;
+  for (const { batch, materials } of updates) {
+    if (materials) {
+      const page = source.volumes![batch]!;
+      volumes ??= source.volumes!.slice();
+      if (volumes[batch] === page) {
+        volumes[batch] = { ...page, material: [...page.material] };
+      }
+    }
+  }
+  return volumes ? { ...source, volumes } : source;
+}
+
+export function applyInstancePatches(source: RenderChunk, updates: readonly InstanceRange[]): void {
+  for (const update of updates) {
+    // GPU writes use the retained streams. The caller can detach a patch on return.
+    update.count = instancePatchLength(update);
+    const { batch, offset, geometry, attributes, materials } = update;
     const page = source.volumes![batch]!;
     if (geometry) {
       page.geometry.set(geometry, offset * INSTANCE_STRIDE);

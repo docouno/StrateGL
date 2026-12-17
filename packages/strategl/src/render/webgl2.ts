@@ -20,6 +20,7 @@ import {
   checkLines,
   checkRevision,
   chunkBounds,
+  forkPatchedMaterials,
   prepareAtlas,
   prepareTemplate,
   readChunk,
@@ -479,6 +480,11 @@ function createBackend(
     return state !== 'disposed' && state !== 'failed';
   }
 
+  // A standalone caller may release a borrowed stream before a queued upload.
+  function needsSnapshot(): boolean {
+    return !ownsContext && bindingOwner !== null && state === 'ready';
+  }
+
   // A host can replace the scene inside a GL call. Descriptors change
   // immediately, but the current upload or draw still owns the bindings.
   // Drain nested writes in order before returning to the outer caller.
@@ -495,7 +501,7 @@ function createBackend(
 
   function updateGpu(apply: GpuUpdate, chunkOperation?: string): void {
     const active = renderer;
-    if (state === 'ready' && active && !context.isContextLost() && renderer === active) {
+    if (state === 'ready' && active) {
       const operation = batchingSceneChunks ? undefined : chunkOperation;
       if (batchingSceneChunks) {
         batchedGpuOps = true;
@@ -510,6 +516,9 @@ function createBackend(
       }
       bindingOwner = active;
       try {
+        if (context.isContextLost() || renderer !== active) {
+          return;
+        }
         apply(active);
         if (operation && !context.isContextLost() && renderer === active && state === 'ready') {
           active.resources.check(operation);
@@ -711,7 +720,10 @@ function createBackend(
       for (const [chunk, value] of bounds) {
         chunk.bounds = value;
       }
-      updateGpu((active) => active.setTemplate(id, template), 'Update volume template');
+      updateGpu(
+        (active) => active.setTemplate(id, template, () => templates.get(id) === template),
+        'Update volume template',
+      );
     },
 
     setMaterialAtlas(source) {
@@ -739,7 +751,7 @@ function createBackend(
       }
       retainedRevision++;
       atlas = next;
-      updateGpu((active) => active.setAtlas(next), 'Upload material atlas');
+      updateGpu((active) => active.setAtlas(next, () => atlas === next), 'Upload material atlas');
     },
 
     setChunk(id, source, registration) {
@@ -769,7 +781,7 @@ function createBackend(
       if (chunks.get(id)?.source.geometryRevision === geometryRevision) {
         return;
       }
-      const prepared = readChunk(source, geometryRevision);
+      const prepared = readChunk(source, geometryRevision, needsSnapshot());
       const previous = chunks.get(id);
       if (!canUpdate() || previous?.source.geometryRevision === geometryRevision) {
         return;
@@ -795,13 +807,14 @@ function createBackend(
         throw new RangeError(`Unknown instance chunk: ${id}`);
       }
       validateInstancePatches(owner.source, ranges, templates, atlas);
-      applyInstancePatches(owner.source, ranges);
+      const source = bindingOwner ? forkPatchedMaterials(owner.source, ranges) : owner.source;
+      applyInstancePatches(source, ranges);
       retainedRevision++;
       // A pending upload may already have consumed the old instance data.
-      if (state === 'pending') {
-        chunks.set(id, { ...owner });
+      if (state === 'pending' || source !== owner.source) {
+        chunks.set(id, { ...owner, source });
       }
-      updateGpu((active) => active.patchInstances(id, owner.source, ranges));
+      updateGpu((active) => active.patchInstances(id, source, ranges));
     },
 
     setOverlay(id, overlay) {
@@ -818,7 +831,7 @@ function createBackend(
       const { revision, dynamic } = overlay;
       checkRevision(revision);
       check(dynamic === undefined || typeof dynamic === 'boolean', 'Invalid overlay usage');
-      const polylines = readPolylines(overlay.polylines);
+      const polylines = readPolylines(overlay.polylines, needsSnapshot());
       checkLines(polylines);
       if (!canUpdate()) {
         return;
