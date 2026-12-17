@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { createEdgeRouter, layoutGraph } from 'strategl/layout';
+import { namedMap } from './packet-names.js';
 import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
 
 function referencePaths() {
@@ -163,10 +164,10 @@ for (const mode of ['plan', 'isometric'] as const) {
   test(
     'prices one line against the active cut throughout a reversible blend in ' + mode,
     async ({ page }) => {
-      await openTrace(page, { mode });
+      await openTrace(page, { mode, initial: namedMap(), labelsVisible: false });
       const handle = await page.evaluateHandle(traceRows);
-      const { off, on } = await handle.evaluate(({ first, map }, mode) => {
-        const { engine, step, submissions } = window.runtimeLab;
+      const { off, on, labelled } = await handle.evaluate(({ first, map }, mode) => {
+        const { engine, step, submissions, trace } = window.runtimeLab;
         const { interaction } = engine;
         interaction.select('R');
         interaction.setFocus('R');
@@ -181,6 +182,7 @@ for (const mode of ['plan', 'isometric'] as const) {
           );
         }
         function sample(ms = 0) {
+          const start = trace.labelDraws.length;
           const {
             detail,
             detailTransition,
@@ -197,6 +199,9 @@ for (const mode of ['plan', 'isometric'] as const) {
             visibleInstances,
             idle,
             actual: submissions.at(-1)!.instances,
+            labels: trace.labelDraws
+              .slice(start)
+              .map((b) => b.rows.filter((_, i) => i % 11 === 10)),
             selection: interaction.selection,
             focus: interaction.focusedId,
             targets: ['n1', 'n13', 'n0', 'n12', 'B', 'A1'].map((id) => !!interaction.getTarget(id)),
@@ -228,7 +233,10 @@ for (const mode of ['plan', 'isometric'] as const) {
           frames.push(sample());
           return frames;
         }
-        return { off: run(false), on: run(true) };
+        const off = run(false);
+        const on = run(true);
+        engine.setLabelsVisible(true);
+        return { off, on, labelled: run(true) };
       }, mode);
       const pairs = on.flatMap((f) =>
         f.detailTransition ? [[f.detailTransition.weightB, f.detailTransition.active]] : [],
@@ -250,6 +258,19 @@ for (const mode of ['plan', 'isometric'] as const) {
         const { detailTransition: pair, actual } = control;
         const exact = control.detail !== 'summary';
         const cost = exact ? fullCost : portalCost;
+        const ink = exact ? [2, 1, 4] : [2, 1, 0, 0, 0, 0, 0];
+        const shown = sample.detailTransition;
+        expect(labelled[i]).toEqual({
+          ...sample,
+          labels: [ink],
+          submittedInstances: sample.submittedInstances + ink.length,
+          actual: sample.actual + ink.length,
+          detailTransition: shown && {
+            ...shown,
+            submittedA: shown.submittedA + (shown.active === 'a' ? ink.length : 0),
+            submittedB: shown.submittedB + (shown.active === 'b' ? ink.length : 0),
+          },
+        });
         expect(sample).toEqual({
           ...control,
           edgeHighlight: { status: exact ? 'shown' : 'portal', edgeId: 'e13' },

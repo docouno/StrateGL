@@ -14,6 +14,7 @@ import {
   type PyramidEdgeReply,
   type PyramidLimits,
   type PyramidLocation,
+  type PyramidOptions,
   type PyramidRef,
 } from 'strategl/layout';
 import { runtimePage } from './runtime-fixture.js';
@@ -37,6 +38,7 @@ export function fullDelivery(
   graph: LayoutGraph = summaryGraph(),
   revision = version,
   layout: LayoutOptions = {},
+  labelFor?: PyramidOptions['labelFor'],
 ) {
   const parts: { ref: PyramidRef; bytes: number[] }[] = [];
   const locations: PyramidLocation[] = [];
@@ -46,6 +48,7 @@ export function fullDelivery(
       limits,
       version: revision,
       layout,
+      ...(labelFor && { labelFor }),
       onLocation(id, terminal) {
         locations.push({ id, terminal, version: revision });
       },
@@ -107,6 +110,7 @@ declare global {
 
 interface Settings {
   accent?: boolean;
+  labelsVisible?: boolean;
   motion?: boolean;
   controlled?: boolean;
   maxInstances?: number;
@@ -122,6 +126,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
     ({
       mode = 'plan',
       maxInstances = 32_000,
+      labelsVisible = true,
       accent,
       motion,
       controlled,
@@ -239,6 +244,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
         }),
         scene,
         viewMode: mode,
+        labelsVisible,
         reducedMotion: !motion,
         lod: { maxInstances },
         onStateChange(state) {
