@@ -128,97 +128,99 @@ for (const kind of ['edge', 'adjacent'] as const) {
   );
 }
 
-for (const action of ['dispose', 'reopen', 'snapshot'] as const) {
-  test('withdraws the route before a tree blur can ' + action, async ({ page }) => {
-    await openTrace(page);
-    const rows = await page.evaluateHandle(traceRows);
-    const proof = await rows.evaluate(
-      async ({ first, map }, { action, input }) => {
-        const { engine, host, canvas, step, layout, scene, api, ticks, gl } = window.runtimeLab;
-        const lab = window.pyramidLab;
-        const old = engine.interaction;
-        old.select('n1');
-        old.setFocus('n1');
-        map.setEdgeHighlight(first);
-        step();
-        const tree = host.querySelector<HTMLElement>('[role=tree]')!;
-        tree.tabIndex = -1;
-        tree.focus();
-        lab.onEdges = () => new Promise(() => {});
-        const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
-        const { signal } = lab.edgeReads.at(-1)!;
-        delete lab.onEdges;
-        const events: unknown[] = [];
-        const remove = gl.deleteBuffer.bind(gl);
-        gl.deleteBuffer = (buffer) => {
-          gl.deleteBuffer = remove;
-          events.push({
-            map: engine.pyramid,
-            focus: old.focusedId,
-            visible: canvas.checkVisibility({ visibilityProperty: true }),
-            labels: host.querySelectorAll('[role=treeitem][aria-label]').length,
-          });
-          remove(buffer);
-        };
-        let replacement: typeof old | undefined;
-        tree.addEventListener('blur', () => {
+for (const trigger of ['blur', 'deleteBuffer'] as const) {
+  for (const action of ['dispose', 'reopen', 'snapshot'] as const) {
+    test('withdraws the route before ' + trigger + ' can ' + action, async ({ page }) => {
+      await openTrace(page);
+      const rows = await page.evaluateHandle(traceRows);
+      const proof = await rows.evaluate(
+        async ({ first, map }, { action, input, trigger }) => {
+          const { engine, host, canvas, step, layout, scene, api, ticks, gl, trace } =
+            window.runtimeLab;
+          const lab = window.pyramidLab;
+          const old = engine.interaction;
+          old.select('n1');
+          old.setFocus('n1');
           map.setEdgeHighlight(first);
-          events.push({
-            map: engine.pyramid,
-            requested: engine.highlightedEdgeId,
-            drawn: engine.getStats().edgeHighlight,
-            visible: canvas.checkVisibility({ visibilityProperty: true }),
-            selected: old.selection,
-            focus: old.focusedId,
-            target: old.getTarget('n1'),
-          });
-          if (action === 'dispose') {
-            engine.dispose();
-            return;
+          step();
+          lab.onEdges = () => new Promise(() => {});
+          const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+          const { signal } = lab.edgeReads.at(-1)!;
+          delete lab.onEdges;
+          let observed: unknown;
+          let replacement: typeof old | undefined;
+          function reenter() {
+            map.setEdgeHighlight(first);
+            observed = {
+              map: engine.pyramid,
+              requested: engine.highlightedEdgeId,
+              drawn: engine.getStats().edgeHighlight,
+              visible: canvas.checkVisibility({ visibilityProperty: true }),
+              selected: old.selection,
+              focus: old.focusedId,
+              target: old.getTarget('n1'),
+              labels: host.querySelectorAll('[role=treeitem][aria-label]').length,
+            };
+            if (action === 'dispose') {
+              engine.dispose();
+              return;
+            }
+            if (action === 'reopen') {
+              engine.setScene(lab.scene, { lod: { maxInstances: 32000 }, worldPack: api.Prisms });
+            } else {
+              engine.setScene(layout.packScene(scene()));
+            }
+            replacement = engine.interaction;
+          }
+          if (trigger === 'blur') {
+            const tree = host.querySelector<HTMLElement>('[role=tree]')!;
+            tree.tabIndex = -1;
+            tree.focus();
+            tree.addEventListener('blur', reenter, { once: true });
+          } else {
+            const remove = gl.deleteBuffer.bind(gl);
+            gl.deleteBuffer = (buffer) => {
+              gl.deleteBuffer = remove;
+              remove(buffer);
+              reenter();
+            };
           }
           if (action === 'reopen') {
-            engine.setScene(lab.scene, { lod: { maxInstances: 32000 }, worldPack: api.Prisms });
+            engine.setGraph(
+              { input, version: lab.scene.source.root.version },
+              { lod: { maxInstances: 32000 } },
+            );
           } else {
-            engine.setScene(layout.packScene(scene()));
+            engine.setScene(null);
           }
-          replacement = engine.interaction;
-        });
-        if (action === 'reopen') {
-          engine.setGraph(
-            { input, version: lab.scene.source.root.version },
-            { lod: { maxInstances: 32000 } },
-          );
-        } else {
-          engine.setScene(null);
-        }
-        const cancelled = (await pending).status;
-        map.setEdgeHighlight(first);
-        const target = action === 'reopen' ? 'n1' : 'test-0';
-        if (action !== 'dispose') {
-          step();
-          for (let i = 0; i < 60 && !engine.interaction.getTarget(target); i++) {
-            await ticks(1);
+          const cancelled = (await pending).status;
+          map.setEdgeHighlight(first);
+          const target = action === 'reopen' ? 'n1' : 'test-0';
+          if (action !== 'dispose') {
             step();
+            for (let i = 0; i < 60 && !engine.interaction.getTarget(target); i++) {
+              await ticks(1);
+              step();
+            }
           }
-        }
-        return {
-          events,
-          cancelled,
-          aborted: signal.aborted,
-          state: engine.getStats().state,
-          highlighted: engine.highlightedEdgeId,
-          live: replacement === engine.interaction && !!replacement?.getTarget(target),
-          visible: canvas.checkVisibility({ visibilityProperty: true }),
-          trees: host.querySelectorAll('[role=tree]').length,
-        };
-      },
-      { action, input: traceGraph() },
-    );
-    const running = action !== 'dispose';
-    expect(proof).toEqual({
-      events: [
-        { map: null, focus: null, visible: false, labels: 0 },
-        {
+          const result = {
+            observed,
+            cancelled,
+            aborted: signal.aborted,
+            state: engine.getStats().state,
+            highlighted: engine.highlightedEdgeId,
+            live: replacement === engine.interaction && !!replacement?.getTarget(target),
+            visible: canvas.checkVisibility({ visibilityProperty: true }),
+            trees: host.querySelectorAll('[role=tree]').length,
+          };
+          engine.dispose();
+          return { ...result, remaining: trace.createdBuffers - trace.deletedBuffers };
+        },
+        { action, trigger, input: traceGraph() },
+      );
+      const running = action !== 'dispose';
+      expect(proof).toEqual({
+        observed: {
           map: null,
           requested: null,
           drawn: null,
@@ -226,18 +228,20 @@ for (const action of ['dispose', 'reopen', 'snapshot'] as const) {
           selected: [],
           focus: null,
           target: null,
+          labels: 0,
         },
-      ],
-      cancelled: 'cancelled',
-      aborted: true,
-      state: running ? 'ready' : 'disposed',
-      highlighted: null,
-      live: running,
-      visible: running,
-      trees: running ? 1 : 0,
+        remaining: 0,
+        cancelled: 'cancelled',
+        aborted: true,
+        state: running ? 'ready' : 'disposed',
+        highlighted: null,
+        live: running,
+        visible: running,
+        trees: running ? 1 : 0,
+      });
+      await rows.dispose();
     });
-    await rows.dispose();
-  });
+  }
 }
 
 for (const scenario of ['idle', 'blend', 'loss', 'abort'] as const) {

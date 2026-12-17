@@ -1794,7 +1794,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearPreviews: boolean,
   ): void {
     try {
-      renderer?.batchSceneChunks(() => {
+      renderer?.releaseSceneChunks(() => {
         graphHost.dropPending();
         outgoing.disposeHighlights();
         if (clearPreviews) {

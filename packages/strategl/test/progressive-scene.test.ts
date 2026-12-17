@@ -59,7 +59,7 @@ vi.mock('../src/runtime/input.js', () => ({
   }),
 }));
 vi.mock('../src/interaction/accessibility.js', () => ({
-  attachRuntimeAccessibility: () => ({ dispose() {} }),
+  attachRuntimeAccessibility: () => ({ detach: () => undefined, dispose() {} }),
 }));
 
 const world = assemblies.compileWorldPack(Prisms);
@@ -458,6 +458,7 @@ function graphSurface() {
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
+    releaseSceneChunks: batch,
     visitPages() {
       throw new Error('Progressive graphs have no ground labels');
     },

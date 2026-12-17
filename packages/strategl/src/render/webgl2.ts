@@ -59,6 +59,7 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  releaseSceneChunks(update: () => void): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
@@ -102,12 +103,14 @@ export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
 ): OwnedWebGL2Backend {
-  const { backend, batchSceneChunks, installSceneChunk, visitPages } = createBackend(
-    canvas,
-    options,
-    true,
-  );
-  return Object.assign(backend, { batchSceneChunks, installSceneChunk, visitPages });
+  const { backend, batchSceneChunks, releaseSceneChunks, installSceneChunk, visitPages } =
+    createBackend(canvas, options, true);
+  return Object.assign(backend, {
+    batchSceneChunks,
+    releaseSceneChunks,
+    installSceneChunk,
+    visitPages,
+  });
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -524,6 +527,15 @@ function createBackend(
     }
   }
 
+  function releaseSceneChunks(update: () => void): void {
+    const active = renderer;
+    if (active && state === 'ready') {
+      batchSceneChunks(() => active.resources.deferRemovals(update));
+    } else {
+      update();
+    }
+  }
+
   function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
     retainedRevision++;
     chunks.set(id, chunk);
@@ -565,7 +577,10 @@ function createBackend(
     }
   };
 
-  type Backend = Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk' | 'visitPages'>;
+  type Backend = Omit<
+    OwnedWebGL2Backend,
+    'batchSceneChunks' | 'releaseSceneChunks' | 'installSceneChunk' | 'visitPages'
+  >;
   const backend: Backend = {
     get contextLost() {
       return context.isContextLost();
@@ -857,5 +872,12 @@ function createBackend(
       ...(clipCss ? { clipCss: readRect(clipCss) } : {}),
     });
   }
-  return { backend, batchSceneChunks, installSceneChunk, visitPages, drawTransition };
+  return {
+    backend,
+    batchSceneChunks,
+    releaseSceneChunks,
+    installSceneChunk,
+    visitPages,
+    drawTransition,
+  };
 }
