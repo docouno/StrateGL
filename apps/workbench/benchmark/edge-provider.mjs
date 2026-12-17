@@ -16,10 +16,11 @@ const ranges = JSON.parse(readFileSync(directory + '/ranges.json', 'utf8'));
 const parts = openSync(directory + '/parts.bin', 'r');
 const rows = openSync(directory + '/rows.bin', 'r');
 const index = {};
-for (const name of ['direct', 'offsets', 'slots']) {
+for (const name of ['direct', 'offsets', 'slots', 'prices']) {
   const data = readFileSync(directory + '/' + name + '.bin');
   assert.equal(data.byteLength, host.storage[name]);
-  index[name] = new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4);
+  index[name] =
+    name === 'prices' ? data : new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4);
 }
 
 // Read the fixed-size body on demand. Only the addressing tables are preloaded.
@@ -98,6 +99,7 @@ const server = createServer(async (request, response) => {
     byId: 0,
     ranges: 0,
     slots: 0,
+    prices: 0,
     bodies: 0,
     request: {},
     response: {},

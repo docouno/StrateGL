@@ -5,26 +5,31 @@ import { pyramidEdgeHeaderCost, pyramidEdgeRowCost } from 'strategl/layout';
 // One immutable body is addressed by ID and by a source-order adjacency slot.
 export const words = 6;
 export const pageSize = 64;
+const recordsPerEdge = 3;
 
 function suffix(id, prefix) {
   const number = Number(id.slice(1));
-  assert(Number.isSafeInteger(number) && number >= 0 && id === prefix + number);
-  return number;
+  return Number.isSafeInteger(number) && number >= 0 && id === prefix + number ? number : -1;
 }
 
 export function buildIndex(edges, terminals) {
   const direct = new Uint32Array(edges.length + 1);
   const offsets = new Uint32Array(terminals.length + 1);
+  const prices = new Uint8Array(edges.length);
   const rows = new Uint32Array(edges.length * words);
   for (const [i, edge] of edges.entries()) {
     const id = suffix(edge.id, 'e');
     const a = suffix(edge.source.entityId, 'n');
     const b = suffix(edge.target.entityId, 'n');
     assert.equal(direct[id], 0);
-    assert(a < terminals.length && b < terminals.length);
+    assert(a >= 0 && a < terminals.length && b >= 0 && b < terminals.length);
     assert(!edge.source.portId && !edge.target.portId);
     direct[id] = i + 1;
     rows.set([id, Number(edge.directed), a, terminals[a], b, terminals[b]], i * words);
+    // The logical price depends on ID lengths even for a fixed-size body.
+    const cost = pyramidEdgeRowCost(decodeRow(rows.subarray(i * words, (i + 1) * words)));
+    assert(cost.bytes <= 255 && cost.records === recordsPerEdge);
+    prices[i] = cost.bytes;
     offsets[a + 1]++;
     if (a !== b) {
       offsets[b + 1]++;
@@ -43,7 +48,7 @@ export function buildIndex(edges, terminals) {
       slots[next[b]++] = i;
     }
   }
-  return { direct, offsets, slots, rows };
+  return { direct, offsets, slots, prices, rows };
 }
 
 export function decodeRow([id, directed, a, source, b, target]) {
@@ -57,25 +62,33 @@ export function decodeRow([id, directed, a, source, b, target]) {
 
 export function readEdges(index, read, query, counters) {
   const { limits, ...header } = query;
-  const fits = ({ bytes, records }) => bytes <= limits.maxBytes && records <= limits.maxRecords;
   const base = pyramidEdgeHeaderCost(header);
-  assert(fits(base));
+  assert(base.bytes <= limits.maxBytes && base.records <= limits.maxRecords);
   const budget = { ...header, status: 'budget' };
   let bytes = 0,
     records = 0;
   function take(row, nextCursor) {
+    if (base.records + records + recordsPerEdge > limits.maxRecords) {
+      return null;
+    }
+    counters.prices++;
+    const rowBytes = index.prices[row];
+    const prefix = nextCursor === null ? base : pyramidEdgeHeaderCost(header, nextCursor);
+    if (prefix.bytes + bytes + rowBytes > limits.maxBytes) {
+      return null;
+    }
+    bytes += rowBytes;
+    records += recordsPerEdge;
     counters.bodies++;
-    const edge = read(row);
-    const cost = pyramidEdgeRowCost(edge);
-    const price = nextCursor === null ? base : pyramidEdgeHeaderCost(header, nextCursor);
-    bytes += cost.bytes;
-    records += cost.records;
-    return fits({ bytes: bytes + price.bytes, records: records + price.records }) ? edge : null;
+    return read(row);
   }
   if (header.kind === 'edge') {
     const id = suffix(header.edgeId, 'e');
-    counters.byId++;
-    const position = index.direct[id];
+    let position = 0;
+    if (id >= 0 && id < index.direct.length) {
+      counters.byId++;
+      position = index.direct[id];
+    }
     if (!position) {
       return { ...header, status: 'missing' };
     }
@@ -83,9 +96,13 @@ export function readEdges(index, read, query, counters) {
     return edge ? { ...header, status: 'found', edge } : budget;
   }
   const id = suffix(header.entityId, 'n');
-  counters.ranges += 2;
-  const begin = index.offsets[id] ?? 0,
-    end = index.offsets[id + 1] ?? 0;
+  let begin = 0,
+    end = 0;
+  if (id >= 0 && id + 1 < index.offsets.length) {
+    counters.ranges += 2;
+    begin = index.offsets[id];
+    end = index.offsets[id + 1];
+  }
   const { cursor } = header;
   let i = cursor === null ? begin : suffix(cursor, 'p');
   assert(cursor === null || (i > begin && i < end));

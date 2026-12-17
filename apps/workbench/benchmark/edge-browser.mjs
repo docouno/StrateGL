@@ -153,8 +153,8 @@ function verify(run, host) {
   }
   run.detail = { address: summarize(address), visibility: summarize(visibility) };
 
-  // Each lookup probes one integer slot. Each page probes a pair of range
-  // boundaries and one source-order slot per returned row, including retries.
+  // A lookup probes one integer slot. A page probes two range boundaries
+  // and a slot per row. Every row on these maps fits its page budget.
   const expected = { direct: [1, 1], missing: [1, 0], middle: [1, 1] };
   if (scan) {
     verifyScan(oracle, scan);
@@ -169,6 +169,7 @@ function verify(run, host) {
     assert.equal(row.byId, page ? 0 : 1);
     assert.equal(row.ranges, page ? 2 * attempts : 0);
     assert.equal(row.slots, page ? bodies : 0);
+    assert.equal(row.prices, bodies);
     assert.equal(row.bodies, bodies);
     assert.equal(row.request.records.sum, 7 * attempts);
     assert.equal(row.response.records.sum, 7 * attempts + 3 * bodies);
@@ -221,7 +222,7 @@ export async function trial(browser, service, host, mode, memory) {
         pages: oracle.pages,
         lastId: oracle.last.id,
         middleId: oracle.middle.id,
-        missingId: 'e' + (host.edges + 1),
+        missingId: host.shape === 'balanced' ? 'e' + host.edges : 'e0',
         balanced: host.shape === 'balanced',
       }),
     );
