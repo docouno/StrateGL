@@ -9,7 +9,7 @@ import {
 } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: '2', access: 'public', layout: 'grid' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -35,7 +35,22 @@ const parts = new Map();
 const locations = new Map();
 const root = buildLayoutPyramid(
   graph,
-  { limits, version, onLocation: (id, terminal) => locations.set(id, terminal) },
+  {
+    limits,
+    version,
+    labelFor(id, kind) {
+      if (kind === 'container' && id === 'B') {
+        return { text: 'North', priority: 1 };
+      }
+      if (id === 'n13') {
+        return { text: 'Beacon', priority: 2 };
+      }
+      if (id === 'n14') {
+        return { text: 'Gate 14', priority: 3 };
+      }
+    },
+    onLocation: (id, terminal) => locations.set(id, terminal),
+  },
   (ref, bytes) => parts.set(ref.partId, { ref, bytes }),
 );
 // Keep row sizes next to the index so even an oversized row need not be read.
@@ -144,6 +159,7 @@ const packet = await source.loadPart(root, signal);
 const overview = openPyramidPart(packet, { kind: 'root', ref: root }, limits);
 assert.equal(packet.byteLength, 0);
 assert.equal(overview.summary.count, graph.nodes.length);
+assert.deepEqual(overview.labels, [{ kind: 'container', id: 'B', text: 'North', priority: 1 }]);
 const world = compileWorldPack(Prisms);
 assert.equal(await source.locate('missing', signal), null);
 for (const id of ['n1', 'n13']) {
@@ -158,6 +174,10 @@ for (const id of ['n1', 'n13']) {
     limits,
   );
   const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  assert.deepEqual(
+    part.labels.map((label) => label.text),
+    part.summary.id === 'B' ? ['Beacon', 'Gate 14'] : [],
+  );
   camera.fitBounds(part.summary.bounds, { durationMs: 0 });
   const row = part.objects.find((object) => object.id === id);
   const { x, y } = camera.project(row.u + 0.5, row.v + 0.5, 0, { x: 0, y: 0 });

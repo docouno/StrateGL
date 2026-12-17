@@ -30,11 +30,23 @@ export interface PyramidRef {
   readonly recordCount: number;
 }
 
+export interface PyramidLabel {
+  readonly kind: 'container' | 'node' | 'landmark';
+  readonly id: string;
+  readonly text: string;
+  readonly priority: number;
+}
+
 export interface PyramidOptions {
   readonly version: PyramidVersion;
   readonly limits: PyramidLimits;
   readonly layout?: LayoutOptions;
   readonly worldPack?: WorldPack;
+  /** Supply authorized text once per physical container or exact object. */
+  readonly labelFor?: (
+    id: string,
+    kind: PyramidLabel['kind'],
+  ) => Pick<PyramidLabel, 'text' | 'priority'> | undefined;
   /** Stage one index entry per container or object. Publish only after the build succeeds. */
   readonly onLocation?: (id: string, terminal: number) => void;
 }
@@ -195,5 +207,7 @@ export interface PyramidPart extends PyramidEntry {
   readonly children: readonly PyramidEntry[];
   /** Exact rows of a terminal. Nonterminals supply the next summaries instead. */
   readonly objects: readonly PyramidObject[];
+  /** Root and child titles, then exact object names, in local address order. */
+  readonly labels: readonly PyramidLabel[];
   readonly index: PyramidIndexInfo;
 }

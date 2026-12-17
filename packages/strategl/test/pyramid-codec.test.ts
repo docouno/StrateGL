@@ -8,7 +8,15 @@ import {
   type PyramidVersion,
 } from '../src/layout.js';
 import { readPyramidPart } from '../src/layout/pyramid-codec.js';
-import { DATA_START, REF_RECORDS, refBytes } from '../src/layout/pyramid-format.js';
+import {
+  DATA_START,
+  DIRECTORY_ROW,
+  HEADER,
+  REF_RECORDS,
+  refBytes,
+  tables,
+  type Table,
+} from '../src/layout/pyramid-format.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -295,7 +303,10 @@ it('rejects all stale version dimensions and a swapped index from an equal-size 
     const stale = fixture(terminal, { ...version, [key]: '!' });
     expect(stale.root.byteLength).toBe(root.byteLength);
     expect(() => openPyramidPart(stale.buffer.slice(0), expected, limits)).toThrow(/version/);
-    const offset = new DataView(buffer).getUint32(56 + 13 * 12, true);
+    const offset = new DataView(buffer).getUint32(
+      HEADER + tables.indexOf('indexRef') * DIRECTORY_ROW,
+      true,
+    );
     const mixed = buffer.slice(0);
     new Uint8Array(mixed, offset).set(new Uint8Array(stale.buffer, offset));
     expect(() => openPyramidPart(mixed, expected, limits)).toThrow(/index version/);
@@ -331,42 +342,55 @@ it('checks parent identity, terminal range, advertised summary and destination e
 
 it('rejects malformed, overlapping or unused records and non-conservative or misaddressed index leaves', () => {
   const { buffer, expected } = fixture(terminal);
-  const corrupt = (edit: (view: DataView, table: (index: number) => number) => void) => {
+  const corrupt = (
+    error: RegExp,
+    edit: (view: DataView, table: (name: Table) => number) => void,
+  ) => {
     const packet = buffer.slice(0);
     const view = new DataView(packet);
-    edit(view, (i) => view.getUint32(56 + 12 * i, true));
-    expect(() => openPyramidPart(packet, expected, limits)).toThrow();
+    edit(view, (name) => view.getUint32(HEADER + tables.indexOf(name) * DIRECTORY_ROW, true));
+    expect(() => openPyramidPart(packet, expected, limits)).toThrow(error);
   };
-  for (const offset of [0, 4, 8, 12, 16, 20, 24, 44, 48, 52, 56, 60, 64, 68]) {
-    corrupt((v) => v.setUint32(offset, 0xffffffff, true));
+  for (const offset of [0, 4, 8, 12, 16, 20]) {
+    corrupt(/pyramid header/, (v) => v.setUint32(offset, 0xffffffff, true));
   }
-  corrupt((v, t) => {
-    const end = t(13) + v.getUint32(56 + 13 * 12 + 4, true);
-    expect(end).toBeLessThan(t(14));
+  for (const offset of [24, 44]) {
+    corrupt(/string reference/, (v) => v.setUint32(offset, 0xffffffff, true));
+  }
+  corrupt(/record counts/, (v) => v.setUint32(48, 0xffffffff, true));
+  corrupt(/section size/, (v) => v.setUint32(52, 0xffffffff, true));
+  for (const offset of [56, 60, 68]) {
+    corrupt(/section range/, (v) => v.setUint32(offset, 0xffffffff, true));
+  }
+  corrupt(/string count/, (v) => v.setUint32(64, 0xffffffff, true));
+  corrupt(/padding/, (v, t) => {
+    const end =
+      t('indexRef') + v.getUint32(HEADER + tables.indexOf('indexRef') * DIRECTORY_ROW + 4, true);
+    expect(end).toBeLessThan(t('index'));
     v.setUint8(end, 1);
   });
-  corrupt((v, t) => v.setUint32(68, t(0), true));
-  corrupt((v, t) => v.setUint32(t(0), 0xffffffff, true));
-  corrupt((v, t) => v.setUint32(t(2) + 20, 0xffffffff, true));
-  corrupt((v, t) => v.setUint32(t(8) + 28, 1, true));
-  corrupt((v, t) => v.setUint32(t(9) + 4, 3, true));
-  corrupt((v, t) => v.setFloat64(t(9) + 8, Infinity, true));
-  corrupt((v, t) => v.setFloat64(t(11) + 96, NaN, true));
-  corrupt((v, t) => v.setFloat64(t(12) + 40, 0xffffffff, true));
-  corrupt((v, t) => v.setFloat64(t(14) + 40, 0, true));
-  corrupt((v, t) => {
+  corrupt(/section range/, (v, t) => v.setUint32(68, t('strings'), true));
+  corrupt(/string exceeds section/, (v, t) => v.setUint32(t('strings'), 0xffffffff, true));
+  corrupt(/pyramid summary/, (v, t) => v.setUint32(t('summaries') + 20, 0xffffffff, true));
+  corrupt(/padding/, (v, t) => v.setUint32(t('objects') + 28, 1, true));
+  corrupt(/attribute encoding/, (v, t) => v.setUint32(t('attributes') + 4, 3, true));
+  corrupt(/Nonfinite/, (v, t) => v.setFloat64(t('attributes') + 8, Infinity, true));
+  corrupt(/Nonfinite/, (v, t) => v.setFloat64(t('cells') + 96, NaN, true));
+  corrupt(/run length/, (v, t) => v.setFloat64(t('runs') + 40, 0xffffffff, true));
+  corrupt(/Overview index/, (v, t) => v.setFloat64(t('index') + 40, 0, true));
+  corrupt(/tree leaf index/, (v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    const indices = t(14) + nodes * 48;
+    const indices = t('index') + nodes * 48;
     v.setUint32(indices, v.getUint32(indices + 4, true), true);
   });
-  corrupt((v, t) => {
+  corrupt(/tree level offset/, (v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    v.setUint32(t(14) + nodes * 52, count - 1, true);
+    v.setUint32(t('index') + nodes * 52, count - 1, true);
   });
-  corrupt((v, t) => v.setUint32(t(14) - 12, 0xffffffff, true));
-  corrupt((v) => v.setUint32(v.byteLength - 4, 0, true));
+  corrupt(/index address/, (v, t) => v.setUint32(t('index') - 12, 0xffffffff, true));
+  corrupt(/Overview index/, (v) => v.setUint32(v.byteLength - 4, 0, true));
 });
 
 it('snapshots child expectations once, rejects missing ref and childCount > 9 before detach, and resists TOCTOU getters', () => {

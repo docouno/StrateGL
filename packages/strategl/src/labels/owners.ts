@@ -1,7 +1,8 @@
-import { check, isPlainObject, snapshotField } from '../guards.js';
+import { check, snapshotField } from '../guards.js';
 import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import { boundary, cellAt } from '../layout/grid.js';
+import { copyLabelValue } from '../layout/label-value.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import { forEachRow, unique } from '../layout/validation.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
@@ -27,11 +28,9 @@ const kinds = ['container', 'corridor', 'landmark', 'node'] as const;
 export function copyLabels(input: readonly MapLabel[]): MapLabel[] {
   const labels: MapLabel[] = [];
   forEachRow(input, 'labels', (row) => {
-    check(isPlainObject(row), 'Invalid map label');
-    const { kind, id, text, priority } = row;
+    const { text, priority } = copyLabelValue(row);
+    const { kind, id } = row;
     check(kinds.includes(kind) && typeof id === 'string', 'Invalid label owner');
-    check(typeof text === 'string' && text.trim().length > 0, 'Invalid label text');
-    check(Number.isFinite(priority), 'Invalid label priority');
     labels.push({ kind, id, text, priority });
   });
   return labels.sort(

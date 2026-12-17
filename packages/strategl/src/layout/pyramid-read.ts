@@ -1,8 +1,9 @@
 import { check } from '../guards.js';
 import { checkAttribute } from './attributes.js';
+import { checkLabelText } from './label-value.js';
 import type { Attributes, LayoutLeaf, Point, PortalLink, Port, Scalar } from './model.js';
 import { overviewViews, validateOverviewIndex } from './overview-index.js';
-import type { PyramidObject, PyramidRef } from './pyramid.js';
+import type { PyramidLabel, PyramidObject, PyramidRef } from './pyramid.js';
 import {
   align,
   checkPyramidRef,
@@ -24,6 +25,7 @@ import {
   type InternalPyramidSummary,
   type Table,
 } from './pyramid-format.js';
+import { NO_LABELS, visitLabelOwners } from './pyramid-labels.js';
 import { F64_LO_WORD } from './round-bounds.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import type { SummaryCell } from './summary-grid.js';
@@ -132,7 +134,9 @@ class Reader {
       }
       this.ranges[table] = { offset, byteLength, count, cursor: offset };
     }
-    const { entries, summaries, fragments, objects, cells, runs, indexRef, index } = this.ranges;
+    const { entries, summaries, fragments, objects, cells, runs, labels, indexRef, index } =
+      this.ranges;
+    const exact = this.u(48);
     check(
       end === this.ref.byteLength &&
         records === this.ref.recordCount &&
@@ -140,8 +144,10 @@ class Reader {
         entries.count <= 10 &&
         summaries.count === entries.count &&
         fragments.count === entries.count &&
-        this.u(48) <= 256 &&
-        objects.count <= this.u(48) + entries.count &&
+        exact <= 256 &&
+        (entries.count === 1 || exact === 0) &&
+        labels.count <= entries.count + exact &&
+        objects.count <= exact + entries.count &&
         cells.count <= 256 * entries.count &&
         indexRef.count === REF_RECORDS &&
         index.count === indexRecords(leaves),
@@ -430,6 +436,33 @@ class Reader {
     });
   }
 
+  labels(part: Omit<InternalPyramidPart, 'index' | 'labels'>): readonly PyramidLabel[] {
+    const range = this.ranges.labels;
+    if (!range.count) {
+      return NO_LABELS;
+    }
+    const labels: PyramidLabel[] = [];
+    const checked = new Set<number>();
+    // Both streams are strictly increasing. A duplicate, inversion, technical
+    // entry or out-of-range address leaves at least one unmatched record.
+    visitLabelOwners(part, (id, kind, address) => {
+      if (labels.length === range.count || this.u(range.cursor) !== address) {
+        return;
+      }
+      check(address !== 0 || part.ref.partId === 0, 'Invalid pyramid label address');
+      const at = this.take('labels');
+      const index = this.u(at + 4);
+      const text = this.string(index);
+      if (!checked.has(index)) {
+        checkLabelText(text);
+        checked.add(index);
+      }
+      labels.push(freeze({ id, kind, text, priority: this.f(at + 8) }));
+    });
+    check(labels.length === range.count, 'Invalid pyramid label address or order');
+    return freeze(labels);
+  }
+
   entry(self: boolean): InternalPyramidEntry {
     const at = this.take('entries');
     const ref = freeze({
@@ -478,6 +511,8 @@ export function decodePyramidPart(buffer: ArrayBuffer, ref: PyramidRef): Interna
   for (let i = 0; i < reader.u(48); i++) {
     objects.push(reader.object());
   }
+  const part = { ...entry, worldPackId, children: freeze(children), objects: freeze(objects) };
+  const labels = reader.labels(part);
   for (const table of tables) {
     if (sections[table] === 0) {
       continue;
@@ -494,10 +529,8 @@ export function decodePyramidPart(buffer: ArrayBuffer, ref: PyramidRef): Interna
   };
   validateOverviewIndex(index, regions, objects, range);
   return freeze({
-    ...entry,
-    worldPackId,
-    children: freeze(children),
-    objects: freeze(objects),
+    ...part,
+    labels,
     index: freeze(index),
   });
 }

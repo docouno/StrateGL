@@ -23,6 +23,7 @@ import {
   type InternalPyramidSummary,
   type Table,
 } from './pyramid-format.js';
+import { visitPyramidLabels } from './pyramid-labels.js';
 import { F64_LO_WORD } from './round-bounds.js';
 import type { Bounds } from './snapshot.js';
 import type { SummaryCell } from './summary-grid.js';
@@ -50,6 +51,7 @@ class PyramidPlan {
     ports: 0,
     cells: 0,
     runs: 0,
+    labels: 0,
     indexRef: REF_RECORDS,
     index: 0,
   };
@@ -418,6 +420,10 @@ export function encodePyramidPart(
   for (const object of part.objects) {
     plan.object(object);
   }
+  plan.rows.labels = part.labels.length;
+  for (const label of part.labels) {
+    plan.add(label.text);
+  }
   const leaves = overviewLeafCount(regions, part.objects);
   const writer = new Writer(plan, version, partId, limits, part.parentPartId === null, leaves);
   writer.header(part.worldPackId, part.objects.length, leaves);
@@ -428,6 +434,13 @@ export function encodePyramidPart(
   for (const object of part.objects) {
     writer.object(object);
   }
+  visitPyramidLabels(part, (label, address) => {
+    const at = writer.cursor.labels;
+    writer.cursor.labels += sections.labels;
+    writer.u(at, address);
+    writer.id(at + 4, label.text);
+    writer.f(at + 8, label.priority);
+  });
   const index = overviewViews(writer.buffer, writer.cursor.index, leaves);
   fillOverviewIndex(index, regions, part.objects);
   return { ref: writer.ref, buffer: writer.buffer };

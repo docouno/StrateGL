@@ -642,7 +642,14 @@ it('resolves a shared edge by source rank in plan and submission order in isomet
     const leaf = { ...entry.summary.leaf!, ...box, grid: null };
     const cells = buildStaticGrid(fragment, bounds, [peak], 0, 1, peak, false);
     const summary = { ...entry.summary, fragment, leaf, peak, cells, bounds, density: 0.5 };
-    const child = { ...entry, summary, children: [], objects: [peak], worldPackId: world.id };
+    const child = {
+      ...entry,
+      summary,
+      children: [],
+      objects: [peak],
+      labels: [],
+      worldPackId: world.id,
+    };
     const { ref, buffer } = encodePyramidPart(child, version, entry.ref.partId, limits);
     return { entry: { ...entry, summary, ref }, buffer };
   });
