@@ -408,6 +408,7 @@ export function attachRuntimeAccessibility(
   options: RuntimeAccessibilityOptions,
   keys?: SurfaceKeys,
   explicitReceiver?: object,
+  onAttach?: (handle: RuntimeAccessibilityHandle) => void,
 ): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
@@ -506,7 +507,13 @@ export function attachRuntimeAccessibility(
     );
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
+    // The first description can synchronously replace the scene. The owner
+    // must be able to detach this tree before the replacement attaches.
+    onAttach?.(handle);
     refresh(false);
+    if (disposed) {
+      return handle;
+    }
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);

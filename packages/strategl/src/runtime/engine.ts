@@ -2365,7 +2365,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
-    accessibility = attachRuntimeAccessibility(
+    attachRuntimeAccessibility(
       surface,
       {
         ...(accessibilityOptions?.label !== undefined && { label: accessibilityOptions.label }),
@@ -2380,7 +2380,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       keys,
       accessibilityOptions?.receiver,
+      (handle) => {
+        accessibility = handle;
+      },
     );
+    if (controller !== owner || backendFailed()) {
+      return;
+    }
     input = attachRuntimeInput(
       surface,
       {

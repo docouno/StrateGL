@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { PyramidEdgeRequest } from 'strategl';
-import { cleared, readState } from './pyramid-fixture.js';
+import { cleared, readState, ready } from './pyramid-fixture.js';
 import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
 
 for (const kind of ['edge', 'adjacent'] as const) {
@@ -245,6 +245,70 @@ for (const trigger of ['blur', 'deleteBuffer'] as const) {
 }
 
 for (const action of ['clear', 'map', 'snapshot', 'dispose'] as const) {
+  test('withdraws the first accessible description on ' + action, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(
+      async ({ map, first }, { action, graph }) => {
+        const runtime = window.runtimeLab;
+        const { engine, layout, host, step } = runtime;
+        const source = window.pyramidLab;
+        const snapshot = () => layout.packScene(layout.layoutGraph(graph));
+        map.setEdgeHighlight(first);
+        const before = step().edgeHighlight;
+        source.onEdges = () => new Promise(() => {});
+        const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+        delete source.onEdges;
+        // Focus exists before the new controller gets its first tree.
+        runtime.afterUpload = () => {
+          delete runtime.afterUpload;
+          engine.interaction.setFocus('n1');
+        };
+        let described = false;
+        source.onDescribe = () => {
+          delete source.onDescribe;
+          described = true;
+          if (action === 'dispose') {
+            engine.dispose();
+          } else if (action === 'map') {
+            engine.setScene(source.scene, { lod: { maxInstances: 32000 } });
+          } else {
+            engine.setScene(null);
+            if (action === 'snapshot') {
+              engine.setScene(snapshot(), { routing: true });
+              engine.interaction.setFocus('n14');
+            }
+          }
+        };
+        engine.setScene(snapshot(), { routing: true });
+        return {
+          before,
+          described,
+          trees: host.querySelectorAll('[role=tree]').length,
+          labels: Array.from(host.querySelectorAll('[role=treeitem][aria-label]'), (item) =>
+            item.getAttribute('aria-label'),
+          ),
+          active: !!host.querySelector('[aria-activedescendant]'),
+          command: (await pending).status,
+        };
+      },
+      { action, graph: traceGraph() },
+    );
+    expect(result).toEqual({
+      before: { edgeId: 'e13', status: 'shown' },
+      described: true,
+      trees: action === 'snapshot' ? 1 : 0,
+      labels: action === 'snapshot' ? ['n14 in B'] : [],
+      active: action === 'snapshot',
+      command: 'cancelled',
+    });
+    if (action === 'map') {
+      await ready(page);
+      await expect(page.locator('[role=tree]')).toHaveCount(1);
+    }
+    await rows.dispose();
+  });
+
   test('stops installing a withdrawn snapshot after a map on ' + action, async ({ page }) => {
     await openTrace(page);
     const rows = await page.evaluateHandle(traceRows);
