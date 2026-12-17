@@ -96,8 +96,11 @@ export function createLabelPlacer(): LabelPlacer {
   };
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
   const glyphs: Glyph[] = [];
-  let shown: Owner[] = [];
-  let pending: Owner[] = [];
+  // Only the occupied prefixes hold owners. Clearing slots keeps both
+  // arrays at their high-water marks without retaining evicted pages.
+  let shown: (Owner | undefined)[] = [];
+  let pending: (Owner | undefined)[] = [];
+  let shownCount = 0;
   let count = 0;
   let attempt = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
@@ -276,56 +279,63 @@ export function createLabelPlacer(): LabelPlacer {
   }
 
   function discard(): void {
-    count = 0;
-    pending.length = 0;
+    while (count) {
+      pending[--count] = undefined;
+    }
+  }
+
+  function forgetShown(): void {
+    while (shownCount) {
+      shown[--shownCount]!.shown = undefined;
+      shown[shownCount] = undefined;
+    }
   }
 
   function clearShown(): void {
-    for (const owner of shown) {
-      owner.shown = undefined;
-    }
-    shown.length = 0;
+    forgetShown();
     discard();
     batches.sdf = batches.runs = undefined;
   }
 
-  function prune(rows: Owner[]): void {
+  function prune(rows: (Owner | undefined)[], size: number): number {
     let n = 0;
-    for (const owner of rows) {
+    for (let i = 0; i < size; i++) {
+      const owner = rows[i]!;
       if (owner.text) {
         rows[n++] = owner;
       } else {
         owner.shown = undefined;
       }
     }
-    rows.length = n;
+    rows.fill(undefined, n, size);
+    return n;
   }
 
   return {
     clearShown,
     discard,
     evict() {
-      prune(shown);
-      prune(pending);
-      count = pending.length;
+      shownCount = prune(shown, shownCount);
+      count = prune(pending, count);
     },
     rebind(next) {
       clearShown();
       if (next) {
         for (const owner of next.owners) {
           if (owner.shown) {
-            shown.push(owner);
+            shown[shownCount++] = owner;
           }
         }
       }
     },
     prepare(binding, renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
+      discard();
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
       batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
       attempt++;
       dynamic?.begin(batches.lightInk);
-      count = batches.groundCount = batches.screenCount = 0;
+      batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       const minimum = view ? 3 : 1;
       if (budget < minimum || dynamic?.cancelled) {
@@ -464,17 +474,16 @@ export function createLabelPlacer(): LabelPlacer {
       return batches;
     },
     commit() {
-      for (const owner of shown) {
-        owner.shown = undefined;
-      }
-      pending.length = count;
-      for (const owner of pending) {
+      forgetShown();
+      for (let i = 0; i < count; i++) {
+        const owner = pending[i]!;
         owner.shown = owner.pending;
       }
       const old = shown;
       shown = pending;
       pending = old;
-      discard();
+      shownCount = count;
+      count = 0;
     },
   };
 }
