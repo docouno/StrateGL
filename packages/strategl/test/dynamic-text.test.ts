@@ -147,6 +147,48 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
   return { ...scene, paint };
 }
 
+it.each(['hide', 'revoke', 'dispose'])(
+  'stops passing a name to the canvas after %s interrupts shaping',
+  (change) => {
+    const { ctx, text, reads } = fixture();
+    text.begin(false);
+    expect(text.measure('東京駅', 16, 'bounds')?.needsComparison).toBe(true);
+    const native = ctx.measureText.bind(ctx);
+    const measure = vi.spyOn(ctx, 'measureText').mockImplementationOnce((name) => {
+      const bounds = native(name);
+      if (change === 'dispose') {
+        text.dispose();
+      } else if (change === 'revoke') {
+        text.retain(undefined);
+      } else {
+        text.cancel();
+      }
+      return bounds;
+    });
+    const fill = vi.spyOn(ctx, 'fillText');
+    expect(text.measure('東京駅', 16, 'shape')).toBeNull();
+    expect(measure).toHaveBeenCalledExactlyOnceWith('東京駅');
+    expect(fill).not.toHaveBeenCalled();
+    expect(reads).toEqual([]);
+  },
+);
+
+it('abandons a glyph or split comparison before reading more pixels after cancellation', () => {
+  for (const name of ['京', '東京駅', '駅 A']) {
+    const { ctx, text, reserve } = fixture();
+    text.begin(false);
+    const fill = vi.spyOn(ctx, 'fillText').mockImplementationOnce(() => text.cancel());
+    const read = vi.spyOn(ctx, 'getImageData');
+    if (name === '東京駅') {
+      expect(text.measure(name, 16, 'shape')).toBeNull();
+    } else {
+      expect(reserve(name)).toBe(false);
+    }
+    expect(fill).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+  }
+});
+
 it.each(['probe', 'read'])(
   'keeps the ground position on a failed quota retry during %s',
   (failure) => {

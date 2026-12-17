@@ -390,7 +390,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   if (hasGraph) {
-    check(options.labels === undefined, 'Map labels require a scene snapshot');
+    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
   }
   const initialBudget = isPyramid ? sourceBudget(options) : undefined;
   const interactionSettings = prepareInteractionSettings(options.interaction, isPyramid);
@@ -1405,11 +1405,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           residentEdge = undefined;
           previous?.release(renderer);
           // A pack change replaces the local binding but preserves the
-          // requested path. Map pages belong to this particular detail cut.
+          // requested path. Text-only changes keep the same map detail cut.
           const isCurrent = () =>
             !backendFailed() &&
             (trace
-              ? stillCurrent() && trace.edge === selected && frameViewIntact()
+              ? stillCurrent() && trace.edge === selected && frameNonTextIntact()
               : requested === edge);
           if (edge && isCurrent()) {
             residentEdge = edge;
@@ -1506,7 +1506,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         drawn = renderer.draw(submission, blend, text, canSubmit);
       } finally {
-        if (renderer.enteredResolve) {
+        if (renderer.didEnterResolve()) {
           surfaceTouched = true;
         }
         dynamicText?.release();
@@ -2117,6 +2117,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       previous?.labels?.cache.clear();
       scene = next;
       if (replacingSnapshot) {
+        if (hadShownLabels) {
+          attachment!.canvas.style.visibility = 'hidden';
+        }
         placer?.clearShown();
         hadShownLabels = false;
       } else {
@@ -2593,6 +2596,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    const attached = attachment;
+    if (attached && (request || hadShownLabels)) {
+      attached.canvas.style.visibility = 'hidden';
+    }
     dynamicText?.dispose();
     dynamicText = undefined;
     lifetime++;
@@ -2601,12 +2608,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
-    const attached = attachment;
-    if (attached && request) {
-      attached.canvas.style.visibility = 'hidden';
-    }
     const { opening, pendingHighlights } = graphHost.dispose();
     const { disposeHighlights, previous, edge } = clearSceneBindings(null);
+    placer = undefined;
     pyramid = null;
     detachController()?.remove();
     loop.dispose();
@@ -2845,7 +2849,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setScene,
     setLabels(input) {
       installationBackend();
-      check(!graphHost.active && scene?.kind === 'explicit', 'Map labels require a scene snapshot');
+      check(
+        !graphHost.active && scene?.kind === 'explicit',
+        'setLabels requires a scene snapshot. For precomputed maps, supply labelFor at build time.',
+      );
       const rev = labelRevision;
       replaceLabels(scene, copyLabels(input), rev);
     },

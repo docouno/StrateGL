@@ -71,6 +71,18 @@ vi.mock(import('../src/interaction/accessibility.js'), () => ({
 const world = assemblies.compileWorldPack(Prisms);
 const lod = { maxInstances: 10_000 };
 
+it('keeps frame interruption and resolve tracking on the engine-owned backend', () => {
+  const gl = { isContextLost: () => true };
+  for (const create of [webgl.createWebGL2Backend, webgl.createExperimentalLodBackend]) {
+    const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+    const backend = create(canvas as unknown as HTMLCanvasElement);
+    expect(backend).not.toHaveProperty('interruptDraw');
+    expect(backend).not.toHaveProperty('enteredResolve');
+    expect(backend).not.toHaveProperty('didEnterResolve');
+    backend.dispose();
+  }
+});
+
 it('stays disposed when a renderer query disposes the backend', () => {
   vi.useFakeTimers();
   const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
@@ -487,7 +499,7 @@ function graphSurface() {
     resizeDrawingBuffer() {
       return false;
     },
-    enteredResolve: false,
+    didEnterResolve: () => false,
     interruptDraw() {},
     dispose() {},
     draw,

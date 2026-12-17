@@ -50,7 +50,7 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
-  readonly enteredResolve: boolean;
+  didEnterResolve(): boolean;
   interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
@@ -695,6 +695,9 @@ function createBackend(
   };
 
   const scene = {
+    didEnterResolve() {
+      return enteredResolve;
+    },
     interruptDraw() {
       if (bindingOwner && bindingOwner === renderer) {
         bindingOwner.interruptDraw();
@@ -708,9 +711,6 @@ function createBackend(
   };
   type Backend = Omit<OwnedWebGL2Backend, keyof typeof scene>;
   const backend: Backend = {
-    get enteredResolve() {
-      return enteredResolve;
-    },
     get contextLost() {
       return context.isContextLost();
     },

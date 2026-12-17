@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { namedMap } from './packet-names.js';
 import { openTrace } from './trace-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
@@ -173,6 +173,81 @@ for (const change of changes) {
   });
 }
 
+async function openLabelledSnapshot(page: Page) {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(scene()),
+      viewMode: 'plan',
+      labels: [{ kind: 'node', id: 'test-1', priority: 1, text: '80808' }],
+    });
+    engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 80 }, 0);
+  });
+  await startFrames(page);
+  return page.evaluate(() => {
+    const { trace } = window.runtimeLab;
+    return trace.writes.find((w) => w.method === 'bufferSubData' && w.bytes === 7 * 44)!.buffer;
+  });
+}
+
+test('conceals an old snapshot until the replacement publishes its first complete frame', async ({
+  page,
+}) => {
+  await openLabelledSnapshot(page);
+  const result = await page.evaluate(() => {
+    const { engine, canvas, scene, layout, trace, resetTrace, step } = window.runtimeLab;
+    const visible = () => canvas.checkVisibility({ visibilityProperty: true });
+    const before = engine.getStats().frameId;
+    const old = trace.labelDraws.at(-1)!.instances;
+    const initial = visible();
+    engine.setScene(layout.packScene(scene()), {
+      labels: [{ kind: 'node', id: 'test-1', text: '新 A', priority: 1 }],
+    });
+    const immediate = visible();
+    const proto = CanvasRenderingContext2D.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, 'measureText')!;
+    let interrupted = false;
+    proto.measureText = function (text) {
+      const bounds = (original.value as typeof proto.measureText).call(this, text);
+      if (text === '新 A') {
+        interrupted = true;
+        engine.setLabelsVisible(false);
+        engine.setLabelsVisible(true);
+      }
+      return bounds;
+    };
+    resetTrace();
+    const during = step().frameId;
+    Object.defineProperty(proto, 'measureText', original);
+    const aborted = visible();
+    const after = step().frameId;
+    return {
+      before,
+      old,
+      initial,
+      immediate,
+      interrupted,
+      during,
+      aborted,
+      after,
+      shown: visible(),
+      rows: trace.labelDraws.map((d) => d.instances),
+    };
+  });
+  expect(result).toMatchObject({
+    old: 7,
+    initial: true,
+    immediate: false,
+    interrupted: true,
+    during: result.before,
+    aborted: false,
+    after: result.before + 1,
+    shown: true,
+    rows: [3],
+  });
+});
+
 for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as const) {
   test('stops label submission at the first texture transfer on ' + action, async ({ page }) => {
     await runtimePage(page, { manual: true });
@@ -317,86 +392,110 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
   });
 }
 
-for (const stage of ['growth', 'dirty range', 'resolve'] as const) {
-  test('restores a prior label after interrupting ' + stage, async ({ page }) => {
-    await runtimePage(page, { manual: true });
-    await page.evaluate(() => {
-      const { mount, layout, scene } = window.runtimeLab;
-      const engine = mount({
-        scene: layout.packScene(scene()),
-        viewMode: 'plan',
-        labels: [{ kind: 'node', id: 'test-1', priority: 1, text: '80808' }],
-      });
-      engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 80 }, 0);
-    });
-    await startFrames(page);
-    const result = await page.evaluate((stage) => {
-      const lab = window.runtimeLab;
-      const { gl, trace, resetTrace, canvas, area, engine, step } = lab;
-      const old = { kind: 'node', id: 'test-1', priority: 1, text: '80808' } as const;
-      const visible = () => canvas.checkVisibility({ visibilityProperty: true });
-      const image = () => area(260, 166, 120, 54);
-      const prior = image();
-      const before = engine.getStats().frameId;
-      const buffer = trace.writes.find(
-        (w) => w.method === 'bufferSubData' && w.bytes === 7 * 44,
-      )!.buffer;
-      const writes = () =>
-        trace.writes.filter((w) => w.buffer === buffer).map((w) => [w.method, w.offset, w.bytes]);
-      let fired = false;
-      function stop() {
-        fired = true;
-        engine.setLabelsVisible(false);
-      }
-      const bind = Object.getOwnPropertyDescriptor(gl, 'bindFramebuffer');
-      const original = gl.bindFramebuffer.bind(gl);
-      if (stage === 'resolve') {
-        gl.bindFramebuffer = (target, fb) => {
-          original(target, fb);
-          if (!fb && !fired) {
-            stop();
-          }
-        };
-      } else {
-        lab.afterUpload = (w) => {
-          if (w.buffer === buffer && !fired) {
-            stop();
-          }
-        };
-      }
-      resetTrace();
-      engine.setLabels([{ ...old, text: stage === 'growth' ? 'i'.repeat(72) : '81818' }]);
-      const cancelled = step();
-      if (bind) {
-        Object.defineProperty(gl, 'bindFramebuffer', bind);
-      } else {
-        Reflect.deleteProperty(gl, 'bindFramebuffer');
+test('reports a failed label buffer allocation even when visibility interrupts growth', async ({
+  page,
+}) => {
+  const buffer = await openLabelledSnapshot(page);
+  const result = await page.evaluate((buffer) => {
+    const lab = window.runtimeLab;
+    const { gl, engine, trace, step, resetTrace } = lab;
+    const before = engine.getStats().frameId;
+    let fired = false;
+    lab.afterUpload = (write) => {
+      if (write.method !== 'bufferData' || write.buffer !== buffer) {
+        return;
       }
       delete lab.afterUpload;
-      const aborted = {
-        id: cancelled.frameId,
-        visible: visible(),
-        writes: writes(),
-        draws: trace.labelDraws.length,
-        resolves: trace.resolves,
-      };
-      resetTrace();
-      engine.setLabels([old]);
+      fired = true;
+      gl.enable(0);
+      engine.setLabelsVisible(false);
       engine.setLabelsVisible(true);
-      const retry = step();
-      const pixels = image();
-      return {
-        before,
-        fired,
-        aborted,
-        retry: retry.frameId,
-        visible: visible(),
-        writes: writes(),
-        draws: trace.labelDraws.map((d) => d.instances),
-        same: prior.every((v, i) => v === pixels[i]),
-        error: gl.getError(),
-      };
-    }, stage);
+    };
+    resetTrace();
+    engine.setLabels([{ kind: 'node', id: 'test-1', priority: 1, text: 'i'.repeat(72) }]);
+    step();
+    const { state, frameId } = step();
+    return {
+      fired,
+      state,
+      advanced: frameId !== before,
+      draws: trace.labelDraws.length,
+      error: gl.getError(),
+    };
+  }, buffer);
+  expect(result).toEqual({ fired: true, state: 'failed', advanced: false, draws: 0, error: 0 });
+});
+
+for (const stage of ['growth', 'dirty range', 'resolve'] as const) {
+  test('restores a prior label after interrupting ' + stage, async ({ page }) => {
+    const buffer = await openLabelledSnapshot(page);
+    const result = await page.evaluate(
+      ({ stage, buffer }) => {
+        const lab = window.runtimeLab;
+        const { gl, trace, resetTrace, canvas, area, engine, step } = lab;
+        const old = { kind: 'node', id: 'test-1', priority: 1, text: '80808' } as const;
+        const visible = () => canvas.checkVisibility({ visibilityProperty: true });
+        const image = () => area(260, 166, 120, 54);
+        const prior = image();
+        const before = engine.getStats().frameId;
+        const writes = () =>
+          trace.writes.filter((w) => w.buffer === buffer).map((w) => [w.method, w.offset, w.bytes]);
+        let fired = false;
+        function stop() {
+          fired = true;
+          engine.setLabelsVisible(false);
+        }
+        const bind = Object.getOwnPropertyDescriptor(gl, 'bindFramebuffer');
+        const original = gl.bindFramebuffer.bind(gl);
+        if (stage === 'resolve') {
+          gl.bindFramebuffer = (target, fb) => {
+            original(target, fb);
+            if (!fb && !fired) {
+              stop();
+            }
+          };
+        } else {
+          lab.afterUpload = (w) => {
+            if (w.buffer === buffer && !fired) {
+              stop();
+            }
+          };
+        }
+        resetTrace();
+        engine.setLabels([{ ...old, text: stage === 'growth' ? 'i'.repeat(72) : '81818' }]);
+        const cancelled = step();
+        if (bind) {
+          Object.defineProperty(gl, 'bindFramebuffer', bind);
+        } else {
+          Reflect.deleteProperty(gl, 'bindFramebuffer');
+        }
+        delete lab.afterUpload;
+        const aborted = {
+          id: cancelled.frameId,
+          visible: visible(),
+          writes: writes(),
+          draws: trace.labelDraws.length,
+          resolves: trace.resolves,
+        };
+        resetTrace();
+        engine.setLabels([old]);
+        engine.setLabelsVisible(true);
+        const retry = step();
+        const pixels = image();
+        return {
+          before,
+          fired,
+          aborted,
+          retry: retry.frameId,
+          visible: visible(),
+          writes: writes(),
+          draws: trace.labelDraws.map((d) => d.instances),
+          same: prior.every((v, i) => v === pixels[i]),
+          error: gl.getError(),
+        };
+      },
+      { stage, buffer },
+    );
     expect(result).toMatchObject({
       fired: true,
       aborted: {

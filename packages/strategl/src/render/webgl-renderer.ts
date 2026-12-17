@@ -1641,6 +1641,7 @@ export class WebGLRenderer {
         ).fill(NaN);
         try {
           gl.bufferData(gl.ARRAY_BUFFER, next.byteLength, gl.DYNAMIC_DRAW);
+          this.resources.check('Allocate label instances');
         } catch (error) {
           mesh.previous.fill(NaN);
           throw error;
@@ -1649,7 +1650,6 @@ export class WebGLRenderer {
         if (this.drawInterrupted) {
           return;
         }
-        this.resources.check('Allocate label instances');
       }
 
       // Never publish the CPU shadow ahead of a write. A callback can

@@ -14,12 +14,12 @@ test('limits names to their snapshot across graph and pyramid installations', as
     const graph = { input, version };
     const lod = { maxInstances: 32_000 };
     const labels = [{ kind: 'node', id: 'test-0', text: 'Gate 👩‍🚀 2', priority: 1 }] as const;
-    function rejected(change: () => void) {
+    function rejected(change: () => void, message: RegExp = /setLabels.*scene snapshot/) {
       try {
         change();
         return false;
       } catch (error) {
-        return error instanceof Error && error.message.includes('scene snapshot');
+        return error instanceof Error && message.test(error.message);
       }
     }
     function draw(text: string) {
@@ -34,8 +34,11 @@ test('limits names to their snapshot across graph and pyramid installations', as
       invalid() {
         // Bypass TypeScript to check that JS callers cannot silently lose the current scene.
         const unsupported: { lod: typeof lod } = Object.assign({ lod }, { labels });
-        const invalidGraph = rejected(() => engine.setGraph(graph, unsupported));
-        const invalidMap = rejected(() => engine.setScene(map, unsupported));
+        const invalidGraph = rejected(() => engine.setGraph(graph, unsupported), /labels option/);
+        const invalidMap = rejected(
+          () => engine.setScene(map, unsupported),
+          /labels option.*labelFor/,
+        );
         resetTrace();
         engine.panBy(1, 0);
         step();

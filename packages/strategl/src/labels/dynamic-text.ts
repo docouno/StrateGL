@@ -105,7 +105,7 @@ export class DynamicText {
         this.fonts = fonts;
       }
       if (!this.raster) {
-        const raster = createRaster(this.surface, this.fonts.family);
+        const raster = createRaster(this.surface, this.fonts.family, this);
         if (this.cancelled) {
           raster?.dispose();
           return;
