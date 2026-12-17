@@ -289,6 +289,8 @@ function prepareResources(world: CompiledWorldPack, summaries: boolean) {
       for (const id of registrations.keys()) {
         backend.setChunk(id, null);
       }
+      // Releasing from an upload also ends the in-progress install iterator.
+      registrations.clear();
     },
   };
   return { resources, register, registrations, templates, atlas };

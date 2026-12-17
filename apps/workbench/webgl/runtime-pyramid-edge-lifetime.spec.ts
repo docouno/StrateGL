@@ -244,6 +244,84 @@ for (const trigger of ['blur', 'deleteBuffer'] as const) {
   }
 }
 
+for (const action of ['clear', 'map', 'snapshot', 'dispose'] as const) {
+  test('stops installing a withdrawn snapshot after a map on ' + action, async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(
+      async ({ map, first }, { action, graph }) => {
+        const runtime = window.runtimeLab;
+        const { engine, trace, step, gl, layout, host } = runtime;
+        const source = window.pyramidLab;
+        const snapshot = () => layout.packScene(layout.layoutGraph(graph));
+        const balance = () => trace.createdBuffers - trace.deletedBuffers;
+        map.setEdgeHighlight(first);
+        const before = step().edgeHighlight;
+        // The outgoing map releases its pages before abort and before the
+        // new snapshot registers any of its own.
+        let empty = -1;
+        source.onEdges = (_, signal) => {
+          signal.addEventListener('abort', () => {
+            empty = balance();
+          });
+          return new Promise(() => {});
+        };
+        const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+        delete source.onEdges;
+        let interrupted = false;
+        runtime.afterUpload = () => {
+          delete runtime.afterUpload;
+          interrupted = true;
+          if (action === 'clear') {
+            engine.setScene(null);
+          } else if (action === 'map') {
+            engine.setScene(source.scene, { lod: { maxInstances: 32000 } });
+          } else if (action === 'snapshot') {
+            engine.setScene(snapshot(), { routing: true });
+          } else {
+            engine.dispose();
+          }
+        };
+        engine.setScene(snapshot(), { routing: true, lod: { maxInstances: 32000 } });
+        if (action === 'snapshot') {
+          engine.setEdgeHighlight('e14');
+          step();
+        }
+        const edge = engine.getStats().edgeHighlight;
+        const trees = host.querySelectorAll('[role=tree]').length;
+        if (action !== 'dispose') {
+          engine.setScene(null);
+        }
+        const extra = action === 'dispose' ? balance() : balance() - empty;
+        const error = gl.isContextLost() ? 0 : gl.getError();
+        engine.dispose();
+        return {
+          before,
+          interrupted,
+          command: (await pending).status,
+          trees,
+          edge,
+          extra,
+          error,
+          live: balance(),
+        };
+      },
+      { action, graph: traceGraph() },
+    );
+    expect(result).toEqual({
+      before: { edgeId: 'e13', status: 'shown' },
+      interrupted: true,
+      command: 'cancelled',
+      trees: action === 'snapshot' ? 1 : 0,
+      edge: action === 'snapshot' ? { edgeId: 'e14', status: 'shown' } : null,
+      extra: 0,
+      error: 0,
+      live: 0,
+    });
+    await rows.dispose();
+  });
+}
+
 test('carries scene and preview uploads across an interrupted map frame', async ({ page }) => {
   await openTrace(page, { mode: 'plan' });
   const rows = await page.evaluateHandle(traceRows);

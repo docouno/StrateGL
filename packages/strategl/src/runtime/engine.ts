@@ -2439,21 +2439,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
     }
-    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
-      return;
+    if (scene === binding && controller === owner && !backendFailed()) {
+      if (debug !== initialDebug) {
+        nextHighlights.setDebug(debug);
+      }
+      highlights = nextHighlights;
+      renderer.batchSceneChunks(() => {
+        binding.install(renderer);
+        if (highlights === nextHighlights && !backendFailed()) {
+          nextHighlights.sync(owner.getHighlights());
+        }
+      }, true);
     }
-    if (debug !== initialDebug) {
-      nextHighlights.setDebug(debug);
+    // A replacement snapshot can reuse this controller during installation.
+    // Its input and accessibility still need to be attached exactly once.
+    if (controller === owner && !backendFailed()) {
+      connectSurface(owner);
     }
-    highlights = nextHighlights;
-    renderer.batchSceneChunks(() => {
-      binding.install(renderer);
-      highlights!.sync(owner.getHighlights());
-    }, true);
-    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
-      return;
-    }
-    connectSurface(owner);
   }
 
   function close(): void {
