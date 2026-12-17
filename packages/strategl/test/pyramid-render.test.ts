@@ -19,7 +19,7 @@ import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { drawPrepared, drawProbe } from './lod-draws.js';
-import { broad, summaryGraph } from './summary-fixture.js';
+import { broad, packets, summaryGraph } from './summary-fixture.js';
 
 const world = compileWorldPack(Prisms);
 const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
@@ -402,22 +402,6 @@ it('reports retry-sufficient requiredInstances on already-open above-ground budg
   expect(hystRefusal.active).toEqual([]);
   expect(hystRefusal.requiredInstances).toBeNull();
 });
-
-function packets(graph: LayoutGraph) {
-  const buffers = new Map<number, ArrayBuffer>();
-  const ref = buildLayoutPyramid(graph, { limits, version, layout }, (ref, buffer) => {
-    buffers.set(ref.partId, buffer);
-  });
-  const root = openPyramidPart(buffers.get(ref.partId)!, { kind: 'root', ref }, limits);
-  const parts = new Map<number, PyramidPart>([[ref.partId, root]]);
-  for (const packet of parts.values()) {
-    for (const entry of packet.children) {
-      const id = entry.ref.partId;
-      parts.set(id, openPyramidPart(buffers.get(id)!, { kind: 'child', entry }, limits));
-    }
-  }
-  return { root, parts };
-}
 
 it('replays a deep path once for the first visible roof, then rechecks its queued sibling', () => {
   const chain = Array.from({ length: 30 }, (_, i) => ({

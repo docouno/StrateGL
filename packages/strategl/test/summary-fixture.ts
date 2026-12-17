@@ -1,4 +1,10 @@
-import type { LayoutGraph } from '../src/layout.js';
+import {
+  buildLayoutPyramid,
+  openPyramidPart,
+  type LayoutGraph,
+  type PyramidOptions,
+  type PyramidPart,
+} from '../src/layout.js';
 
 export function summaryGraph(): LayoutGraph {
   return {
@@ -35,4 +41,30 @@ export function broad(count: number, taller = 0): LayoutGraph {
     landmarks: [],
     edges: [],
   };
+}
+
+export function packets(
+  graph: LayoutGraph,
+  labelFor?: PyramidOptions['labelFor'],
+  origin = { u: 1_000_000, v: -1_000_000 },
+) {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  const buffers = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid(
+    graph,
+    { limits, version, layout: { origin }, ...(labelFor && { labelFor }) },
+    (ref, buffer) => {
+      buffers.set(ref.partId, buffer);
+    },
+  );
+  const root = openPyramidPart(buffers.get(ref.partId)!, { kind: 'root', ref }, limits);
+  const parts = new Map<number, PyramidPart>([[ref.partId, root]]);
+  for (const packet of parts.values()) {
+    for (const entry of packet.children) {
+      const id = entry.ref.partId;
+      parts.set(id, openPyramidPart(buffers.get(id)!, { kind: 'child', entry }, limits));
+    }
+  }
+  return { root, parts };
 }

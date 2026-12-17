@@ -3,7 +3,6 @@ import { Atlas, type Entry, type Stamp } from './atlas.js';
 import { DistanceField } from './distance.js';
 import type { Glyph } from './font.js';
 import { watchFonts, type FontWatch } from './font-watch.js';
-import type { MapLabel } from './owners.js';
 import { createRaster, type DynamicMetrics } from './raster.js';
 
 function writeQuad(out: Glyph[], index: number, line: DynamicMetrics, entry: Entry, pen: number) {
@@ -59,11 +58,15 @@ export class DynamicText {
     this.runs?.release();
   }
 
-  retain(labels: readonly MapLabel[] | undefined): void {
+  cancel(): void {
+    this.cancelled = true;
+  }
+
+  retain(keep: ((text: string) => boolean) | undefined): void {
     // Called inside scene publication. Do not call into the host here.
     // The scratch canvas is cleared before each draw and reset on disposal.
     this.cancelled = true;
-    this.runs?.retain(labels);
+    this.runs?.retain(keep);
   }
 
   dispose(): void {

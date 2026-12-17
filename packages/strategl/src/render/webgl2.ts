@@ -50,6 +50,8 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
+  readonly enteredResolve: boolean;
+  interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
   draw(
@@ -76,7 +78,7 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
     widthPx: number,
     heightPx: number,
     out: { width: number; height: number },
-  ): void;
+  ): boolean;
 }
 
 export interface WebGL2BackendOptions {
@@ -183,6 +185,7 @@ function createBackend(
   let previewChunkUploads = 0;
   let attributeUploadBytes = 0;
   let submittedInstances = 0;
+  let enteredResolve = false;
   let maxWidth = 0;
   let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
@@ -692,6 +695,11 @@ function createBackend(
   };
 
   const scene = {
+    interruptDraw() {
+      if (bindingOwner && bindingOwner === renderer) {
+        bindingOwner.interruptDraw();
+      }
+    },
     batchSceneChunks,
     commitSceneChunks,
     clearSceneChunks,
@@ -700,6 +708,9 @@ function createBackend(
   };
   type Backend = Omit<OwnedWebGL2Backend, keyof typeof scene>;
   const backend: Backend = {
+    get enteredResolve() {
+      return enteredResolve;
+    },
     get contextLost() {
       return context.isContextLost();
     },
@@ -713,14 +724,18 @@ function createBackend(
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);
       const height = Math.min(maxHeight, heightPx);
+      let resized = false;
       if (canvas.width !== width) {
         canvas.width = width;
+        resized = true;
       }
       if (canvas.height !== height) {
         canvas.height = height;
+        resized = true;
       }
       out.width = context.drawingBufferWidth;
       out.height = context.drawingBufferHeight;
+      return resized;
     },
     get state() {
       return state;
@@ -916,6 +931,7 @@ function createBackend(
     labels?: LabelBatches,
     canSubmit?: () => boolean,
   ): boolean {
+    enteredResolve = false;
     if (bindingOwner || state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
     }
@@ -994,6 +1010,7 @@ function createBackend(
       fail(cause);
       return false;
     } finally {
+      enteredResolve = active.enteredResolve;
       releaseBindings(active);
     }
   }

@@ -29,7 +29,7 @@ export class LabelTexture {
     resources.check('Allocate label texture');
   }
 
-  upload({ pixels, tiles }: LabelPage): void {
+  upload({ pixels, tiles }: LabelPage, isInterrupted: () => boolean): void {
     const { versions, resources } = this;
     const { gl } = resources;
     let dirty = false;
@@ -45,8 +45,14 @@ export class LabelTexture {
           continue;
         }
         if (!dirty) {
+          if (isInterrupted()) {
+            return;
+          }
           gl.pixelStorei(gl.UNPACK_ROW_LENGTH, LABEL_ATLAS_SIZE);
           dirty = true;
+        }
+        if (isInterrupted()) {
+          return;
         }
         // A shorter replacement can overlap only part of an old run. Invalidate
         // every touched cell even if a later upload aborts the submission.
@@ -65,15 +71,21 @@ export class LabelTexture {
           pixels,
           (y * LABEL_ATLAS_SIZE + x) * this.channels,
         );
+        if (isInterrupted()) {
+          return;
+        }
       }
     } finally {
       if (dirty) {
         gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       }
     }
-    if (dirty) {
+    if (dirty && !isInterrupted()) {
       // One error check per changed page, none on a resident frame.
       resources.check('Upload label tiles');
+      if (isInterrupted()) {
+        return;
+      }
       for (let i = 0; i < tiles.length; i++) {
         const { slot, cells, version } = tiles[i]!;
         versions.fill(version, slot, slot + cells);

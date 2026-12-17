@@ -3,14 +3,14 @@ import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
-import type { ExplicitSceneBinding } from '../runtime/scene.js';
 import type { AssemblyDetail } from '../world/types.js';
 import { measureLabel, writeGlyphs, type Glyph } from './font.js';
 import type { DynamicText } from './dynamic-text.js';
-import { drawable, type LabelMetrics } from './raster.js';
+import type { LabelMetrics } from './raster.js';
+import type { Measurement } from './text-cache.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
-import { bindOwners, type LabelInput, type Owner, type Owners, type Position } from './owners.js';
+import type { LabelSource, Owner, Owners, Position } from './owners.js';
 
 const GAP = 2;
 const ENTER = 2;
@@ -60,13 +60,9 @@ interface Masks {
   readonly maskCount: number;
 }
 
-interface Placement {
-  owner: Owner;
-  position: Position;
-}
-
-interface Labels extends Owners {
+export interface LabelPlacer {
   prepare(
+    binding: LabelSource,
     renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
     frame: RenderView,
     previews: Masks,
@@ -78,19 +74,16 @@ interface Labels extends Owners {
     canSubmit?: () => boolean,
   ): LabelBatches;
   commit(): void;
+  clearShown(): void;
+  discard(): void;
+  rebind(next: Owners | undefined): void;
+  evict(): void;
 }
 
-export function prepareLabels(
-  sources: LabelInput | undefined,
-  scene: ExplicitSceneBinding,
-  previous?: Owners,
-): Labels | undefined {
-  if (!sources) {
-    return;
-  }
-  const binding = bindOwners(sources, scene, previous);
+/** One set of reusable buffers and one sequence of attempts per engine. */
+export function createLabelPlacer(): LabelPlacer {
   const grid = createGrid();
-  const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
+  let occlusion: ReturnType<typeof createOcclusion> | undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
     lightInk: false,
     msdf: false,
@@ -103,14 +96,8 @@ export function prepareLabels(
   };
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
   const glyphs: Glyph[] = [];
-  let shown: Placement[] = [];
-  for (const owner of binding.owners) {
-    if (owner.shown) {
-      shown.push({ owner, position: owner.shown });
-    }
-  }
-  let shownCount = shown.length;
-  let pending: Placement[] = [];
+  let shown: Owner[] = [];
+  let pending: Owner[] = [];
   let count = 0;
   let attempt = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
@@ -202,7 +189,7 @@ export function prepareLabels(
             return false;
           }
           prepared = true;
-          occlusion!.prepare(renderer, frame);
+          (occlusion ??= createOcclusion()).prepare(renderer, frame);
         }
         if (occlusion!.clear(band, gap)) {
           return 'ground';
@@ -273,16 +260,14 @@ export function prepareLabels(
   }
 
   function remember(owner: Owner, pos: Position): void {
-    const item = (pending[count] ??= { owner, position: pos });
-    item.owner = owner;
-    item.position = pos;
-    count++;
+    owner.pending = pos;
+    pending[count++] = owner;
   }
 
   // Owners of a name share the result of a failed read for this preparation.
   // Capacity can only shrink while accepted entries are pinned.
-  function defer(owner: Owner): void {
-    owner.dynamic!.deferredAt = attempt;
+  function defer(owner: Owner, entry: Measurement): void {
+    entry.deferredAt = attempt;
     // A fresh quota probe may have forgotten its preferred side. A failed
     // reservation must retain the position of the last successful draw.
     if (owner.shown) {
@@ -290,9 +275,51 @@ export function prepareLabels(
     }
   }
 
+  function discard(): void {
+    count = 0;
+    pending.length = 0;
+  }
+
+  function clearShown(): void {
+    for (const owner of shown) {
+      owner.shown = undefined;
+    }
+    shown.length = 0;
+    discard();
+    batches.sdf = batches.runs = undefined;
+  }
+
+  function prune(rows: Owner[]): void {
+    let n = 0;
+    for (const owner of rows) {
+      if (owner.text) {
+        rows[n++] = owner;
+      } else {
+        owner.shown = undefined;
+      }
+    }
+    rows.length = n;
+  }
+
   return {
-    ...binding,
-    prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
+    clearShown,
+    discard,
+    evict() {
+      prune(shown);
+      prune(pending);
+      count = pending.length;
+    },
+    rebind(next) {
+      clearShown();
+      if (next) {
+        for (const owner of next.owners) {
+          if (owner.shown) {
+            shown.push(owner);
+          }
+        }
+      }
+    },
+    prepare(binding, renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
       batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
@@ -307,7 +334,7 @@ export function prepareLabels(
       const { camera } = frame;
       viewport.width = camera.widthCss;
       viewport.height = camera.heightCss;
-      if (occlusion) {
+      if (!view) {
         viewport.iso = camera.mode === 'isometric';
         viewport.scale = viewport.iso ? camera.zoom / 2 : camera.zoom;
       }
@@ -324,15 +351,18 @@ export function prepareLabels(
           if (used + minimum > budget) {
             break;
           }
-          const rank = binding.visible[i]!;
-          const owner = binding.owners[rank]!;
+          const owner = binding.at(i);
+          const record = owner.text!;
+          if (!record.drawable) {
+            continue;
+          }
           let metrics: LabelMetrics | undefined;
-          const entry = owner.dynamic;
-          if (!entry) {
-            metrics = owner.metrics ??= measureLabel(owner.label.text);
-          } else if (dynamic) {
+          const entry = owner.label.kind === 'container' ? record.title : record.normal;
+          if (record.base) {
+            metrics = record.metrics ??= measureLabel(owner.label.text);
+          } else if (entry && dynamic) {
             if (entry.deferredAt === attempt) {
-              defer(owner);
+              defer(owner, entry);
               continue;
             }
             const revision = dynamic.revision;
@@ -347,14 +377,12 @@ export function prepareLabels(
               const { text, kind } = owner.label;
               // A canvas callback may rebind the same name. Only publish a
               // new revision after its matching measurement is available.
-              const value = drawable(text)
-                ? dynamic.measure(text, kind === 'container' ? 18 : 16, 'bounds')
-                : undefined;
+              const value = dynamic.measure(text, kind === 'container' ? 18 : 16, 'bounds');
               if (dynamic.cancelled) {
                 return batches;
               }
               if (value === null) {
-                defer(owner);
+                defer(owner, entry);
                 continue;
               }
               entry.value = value;
@@ -388,7 +416,7 @@ export function prepareLabels(
                 return batches;
               }
               if (exact === null) {
-                defer(owner);
+                defer(owner, entry!);
                 break;
               }
               metrics = entry!.value = exact;
@@ -402,7 +430,7 @@ export function prepareLabels(
               if (dynamic?.cancelled) {
                 return batches;
               }
-              defer(owner);
+              defer(owner, entry!);
               break;
             }
             if (overQuota) {
@@ -436,17 +464,17 @@ export function prepareLabels(
       return batches;
     },
     commit() {
-      for (let i = 0; i < shownCount; i++) {
-        shown[i]!.owner.shown = undefined;
+      for (const owner of shown) {
+        owner.shown = undefined;
       }
-      shownCount = count;
-      for (let i = 0; i < count; i++) {
-        const { owner, position } = pending[i]!;
-        owner.shown = position;
+      pending.length = count;
+      for (const owner of pending) {
+        owner.shown = owner.pending;
       }
       const old = shown;
       shown = pending;
       pending = old;
+      discard();
     },
   };
 }

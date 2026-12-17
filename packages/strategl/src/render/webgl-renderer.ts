@@ -301,6 +301,8 @@ export class WebGLRenderer {
   };
   private monochrome = false;
   private drawInterrupted = false;
+  private readonly isInterrupted = () => this.drawInterrupted;
+  enteredResolve = false;
   // Keep the full viewport's origin and extent for SDF units when the GPU
   // viewport is cropped to the visible framebuffer.
   private readonly viewTarget = {
@@ -1531,31 +1533,65 @@ export class WebGLRenderer {
     return { program };
   }
 
-  private bindLabelTextures(labels: Labels, batch: LabelBatches): void {
+  private allocateLabelTexture(labels: Labels, key: 'msdf' | 'sdf' | 'runs'): void {
     const { gl, resources } = this;
+    gl.activeTexture(key === 'msdf' ? gl.TEXTURE0 : key === 'sdf' ? gl.TEXTURE1 : gl.TEXTURE2);
+    if (this.drawInterrupted) {
+      return;
+    }
+    const texture = this.texture(gl.LINEAR);
+    try {
+      if (this.drawInterrupted) {
+        return;
+      }
+      if (key === 'msdf') {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA8,
+          FONT_WIDTH,
+          FONT_HEIGHT,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          fontPixels(),
+        );
+        resources.check('Upload label atlas');
+        if (!this.drawInterrupted) {
+          labels.msdf = texture;
+        }
+      } else {
+        const page = new LabelTexture(resources, texture, key === 'sdf' ? 1 : 4);
+        if (!this.drawInterrupted) {
+          labels[key] = page;
+        }
+      }
+    } finally {
+      if (!labels[key]) {
+        resources.remove(texture);
+      }
+    }
+  }
+
+  private bindLabelTextures(labels: Labels, batch: LabelBatches): void {
+    const { gl } = this;
     if (batch.msdf && !labels.msdf) {
-      gl.activeTexture(gl.TEXTURE0);
-      labels.msdf = this.texture(gl.LINEAR);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA8,
-        FONT_WIDTH,
-        FONT_HEIGHT,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        fontPixels(),
-      );
-      resources.check('Upload label atlas');
+      this.allocateLabelTexture(labels, 'msdf');
+      if (this.drawInterrupted) {
+        return;
+      }
     }
     if (batch.sdf && !labels.sdf) {
-      gl.activeTexture(gl.TEXTURE1);
-      labels.sdf = new LabelTexture(resources, this.texture(gl.LINEAR), 1);
+      this.allocateLabelTexture(labels, 'sdf');
+      if (this.drawInterrupted) {
+        return;
+      }
     }
     if (batch.runs && !labels.runs) {
-      gl.activeTexture(gl.TEXTURE2);
-      labels.runs = new LabelTexture(resources, this.texture(gl.LINEAR), 4);
+      this.allocateLabelTexture(labels, 'runs');
+      if (this.drawInterrupted) {
+        return;
+      }
     }
 
     // Every active sampler needs a complete texture even on a single-script map.
@@ -1565,12 +1601,15 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, labels.sdf?.texture ?? fallback);
     if (batch.sdf) {
-      labels.sdf!.upload(batch.sdf);
+      labels.sdf!.upload(batch.sdf, this.isInterrupted);
+      if (this.drawInterrupted) {
+        return;
+      }
     }
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, labels.runs?.texture ?? fallback);
     if (batch.runs) {
-      labels.runs!.upload(batch.runs);
+      labels.runs!.upload(batch.runs, this.isInterrupted);
     }
   }
 
@@ -1591,49 +1630,86 @@ export class WebGLRenderer {
   private updateLabelMesh(mesh: LabelMesh, data: Float32Array, count: number): void {
     const { gl } = this;
     const length = count * LABEL_STRIDE;
-    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
-    if (length > mesh.previous.length) {
-      mesh.previous = new Float32Array(
-        Math.max(length, mesh.previous.length * 2, 64 * LABEL_STRIDE),
-      );
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.previous.byteLength, gl.DYNAMIC_DRAW);
-      this.resources.check('Allocate label instances');
-    }
+    try {
+      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+      if (this.drawInterrupted) {
+        return;
+      }
+      if (length > mesh.previous.length) {
+        const next = new Float32Array(
+          Math.max(length, mesh.previous.length * 2, 64 * LABEL_STRIDE),
+        ).fill(NaN);
+        try {
+          gl.bufferData(gl.ARRAY_BUFFER, next.byteLength, gl.DYNAMIC_DRAW);
+        } catch (error) {
+          mesh.previous.fill(NaN);
+          throw error;
+        }
+        mesh.previous = next;
+        if (this.drawInterrupted) {
+          return;
+        }
+        this.resources.check('Allocate label instances');
+      }
 
-    // Placement overwrites the same arrays each frame. Keep an independent
-    // shadow of both passes and coalesce adjacent changed rows into one write.
-    const { previous } = mesh;
-    let start = -1;
-    for (let row = 0; row <= length; row += LABEL_STRIDE) {
-      let dirty = false;
-      if (row < length) {
-        for (let i = row; i < row + LABEL_STRIDE; i++) {
-          if (previous[i] !== data[i]) {
-            previous[i] = data[i]!;
-            dirty = true;
+      // Never publish the CPU shadow ahead of a write. A callback can
+      // interrupt after replacing only a prefix of the dirty ranges.
+      const { previous } = mesh;
+      let start = -1;
+      for (let row = 0; row <= length; row += LABEL_STRIDE) {
+        let dirty = false;
+        if (row < length) {
+          for (let i = row; i < row + LABEL_STRIDE; i++) {
+            if (previous[i] !== data[i]) {
+              dirty = true;
+              break;
+            }
           }
         }
-      }
-      if (dirty) {
-        if (start < 0) {
-          start = row;
+        if (dirty) {
+          if (start < 0) {
+            start = row;
+          }
+        } else if (start >= 0) {
+          if (this.drawInterrupted) {
+            return;
+          }
+          previous.fill(NaN, start, row);
+          gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, data, start, row - start);
+          if (this.drawInterrupted) {
+            return;
+          }
+          for (let i = start; i < row; i++) {
+            previous[i] = data[i]!;
+          }
+          start = -1;
         }
-      } else if (start >= 0) {
-        gl.bufferSubData(gl.ARRAY_BUFFER, start * 4, data, start, row - start);
-        start = -1;
       }
+    } finally {
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
   private labelPass(batch: LabelBatches, layer: 'ground' | 'screen', w: number, h: number): number {
     const { gl } = this;
     const count = layer === 'ground' ? batch.groundCount : batch.screenCount;
-    const labels = (this.labels ??= this.createLabels());
     try {
+      const labels = (this.labels ??= this.createLabels());
+      if (this.drawInterrupted) {
+        return 0;
+      }
       this.bindLabelTextures(labels, batch);
+      if (this.drawInterrupted) {
+        return 0;
+      }
       const mesh = (labels[layer] ??= this.createLabelMesh());
+      if (this.drawInterrupted) {
+        return 0;
+      }
       this.updateLabelMesh(mesh, batch[layer], count);
+      if (this.drawInterrupted) {
+        return 0;
+      }
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
       gl.enable(gl.BLEND);
@@ -1646,8 +1722,13 @@ export class WebGLRenderer {
       gl.uniform2f(u.u_scale, this.width / w, this.height / h);
       gl.uniform1i(u.u_ground, Number(layer === 'ground'));
       gl.bindVertexArray(mesh.vao);
+      if (this.drawInterrupted) {
+        return 0;
+      }
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
     } finally {
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
       for (let unit = 2; unit >= 0; unit--) {
         gl.activeTexture(gl.TEXTURE0 + unit);
         gl.bindTexture(gl.TEXTURE_2D, null);
@@ -1723,6 +1804,7 @@ export class WebGLRenderer {
     labels?: LabelBatches,
   ): number | undefined {
     this.drawInterrupted = false;
+    this.enteredResolve = false;
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;
@@ -1782,6 +1864,9 @@ export class WebGLRenderer {
 
     if (labels?.screenCount && !this.drawInterrupted) {
       activeOverlay += this.labelPass(labels, 'screen', widthCss, heightCss);
+    }
+    if (this.drawInterrupted) {
+      return;
     }
     if (blend) {
       blend.submittedB = rowsB + (blend.active === 'b' ? activeOverlay : 0);
@@ -1854,13 +1939,19 @@ export class WebGLRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.disable(gl.BLEND);
+    if (this.drawInterrupted) {
+      return;
+    }
+    this.enteredResolve = true;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindVertexArray(this.resolveVao);
     gl.useProgram(resolve.program);
     this.lod?.resolve(resolve.locations, this.spare?.color ?? this.main.color);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.main.color);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!this.drawInterrupted) {
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, null);

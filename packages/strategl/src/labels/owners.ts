@@ -13,8 +13,7 @@ import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { isBaseText, type BaseMetrics } from './font.js';
-import { drawable, type DynamicMetrics } from './raster.js';
+import { TextCache, type TextEntry } from './text-cache.js';
 
 export interface MapLabel {
   readonly kind: 'container' | 'node' | 'landmark' | 'corridor';
@@ -33,11 +32,14 @@ export function copyLabels(input: readonly MapLabel[]): MapLabel[] {
     check(kinds.includes(kind) && typeof id === 'string', 'Invalid label owner');
     labels.push({ kind, id, text, priority });
   });
-  return labels.sort(
-    (a, b) =>
-      b.priority - a.priority ||
-      kinds.indexOf(a.kind) - kinds.indexOf(b.kind) ||
-      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  return labels.sort(compareLabels);
+}
+
+export function compareLabels(a: MapLabel, b: MapLabel): number {
+  return (
+    b.priority - a.priority ||
+    kinds.indexOf(a.kind) - kinds.indexOf(b.kind) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
 }
 
@@ -113,19 +115,13 @@ export function longestRun(spans: PathSpanColumns, index: number): Anchor {
 
 export type Position = 'above' | 'below' | 'ground';
 
-interface Measurement {
-  revision: number;
-  deferredAt: number;
-  value: DynamicMetrics | undefined;
-}
-
 export interface Owner extends Anchor {
   readonly label: MapLabel;
   object?: ObjectEntry;
   x: number;
   y: number;
-  readonly dynamic: Measurement | undefined;
-  metrics: BaseMetrics | undefined;
+  text: TextEntry | undefined;
+  pending?: Position;
   shown: Position | undefined;
 }
 
@@ -138,6 +134,42 @@ function top(entry: ObjectEntry, full: boolean): number {
     z = Math.max(z, geometry[i + 2]! + geometry[i + 5]!);
   }
   return z;
+}
+
+// Capture the camera once per query, including for large sets of rejected anchors.
+export class LabelProjection {
+  private iso = false;
+  private scale = 0;
+  private width = 0;
+  private height = 0;
+  private u = 0;
+  private v = 0;
+
+  set(camera: CameraView): void {
+    this.iso = camera.mode === 'isometric';
+    this.scale = this.iso ? camera.zoom / 2 : camera.zoom;
+    this.width = camera.widthCss;
+    this.height = camera.heightCss;
+    this.u = camera.centerU;
+    this.v = camera.centerV;
+  }
+
+  project(owner: Owner, height = 0, full = false): boolean {
+    const a = owner.u - this.u + owner.du;
+    const b = owner.v - this.v + owner.dv;
+    const x = this.width / 2 + this.scale * (this.iso ? a - b : a);
+    if (x < 0 || x >= this.width) {
+      return false;
+    }
+    const z = this.iso && owner.object ? top(owner.object, full) : height;
+    const y = this.height / 2 + this.scale * (this.iso ? a / 2 + b / 2 - ISO_HEIGHT * z : b);
+    if (y < 0 || y >= this.height) {
+      return false;
+    }
+    owner.x = x;
+    owner.y = y;
+    return true;
+  }
 }
 
 interface GroundCell {
@@ -197,10 +229,8 @@ export function bindOwners(
     corridor: new Map<string, Owner>(),
   };
   const owners: Owner[] = [];
-  // Share the measurement, never the anchor or placement history. Drop
-  // these two indices after binding, leaving only the active owners.
-  const normal = new Map<string, Measurement>();
-  const titles = new Map<string, Measurement>();
+  const cache = new TextCache();
+  const projection = new LabelProjection();
   const pages = new Map<number, Page>();
   const ground = new Map<number, Map<number, GroundCell>>();
   for (const label of labels) {
@@ -209,26 +239,12 @@ export function bindOwners(
     check(!table.has(id), 'Duplicate map label');
     const prior = previous?.byKind[kind].get(id);
     const same = prior?.label.text === text ? prior : undefined;
-    let dynamic: Measurement | undefined;
-    if (same ? same.dynamic !== undefined : !isBaseText(text)) {
-      const entries = kind === 'container' ? titles : normal;
-      dynamic = entries.get(text);
-      if (!dynamic) {
-        dynamic = { revision: -1, deferredAt: 0, value: undefined };
-        entries.set(text, dynamic);
-      }
-      if (same?.dynamic && same.dynamic.revision > dynamic.revision) {
-        dynamic.revision = same.dynamic.revision;
-        dynamic.value = same.dynamic.value;
-      }
-    }
     const base = {
       label,
       x: 0,
       y: 0,
       shown: same?.shown,
-      dynamic,
-      metrics: same?.metrics,
+      text: cache.add(label, previous?.cache),
     };
     let owner: Owner;
     const rank = owners.length;
@@ -301,7 +317,10 @@ export function bindOwners(
   return {
     labels,
     byKind,
-    hasDynamic: owners.some((owner) => owner.dynamic && drawable(owner.label.text)),
+    cache,
+    at(i) {
+      return owners[visible[i]!]!;
+    },
     owners,
     visible,
     collect(
@@ -310,9 +329,7 @@ export function bindOwners(
       detail: AssemblyDetail,
       view?: RegionView,
     ) {
-      const iso = camera.mode === 'isometric';
-      const scale = iso ? camera.zoom / 2 : camera.zoom;
-      const { widthCss, heightCss, centerU, centerV } = camera;
+      projection.set(camera);
       let count = 0;
       query++;
       for (const page of view ? view.active : chunks) {
@@ -342,20 +359,9 @@ export function bindOwners(
           ) {
             continue;
           }
-          const a = owner.u - centerU + owner.du;
-          const b = owner.v - centerV + owner.dv;
-          const x = widthCss / 2 + scale * (iso ? a - b : a);
-          if (x < 0 || x >= widthCss) {
-            continue;
+          if (projection.project(owner, 0, view ? level === FULL : detail === 'full')) {
+            visible[count++] = rank;
           }
-          const z = iso && object ? top(object, view ? level === FULL : detail === 'full') : 0;
-          const y = heightCss / 2 + scale * (iso ? a / 2 + b / 2 - ISO_HEIGHT * z : b);
-          if (y < 0 || y >= heightCss) {
-            continue;
-          }
-          owner.x = x;
-          owner.y = y;
-          visible[count++] = rank;
         }
       }
       sortIndices(visible, owners.length, count);
@@ -364,16 +370,20 @@ export function bindOwners(
   };
 }
 
-export interface Owners {
-  readonly hasDynamic: boolean;
-  readonly labels: readonly MapLabel[];
-  readonly owners: readonly Owner[];
-  readonly visible: readonly number[];
+export interface LabelSource {
+  readonly cache: TextCache;
+  at(i: number): Owner;
   collect(
     camera: CameraView,
     chunks: readonly number[],
     detail: AssemblyDetail,
     view?: RegionView,
   ): number;
+}
+
+export interface Owners extends LabelSource {
+  readonly labels: readonly MapLabel[];
+  readonly owners: readonly Owner[];
+  readonly visible: readonly number[];
   readonly byKind: Record<MapLabel['kind'], ReadonlyMap<string, Owner>>;
 }
