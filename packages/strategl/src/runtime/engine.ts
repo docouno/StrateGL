@@ -519,7 +519,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       (id) => input?.recordHover(id),
       () => presentedView() !== null,
     );
-    controller = binding.controller;
+    // A snapshot can receive interaction during its first GPU upload,
+    // after the initial highlight sync but before DOM input is attached.
+    const owner = binding.controller;
+    controller = owner;
+    unsubscribe = subscribeHighlightChanges(owner, (changes) => {
+      const current = highlights;
+      if (controller !== owner || !current || current === drawingHighlights) {
+        return;
+      }
+      mutatePages(() => {
+        if (changes) {
+          current.apply(changes);
+        } else {
+          current.sync(owner.getHighlights());
+        }
+      });
+    });
     if (pyramid?.state !== 'loading') {
       interaction.set(controller);
     }
@@ -2356,18 +2372,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function connectSurface(owner: ActiveController) {
-    unsubscribe = subscribeHighlightChanges(owner, (changes) => {
-      if (drawingHighlights && drawingHighlights === highlights) {
-        return;
-      }
-      mutatePages(() => {
-        if (changes) {
-          highlights?.apply(changes);
-        } else {
-          highlights?.sync(owner.getHighlights());
-        }
-      });
-    });
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
     attachRuntimeAccessibility(
@@ -2385,54 +2389,53 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       keys,
       accessibilityOptions?.receiver,
-      (handle) => {
-        accessibility = handle;
-      },
+      attachInput,
     );
-    if (controller !== owner || backendFailed()) {
-      return;
+
+    function attachInput(handle: RuntimeAccessibilityHandle) {
+      accessibility = handle;
+      input = attachRuntimeInput(
+        surface,
+        {
+          get widthCss() {
+            return camera.widthCss;
+          },
+          get heightCss() {
+            return camera.heightCss;
+          },
+          get zoom() {
+            return camera.zoom;
+          },
+          panBy,
+          zoomAt,
+        },
+        {
+          controller: owner,
+          size: surfaceSize!.readSize,
+          scale: surfaceSize!.readInputScale,
+          zoomAt: zoomFromPointer,
+          view: presentedView,
+          blocked: (x, y, isPending) => previews!.contains(x, y, isPending),
+          canResolve,
+          canPick,
+          shapeRevision: () => shapeRevision,
+          resolve(source, xCss, yCss, needsHit, detail) {
+            const next = source === 'candidate';
+            return pickScene(
+              (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
+              next ? camera : presented,
+              xCss,
+              yCss,
+              next ? detail : directDetail,
+              needsHit,
+              next ? candidate : regions,
+              source === 'pressed' ? pressed : undefined,
+            );
+          },
+        },
+        keys,
+      );
     }
-    input = attachRuntimeInput(
-      surface,
-      {
-        get widthCss() {
-          return camera.widthCss;
-        },
-        get heightCss() {
-          return camera.heightCss;
-        },
-        get zoom() {
-          return camera.zoom;
-        },
-        panBy,
-        zoomAt,
-      },
-      {
-        controller: owner,
-        size: surfaceSize!.readSize,
-        scale: surfaceSize!.readInputScale,
-        zoomAt: zoomFromPointer,
-        view: presentedView,
-        blocked: (x, y, isPending) => previews!.contains(x, y, isPending),
-        canResolve,
-        canPick,
-        shapeRevision: () => shapeRevision,
-        resolve(source, xCss, yCss, needsHit, detail) {
-          const next = source === 'candidate';
-          return pickScene(
-            (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
-            next ? camera : presented,
-            xCss,
-            yCss,
-            next ? detail : directDetail,
-            needsHit,
-            next ? candidate : regions,
-            source === 'pressed' ? pressed : undefined,
-          );
-        },
-      },
-      keys,
-    );
   }
 
   function connect(binding: ExplicitSceneBinding | PyramidBinding) {

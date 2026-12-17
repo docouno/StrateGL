@@ -489,6 +489,7 @@ export function attachRuntimeAccessibility(
 
   const handle = createAccessibilityHandle({ clear, root });
   activeSurfaces.add(surface);
+  let owned = false;
   try {
     borrowed.push(['aria-activedescendant', surface.getAttribute('aria-activedescendant')]);
     borrowAttribute('role', 'application');
@@ -507,19 +508,21 @@ export function attachRuntimeAccessibility(
     );
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
-    // The first description can synchronously replace the scene. The owner
-    // must be able to detach this tree before the replacement attaches.
-    onAttach?.(handle);
-    refresh(false);
-    if (disposed) {
-      return handle;
-    }
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
+    // Finish attaching input before the first description. A nested scene
+    // can keep the controller even if the old description then throws.
+    if (onAttach) {
+      onAttach(handle);
+      owned = true;
+    }
+    refresh(false);
   } catch (error) {
-    handle.dispose();
+    if (!owned) {
+      handle.dispose();
+    }
     throw error;
   }
 
@@ -765,16 +768,24 @@ export function attachRuntimeAccessibility(
       refreshPending = true;
       return;
     }
+    let failure: { error: unknown } | undefined;
     refreshing = true;
     try {
-      syncDom(notify);
-      while (refreshPending && !disposed) {
+      do {
         refreshPending = false;
-        syncDom(true);
-      }
+        try {
+          syncDom(notify);
+        } catch (error) {
+          // Reconcile any newer focus before reporting the original error.
+          failure ??= { error };
+        }
+        notify = true;
+      } while (refreshPending && !disposed);
     } finally {
       refreshing = false;
-      refreshPending = false;
+    }
+    if (failure) {
+      throw failure.error;
     }
   }
 

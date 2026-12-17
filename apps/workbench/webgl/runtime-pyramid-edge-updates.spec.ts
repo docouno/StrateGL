@@ -2,6 +2,160 @@ import { expect, test } from '@playwright/test';
 import { ready } from './pyramid-fixture.js';
 import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
 
+for (const [mode, adaptive, controlled] of [
+  ['plan', false, false],
+  ['isometric', false, true],
+  ['plan', true, true],
+  ['isometric', true, false],
+] as const) {
+  test(
+    'presents interaction changes from the first upload in ' + mode + (adaptive ? ' with LOD' : ''),
+    async ({ page }) => {
+      await openTrace(page, { mode, controlled });
+      const rows = await page.evaluateHandle(traceRows);
+      const result = await rows.evaluate(
+        async ({ map, first }, { graph, adaptive, controlled }) => {
+          const runtime = window.runtimeLab;
+          const { engine, layout, step, area, canvas } = runtime;
+          const snapshot = layout.packScene(layout.layoutGraph(graph));
+          map.setEdgeHighlight(first);
+          const before = step().edgeHighlight;
+          window.pyramidLab.onEdges = () => new Promise(() => {});
+          const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+          delete window.pyramidLab.onEdges;
+          function change(active: boolean) {
+            const { interaction } = engine;
+            if (controlled) {
+              interaction.sync({ selection: active ? ['R', 'n14'] : [] });
+            } else if (active) {
+              interaction.select('n14');
+            } else {
+              interaction.clearSelection();
+            }
+            // Only a direct snapshot has visible targets before its first frame.
+            if (!adaptive) {
+              if (!controlled) {
+                interaction.setHover(active ? 'n13' : null);
+              }
+              interaction.setFocus(active ? 'n1' : null);
+            }
+          }
+          runtime.afterUpload = () => {
+            delete runtime.afterUpload;
+            change(true);
+          };
+          engine.setScene(snapshot, {
+            routing: true,
+            ...(adaptive ? { lod: { maxInstances: 32000 } } : {}),
+          });
+          engine.setEdgeHighlight('e14');
+          const capture = () => {
+            const { submittedInstances, edgeHighlight } = step();
+            return {
+              submittedInstances,
+              edgeHighlight,
+              pixels: area(0, 0, canvas.clientWidth, canvas.clientHeight),
+            };
+          };
+          const early = capture();
+          const selected = engine.interaction.selection;
+          change(false);
+          const clear = capture();
+          change(true);
+          const repeated = capture();
+          return {
+            before,
+            command: (await pending).status,
+            selected,
+            edge: early.edgeHighlight,
+            sameCost: early.submittedInstances === repeated.submittedInstances,
+            sameImage: early.pixels.every((value, i) => value === repeated.pixels[i]),
+            visible: early.pixels.some((value, i) => value !== clear.pixels[i]),
+          };
+        },
+        { graph: traceGraph(), adaptive, controlled },
+      );
+      await rows.dispose();
+      expect(result).toEqual({
+        before: { edgeId: 'e13', status: 'shown' },
+        command: 'cancelled',
+        selected: controlled ? ['R', 'n14'] : ['n14'],
+        edge: { edgeId: 'e14', status: 'shown' },
+        sameCost: true,
+        sameImage: true,
+        visible: true,
+      });
+    },
+  );
+}
+
+test('keeps the replacement interactive when the first description throws', async ({ page }) => {
+  await openTrace(page);
+  const rows = await page.evaluateHandle(traceRows);
+  const result = await rows.evaluate(async ({ map, first }, graph) => {
+    const { engine, layout, step, host, canvas } = window.runtimeLab;
+    const source = window.pyramidLab;
+    map.setEdgeHighlight(first);
+    const before = step().edgeHighlight;
+    source.onEdges = () => new Promise(() => {});
+    const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+    delete source.onEdges;
+    const snapshot = () => layout.packScene(layout.layoutGraph(graph));
+    // Focus the first snapshot on publication, before its initial description.
+    let focused = false;
+    const initial = new Proxy(snapshot(), {
+      getOwnPropertyDescriptor(target, key) {
+        if (!focused && !engine.pyramid && engine.interaction.getTarget('n1')) {
+          focused = true;
+          engine.interaction.setFocus('n1');
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    const failure = new Error('Description failed');
+    source.onDescribe = () => {
+      delete source.onDescribe;
+      engine.setScene(snapshot(), { routing: true });
+      engine.setEdgeHighlight('e14');
+      engine.interaction.setFocus('n14');
+      throw failure;
+    };
+    let reported = false;
+    try {
+      engine.setScene(initial, { routing: true });
+    } catch (error) {
+      if (error !== failure) {
+        throw error;
+      }
+      reported = true;
+    }
+    const label = host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
+    const edge = step().edgeHighlight;
+    const surface = canvas.parentElement!;
+    surface.focus();
+    surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    return {
+      before,
+      command: (await pending).status,
+      reported,
+      label,
+      edge,
+      trees: host.querySelectorAll('[role=tree]').length,
+      home: engine.interaction.focusedId,
+    };
+  }, traceGraph());
+  await rows.dispose();
+  expect(result).toEqual({
+    before: { edgeId: 'e13', status: 'shown' },
+    command: 'cancelled',
+    reported: true,
+    label: 'n14 in B',
+    edge: { edgeId: 'e14', status: 'shown' },
+    trees: 1,
+    home: 'R',
+  });
+});
+
 for (const stage of ['release', 'atlas', 'install', 'patch', 'graph upload'] as const) {
   test('exposes complete registrations during ' + stage, async ({ page }) => {
     // Plan has live rectangle instances when the outgoing map is released.
