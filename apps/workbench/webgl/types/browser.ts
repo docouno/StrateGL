@@ -226,7 +226,7 @@ const explorer = mount(document.createElement('div'), {
 });
 const navigation: PyramidNavigation | null = explorer.pyramid;
 // @ts-expect-error Graph installation does not set presentation preferences.
-live.setGraph(graph, { labelsVisible: true });
+live.setGraph(graph, { lod, labelsVisible: true });
 // @ts-expect-error Pyramid installation does not set presentation preferences.
 explorer.setScene(map, { lod, labelsVisible: true });
 if (navigation) {
