@@ -23,7 +23,7 @@ for (const name of ['direct', 'offsets', 'slots', 'prices']) {
     name === 'prices' ? data : new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4);
 }
 
-// Read the fixed-size body on demand. Only the addressing tables are preloaded.
+// Only addresses and byte prices are resident. Read each admitted body on demand.
 const scratch = new Uint32Array(words);
 function readRow(position) {
   const n = scratch.byteLength;
