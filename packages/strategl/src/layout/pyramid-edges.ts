@@ -117,6 +117,7 @@ function copyEnd(end: PyramidEdgeEnd): PyramidEdgeEnd {
     return Object.freeze({ entityId, terminal, portId: field(end, 'portId')! });
   }
   checkFields(fields, endFields);
+  check(!Object.hasOwn(end, 'portId'), 'Unlisted edge port');
   return Object.freeze({ entityId, terminal });
 }
 

@@ -215,6 +215,11 @@ it('matches key names independently of descriptor lookup and key order', () => {
   }
   const row = replace(edge, 'directed');
   expect(() => pyramidEdgeRowCost(row)).toThrow(RangeError);
+  const masked = new Proxy(
+    { ...edge.source, portId: 'west' },
+    { ownKeys: () => ['entityId', 'terminal'] },
+  );
+  expect(() => pyramidEdgeRowCost({ ...edge, source: masked })).toThrow(RangeError);
   for (const reply of [
     replace(found, 'edge'),
     replace(partial, 'complete'),
@@ -222,6 +227,7 @@ it('matches key names independently of descriptor lookup and key order', () => {
     replace({ ...first, status: 'budget' } as const, 'cursor'),
     { ...found, version: replace(version, 'layout', 'other') },
     { ...found, edge: row },
+    { ...found, edge: { ...edge, source: masked } },
     { ...found, edge: { ...edge, source: replace(edge.source, 'entityId') } },
     { ...found, edge: { ...edge, target: replace({ ...edge.target, portId: 'p' }, 'terminal') } },
     { ...partial, edges: replace([edge], '0') },

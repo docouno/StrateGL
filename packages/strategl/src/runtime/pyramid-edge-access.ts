@@ -37,11 +37,13 @@ export function commandKeys(value: object): PropertyKey[] {
 export function commandSignal(options: {
   readonly signal?: AbortSignalLike;
 }): AbortSignalLike | undefined {
+  const keys = commandKeys(options);
+  const present = Object.hasOwn(options, 'signal');
   check(
-    commandKeys(options).every((key) => key === 'signal'),
+    present ? keys.length === 1 && keys[0] === 'signal' : keys.length === 0,
     'Invalid command options',
   );
-  return validateAbortSignal(own(options, 'signal'));
+  return validateAbortSignal(present ? options.signal : undefined);
 }
 
 export function commandError(message: string): TypeError {

@@ -144,6 +144,9 @@ it('reads without touching detail state, and accepts only its own immutable snap
     { ownKeys: () => ['id', 'terminal', Symbol()] },
   );
   await expect(map.reveal(invalidHint)).rejects.toThrow(TypeError);
+  await expect(map.reveal('x', new Proxy({}, { ownKeys: () => ['signal'] }))).rejects.toThrow(
+    TypeError,
+  );
   await expect(map.reveal('x', { location: undefined } as never)).rejects.toThrow(TypeError);
   await expect(
     map.reveal('x', Object.create({ signal: new AbortController().signal }) as object),
@@ -182,6 +185,7 @@ it('rejects invalid requests and skips pre-aborted or copied handles without sup
     [],
     { signal: {} },
     { cursor: 1 },
+    new Proxy({ signal: AbortSignal.abort() }, { ownKeys: () => [] }),
     Object.create({ signal: null }) as object,
   ]) {
     await expect(map.loadEntityEdges(key, options as never)).rejects.toThrow(TypeError);
