@@ -198,11 +198,13 @@ it('charges and releases shared metrics exactly with installed packets, includin
   expect(measure).toHaveBeenCalledTimes(2);
   expect(candidates(next, camera, again)[0]).toBe(aName);
   next.evict(b, renderer);
+  expect(candidates(next, camera, again)).toEqual([aName]);
   expect(bName!.text).toBeUndefined();
   expect(aName!.text!.refs).toBe(1);
   expect(cache.has('B')).toBe(true);
   expect(cache.has('باب')).toBe(true);
   next.evict([...parts.values()].find((p) => p.summary.id === 'A1')!.ref.partId, renderer);
+  expect(candidates(next, camera, again)).toEqual([]);
   expect(cache.has('باب')).toBe(false);
   expect(cache.hasDynamic).toBe(false);
   next.release(renderer);

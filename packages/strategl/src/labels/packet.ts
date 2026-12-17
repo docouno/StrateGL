@@ -55,7 +55,9 @@ export function preparePacketLabels(part: InternalPyramidPart): PacketLabels | u
   return { owners: owners.sort(compare), titles };
 }
 
-function sift(rows: Owner[], i: number, end: number, item: Owner): void {
+type Candidates = (Owner | undefined)[];
+
+function sift(rows: Candidates, i: number, end: number, item: Owner): void {
   for (let child = i * 2 + 1; child < end; child = i * 2 + 1) {
     if (child + 1 < end && compare(rows[child]!, rows[child + 1]!) < 0) {
       child++;
@@ -71,7 +73,7 @@ function sift(rows: Owner[], i: number, end: number, item: Owner): void {
 
 // A single terminal is already ordered. Interleaved packets use an in-place
 // heap, so a moving camera never needs temporary sort storage.
-function sortVisible(rows: Owner[], count: number): void {
+function sortVisible(rows: Candidates, count: number): void {
   let i = 1;
   while (i < count && compare(rows[i - 1]!, rows[i]!) <= 0) {
     i++;
@@ -91,7 +93,8 @@ function sortVisible(rows: Owner[], count: number): void {
 
 export class PyramidLabels implements LabelSource {
   readonly cache: TextCache = new TextCache();
-  private readonly visible: Owner[] = [];
+  private readonly visible: Candidates = [];
+  private visibleCount = 0;
   private readonly projection = new LabelProjection();
 
   constructor(
@@ -105,7 +108,7 @@ export class PyramidLabels implements LabelSource {
   }
 
   remove(packet: PacketLabels): void {
-    this.visible.length = 0;
+    this.setVisibleCount(0);
     for (const owner of packet.owners) {
       this.cache.remove(owner.label);
       owner.text = undefined;
@@ -114,6 +117,15 @@ export class PyramidLabels implements LabelSource {
 
   at(i: number): Owner {
     return this.visible[i]!;
+  }
+
+  // Release owners on the first eviction in a batch without losing the
+  // storage needed to collect the surviving candidates on the next frame.
+  private setVisibleCount(count: number): void {
+    if (count < this.visibleCount) {
+      this.visible.fill(undefined, count, this.visibleCount);
+    }
+    this.visibleCount = count;
   }
 
   collect(
@@ -159,6 +171,7 @@ export class PyramidLabels implements LabelSource {
         }
       }
     }
+    this.setVisibleCount(count);
     sortVisible(visible, count);
     return count;
   }
