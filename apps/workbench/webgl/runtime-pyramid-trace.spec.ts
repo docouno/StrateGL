@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { createEdgeRouter, layoutGraph } from 'strategl/layout';
-import { namedMap } from './packet-names.js';
+import { stride } from './labels-geometry.js';
+import { destinationAnchors, namedMap } from './packet-names.js';
 import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
 
 function referencePaths() {
@@ -164,9 +165,29 @@ for (const mode of ['plan', 'isometric'] as const) {
   test(
     'prices one line against the active cut throughout a reversible blend in ' + mode,
     async ({ page }) => {
-      await openTrace(page, { mode, initial: namedMap(), labelsVisible: false });
+      const initial = namedMap();
+      const target = await openTrace(page, { mode, initial }, true);
+      // Capture the title before the packet containing the peak's name
+      // arrives. Both names use five glyphs from the same MSDF atlas.
+      const title = await page.evaluate((target) => {
+        const { engine, trace } = window.runtimeLab;
+        const rows = trace.labelDraws.at(-1)!.rows;
+        engine.setLabelsVisible(false);
+        window.pyramidLab.release(target);
+        return rows;
+      }, target);
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const { step, engine } = window.runtimeLab;
+            step();
+            return !!engine.interaction.getTarget('n14');
+          }),
+        )
+        .toBe(true);
       const handle = await page.evaluateHandle(traceRows);
-      const { off, on, labelled } = await handle.evaluate(({ first, map }, mode) => {
+      const reference = { mode, anchors: destinationAnchors(initial, target) };
+      const { off, on, labelled } = await handle.evaluate(({ first, map }, { mode, anchors }) => {
         const { engine, step, submissions, trace } = window.runtimeLab;
         const { interaction } = engine;
         interaction.select('R');
@@ -191,6 +212,7 @@ for (const mode of ['plan', 'isometric'] as const) {
             visibleInstances,
             idle,
           } = step(ms);
+          const anchor = anchors[detail === 'summary' ? 0 : 1]!;
           return {
             detail,
             detailTransition,
@@ -199,9 +221,8 @@ for (const mode of ['plan', 'isometric'] as const) {
             visibleInstances,
             idle,
             actual: submissions.at(-1)!.instances,
-            labels: trace.labelDraws
-              .slice(start)
-              .map((b) => b.rows.filter((_, i) => i % 11 === 10)),
+            labels: trace.labelDraws.slice(start).map((b) => b.rows),
+            anchor: engine.project(anchor.u, anchor.v, anchor.z, { x: 0, y: 0 }),
             selection: interaction.selection,
             focus: interaction.focusedId,
             targets: ['n1', 'n13', 'n0', 'n12', 'B', 'A1'].map((id) => !!interaction.getTarget(id)),
@@ -237,7 +258,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         const on = run(true);
         engine.setLabelsVisible(true);
         return { off, on, labelled: run(true) };
-      }, mode);
+      }, reference);
       const pairs = on.flatMap((f) =>
         f.detailTransition ? [[f.detailTransition.weightB, f.detailTransition.active]] : [],
       );
@@ -253,6 +274,8 @@ for (const mode of ['plan', 'isometric'] as const) {
       const fullCost = on.at(-2)!.actual - off.at(-2)!.actual;
       expect(portalCost).toBeGreaterThan(0);
       expect(fullCost).toBeGreaterThan(portalCost);
+      const glyphUVs = (rows: number[]) =>
+        rows.filter((_, i) => i >= 2 * stride && i % stride >= 6 && i % stride < 10);
       for (const [i, sample] of on.entries()) {
         const control = off[i]!;
         const { detailTransition: pair, actual } = control;
@@ -260,9 +283,16 @@ for (const mode of ['plan', 'isometric'] as const) {
         const cost = exact ? fullCost : portalCost;
         const ink = exact ? [2, 1, 4] : [2, 1, 0, 0, 0, 0, 0];
         const shown = sample.detailTransition;
+        const rows = labelled[i]!.labels[0]!;
+        expect(rows.filter((_, k) => k % stride === 10)).toEqual(ink);
+        expect(rows[0]! + 4).toBeCloseTo(sample.anchor.x, 3);
+        expect(rows[1]! + Math.sign(rows[5]!) * 9).toBeCloseTo(sample.anchor.y, 3);
+        if (!exact) {
+          expect(glyphUVs(rows)).toEqual(glyphUVs(title));
+        }
         expect(labelled[i]).toEqual({
           ...sample,
-          labels: [ink],
+          labels: [rows],
           submittedInstances: sample.submittedInstances + ink.length,
           actual: sample.actual + ink.length,
           detailTransition: shown && {

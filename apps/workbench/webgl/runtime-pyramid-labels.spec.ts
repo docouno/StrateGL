@@ -2,29 +2,14 @@ import { expect, test, type Page } from '@playwright/test';
 import type { ViewMode } from 'strategl';
 import { openPyramidPart } from 'strategl/layout';
 import { expectSeparated, stride } from './labels-geometry.js';
-import { destination, namedMap } from './packet-names.js';
+import { destination, destinationAnchors, namedMap } from './packet-names.js';
 import { limits, pyramidPage, ready } from './pyramid-fixture.js';
 import { openTrace, traceRows } from './trace-fixture.js';
 
 async function observe(page: Page, mode: ViewMode, only?: keyof typeof destination) {
   const initial = namedMap(only ? { [only]: destination[only] } : destination, only);
   const target = await openTrace(page, { mode, initial }, true);
-  const overview = openPyramidPart(
-    Uint8Array.from(initial.bytes).buffer,
-    { kind: 'root', ref: initial.root },
-    limits,
-  );
-  const entry = overview.children.find((c) => c.ref.partId === target)!;
-  const bytes = initial.parts.find((p) => p.ref.partId === target)!.bytes;
-  const leaf = openPyramidPart(Uint8Array.from(bytes).buffer, { kind: 'child', entry }, limits);
-  const anchors = [
-    entry.summary.fragment,
-    ...['n14', 'n13', 'n12'].map((id) => leaf.objects.find((o) => o.id === id)!),
-  ].map((row) => ({
-    u: row.u + row.spanU / 2,
-    v: row.v + row.spanV / 2,
-    z: 'height' in row ? row.height : 0,
-  }));
+  const anchors = destinationAnchors(initial, target);
   const edges = await page.evaluateHandle(traceRows);
   const result = await edges.evaluate(
     async ({ map, first, last }, { target, anchors, mode }) => {
@@ -271,9 +256,46 @@ for (const mode of ['plan', 'isometric'] as const) {
   );
 }
 
-test('spends only the space remaining after the route, hover, guides and debug rows', async ({
-  page,
-}) => {
+test('keeps uploaded route pages when a visibility change cancels the frame', async ({ page }) => {
+  await openTrace(page, { initial: namedMap(), labelsVisible: false });
+  const rows = await page.evaluateHandle(traceRows);
+  const result = await rows.evaluate(({ last, map }) => {
+    const lab = window.runtimeLab;
+    const { engine, step, trace, resetTrace } = lab;
+    const sizes = () => trace.writes.filter((w) => w.method === 'bufferData').map((w) => w.bytes);
+    const before = step().frameId;
+    resetTrace();
+    let seen = 0;
+    lab.afterUpload = ({ method }) => {
+      if (method === 'bufferData' && ++seen === 2) {
+        delete lab.afterUpload;
+        engine.setLabelsVisible(true);
+        engine.setLabelsVisible(false);
+      }
+    };
+    map.setEdgeHighlight(last);
+    const during = step().frameId;
+    const writes = sizes();
+    resetTrace();
+    const next = step();
+    return {
+      before,
+      during,
+      writes,
+      retry: sizes(),
+      status: next.edgeHighlight,
+      after: next.frameId,
+    };
+  });
+  await rows.dispose();
+  expect(result.writes).toHaveLength(2);
+  expect(result.during).toBe(result.before);
+  expect(result.after).toBe(result.before + 1);
+  expect(result.status).toEqual({ edgeId: 'e14', status: 'shown' });
+  expect(result.retry).toEqual([]);
+});
+
+test('spends only the space remaining after the route, hover and debug rows', async ({ page }) => {
   const initial = namedMap({ n14: destination.n14 });
   await openTrace(page, { initial, mode: 'isometric', accent: false, labelsVisible: false });
   const result = await page.evaluate(async () => {
