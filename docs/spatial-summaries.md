@@ -85,7 +85,7 @@ Installing a scene or pack, changing projection, losing the graphics context or 
 
 ## Label ownership
 
-On a local snapshot, only a primary region in summary shows its [container title](engine.md#map-labels). Opening it gives the space to visible child summaries and named objects in Coarse or Full parts. Promoted peaks, density blocks and technical groups get no separate names. An open parent stays untitled even when the host supplied no child names. During a reversal the active view controls both input and names, including the tie at half weight. Use direct scenes for prepared corridors and routes.
+On a local snapshot or [precomputed map](precomputed-maps.md#publish-names), only a primary region in summary shows its [container title](engine.md#map-labels). Opening it gives the space to visible child summaries and named objects in Coarse or Full parts. Promoted peaks, density blocks and technical groups get no separate names. An open parent stays untitled even when the host supplied no child names. During a reversal the active view controls both input and names, including the tie at half weight. On a precomputed map the parent carries each child title. Evicting a terminal removes its object names while the resident parent can still label the closed region. A single terminal follows the same rule when the root itself is in summary. Use direct scenes for prepared corridors and routes.
 
 ## Budget and recovery
 
@@ -141,12 +141,12 @@ The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 c
 
 ## Worker probe
 
-Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once using the [public pyramid format](precomputed-maps.md). A single client opens the root, follows B, then A and then B again. Each reply transfers one independent buffer. The original overview remains usable. The receiver builds zero indexes. The [mounted graph](#progressive-opening) uses the same summary and placement model, delivering the root overview and the complete hierarchy in two deliveries.
+Run `make test-transfer` after setup. A Chromium Worker builds the unlabelled [36-node fixture](../packages/strategl/test/summary-fixture.ts) once using the [public pyramid format](precomputed-maps.md). A single client opens the root, follows B, then A and then B again. Each reply transfers one independent buffer. The original overview remains usable. The receiver builds zero indexes. The [mounted graph](#progressive-opening) uses the same summary and placement model, delivering the root overview and the complete hierarchy in two deliveries.
 
 | Part | Bytes including index | Records | Index bytes |
 | --- | ---: | ---: | ---: |
-| Root with A and B summaries | 5,564 | 206 | 844 |
-| B with 24 exact objects | 6,236 | 207 | 1,732 |
-| A with A1 and A2 summaries | 3,392 | 125 | 424 |
+| Root with A and B summaries | 5,572 | 207 | 844 |
+| B with 24 exact objects | 6,244 | 208 | 1,732 |
+| A with A1 and A2 summaries | 3,400 | 126 | 424 |
 
-The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n21. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
+The opening including the root descriptor costs 5,642 bytes and 213 records with the probe's version strings. In both projections B resolves n12 and n21. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.

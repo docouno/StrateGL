@@ -34,11 +34,13 @@ Enter `n13` in **Map ID** and press Enter or **Go**. If the command succeeds whi
 
 To follow an edge, enter `n1` in **Map ID** and choose **List edges**. Select the `e13` row, then choose **Next page**. The first trace stays selected until you choose `e14` or **Off**. Alternatively enter `e14` in **Edge ID**, choose **Find edge** and select the result. The second link enters `n14.door14` from the right in plan view. The first enters `n13.door13` from above. When B is still loading both traces use the same entrance. **Last frame** reports the submitted path separately from the lookup result.
 
+Use **Labels** to compare the same camera pose with and without text. While B is closed, look for its title “Север” at the center of the region. Once B opens, the title gives way to object names. At the initial 1280 × 720 view, the higher priority name “باب A14” wins the collision. Zoom in near `n14` to read “Маяк” on `n13` alongside it. The letter and digits in A14 read left to right. The map delivers all names in the binary parts. The `names` URL setting affects only the three local label presets.
+
 Choose **Go to n14** to follow the selected endpoint. Listing `n14` instead lets you follow the incoming link back to `n1`. Edge files live under `/assets/precomputed/edges/`. Neither lookup changes the camera. Following a returned end uses its terminal directly. **Retry edges** repeats a failed lookup.
 
 Closing the drawer preserves the page and trace. A pending lookup or jump continues, and you can check its result when you return to **Controls**. A jump that finishes after you leave the form keeps browser focus where you moved it. **Reopen map** cancels pending commands and clears the page, trace and results.
 
-If a detail request fails, you can still use any visible ancestor. Restore connectivity and choose **Retry details** for the current view. The HUD refreshes map warnings when a frame is presented or a map state or error changes. A temporary limit during an outstanding request may appear only on the next update. **Reopen map** starts a fresh installation, including after an opening failure. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
+If a detail request fails, you can still use any visible ancestor. Restore connectivity and choose **Retry details** for the current view. The HUD refreshes map warnings when a frame is presented or a map state or error changes. A temporary limit during an outstanding request may appear only on the next update. **Reopen map** starts a fresh installation, including after an opening failure. You can change **Labels** while the root is loading or the map is unavailable. The first successful frame uses that setting. See the [map guide](precomputed-maps.md) for the host contract and [navigation benchmark](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) for the million-object trials.
 
 ## Selectable spatial summaries
 
@@ -79,7 +81,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
-| `labels` | `1` shows host names on label presets, `0` hides them | `1` |
+| `labels` | `1` shows eligible names on label presets and `precomputed`, `0` hides them | `1` |
 | `names` | `base` or `multilingual` on label presets | `base` |
 | `motion` | `system`, `reduce`, `allow` | `system` |
 | `preview` | `iso`, `plan`, `both` | `both` |

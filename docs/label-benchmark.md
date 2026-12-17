@@ -11,6 +11,8 @@ Each case starts in dark Prisms at 800 × 500 CSS pixels and DPR 1, with the dra
 
 Each wheel burst targets a sequence of projected unit lengths in CSS pixels. Its off-center anchor pans the camera as it zooms. The frame observer dispatches the next input before returning, so there is no idle gap or host round trip between commands. Each burst returns to the starting pose. The harness warms and repeats the sequence without labels, enables the preset's names through URL navigation, then warms and repeats it with labels. It repeats the pair in reverse order (`onAgain`, `offAgain`) to expose order effects, then enables names once more. Every phase ends with at least 200 ms of idle time with no new animation request or frame ID.
 
+The `hide` phase calls `engine.setLabelsVisible(false)` through the Workbench preference. The dictionary stays installed. These paired trials fit in the atlas, so the replay rejects duplicate glyph and shaped run uploads across the entire sequence, including the first frame after showing names again.
+
 The multilingual street trial finally supplies a local copy of Liberation Mono under the first family in the Workbench stack. This changes the raster of the mixed Arabic and Latin street name. The harness waits for the face and the next submission before checking idle again. This phase stays outside the paired samples.
 
 ## Reading the report

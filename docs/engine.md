@@ -93,7 +93,7 @@ Pass `scene: { source, limits, cache }` with a positive `lod.maxInstances`. The 
 | State | Behavior |
 | --- | --- |
 | `loading` | The engine requests the root and waits for a successful frame. Subscriptions on the current interaction handle attach when this frame commits. |
-| `ready` | A complete frame with working input has been submitted. `engine.pyramid` now exposes [`reveal`](precomputed-maps.md#return-to-an-id), `retry` and [edge lookup and highlighting](precomputed-maps.md#trace-one-edge). A detail failure keeps the map ready, with `error: null` and diagnostic information in `detail`. |
+| `ready` | A complete frame with working input and the latest label visibility has been submitted. `engine.pyramid` now exposes [`reveal`](precomputed-maps.md#return-to-an-id), `retry` and [edge lookup and highlighting](precomputed-maps.md#trace-one-edge). A detail failure keeps the map ready, with `error: null` and diagnostic information in `detail`. |
 | `error` | Opening failed. The view is empty. Inspect `pyramid.error` and, for an instance limit failure, `requiredInstances`. Retry by installing the scene again. |
 
 On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do next.
@@ -102,7 +102,7 @@ On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do 
 - `evictions` counts parts removed in this installation. `budgetBlocked` counts regions where a packet limit or the current cache budget prevents further loading. Resuming an evicted path includes the cost of reaching the next untested part. Waiting for a free request slot alone does not count. The [rendering diagnostics](#retained-data-and-diagnostics) separately describe the instance budget.
 - `failed` counts failed visible reads. `lastError` is either `null` or `{ operation, partId, error }`, with operation `'locate'` or `'part'` and a nullable part ID. Call `engine.pyramid.retry()` to repeat failed reads still needed by the current view. Leaving a region and returning also allows a fresh attempt. To retry a failed ID lookup, issue a new `reveal` command.
 
-Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle cancels `reveal` and `loadEntityEdges` and ignores `retry` and `setEdgeHighlight`. An edge read reports its own outcome, independently of `pyramid.detail`. To retry it, repeat the edge command.
+Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. It discards the previous map’s names and keeps the engine’s visibility setting. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle cancels `reveal` and `loadEntityEdges` and ignores `retry` and `setEdgeHighlight`. An edge read reports its own outcome, independently of `pyramid.detail`. To retry it, repeat the edge command.
 
 To revoke access, stop serving the old publication, drop host-owned values and pending confirmations, then call `engine.setScene(null)`. This synchronously hides the canvas, releases cached data and removes input, selections, pending work and accessibility labels, even without browser focus. Revocation also detaches subscriptions queued during loading. Late responses and WebGL context restoration cannot bring back the withdrawn map.
 
@@ -120,7 +120,19 @@ Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setS
 
 ## Map labels
 
-Map labels require a placed `SceneSnapshot`. Progressive graphs and precomputed maps reject the `labels` option. Switching to either source or clearing the scene drops all names. Calling `setLabels` without a placed snapshot throws.
+Set `labelsVisible` when calling `mount` (default `true`). Call `engine.setLabelsVisible(false)` to hide all visual names or `engine.setLabelsVisible(true)` to show eligible names. Both inputs take a boolean. The preference belongs to the engine and survives scene changes, revocation and context restoration. You can set it before a map becomes ready, while the scene is empty or while displaying a progressive graph. The next frame uses the latest setting.
+
+Hiding labels leaves their data in place. It keeps the camera, gesture, selection, focus, detail transition and requested route. It does not trigger a packet read or change the price of geometry. A committed hidden frame clears placement history. Showing labels again recomputes placement using current fonts. To withdraw access to a map, [revoke the scene](#opening-and-revoking-a-map).
+
+| Source | Supply names |
+| --- | --- |
+| [Precomputed map](precomputed-maps.md#publish-names) | Use `labelFor` at build time. The engine reads titles and exact names with their packets. Publish a new version to change them. |
+| Placed `SceneSnapshot` | Use `labels` on installation or `engine.setLabels` to replace the entire set in place. |
+| Progressive graph | No map labels. The engine keeps your visibility preference for the next scene. |
+
+Only placed snapshots accept the `labels` option or `setLabels`. Neither the navigation handle nor individual scene options carry a visibility setting.
+
+### Supply snapshot labels
 
 Options and label fields may use getters. For a manually constructed snapshot, follow the [data property rules for IDs and revisions](spatial-snapshots.md#reading-the-snapshot).
 
@@ -134,10 +146,15 @@ const names: MapLabel[] = [
   { kind: 'container', id: scene.containers[0]!.id, text: '東京駅', priority: 1 },
 ];
 engine.setLabels(names);
-engine.setLabels([]); // Hide all text.
+engine.setLabelsVisible(false);
+engine.setLabelsVisible(true);
 ```
 
+An empty array removes the names. Updating names while hidden replaces the data without waking an idle view.
+
 The host supplies the exact text and a finite numeric priority. Each pair of `kind` and `id` must identify a single existing `container`, `corridor`, `landmark` or `node`. Different owners can share text. A corridor can share its ID with a node. The engine copies the input and rejects a sparse list, duplicate owner, invalid reference or malformed entry synchronously, leaving the current set in place. Empty and whitespace-only strings are invalid. Keep leading, internal and trailing spaces where needed. Supply a single line in logical reading order. Control characters, line separators and unpaired surrogates suppress the whole visual name.
+
+### Placement and font coverage
 
 Printable ASCII and basic Cyrillic use an embedded font. For other scripts, set the container’s CSS `font-family` before mounting and provide suitable fonts, including a color emoji font where needed. The engine measures the complete line, including joins, combining marks and mixed text directions. When a matching face finishes loading, the next frame rechecks the affected names and their neighbors. A wider name may displace a lower priority one. A name that cannot be rasterized or reserved in full stays hidden. See [font coverage and limits](map-font.md).
 
@@ -149,7 +166,7 @@ Higher priorities go first. Ties use container, corridor, landmark, node order, 
 
 To keep the underlying map recognizable even without collisions, placement stops when the next eligible label would take the combined padded rectangles above 6% of the viewport. A newly appearing label needs 2% headroom within that allowance. If a retained position exceeds the allowance, the engine checks the same name once with the entry thresholds before deciding where to stop. This keeps the result stable on redraw. The first fitting label can exceed the area allowance. The [adaptive instance limit](spatial-summaries.md#budget-and-recovery) always applies.
 
-Map labels have no interaction targets. Picking through a plaque, changing names or clearing them preserves the geometry and keyboard order. Provide full accessible names independently through `accessibility.describeTarget`. Pack changes and attribute patches retain names and update their placement against the new geometry.
+Map labels have no interaction targets. Picking through a plaque, changing names or clearing them preserves the geometry and keyboard order. Provide full accessible names independently through `accessibility.describeTarget`. On a snapshot, pack changes and attribute patches retain names and update their placement against the new geometry.
 
 ## Highlight one edge
 
@@ -207,7 +224,7 @@ In a local snapshot a scalar update looks up one source row and patches its reta
 - `chunkUploads` and `previewChunkUploads` count complete geometry registrations uploaded since the previous successful frame. `attributeUploadBytes` counts actual attribute range writes in the same interval. Initial upload and restore count toward the first successful frame of their context generation.
 - `visibleInstances` counts exact node and landmark envelopes in the main CSS frustum, including one per visible promoted object. Blocks and hidden objects contribute zero. `detail` is `summary`, `coarse`, `full`, `mixed` or `empty` for adaptive scenes. In direct mode it is the ordinary assembly level. `viewMode` gives the projection of the last successful frame.
 - `detailTransition` is `null` for a single view, including the first and last frames of a transition. During a blend it is a frozen snapshot of `{ weightB, active, submittedA, submittedB }`. The weight of view B is strictly between 0 and 1. `active` is `'a'` or `'b'` and identifies the view described by `detail` and `visibleInstances`.
-- `submittedInstances` counts all main-view instanced rows. During a blend it equals `submittedA + submittedB`. Each side stays within `lod.maxInstances`. The active side pays for interactive lines and, on placed snapshots, complete labels. Each visible base glyph or cached CJK character costs one row. A browser-shaped line costs one row in total. Each screen label adds two rows for its plaque and pointer. Preview windows are separate.
+- `submittedInstances` counts all main-view instanced rows. During a blend it equals `submittedA + submittedB`. Each side stays within `lod.maxInstances`. The active side pays for interactive lines and complete labels, including names from precomputed parts. Each visible base glyph or cached CJK character costs one row. A browser-shaped line costs one row in total. Each screen label adds two rows for its plaque and pointer. Preview windows are separate.
 - Budget diagnostics follow the latest detail decision even while another view is active. `deferredExpansions` counts remaining eligible steps blocked by the budget or its reserve. An expansion that would hide every surface is ineligible. When coverage fails, the main view clears and both submitted and visible instance counts fall to zero. A numeric `requiredInstances` gives the minimum budget for a fresh attempt at this pose, including the [expansion reserve](spatial-summaries.md#choosing-detail). The value is `null` on success, offscreen or when a fresh attempt cannot open the only visible roof. In that last case, [zoom in to the 6 CSS px entry threshold](spatial-summaries.md#budget-and-recovery).
 - `dpr` reports the window's device pixel ratio at that frame. GPU size limits can reduce the backing buffer scale on either axis while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
 - `idle` means the ready engine has no pending or in-progress frame. During `onFrame(frameId)` the successful frame is available, and the engine is still processing that frame. Use `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
