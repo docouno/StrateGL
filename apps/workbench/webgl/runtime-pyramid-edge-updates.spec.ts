@@ -89,71 +89,106 @@ for (const [mode, adaptive, controlled] of [
   );
 }
 
-test('keeps the replacement interactive when the first description throws', async ({ page }) => {
-  await openTrace(page);
-  const rows = await page.evaluateHandle(traceRows);
-  const result = await rows.evaluate(async ({ map, first }, graph) => {
-    const { engine, layout, step, host, canvas } = window.runtimeLab;
-    const source = window.pyramidLab;
-    map.setEdgeHighlight(first);
-    const before = step().edgeHighlight;
-    source.onEdges = () => new Promise(() => {});
-    const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
-    delete source.onEdges;
-    const snapshot = () => layout.packScene(layout.layoutGraph(graph));
-    // Focus the first snapshot on publication, before its initial description.
-    let focused = false;
-    const initial = new Proxy(snapshot(), {
-      getOwnPropertyDescriptor(target, key) {
-        if (!focused && !engine.pyramid && engine.interaction.getTarget('n1')) {
-          focused = true;
+for (const replacement of ['another snapshot', 'the same snapshot', 'labels only'] as const) {
+  test('handles ' + replacement + ' when the first description throws', async ({ page }) => {
+    await openTrace(page);
+    const rows = await page.evaluateHandle(traceRows);
+    const result = await rows.evaluate(
+      async ({ map, first }, { graph, replacement }) => {
+        const runtime = window.runtimeLab;
+        const { engine, layout, step, host, canvas } = runtime;
+        const source = window.pyramidLab;
+        map.setEdgeHighlight(first);
+        const before = step().edgeHighlight;
+        source.onEdges = () => new Promise(() => {});
+        const pending = map.loadEntityEdges({ kind: 'edge', edgeId: 'e14' });
+        delete source.onEdges;
+        const snapshot = () => layout.packScene(layout.layoutGraph(graph));
+        const initial = snapshot();
+        runtime.afterUpload = () => {
+          delete runtime.afterUpload;
           engine.interaction.setFocus('n1');
+        };
+        const failure = new Error('Description failed');
+        source.onDescribe = () => {
+          delete source.onDescribe;
+          const labels = [{ kind: 'node' as const, id: 'n14', text: 'Renamed', priority: 1 }];
+          if (replacement === 'labels only') {
+            engine.setLabels(labels);
+          } else {
+            const next = replacement === 'another snapshot' ? snapshot() : initial;
+            engine.setScene(next, { routing: true, labels });
+          }
+          engine.setEdgeHighlight('e14');
+          engine.interaction.setFocus('n14');
+          throw failure;
+        };
+        let reported = false;
+        try {
+          engine.setScene(initial, { routing: true });
+        } catch (error) {
+          if (error !== failure) {
+            throw error;
+          }
+          reported = true;
         }
-        return Reflect.getOwnPropertyDescriptor(target, key);
+        const label = host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
+        const edge = step().edgeHighlight;
+        const surface = canvas.parentElement!;
+        surface.focus();
+        surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+        return {
+          before,
+          command: (await pending).status,
+          reported,
+          label: label ?? null,
+          edge,
+          trees: host.querySelectorAll('[role=tree]').length,
+          home: engine.interaction.focusedId,
+        };
       },
+      { graph: traceGraph(), replacement },
+    );
+    await rows.dispose();
+    // Only a new installation supersedes the failing one.
+    const installed = replacement !== 'labels only';
+    expect(result).toEqual({
+      before: { edgeId: 'e13', status: 'shown' },
+      command: 'cancelled',
+      reported: true,
+      label: installed ? 'n14 in B' : null,
+      edge: installed ? { edgeId: 'e14', status: 'shown' } : null,
+      trees: installed ? 1 : 0,
+      home: installed ? 'R' : null,
     });
-    const failure = new Error('Description failed');
-    source.onDescribe = () => {
-      delete source.onDescribe;
-      engine.setScene(snapshot(), { routing: true });
-      engine.setEdgeHighlight('e14');
-      engine.interaction.setFocus('n14');
-      throw failure;
+  });
+}
+
+test('keeps the camera move requested in the first description of a reused snapshot', async ({
+  page,
+}) => {
+  await openTrace(page, { mode: 'plan' });
+  const result = await page.evaluate((graph) => {
+    const runtime = window.runtimeLab;
+    const { engine, layout, step, canvas } = runtime;
+    const snapshot = layout.packScene(layout.layoutGraph(graph));
+    runtime.afterUpload = () => {
+      delete runtime.afterUpload;
+      engine.interaction.setFocus('n1');
     };
-    let reported = false;
-    try {
-      engine.setScene(initial, { routing: true });
-    } catch (error) {
-      if (error !== failure) {
-        throw error;
-      }
-      reported = true;
-    }
-    const label = host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
-    const edge = step().edgeHighlight;
-    const surface = canvas.parentElement!;
-    surface.focus();
-    surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    window.pyramidLab.onDescribe = () => {
+      delete window.pyramidLab.onDescribe;
+      engine.setScene(snapshot, { routing: true });
+      engine.flyTo({ centerU: 4, centerV: 17, zoom: 3 }, 0);
+    };
+    engine.setScene(snapshot, { routing: true });
+    step();
     return {
-      before,
-      command: (await pending).status,
-      reported,
-      label,
-      edge,
-      trees: host.querySelectorAll('[role=tree]').length,
-      home: engine.interaction.focusedId,
+      point: engine.project(4, 17, 0, { x: 0, y: 0 }),
+      center: { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 },
     };
   }, traceGraph());
-  await rows.dispose();
-  expect(result).toEqual({
-    before: { edgeId: 'e13', status: 'shown' },
-    command: 'cancelled',
-    reported: true,
-    label: 'n14 in B',
-    edge: { edgeId: 'e14', status: 'shown' },
-    trees: 1,
-    home: 'R',
-  });
+  expect(result.point).toEqual(result.center);
 });
 
 for (const stage of ['release', 'atlas', 'install', 'patch', 'graph upload'] as const) {

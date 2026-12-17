@@ -2188,6 +2188,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function install(binding: ExplicitSceneBinding | PyramidBinding): void {
     const token = lifetime;
+    const revision = generation;
     mutate(() => {
       try {
         scene = binding;
@@ -2199,16 +2200,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (binding.overview) {
           presentation!.reset(true);
         }
-        connect(binding);
+        // Upload and accessibility callbacks can already move the camera.
         if (binding.storage === 'snapshot' && scene === binding && !backendFailed()) {
           fit = autoFit(binding.bounds);
           if (confirmSurfaceSize()) {
             applyFit();
           }
         }
+        if (token !== lifetime) {
+          return;
+        }
+        connect(binding);
         invalidate();
       } catch (error) {
-        if (!disposed && token === lifetime && scene === binding) {
+        // Reinstalling the same snapshot keeps both the binding and the controller.
+        if (!disposed && token === lifetime && revision === generation && scene === binding) {
           if (binding.storage === 'pyramid') {
             failSource(error);
             return;
