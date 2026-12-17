@@ -1,6 +1,97 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
+for (const replay of [false, true]) {
+  for (const stage of ['bindBuffer', 'vertexAttribPointer'] as const) {
+    test(
+      'releases borrowed ground at ' + stage + (replay ? ' during replay' : ' during upload'),
+      async ({ page }) => {
+        await mountRenderer(page);
+        const result = await page.evaluate(
+          async ({ replay, stage }) => {
+            const lab = window.renderLab;
+            const { gl, canvas, backend, trace } = lab;
+            await lab.ready;
+            function event(name: string) {
+              return new Promise((resolve) =>
+                canvas.addEventListener(name, resolve, { once: true }),
+              );
+            }
+            const original = [new Float32Array([-2, 0, 1, 1]), new Float32Array([0, 0, 1, 1])];
+            const register = () =>
+              backend.setChunk('a', {
+                ...lab.chunk(),
+                ground: original.map((rectangles) => ({ rectangles, color: [1, 0, 0, 1] })),
+              });
+            const ext = gl.getExtension('WEBGL_lose_context')!;
+            if (replay) {
+              register();
+              const lost = event('webglcontextlost');
+              ext.loseContext();
+              await lost;
+              await new Promise(requestAnimationFrame);
+              lab.reset();
+            }
+            let released = false;
+            const previous = gl[stage].bind(gl);
+            Object.defineProperty(gl, stage, {
+              value(...args: unknown[]) {
+                Reflect.apply(previous, gl, args);
+                if (
+                  !released &&
+                  (stage !== 'bindBuffer' || (args[0] === gl.ARRAY_BUFFER && args[1]))
+                ) {
+                  released = true;
+                  backend.setChunk('a', null);
+                  structuredClone(original, { transfer: original.map((r) => r.buffer) });
+                  // Reuse both the ID and geometry revision.
+                  backend.setChunk('a', {
+                    ...lab.chunk(),
+                    ground: [{ rectangles: new Float32Array([-2, -2, 4, 4]), color: [0, 1, 0, 1] }],
+                  });
+                }
+              },
+            });
+            if (replay) {
+              const restored = event('webglcontextrestored');
+              ext.restoreContext();
+              await restored;
+              while (backend.state === 'pending') {
+                await new Promise(requestAnimationFrame);
+              }
+            } else {
+              register();
+            }
+            const drew = backend.draw(lab.frame(lab.camera('plan', 16), ['a']));
+            const pixel = lab.pixel(64, 64);
+            backend.dispose();
+            const uploads = trace.writes
+              .filter((write) => write.path === 'bufferData')
+              .map((write) => write.bytes);
+            return {
+              released,
+              uploads,
+              drew,
+              pixel,
+              error: gl.getError(),
+              remaining: trace.created.length - trace.deleted.length,
+            };
+          },
+          { replay, stage },
+        );
+        expect(result).toEqual({
+          released: true,
+          uploads: stage === 'bindBuffer' ? [16] : [16, 16],
+          drew: true,
+          pixel: [0, 255, 0, 255],
+          error: 0,
+          remaining: 0,
+        });
+      },
+    );
+  }
+}
+
 for (const stage of ['atlas', 'template', 'chunk', 'overlay', 'loss', 'replace'] as const) {
   test('reconciles an interruption during retained scene replay — ' + stage, async ({ page }) => {
     await mountRenderer(page);

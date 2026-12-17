@@ -272,15 +272,9 @@ function checkGround(batch: GroundBatch): void {
   }
 }
 
-export function readPolylines(
-  batches: readonly PolylineBatch[],
-  copyBorrowed = false,
-): PolylineBatch[] {
+export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[] {
   return batches.map(({ segments, width, widthUnit, color, dash }) => ({
-    segments:
-      copyBorrowed && isTypedArray(segments, 'Float64Array')
-        ? new Float64Array(segments)
-        : segments,
+    segments,
     width,
     widthUnit,
     color: readPaint(color),
@@ -535,11 +529,7 @@ export function validateChunk(
   return bounds;
 }
 
-export function readChunk(
-  source: RenderChunk,
-  geometryRevision: number,
-  copyBorrowed = false,
-): RenderChunk {
+export function readChunk(source: RenderChunk, geometryRevision: number): RenderChunk {
   const { originU, originV, ground, polylines, volumes } = source;
   return {
     originU,
@@ -549,14 +539,11 @@ export function readChunk(
       ? {}
       : {
           ground: ground.map(({ rectangles, color }) => ({
-            rectangles:
-              copyBorrowed && isTypedArray(rectangles, 'Float32Array')
-                ? new Float32Array(rectangles)
-                : rectangles,
+            rectangles,
             color: readPaint(color),
           })),
         }),
-    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines, copyBorrowed) }),
+    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines) }),
     ...(volumes === undefined
       ? {}
       : {
@@ -573,8 +560,7 @@ export function readChunk(
             );
             return {
               template,
-              geometry:
-                bounds === undefined && !copyBorrowed ? geometry : new Float64Array(geometry),
+              geometry: bounds === undefined ? geometry : new Float64Array(geometry),
               attributes: new Float32Array(attributes),
               material: typeof material === 'string' ? material : [...material],
               ...(bounds === undefined ? {} : { bounds: { ...bounds } }),

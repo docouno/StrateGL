@@ -148,7 +148,15 @@ test('patches ordered instance streams transactionally and replays their latest 
   });
 });
 
-for (const stage of ['chunk', 'atlas', 'replay', 'attributes', 'template', 'pixels'] as const) {
+for (const stage of [
+  'chunk',
+  'atlas',
+  'replay',
+  'attributes',
+  'template',
+  'pixels',
+  'retired',
+] as const) {
   test('keeps instance data valid across a nested update — ' + stage, async ({ page }) => {
     await mountRenderer(page);
     const result = await page.evaluate(async (stage) => {
@@ -165,6 +173,8 @@ for (const stage of ['chunk', 'atlas', 'replay', 'attributes', 'template', 'pixe
       const chunk = lab.chunk([lab.volume([-3, -1, 0, 1, 2, 1], [1, 1, 1, 0]), target]);
       backend.setChunk('page', chunk);
       const frame = lab.frame(lab.camera('plan', 16), ['page']);
+      const uploads = () => trace.writes.filter((write) => write.path === 'bufferData').length;
+      const initialUploads = uploads();
       const atlas = lab.atlas();
       const next = {
         ...atlas,
@@ -191,6 +201,11 @@ for (const stage of ['chunk', 'atlas', 'replay', 'attributes', 'template', 'pixe
           backend.setMaterialAtlas(temp);
           backend.setMaterialAtlas(atlas);
           structuredClone(temp, { transfer: [temp.albedo.buffer, temp.masks.buffer] });
+        } else if (stage === 'retired') {
+          // Both the registration and its patch expire before the queue drains.
+          backend.setChunk('temp', lab.chunk([target]));
+          backend.patchInstances('temp', [{ batch: 0, offset: 0, materials: ['neighbor'] }]);
+          backend.setChunk('temp', null);
         }
         const attributes = new Float32Array([1, 0, 0, 0]);
         backend.patchInstances('page', [{ batch: 1, offset: 0, attributes }]);
@@ -246,6 +261,7 @@ for (const stage of ['chunk', 'atlas', 'replay', 'attributes', 'template', 'pixe
       backend.dispose();
       return {
         interrupted,
+        newUploads: uploads() - initialUploads,
         drew,
         first,
         drewAgain,
@@ -269,6 +285,9 @@ for (const stage of ['chunk', 'atlas', 'replay', 'attributes', 'template', 'pixe
       state: 'ready',
       error: 0,
     });
+    if (stage === 'retired') {
+      expect(result.newUploads).toBe(0);
+    }
     expect(result.deleted).toEqual(result.created);
   });
 }

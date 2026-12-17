@@ -259,11 +259,12 @@ function createBackend(
   function uploadChunk(
     active: WebGLRenderer,
     id: ResourceId,
-    chunk: RegisteredChunk,
-    isCurrent?: () => boolean,
+    source: RenderChunk,
+    preview: boolean,
+    isCurrent: () => boolean,
   ): void {
-    if (active.setChunk(id, chunk, isCurrent)) {
-      if (chunk.preview) {
+    if (active.setChunk(id, source, isCurrent)) {
+      if (preview) {
         pendingPreviewUploads++;
       } else {
         pendingChunkUploads++;
@@ -354,7 +355,7 @@ function createBackend(
         if (uploadedChunks.get(id) === chunk) {
           continue;
         }
-        uploadChunk(generation, id, chunk, stillSyncing);
+        uploadChunk(generation, id, chunk.source, chunk.preview, stillSyncing);
         if (!stillSyncing()) {
           uploadedChunks.set(id, null);
           continue sync;
@@ -508,11 +509,6 @@ function createBackend(
     return state !== 'disposed' && state !== 'failed';
   }
 
-  // A standalone caller may release a borrowed stream before a queued upload.
-  function needsSnapshot(): boolean {
-    return !ownsContext && bindingOwner !== null && state === 'ready';
-  }
-
   // A host can replace the scene inside a GL call. Descriptors change
   // immediately, but the current upload or draw still owns the bindings.
   // Drain nested writes in order before returning to the outer caller.
@@ -635,33 +631,36 @@ function createBackend(
   function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
     retainedRevision++;
     chunks.set(id, chunk);
-    updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
+    // Keep this write's material IDs, but borrow its geometry only until
+    // release. The host can immediately reuse both the ID and the revision.
+    const { source, preview } = chunk;
+    updateGpu(
+      (active) => uploadChunk(active, id, source, preview, () => chunks.get(id) === chunk),
+      'Update render chunk',
+    );
   }
 
   function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
     retainedRevision++;
     overlays.set(id, overlay);
-    updateGpu(
-      (active) =>
+    updateGpu((active) => {
+      if (overlays.get(id) === overlay) {
         active.setOverlay(
           id,
           overlay,
-          () =>
-            renderer === active &&
-            state === 'ready' &&
-            !context.isContextLost() &&
-            overlays.get(id) === overlay,
-        ),
-      'Update render overlay',
-    );
+          () => !context.isContextLost() && renderer === active && overlays.get(id) === overlay,
+        );
+      }
+    }, 'Update render overlay');
   }
 
   function installSceneChunk(id: ResourceId, data: ChunkData, overlay?: RenderOverlay): void {
     if (!canUpdate()) {
       return;
     }
-    storeChunk(id, { ...data, preview: false });
-    if (overlay && canUpdate()) {
+    const chunk = { ...data, preview: false };
+    storeChunk(id, chunk);
+    if (overlay && chunks.get(id) === chunk) {
       storeOverlay(id, overlay);
     }
   }
@@ -808,7 +807,7 @@ function createBackend(
       if (chunks.get(id)?.source.geometryRevision === geometryRevision) {
         return;
       }
-      const prepared = readChunk(source, geometryRevision, needsSnapshot());
+      const prepared = readChunk(source, geometryRevision);
       const previous = chunks.get(id);
       if (!canUpdate() || previous?.source.geometryRevision === geometryRevision) {
         return;
@@ -837,9 +836,12 @@ function createBackend(
       const source = bindingOwner ? forkPatchedMaterials(owner.source, ranges) : owner.source;
       applyInstancePatches(source, ranges);
       retainedRevision++;
-      // A pending upload may already have consumed the old instance data.
-      if (state === 'pending' || source !== owner.source) {
+      if (state === 'pending') {
+        // Replay may already have consumed the old instance data.
         chunks.set(id, { ...owner, source });
+      } else {
+        // A patch keeps the registration alive for earlier queued writes.
+        owner.source = source;
       }
       updateGpu((active) => active.patchInstances(id, source, ranges));
     },
@@ -858,7 +860,7 @@ function createBackend(
       const { revision, dynamic } = overlay;
       checkRevision(revision);
       check(dynamic === undefined || typeof dynamic === 'boolean', 'Invalid overlay usage');
-      const polylines = readPolylines(overlay.polylines, needsSnapshot());
+      const polylines = readPolylines(overlay.polylines);
       checkLines(polylines);
       if (!canUpdate()) {
         return;

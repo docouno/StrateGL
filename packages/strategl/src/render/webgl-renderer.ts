@@ -674,13 +674,22 @@ export class WebGLRenderer {
     this.attribute(2, 2, VERTEX_STRIDE, 6, 0);
   }
 
-  private mesh(data: Float32Array, count: number, dynamic = false): Mesh {
+  private mesh(
+    data: Float32Array,
+    count: number,
+    dynamic = false,
+    isCurrent?: () => boolean,
+  ): Mesh {
     const gl = this.gl;
     const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
     gl.bindVertexArray(vao);
     const buffer = this.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    // Ground rectangles are borrowed directly. Even binding the buffer can
+    // release them. The caller retires the unfinished mesh in that case.
+    if (!isCurrent || isCurrent()) {
+      gl.bufferData(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    }
     return { vao, buffer, count };
   }
 
@@ -834,7 +843,11 @@ export class WebGLRenderer {
 
   patchInstances(id: ResourceId, source: RenderChunk, updates: readonly InstanceRange[]): void {
     const { gl } = this;
-    const volumes = this.chunks.get(id)!.volumes;
+    const volumes = this.chunks.get(id)?.volumes;
+    if (!volumes) {
+      // The upload this queued patch followed was cancelled before publication.
+      return;
+    }
     const rebuilt = new Set<number>();
     for (const update of updates) {
       const { batch, offset, count, geometry, attributes, materials } = update;
@@ -898,7 +911,7 @@ export class WebGLRenderer {
     this.resources.check('Update retained instance ranges');
   }
 
-  setChunk(id: ResourceId, data: ChunkData | null, isCurrent?: () => boolean): boolean {
+  setChunk(id: ResourceId, source: RenderChunk | null, isCurrent?: () => boolean): boolean {
     const gl = this.gl;
     let uploaded = false;
     const old = this.chunks.get(id);
@@ -908,18 +921,19 @@ export class WebGLRenderer {
       this.removeMeshes(old.volumes);
       this.chunks.delete(id);
     }
-    if (data) {
-      const { source } = data;
+    if (source) {
       const ground: GroundMesh[] = [];
       const lines: LineMesh[] = [];
       const volumes: VolumeMesh[] = [];
-      const interrupt = (mesh: Mesh) => {
+      const interrupt = (mesh?: Mesh) => {
         if (!isCurrent || isCurrent()) {
           return false;
         }
-        // This mesh has not been published or shared yet.
-        this.resources.remove(mesh.vao);
-        this.resources.remove(mesh.buffer);
+        if (mesh) {
+          // This mesh has not been published or shared yet.
+          this.resources.remove(mesh.vao);
+          this.resources.remove(mesh.buffer);
+        }
         this.removeMeshes(ground);
         this.removeMeshes(lines);
         this.removeMeshes(volumes);
@@ -928,13 +942,18 @@ export class WebGLRenderer {
         return true;
       };
       for (const batch of source.ground ?? EMPTY) {
+        if (interrupt()) {
+          return false;
+        }
         const item = retainMesh(this.groundMeshes, batch, () => {
-          const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
+          const mesh = this.mesh(
+            batch.rectangles,
+            batch.rectangles.length / GROUND_STRIDE,
+            false,
+            isCurrent,
+          );
           if (interrupt(mesh)) {
             return;
-          }
-          if (isCurrent) {
-            this.bindMesh(mesh);
           }
           this.attribute(0, 4, GROUND_STRIDE, 0, 1);
           uploaded ||= mesh.count > 0;
@@ -946,8 +965,11 @@ export class WebGLRenderer {
         ground.push(item);
       }
       for (const batch of source.polylines ?? EMPTY) {
+        if (interrupt()) {
+          return false;
+        }
         const item = retainMesh(this.chunkLineMeshes, batch, () => {
-          const mesh = this.lineMesh(batch, false, undefined, isCurrent);
+          const mesh = this.lineMesh(batch);
           if (interrupt(mesh)) {
             return;
           }
@@ -960,6 +982,9 @@ export class WebGLRenderer {
         lines.push(item);
       }
       for (const batch of source.volumes ?? EMPTY) {
+        if (interrupt()) {
+          return false;
+        }
         const capacity = batch.geometry.length / INSTANCE_STRIDE;
         const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;
         if (slots) {
@@ -980,9 +1005,6 @@ export class WebGLRenderer {
         const mesh = this.mesh(data, drawnRows(rows), true);
         if (interrupt(mesh)) {
           return false;
-        }
-        if (isCurrent) {
-          this.bindMesh(mesh);
         }
         uploaded ||= data.byteLength > 0;
         this.attribute(3, 3, VOLUME_INSTANCE_STRIDE, 0, 1);
