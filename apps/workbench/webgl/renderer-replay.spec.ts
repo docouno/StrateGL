@@ -1,6 +1,81 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
+test('uploads borrowed arrays without calling their methods or metadata getters', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { gl, canvas, backend, trace } = lab;
+    await lab.ready;
+    // The last vertex would be a primitive restart in a 16-bit element buffer.
+    const vertices = new Float32Array(65536 * 8);
+    for (let i = 5; i < vertices.length; i += 8) {
+      vertices[i] = 1;
+    }
+    vertices[8] = 1;
+    vertices[65535 * 8 + 1] = 1;
+    const indices = new Uint16Array([0, 1, 65535]);
+    const atlas = lab.atlas();
+    const rectangles = new Float32Array([-1, -1, 2, 2]);
+    const volume = lab.volume([0, 0, 0, 1, 1, 1], [1, 0, 0, 0]);
+    const line = lab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]);
+    const calls = new Set<string>();
+    for (const array of [
+      vertices,
+      indices,
+      atlas.albedo,
+      atlas.masks,
+      rectangles,
+      volume.geometry,
+      line.polylines[0]!.segments,
+    ]) {
+      for (const key of ['length', 'BYTES_PER_ELEMENT', 'includes'] as const) {
+        const value = Reflect.get(array, key);
+        Object.defineProperty(array, key, {
+          get() {
+            calls.add(key);
+            return value;
+          },
+        });
+      }
+    }
+    backend.setTemplate('box', { vertices, indices });
+    backend.setMaterialAtlas(atlas);
+    backend.setChunk('a', {
+      ...lab.chunk([volume]),
+      ground: [{ rectangles, color: [0, 1, 0, 1] }],
+    });
+    backend.setOverlay('a', line);
+    const sample = () => ({
+      widened: trace.writes.some((write) => write.path === 'bufferData' && write.bytes === 12),
+      drew: backend.draw(lab.frame(lab.camera('plan', 16), ['a'])),
+      error: gl.getError(),
+    });
+    const first = sample();
+    const event = (name: string) =>
+      new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const lost = event('webglcontextlost');
+    ext.loseContext();
+    await lost;
+    lab.reset();
+    await new Promise(requestAnimationFrame);
+    const restored = event('webglcontextrestored');
+    ext.restoreContext();
+    await restored;
+    while (backend.state === 'pending') {
+      await new Promise(requestAnimationFrame);
+    }
+    const second = sample();
+    backend.dispose();
+    return { calls: [...calls], first, second };
+  });
+  const expected = { widened: true, drew: true, error: 0 };
+  expect(result).toEqual({ calls: [], first: expected, second: expected });
+});
+
 for (const replay of [false, true]) {
   for (const stage of ['bindBuffer', 'vertexAttribPointer'] as const) {
     test(

@@ -1,4 +1,5 @@
 import { pointAt } from '../segment.js';
+import { isTypedArray, typedArrayLength } from '../guards.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
 import { LABEL_STRIDE, type LabelBatches } from './label-batch.js';
 import { FONT_HEIGHT, FONT_WIDTH, fontPixels } from '../labels/font.js';
@@ -637,14 +638,17 @@ export class WebGLRenderer {
       if (isCurrent && !isCurrent()) {
         return;
       }
-      // WebGL reserves the maximum value of the index type for primitive restart.
+      // WebGL reserves the maximum index for primitive restart. Calling a
+      // borrowed view's own methods here could release it before bufferData.
       const { indices } = data.source;
       const elementData =
-        indices.BYTES_PER_ELEMENT === 2 && indices.includes(0xffff)
+        isTypedArray(indices, 'Uint16Array') && Uint16Array.prototype.includes.call(indices, 0xffff)
           ? new Uint32Array(indices)
           : indices;
-      mesh.indexType = elementData.BYTES_PER_ELEMENT === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
-      mesh.count = elementData.length;
+      mesh.indexType = isTypedArray(elementData, 'Uint16Array')
+        ? gl.UNSIGNED_SHORT
+        : gl.UNSIGNED_INT;
+      mesh.count = typedArrayLength(elementData);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW);
     } finally {
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -706,10 +710,11 @@ export class WebGLRenderer {
     isCurrent?: () => boolean,
   ): LineMesh {
     const rows = source.segments;
+    const length = typedArrayLength(rows);
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {
       cutOffset = 0;
-      for (let i = 0; i < rows.length; i += SEGMENT_STRIDE) {
+      for (let i = 0; i < length; i += SEGMENT_STRIDE) {
         if (rows[i + 13] !== 0 || rows[i + 14] !== 1) {
           cutOffset = LINE_STRIDE;
           break;
@@ -719,8 +724,8 @@ export class WebGLRenderer {
     // Whole spans need only their original endpoints. Dynamic meshes reserve
     // space for clipped endpoints so later updates keep the same VAO layout.
     const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
-    const data = new Float32Array((rows.length / SEGMENT_STRIDE) * stride);
-    for (let i = 0, j = 0; i < rows.length; i += SEGMENT_STRIDE, j += stride) {
+    const data = new Float32Array((length / SEGMENT_STRIDE) * stride);
+    for (let i = 0, j = 0; i < length; i += SEGMENT_STRIDE, j += stride) {
       const t0 = rows[i + 13]!;
       const t1 = rows[i + 14]!;
       for (let axis = 0; axis < 3; axis++) {
@@ -948,7 +953,7 @@ export class WebGLRenderer {
         const item = retainMesh(this.groundMeshes, batch, () => {
           const mesh = this.mesh(
             batch.rectangles,
-            batch.rectangles.length / GROUND_STRIDE,
+            typedArrayLength(batch.rectangles) / GROUND_STRIDE,
             false,
             isCurrent,
           );
@@ -985,7 +990,7 @@ export class WebGLRenderer {
         if (interrupt()) {
           return false;
         }
-        const capacity = batch.geometry.length / INSTANCE_STRIDE;
+        const capacity = typedArrayLength(batch.geometry) / INSTANCE_STRIDE;
         const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;
         if (slots) {
           indexSlots(slots, batch.geometry);
