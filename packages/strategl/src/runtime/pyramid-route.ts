@@ -181,7 +181,7 @@ function anchor(
   snapshot: PyramidView,
   view: RegionView,
   camera: CameraView,
-): AnchorKey | undefined {
+): AnchorKey {
   const rank = snapshot.ranks.get(end.entityId);
   const owner = rank === undefined ? -1 : view.ownerAt(rank);
   const level = view.level[owner];
@@ -220,6 +220,7 @@ function anchor(
     }
     region = region.parent;
   }
+  return EMPTY_KEY;
 }
 
 function endpoint(store: PyramidResidency, key: AnchorKey): Endpoint | PhysicalRegion {
@@ -317,25 +318,25 @@ export class PyramidTrace {
       camera,
     );
     const target =
-      source &&
-      anchor(
-        this.target,
-        store,
-        current.target,
-        store.entries.get(this.targetPart)!,
-        common,
-        snapshot,
-        view,
-        camera,
-      );
-    if (!source || !target) {
-      this.resetAnchors();
-      return 'hidden';
-    }
+      source === EMPTY_KEY
+        ? EMPTY_KEY
+        : anchor(
+            this.target,
+            store,
+            current.target,
+            store.entries.get(this.targetPart)!,
+            common,
+            snapshot,
+            view,
+            camera,
+          );
     if (source !== this.source || target !== this.target) {
       this.source = source;
       this.target = target;
       this.cost = undefined;
+    }
+    if (source === EMPTY_KEY || target === EMPTY_KEY) {
+      return 'hidden';
     }
     if (source.kind === 'portal' || target.kind === 'portal') {
       return source.kind === target.kind && source.partId === target.partId ? 'hidden' : 'portal';

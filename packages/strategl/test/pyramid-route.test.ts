@@ -346,7 +346,7 @@ it('keeps hidden empty primaries out of the route and accepts active empty leave
 
 it('does not climb above a common region whose ground is invisible below a visible roof', () => {
   const graph = summaryGraph();
-  const { entry, frame, camera, edge, root, store } = fixture({
+  const { entry, frame, camera, edge, root, store, trace } = fixture({
     ...graph,
     nodes: graph.nodes.map((n) =>
       n.id === 'n1' ? { ...n, heightEnvelope: 10, attributes: { metric: 1 } } : n,
@@ -362,6 +362,11 @@ it('does not climb above a common region whose ground is invisible below a visib
   const cut = frame();
   expect(cut.view.targets.visible('n1')).toBe(true);
   expect(cut.show(edge('n1', 'n2')).status).toBe('hidden');
+  const visible = trace.source;
+  expect(visible.entityId).toBe('n1');
+  expect(trace.resolve(cut.snapshot, cut.view, camera)).toBe('hidden');
+  expect(trace.source).toBe(visible);
+  expect(trace.cost).toBeUndefined();
   expect(cut.show(edge('n1', 'A1')).status).toBe('blocked');
 });
 
