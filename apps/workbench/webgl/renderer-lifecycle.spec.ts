@@ -157,6 +157,88 @@ test('restores current descriptors after real context loss', async ({ page }) =>
   });
 });
 
+for (const stage of ['loss', 'restore', 'start', 'poll', 'compile', 'invalidate'] as const) {
+  test('keeps disposal terminal during context recovery at ' + stage, async ({ page }) => {
+    await mountRenderer(page, 'parallel');
+    const result = await page.evaluate(async (stage) => {
+      const lab = window.renderLab;
+      const { gl, canvas, controls, trace, states } = lab;
+      const { tasks } = controls;
+      function poll() {
+        const [id, callback] = tasks.entries().next().value!;
+        tasks.delete(id);
+        callback();
+      }
+      function event(name: string) {
+        return new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+      }
+      let invalidations = 0;
+      const backend = lab.create({
+        onStateChange: (state) => states.push(state),
+        invalidate: () => invalidations++,
+      });
+      controls.finish = true;
+      poll();
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      const query = gl.isContextLost.bind(gl);
+      gl.isContextLost = () => {
+        const gone = query();
+        const { state } = backend;
+        if (
+          (stage === 'loss' && gone) ||
+          (!gone &&
+            ((stage === 'restore' && state === 'lost') ||
+              (stage === 'start' && state === 'pending' && !trace.created.length) ||
+              (stage === 'poll' && state === 'pending' && trace.created.length > 0) ||
+              (stage === 'invalidate' && state === 'ready')))
+        ) {
+          gl.isContextLost = query;
+          backend.dispose();
+        }
+        return gone;
+      };
+      const lost = event('webglcontextlost');
+      ext.loseContext();
+      await lost;
+      await new Promise(requestAnimationFrame);
+      lab.reset();
+      if (stage === 'compile') {
+        controls.finish = false;
+        const check = gl.getProgramParameter.bind(gl);
+        Object.defineProperty(gl, 'getProgramParameter', {
+          value(program: WebGLProgram, param: number) {
+            const ready: unknown = check(program, param);
+            backend.dispose();
+            return ready;
+          },
+        });
+      }
+      const restored = event('webglcontextrestored');
+      ext.restoreContext();
+      await restored;
+      if (tasks.size) {
+        poll();
+      }
+      return {
+        state: backend.state,
+        terminal: states.slice(states.indexOf('disposed')),
+        balanced: trace.created.slice().sort().join() === trace.deleted.slice().sort().join(),
+        timers: tasks.size,
+        invalidations,
+        error: gl.getError(),
+      };
+    }, stage);
+    expect(result).toEqual({
+      state: 'disposed',
+      terminal: ['disposed'],
+      balanced: true,
+      timers: 0,
+      invalidations: 1,
+      error: 0,
+    });
+  });
+}
+
 function useInvalidBufferUsage(): void {
   const { gl } = window.renderLab;
   // Pass an invalid usage to the browser so getError reports a real INVALID_ENUM.
@@ -197,6 +279,30 @@ test('reports a buffer upload error synchronously for a standalone setChunk', as
     return error instanceof api.WebGL2Error && error.stack === error.toString();
   });
   expect(saved).toBe(true);
+});
+
+test('keeps disposal terminal while diagnosing an upload failure', async ({ page }) => {
+  await mountRenderer(page);
+  await page.evaluate(() => window.renderLab.ready);
+  await page.evaluate(useInvalidBufferUsage);
+  await page.evaluate(() => {
+    const { gl, backend } = window.renderLab;
+    const read = gl.getError.bind(gl);
+    gl.getError = () => {
+      const value = read();
+      if (value !== gl.NO_ERROR) {
+        const query = gl.isContextLost.bind(gl);
+        gl.isContextLost = () => {
+          gl.isContextLost = query;
+          backend.dispose();
+          return query();
+        };
+      }
+      return value;
+    };
+  });
+  expect(await page.evaluate(uploadFloor)).toEqual({ state: 'disposed' });
+  expect(await page.evaluate(() => window.renderLab.states)).toEqual(['ready', 'disposed']);
 });
 
 test('reports a retained buffer upload error before the restored backend becomes ready', async ({

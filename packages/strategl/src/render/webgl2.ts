@@ -193,8 +193,26 @@ function createBackend(
   const overlays = new Map<ResourceId, RenderOverlay>();
 
   function transition(next: RenderBackendState): void {
-    if (next !== state) {
-      state = next;
+    if (next === state || (next !== 'disposed' && !canUpdate())) {
+      return;
+    }
+    // Retire the generation before cleanup can call back into the backend.
+    // A nested disposal also supersedes the notification in progress.
+    state = next;
+    if (next === 'disposed') {
+      canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+    }
+    if (next === 'lost' || next === 'failed' || next === 'disposed') {
+      releaseRenderer();
+      if (next !== 'lost') {
+        clearDescriptors();
+      }
+      if (next === 'disposed' && !bindingOwner) {
+        releaseContext();
+      }
+    }
+    if (state === next) {
       options.onStateChange?.(next);
     }
   }
@@ -262,31 +280,31 @@ function createBackend(
   }
 
   function fail(cause: unknown): void {
+    const token = epoch;
     if (!canUpdate() || context.isContextLost()) {
       return;
     }
-    releaseRenderer();
-    clearDescriptors();
     // Keep diagnostics after disposal without retaining the interrupted
     // upload's generator and scene through a lazily captured stack.
-    error =
+    const failure =
       cause instanceof WebGL2Error
         ? new WebGL2Error(cause.code, cause.message, cause.program)
         : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
-    error.stack = error.toString();
-    transition('failed');
+    failure.stack = failure.toString();
+    if (token === epoch) {
+      error = failure;
+      transition('failed');
+    }
   }
 
   // During restoration only the CPU descriptors are live. A host may
   // revoke or replace them synchronously inside an upload. Reconcile
   // just the differences before publishing this renderer generation.
-  function syncRetained(generation: WebGLRenderer): boolean {
+  function syncRetained(generation: WebGLRenderer, current: () => boolean): boolean {
     let uploadedAtlas: AtlasData | null | undefined = null;
     const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
     const uploadedChunks = new Map<ResourceId, RegisteredChunk | null>();
     const uploadedOverlays = new Map<ResourceId, RenderOverlay | null>();
-    const current = () =>
-      !context.isContextLost() && state === 'pending' && renderer === generation;
     sync: while (current()) {
       const revision = retainedRevision;
       const stillSyncing = () => current() && retainedRevision === revision;
@@ -372,10 +390,13 @@ function createBackend(
   }
 
   function start(): void {
-    if (state !== 'pending' || context.isContextLost()) {
+    if (state !== 'pending') {
       return;
     }
     const token = ++epoch;
+    if (context.isContextLost() || token !== epoch) {
+      return;
+    }
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
     try {
@@ -413,20 +434,26 @@ function createBackend(
     }
 
     let pollDelay = 1;
+    // A context query itself can retire the generation. Check ownership last.
+    const current = () => !context.isContextLost() && renderer === generation;
     function waitForPrograms(): void {
-      if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+      if (token !== epoch || !current()) {
         return;
       }
       pollTimer = null;
       bindingOwner = generation;
       try {
-        if (!generation.poll(completionEnum)) {
+        const complete = generation.poll(completionEnum);
+        if (renderer !== generation) {
+          return;
+        }
+        if (!complete) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
           pollDelay = Math.min(16, pollDelay * 2);
           return;
         }
         generation.finish();
-        if (ownsContext) {
+        if (ownsContext && renderer === generation) {
           const viewport: Int32Array = context.getParameter(
             context.MAX_VIEWPORT_DIMS,
           ) as Int32Array;
@@ -434,9 +461,11 @@ function createBackend(
           const depth = context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number;
           maxWidth = Math.min(viewport[0]!, texture, depth);
           maxHeight = Math.min(viewport[1]!, texture, depth);
-          options.beforeSceneUpload?.();
+          if (renderer === generation) {
+            options.beforeSceneUpload?.();
+          }
         }
-        if (!syncRetained(generation)) {
+        if (!syncRetained(generation, current)) {
           return;
         }
       } catch (cause) {
@@ -448,7 +477,7 @@ function createBackend(
       try {
         transition('ready');
       } finally {
-        if (renderer === generation && !context.isContextLost()) {
+        if (token === epoch && current()) {
           options.invalidate?.();
         }
       }
@@ -462,12 +491,11 @@ function createBackend(
       return;
     }
     event.preventDefault();
-    releaseRenderer();
     transition('lost');
   }
 
   function onRestored(): void {
-    if (state === 'lost' && !context.isContextLost()) {
+    if (!context.isContextLost() && state === 'lost') {
       try {
         transition('pending');
       } finally {
@@ -850,16 +878,6 @@ function createBackend(
     },
 
     dispose() {
-      if (state === 'disposed') {
-        return;
-      }
-      canvas.removeEventListener('webglcontextlost', onLost);
-      canvas.removeEventListener('webglcontextrestored', onRestored);
-      releaseRenderer();
-      clearDescriptors();
-      if (!bindingOwner) {
-        releaseContext();
-      }
       transition('disposed');
     },
   };
