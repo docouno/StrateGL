@@ -78,7 +78,14 @@ export function Workbench({
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapState);
+        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, (state) => {
+          // Remove actions for the old map before a supplier sees cancellation.
+          if ((state === 'loading' || state === null) && owned?.engine.pyramid) {
+            flushSync(() => setMapState(state));
+          } else {
+            setMapState(state);
+          }
+        });
         setSession(owned);
       } catch (failure) {
         hud.state('failed');

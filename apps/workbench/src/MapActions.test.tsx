@@ -100,6 +100,31 @@ it.each([false, true])(
   },
 );
 
+it('finishes navigation without taking DOM focus when the trace button goes away', async () => {
+  const navigation = map();
+  navigation.loadEntityEdges.mockResolvedValue({ status: 'found', edge: row });
+  const onFocused = vi.fn();
+  let finish!: (result: PyramidRevealResult) => void;
+  navigation.reveal.mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  render(<Panel navigation={navigation} onFocused={onFocused} />);
+  const field = screen.getByLabelText('Edge ID');
+  fireEvent.change(field, { target: { value: row.id } });
+  fireEvent.click(screen.getByText('Find edge'));
+  fireEvent.click(await screen.findByText('ab · a.east — b.west'));
+  fireEvent.click(screen.getByText('Go to b'));
+  fireEvent.click(screen.getByText('Off'));
+  expect(screen.queryByText('Go to b')).toBeNull();
+  field.focus();
+  await act(() => Promise.resolve(finish('focused')));
+  expect(screen.getByRole('status').textContent).toBe('Map target focused.');
+  expect(document.activeElement).toBe(field);
+  expect(onFocused).not.toHaveBeenCalled();
+});
+
 it('retries the same failed lookup, retains the selection separately and resets on replacement', async () => {
   const navigation = map();
   navigation.loadEntityEdges
@@ -124,7 +149,8 @@ it('retries the same failed lookup, retains the selection separately and resets 
   fireEvent.click(screen.getByText('Find edge'));
   expect(screen.getByText('Loading edges…')).toBeTruthy();
   panel.rerender(<Panel navigation={map()} />);
-  expect(navigation.loadEntityEdges.mock.calls.at(-1)![1]!.signal!.aborted).toBe(true);
   expect(screen.queryByText('Go to b')).toBeNull();
   expect(screen.queryByText('Loading edges…')).toBeNull();
+  await Promise.resolve();
+  expect(navigation.loadEntityEdges.mock.calls.at(-1)![1]!.signal!.aborted).toBe(true);
 });

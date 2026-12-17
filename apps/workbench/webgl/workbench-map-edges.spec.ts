@@ -114,6 +114,65 @@ for (const mode of ['plan', 'isometric'] as const) {
   );
 }
 
+for (const action of ['reopen', 'history'] as const) {
+  test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
+    await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
+    const field = page.getByLabel('Edge ID');
+    await field.fill('e13');
+    await field.press('Enter');
+    await page.getByRole('button', { name: first }).click();
+    await expect(page.getByText('Last frame · e13 · shown')).toBeVisible();
+    const observed = await page.evaluateHandle(() => {
+      const read = window.fetch.bind(window);
+      const snapshots: { panel: boolean; edge: string | null }[] = [];
+      window.fetch = (url, init) => {
+        const signal = init?.signal;
+        if (!signal || typeof url !== 'string' || !url.endsWith('/held.json')) {
+          return read(url, init);
+        }
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => {
+            snapshots.push({
+              panel: !!document.querySelector('.map-actions'),
+              edge: window.appTrace.readStats?.().edgeHighlight?.edgeId ?? null,
+            });
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      };
+      return snapshots;
+    });
+    const id = page.getByLabel('Map ID');
+    await id.fill('held');
+    await id.press('Enter');
+    await expect(page.getByText('Finding target…')).toBeVisible();
+    await field.fill('held');
+    await field.press('Enter');
+    await expect(page.getByText('Loading edges…')).toBeVisible();
+    const snapshot = await page.getByRole('button', { name: 'Reopen map' }).evaluate(
+      (button, { action, observed }) => {
+        if (action === 'reopen') {
+          (button as HTMLButtonElement).click();
+        } else {
+          history.pushState(null, '', '?scene=prisms-100&drawer=controls');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        return { observed, connected: !!document.querySelector('.map-actions') };
+      },
+      { action, observed },
+    );
+    const cleared = { panel: false, edge: null };
+    expect(snapshot).toEqual({ observed: [cleared, cleared], connected: false });
+    await observed.dispose();
+    if (action === 'reopen') {
+      await expect(field).toHaveValue('');
+    }
+    await expect(page.getByRole('button', { name: first })).toHaveCount(0);
+    await waitIdle(page);
+    expect((await frame(page)).stats.edgeHighlight).toBeNull();
+  });
+}
+
 test('retries broken JSON and preserves input and a pending edge lookup across WebGL recovery', async ({
   page,
 }) => {

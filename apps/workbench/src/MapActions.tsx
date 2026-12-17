@@ -1,6 +1,6 @@
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useId, useState, useSyncExternalStore } from 'react';
 import type { PyramidEdge, PyramidEdgeEnd, PyramidNavigation, PyramidRevealResult } from 'strategl';
-import type { useMapEdges } from './use-map-edges.js';
+import { useMapRequest, type useMapEdges } from './use-map-edges.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
 const feedback: Record<PyramidRevealResult, string> = {
@@ -47,30 +47,27 @@ export function MapActions({
   const { navigation, page, selection, read, select, message, retry } = edges;
   const field = useId();
   const edgeField = useId();
-  const active = useRef<AbortController | null>(null);
+  const activeRef = useMapRequest(navigation);
   const [status, setStatus] = useState('');
-  useLayoutEffect(
-    () => () => {
-      active.current?.abort();
-      active.current = null;
-    },
-    [navigation],
-  );
 
   function reveal(container: HTMLElement, map: PyramidNavigation, target: string | PyramidEdgeEnd) {
     const id = typeof target === 'string' ? target : target.entityId;
     const request = new AbortController();
-    active.current = request;
+    activeRef.current = request;
     setStatus('Finding target…');
     const finish = (result: PyramidRevealResult) => {
       window.__observeWorkbench?.({ type: 'reveal', id, result });
-      if (active.current !== request || !container.isConnected) {
+      if (activeRef.current !== request) {
         return;
       }
-      active.current = null;
+      activeRef.current = null;
       setStatus(feedback[result]);
       // Never steal focus if the user moved on while waiting for the host.
-      if (result === 'focused' && container.contains(document.activeElement)) {
+      if (
+        result === 'focused' &&
+        container.isConnected &&
+        container.contains(document.activeElement)
+      ) {
         onFocused();
       }
     };
@@ -110,8 +107,8 @@ export function MapActions({
               autoComplete="off"
               placeholder="e.g. n1"
               onChange={() => {
-                active.current?.abort();
-                active.current = null;
+                activeRef.current?.abort();
+                activeRef.current = null;
                 setStatus('');
               }}
             />

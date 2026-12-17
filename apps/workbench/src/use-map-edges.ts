@@ -25,35 +25,45 @@ function initial(navigation: PyramidNavigation | null): EdgeState {
   return { navigation, page: null, selection: null, message: '', retry: null };
 }
 
+export function useMapRequest(navigation: PyramidNavigation | null) {
+  const pendingRef = useRef<AbortController | null>(null);
+  useLayoutEffect(
+    () => () => {
+      // Disown the result now. A synchronous scene change must detach both
+      // the form and the engine's map before a supplier can observe abort.
+      const request = pendingRef.current;
+      pendingRef.current = null;
+      if (request) {
+        queueMicrotask(() => request.abort());
+      }
+    },
+    [navigation],
+  );
+  return pendingRef;
+}
+
 // The drawer can close while a read is pending. Scope this one page and
 // selection to the installation instead of the form's DOM lifetime.
 export function useMapEdges(navigation: PyramidNavigation | null) {
   const [state, setState] = useState(() => initial(navigation));
-  const pending = useRef<AbortController | null>(null);
+  const pendingRef = useMapRequest(navigation);
   if (state.navigation !== navigation) {
     setState(initial(navigation));
   }
-  useLayoutEffect(
-    () => () => {
-      pending.current?.abort();
-      pending.current = null;
-    },
-    [navigation],
-  );
 
   function read(request: PyramidEdgeRequest) {
     if (!navigation) {
       return;
     }
-    pending.current?.abort();
+    pendingRef.current?.abort();
     const owner = new AbortController();
-    pending.current = owner;
+    pendingRef.current = owner;
     setState((previous) => ({ ...previous, message: 'Loading edges…', retry: null }));
     const finish = (result: PyramidEdgeResult) => {
-      if (owner !== pending.current) {
+      if (owner !== pendingRef.current) {
         return;
       }
-      pending.current = null;
+      pendingRef.current = null;
       setState((previous) => {
         if (previous.navigation !== navigation) {
           return previous;
