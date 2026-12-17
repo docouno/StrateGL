@@ -17,6 +17,7 @@ import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
+import { WebGLRenderer } from '../src/render/webgl-renderer.js';
 import * as webgl from '../src/render/webgl2.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { mount, type EngineInteraction, type PyramidScene } from '../src/runtime/engine.js';
@@ -44,6 +45,7 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
     }
     finish() {}
     setAtlas() {}
+    interruptDraw() {}
     dispose() {}
   },
 }));
@@ -67,6 +69,7 @@ const lod = { maxInstances: 10_000 };
 
 it('stays disposed when a renderer query disposes the backend', () => {
   vi.useFakeTimers();
+  const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
   try {
     const states: string[] = [];
     const gl = {
@@ -87,7 +90,9 @@ it('stays disposed when a renderer query disposes the backend', () => {
     vi.runAllTimers();
     expect(states).toEqual(['disposed']);
     expect(backend.state).toBe('disposed');
+    expect(release).toHaveBeenCalledOnce();
   } finally {
+    release.mockRestore();
     vi.useRealTimers();
   }
 });
