@@ -121,6 +121,27 @@ it('bounds length by both remaining budgets before enumerating untrusted arrays'
   }
 });
 
+it('rejects oversized array keys before parsing them as numbers', () => {
+  const key = '0'.repeat(513) + 'x';
+  const edges = Object.assign(new Array<PyramidEdge>(1), { [key]: edge });
+  const reply = { ...partial, edges };
+  const numeric = new Proxy(Number, {
+    apply(target, receiver, args) {
+      if (args[0] === key) {
+        throw new Error('Parsed oversized key');
+      }
+      return Reflect.apply(target, receiver, args) as number;
+    },
+  });
+  vi.stubGlobal('Number', numeric);
+  try {
+    expect(() => readEdgeReply(reply, query, root)).toThrow('Invalid edge index');
+    expect(() => pyramidEdgeReplyCost(reply)).toThrow('Invalid edge index');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('checks the entire echo, page shape, ownership and addresses atomically', () => {
   const bad: unknown[] = [
     null,

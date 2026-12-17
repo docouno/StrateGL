@@ -264,7 +264,8 @@ export function readEdgeReply(
   check(names.length === length + 1, 'Unexpected edge list fields');
   for (const name of names) {
     if (name !== 'length') {
-      const index = typeof name === 'string' ? Number(name) : -1;
+      // An array index has at most ten decimal digits. Bound parsing even on malformed pages.
+      const index = typeof name === 'string' && name.length <= 10 ? Number(name) : -1;
       check(
         Number.isInteger(index) && index >= 0 && index < length && String(index) === name,
         'Invalid edge index',
