@@ -190,6 +190,52 @@ async function switchThroughMap(page: Page, preset: string) {
   await samples.dispose();
 }
 
+test('applies history navigation from the first root read', async ({ page }) => {
+  const root = await readFile('dist/assets/precomputed/0.bin');
+  await page.addInitScript(
+    (bytes) => {
+      const read = window.fetch.bind(window);
+      window.fetch = (url, init) => {
+        if (typeof url === 'string' && url.endsWith('/0.bin')) {
+          window.fetch = read;
+          history.pushState(null, '', '?scene=shared-corridors&mode=plan&drawer=controls');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+          return Promise.resolve(new Response(Uint8Array.from(bytes)));
+        }
+        return read(url, init);
+      };
+    },
+    [...root],
+  );
+  await openApp(page, 'scene=precomputed&drawer=controls');
+  await expect(page.getByLabel('Scene preset')).toHaveValue('shared-corridors');
+  const { stats } = await frame(page);
+  expect(stats.pyramid).toBeNull();
+  expect(stats.viewMode).toBe('plan');
+  await page.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(
+    page.getByRole('group', { name: 'Highlight edge' }).getByRole('status'),
+  ).toContainText('shown');
+});
+
+test('withdraws local routes when the next map descriptor cannot be read', async ({ page }) => {
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  const local = page.getByRole('group', { name: 'Highlight edge' });
+  await local.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(local.getByRole('status')).toContainText('shown');
+  await page.locator('#precomputed-root').evaluate((node) => {
+    node.textContent = '{';
+  });
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  await expect(local).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+    'MAP UNAVAILABLE',
+  );
+  await expect(page.getByRole('alert')).toContainText('Map unavailable');
+  await expect(page.getByRole('button', { name: 'Reopen map' })).toBeEnabled();
+  expect(await page.evaluate(() => window.appTrace.readStats?.().edgeHighlight)).toBeNull();
+});
+
 test('exposes graph actions only while their graph is installed', async ({ page }) => {
   await openApp(page, 'scene=progressive-mixed&drawer=controls');
   const reopen = page.getByRole('button', { name: 'Reopen graph' });
@@ -265,7 +311,7 @@ test('keeps the newest list command issued while cancelling a lookup', async ({ 
   await expect(page.getByText('Last page', { exact: true })).toBeVisible();
 });
 
-for (const action of ['reopen', 'history', 'failure'] as const) {
+for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const) {
   test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
     await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
     const field = page.getByLabel('Edge ID');
@@ -328,7 +374,15 @@ for (const action of ['reopen', 'history', 'failure'] as const) {
     }
     const snapshot = await page.getByRole('button', { name: 'Reopen map' }).evaluate(
       (button, { action, observed }) => {
-        if (action === 'reopen') {
+        if (action === 'invalid budget') {
+          const descriptor = document.getElementById('precomputed-root')!;
+          const original = descriptor.textContent;
+          const map = JSON.parse(original) as { maxInstances: number };
+          map.maxInstances = 0;
+          descriptor.textContent = JSON.stringify(map);
+          (button as HTMLButtonElement).click();
+          descriptor.textContent = original;
+        } else if (action === 'reopen') {
           (button as HTMLButtonElement).click();
         } else {
           history.pushState(null, '', '?scene=prisms-100&drawer=controls');
@@ -340,7 +394,13 @@ for (const action of ['reopen', 'history', 'failure'] as const) {
     );
     expect(snapshot).toEqual({ observed: [cleared, cleared], connected: false });
     await observed.dispose();
-    if (action === 'reopen') {
+    if (action === 'invalid budget') {
+      await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+        'MAP UNAVAILABLE',
+      );
+      await page.getByRole('button', { name: 'Reopen map' }).click();
+    }
+    if (action !== 'history') {
       await expect(field).toHaveValue('');
     }
     await expect(page.getByRole('button', { name: first })).toHaveCount(0);

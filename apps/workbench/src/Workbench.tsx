@@ -79,9 +79,10 @@ export function Workbench({
         return;
       }
       try {
+        const initial = latest.current;
         owned = openSession(
           host.current,
-          latest.current,
+          initial,
           hud,
           (state) => {
             if (state === 'failed') {
@@ -100,7 +101,13 @@ export function Workbench({
             }
           },
         );
-        setSession(owned);
+        // The first root read can navigate before openSession returns.
+        // Bind the history listener before applying that navigation, since
+        // cancelling the old read can itself change the location.
+        flushSync(() => setSession(owned));
+        if (initial !== latest.current) {
+          owned.apply(latest.current, 'navigate');
+        }
       } catch (failure) {
         hud.state('failed');
         setBackend('failed');

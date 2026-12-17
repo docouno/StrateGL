@@ -61,7 +61,7 @@ export function MapActions({
 
   return (
     <>
-      {navigation && (
+      {navigation ? (
         <fieldset className="map-actions" disabled={disabled}>
           <legend>Map navigation</legend>
           <form
@@ -149,6 +149,8 @@ export function MapActions({
           )}
           <TraceFrame monitor={monitor} sceneFrameId={sceneFrameId} />
         </fieldset>
+      ) : (
+        <p role="alert">Map unavailable. Reopen to try again.</p>
       )}
       <div className="choices graph-actions">
         {navigation && partial && (

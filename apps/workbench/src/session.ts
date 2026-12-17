@@ -105,7 +105,9 @@ export function openSession(
       if (state.stage === 'loading' || state.stage === 'revoked') {
         hud.clearFrame();
       }
-      publish({ kind: 'graph', state });
+      if (state.stage !== 'revoked' || source?.kind === 'graph') {
+        publish({ kind: 'graph', state });
+      }
       window.__observeWorkbench?.({
         type: 'graph',
         stage: state.stage,
@@ -125,7 +127,9 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         // Leaving the source can synchronously render its disabled controls.
-        hud.state(state);
+        hud.state(
+          state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
+        );
         if (state === 'failed') {
           prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
@@ -177,6 +181,45 @@ export function openSession(
   let sceneFrameId = engine.getStats().frameId;
   let pending: { settings: Settings; action: Action } | null = null;
 
+  function installSource(settings: Settings, replace: boolean) {
+    const wasPrecomputed = prepared?.kind === 'precomputed';
+    publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    if (replace) {
+      const next = prepareSource(settings.scene, ++grant, onMapAbort);
+      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
+      if (prepared?.kind === 'placed' && next.kind === 'placed') {
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+        engine.interaction.setHover(null);
+      }
+      prepared = next;
+    }
+    if (!prepared) {
+      return;
+    }
+    if (prepared.kind === 'graph') {
+      engine.setGraph(prepared.graph, prepared.options);
+      if (active && engine.getStats().state !== 'failed') {
+        hud.clearFrame();
+        publishInstalled();
+      }
+    } else if (prepared.kind === 'precomputed') {
+      sceneFrameId = engine.getStats().frameId;
+      engine.setScene(prepared.scene, prepared.options);
+    } else {
+      engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
+      if (!prepared) {
+        return;
+      }
+      if (wasPrecomputed) {
+        hud.clearFrame();
+      }
+      sceneFrameId = engine.getStats().frameId;
+      publishInstalled();
+      observeScene(settings, prepared);
+    }
+  }
+
   function applySettings(settings: Settings, action: Action) {
     // History and benchmark cleanup can bypass the disabled controls.
     if (!active || engine.getStats().state === 'failed') {
@@ -188,46 +231,25 @@ export function openSession(
     const hasLabels = prepared?.kind === 'placed' && prepared.labels;
     const renamed = hasLabels && applied.names !== settings.names;
     const toggled = hasLabels && applied.labels !== settings.labels;
-    const wasPrecomputed = prepared?.kind === 'precomputed';
-    if (replace) {
-      const next = prepareSource(settings.scene, ++grant, onMapAbort);
-      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
-      if (prepared?.kind === 'placed' && next.kind === 'placed') {
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
-      }
-      prepared = next;
-    }
-    if (prepared && (replace || restoreScene)) {
-      publish(prepared.kind === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
-      if (prepared.kind === 'graph') {
-        engine.setGraph(prepared.graph, prepared.options);
-        if (active && engine.getStats().state !== 'failed') {
-          hud.clearFrame();
-          publishInstalled();
-        }
-      } else if (prepared.kind === 'precomputed') {
-        sceneFrameId = engine.getStats().frameId;
-        engine.setScene(prepared.scene, prepared.options);
-      } else {
-        try {
-          engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
-        } catch (error) {
-          if (engine.getStats().state !== 'failed') {
-            throw error;
-          }
+    if (replace || (restoreScene && prepared)) {
+      try {
+        installSource(settings, replace);
+      } catch (error) {
+        if (!active || engine.getStats().state === 'failed') {
           return;
         }
-        if (!prepared) {
+        if (settings.scene !== 'precomputed') {
+          throw error;
+        }
+        // A bad descriptor or budget can fail before the engine withdraws
+        // the previous scene. Leave only the option to reopen the map.
+        prepared = null;
+        engine.setScene(null);
+        if (!active || engine.getStats().state === 'failed') {
           return;
         }
-        if (wasPrecomputed) {
-          hud.clearFrame();
-        }
-        sceneFrameId = engine.getStats().frameId;
-        publishInstalled();
-        observeScene(settings, prepared);
+        hud.state('unavailable');
+        publish({ kind: 'precomputed', state: 'error' });
       }
     } else if (prepared?.kind === 'placed' && prepared.labels) {
       if (toggled || (settings.labels && renamed)) {
