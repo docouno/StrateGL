@@ -318,6 +318,16 @@ test('held commands, stalled work and hostile listener lists do not retain revok
       }
       const first = result.edges[0]!;
       setEdgeHighlight(first);
+      // Keep the rejection without reading its lazy stack. Inspecting the
+      // stack here could itself release the installation in Chromium.
+      try {
+        setEdgeHighlight({ ...first });
+      } catch (error) {
+        if (!(error instanceof RangeError)) {
+          throw error;
+        }
+        held.push(error);
+      }
       refs.push(new WeakRef(first), new WeakRef(first.target));
       const signal: AbortSignalLike = {
         aborted: false,
@@ -346,6 +356,6 @@ test('held commands, stalled work and hostile listener lists do not retain revok
       held.length,
       refs.filter((r) => r.deref()).length,
     ]),
-  ).toEqual([40, 48, 0]);
+  ).toEqual([40, 56, 0]);
   await proof.dispose();
 });

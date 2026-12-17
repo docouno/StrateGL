@@ -70,8 +70,10 @@ import {
   buildSpatialIndex,
   createEdgeRouter,
   openPyramidPart,
+  type PyramidEdge,
   type PyramidEdgeCost,
   type PyramidEdgeHeader,
+  type PyramidEdgeReply,
   type PyramidIndexInfo,
   pyramidEdgeHeaderCost,
   pyramidEdgeRowCost,
@@ -376,6 +378,15 @@ export function runtimeInteractionProbe() {
 }
 export function navigationProbe() {
   return runtime.pyramid;
+}
+export function edgeHeaderProbe(header: PyramidEdgeHeader) {
+  return pyramidEdgeHeaderCost(header);
+}
+export function edgeRowProbe(row: PyramidEdge) {
+  return pyramidEdgeRowCost(row);
+}
+export function edgeReplyProbe(reply: PyramidEdgeReply) {
+  return pyramidEdgeReplyCost(reply);
 }
 export function failedGraphStateProbe(state: GraphState) {
   return state.stage === 'failed' ? state : null;

@@ -234,11 +234,11 @@ if (navigation) {
 explorer.pyramid = null;
 // @ts-expect-error Per-part limits do not define the cache capacity.
 explorer.setScene({ source, limits: map.limits }, pyramidOptions);
-explorer.setScene(
-  // @ts-expect-error An ID lookup is required even if callers can supply a location.
-  { ...map, source: { root, loadPart: source.loadPart.bind(source) } },
-  pyramidOptions,
-);
+const { loadPart, locate, loadEntityEdges } = source;
+// @ts-expect-error An ID lookup is required even if callers can supply a location.
+explorer.setScene({ ...map, source: { root, loadPart, loadEntityEdges } }, pyramidOptions);
+// @ts-expect-error Even a map without edges must provide explicit empty replies.
+explorer.setScene({ ...map, source: { root, loadPart, locate } }, pyramidOptions);
 explorer.setScene(null);
 explorer.setWorldPack(layoutWorldPack);
 explorer.setScene(map, pyramidOptions);

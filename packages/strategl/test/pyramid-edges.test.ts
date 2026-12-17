@@ -47,6 +47,26 @@ it('charges UTF-16 code units, every endpoint and each cursor independently', ()
   expect(pyramidEdgeHeaderCost({ ...first, cursor: portId }, 'next').bytes).toBe(52 + 4004 + 12);
 });
 
+it('rejects invalid rows at indexing time just as it does when pricing a reply', () => {
+  const get = vi.fn(() => {
+    throw new Error('Invoked accessor');
+  });
+  for (const target of [
+    { ...edge.target, entityId: edge.source.entityId },
+    Object.defineProperty({ ...edge.target }, 'terminal', { get }),
+    Object.defineProperty({ ...edge.target }, 'portId', { value: 'hidden' }),
+    Object.assign(Object.create({ portId: 'inherited' }) as object, edge.target),
+  ]) {
+    const row = { ...edge, target };
+    expect(() => pyramidEdgeRowCost(row)).toThrow(RangeError);
+    expect(() => pyramidEdgeReplyCost({ ...found, edge: row })).toThrow(RangeError);
+  }
+  const header = Object.defineProperty({ ...lookup }, 'version', { get });
+  expect(() => pyramidEdgeHeaderCost(header)).toThrow(RangeError);
+  expect(get).not.toHaveBeenCalled();
+  expect(pyramidEdgeHeaderCost(query)).toEqual(pyramidEdgeHeaderCost(partial));
+});
+
 it.each([
   [lookup, found],
   [first, partial],

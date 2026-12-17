@@ -166,10 +166,16 @@ export function createEdgeAccess(
       return ends.has(target as PyramidEdgeEnd);
     },
     setEdgeHighlight(edge) {
-      if (live()) {
-        check(edge === null || rows.has(edge), 'Expected an edge from this map');
-        select(edge);
+      if (!live()) {
+        return;
       }
+      if (edge !== null && !rows.has(edge)) {
+        // A retained error must not keep the source via this closure's stack.
+        const error = new RangeError('Expected an edge from this map');
+        error.stack = error.toString();
+        throw error;
+      }
+      select(edge);
     },
     async loadEntityEdges(input, options = {}) {
       if (!live()) {

@@ -32,7 +32,10 @@ export function pyramidEdgeHeaderCost(
   header: PyramidEdgeHeader,
   nextCursor: string | null = null,
 ): PyramidEdgeCost {
-  check(!!header && !!header.version, 'Invalid edge header');
+  return headerCost(copyHeader(header), nextCursor);
+}
+
+function headerCost(header: PyramidEdgeHeader, nextCursor: string | null): PyramidEdgeCost {
   let bytes = 16;
   for (const key of keys) {
     bytes += size(header.version[key]);
@@ -41,7 +44,6 @@ export function pyramidEdgeHeaderCost(
     check(nextCursor === null, 'Unexpected edge cursor');
     bytes += size(header.edgeId);
   } else {
-    check(header.kind === 'adjacent', 'Invalid edge query');
     bytes += size(header.entityId);
     if (header.cursor !== null) {
       bytes += size(header.cursor);
@@ -61,7 +63,15 @@ function endBytes(end: PyramidEdgeEnd): number {
 }
 
 export function pyramidEdgeRowCost(edge: PyramidEdge): PyramidEdgeCost {
-  check(!!edge && typeof edge.directed === 'boolean', 'Invalid edge');
+  return rowCost(copyRow(edge));
+}
+
+function rowCost(edge: PyramidEdge): PyramidEdgeCost {
+  check(typeof edge.directed === 'boolean', 'Invalid edge');
+  check(
+    edge.source.entityId !== edge.target.entityId || edge.source.terminal === edge.target.terminal,
+    'Inconsistent edge address',
+  );
   return cost(8 + size(edge.id) + endBytes(edge.source) + endBytes(edge.target), ROW_RECORDS);
 }
 
@@ -99,7 +109,18 @@ function copyEnd(end: PyramidEdgeEnd): PyramidEdgeEnd {
   return Object.freeze({ entityId, terminal });
 }
 
-function copyHeader(reply: PyramidEdgeReply, expected?: PyramidEdgeHeader): PyramidEdgeHeader {
+function copyRow(value: PyramidEdge): PyramidEdge {
+  record(value);
+  count(value, 4);
+  return Object.freeze({
+    id: field(value, 'id'),
+    directed: field(value, 'directed'),
+    source: copyEnd(field(value, 'source')),
+    target: copyEnd(field(value, 'target')),
+  });
+}
+
+function copyHeader(reply: PyramidEdgeHeader, expected?: PyramidEdgeHeader): PyramidEdgeHeader {
   record(reply);
   const version = field(reply, 'version');
   record(version);
@@ -112,7 +133,7 @@ function copyHeader(reply: PyramidEdgeReply, expected?: PyramidEdgeHeader): Pyra
   }
   const kind = field(reply, 'kind');
   if (kind === 'edge') {
-    const edgeId = field(reply as PyramidEdgeReply & { kind: 'edge' }, 'edgeId');
+    const edgeId = field(reply as PyramidEdgeHeader & { kind: 'edge' }, 'edgeId');
     check(
       !expected || (expected.kind === kind && edgeId === expected.edgeId),
       'Mismatched edge ID',
@@ -120,7 +141,7 @@ function copyHeader(reply: PyramidEdgeReply, expected?: PyramidEdgeHeader): Pyra
     return { kind, version: edition, edgeId };
   }
   check(kind === 'adjacent', 'Invalid edge reply');
-  const page = reply as PyramidEdgeReply & { kind: 'adjacent' };
+  const page = reply as PyramidEdgeHeader & { kind: 'adjacent' };
   const entityId = field(page, 'entityId');
   const cursor = field(page, 'cursor');
   check(
@@ -164,7 +185,7 @@ export function readEdgeReply(
   } else {
     count(input, fields + Number(status === 'found'));
   }
-  const base = pyramidEdgeHeaderCost(header, nextCursor);
+  const base = headerCost(header, nextCursor);
   check(base.bytes <= maxBytes && base.records <= maxRecords, 'Oversized edge header');
   if (status === 'budget') {
     return { reply: { ...header, status }, cost: base };
@@ -189,15 +210,8 @@ export function readEdgeReply(
     terminals.set(entityId, terminal);
   }
   function row(value: PyramidEdge): PyramidEdge {
-    record(value);
-    count(value, 4);
-    const edge = Object.freeze({
-      id: field(value, 'id'),
-      directed: field(value, 'directed'),
-      source: copyEnd(field(value, 'source')),
-      target: copyEnd(field(value, 'target')),
-    });
-    const extra = pyramidEdgeRowCost(edge);
+    const edge = copyRow(value);
+    const extra = rowCost(edge);
     bytes += extra.bytes;
     records += extra.records;
     check(bytes <= maxBytes && records <= maxRecords, 'Oversized edge reply');
