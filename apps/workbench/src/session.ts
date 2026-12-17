@@ -106,6 +106,8 @@ export function openSession(
     },
     onStateChange(state) {
       if (active) {
+        // Leaving the source can synchronously render its disabled controls.
+        hud.state(state);
         if (state === 'failed') {
           prepared = null;
           onSourceState?.(null);
@@ -118,7 +120,6 @@ export function openSession(
         }
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
-        hud.state(state);
         onState(state);
       }
     },
