@@ -62,17 +62,19 @@ function endBytes(end: PyramidEdgeEnd): number {
   return 4 + size(end.entityId) + (Object.hasOwn(end, 'portId') ? size(end.portId!) : 0);
 }
 
-export function pyramidEdgeRowCost(edge: PyramidEdge): PyramidEdgeCost {
-  return rowCost(copyRow(edge));
+function rowBytes(edge: PyramidEdge): number {
+  check(typeof edge.directed === 'boolean', 'Invalid edge');
+  return 8 + size(edge.id) + endBytes(edge.source) + endBytes(edge.target);
 }
 
-function rowCost(edge: PyramidEdge): PyramidEdgeCost {
-  check(typeof edge.directed === 'boolean', 'Invalid edge');
+export function pyramidEdgeRowCost(value: PyramidEdge): PyramidEdgeCost {
+  const edge = copyRow(value);
+  const bytes = rowBytes(edge);
   check(
     edge.source.entityId !== edge.target.entityId || edge.source.terminal === edge.target.terminal,
     'Inconsistent edge address',
   );
-  return cost(8 + size(edge.id) + endBytes(edge.source) + endBytes(edge.target), ROW_RECORDS);
+  return cost(bytes, ROW_RECORDS);
 }
 
 function record(value: object): void {
@@ -226,9 +228,10 @@ export function readEdgeReply(
   }
   function row(value: PyramidEdge): PyramidEdge {
     const edge = copyRow(value);
-    const extra = rowCost(edge);
-    bytes += extra.bytes;
-    records += extra.records;
+    // Charge by length before comparing or hashing IDs. The address map
+    // checks both self-loops and repeated entities across different rows.
+    bytes += rowBytes(edge);
+    records += ROW_RECORDS;
     check(bytes <= maxBytes && records <= maxRecords, 'Oversized edge reply');
     check(!ids.has(edge.id), 'Duplicate edge ID');
     ids.add(edge.id);

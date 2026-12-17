@@ -84,6 +84,26 @@ it.each([
   expect(() => accept(bytes, records - 1)).toThrow(RangeError);
 });
 
+it('charges a row before comparing or indexing its unbounded endpoint IDs', () => {
+  const loop = {
+    ...edge,
+    id: 'f',
+    source: { entityId: 'aa', terminal: 0 },
+    target: { entityId: 'aa', terminal: 1 },
+  };
+  // Both replies pass the minimum row charge. The actual row costs four bytes more.
+  for (const [key, reply, maxBytes] of [
+    [{ ...lookup, edgeId: 'f' }, { ...found, edgeId: 'f', edge: loop }, 86],
+    [first, { ...last, cursor: null, edges: [edge, loop] }, 120],
+  ] as const) {
+    const read = (bytes: number) =>
+      readEdgeReply(reply, { ...key, limits: { ...limits, maxBytes: bytes } }, root);
+    expect(() => read(maxBytes)).toThrow('Oversized edge reply');
+    expect(() => read(maxBytes + 4)).toThrow('Inconsistent edge address');
+  }
+  expect(() => pyramidEdgeRowCost(loop)).toThrow('Inconsistent edge address');
+});
+
 it('bounds length by both remaining budgets before enumerating untrusted arrays', () => {
   for (const [maxBytes, maxRecords, length] of [
     [125, 13, 2],
