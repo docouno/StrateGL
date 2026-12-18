@@ -283,7 +283,7 @@ Cap actual wire and decoded bytes separately before parsing. Retained applicatio
 
 ## Reading one part
 
-Use the same source independently of the mounted map. Request a fresh copy of the root. Pass an entry returned by an open parent or a plain structured-cloned or JSON copy of that entry.
+Use the same source independently of the mounted map. Request a fresh copy of the root. To open a child, pass its entry from the open parent or use `structuredClone(entry)`. The reader compares the summary exactly. A JSON round trip turns `-0` in a peak attribute into `0`, which fails that comparison.
 
 ```js
 import { openPyramidPart } from 'strategl/layout';
