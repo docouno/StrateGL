@@ -22,7 +22,11 @@ Both passes share the [map font](map-font.md) textures. They use bilinear filter
 
 Ground labels have a contrasting halo. The shader expands distance coverage for glyphs and samples nearby alpha behind shaped runs. Filtering stays within each dynamic quad so a neighboring slot cannot tint its edge.
 
-Each texture is created on first use in a context generation. The base atlas uploads once. The dynamic pages transfer changed regions directly from their CPU mirrors in rows of 64 × 64 cells. A slot can acquire different pixels at unchanged UVs. The renderer tracks successfully uploaded cell versions independently of the two instance buffers, which transfer only changed rows. A region used by both passes uploads once. Clearing labels sets the active count to zero. Textures can stay allocated until disposal or context loss. After recovery only regions required by the current names upload. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
+The renderer creates each texture on first use in a context generation. Both passes reuse the base atlas after its first successful upload. If an interruption prevents the renderer from confirming that upload, it discards the texture and retries the next time a label needs the atlas.
+
+Dynamic pages transfer changed regions directly from their CPU mirrors in rows of 64 × 64 cells. A slot can acquire different pixels at unchanged UVs. Both passes share the uploaded cell versions. The two instance buffers track changes independently and transfer only changed rows. After an interruption, the renderer can resend cells or rows whose transfer it could not confirm.
+
+Clearing labels sets the active count to zero. Textures can stay allocated until disposal or context loss. After recovery the renderer uploads the base atlas only if needed and restores only the dynamic regions required by the current names. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
 
 ## First frame
 
