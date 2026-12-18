@@ -9,6 +9,7 @@ interface BufferWrite {
   readonly method: 'bufferData' | 'bufferSubData';
   readonly target: number;
   readonly buffer: number;
+  readonly label: boolean;
   readonly offset: number;
   readonly bytes: number;
 }
@@ -195,6 +196,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
 
     function instrument(gl: WebGL2RenderingContext): void {
       const buffers = new WeakMap<object, number>();
+      const labelBuffers = new WeakSet<WebGLBuffer>();
       let nextBuffer = 0;
       const parameter = gl.getParameter.bind(gl);
       function wrap(
@@ -228,7 +230,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
           const target = args[0] as number;
           const binding =
             target === gl.ARRAY_BUFFER ? gl.ARRAY_BUFFER_BINDING : gl.ELEMENT_ARRAY_BUFFER_BINDING;
-          const buffer = buffers.get(parameter(binding) as WebGLBuffer) ?? -1;
+          const buffer = parameter(binding) as WebGLBuffer;
           const whole = method === 'bufferData';
           const data = args[whole ? 1 : 2] as
             number | (ArrayBufferView & { readonly BYTES_PER_ELEMENT?: number });
@@ -242,7 +244,8 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
           trace.writes.push({
             method,
             target,
-            buffer,
+            buffer: buffers.get(buffer) ?? -1,
+            label: labelBuffers.has(buffer),
             offset: whole ? 0 : (args[1] as number),
             bytes,
           });
@@ -392,6 +395,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
       wrap('vertexAttribPointer', ([location, size, , , stride], next) => {
         if (location === 0 && size === 2 && stride === 44) {
           labelVAOs.add(parameter(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject);
+          labelBuffers.add(parameter(gl.ARRAY_BUFFER_BINDING) as WebGLBuffer);
           labelsBound = true;
         }
         return next();

@@ -187,7 +187,7 @@ async function openLabelledSnapshot(page: Page) {
   await startFrames(page);
   return page.evaluate(() => {
     const { trace } = window.runtimeLab;
-    return trace.writes.find((w) => w.method === 'bufferSubData' && w.bytes === 7 * 44)!.buffer;
+    return trace.writes.find((w) => w.label)!.buffer;
   });
 }
 
@@ -324,7 +324,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
       const msdf = action === 'interrupt MSDF';
       const method = msdf ? 'texImage2D' : 'texSubImage2D';
       const upload = Object.getOwnPropertyDescriptor(gl, method)!;
-      let fired = false;
+      let writesAtInterrupt: number | undefined;
       Object.defineProperty(gl, method, {
         configurable: true,
         value(...args: unknown[]) {
@@ -332,7 +332,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
           if (trace.labelUploads !== 1) {
             return;
           }
-          fired = true;
+          writesAtInterrupt = trace.writes.length;
           Object.defineProperty(gl, method, upload);
           if (action === 'replace') {
             engine.setScene(replacement, { labels: next });
@@ -358,7 +358,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
         bindings.push(gl.getParameter(gl.TEXTURE_BINDING_2D) as unknown);
       }
       return {
-        fired,
+        fired: writesAtInterrupt !== undefined,
         bindings,
         unpack: gl.getParameter(gl.UNPACK_ROW_LENGTH) as number,
         prior: before.frameId,
@@ -367,8 +367,8 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
         draws: trace.labelDraws.length,
         resolves: trace.resolves,
         transfers: trace.labelWrites.map((t) => [t.atlas, t.hash]),
-        writes: trace.writes.filter((w) => w.method === 'bufferSubData' && w.bytes === 6 * 44)
-          .length,
+        // A replacement may upload its own geometry after the interrupted draw.
+        writes: trace.writes.slice(writesAtInterrupt).filter((w) => w.label),
         visible: canvas.checkVisibility({ visibilityProperty: true }),
         names,
         next,
@@ -383,7 +383,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
       state: 'ready',
       draws: 0,
       resolves: 0,
-      writes: 0,
+      writes: [],
     });
     expect(result.transfers).toHaveLength(1);
     expect(result.transfers[0]![0]).toBe(msdf ? 'msdf' : 'runs');
@@ -409,6 +409,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
         const stats = step();
         const transfers = trace.labelWrites.map((t) => [t.atlas, t.hash]);
         const rows = trace.labelDraws.map((d) => d.instances);
+        const writes = trace.writes.filter((w) => w.label).map((w) => w.method);
         const visible = canvas.checkVisibility({ visibilityProperty: true });
         resetTrace();
         engine.setLabels(names);
@@ -417,6 +418,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
         return {
           transfers,
           rows,
+          writes,
           visible,
           state: stats.state,
           recovered,
@@ -427,6 +429,7 @@ for (const action of ['hide', 'clear', 'revoke', 'replace', 'interrupt MSDF'] as
       { action, names: result.names, next: result.next },
     );
     expect(retry).toMatchObject({ visible: true, state: 'ready', error: 0, draws: [6] });
+    expect(retry.writes).toEqual(['bufferData', 'bufferSubData']);
     if (msdf || action === 'hide') {
       expect(retry.transfers[0]).toEqual(result.transfers[0]);
       expect(retry.transfers).toHaveLength(2);
