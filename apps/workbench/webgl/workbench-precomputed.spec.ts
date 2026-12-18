@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { openPyramidPart, type PyramidRef } from 'strategl/layout';
-import { descriptor, limits } from './pyramid-fixture.js';
+import { base, mapFixture } from './compiled-map.js';
 import {
   expect,
   frame,
@@ -13,41 +12,10 @@ import {
   zoomTo,
 } from './app-fixture.js';
 
-const base = '/assets/precomputed';
-
 // Exercise the decoder after a complete transfer. A length mismatch cancels the fetch.
 async function corruptPart(path: string) {
   const body = await readFile('dist' + path);
   return { contentType: 'application/octet-stream', body: body.fill(0) };
-}
-
-async function mapFixture() {
-  const html = await readFile('dist/index.html', 'utf8');
-  const json = html.match(/<script [^>]*id="precomputed-root"[^>]*>([^<]+)<\/script>/)![1]!;
-  const settings = JSON.parse(json) as { root: PyramidRef };
-  const { root } = settings;
-  const path = base + '/' + root.partId + '.bin';
-  const data = await readFile('dist' + path);
-  const part = openPyramidPart(Uint8Array.from(data).buffer, { kind: 'root', ref: root }, limits);
-  const entry = part.children.find((child) => child.summary.id === 'A')!;
-  const child = base + '/' + entry.ref.partId + '.bin';
-  const branch = openPyramidPart(
-    Uint8Array.from(await readFile('dist' + child)).buffer,
-    { kind: 'child', entry },
-    limits,
-  );
-  const leaf = branch.children.find((child) => child.summary.id === 'A1')!.ref;
-  const overhead = descriptor(root.version);
-  const cache = {
-    maxBytes: root.byteLength + overhead.maxBytes,
-    maxRecords: root.recordCount + overhead.maxRecords,
-  };
-  return {
-    path,
-    child,
-    leaf: base + '/' + leaf.partId + '.bin',
-    limited: html.replace(json, JSON.stringify({ ...settings, cache })),
-  };
 }
 
 for (const mode of ['plan', 'isometric'] as const) {

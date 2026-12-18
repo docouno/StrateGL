@@ -1980,7 +1980,7 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
   }
 });
 
-test('preserves budget priority edge > hover > grid > debug and rejects route mid-blend when tight', async ({
+test('preserves budget priority edge > hover > grid > debug > labels and rejects route mid-blend when tight', async ({
   page,
 }) => {
   await runtimePage(page, { manual: true });
@@ -2090,6 +2090,31 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
     engine.setEdgeHighlight('objects');
     const edgeHoverGridWin = step();
     const edgeHoverGridInstances = submissions.at(-1)!.instances;
+
+    // 5. All higher-priority rows fit. The pointer, plaque and one glyph
+    // must fit together in the remaining space, including the grid charge.
+    function labelAt(spare: number) {
+      engine.setScene(scene, {
+        routing: true,
+        lod: { maxInstances: ampleInstances + spare },
+        labels: [{ id: 'a', kind: 'node', text: 'A', priority: 1 }],
+      });
+      engine.setDebug({ footprint: true });
+      engine.interaction.setHover('b');
+      engine.setEdgeHighlight('objects');
+      const { labelDraws } = window.runtimeLab.trace;
+      const start = labelDraws.length;
+      const stats = step();
+      return {
+        instances: submissions.at(-1)!.instances,
+        submitted: stats.submittedInstances,
+        labels: labelDraws.slice(start).map((draw) => draw.instances),
+      };
+    }
+    const tight = labelAt(2);
+    const fits = labelAt(3);
+    engine.setLabelsVisible(false);
+
     // Budget rejection during an active detailTransition blend (summary -> coarse).
     engine.setReducedMotion(false);
     engine.setDebug({ footprint: false });
@@ -2127,6 +2152,8 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
       capForEdgeHoverGrid,
       edgeHoverGridWin,
       edgeHoverGridInstances,
+      tight,
+      fits,
       coarseBase: coarseBase.submittedInstances,
       blendBudget,
     };
@@ -2145,6 +2172,16 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
   expect(proof.hoverBeatsGridInstances).toBe(proof.capForEdgeAndHover + proof.debugCost);
   expect(proof.edgeHoverGridWin.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.edgeHoverGridInstances).toBe(proof.capForEdgeHoverGrid);
+  expect(proof.tight).toEqual({
+    instances: proof.ampleInstances,
+    submitted: proof.ampleInstances,
+    labels: [],
+  });
+  expect(proof.fits).toEqual({
+    instances: proof.ampleInstances + 3,
+    submitted: proof.ampleInstances + 3,
+    labels: [3],
+  });
   expect(proof.blendBudget.detailTransition).toMatchObject({
     active: 'b',
     submittedB: proof.coarseBase,

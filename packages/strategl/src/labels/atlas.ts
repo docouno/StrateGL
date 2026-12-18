@@ -66,24 +66,9 @@ export class Atlas implements LabelPage {
     entry.used = ++this.clock;
   }
 
-  retain(labels: readonly { readonly text: string }[] | undefined): void {
-    // Bound the temporary index by the atlas, even for a million owners.
-    const revoked = new Set<Key>();
+  retain(keep: ((text: string) => boolean) | undefined): void {
     for (const entry of this.slots) {
-      if (entry) {
-        revoked.add(entry.key);
-      }
-    }
-    if (labels) {
-      for (const label of labels) {
-        if (!revoked.size) {
-          return;
-        }
-        revoked.delete(label.text);
-      }
-    }
-    for (const entry of this.slots) {
-      if (entry && revoked.has(entry.key)) {
+      if (entry && (!keep || typeof entry.key !== 'string' || !keep(entry.key))) {
         this.remove(entry);
       }
     }

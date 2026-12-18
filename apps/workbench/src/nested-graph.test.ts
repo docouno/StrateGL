@@ -18,6 +18,7 @@ const engine = vi.hoisted(() => ({
   setViewMode: vi.fn(),
   setScene: vi.fn(),
   setLabels: vi.fn(),
+  setLabelsVisible: vi.fn(),
   flyTo: vi.fn(),
   setGraph: vi.fn(),
   revokeGraph: vi.fn(),
@@ -145,8 +146,13 @@ it('toggles names in place and respects the hidden state across scene changes', 
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=labels-regions&labels=0&mode=plan');
   const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
-  expect(vi.mocked(runtime.mount).mock.calls[0]![1]).toMatchObject({
-    labels: [],
+  const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
+  expect(initial).toHaveProperty(
+    'labels',
+    expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })]),
+  );
+  expect(initial).toMatchObject({
+    labelsVisible: false,
     lod: { maxInstances: 2048 },
   });
   session.apply({ ...settings, labels: true });
@@ -154,16 +160,19 @@ it('toggles names in place and respects the hidden state across scene changes', 
   session.apply({ ...settings, names: 'multilingual' });
   session.apply(settings);
   expect(engine.setLabels.mock.calls).toEqual([
-    [expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })])],
     [expect.arrayContaining([expect.objectContaining({ id: 'L', text: '北京' })])],
-    [[]],
+    [expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })])],
   ]);
+  session.apply({ ...settings, labels: true }, 'navigate');
+  expect(engine.setLabels).toHaveBeenCalledTimes(2);
+  expect(engine.setLabelsVisible.mock.calls).toEqual([[true], [false], [true]]);
   expect(engine.setScene).not.toHaveBeenCalled();
   expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
   expect(engine.flyTo).toHaveBeenCalledTimes(1);
   expect(packScene).toHaveBeenCalledTimes(1);
   session.apply({ ...settings, scene: 'labels-sparse' });
-  expect(engine.setScene.mock.calls[0]![1]).toEqual({ labels: [] });
+  expect(engine.setScene.mock.calls[0]![1]).toHaveProperty('labels.0');
+  expect(engine.setLabelsVisible).toHaveBeenLastCalledWith(false);
   expect(engine.flyTo).toHaveBeenLastCalledWith({ centerU: 16, centerV: 8, zoom: 24 }, 0);
   session.dispose();
 });
@@ -186,7 +195,7 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
     const map = { source: { root }, limits, cache };
     const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
-    expect(initial).toMatchObject({ scene: map, lod });
+    expect(initial).toMatchObject({ scene: map, lod, labelsVisible: false });
     expect(initial).not.toHaveProperty('labels');
     expect(initial).not.toHaveProperty('routing');
 
@@ -202,13 +211,17 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     const restoredMap: unknown = engine.setScene.mock.calls[1]![0];
     expect(restoredMap).toMatchObject(map);
     expect(engine.setScene).toHaveBeenLastCalledWith(restoredMap, { lod });
-    session.apply({ ...settings, labels: true });
+    engine.fitBounds.mockClear();
+    session.apply({ ...settings, labels: true, names: 'multilingual' }, 'navigate');
+    expect(engine.setLabelsVisible.mock.calls).toEqual([[true]]);
     expect(engine.setLabels).not.toHaveBeenCalled();
+    expect(engine.fitBounds).not.toHaveBeenCalled();
     session.apply(settings, 'restore');
     expect(engine.setScene).toHaveBeenCalledTimes(3);
+    expect(engine.setLabelsVisible).toHaveBeenLastCalledWith(false);
     expect(engine.setScene).toHaveBeenLastCalledWith(restoredMap, { lod });
     session.apply({ ...settings, scene: 'labels-sparse' });
-    expect(engine.setScene).toHaveBeenLastCalledWith(expect.anything(), { labels: [] });
+    expect(engine.setScene.mock.lastCall![1]).toHaveProperty('labels.0');
     session.dispose();
   } finally {
     descriptor.remove();

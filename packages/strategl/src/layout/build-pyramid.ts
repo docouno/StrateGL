@@ -15,6 +15,7 @@ import {
   type InternalPyramidEntry,
   type InternalPyramidSummary,
 } from './pyramid-format.js';
+import { buildPyramidLabels } from './pyramid-labels.js';
 import type { PyramidObject, PyramidOptions, PyramidRef } from './pyramid.js';
 import type { PackedFragment } from './snapshot.js';
 import { buildStaticGrid } from './summary-grid.js';
@@ -151,8 +152,9 @@ export function buildLayoutPyramid(
 ): PyramidRef {
   const version = snapshotPyramidVersion(options.version);
   const limits = snapshotPyramidLimits(options.limits);
-  const { worldPack, onLocation } = options;
+  const { worldPack, onLocation, labelFor } = options;
   check(onLocation === undefined || typeof onLocation === 'function', 'Invalid location callback');
+  check(labelFor === undefined || typeof labelFor === 'function', 'Invalid label callback');
   const world = worldPack === undefined ? defaultPrismsHeightSpec() : extractHeightSpec(worldPack);
   const { leaves, parents, fragments, order, members, starts, rowCounts, terminal } = prepare(
     graph,
@@ -225,12 +227,9 @@ export function buildLayoutPyramid(
       childCount: children.length,
       summary,
     };
-    const { ref, buffer } = encodePyramidPart(
-      { ...entry, worldPackId: world.id, children, objects },
-      version,
-      partId,
-      limits,
-    );
+    const packet = { ...entry, worldPackId: world.id, children, objects };
+    const labels = buildPyramidLabels(packet, labelFor);
+    const { ref, buffer } = encodePyramidPart({ ...packet, labels }, version, partId, limits);
     if (onLocation) {
       if (kind === 'primary') {
         onLocation(summary.id, entry.firstTerminal);

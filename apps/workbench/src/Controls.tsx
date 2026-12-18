@@ -130,7 +130,7 @@ export function Controls({
             ))}
           </select>
         </label>
-        {settings.scene.startsWith('labels-') && (
+        {(settings.scene.startsWith('labels-') || settings.scene === 'precomputed') && (
           <label className="label-toggle">
             <input
               type="checkbox"

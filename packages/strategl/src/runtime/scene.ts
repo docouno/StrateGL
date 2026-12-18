@@ -1,4 +1,5 @@
-import type { prepareLabels } from '../labels/placement.js';
+import type { Owners } from '../labels/owners.js';
+import { preparePacketLabels, PyramidLabels, type PacketLabels } from '../labels/packet.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import { drain } from '../layout/steps.js';
 import type { SceneOptions } from './engine.js';
@@ -163,6 +164,7 @@ export interface PyramidBinding extends Resources {
   readonly kind: 'pyramid';
   readonly storage: 'pyramid';
   readonly snapshot: PyramidView;
+  readonly labels: PyramidLabels | undefined;
   readonly world: CompiledWorldPack;
   readonly lod: LodPages;
   readonly overview: Overview;
@@ -189,7 +191,7 @@ interface ExplicitGeometry {
 
 export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
   objectById(id: string): ObjectEntry | undefined;
-  labels: ReturnType<typeof prepareLabels>;
+  labels: Owners | undefined;
   readonly kind: 'explicit';
   readonly storage: 'snapshot';
   readonly world: CompiledWorldPack;
@@ -344,6 +346,7 @@ interface PacketPages extends Pick<
   ReturnType<typeof prepareResources>,
   'register' | 'registrations'
 > {
+  readonly labels: PacketLabels | undefined;
   readonly summaries: Map<number, { page: PyramidSummaryPage; ground?: GroundPage }>;
   terminal?: DetailPage[];
 }
@@ -378,6 +381,7 @@ export function preparePyramidScene(
   lod: { readonly maxInstances: number },
 ): PyramidBinding {
   const installed = new Map<number, PacketPages>();
+  let names: PyramidLabels | undefined;
   const pending = new Map<string, ReturnType<typeof pendingPage>>();
   const style = world.fieldStyle({ mode: 'isometric' });
   let renderer: Pick<OwnedWebGL2Backend, 'installSceneChunk'> | undefined;
@@ -411,6 +415,9 @@ export function preparePyramidScene(
     const packet = installed.get(id);
     if (packet) {
       installed.delete(id);
+      if (packet.labels) {
+        names!.remove(packet.labels);
+      }
       for (const key of packet.registrations.keys()) {
         if (!pending.delete(key)) {
           backend.setChunk(key, null);
@@ -426,7 +433,11 @@ export function preparePyramidScene(
     function packet(id: number): PacketPages {
       let pages = installed.get(id) ?? added.get(id);
       if (!pages) {
-        pages = { ...prepareResources(world, true), summaries: new Map() };
+        pages = {
+          ...prepareResources(world, true),
+          summaries: new Map(),
+          labels: preparePacketLabels(snapshot.parts.get(id)!),
+        };
         added.set(id, pages);
       }
       return pages;
@@ -481,6 +492,9 @@ export function preparePyramidScene(
       kind: 'pyramid',
       storage: 'pyramid',
       snapshot,
+      get labels() {
+        return names?.cache.size ? names : undefined;
+      },
       world,
       bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
       accents: new Map(),
@@ -507,6 +521,9 @@ export function preparePyramidScene(
             continue;
           }
           installed.set(id, packet);
+          if (packet.labels) {
+            (names ??= new PyramidLabels(installed)).install(packet.labels);
+          }
           for (const [key, { chunk }] of packet.registrations) {
             pending.set(key, pendingPage(chunk));
           }
@@ -538,6 +555,8 @@ export function preparePyramidScene(
         for (const id of installed.keys()) {
           remove(id, backend);
         }
+        names?.cache.clear();
+        names = undefined;
       },
     };
   }

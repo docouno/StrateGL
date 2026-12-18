@@ -122,7 +122,10 @@ export function sourceBudget(options?: {
   readonly labels?: unknown;
   readonly containerAccents?: unknown;
 }): number {
-  check(options?.labels === undefined, 'Map labels require a scene snapshot');
+  check(
+    options?.labels === undefined,
+    'The labels option requires a scene snapshot. For precomputed maps, supply labelFor at build time.',
+  );
   check(options?.containerAccents === undefined, 'Pyramid scenes do not accept containerAccents');
   const budget = options?.lod?.maxInstances;
   checkLodBudget(budget);

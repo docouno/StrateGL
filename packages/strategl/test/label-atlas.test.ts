@@ -40,7 +40,7 @@ it('reserves a whole run across holes without partially evicting an impossible r
   expect(page.get('B', 0)).toBe(b);
   expect(write(page, 'E', 2)!.slot).toBe(0);
   page.release();
-  page.retain([{ text: 'B' }]);
+  page.retain((text) => text === 'B');
   expect(write(page, 'F', 2, 0)!.slot).toBe(0);
   expect(page.pixels[0]).toBe(0);
   expect(page.pixels[128 * 4]).toBe(1);

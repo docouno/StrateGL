@@ -3,8 +3,8 @@ import { compileWorldPack, Prisms } from '../src/index.js';
 import { packScene } from '../src/layout.js';
 import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
-import { readLabelInput } from '../src/labels/owners.js';
-import { prepareLabels } from '../src/labels/placement.js';
+import { bindOwners, readLabelInput } from '../src/labels/owners.js';
+import { createLabelPlacer } from '../src/labels/placement.js';
 import { Atlas } from '../src/labels/atlas.js';
 import { DynamicText } from '../src/labels/dynamic-text.js';
 import { fontPixels, type Glyph } from '../src/labels/font.js';
@@ -104,10 +104,12 @@ function roadScene(
     })),
     snapshot,
   );
-  const labels = prepareLabels(input, scene)!;
+  const labels = bindOwners(input!, scene);
+  const placer = createLabelPlacer();
   const chunks = snapshot.chunks.map((_, i) => i);
   function draw(light: boolean) {
-    const batch = labels.prepare(
+    const batch = placer.prepare(
+      labels,
       { visitPages() {} },
       { camera, background: light ? [1, 1, 1, 1] : [0, 0, 0, 1], chunks: [] },
       { masks: [], maskCount: 0 },
@@ -117,7 +119,7 @@ function roadScene(
       Infinity,
       text,
     );
-    labels.commit();
+    placer.commit();
     text.release();
     return [batch.groundCount, batch.screenCount];
   }
@@ -144,6 +146,48 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
   }
   return { ...scene, paint };
 }
+
+it.each(['hide', 'revoke', 'dispose'])(
+  'stops passing a name to the canvas after %s interrupts shaping',
+  (change) => {
+    const { ctx, text, reads } = fixture();
+    text.begin(false);
+    expect(text.measure('東京駅', 16, 'bounds')?.needsComparison).toBe(true);
+    const native = ctx.measureText.bind(ctx);
+    const measure = vi.spyOn(ctx, 'measureText').mockImplementationOnce((name) => {
+      const bounds = native(name);
+      if (change === 'dispose') {
+        text.dispose();
+      } else if (change === 'revoke') {
+        text.retain(undefined);
+      } else {
+        text.cancel();
+      }
+      return bounds;
+    });
+    const fill = vi.spyOn(ctx, 'fillText');
+    expect(text.measure('東京駅', 16, 'shape')).toBeNull();
+    expect(measure).toHaveBeenCalledExactlyOnceWith('東京駅');
+    expect(fill).not.toHaveBeenCalled();
+    expect(reads).toEqual([]);
+  },
+);
+
+it('abandons a glyph or split comparison before reading more pixels after cancellation', () => {
+  for (const name of ['京', '東京駅', '駅 A']) {
+    const { ctx, text, reserve } = fixture();
+    text.begin(false);
+    const fill = vi.spyOn(ctx, 'fillText').mockImplementationOnce(() => text.cancel());
+    const read = vi.spyOn(ctx, 'getImageData');
+    if (name === '東京駅') {
+      expect(text.measure(name, 16, 'shape')).toBeNull();
+    } else {
+      expect(reserve(name)).toBe(false);
+    }
+    expect(fill).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+  }
+});
 
 it.each(['probe', 'read'])(
   'keeps the ground position on a failed quota retry during %s',
@@ -430,7 +474,7 @@ it('keeps whole shaped strings, reuses both ink variants and drops unowned runs'
   const i = (12 * 1024 + 12) * 4;
   expect([...text.runs!.pixels.slice(i, i + 4)]).toEqual([128, 28, 7, 128]);
   expect(reads).toHaveLength(2);
-  text.retain([]);
+  text.retain(undefined);
   expect(text.runs!.get(name, 0)).toBeUndefined();
   expect(text.runs!.get(name, 2)).toBeUndefined();
   text.dispose();

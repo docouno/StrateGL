@@ -27,9 +27,15 @@ import {
   buildTargetIndex,
   getControllerTargetIndex,
 } from '../interaction/target-index.js';
-import { copyLabels, readLabelInput, type MapLabel } from '../labels/owners.js';
+import {
+  bindOwners,
+  copyLabels,
+  readLabelInput,
+  type LabelSource,
+  type MapLabel,
+} from '../labels/owners.js';
 import { DynamicText } from '../labels/dynamic-text.js';
-import { prepareLabels } from '../labels/placement.js';
+import { createLabelPlacer, type LabelPlacer } from '../labels/placement.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -175,6 +181,8 @@ export type EngineOptions = (
   readonly viewMode?: ViewMode;
   readonly theme?: WorldTheme;
   readonly monochrome?: boolean;
+  /** Show the current scene's labels from the first frame. Defaults to true. */
+  readonly labelsVisible?: boolean;
   readonly reducedMotion?: ReducedMotion;
   readonly interaction?: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
   readonly accessibility?: Omit<AccessibilityOptions, 'controller' | 'camera'>;
@@ -244,6 +252,8 @@ export interface Engine {
   setScene(scene: null): void;
   /** Replace the names on a placed snapshot without changing geometry or interaction. */
   setLabels(labels: readonly MapLabel[]): void;
+  /** Change visibility without replacing names, including while a map loads. */
+  setLabelsVisible(visible: boolean): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -335,11 +345,19 @@ function bindLabels(
   names: readonly MapLabel[],
   previous?: ExplicitSceneBinding,
 ) {
-  return prepareLabels(
-    readLabelInput(names, scene.snapshot),
-    scene,
-    previous?.source === scene.source ? previous.labels : undefined,
+  const input = readLabelInput(names, scene.snapshot);
+  return (
+    input &&
+    bindOwners(input, scene, previous?.source === scene.source ? previous.labels : undefined)
   );
+}
+
+function labelSource(scene: SceneBinding | null | undefined): LabelSource | undefined {
+  return scene?.kind === 'explicit' || scene?.kind === 'pyramid' ? scene.labels : undefined;
+}
+
+function checkVisibility(visible: boolean): void {
+  check(typeof visible === 'boolean', 'Expected a boolean for label visibility');
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -372,7 +390,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   if (hasGraph) {
-    check(options.labels === undefined, 'Map labels require a scene snapshot');
+    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
   }
   const initialBudget = isPyramid ? sourceBudget(options) : undefined;
   const interactionSettings = prepareInteractionSettings(options.interaction, isPyramid);
@@ -381,6 +399,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let accessibilityOptions: ReturnType<typeof prepareAccessibilitySettings> | undefined =
     prepareAccessibilitySettings(options.accessibility);
 
+  let { labelsVisible = true } = options;
+  checkVisibility(labelsVisible);
   let theme = options.theme ?? 'dark';
   let monochrome = options.monochrome ?? false;
   let reducedMotion = options.reducedMotion ?? 'system';
@@ -431,15 +451,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // A nested rename (even set then clear) supersedes pending names. It
   // does not invalidate camera commands or replace the scene geometry.
   let labelRevision = 0;
+  let textRevision = 0;
+  let frameTextRevision = 0;
+  let frameLabelsVisible = labelsVisible;
+  let hadShownLabels = false;
+  let placer: LabelPlacer | undefined;
   let dynamicText: DynamicText | undefined;
+
+  function textChanged(): void {
+    textRevision++;
+    if (preparing) {
+      dynamicText?.cancel();
+      backend?.interruptDraw();
+    }
+    invalidate();
+  }
+
   function fontChanged(): void {
-    if (!disposed && scene?.kind === 'explicit' && scene.labels?.hasDynamic) {
-      if (preparing) {
-        framePatched = true;
-      }
-      invalidate();
+    const active = preparing ? (staging ?? scene) : scene;
+    if (
+      !disposed &&
+      ((preparing && frameLabelsVisible) || labelsVisible) &&
+      labelSource(active)?.cache.hasDynamic
+    ) {
+      textChanged();
     }
   }
+
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -1079,10 +1117,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     frameTheme = theme;
     frameMonochrome = monochrome;
     frameReduced = reduce;
+    frameTextRevision = textRevision;
+    frameLabelsVisible = labelsVisible;
     framePatched = false;
   }
 
   function frameViewIntact(): boolean {
+    return frameNonTextIntact() && frameTextIntact();
+  }
+
+  function frameTextIntact(): boolean {
+    return textRevision === frameTextRevision;
+  }
+
+  function frameNonTextIntact(): boolean {
     return (
       camera.mode === frameMode &&
       camera.centerU === frameCenterU &&
@@ -1141,6 +1189,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     let stagedHighlights: typeof highlights;
     let committedFrame = false;
+    const token = lifetime;
+    const currentScene = scene;
+    let widthPx = 0;
+    let heightPx = 0;
+    let surfaceTouched = false;
     let preparedLod = replacement ? undefined : lodFrame;
     let nextMap: PyramidBinding | undefined;
     // A context query can itself release the scene. Check ownership last.
@@ -1149,8 +1202,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
-      renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
-      const { width: widthPx, height: heightPx } = drawingBuffer;
+      surfaceTouched = renderer.resizeDrawingBuffer(
+        drawingBuffer.width,
+        drawingBuffer.height,
+        drawingBuffer,
+      );
+      ({ width: widthPx, height: heightPx } = drawingBuffer);
       if (!widthPx || !heightPx || !stillCurrent()) {
         return;
       }
@@ -1348,11 +1405,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           residentEdge = undefined;
           previous?.release(renderer);
           // A pack change replaces the local binding but preserves the
-          // requested path. Map pages belong to this particular detail cut.
+          // requested path. Text-only changes keep the same map detail cut.
           const isCurrent = () =>
             !backendFailed() &&
             (trace
-              ? stillCurrent() && trace.edge === selected && frameViewIntact()
+              ? stillCurrent() && trace.edge === selected && frameNonTextIntact()
               : requested === edge);
           if (edge && isCurrent()) {
             residentEdge = edge;
@@ -1409,24 +1466,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       const blend = preparedLod?.blend;
-      const labels = binding.kind === 'explicit' ? binding.labels : undefined;
-      const dynamic = labels?.hasDynamic
+      const labels = frameLabelsVisible ? labelSource(binding) : undefined;
+      const dynamic = labels?.cache.hasDynamic
         ? (dynamicText ??= new DynamicText(attachment!.surface, fontChanged))
         : undefined;
-      const text = labels?.prepare(
-        renderer,
-        submission,
-        previews!,
-        chunks,
-        detail,
-        candidate,
-        preparedLod?.remaining ?? Infinity,
-        dynamic,
-        canSubmit,
-      );
-      // Measuring text calls into the host document, which may have disposed
-      // the engine and released the window backing the clock.
-      if (!stillCurrent()) {
+      const text = labels
+        ? (placer ??= createLabelPlacer()).prepare(
+            labels,
+            renderer,
+            submission,
+            previews!,
+            chunks,
+            detail,
+            candidate,
+            preparedLod?.remaining ?? Infinity,
+            dynamic,
+            canSubmit,
+          )
+        : undefined;
+      // Font and canvas callbacks can invalidate this attempt, even if a
+      // toggle restores the original value before measurement returns.
+      if (!canSubmit() || dynamic?.cancelled) {
+        continuous = false;
+        if (frameReady()) {
+          invalidate();
+        }
         return;
       }
       if (text && expected !== undefined) {
@@ -1442,17 +1506,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         drawn = renderer.draw(submission, blend, text, canSubmit);
       } finally {
+        if (renderer.didEnterResolve()) {
+          surfaceTouched = true;
+        }
+        dynamicText?.release();
         drawingHighlights = undefined;
       }
       if (!drawn) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
-          if (binding.storage === 'pyramid') {
-            // The draw reached the canvas but its targets were revoked during submission.
-            attachment!.canvas.style.visibility = 'hidden';
-            shown = false;
-            input?.reset();
-          }
           invalidate();
         }
         continuous = false;
@@ -1489,7 +1551,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       lodFrame = preparedLod;
       lodFrame?.commit();
-      labels?.commit();
+      if (text) {
+        placer!.commit();
+      } else {
+        placer?.clearShown();
+      }
+      hadShownLabels = !!text && (text.groundCount > 0 || text.screenCount > 0);
       selection = lodFrame?.selection;
       if (blend) {
         transitionStats.active = blend.active;
@@ -1642,13 +1709,41 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ) {
         presentation?.discard();
       }
+      if (!committedFrame) {
+        placer?.discard();
+      }
       if (nextMap && staging === nextMap) {
+        // A text-only interruption leaves immutable pages valid for the retry.
+        const keepPages =
+          !surfaceTouched && frameReady() && frameNonTextIntact() && !frameTextIntact();
         const abandoned = stagedOverlay;
         staging = stagedOverlay = undefined;
         renderer.commitSceneChunks(() => {
           abandoned?.dispose();
-          nextMap!.rollback(renderer);
+          if (!keepPages) {
+            nextMap!.rollback(renderer);
+          }
         }, true);
+      }
+      if (!committedFrame && !disposed && token === lifetime && scene === currentScene) {
+        dynamicText?.retain(labelSource(scene)?.cache.has);
+      }
+      if (
+        !committedFrame &&
+        surfaceTouched &&
+        !disposed &&
+        attachment &&
+        token === lifetime &&
+        (scene !== null || graphHost.pending !== undefined)
+      ) {
+        // A resize clears the default framebuffer before draw. A cancelled
+        // offscreen pass alone leaves the previous image and gesture intact.
+        attachment.canvas.style.visibility = 'hidden';
+        shown = false;
+        input?.reset();
+        if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
+          invalidate();
+        }
       }
       // The fit belongs to the candidate until its first successful draw.
       if (poseBeforeFit && scene === binding) {
@@ -1786,6 +1881,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     residentRevision = 0;
     const previous = scene;
     scene = null;
+    if (previous?.kind === 'explicit') {
+      previous.labels?.cache.clear();
+    }
+    placer?.clearShown();
+    hadShownLabels = false;
     dynamicText?.retain(undefined);
     const overlay = highlights;
     const staged = stagedOverlay;
@@ -1956,13 +2056,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !disposed && labelRevision === rev && scene === current,
       'Scene changed during preparation',
     );
+    current.labels?.cache.clear();
     current.labels = next;
     labelRevision++;
-    dynamicText?.retain(next?.labels);
-    if (preparing) {
-      framePatched = true;
+    placer?.rebind(next);
+    dynamicText?.retain(next?.cache.has);
+    if (labelsVisible || hadShownLabels || (preparing && frameLabelsVisible)) {
+      textChanged();
     }
-    invalidate();
   }
 
   function publishScene(
@@ -2013,8 +2114,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           borrowed.delete(previous.source);
         }
       }
+      previous?.labels?.cache.clear();
       scene = next;
-      dynamicText?.retain(next.labels?.labels);
+      if (replacingSnapshot) {
+        if (hadShownLabels) {
+          attachment!.canvas.style.visibility = 'hidden';
+        }
+        placer?.clearShown();
+        hadShownLabels = false;
+      } else {
+        placer?.rebind(next.labels);
+      }
+      dynamicText?.retain(replacingSnapshot ? undefined : next.labels?.cache.has);
       world = next.world;
       lodFrame = undefined;
       if (changingPack) {
@@ -2306,6 +2417,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
                     }
                     active.evict(id, renderer);
                   }
+                  placer?.evict();
+                  dynamicText?.retain(active.labels?.cache.has);
                 }, true);
               }
             },
@@ -2483,6 +2596,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    const attached = attachment;
+    if (attached && (request || hadShownLabels)) {
+      attached.canvas.style.visibility = 'hidden';
+    }
     dynamicText?.dispose();
     dynamicText = undefined;
     lifetime++;
@@ -2491,12 +2608,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
-    const attached = attachment;
-    if (attached && request) {
-      attached.canvas.style.visibility = 'hidden';
-    }
     const { opening, pendingHighlights } = graphHost.dispose();
     const { disposeHighlights, previous, edge } = clearSceneBindings(null);
+    placer = undefined;
     pyramid = null;
     detachController()?.remove();
     loop.dispose();
@@ -2735,9 +2849,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setScene,
     setLabels(input) {
       installationBackend();
-      check(!graphHost.active && scene?.kind === 'explicit', 'Map labels require a scene snapshot');
+      check(
+        !graphHost.active && scene?.kind === 'explicit',
+        'setLabels requires a scene snapshot. For precomputed maps, supply labelFor at build time.',
+      );
       const rev = labelRevision;
       replaceLabels(scene, copyLabels(input), rev);
+    },
+    setLabelsVisible(visible) {
+      alive();
+      checkVisibility(visible);
+      if (visible === labelsVisible) {
+        return;
+      }
+      labelsVisible = visible;
+      if (hadShownLabels || labelSource(scene) || labelSource(staging)) {
+        textChanged();
+      }
     },
     patchAttribute(id, key, value) {
       const { backend: renderer } = active();

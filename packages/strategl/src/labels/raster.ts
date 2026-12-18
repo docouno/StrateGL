@@ -70,7 +70,11 @@ interface Raster {
   dispose(): void;
 }
 
-export function createRaster(surface: HTMLElement, family: string): Raster | undefined {
+export function createRaster(
+  surface: HTMLElement,
+  family: string,
+  frame: { readonly cancelled: boolean },
+): Raster | undefined {
   const doc = surface.ownerDocument;
   const canvas = doc.createElement('canvas');
   canvas.width = SIZE;
@@ -101,19 +105,23 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
     ctx!.fillStyle = lightInk ? '#f3f3f3' : '#181818';
   }
 
+  // Canvas calls can re-enter the host and revoke the text mid-comparison.
   function draw(text: string, stamp: Stamp, split = false) {
+    if (frame.cancelled) {
+      return;
+    }
     const width = Math.ceil((stamp.width + 2) / CELL) * CELL;
     ctx!.clearRect(0, 0, SIZE, CELL);
     const x = 1 - stamp.left,
       y = 1 - stamp.top;
     if (split) {
-      for (let i = 0; i < text.length; i++) {
+      for (let i = 0; i < text.length && !frame.cancelled; i++) {
         ctx!.fillText(text[i]!, x + pens[i]!, y);
       }
-    } else {
+    } else if (!frame.cancelled) {
       ctx!.fillText(text, x, y);
     }
-    return ctx!.getImageData(0, 0, width, CELL).data;
+    return frame.cancelled ? undefined : ctx!.getImageData(0, 0, width, CELL).data;
   }
 
   // Nominally independent characters may still trigger font substitutions.
@@ -132,6 +140,9 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
       x1 = x0 + whole.width,
       y1 = y0 + whole.height;
     for (let i = 0; i < text.length; i++) {
+      if (frame.cancelled) {
+        return;
+      }
       const g = ctx!.measureText(text[i]!);
       const stamp = bounds(g, CELL);
       if (!stamp) {
@@ -161,6 +172,9 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
     }
     const line = draw(text, whole);
     const parts = draw(text, whole, true);
+    if (!line || !parts) {
+      return;
+    }
     for (let i = 3; i < line.length; i += 4) {
       if (line[i] !== parts[i]) {
         return;
@@ -175,6 +189,9 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
       const simple = SIMPLE.test(text);
       const dir = simple ? 'ltr' : direction(text);
       setup(em, dir, false);
+      if (frame.cancelled) {
+        return;
+      }
       const metrics = ctx.measureText(text);
       const whole = bounds(metrics, SIZE);
       if (!whole) {
@@ -198,17 +215,20 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
     },
     glyph(text: string, em: number) {
       setup(em, 'ltr', false);
+      if (frame.cancelled) {
+        return;
+      }
       const stamp = bounds(ctx.measureText(text), CELL);
       if (!stamp) {
         return;
       }
       const data = draw(text, stamp);
-      return hasInk(data, stamp) ? { data, stamp } : undefined;
+      return data && hasInk(data, stamp) ? { data, stamp } : undefined;
     },
     run(line: DynamicMetrics, lightInk: boolean) {
       setup(line.em, line.direction, lightInk);
       const data = draw(line.text, line.stamp);
-      if (!hasInk(data, line.stamp)) {
+      if (!data || !hasInk(data, line.stamp)) {
         return;
       }
       // ImageData is straight sRGB. Store premultiplied linear channels

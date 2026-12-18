@@ -4,7 +4,7 @@ import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { bindOwners, copyLabels, longestRun, readLabelInput } from '../src/labels/owners.js';
 import { drawable } from '../src/labels/raster.js';
 import { measureLabel } from '../src/labels/font.js';
-import { prepareLabels } from '../src/labels/placement.js';
+import { createLabelPlacer } from '../src/labels/placement.js';
 import { createOcclusion } from '../src/labels/occlusion.js';
 import { layoutGraph, packScene } from '../src/layout.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
@@ -244,12 +244,14 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
           heightCss: 420,
         });
         for (const name of [road, { ...road, kind: 'container' as const, id: 'P' }]) {
-          const labels = prepareLabels(readLabelInput([name], snapshot), binding)!;
+          const labels = bindOwners(readLabelInput([name], snapshot)!, binding);
+          const placer = createLabelPlacer();
           if (name.kind === 'container') {
             // The ground ends at the representable seam, even for span 1.5.
             expect(labels.owners[0]).toMatchObject({ du: 0.5, dv: 0.5 });
           }
-          const batch = labels.prepare(
+          const batch = placer.prepare(
+            labels,
             { visitPages() {} },
             { camera, background: [0, 0, 0, 1], chunks: [] },
             { masks: [], maskCount: 0 },
@@ -284,8 +286,10 @@ it('keeps camera reads independent of the number of competing corridors', () => 
         return 8.25;
       },
     };
-    const labels = prepareLabels(readLabelInput(names.slice(0, count), snapshot), binding)!;
-    const batch = labels.prepare(
+    const labels = bindOwners(readLabelInput(names.slice(0, count), snapshot)!, binding);
+    const placer = createLabelPlacer();
+    const batch = placer.prepare(
+      labels,
       { visitPages() {} },
       { camera, background: [0, 0, 0, 1], chunks: [] },
       { masks: [], maskCount: 0 },
@@ -325,7 +329,8 @@ it.each(['plan', 'isometric'] as const)('settles the area cutoff in one %s frame
   });
   const binding = prepareScene(snapshot, world, 'map');
   const names = corridors.map(({ id }, i) => ({ ...road, id, text: id, priority: 3 - i }));
-  const labels = prepareLabels(readLabelInput(names, snapshot), binding)!;
+  const labels = bindOwners(readLabelInput(names, snapshot)!, binding);
+  const placer = createLabelPlacer();
   const camera = createViewportCamera({
     mode,
     centerU: plan ? 0.5 : 0.125,
@@ -335,7 +340,8 @@ it.each(['plan', 'isometric'] as const)('settles the area cutoff in one %s frame
     heightCss: plan ? 200 : 330,
   });
   function paint() {
-    const batch = labels.prepare(
+    const batch = placer.prepare(
+      labels,
       { visitPages() {} },
       { camera, background: [0, 0, 0, 1], chunks: [] },
       { masks: [], maskCount: 0 },
@@ -344,7 +350,7 @@ it.each(['plan', 'isometric'] as const)('settles the area cutoff in one %s frame
       undefined,
       Infinity,
     );
-    labels.commit();
+    placer.commit();
     return [batch.groundCount, batch.screenCount];
   }
   expect(paint()).toEqual(plan ? [0, 15] : [13, 0]);
@@ -364,13 +370,15 @@ it('uses the last successful placement for entry and return thresholds', () => {
     widthCss: 400,
     heightCss: 200,
   });
-  const labels = prepareLabels(readLabelInput([road], scene), direct)!;
+  const labels = bindOwners(readLabelInput([road], scene)!, direct);
+  const placer = createLabelPlacer();
   const half = measureLabel('Way')!.right * 16;
   const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
   const chunks = scene.chunks.map((_, i) => i);
   function paint(gap: number, commit = true) {
     camera.flyTo({ centerU: 16, centerV: 0, zoom: (half + gap) / 16 }, 0);
-    const batch = labels.prepare(
+    const batch = placer.prepare(
+      labels,
       { visitPages() {} },
       frame,
       { masks: [], maskCount: 0 },
@@ -380,7 +388,7 @@ it('uses the last successful placement for entry and return thresholds', () => {
       Infinity,
     );
     if (commit) {
-      labels.commit();
+      placer.commit();
     }
     return [batch.groundCount, batch.screenCount];
   }
@@ -477,16 +485,18 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     active: Array.from(level.keys()),
     requiredInstances: null,
   });
-  const hidden = prepareLabels(
+  const placer = createLabelPlacer();
+  const hidden = bindOwners(
     readLabelInput(
       labels.map((l) => ({ ...l, text: 'W'.repeat(512) })),
       snapshot,
-    ),
+    )!,
     scene,
-  )!;
+  );
   const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
   for (const budget of [0, 2, 10000]) {
-    const batch = hidden.prepare(
+    const batch = placer.prepare(
+      hidden,
       { visitPages() {} },
       frame,
       { masks: [], maskCount: 0 },
@@ -497,11 +507,11 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     );
     expect(batch.groundCount + batch.screenCount).toBe(0);
     if (budget < 3) {
-      expect(hidden.owners.every((o) => o.metrics === undefined)).toBe(true);
+      expect(hidden.owners.every((o) => o.text!.metrics === undefined)).toBe(true);
     }
   }
-  expect(hidden.owners.some((o) => o.metrics?.count === 512)).toBe(true);
-  expect(hidden.owners.some((o) => o.metrics && 'glyphs' in o.metrics)).toBe(false);
+  expect(hidden.owners.some((o) => o.text!.metrics?.count === 512)).toBe(true);
+  expect(hidden.owners.some((o) => o.text!.metrics && 'glyphs' in o.text!.metrics)).toBe(false);
   const count = binding.collect(camera, [], 'full', view);
   const ids = binding.visible.slice(0, count).map((rank) => binding.owners[rank]!.label.id);
   const exact = leaves
@@ -515,4 +525,40 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     ids,
   );
   expect(view.targets.visible(overview.model.regions[leaves[2]!]!.peak!.id)).toBe(true);
+});
+
+it('rebinds only the last committed placement and forgets it on a hidden frame', () => {
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 16,
+    centerV: 0,
+    widthCss: 800,
+    heightCss: 400,
+    zoom: 8,
+  });
+  const placer = createLabelPlacer();
+  const names = readLabelInput([road], scene)!;
+  const first = bindOwners(names, direct);
+  placer.prepare(
+    first,
+    { visitPages() {} },
+    { camera, background: [0, 0, 0, 1], chunks: [] },
+    { masks: [], maskCount: 0 },
+    queryFrustumChunks(direct.index, camera),
+    'full',
+    undefined,
+    Infinity,
+  );
+  placer.commit();
+  expect(first.owners[0]!.shown).toBe('ground');
+  const next = bindOwners(names, direct, first);
+  expect(next.owners[0]!.text).not.toBe(first.owners[0]!.text);
+  expect(next.owners[0]!.text!.metrics).toBe(first.owners[0]!.text!.metrics);
+  placer.rebind(next);
+  expect(first.owners[0]!.shown).toBeUndefined();
+  expect(next.owners[0]!.shown).toBe('ground');
+  placer.discard();
+  expect(next.owners[0]!.shown).toBe('ground');
+  placer.clearShown();
+  expect(next.owners[0]!.shown).toBeUndefined();
 });

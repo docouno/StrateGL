@@ -35,11 +35,13 @@ import {
   type GraphLayout,
   type HoverChangeEvent,
   type InteractionTarget,
+  type MapLabel,
   type PickFace,
   type PickResult,
   type PyramidEdgeEnd,
   type PyramidEdgeRequest,
   type PyramidEdgeResult,
+  type PyramidLabel as RootPyramidLabel,
   type PyramidNavigation,
   type PyramidRevealResult,
   type RenderBackend,
@@ -75,6 +77,8 @@ import {
   type PyramidEdgeHeader,
   type PyramidEdgeReply,
   type PyramidIndexInfo,
+  type PyramidLabel,
+  type PyramidOptions,
   pyramidEdgeHeaderCost,
   pyramidEdgeRowCost,
   pyramidEdgeReplyCost,
@@ -195,6 +199,10 @@ const root = buildLayoutPyramid(
     version: pyramidVersion,
     limits,
     layout: options,
+    labelFor(id, kind) {
+      const owner: PyramidLabel['kind'] = kind;
+      return owner === 'node' ? { text: id, priority: 1 } : undefined;
+    },
     onLocation(id, terminal) {
       locations.set(id, { version: pyramidVersion, id, terminal });
     },
@@ -205,6 +213,14 @@ const root = buildLayoutPyramid(
 );
 const part = openPyramidPart(parts.get(root.partId)!, { kind: 'root', ref: root }, limits);
 const indexInfo: PyramidIndexInfo = part.index;
+const packetLabel: RootPyramidLabel = part.labels[0]!;
+const mapLabel: MapLabel = packetLabel;
+void mapLabel;
+// @ts-expect-error Packet labels are immutable.
+part.labels[0]!.text = 'Changed';
+// @ts-expect-error A corridor is not a packet owner.
+const corridor: PyramidLabel = { ...packetLabel, kind: 'corridor' };
+void corridor;
 void [indexInfo.byteLength, indexInfo.leafCount, indexInfo.nodeCount, indexInfo.levelCount];
 // @ts-expect-error Cell runs are immutable readonly number arrays.
 part.summary.cells[0]!.runs[0] = 0;
@@ -363,6 +379,12 @@ export function pickDirectProbe() {
 }
 export function pickPyramidProbe() {
   return pick({ part, camera: cameraView, world, xCss: 0, yCss: 0 });
+}
+export function packetLabelsProbe() {
+  return part.labels;
+}
+export function labelForProbe(options: PyramidOptions) {
+  return options.labelFor;
 }
 export function targetProbe(id: string) {
   return controller.getTarget(id);

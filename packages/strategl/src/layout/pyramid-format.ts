@@ -13,7 +13,7 @@ import type { SummaryCell } from './summary-grid.js';
 import { checkId, uint32 } from './validation.js';
 
 export const MAGIC = 0x50594c53;
-export const FORMAT = 1;
+export const FORMAT = 2;
 export const HEADER = 56;
 export const DIRECTORY_ROW = 12;
 
@@ -53,6 +53,7 @@ export const sections = {
   ports: 32,
   cells: 144,
   runs: 48,
+  labels: 16,
   indexRef: 0,
   index: 0,
 } as const;

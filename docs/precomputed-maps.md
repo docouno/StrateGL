@@ -2,7 +2,7 @@
 
 Prepare a map on the host. A browser can show and select objects after receiving one root descriptor and one bounded binary response, even when detail requests are blocked. As you zoom, the engine loads visible regions. Use [`reveal`](#return-to-an-id) to return to a specific object after its region leaves the cache. The host owns storage, authorization and delivery.
 
-Use the map handle to [trace one edge](#trace-one-edge) before both endpoints are visible. A [local snapshot](spatial-snapshots.md) supports in-place edits, [labels](engine.md#map-labels) and [routing by ID](engine.md#highlight-one-edge) over a complete layout. A precomputed map rejects the `labels` and `routing` options. Switching from a snapshot to a map clears its labels and highlighted edge.
+[Publish names](#publish-names) with the map and [trace one edge](#trace-one-edge) before both endpoints are visible. A region can show its title while its exact objects are still loading. To edit names in place or use [routing by ID](engine.md#highlight-one-edge) over a complete layout, supply a [local snapshot](spatial-snapshots.md). The `labels` and `routing` scene options belong to snapshots. Switching to a map clears the snapshot's labels and highlighted edge.
 
 ## Build and publish
 
@@ -14,7 +14,7 @@ make build package=strategl
 make exec package=strategl command='node examples/precomputed.mjs'
 ```
 
-The Node example builds location, edge and adjacency indexes, finds a link both directly and on a second page and picks an object in each of two terminals.
+The Node example builds location, edge and adjacency indexes, finds a link both directly and on a second page and picks an object in each of two terminals. It checks where the title of B and the names of its objects arrive.
 
 The browser example below publishes a smaller dataset with just one edge, `e13`. It uses a different `data` key because the Node example also has `e14`. Run the following in a Node ESM project with `strategl` installed. Use a fresh directory per publication and serve the files alongside the browser example after the whole build succeeds.
 
@@ -23,7 +23,7 @@ import { writeFileSync } from 'node:fs';
 import { buildLayoutPyramid, pyramidEdgeReplyCost } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: 'single-edge', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: 'named-edge', access: 'public', layout: 'grid' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -47,7 +47,11 @@ function onLocation(id, terminal) {
   locations.set(id, terminal);
   writeFileSync('id-' + id + '.json', JSON.stringify({ version, id, terminal }));
 }
-const root = buildLayoutPyramid(graph, { limits, version, onLocation }, (ref, bytes) => {
+function labelFor(id, kind) {
+  if (kind === 'container' && id === 'B') return { text: 'North', priority: 1 };
+  if (kind === 'node' && id === 'n13') return { text: 'Beacon', priority: 2 };
+}
+const root = buildLayoutPyramid(graph, { limits, version, labelFor, onLocation }, (ref, bytes) => {
   writeFileSync(ref.partId + '.bin', new Uint8Array(bytes));
 });
 // The demo has one link and one complete page for each of its two ends.
@@ -69,9 +73,23 @@ for (const { entityId } of [edge.source, edge.target]) {
 writeFileSync('root.json', JSON.stringify(root));
 ```
 
-`buildLayoutPyramid(graph, { version, limits, layout?, worldPack?, onLocation? }, emit)` runs synchronously. It uses [the grid layout](graph-layout.md) and the resolved [WorldPack](world-packs.md) heights, with Prisms as the default. It calls `emit(ref, buffer)` once per part, children before parent. Each buffer is independent and can be transferred immediately.
+`buildLayoutPyramid(graph, { version, limits, layout?, worldPack?, labelFor?, onLocation? }, emit)` runs synchronously. It uses [the grid layout](graph-layout.md) and the resolved [WorldPack](world-packs.md) heights, with Prisms as the default. It calls `emit(ref, buffer)` once per part, children before parent. Each buffer is independent and can be transferred immediately.
 
-The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the indexes, edge rows, parts and root atomically. If either callback throws, discard the entire build.
+The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the indexes, edge rows, parts and root atomically. If any callback or validation fails, discard the entire build, including parts and locations already emitted.
+
+### Publish names
+
+The optional `labelFor(id, kind)` callback runs once per physical container, node and landmark on a successful build. Return `undefined` to omit that owner or return a plain object with a nonblank string `text` and a finite number `priority`. Keep the result independent of call order. The builder copies both fields, preserves the exact text and supplies the ID and kind. Multiple owners can use the same text. See [map labels](engine.md#map-labels) for script coverage, priority and collision rules.
+
+| Owner | Where its name arrives |
+| --- | --- |
+| Root container | In its own packet |
+| Other container | With the child summary in the parent packet, even when the parent is a technical group |
+| Node or landmark | In the terminal with its exact object row |
+
+For example, the root delivers North. Opening B replaces that title with eligible object names such as Beacon. A promoted peak is still selectable while B is closed, but only its exact object can display its name. Technical groups, ports and edge highlights have no name of their own. Labels require no lookup, extra read or cache pin.
+
+### Version the publication
 
 A `PyramidRef` names a packet by `version` and unsigned 32-bit `partId`, with the exact `byteLength` and `recordCount`. Five opaque nonempty strings identify one immutable authorization and layout.
 
@@ -79,11 +97,11 @@ A `PyramidRef` names a packet by `version` and unsigned 32-bit `partId`, with th
 | --- | --- |
 | `source` | Switching datasets |
 | `view` | Changing the logical view or the recipe used to resolve objects |
-| `data` | Adding or removing an edge or changing a fact such as a color or height attribute |
+| `data` | Adding, removing or changing names, priorities, edges or attributes |
 | `access` | Changing permissions |
 | `layout` | Changing placement, grouping or geometry |
 
-Change all applicable keys. Never reuse the same tuple for different contents. Compute aggregates, peaks and references from authorized input. Validate the requested identity and cap the read at the provider before allocating or serving bytes. The engine can check consistency within one response. Only the host can establish the truth of hidden contents.
+Change all applicable keys. Never reuse the same tuple for different contents. Give the descriptor, parts, locations and edge replies the same version. Build summaries, names, peaks and references only from data the recipient may read. A hidden label is still present in the packet. Validate the requested identity and cap the read at the provider before allocating or serving bytes. The engine can check consistency within one response. Only the host can establish the truth of hidden contents.
 
 ## Mount the map
 
@@ -137,6 +155,7 @@ const engine = mount(host, {
   scene: { source, limits, cache },
   lod: { maxInstances: 32_000 },
   viewMode: 'plan',
+  labelsVisible: true,
   onPyramidStateChange(status) {
     if (status.state === 'error') console.error(status.error);
     if (status.state === 'ready' && status.detail.lastError) {
@@ -146,7 +165,7 @@ const engine = mount(host, {
 });
 ```
 
-Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
+Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet and the latest label visibility setting. You can call `engine.setLabelsVisible(false)` immediately, including while `engine.pyramid` is still `null`. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
 
 Forward the signal supplied to each `loadPart`, `locate` or `loadEntityEdges` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 
@@ -229,7 +248,7 @@ Each valid read supersedes the pending edge read, including a retry or a local b
 
 Use `map.setEdgeHighlight(edge)` with a returned row and `map.setEdgeHighlight(null)` to clear it. A copied or foreign row throws synchronously. A copied endpoint or one from a different installation rejects `reveal` with `TypeError`. The engine recognizes rows, endpoints and continuations by object identity, even when two installations have identical versions. On replacement or revocation, release your references, clear your UI and discard pending results. A detached handle ignores selection changes and cancels reads and returns.
 
-The request ID is visible immediately in `engine.highlightedEdgeId`. Inspect [`edgeHighlight`](engine.md#highlight-one-edge) after the next frame. The line follows the active side of a detail transition. An exposed object uses its exact port. A summarized or offscreen end can use the nearest visible physical entrance on its branch, up to the common ancestor. A promoted peak and a technical group cannot substitute for an exact endpoint. Two ends behind the same temporary entrance produce `hidden` until the branches separate. Expanding, collapsing or evicting a region updates the line without reading the edge again or pinning a packet.
+The request ID is visible immediately in `engine.highlightedEdgeId`. Inspect [`edgeHighlight`](engine.md#highlight-one-edge) after the next frame. The line follows the active side of a detail transition. An exposed object uses its exact port. A summarized or offscreen end can use the nearest visible physical entrance on its branch, up to the common ancestor. A promoted peak and a technical group cannot substitute for an exact endpoint. Two ends behind the same temporary entrance produce `hidden` until the branches separate. Expanding, collapsing or evicting a region updates the line without reading the edge again or pinning a packet. [Toggling names](engine.md#map-labels) preserves the trace, including a pending jump to its endpoint.
 
 ### Edge provider contract
 
@@ -264,7 +283,7 @@ Cap actual wire and decoded bytes separately before parsing. Retained applicatio
 
 ## Reading one part
 
-Use the same source independently of the mounted map. Request a fresh copy of the root. Pass an entry returned by an open parent or a plain structured-cloned or JSON copy of that entry.
+Use the same source independently of the mounted map. Request a fresh copy of the root. To open a child, pass its entry from the open parent or use `structuredClone(entry)`. The reader compares the summary exactly. A JSON round trip turns `-0` in a peak attribute into `0`, which fails that comparison.
 
 ```js
 import { openPyramidPart } from 'strategl/layout';
@@ -281,8 +300,12 @@ const part = openPyramidPart(
   { kind: 'child', entry },
   limits,
 );
+console.log(parent.labels); // B's title
+console.log(part.labels);   // n13's name
 console.log(part.summary.count, part.objects.length);
 ```
+
+Each part exposes a frozen `readonly PyramidLabel[]` in `part.labels`, empty for parts without names. Each frozen record has `kind` (`'container'`, `'node'` or `'landmark'`), `id`, `text` and `priority`. The order follows local owner addresses, independently of display priority. A parent entry can verify a child without holding any of the child's exact names.
 
 An open consumes one attached fixed-length ArrayBuffer. Treat it as transferred even if validation later fails. Retain the original in storage and send an exact-size copy. The returned part and its public views (including `part.index` metadata and summary cell `runs`) are frozen and immutable. The engine and [standalone pick](picking-and-focus.md#open-parts) use the checked index directly. Standalone reads leave mounted state untouched. Check that the request still belongs to the current publication after every wait.
 
@@ -290,15 +313,17 @@ An open consumes one attached fixed-length ArrayBuffer. Treat it as transferred 
 
 Supply positive Uint32 values for both `maxBytes` and `maxRecords` in each of `limits` and `cache`. Both budgets must accommodate the root plus its external descriptor. Charge the descriptor once at six records and `32 + 2 * sum(version string lengths)` bytes. JSON and HTTP overhead depend on the host. The values in the example are the navigation benchmark profile. Set your own before generation.
 
-- `limits` bounds one packet or one location or edge message. A long ID, attributes or port list can exceed a limit even for one object. A location request costs one record and `4 + 2 * id.length` bytes. A successful response costs seven records for the ID, five version strings (each string priced like the ID) and a four-byte terminal number. A null result costs one record and four bytes.
+- `limits` bounds one packet or one location or edge message. A long ID, name, set of attributes or port list can exceed a limit even for one object. A location request costs one record and `4 + 2 * id.length` bytes. A successful response costs seven records for the ID, five version strings (each string priced like the ID) and a four-byte terminal number. A null result costs one record and four bytes.
 - `cache` bounds resident packets plus active reservations on both axes. Space is reserved before each read. Multiple consumers of one packet share a single request. Up to three visible reads can run at once, leaving a fourth slot for the path to an ID. One location lookup and one edge read can proceed independently.
 - The engine protects the root, both sides of a transition, active paths and accepted selections. Under pressure it evicts the least recently used unprotected leaves first. Deselect to release a branch. Focus and hover alone do not keep an offscreen part resident. If space still falls short, the engine keeps the available coverage. Packet budgets exclude host storage, JavaScript objects and GPU allocations.
-- `lod.maxInstances` independently bounds each [rendered view](spatial-summaries.md#budget-and-recovery). It counts the submitted pages and mandatory contours.
+- `lod.maxInstances` independently bounds each [rendered view](spatial-summaries.md#budget-and-recovery). It counts submitted pages, mandatory contours and optional rows. Labels use only the space left after the chosen edge, hover, guides and diagnostic marks.
 
 ### Packet layout
 
-- The [format](../packages/strategl/src/layout/pyramid-format.ts) has a 56-byte little-endian header. Its 14 Uint32 fields are magic `0x50594c53`, format `1`, byte length, record count, directory length, part ID, dictionary references for the five keys in table order, pack ID reference, terminal object count and index leaf count. Other formats are rejected.
-- Fifteen directory rows give offset, byte length and record count. The sections hold strings, entries, summaries, fragments, portal links, points, leaves, grids, objects, attributes, ports, cells, runs, index identity and the packed spatial index. Sections start at eight-byte boundaries with zero padding. Strings are length-prefixed UTF-16LE code units. Float64 geometry uses local offsets and explicit anchors. Decoded object positions are in world coordinates.
+- The [format](../packages/strategl/src/layout/pyramid-format.ts) has a 56-byte little-endian header. Its 14 Uint32 fields are magic `0x50594c53`, format `2`, byte length, record count, directory length, part ID, dictionary references for the five keys in table order, pack ID reference, terminal object count and index leaf count. Other formats are rejected.
+- Sixteen directory rows of 12 bytes give offset, byte length and record count. The first section starts at byte 248. The sections hold strings, entries, summaries, fragments, portal links, points, leaves, grids, objects, attributes, ports, cells, runs, labels, index identity and the packed spatial index. Sections start at eight-byte boundaries with zero padding. Strings are length-prefixed UTF-16LE code units. Float64 geometry uses local offsets and explicit anchors. Decoded object positions are in world coordinates.
+- The labels section is always present, with zero length and count when empty. Each 16-byte row holds a Uint32 owner address, a one-based Uint32 text reference into the packet dictionary and a Float64 priority. Address zero denotes the root title. A child title uses `1 + childIndex`. An exact name uses `1 + childCount + objectIndex`. Only primary entries can carry titles. The reader rejects missing owners, duplicate or out-of-order addresses, invalid text or nonfinite priorities. One invalid row rejects the entire packet.
+- Charge each label once for its row and each distinct new string once for its dictionary entry (`4 + 2 * text.length` bytes). Each adds one record. Strings already in the same packet cost only the row for each additional name. Include section alignment in the byte budget.
 - Count the header, every directory row, dictionary string, table row, support run and represented rectangle, each repeated record, the embedded index identity and every index level, node and leaf reference. The packet length includes all padding. The reader checks the directory and counts before decoding variable-size sections, then validates wire bounds, local layout-neutral invariants, render/pick safety, statistics, peaks and the index against the actual records.
 - A part carries its summary and the full next set of child summaries with references, or up to 256 exact objects at a terminal. The builder groups up to eight physical children at a time. Mixed containers have a separate branch for direct objects. Technical groups have no selectable identity. The [near and far grids](spatial-summaries.md#what-the-overview-preserves) are shared with local rendering.
 - Each child entry records its `PyramidRef`, `parentPartId`, `childCount`, summary and half-open terminal interval `[firstTerminal, endTerminal)`. Ordered child intervals partition their parent's interval. Empty terminals also have an ordinal. The root starts at zero and has no parent. When a child part arrives, the reader verifies that its header, totals, pack, summary and interval match its parent entry and fit the declared limits. Client validation stays layout-neutral and bounded to the delivered packet. The host audits hidden levels and membership across the whole tree.

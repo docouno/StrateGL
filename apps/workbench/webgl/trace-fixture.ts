@@ -34,8 +34,7 @@ export function traceGraph(): LayoutGraph {
   };
 }
 
-export function traceDelivery() {
-  const data = fullDelivery(traceGraph());
+export function traceDelivery(data = fullDelivery(traceGraph())) {
   const root = openPyramidPart(
     Uint8Array.from(data.bytes).buffer,
     { kind: 'root', ref: data.root },
@@ -50,7 +49,7 @@ export async function openTrace(
   options: Parameters<typeof pyramidPage>[1] = {},
   hold = false,
 ) {
-  const { data, target } = traceDelivery();
+  const { data, target } = traceDelivery(options.initial);
   await pyramidPage(page, {
     initial: data,
     accent: true,

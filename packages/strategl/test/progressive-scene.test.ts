@@ -71,6 +71,18 @@ vi.mock(import('../src/interaction/accessibility.js'), () => ({
 const world = assemblies.compileWorldPack(Prisms);
 const lod = { maxInstances: 10_000 };
 
+it('keeps frame interruption and resolve tracking on the engine-owned backend', () => {
+  const gl = { isContextLost: () => true };
+  for (const create of [webgl.createWebGL2Backend, webgl.createExperimentalLodBackend]) {
+    const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+    const backend = create(canvas as unknown as HTMLCanvasElement);
+    expect(backend).not.toHaveProperty('interruptDraw');
+    expect(backend).not.toHaveProperty('enteredResolve');
+    expect(backend).not.toHaveProperty('didEnterResolve');
+    backend.dispose();
+  }
+});
+
 it('stays disposed when a renderer query disposes the backend', () => {
   vi.useFakeTimers();
   const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
@@ -484,7 +496,11 @@ function graphSurface() {
     setTemplate() {},
     setMaterialAtlas() {},
     patchInstances() {},
-    resizeDrawingBuffer() {},
+    resizeDrawingBuffer() {
+      return false;
+    },
+    didEnterResolve: () => false,
+    interruptDraw() {},
     dispose() {},
     draw,
     get submittedInstances() {
@@ -578,6 +594,59 @@ it('revokes labels and releases the snapshot without canvas calls during publica
   } finally {
     engine.dispose();
   }
+});
+
+it('validates visibility once and keeps silent changes silent, including inside the frame', () => {
+  const { host, requestFrame, draw } = graphSurface();
+  const snapshot = packScene(layoutGraph(summaryGraph()).scene);
+  const label = { kind: 'node' as const, id: 'n1', text: 'Start', priority: 1 };
+  for (const invalid of [0, null, 'false']) {
+    expect(() => mount(host, { scene: snapshot, labelsVisible: invalid as never })).toThrow(
+      RangeError,
+    );
+  }
+  const visibility = vi.fn(() => false);
+  const engine = mount(host, {
+    scene: snapshot,
+    get labelsVisible() {
+      return visibility();
+    },
+    onFrame(id) {
+      if (id === 1) {
+        engine.setLabelsVisible(false);
+      }
+    },
+  });
+  const tick = () => requestFrame.mock.calls.at(-1)![0]();
+  try {
+    expect(visibility).toHaveBeenCalledOnce();
+    draw.mockImplementationOnce(() => {
+      engine.setLabelsVisible(true);
+      return true;
+    });
+    tick();
+    expect(engine.getStats()).toMatchObject({ frameId: 1, idle: true });
+    engine.setLabels([label]);
+    expect(() => engine.setLabels([{ ...label, text: '' }])).toThrow(RangeError);
+    expect(() => engine.setLabelsVisible(1 as never)).toThrow(RangeError);
+    engine.setLabelsVisible(false);
+    expect(requestFrame).toHaveBeenCalledOnce();
+    engine.setLabelsVisible(true);
+    tick();
+    expect(engine.getStats()).toMatchObject({ frameId: 2, idle: true });
+    engine.setLabelsVisible(true);
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+    engine.setScene(null);
+    engine.setLabelsVisible(false);
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+    engine.setScene(snapshot, { labels: [label] });
+    tick();
+    engine.setLabels([{ ...label, text: 'Next' }]);
+    expect(requestFrame).toHaveBeenCalledTimes(3);
+  } finally {
+    engine.dispose();
+  }
+  expect(() => engine.setLabelsVisible(false)).toThrow(/disposed/);
 });
 
 it.each(['dispose', 'revokeGraph'] as const)(

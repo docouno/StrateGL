@@ -88,6 +88,7 @@ function expose(part: InternalPyramidPart, rootCount: number): PyramidPart {
   const result: PyramidPart = Object.freeze({
     ...publicEntry(part, worldPackId, rootCount),
     objects: part.objects,
+    labels: part.labels,
     children,
     index: indexInfo,
   });

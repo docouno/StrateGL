@@ -103,6 +103,7 @@ it('hides edge controls when the active session has no routing enabled', () => {
     />,
   );
   expect(screen.queryByRole('group', { name: 'Highlight edge' })).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: 'Labels' })).toBeNull();
 });
 
 it('updates pressed state synchronously, announces waiting while lost, and disables controls on failure or disposal', async () => {

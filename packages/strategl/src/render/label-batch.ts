@@ -10,10 +10,12 @@ export const SDF_RANGE = 8;
 
 // Choose once before conversion to GPU precision. The run raster, distance
 // fields and plaque must agree even at the luminance threshold.
-export function lightLabelInk([r, g, b, a]: SrgbColor): boolean {
-  return (
-    a * (0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b)) < 0.18
-  );
+export function lightLabelInk(color: SrgbColor): boolean {
+  const luminance =
+    0.2126 * srgbToLinear(color[0]) +
+    0.7152 * srgbToLinear(color[1]) +
+    0.0722 * srgbToLinear(color[2]);
+  return color[3] * luminance < 0.18;
 }
 
 /** One glyph or shaped run, occupying consecutive cells within one row. */

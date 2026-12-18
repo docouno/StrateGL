@@ -20,7 +20,7 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
   expect(serializeSettings(defaultSettings)).toBe('');
 });
 
-it.each(['labels-sparse', 'labels-dense', 'labels-regions'])(
+it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed'])(
   'restores the %s map with labels hidden and defaults a malformed flag to visible',
   (scene) => {
     const query = '?scene=' + scene + '&labels=0&names=multilingual';

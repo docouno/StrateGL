@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 import { expectSeparated, labelBounds, stride } from './labels-geometry.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
+import { namedMap } from './packet-names.js';
+import { openTrace } from './trace-fixture.js';
 
 const fonts = {
   Regular: '395fa5ab8d40c8eba390ced528744ea75a7f69aabf3e68b6f925ca0e39a27370',
@@ -354,3 +356,106 @@ for (const action of ['clear', 'replace', 'dispose'] as const) {
     await fixture.dispose();
   });
 }
+
+for (const state of ['visible', 'hidden', 'revoked'] as const) {
+  test('settles a delayed map face with packet labels ' + state, async ({ page }) => {
+    const names = { n14: 'محطة Central ABC 12', n13: '👩‍🚀' };
+    await openTrace(page, { initial: namedMap(names), labelsVisible: false });
+    const finish = await holdFont(page, 'MapFace');
+    const before = await page.evaluate((rowSize) => {
+      const { canvas, engine, trace, resetTrace, step } = window.runtimeLab;
+      canvas.parentElement!.style.fontFamily = 'MapFace, Inter, "Segoe UI", system-ui, sans-serif';
+      function space(distance: number) {
+        const zoom = distance / 2;
+        engine.flyTo({ centerU: 6.5, centerV: 3.5 - 188 / zoom, zoom }, 0);
+      }
+      engine.setLabelsVisible(true);
+      space(160);
+      resetTrace();
+      step();
+      const together = trace.labelDraws[0]!.rows;
+      const distance = (together[rowSize + 2]! + together[4 * rowSize + 2]!) / 2 + 8;
+      space(distance);
+      resetTrace();
+      step();
+      return { distance, rows: trace.labelDraws[0]!.rows };
+    }, stride);
+    expect(before.rows).toHaveLength(6 * stride);
+    expect(before.rows[0]! + 4).toBeCloseTo(320 + before.distance / 2, 3);
+    const id = await page.evaluate((state) => {
+      const { engine, step, resetTrace } = window.runtimeLab;
+      if (state === 'hidden') {
+        engine.setLabelsVisible(false);
+      }
+      if (state === 'revoked') {
+        engine.setScene(null);
+      }
+      const id = step().frameId;
+      resetTrace();
+      return id;
+    }, state);
+    await finish(true);
+    const after = await page.evaluate((state) => {
+      const { engine, step, trace } = window.runtimeLab;
+      const first = step();
+      const quiet = { id: first.frameId, requests: trace.requests, uploads: trace.labelUploads };
+      if (state === 'hidden') {
+        engine.setLabelsVisible(true);
+      }
+      const next = step();
+      return {
+        quiet,
+        id: next.frameId,
+        draws: trace.labelDraws.map((d) => d.rows),
+        uploads: trace.labelUploads,
+        geometry: next.chunkUploads,
+        idle: next.idle,
+      };
+    }, state);
+    if (state !== 'visible') {
+      expect(after.quiet).toEqual({ id, requests: 0, uploads: 0 });
+    }
+    if (state === 'revoked') {
+      expect(after.draws).toEqual([]);
+      expect(after.id).toBe(id);
+    } else {
+      expect(after).toMatchObject({ idle: true, geometry: 0, id: id + 1, uploads: 1 });
+      expect(after.draws).toHaveLength(1);
+      const [rows] = after.draws;
+      expect(rows).toHaveLength(3 * stride);
+      expect(rows!.slice(0, stride)).toEqual(before.rows.slice(0, stride));
+      expect(rows![stride + 2]).toBeGreaterThan(before.rows[stride + 2]! + 20);
+    }
+  });
+}
+
+test('updates a hidden dictionary silently and measures only the active name on return', async ({
+  page,
+}) => {
+  const { fixture, first, map, unrelated } = await setup(page);
+  const hidden = await fixture.evaluate(({ station, sample }) => {
+    const { engine } = window.runtimeLab;
+    engine.setLabelsVisible(false);
+    const before = sample();
+    engine.setLabels([{ ...station, priority: 5 }]);
+    return { before, after: sample() };
+  });
+  expect(hidden.after).toMatchObject({
+    frameId: hidden.before.frameId,
+    requests: 0,
+    uploads: [],
+    rows: [],
+  });
+  await map();
+  await unrelated(true);
+  const shown = await fixture.evaluate(({ sample }) => {
+    const silent = sample();
+    window.runtimeLab.engine.setLabelsVisible(true);
+    return { silent, next: sample() };
+  });
+  expect(shown.silent).toMatchObject({ frameId: hidden.before.frameId, requests: 0, rows: [] });
+  expect(shown.next.frameId).toBe(hidden.before.frameId + 1);
+  expect(shown.next.rows).toHaveLength(3 * stride);
+  expect(shown.next.rows[stride + 2]).toBeGreaterThan(first.rows[stride + 2]! + 20);
+  await fixture.dispose();
+});
