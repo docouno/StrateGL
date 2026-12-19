@@ -2124,3 +2124,81 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.previewError).toMatch(/Unknown preview specimen/);
   expect(outcome.events5).toContain('revoked');
 });
+
+test('opening probes resolve both targets after hovering the same ground', async ({ page }) => {
+  await runtimePage(page);
+  const url = 'https://runtime.test/open-page.mjs';
+  await page.route(url, (route) =>
+    route.fulfill({ path: 'benchmark/open-page.mjs', contentType: 'text/javascript' }),
+  );
+  const results = await page.evaluate(async (url) => {
+    const { api } = window.runtimeLab;
+    const host = document.createElement('main');
+    host.style.cssText = 'position:fixed;inset:0';
+    document.body.append(host);
+    const input = {
+      containers: [{ id: 'c0', parentId: null }],
+      nodes: Array.from({ length: 2000 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'c0',
+        heightEnvelope: i === 0 ? 32 : 1,
+      })),
+      edges: [],
+      landmarks: [],
+    };
+    let engine: ReturnType<typeof api.mount>;
+    const seeds: (string | null)[] = [];
+    function mount(...[container, options]: Parameters<typeof api.mount>) {
+      engine = api.mount(container, {
+        ...options,
+        interaction: {
+          ...options.interaction,
+          onHoverChange(event) {
+            seeds.push(event.next?.id ?? null);
+            options.interaction?.onHoverChange?.(event);
+          },
+        },
+        onFrame(id) {
+          const root = engine.interaction.getTarget('c0')!.bounds;
+          const { x, y } = engine.project(root.maxU - 0.25, root.maxV - 0.25, 0, { x: 0, y: 0 });
+          host.querySelector('canvas')!.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              pointerId: 1,
+              pointerType: 'mouse',
+              clientX: x,
+              clientY: y,
+            }),
+          );
+          options.onFrame!(id);
+        },
+      });
+      return engine;
+    }
+    Object.assign(window, { displayInterrupted: false, input, api: { mount } });
+    type Probe = { hit: { id: string } | null };
+    const { start } = (await import(url)) as {
+      start: (
+        options: object,
+      ) => Promise<{ frames: { ground: Probe; tower: Probe }[]; errors: string[] }>;
+    };
+    const report = await start({
+      hash: 'seed',
+      viewMode: 'plan',
+      maxInstances: 200000,
+      peak: 'n0',
+    });
+    engine!.dispose();
+    return {
+      seeds,
+      errors: report.errors,
+      hits: report.frames.map((f) => [f.ground.hit?.id, f.tower.hit?.id]),
+    };
+  }, url);
+  expect(results.errors).toEqual([]);
+  expect(results.seeds).toContain('c0');
+  expect(results.hits.length).toBeGreaterThan(0);
+  for (const pair of results.hits) {
+    expect(pair).toEqual(['c0', 'n0']);
+  }
+});

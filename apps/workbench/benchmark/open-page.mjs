@@ -138,6 +138,9 @@ export async function start({ warm, hash, viewMode, maxInstances, peak, recovery
           corners.push(screen(u, v, 0), screen(u, v, target.bounds.maxHeightZ));
         }
       }
+      // Controlled hover suppresses repeated proposals. Leave the previous
+      // target first so a real pointer on the ground cannot mask this hit.
+      probe({ x: -1, y: -1 });
       ground = probe(screen(root.maxU - 0.25, root.maxV - 0.25, 0));
       const b = target.bounds;
       tower = probe(screen((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, b.maxHeightZ * 0.35));
