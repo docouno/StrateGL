@@ -2,7 +2,9 @@ import { expect, test, type Page } from '@playwright/test';
 import type { GraphInstallation, GraphSnapshot, GraphSource, GraphState } from 'strategl';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
-test('starts layout before requesting the first color target', async ({ page }) => {
+test('prepares the first color target between layout dispatch and backend readiness', async ({
+  page,
+}) => {
   await runtimePage(page);
   const order = await page.evaluateHandle(() => {
     const lab = window.runtimeLab;
@@ -21,7 +23,20 @@ test('starts layout before requesting the first color target', async ({ page }) 
         return extension.call(this, name);
       },
     });
+    const check: WebGL2RenderingContext['checkFramebufferStatus'] = Reflect.get(
+      prototype,
+      'checkFramebufferStatus',
+    );
+    prototype.checkFramebufferStatus = function (target) {
+      events.push('validated');
+      return check.call(this, target);
+    };
     lab.mount({
+      onStateChange(state) {
+        if (state === 'ready') {
+          events.push('ready');
+        }
+      },
       graph: {
         version: { source: 'db', view: 'map', data: '1', access: 'a', layout: 'grid' },
         input: {
@@ -41,7 +56,7 @@ test('starts layout before requesting the first color target', async ({ page }) 
     return events;
   });
   await rendered(page);
-  expect(await order.jsonValue()).toEqual(['mounted', 'worker', 'target']);
+  expect(await order.jsonValue()).toEqual(['mounted', 'worker', 'target', 'validated', 'ready']);
 });
 
 async function start(page: Page, controlled = false) {

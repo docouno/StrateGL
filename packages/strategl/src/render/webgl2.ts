@@ -88,6 +88,7 @@ export interface WebGL2BackendOptions {
 
 interface OwnedBackendOptions extends WebGL2BackendOptions {
   readonly initialSize?: { width: number; height: number };
+  readonly deferTarget?: boolean;
   /** Drop obsolete registrations before replaying the scene into a fresh context. */
   readonly beforeSceneUpload?: () => void;
 }
@@ -420,6 +421,8 @@ function createBackend(
     }
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
+    const prepare = freshOwnedContext && sizeKnown;
+    const beforeLink = prepare && !options.deferTarget;
     try {
       // Only a handoff or restoration can leave earlier errors to drain.
       // On a fresh canvas this query can stall before the first shader command.
@@ -432,12 +435,7 @@ function createBackend(
       if (token !== epoch) {
         return;
       }
-      generation = new WebGLRenderer(
-        context,
-        ownsContext,
-        experimentalLod,
-        freshOwnedContext && sizeKnown,
-      );
+      generation = new WebGLRenderer(context, ownsContext, experimentalLod, beforeLink);
       if (token !== epoch) {
         generation.dispose();
         return;
@@ -476,10 +474,10 @@ function createBackend(
         }
         if (!complete) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
-          pollDelay = Math.min(freshOwnedContext && sizeKnown ? 4 : 16, pollDelay * 2);
+          pollDelay = Math.min(prepare ? 4 : 16, pollDelay * 2);
           return;
         }
-        generation.finish();
+        generation.finish(prepare && !beforeLink);
         if (ownsContext && renderer === generation) {
           const viewport: Int32Array = context.getParameter(
             context.MAX_VIEWPORT_DIMS,
@@ -510,7 +508,7 @@ function createBackend(
       }
     }
 
-    if (freshOwnedContext && sizeKnown) {
+    if (beforeLink) {
       queueMicrotask(waitForPrograms);
     } else {
       pollTimer = setTimeout(waitForPrograms, 0);

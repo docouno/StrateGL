@@ -3110,11 +3110,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     // This first layout is only a storage hint. ResizeObserver still publishes
     // the camera size, and each frame confirms the live layout before drawing.
-    // A progressive graph dispatches its Worker after mount returns. Keep
-    // target allocation and synchronous extension queries off that path.
-    const size = hasGraph ? undefined : surfaceSize.readSize();
+    const size = surfaceSize.readSize();
     backend = createOwnedWebGL2Backend(canvas, {
-      ...(size && { initialSize: { width: size.width * dpr, height: size.height * dpr } }),
+      initialSize: { width: size.width * dpr, height: size.height * dpr },
+      // Start the Worker before color format queries, then initialize the
+      // target during layout instead of blocking the first visible frame.
+      deferTarget: hasGraph,
       invalidate,
       onStateChange: notifyState,
       beforeSceneUpload() {

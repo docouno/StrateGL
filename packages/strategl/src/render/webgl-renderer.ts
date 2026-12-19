@@ -396,7 +396,7 @@ export class WebGLRenderer {
     return ready;
   }
 
-  finish(): void {
+  finish(prepareAfterLink: boolean): void {
     const { gl, resources } = this;
     for (const program of this.programs) {
       program.finish(resources);
@@ -482,6 +482,9 @@ export class WebGLRenderer {
     );
     gl.useProgram(null);
 
+    if (prepareAfterLink) {
+      this.prepareTarget();
+    }
     if (!this.main) {
       this.createTargets();
     } else {
@@ -1203,8 +1206,8 @@ export class WebGLRenderer {
     this.createTargets();
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
     this.resizeMain(width, height);
-    // Fresh contexts have default write masks and no scissor. Queue the
-    // offscreen clear before linking programs, then validate in finish().
+    // Fresh contexts have default write masks and no scissor. Initialize
+    // the offscreen storage before the completeness check in finish().
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
