@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import process, { argv } from 'node:process';
-import { reportTests } from '../webgl/coverage.ts';
+import { checkCoverage, reportTests } from '../webgl/coverage.ts';
 import { distribution, stepCount, trajectoryNames } from '../src/benchmark-report.ts';
 import { referenceHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
@@ -69,7 +69,7 @@ async function collect(name, prefix, verify) {
       report.device ??= device;
       assert.deepEqual(device, report.device, 'Device changed');
     }
-    verify(data);
+    await verify(data);
     report.stages[name] = timings.includes(name) ? data.status : 'pass';
   } catch (error) {
     report.stages[name] = 'invalid';
@@ -83,8 +83,10 @@ function verified(stage, confirmation, renderer) {
   assert(referenceHardware(stage.operator, stage.gpu, renderer), 'Unverified GPU');
 }
 
-await collect('webgl', 'run.', (webgl) => {
+await collect('webgl', 'run.', async (webgl) => {
   const tests = reportTests(webgl, 'run');
+  const discovery = report.raw.webgl.replace(/report\.json$/, 'discovery.json');
+  checkCoverage(reportTests(JSON.parse(await text(discovery)), 'list'), tests);
   for (const [name, file] of Object.entries({
     journey: 'workbench-m1',
     ports: 'runtime-pyramid-trace',

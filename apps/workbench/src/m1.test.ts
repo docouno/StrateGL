@@ -2,7 +2,7 @@
 import { expect, it, vi } from 'vitest';
 import type { EngineStats } from 'strategl';
 import { acceleration, referenceHardware, scoreSeries } from '../benchmark/m1.js';
-import { monitorDisplay } from '../benchmark/pyramid-proof.js';
+import { monitorDisplay } from '../benchmark/driver.js';
 import { distribution, stepCount } from './benchmark-report.js';
 
 const gpu = 'NVIDIA GeForce RTX 3070';
@@ -21,6 +21,23 @@ const adapter = {
   ...acceleration({ webgl: 'enabled', gpu_compositing: 'enabled' }),
   disqualifyingFlags: [],
 };
+
+it('rejects a visible page that starts without focus even if focus returns before drawing', () => {
+  const target = new EventTarget();
+  let focused = false;
+  vi.stubGlobal('window', target);
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), { hidden: false, hasFocus: () => focused }),
+  );
+  try {
+    monitorDisplay();
+    focused = true;
+    expect(target).toHaveProperty('displayInterrupted', true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it('retains a blur even if a visible window has already regained focus', () => {
   const target = new EventTarget();

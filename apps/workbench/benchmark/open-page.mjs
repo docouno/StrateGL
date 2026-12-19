@@ -13,6 +13,9 @@ export async function initialize({ execution, hash, failure }) {
 }
 
 export async function start({ warm, hash, viewMode, maxInstances, peak, recovery, failure }) {
+  if (window.displayInterrupted !== false) {
+    throw new Error('Display interrupted during graph preparation');
+  }
   const host = document.querySelector('main');
   const version = {
     source: 'fixture',

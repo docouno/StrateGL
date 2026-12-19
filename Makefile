@@ -36,7 +36,7 @@ test-webgl update-workbench-snapshots:
 		printf 'WebGL test results: %s\n' "$$results"; \
 		docker run --rm --init --network none --shm-size=256m \
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env PLAYWRIGHT_IMAGE="$(PLAYWRIGHT_IMAGE)" \
-			--env WEBGL_GROUP --env CI="$$WEBGL_CI" --env PLAYWRIGHT_JSON_OUTPUT_FILE=/test-results/report.json \
+			--env WEBGL_GROUP --env CI="$$WEBGL_CI" \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
@@ -56,6 +56,7 @@ test-webgl update-workbench-snapshots:
 					node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json; \
 				fi; \
 				if [ -n "$$CI" ]; then exec node webgl/ci.mjs; fi; \
+				$(if $(filter 1,$(verify_all)),exec node webgl/ci.mjs --all;) \
 				exec node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
 
 .PHONY: benchmark-workbench

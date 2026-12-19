@@ -35,7 +35,7 @@ run() {
   assets >"$out/current.sha256"
   cmp "$out/assets.sha256" "$out/current.sha256"
 }
-run test-webgl group= WEBGL_ARTIFACTS_DIR="$out/webgl" WEBGL_OPTIONS='--forbid-only --reporter=list,json'
+run test-webgl group= snapshot_options= snapshot_mount= WEBGL_OPTIONS= verify_all=1 WEBGL_ARTIFACTS_DIR="$out/webgl"
 run test-opening OPENING_DIR="$out/held" OPENING_CASES=
 run benchmark-navigation NAVIGATION_ARTIFACTS_DIR="$out/navigation" navigation_cases=
 run benchmark-opening OPENING_DIR="$out/opening" OPENING_CASES=

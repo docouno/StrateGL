@@ -89,8 +89,7 @@ async function drive({ names, steps, small, hash, maxInstances }) {
         point,
         pitch: Math.hypot(unit.x - point.x, unit.y - point.y),
         visible:
-          document.hasFocus() &&
-          !document.hidden &&
+          window.displayInterrupted === false &&
           rect.left === 0 &&
           rect.top === 0 &&
           rect.width === 1280 &&

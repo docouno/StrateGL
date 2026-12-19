@@ -3,9 +3,10 @@ import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import process from 'node:process';
 import { hardwareViewport } from '../src/benchmark-report.ts';
+import { monitorDisplay } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
-import { blockSamples, checkCapture, clientRecords, monitorDisplay } from './pyramid-proof.ts';
+import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
 
 async function open(page, url, hardware) {
   await page.goto(url);

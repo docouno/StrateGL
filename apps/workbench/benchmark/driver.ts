@@ -3,6 +3,20 @@ import { createInterface } from 'node:readline/promises';
 import type { Readable, Writable } from 'node:stream';
 import type { Locator, Page } from '@playwright/test';
 
+// Install before the timed import. A visible window on a second monitor
+// can lose and regain focus without ever becoming hidden.
+export function monitorDisplay() {
+  let interrupted = document.hidden || !document.hasFocus();
+  function interrupt() {
+    interrupted = true;
+  }
+  window.addEventListener('blur', interrupt);
+  document.addEventListener('visibilitychange', interrupt);
+  Object.defineProperty(window, 'displayInterrupted', {
+    get: () => interrupted || document.hidden || !document.hasFocus(),
+  });
+}
+
 export function buildDigest(files: ReadonlyMap<string, string>): string {
   const hash = createHash('sha256');
   for (const name of [...files.keys()].sort()) {

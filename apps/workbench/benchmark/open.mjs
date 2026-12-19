@@ -8,7 +8,7 @@ import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import { motion } from './motion.mjs';
 import { referenceHardware } from './m1.ts';
 import { hardwareViewport } from '../src/benchmark-report.ts';
-import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
+import { buildDigest, confirmDisplay, displayVerdict, monitorDisplay } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
 import { openingReference, matchesOpening } from './open-coverage.ts';
 import { measurePresentation } from './open-trace.ts';
@@ -173,6 +173,7 @@ async function prepare(page, session) {
     { ...hardwareViewport, settleMs: diagnostic ? 0 : 500 },
     { timeout: 15000 },
   );
+  await page.evaluate(monitorDisplay);
 }
 
 async function measure({ expected, ...options }, memory) {

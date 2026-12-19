@@ -6,11 +6,16 @@ import { checkCoverage, reportTests } from './coverage.ts';
 import { groups, inGroup } from './groups.ts';
 
 const group = process.env.WEBGL_GROUP;
-assert(groups.includes(group), 'Expected a WebGL group');
+const all = process.argv[2] === '--all';
+assert(all ? group === '' : groups.includes(group), 'Unexpected WebGL group');
 
 function playwright(selection, mode) {
   const list = mode === 'list';
-  const output = list ? `/tmp/discovery-${selection}.json` : '/test-results/report.json';
+  const output = list
+    ? all
+      ? '/test-results/discovery.json'
+      : `/tmp/discovery-${selection}.json`
+    : '/test-results/report.json';
   const args = [
     'node_modules/@playwright/test/cli.js',
     'test',
@@ -41,7 +46,9 @@ if (group === 'workbench') {
   checkCoverage(full, combined);
 }
 
-const expected = full.filter(({ file }) => inGroup(file, group));
+const expected = all ? full : full.filter(({ file }) => inGroup(file, group));
 assert(expected.length, `Empty WebGL group: ${group}`);
 checkCoverage(expected, playwright(group, 'run'));
-console.log(`Verified ${expected.length} of ${full.length} WebGL tests in ${group}`);
+console.log(
+  `Verified ${expected.length} of ${full.length} WebGL tests in ${group || 'all groups'}`,
+);
