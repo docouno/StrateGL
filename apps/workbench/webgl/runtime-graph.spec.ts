@@ -1,6 +1,45 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { GraphInstallation, GraphSnapshot, GraphSource, GraphState } from 'strategl';
-import { runtimePage } from './runtime-fixture.js';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('starts layout before requesting the first color target', async ({ page }) => {
+  await runtimePage(page);
+  const order = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const events: string[] = [];
+    const prototype = WebGL2RenderingContext.prototype;
+    const extension = Reflect.get(prototype, 'getExtension');
+    Object.defineProperty(prototype, 'getExtension', {
+      configurable: true,
+      value(this: WebGL2RenderingContext, name: string) {
+        if (name === 'EXT_color_buffer_float') {
+          events.push('target');
+        }
+        return extension.call(this, name);
+      },
+    });
+    lab.mount({
+      graph: {
+        version: { source: 'db', view: 'map', data: '1', access: 'a', layout: 'grid' },
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'a', containerId: 'root' }],
+          edges: [],
+          landmarks: [],
+        },
+        workerFactory() {
+          events.push('worker');
+          return new Worker('/layout-worker.mjs', { type: 'module' });
+        },
+      },
+      lod: { maxInstances: 4096 },
+    });
+    events.push('mounted');
+    return events;
+  });
+  await rendered(page);
+  expect(await order.jsonValue()).toEqual(['mounted', 'worker', 'target']);
+});
 
 async function start(page: Page, controlled = false) {
   await runtimePage(page);
