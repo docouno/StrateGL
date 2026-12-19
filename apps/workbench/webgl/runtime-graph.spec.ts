@@ -8,7 +8,10 @@ test('starts layout before requesting the first color target', async ({ page }) 
     const lab = window.runtimeLab;
     const events: string[] = [];
     const prototype = WebGL2RenderingContext.prototype;
-    const extension = Reflect.get(prototype, 'getExtension');
+    const extension: (this: WebGL2RenderingContext, name: string) => unknown = Reflect.get(
+      prototype,
+      'getExtension',
+    );
     Object.defineProperty(prototype, 'getExtension', {
       configurable: true,
       value(this: WebGL2RenderingContext, name: string) {
