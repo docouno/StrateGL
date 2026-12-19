@@ -172,5 +172,7 @@ benchmark-motion benchmark-opening: opening-inputs
 
 .PHONY: verify-m1
 verify-m1: export PLAYWRIGHT_IMAGE := $(PLAYWRIGHT_IMAGE)
+verify-m1: export M1_CDP := $(cdp)
+verify-m1: export M1_PROFILE := $(profile)
 verify-m1:
 	@bash apps/workbench/benchmark/verify-m1.sh

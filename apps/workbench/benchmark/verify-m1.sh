@@ -3,6 +3,14 @@
 # original exit contract and writes into an isolated, previously empty path.
 set -euo pipefail
 export LC_ALL=C
+# Catch a missing profile before the long offline stages.
+if [[ -n ${M1_CDP:-} || -n ${M1_PROFILE:-} ]]; then
+  if [[ -z ${M1_CDP:-} || ! -f ${M1_PROFILE:-} || ! -r ${M1_PROFILE:-} ]]; then
+    echo 'Hardware verification needs both cdp=<URL> and profile=<readable JSON file>.' >&2
+    exit 2
+  fi
+fi
+
 commit=$(git rev-parse HEAD)
 tree=$(git rev-parse 'HEAD^{tree}')
 base=.artifacts/32-verify-m1
