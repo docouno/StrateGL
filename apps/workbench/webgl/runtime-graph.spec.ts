@@ -2127,11 +2127,11 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
 
 test('opening probes resolve both targets after hovering the same ground', async ({ page }) => {
   await runtimePage(page);
-  const url = 'https://runtime.test/open-page.mjs';
+  const url = 'https://runtime.test/benchmark/open-page.mjs';
   await page.route(url, (route) =>
     route.fulfill({ path: 'benchmark/open-page.mjs', contentType: 'text/javascript' }),
   );
-  const results = await page.evaluate(async (url) => {
+  const results = await page.evaluate(async () => {
     const { api } = window.runtimeLab;
     const host = document.createElement('main');
     host.style.cssText = 'position:fixed;inset:0';
@@ -2176,12 +2176,7 @@ test('opening probes resolve both targets after hovering the same ground', async
       return engine;
     }
     Object.assign(window, { displayInterrupted: false, input, api: { mount } });
-    type Probe = { hit: { id: string } | null };
-    const { start } = (await import(url)) as {
-      start: (
-        options: object,
-      ) => Promise<{ frames: { ground: Probe; tower: Probe }[]; errors: string[] }>;
-    };
+    const { start } = await import('../benchmark/open-page.mjs');
     const report = await start({
       hash: 'seed',
       viewMode: 'plan',
@@ -2192,9 +2187,9 @@ test('opening probes resolve both targets after hovering the same ground', async
     return {
       seeds,
       errors: report.errors,
-      hits: report.frames.map((f) => [f.ground.hit?.id, f.tower.hit?.id]),
+      hits: report.frames.map((f) => [f.ground?.hit?.id, f.tower?.hit?.id]),
     };
-  }, url);
+  });
   expect(results.errors).toEqual([]);
   expect(results.seeds).toContain('c0');
   expect(results.hits.length).toBeGreaterThan(0);
