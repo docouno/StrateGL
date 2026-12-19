@@ -352,9 +352,13 @@ export class WebGLRenderer {
     private readonly gl: WebGL2RenderingContext,
     private readonly assemblyDepth: boolean,
     experimentalLod = false,
+    prepareTarget = false,
   ) {
     this.resources = new GLResources(gl);
     try {
+      if (prepareTarget) {
+        this.prepareTarget();
+      }
       this.ground = new GLProgram(this.resources, createGroundShaders());
       this.lines = new GLProgram(this.resources, createLineShaders());
       this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
@@ -375,6 +379,9 @@ export class WebGLRenderer {
         ...(this.blend ? [this.blend] : []),
         ...(this.outlines ? [this.outlines] : []),
       ] as const;
+      if (prepareTarget) {
+        gl.flush();
+      }
     } catch (error) {
       this.resources.dispose();
       throw error;
@@ -475,12 +482,26 @@ export class WebGLRenderer {
     );
     gl.useProgram(null);
 
+    if (!this.main) {
+      this.createTargets();
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+      try {
+        this.validateTarget();
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+    }
+    resources.check('Initialize renderer');
+  }
+
+  private createTargets(): void {
+    const { gl, resources } = this;
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
     this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     this.main = this.colorTarget();
     this.depth = resources.keep(gl.createRenderbuffer(), (r) => gl.deleteRenderbuffer(r));
-    resources.check('Initialize renderer');
   }
 
   private texture(filter: number): WebGLTexture {
@@ -1142,7 +1163,7 @@ export class WebGLRenderer {
   }
 
   private resizeColor(target: ColorTarget, width: number, height: number): void {
-    const { gl, resources } = this;
+    const { gl } = this;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, target.color);
     gl.texImage2D(
@@ -1159,25 +1180,54 @@ export class WebGLRenderer {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.color, 0);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
+  }
+
+  private validateTarget(): void {
+    const { gl, resources } = this;
     resources.check('Resize render target');
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       throw new WebGL2Error('GPU_RESOURCE_FAILED', 'Linear framebuffer is incomplete');
     }
   }
 
+  private prepareTarget(): void {
+    const { gl } = this;
+    const { drawingBufferWidth: width, drawingBufferHeight: height } = gl;
+    const limit = Math.min(
+      gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number,
+    );
+    if (!width || !height || width > limit || height > limit) {
+      return;
+    }
+    this.createTargets();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+    this.resizeMain(width, height);
+    // Fresh contexts have default write masks and no scissor. Queue the
+    // offscreen clear before linking programs, then validate in finish().
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private resizeMain(width: number, height: number): void {
+    const { gl } = this;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    this.resizeColor(this.main, width, height);
+    this.width = width;
+    this.height = height;
+    // Recheck the second FBO after any change to the shared depth storage,
+    // even if intervening single frames returned to the original dimensions.
+    this.spareReady = false;
+  }
+
   private target(width: number, height: number): void {
     const { gl } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
     if (this.width !== width || this.height !== height) {
-      gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      this.resizeColor(this.main, width, height);
-      this.width = width;
-      this.height = height;
-      // Recheck the second FBO after any change to the shared depth storage,
-      // even if intervening single frames returned to the original dimensions.
-      this.spareReady = false;
+      this.resizeMain(width, height);
+      this.validateTarget();
     }
   }
 
@@ -1187,6 +1237,7 @@ export class WebGLRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
     if (!this.spareReady) {
       this.resizeColor(target, this.width, this.height);
+      this.validateTarget();
       this.spareReady = true;
     }
     return target.color;

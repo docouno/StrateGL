@@ -422,7 +422,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const canvas = doc.createElement('canvas');
   canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   canvas.setAttribute('aria-hidden', 'true');
-  surface.append(canvas);
   const lifecycle = new view.AbortController();
   const clock: FrameClock = {
     now: () => view!.performance.now(),
@@ -3107,7 +3106,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     borrowed.add(snapshot);
   }
   try {
+    container.append(surface);
+    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
+    // This first layout is only a storage hint. ResizeObserver still publishes
+    // the camera size, and each frame confirms the live layout before drawing.
+    const size = surfaceSize.readSize();
     backend = createOwnedWebGL2Backend(canvas, {
+      initialSize: { width: size.width * dpr, height: size.height * dpr },
       invalidate,
       onStateChange: notifyState,
       beforeSceneUpload() {
@@ -3127,8 +3132,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
     previews = createPreviews(backend);
     registerPack(backend, world);
-    container.append(surface);
-    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
+    // Keep the new canvas private until the backend owns its WebGL context.
+    surface.prepend(canvas);
     if (scene?.kind === 'explicit') {
       connect(scene);
     } else if (hasGraph) {

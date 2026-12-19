@@ -49,7 +49,9 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
     dispose() {}
   },
 }));
-vi.mock('../src/runtime/surface-size.js', () => ({ observeRuntimeSurface: () => ({}) }));
+vi.mock('../src/runtime/surface-size.js', () => ({
+  observeRuntimeSurface: () => ({ readSize: () => ({ width: 0, height: 0 }) }),
+}));
 vi.mock('../src/runtime/input.js', () => ({
   attachRuntimeInput: () => ({
     reset() {},
@@ -145,6 +147,7 @@ function container(): HTMLElement {
     readonly style = {};
     readonly ownerDocument: object = doc;
     append() {}
+    prepend() {}
     remove() {}
     setAttribute() {}
     getContext() {

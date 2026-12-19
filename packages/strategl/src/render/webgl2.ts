@@ -87,6 +87,7 @@ export interface WebGL2BackendOptions {
 }
 
 interface OwnedBackendOptions extends WebGL2BackendOptions {
+  readonly initialSize?: { width: number; height: number };
   /** Drop obsolete registrations before replaying the scene into a fresh context. */
   readonly beforeSceneUpload?: () => void;
 }
@@ -152,6 +153,22 @@ function createBackend(
   ownsContext: boolean,
   experimentalLod = false,
 ) {
+  // Keep speculative storage within 64 MiB (RGBA8 canvas, RGBA16F color
+  // and a 32-bit depth slot per pixel). Large or fractional layouts wait
+  // for the normal device-clamped resize, as do hidden surfaces.
+  const { width = 0, height = 0 } = (ownsContext && options.initialSize) || {};
+  const sizeKnown =
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
+    width > 0 &&
+    height > 0 &&
+    width <= 4096 &&
+    height <= 4096 &&
+    width * height <= 4 * 1024 * 1024;
+  if (sizeKnown) {
+    canvas.width = width;
+    canvas.height = height;
+  }
   let gl: WebGL2RenderingContext | null;
   try {
     gl = canvas.getContext('webgl2', {
@@ -415,7 +432,12 @@ function createBackend(
       if (token !== epoch) {
         return;
       }
-      generation = new WebGLRenderer(context, ownsContext, experimentalLod);
+      generation = new WebGLRenderer(
+        context,
+        ownsContext,
+        experimentalLod,
+        freshOwnedContext && sizeKnown,
+      );
       if (token !== epoch) {
         generation.dispose();
         return;
@@ -454,7 +476,7 @@ function createBackend(
         }
         if (!complete) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
-          pollDelay = Math.min(16, pollDelay * 2);
+          pollDelay = Math.min(freshOwnedContext && sizeKnown ? 4 : 16, pollDelay * 2);
           return;
         }
         generation.finish();
@@ -488,7 +510,11 @@ function createBackend(
       }
     }
 
-    pollTimer = setTimeout(waitForPrograms, 0);
+    if (freshOwnedContext && sizeKnown) {
+      queueMicrotask(waitForPrograms);
+    } else {
+      pollTimer = setTimeout(waitForPrograms, 0);
+    }
   }
 
   function onLost(event: Event): void {

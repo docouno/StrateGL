@@ -43,6 +43,102 @@ test('drains earlier WebGL errors only when taking over a canvas', async ({ page
   await rendered(page);
 });
 
+test('prepares only the private target before linking and rechecks the first layout', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const pending = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.faults.holdPrograms = true;
+    const prototype = WebGL2RenderingContext.prototype;
+    const clear = Reflect.get(prototype, 'clear');
+    const program = Reflect.get(prototype, 'createProgram');
+    const events: string[] = [];
+    prototype.clear = function (mask) {
+      events.push(this.getParameter(this.DRAW_FRAMEBUFFER_BINDING) ? 'offscreen' : 'visible');
+      clear.call(this, mask);
+    };
+    prototype.createProgram = function () {
+      events.push('program');
+      return program.call(this);
+    };
+    try {
+      const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+      const initial = [lab.gl.drawingBufferWidth, lab.gl.drawingBufferHeight];
+      lab.host.style.width = '372px';
+      return { initial, events, frame: engine.getStats().frameId, resolves: lab.trace.resolves };
+    } finally {
+      prototype.clear = clear;
+      prototype.createProgram = program;
+      lab.faults.holdPrograms = false;
+    }
+  });
+  expect(pending).toMatchObject({ initial: [640, 420], frame: 0, resolves: 0 });
+  expect(pending.events.slice(0, 2)).toEqual(['offscreen', 'program']);
+  expect(pending.events).not.toContain('visible');
+  await rendered(page);
+  expect(await page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(372);
+});
+
+test('defers initial storage for hidden, fractional and oversized surfaces', async ({ page }) => {
+  await runtimePage(page);
+  const pending = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.faults.holdPrograms = true;
+    const prototype = WebGL2RenderingContext.prototype;
+    const storage = Reflect.get(prototype, 'renderbufferStorage');
+    let allocations = 0;
+    prototype.renderbufferStorage = function (...args) {
+      allocations++;
+      storage.apply(this, args);
+    };
+    try {
+      for (const [width, height] of [
+        [0, 100],
+        [123.5, 100],
+        [5000, 10],
+        [3000, 2000],
+      ]) {
+        Object.assign(lab.host.style, { width: width + 'px', height: height + 'px' });
+        const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+        engine.dispose();
+      }
+      return { allocations, leaked: lab.host.querySelectorAll('canvas').length };
+    } finally {
+      prototype.renderbufferStorage = storage;
+    }
+  });
+  expect(pending).toEqual({ allocations: 0, leaked: 0 });
+});
+
+test('rejects an incomplete prepared target before ready or publication', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+    lab.gl.checkFramebufferStatus = () => lab.gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().state))
+    .toBe('failed');
+  const proof = await page.evaluate(() => {
+    const { engine, states, trace, api } = window.runtimeLab;
+    const { error, frameId } = engine.getStats();
+    return {
+      code: error instanceof api.WebGL2Error ? error.code : null,
+      states: states.map(({ event }) => event),
+      resolves: trace.resolves,
+      frameId,
+    };
+  });
+  expect(proof).toEqual({
+    code: 'GPU_RESOURCE_FAILED',
+    states: ['failed'],
+    resolves: 0,
+    frameId: 0,
+  });
+});
+
 test('preserves a pending entity fit when updating the current snapshot accents', async ({
   page,
 }) => {
