@@ -4,6 +4,13 @@ export default defineConfig([
   {
     entry: ['src/index.ts', 'src/layout.ts', 'src/worker.ts'],
     format: ['esm'],
+    minify: true,
+    // Let browsers parse the embedded font and the runtime in parallel.
+    outputOptions: {
+      codeSplitting: {
+        groups: [{ name: 'font', test: /[\\/]labels[\\/]font-data\.ts$/ }],
+      },
+    },
     dts: { isolatedDeclarations: true },
     clean: true,
     copy: ['src/labels/OFL.txt'],

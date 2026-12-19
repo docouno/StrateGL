@@ -3,6 +3,19 @@ import { createInterface } from 'node:readline/promises';
 import type { Readable, Writable } from 'node:stream';
 import type { Locator, Page } from '@playwright/test';
 
+// Follow the local static imports emitted by the package build, including
+// consecutive minified imports. The graph excludes separate entry points.
+export function engineModules(read: (path: string) => string): Set<string> {
+  const files = new Set(['index.mjs']);
+  const imports = /(?:^|;)\s*import\s*(?:[^'"\n;]*\bfrom\s*)?["']\.\/([\w-]+\.mjs)["']/gm;
+  for (const file of files) {
+    for (const [, dependency] of read(file).matchAll(imports)) {
+      files.add(dependency!);
+    }
+  }
+  return files;
+}
+
 // Install before the timed import. A visible window on a second monitor
 // can lose and regain focus without ever becoming hidden.
 export function monitorDisplay() {

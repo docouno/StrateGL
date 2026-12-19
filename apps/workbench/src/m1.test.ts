@@ -2,7 +2,7 @@
 import { expect, it, vi } from 'vitest';
 import type { EngineStats } from 'strategl';
 import { acceleration, referenceHardware, scoreSeries } from '../benchmark/m1.js';
-import { monitorDisplay } from '../benchmark/driver.js';
+import { engineModules, monitorDisplay } from '../benchmark/driver.js';
 import { distribution, stepCount } from './benchmark-report.js';
 
 const gpu = 'NVIDIA GeForce RTX 3070';
@@ -21,6 +21,18 @@ const adapter = {
   ...acceleration({ webgl: 'enabled', gpu_compositing: 'enabled' }),
   disqualifyingFlags: [],
 };
+
+it('follows static engine chunks once across minified and formatted imports', () => {
+  const files = new Map([
+    ['index.mjs', 'import{a}from"./x-A.mjs";import{b}from"./b.mjs";import("./lazy.mjs");'],
+    ['x-A.mjs', 'import { c } from "./shared.mjs";'],
+    ['b.mjs', 'import "./shared.mjs";\nimport "./index.mjs";'],
+    ['shared.mjs', 'export const c = 1;'],
+  ]);
+  const read = vi.fn((name: string) => files.get(name)!);
+  expect([...engineModules(read)]).toEqual([...files.keys()]);
+  expect(read).toHaveBeenCalledTimes(files.size);
+});
 
 it('rejects a visible page that starts without focus even if focus returns before drawing', () => {
   const target = new EventTarget();

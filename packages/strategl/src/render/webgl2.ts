@@ -158,6 +158,9 @@ function createBackend(
       alpha: true,
       premultipliedAlpha: true,
       antialias: false,
+      // The owned canvas receives only the fullscreen resolve. All depth
+      // testing uses the shared offscreen DEPTH_COMPONENT24 attachment.
+      depth: !ownsContext,
     });
   } catch {
     gl = null;

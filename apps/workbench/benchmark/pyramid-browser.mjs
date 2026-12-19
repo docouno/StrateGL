@@ -305,9 +305,20 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       const proof = await run(phase, () =>
         page.evaluate(
           async ({ phase, options }) => {
-            performance.mark(phase + ':start');
+            const start = performance.mark(phase + ':start');
             if (phase === 'initial') {
-              return (await import('./client.mjs')).start(options);
+              document.head.append(document.querySelector('template').content);
+              const [client, ref] = await Promise.all([
+                import('./client.mjs'),
+                fetch('/initial/ref'),
+              ]);
+              performance.mark('initial:modulesAndRef');
+              const proof = await client.start(options, ref);
+              const resources = performance.getEntriesByType('resource');
+              if (resources.some((entry) => entry.startTime < start.startTime)) {
+                throw new Error('Resource loaded before the opening clock');
+              }
+              return proof;
             }
             return window.trial.replace(options.cache);
           },

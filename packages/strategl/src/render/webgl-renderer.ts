@@ -119,6 +119,7 @@ interface Labels {
 
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
+  readonly solidAxis: boolean;
   retainedData?: Float32Array;
   capacity: number;
 }
@@ -319,6 +320,7 @@ export class WebGLRenderer {
   };
   private readonly ground: GLProgram<GroundUniform>;
   private readonly lines: GLProgram<LineUniform>;
+  private readonly outlines?: GLProgram<LineUniform>;
   private readonly volumes: GLProgram<VolumeUniform>;
   private readonly lod?: LodPass;
   private readonly bayer?: GLProgram<VolumeUniform>;
@@ -361,6 +363,7 @@ export class WebGLRenderer {
         this.bayer = new GLProgram(this.resources, createVolumeShaders(false, true));
       } else if (assemblyDepth) {
         this.blend = new GLProgram(this.resources, createBlendShaders());
+        this.outlines = new GLProgram(this.resources, createLineShaders(true));
       }
       this.resolve = new GLProgram(this.resources, createResolveShaders(experimentalLod));
       this.programs = [
@@ -370,6 +373,7 @@ export class WebGLRenderer {
         this.resolve,
         ...(this.bayer ? [this.bayer] : []),
         ...(this.blend ? [this.blend] : []),
+        ...(this.outlines ? [this.outlines] : []),
       ] as const;
     } catch (error) {
       this.resources.dispose();
@@ -401,17 +405,21 @@ export class WebGLRenderer {
     if (gl.drawingBufferColorSpace === 'display-p3') {
       gl.drawingBufferColorSpace = 'srgb';
     }
-    const polygon = gl.getExtension('WEBGL_polygon_mode') as {
-      polygonModeWEBGL(face: number, mode: number): void;
-      FILL_WEBGL: number;
-    } | null;
-    polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.FILL_WEBGL);
-    const clip = gl.getExtension('EXT_clip_control') as {
-      clipControlEXT(origin: number, depth: number): void;
-      LOWER_LEFT_EXT: number;
-      NEGATIVE_ONE_TO_ONE_EXT: number;
-    } | null;
-    clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    // A fresh engine canvas already has the defaults. Enabling optional
+    // state extensions here would synchronize with the driver at startup.
+    if (!this.assemblyDepth) {
+      const polygon = gl.getExtension('WEBGL_polygon_mode') as {
+        polygonModeWEBGL(face: number, mode: number): void;
+        FILL_WEBGL: number;
+      } | null;
+      polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.FILL_WEBGL);
+      const clip = gl.getExtension('EXT_clip_control') as {
+        clipControlEXT(origin: number, depth: number): void;
+        LOWER_LEFT_EXT: number;
+        NEGATIVE_ONE_TO_ONE_EXT: number;
+      } | null;
+      clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    }
     this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
     // The host may have disabled writes to the default framebuffer before handoff.
     // Set its draw destination once for this generation, before the first resolve.
@@ -726,6 +734,8 @@ export class WebGLRenderer {
     // Whole spans need only their original endpoints. Dynamic meshes reserve
     // space for clipped endpoints so later updates keep the same VAO layout.
     const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
+    // Mutable overlays reserve cuts even when their first update has none.
+    let solidAxis = !cutOffset && !source.dash;
     const data = new Float32Array((length / SEGMENT_STRIDE) * stride);
     for (let i = 0, j = 0; i < length; i += SEGMENT_STRIDE, j += stride) {
       const t0 = rows[i + 13]!;
@@ -755,6 +765,7 @@ export class WebGLRenderer {
       data[j + 21] = prefixHi;
       data[j + 22] = prefix - prefixHi;
       const axial = dz === 0 && (du === 0) !== (dv === 0);
+      solidAxis &&= axial;
       data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1) + 4 * Number(axial);
     }
     const count = data.length / stride;
@@ -787,6 +798,7 @@ export class WebGLRenderer {
     const mesh = this.mesh(storage, count, dynamic);
     const line = {
       ...mesh,
+      solidAxis,
       source,
       capacity,
       ...(dynamic ? { retainedData: data } : {}),
@@ -1322,11 +1334,10 @@ export class WebGLRenderer {
     if (overlay && this.overlays.size === 0) {
       return 0;
     }
-    const { gl, lines } = this;
-    const u = lines.locations;
+    const { gl, lines, outlines } = this;
     let submitted = 0;
     const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
-    let active = false;
+    let active: GLProgram<LineUniform> | undefined;
     for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
       const meshes = (overlay ? this.overlays.get(id)?.lines : this.chunks.get(id)?.lines) ?? EMPTY;
@@ -1341,17 +1352,22 @@ export class WebGLRenderer {
         if (!c) {
           continue;
         }
-        if (!active) {
-          gl.disable(gl.DEPTH_TEST);
-          gl.depthMask(false);
-          gl.enable(gl.BLEND);
-          gl.useProgram(lines.program);
+        const program = outlines && mesh.solidAxis ? outlines : lines;
+        const u = program.locations;
+        if (program !== active) {
+          if (!active) {
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.enable(gl.BLEND);
+          }
+          gl.useProgram(program.program);
           this.view(u, w, h, zoom, iso);
           const target = this.viewTarget;
           gl.uniform2f(u.u_cssPerPixel, target.cssPerPixelX, target.cssPerPixelY);
           gl.uniform2f(u.u_viewportOrigin, target.x, target.y);
           gl.uniform2f(u.u_cssOffset, target.cssOffsetX, target.cssOffsetY);
-          active = true;
+          active = program;
+          originSent = false;
         }
         if (!originSent) {
           this.origin(u, source.originU - centerU, source.originV - centerV);
@@ -1360,18 +1376,20 @@ export class WebGLRenderer {
         const { width, widthUnit, dash } = mesh.source;
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
-        const on = dash?.onCss ?? 0;
-        const off = dash?.offCss ?? 0;
-        const period = on + off;
-        gl.uniform2f(u.u_dash, on, off);
-        gl.uniform1f(u.u_dashPeriod, period);
-        if (dash) {
-          // Use the CSS period before uniform conversion. Quantizing the period
-          // here would accumulate error with every cycle along the original path.
-          const word = 2 ** 32;
-          const cycles = ((pitch % period) / period) * word;
-          const hi = Math.floor(cycles);
-          gl.uniform2ui(u.u_phasePerStep, hi, Math.floor((cycles - hi) * word));
+        if (program === lines) {
+          const on = dash?.onCss ?? 0;
+          const off = dash?.offCss ?? 0;
+          const period = on + off;
+          gl.uniform2f(u.u_dash, on, off);
+          gl.uniform1f(u.u_dashPeriod, period);
+          if (dash) {
+            // Use the CSS period before uniform conversion. Quantizing the period
+            // here would accumulate error with every cycle along the original path.
+            const word = 2 ** 32;
+            const cycles = ((pitch % period) / period) * word;
+            const hi = Math.floor(cycles);
+            gl.uniform2ui(u.u_phasePerStep, hi, Math.floor((cycles - hi) * word));
+          }
         }
         gl.bindVertexArray(mesh.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);

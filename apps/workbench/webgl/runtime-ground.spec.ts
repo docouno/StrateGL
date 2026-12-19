@@ -1,6 +1,76 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture';
 
+for (const viewMode of ['plan', 'isometric'] as const) {
+  test(`matches a solid outline joint across whole and split spans in ${viewMode}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const proof = await page.evaluate(async (viewMode) => {
+      const { api, layout, mount, scene, area } = window.runtimeLab;
+      const offset = 2 ** 40;
+      const u = offset + 8;
+      const v = -offset + 8;
+      const capture = async (length: number) => {
+        const snapshot = layout.packScene({
+          ...scene(offset, 0),
+          containers: [],
+          fragments: [],
+          corridors: [
+            {
+              id: 'corner',
+              points: [
+                { u: u - length, v },
+                { u, v },
+                { u, v: v + length },
+              ],
+            },
+          ],
+        });
+        const dashUniforms: boolean[] = [];
+        const engine = await new Promise<ReturnType<typeof mount>>((resolve) => {
+          const current = mount({
+            scene: snapshot,
+            viewMode,
+            worldPack: { ...api.Prisms, field: { ...api.Prisms.field, outlineWidthCss: 6 } },
+            onFrame: () => resolve(current),
+          });
+          const { gl } = window.runtimeLab;
+          const draw = gl.drawArraysInstanced.bind(gl);
+          gl.drawArraysInstanced = (...args) => {
+            const program = gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram;
+            dashUniforms.push(gl.getUniformLocation(program, 'u_dash') !== null);
+            draw(...args);
+          };
+          current.flyTo({ centerU: u, centerV: v, zoom: 64 }, 0);
+        });
+        const { gl } = window.runtimeLab;
+        const sample = area(288, 178, 64, 64);
+        const depth = gl.getContextAttributes()?.depth;
+        engine.dispose();
+        return { sample, depth, dashUniforms };
+      };
+      const whole = await capture(5);
+      // Extend the same corner beyond the chunk. Both visible sections now
+      // have a cut and must use the general line program.
+      const split = await capture(24);
+      const red = whole.sample.filter((_, i) => i % 4 === 0);
+      return {
+        depth: whole.depth,
+        whole: whole.dashUniforms,
+        split: split.dashUniforms,
+        contrast: Math.max(...red) - Math.min(...red),
+        same: whole.sample.every((value, i) => value === split.sample[i]),
+      };
+    }, viewMode);
+    expect(proof.contrast).toBeGreaterThan(100);
+    expect(proof.whole).toContain(false);
+    expect(proof.split).toContain(true);
+    expect(proof.depth).toBe(false);
+    expect(proof.same).toBe(true);
+  });
+}
+
 test('preserves fractional contact rings near the chunk origin limit', async ({ page }) => {
   await runtimePage(page);
   const counts = await page.evaluate(async () => {

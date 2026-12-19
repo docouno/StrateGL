@@ -6,7 +6,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { buildDigest } from './driver.ts';
+import { buildDigest, engineModules } from './driver.ts';
 
 const shell =
   '<!doctype html><meta charset=utf-8><title>Precomputed map</title>' +
@@ -18,7 +18,6 @@ const shell =
 async function startServer(dir, host) {
   const { maxBytes, maxRecords } = host.limits;
   const files = new Map([
-    ['/', Buffer.from(shell)],
     ['/client.mjs', await readFile(new URL('pyramid-client.mjs', import.meta.url))],
   ]);
   const dist = new URL('.', import.meta.resolve('strategl'));
@@ -27,6 +26,10 @@ async function startServer(dir, host) {
       files.set('/' + name, await readFile(new URL(name, dist)));
     }
   }
+  // Template contents are inert until the measured opening starts.
+  const modules = engineModules((name) => files.get('/' + name).toString('utf8'));
+  const links = Array.from(modules, (name) => '<link rel="modulepreload" href="/' + name + '">');
+  files.set('/', Buffer.from(shell + '<template>' + links.join('') + '</template>'));
   const hashes = new Map(
     [...files].map(([path, body]) => [path, createHash('sha256').update(body).digest('hex')]),
   );

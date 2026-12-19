@@ -356,7 +356,10 @@ void main() {
   };
 }
 
-export function createLineShaders(): ShaderSource<LineUniform> {
+export function createLineShaders(solidAxis = false): ShaderSource<LineUniform> {
+  // Whole, solid axis-aligned spans share the full SDF and join math. Make
+  // the unused clipping, oblique projection and dash paths dead at link time.
+  const period = solidAxis ? 'const float u_dashPeriod = 0.0;' : 'uniform float u_dashPeriod;';
   const lineGeometry = `
 vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
 
@@ -367,7 +370,7 @@ vec2 divider(vec2 along, vec2 neighbor) {
 }
 `;
   return {
-    name: 'polyline',
+    name: solidAxis ? 'axis outline' : 'polyline',
     uniforms: [
       ...VIEW_UNIFORMS,
       'u_width',
@@ -398,7 +401,7 @@ layout(location=10) in vec3 a_cutStartLow;
 layout(location=11) in vec3 a_cutEndLow;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
-uniform float u_dashPeriod;
+${period}
 uniform uvec2 u_phasePerStep;
 flat out vec3 v_reference;
 flat out vec2 v_direction;
@@ -495,7 +498,7 @@ void main() {
   LinePoint last = linePoint(a_spanEnd, a_spanEndLow);
   v_runStart = projectPoint(first);
   v_runEnd = projectPoint(last);
-  int flags = int(a_path.z);
+  ${solidAxis ? 'const int flags = 4;' : 'int flags = int(a_path.z);'}
   vec2 sectionStart = (flags & 1) != 0 ? projectPoint(linePoint(a_cutStart, a_cutStartLow)) : v_runStart;
   vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
@@ -544,8 +547,8 @@ uniform vec2 u_viewportOrigin;
 uniform vec2 u_cssOffset;
 uniform vec4 u_color;
 uniform float u_width;
-uniform vec2 u_dash;
-uniform float u_dashPeriod;
+${solidAxis ? 'const vec2 u_dash = vec2(0.0);' : 'uniform vec2 u_dash;'}
+${period}
 flat in vec3 v_reference;
 flat in vec2 v_direction;
 flat in vec2 v_startDivider;
