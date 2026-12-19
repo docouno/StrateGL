@@ -1,4 +1,4 @@
-# Cold graph opening
+# Graph opening
 
 Run `make setup`, then `make benchmark-opening` for the offline Chromium diagnostic. The command builds the package, generates the [packing fixtures](opening-study.md) and runs the published ESM entry point in a fresh page per opening. The command prints a new directory under `.artifacts/25/` (override with `OPENING_DIR=...`). Keep its `report.json` and compressed Chromium traces together. The report updates after each case.
 
@@ -10,24 +10,26 @@ OPENING_CASES='^balanced-50000/isometric/main$' make benchmark-opening
 
 ## Target hardware
 
-Follow the [Chromium and display instructions](../apps/workbench/benchmark/README.md#prepare-the-display-and-chromium) on the target laptop. Use an empty, dedicated Chromium profile. Record the [operator profile](../apps/workbench/benchmark/README.md#record-the-operator-profile) in `.artifacts/25/operator.json` and add `"integratedLaptopConfirmed": true` only after checking that the active adapter is the laptop's integrated GPU. Confirm the exact unmasked renderer, display mode, refresh rate and hardware acceleration. Keep the whole measurement window visible and focused. The driver asks for display confirmation after the series.
+Follow the [Chromium and display instructions](../apps/workbench/benchmark/README.md#prepare-the-display-and-chromium) on the [M1 reference workstation](m1.md). Use a dedicated Chromium profile. Record the [operator profile](../apps/workbench/benchmark/README.md#record-the-operator-profile) in `.artifacts/25/operator.json` after confirming the active NVIDIA GeForce RTX 3070. Confirm the exact unmasked renderer, display mode, refresh rate and hardware acceleration. Keep the whole measurement window visible and focused. The driver asks for display confirmation after the series.
 
 ```sh
 make benchmark-opening cdp=http://127.0.0.1:9222 profile=.artifacts/25/operator.json
 ```
 
-The hardware command always runs all 24 cases. Each combines one of `flat`, `balanced` and `zipf`, 50,000 or 100,000 nodes, `plan` or `isometric`, and the default module Worker or automatic fallback with Worker unavailable from startup. Every case uses seed 9, three weighted edges per node, dark Prisms, reduced motion, initial fit, 1280 × 720 CSS pixels and DPR 2. A fixed limit of 200,000 instances leaves room for complete ground, coverage runs and the promoted object across the matrix. Each frame reports actual submissions. This experiment targets opening latency. The [movement benchmark](workbench.md#measure-performance) has its own workload and limits.
+The hardware command runs 32 cases. The 24 progressive openings each combine one of `flat`, `balanced` and `zipf`, 50,000 or 100,000 nodes, `plan` or `isometric`, and the default module Worker or automatic fallback with Worker unavailable from startup. Every case uses seed 9, three weighted edges per node, dark Prisms, reduced motion, initial fit, 1280 × 720 CSS pixels and DPR 2. A fixed limit of 200,000 instances leaves room for complete ground, coverage runs and the promoted object across the matrix. Each frame reports actual submissions. This experiment targets opening latency. The [movement benchmark](m1.md#motion) has its own workload and limits.
 
-- `pass` requires all hardware, correctness and evidence checks and **strictly less than 250 ms** for every opening. Only a hardware pass exits successfully in CDP mode.
+The eight 10k cases use the balanced graph and default Worker in both projections. Each view has one cold mount and three warm installations. Each warm trial first opens a separate edition on the same engine, waits for the exact peak row, revokes the warmup and verifies the old target is gone. Timing starts just before `setGraph`. Cold trials and the larger inputs start just before `mount`. The separate memory replay covers cold openings.
+
+- `pass` requires all hardware, correctness and evidence checks, each progressive opening **under 250 ms**, each warm opening **under 150 ms** and each 10k cold opening **under 300 ms** (target under 250 ms). Only a hardware pass exits successfully in CDP mode.
 - `fail` records a missed timing threshold on verified hardware.
 - `invalid` records a broken run, such as a transport mismatch, missing pick, resize or incomplete buffer accounting.
 - `unverified` records a software or unconfirmed environment or inadequate trace evidence. Offline diagnostics exit successfully when unverified. The nested `time.presentation.status` compares the raw interval to the numeric threshold only. Read the enclosing cell and report statuses for hardware qualification.
 
 ## Reading the timeline
 
-Each time run starts in an empty context with a single WebGL surface. The host imports the public module, receives the raw graph and checks its SHA-256 before measuring. Fixture generation time appears in `fixture.generateMs`. The host process obtains the expected peak ID independently from envelope and ID order because these fixtures use one growth stage. The engine receives no derived geometry, indices, initial snapshot, prepared Worker or warmed WebGL context.
+Each cold run starts in an empty context with a single WebGL surface. The host imports the public module, receives the raw graph and checks its SHA-256 before measuring. Fixture generation time appears in `fixture.generateMs`. The host process obtains the expected peak ID independently from envelope and ID order because these fixtures use one growth stage. The engine receives no derived geometry, indices, initial snapshot, prepared Worker or warmed WebGL context.
 
-1. `open/start` marks the handoff immediately before `mount`. The duration includes Worker startup and module delivery, input conversion, computation, transport, validation, index binding, shader compilation, uploads, drawing and presentation. No stage duration is subtracted.
+1. `open/start` marks the handoff immediately before `mount` or the warm installation. The duration includes Worker startup and module delivery, input conversion, computation, transport, validation, index binding, shader compilation, uploads, drawing and presentation. No stage duration is subtracted.
 2. Each `open/frame/<frameId>` records a successful draw with active targets. The page checks the projected corners, canvas dimensions, CSS visibility and opacity. Both probe points must hit the canvas in the document. Two synchronous pointer moves check the ground and promoted object through controlled hover without accepting highlight changes. A real browser click checks selection after timing stops.
 3. The trace reader matches the frame mark to its renderer thread, animation callback, document frame, WebGL mailbox and main compositor task. It joins the full 64-bit main frame ID to its first draw because a delayed submission may span several display intervals. It checks the layer tree, source and sequence of the scheduled and submitted frames, complete presentation reports, the animation ID in `AnimationFrame::Presentation` and matching `Display::FrameDisplayed` feedback. Missing or ambiguous evidence yields `unverified`.
 4. Trace events and marks use the same monotonic microsecond clock. `time.presentation.intervals` records half-open intervals for each frame. Confirmed picking starts at its frame mark and ends at the start of the next draw's `FireAnimationFrame` callback. The next display ends the visibility interval. Losing visibility, focus or the context invalidates the run. The first nonempty overlap with verified coverage and hits determines `t1`.

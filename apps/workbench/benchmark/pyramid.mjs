@@ -5,6 +5,7 @@ import process, { argv, env, execPath, stdin, stdout } from 'node:process';
 import { chromium } from '@playwright/test';
 import { confirmDisplay, displayVerdict } from './driver.ts';
 import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
+import { referenceHardware } from './m1.ts';
 import { serve } from './pyramid-provider.mjs';
 import { trial } from './pyramid-browser.mjs';
 
@@ -63,6 +64,8 @@ async function measure(name) {
   try {
     report.source.buildSha ??= provider.buildSha;
     assert.equal(provider.buildSha, report.source.buildSha, 'Client build changed during the run');
+    report.source.modulesSha ??= provider.modulesSha;
+    assert.equal(provider.modulesSha, report.source.modulesSha, 'Library changed during the run');
     browser = hardware
       ? await connectChromium(env.BENCHMARK_CDP)
       : await chromium.launch({
@@ -86,6 +89,11 @@ async function measure(name) {
         const run = await trial(browser, provider, host, hardware, mode, memory, dir + '/' + id);
         runs.push({ id, ...run });
         const { initial, replacement } = run.phases;
+        for (const phase of [initial, replacement]) {
+          if (!referenceHardware(report.operator, gpu, phase.stats.gpuRenderer)) {
+            reasons.add('Unverified RTX 3070 renderer or display profile');
+          }
+        }
         if (!memory) {
           const elapsedMs = initial.presentation?.elapsedMs ?? null;
           const replacementMs = replacement.presentation?.elapsedMs ?? null;
@@ -103,16 +111,6 @@ async function measure(name) {
               elapsedMs,
               passed: elapsedMs !== null && elapsedMs < 100,
             });
-            const renderer = initial.stats.gpuRenderer?.trim();
-            if (
-              !renderer ||
-              /swiftshader|llvmpipe|softpipe|software|basic render|warp|lavapipe|unknown|masked|virgl|virtual/i.test(
-                renderer,
-              ) ||
-              renderer !== report.operator?.expectedRenderer
-            ) {
-              reasons.add('Unverified hardware renderer');
-            }
           }
         }
         await save();
@@ -133,18 +131,7 @@ try {
   if (!hardware) {
     reasons.add('Container diagnostics only');
   } else {
-    const operator = (report.operator = await readProfile('/operator.json'));
-    if (
-      !operator.integratedLaptopConfirmed ||
-      !operator.hardwareAccelerationConfirmed ||
-      !operator.refreshHz ||
-      !operator.machine ||
-      !operator.cpu ||
-      !operator.gpu ||
-      !operator.displayMode
-    ) {
-      reasons.add('Confirm the integrated laptop GPU and display profile');
-    }
+    report.operator = await readProfile('/operator.json');
   }
   for (const name of cases) {
     await measure(name);

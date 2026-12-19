@@ -19,6 +19,14 @@ interface Profile {
 // From the functional opening matrix at the original fit, without highlights.
 // Never learn these values from a timing run or send them to the browser.
 const profiles: Record<string, Profile> = {
+  'balanced-10000': {
+    sha256: '558373985a4b8570f11764b219d01c6db9003205527ac661cd268834ff680536',
+    root: [240, 272],
+    peak: [66, 36, 3, 1, 32],
+    ground: { overview: 'c0', ready: 'c0' },
+    plan: { overviewRows: 265, readyRows: 3766, readyVisible: 64, readyDetail: 'summary' },
+    isometric: { overviewRows: 265, readyRows: 3702, readyVisible: 64, readyDetail: 'summary' },
+  },
   'flat-50000': {
     sha256: '3e3a8583daa07fc14fa97df40252c725afe0618c38e2efebef6911f034b4864c',
     root: [467, 492],

@@ -1,0 +1,106 @@
+// @vitest-environment node
+import { expect, it } from 'vitest';
+import type { EngineStats } from 'strategl';
+import { referenceHardware, scoreSeries } from '../benchmark/m1.js';
+import { distribution, stepCount } from './benchmark-report.js';
+
+const gpu = 'NVIDIA GeForce RTX 3070';
+const renderer = 'ANGLE (NVIDIA, ' + gpu + ' (0x2484) Direct3D11, D3D11)';
+const profile = {
+  machine: 'workstation',
+  cpu: 'CPU',
+  gpu,
+  hardwareAccelerationConfirmed: true,
+  expectedRenderer: renderer,
+  refreshHz: 120,
+  displayMode: '2560 x 1440',
+};
+const adapter = { glRenderer: renderer, webgl2: 'enabled', disqualifyingFlags: [] };
+
+it('checks the actual adapter, unmasked context, display and acceleration together', () => {
+  expect(referenceHardware(profile, adapter, renderer)).toBe(true);
+  for (const name of [
+    'SwiftShader',
+    'Intel',
+    'NVIDIA GeForce RTX 3070 Ti',
+    gpu + ' Laptop GPU',
+    gpu + '0',
+    gpu + ' (software)',
+  ]) {
+    const bad = renderer.replace(gpu, name);
+    expect(
+      referenceHardware(
+        { ...profile, expectedRenderer: bad },
+        { ...adapter, glRenderer: bad },
+        bad,
+      ),
+    ).toBe(false);
+    expect(referenceHardware(profile, { ...adapter, glRenderer: bad }, renderer)).toBe(false);
+  }
+  expect(referenceHardware(null, adapter, renderer)).toBe(false);
+  expect(referenceHardware(profile, adapter, renderer + ' ')).toBe(false);
+  expect(referenceHardware(profile, { ...adapter, webgl2: 'disabled' }, renderer)).toBe(false);
+  expect(
+    referenceHardware(profile, { ...adapter, disqualifyingFlags: ['--headless'] }, renderer),
+  ).toBe(false);
+  for (const missing of [
+    { refreshHz: null },
+    { machine: '' },
+    { gpu: 'NVIDIA' },
+    { hardwareAccelerationConfirmed: false },
+  ]) {
+    expect(referenceHardware({ ...profile, ...missing }, adapter, renderer)).toBe(false);
+  }
+});
+
+function samples() {
+  return Array.from({ length: stepCount + 1 }, (_, i) => ({
+    stats: {
+      frameId: i + 1,
+      state: 'ready',
+      frameAtMs: 100 + 17 * i,
+      frameTimeMs: i ? 17 : null,
+      gpuRenderer: renderer,
+      dpr: 2,
+      viewMode: 'plan',
+      visibleInstances: 120,
+      requiredInstances: null,
+      submittedInstances: 200,
+      chunkUploads: 0,
+      detailTransition: null,
+    } as EngineStats,
+    submittedAtMs: 110 + 16 * i,
+    visible: true,
+    pitch: 5,
+    point: { x: 640 + 2 * Math.min(i, stepCount - i), y: 360 },
+  }));
+}
+
+function score(data: ReturnType<typeof samples>) {
+  return scoreSeries(
+    { name: 'plan-pan', mode: 'plan', samples: data },
+    'plan-pan',
+    renderer,
+    stepCount,
+    distribution,
+  );
+}
+
+it('keeps every interval and separates frame starts from submissions', () => {
+  const data = samples();
+  expect(score(data)).toMatchObject({ frames: { p95: 17 }, submissions: { p95: 16 } });
+  expect(score(data.slice(1)).error).toBeTruthy();
+  for (const bad of [
+    { frameId: 90 },
+    { frameTimeMs: null },
+    { gpuRenderer: null },
+    { submittedInstances: 10001 },
+    { detailTransition: { submittedA: 8000, submittedB: 8000 }, submittedInstances: 16000 },
+  ]) {
+    const changed = samples();
+    Object.assign(changed[1]!.stats, bad);
+    expect(score(changed).error).toBeTruthy();
+  }
+  data[15]!.point.x++;
+  expect(score(data).error).toBeTruthy();
+});

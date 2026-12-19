@@ -12,7 +12,7 @@ export async function initialize({ execution, hash, failure }) {
   window.input = JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export function start({ hash, viewMode, maxInstances, peak, recovery, failure }) {
+export async function start({ warm, hash, viewMode, maxInstances, peak, recovery, failure }) {
   const host = document.querySelector('main');
   const version = {
     source: 'fixture',
@@ -40,7 +40,8 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   }
   const lod = { maxInstances };
   const finish = Promise.withResolvers();
-  let measuring = true;
+  let measuring = !warm;
+  const primed = Promise.withResolvers();
   const done = () => {
     measuring = false;
     performance.mark('open/end');
@@ -62,6 +63,12 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   }
 
   function onGraphState({ installation, ...event }) {
+    if (!measuring) {
+      if (event.stage === 'failed') {
+        primed.reject(new Error('Warmup failed'));
+      }
+      return;
+    }
     const at = performance.now();
     if (!installations.has(installation)) {
       installations.set(installation, installations.size + 1);
@@ -90,6 +97,13 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   // declines both proposals so the probes never request a highlight frame.
   function onFrame(frameId) {
     if (!measuring) {
+      if (
+        warm &&
+        engine.getStats().state === 'ready' &&
+        engine.interaction.getTarget(peak)?.address
+      ) {
+        primed.resolve();
+      }
       return;
     }
     performance.mark('open/frame/' + frameId);
@@ -194,8 +208,26 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
       },
     },
   };
-  report.t0 = performance.mark('open/start').startTime;
-  const engine = window.api.mount(host, options);
+  let engine;
+  if (warm) {
+    // Use a different installation to warm shaders on this exact surface.
+    // Revoke it before timing so no old target can qualify as the first view.
+    engine = window.api.mount(host, {
+      ...options,
+      graph: { ...graph, version: { ...version, data: 'warmup' } },
+    });
+    await primed.promise;
+    engine.revokeGraph();
+    if (engine.interaction.getTarget(peak)) {
+      throw new Error('Warmup target survived revocation');
+    }
+    measuring = true;
+    report.t0 = performance.mark('open/start').startTime;
+    engine.setGraph(graph, { lod });
+  } else {
+    report.t0 = performance.mark('open/start').startTime;
+    engine = window.api.mount(host, options);
+  }
   report.mountReturn = performance.now();
   window.engine = engine;
   return finish.promise;

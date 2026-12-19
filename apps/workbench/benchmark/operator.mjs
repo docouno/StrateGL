@@ -20,7 +20,6 @@ export async function readProfile(path) {
   return {
     ...profile,
     hardwareAccelerationConfirmed: json.hardwareAccelerationConfirmed,
-    integratedLaptopConfirmed: json.integratedLaptopConfirmed === true,
     refreshHz: json.refreshHz,
   };
 }
@@ -33,7 +32,10 @@ export async function inspectChromium(browser, unverified) {
       commandLine.match(
         /(?:^|\s)--(?:headless|disable-frame-rate-limit|disable-gpu-vsync|disable-gpu(?:-compositing)?|run-all-compositor-stages-before-draw)(?==|\s|$)/g,
       ) ?? [];
-    if (!commandLine || disqualifyingFlags.length > 0) {
+    if (!commandLine) {
+      disqualifyingFlags.push('unknown');
+    }
+    if (disqualifyingFlags.length > 0) {
       unverified.push(
         'Chromium must use a visible hardware window with standard display synchronization.',
       );

@@ -1,6 +1,6 @@
 # Hardware benchmark
 
-Run `make setup` on the machine you want to measure. Desktop and laptop GPUs, integrated or discrete, use the same thresholds. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
+Run `make setup` on the machine you want to measure. The original Controls benchmark accepts desktop and laptop GPUs. [M1 verification](../../../docs/m1.md) requires an active NVIDIA GeForce RTX 3070 for opening and movement timings. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
 
 The Make target builds the Workbench and runs the Playwright client in the pinned container. The visible Chromium window uses the host GPU. Linux Docker host networking provides access to Chromium's loopback debugging port.
 
@@ -64,7 +64,7 @@ Run `make benchmark-pyramid pyramid_cases=balanced:36` for a small end-to-end ch
 
 Use a comma-separated subset to repeat specific inputs, for example `pyramid_cases=wide:10000,flat:100000`. The full matrix covers the two-district fixture (`balanced:36`), a seeded tree (`balanced:1000000`), a wide root (`wide:10000`, `wide:100000`, `wide:1000000`), a flat leaf (`flat:100000`) and high-degree controls (`star:100000` and `wide-star:1000000`). The large fixtures use a visible 32 × 32 winner with a height envelope of 64. This profile isolates the first interactive frame by setting the cache to exactly one root and its external descriptor. The host writes the limits before generation. Each root including its external descriptor and each part must fit 2,097,152 bytes and 32,768 records. Each view has a 32,000-instance budget.
 
-For hardware acceptance, [prepare the display and Chromium](#prepare-the-display-and-chromium) on a laptop with `run_dir=".artifacts/26"`. Save the [operator profile](#record-the-operator-profile) as `.artifacts/26/operator.json` with the actual refresh rate and exact renderer string. Verify in `chrome://gpu` that WebGL uses hardware acceleration on the laptop's integrated GPU. Then set `"hardwareAccelerationConfirmed": true` and add `"integratedLaptopConfirmed": true` to the profile. Run the complete matrix in an interactive terminal. Keep the window visible through all trials and confirm the display after the run.
+For hardware acceptance, [prepare the display and Chromium](#prepare-the-display-and-chromium) on the [M1 reference workstation](../../../docs/m1.md). Save the [operator profile](#record-the-operator-profile) as `.artifacts/26/operator.json` after confirming WebGL uses the NVIDIA GeForce RTX 3070 in `chrome://gpu`. Run the complete matrix in an interactive terminal. Keep the window visible through all trials and confirm the display after the run.
 
 ```sh
 make benchmark-pyramid cdp=http://127.0.0.1:9222 profile=.artifacts/26/operator.json

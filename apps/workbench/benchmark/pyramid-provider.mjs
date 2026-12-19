@@ -27,11 +27,13 @@ async function startServer(dir, host) {
       files.set('/' + name, await readFile(new URL(name, dist)));
     }
   }
-  const buildSha = buildDigest(
-    new Map(
-      [...files].map(([path, body]) => [path, createHash('sha256').update(body).digest('hex')]),
-    ),
+  const hashes = new Map(
+    [...files].map(([path, body]) => [path, createHash('sha256').update(body).digest('hex')]),
   );
+  const buildSha = buildDigest(hashes);
+  hashes.delete('/');
+  hashes.delete('/client.mjs');
+  const modulesSha = buildDigest(hashes);
   const io = {};
   let originals = 0;
   for (const phase of ['initial', 'replacement']) {
@@ -81,6 +83,7 @@ async function startServer(dir, host) {
   return {
     url: 'http://127.0.0.1:' + server.address().port,
     buildSha,
+    modulesSha,
     io,
     originals,
     requests,
@@ -123,6 +126,7 @@ export function registerProvider(server, properties) {
     type: 'ready',
     url: server.url,
     buildSha: server.buildSha,
+    modulesSha: server.modulesSha,
     ...properties,
   });
 }

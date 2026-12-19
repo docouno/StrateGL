@@ -36,7 +36,7 @@ test-webgl update-workbench-snapshots:
 		printf 'WebGL test results: %s\n' "$$results"; \
 		docker run --rm --init --network none --shm-size=256m \
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env PLAYWRIGHT_IMAGE="$(PLAYWRIGHT_IMAGE)" \
-			--env WEBGL_GROUP --env CI="$$WEBGL_CI" \
+			--env WEBGL_GROUP --env CI="$$WEBGL_CI" --env PLAYWRIGHT_JSON_OUTPUT_FILE=/test-results/report.json \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
@@ -145,8 +145,9 @@ test-opening: opening-inputs
 			-w /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
 			sh -ec 'node node_modules/tsdown/dist/run.mjs --config opening/tsdown.config.mjs && node /workspace/apps/workbench/opening/run.mjs'
 
-benchmark-opening: export BENCHMARK_CDP := $(cdp)
-benchmark-opening: opening-inputs
+.PHONY: benchmark-motion
+benchmark-motion benchmark-opening: export BENCHMARK_CDP := $(cdp)
+benchmark-motion benchmark-opening: opening-inputs
 	@$(MAKE) --no-print-directory build package=strategl
 	@set -eu; \
 		results=$$(mktemp -d "$(OPENING_DIR_ABS)/benchmark.XXXXXXXX"); \
@@ -154,7 +155,7 @@ benchmark-opening: opening-inputs
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		set -- --network none; \
 		if test -n "$$BENCHMARK_CDP" || test -n "$(profile)"; then \
-			test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-opening cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }; \
+			test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make $@ cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }; \
 			set -- --network host -v "$(abspath $(profile)):/operator.json:ro"; \
 			if test -t 0; then set -- "$$@" -it; fi; \
 		fi; \
@@ -166,4 +167,9 @@ benchmark-opening: opening-inputs
 			-v "$(CURDIR)/packages/strategl/dist:/workspace/packages/strategl/dist:ro" \
 			-v "$(CURDIR)/packages/strategl/package.json:/workspace/packages/strategl/package.json:ro" \
 			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/results" \
-			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results
+			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results $@
+
+.PHONY: verify-m1
+verify-m1: export PLAYWRIGHT_IMAGE := $(PLAYWRIGHT_IMAGE)
+verify-m1:
+	@bash apps/workbench/benchmark/verify-m1.sh

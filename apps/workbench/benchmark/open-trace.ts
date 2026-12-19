@@ -49,6 +49,7 @@ export function measurePresentation(
   events: readonly Event[],
   frames: readonly Frame[],
   dataLoss: boolean,
+  limitMs = 250,
 ) {
   try {
     if (dataLoss) {
@@ -245,7 +246,7 @@ export function measurePresentation(
       frameId: first.frameId,
       t1: first.display,
       durationMs,
-      status: durationMs < 250 ? 'pass' : 'fail',
+      status: durationMs > 0 && durationMs < limitMs ? 'pass' : 'fail',
     };
   } catch (error) {
     return { status: 'unverified', reason: String(error) };

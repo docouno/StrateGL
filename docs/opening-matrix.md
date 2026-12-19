@@ -7,7 +7,7 @@ OPENING_CASES='^zipf-100000/isometric/custom$' make test-opening
 OPENING_CASES='^balanced-.*/plan/(main|worker)$' make test-opening
 ```
 
-The [packing study](opening-study.md) supplies the raw graphs and SHA-256 manifest. The matrix covers 50,000 and 100,000 nodes with flat, balanced and Zipf hierarchies, plus the 100,000-node deep control with unary containers and mixed owners. Each graph runs in plan and isometric views with three launch paths. The default module Worker and forced startup failure use DPR 1. The application module Worker calls `installLayoutWorker()` at DPR 2. Every case uses Prisms, 1280 × 720 CSS pixels and a 200,000 instance budget. The browser reports the actual execution path. A Worker case that silently falls back fails. The Workbench browser tests also exercise the flat 100,000-node graph without edges.
+The [packing study](opening-study.md) supplies the raw graphs and SHA-256 manifest. The matrix covers 50,000 and 100,000 nodes with flat, balanced and Zipf hierarchies, a balanced 10,000-node startup control and the 100,000-node deep control with unary containers and mixed owners. Each graph runs in plan and isometric views with three launch paths. The default module Worker and forced startup failure use DPR 1. The application module Worker calls `installLayoutWorker()` at DPR 2. Every case uses Prisms, 1280 × 720 CSS pixels and a 200,000 instance budget. The browser reports the actual execution path. A Worker case that silently falls back fails. The Workbench browser tests also exercise the flat 100,000-node graph without edges.
 
 ## What the pause proves
 

@@ -376,3 +376,16 @@ it('accepts Viz presentation while MainFrame.Draw is still logging DrawFrame, bu
     reason: 'Error: Incomplete presentation interval.',
   });
 });
+
+it.each([150, 300])('uses a strict %i ms limit for displayed 10k starts', (limit) => {
+  function measure(display: number) {
+    return measurePresentation(
+      [event('open/start', 0), ...frame(1, 100, display), event('open/end', 400)],
+      [frames[0]!],
+      false,
+      limit,
+    );
+  }
+  expect(measure(limit).status).toBe('fail');
+  expect(measure(limit - 0.001).status).toBe('pass');
+});
