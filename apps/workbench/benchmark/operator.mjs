@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { chromium } from '@playwright/test';
+import { acceleration } from './m1.ts';
 
 export async function readProfile(path) {
   const json = JSON.parse(await readFile(path, 'utf8'));
@@ -44,7 +45,7 @@ export async function inspectChromium(browser, unverified) {
     return {
       devices: gpu.devices,
       glRenderer: gpu.auxAttributes?.glRenderer,
-      webgl2: gpu.featureStatus?.webgl2,
+      ...acceleration(gpu.featureStatus),
       disqualifyingFlags: disqualifyingFlags.map((flag) => flag.trim()),
     };
   } finally {

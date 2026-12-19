@@ -2,6 +2,20 @@ import assert from 'node:assert/strict';
 import type { ViewMode } from 'strategl';
 import type { PyramidPart } from 'strategl/layout';
 
+// Install before the timed import. A visible window on a second monitor
+// can lose and regain focus without ever becoming hidden.
+export function monitorDisplay() {
+  let interrupted = document.hidden || !document.hasFocus();
+  function interrupt() {
+    interrupted = true;
+  }
+  window.addEventListener('blur', interrupt);
+  document.addEventListener('visibilitychange', interrupt);
+  Object.defineProperty(window, 'displayInterrupted', {
+    get: () => interrupted || document.hidden || !document.hasFocus(),
+  });
+}
+
 interface Pixel {
   x: number;
   y: number;

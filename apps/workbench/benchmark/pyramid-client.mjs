@@ -26,10 +26,6 @@ export function start({ limits, maxInstances, mode, cache }) {
   let click;
   let pressed;
   let pressedAt;
-  let interrupted = document.hidden;
-  document.addEventListener('visibilitychange', () => {
-    interrupted ||= document.hidden;
-  });
   document.addEventListener(
     'pointerdown',
     (event) => {
@@ -150,7 +146,7 @@ export function start({ limits, maxInstances, mode, cache }) {
         pitch: Math.hypot(a.x - b.x, a.y - b.y),
         target: engine.interaction.getTarget(point.id),
         root: has(overview.id),
-        interrupted,
+        interrupted: window.displayInterrupted,
       };
     },
     click: () => click,
@@ -169,7 +165,14 @@ export function start({ limits, maxInstances, mode, cache }) {
         !document.querySelector('[aria-activedescendant]');
       const gl = window.glStorage?.();
       engine.dispose();
-      return { revokeMs, cleared, interrupted, requests, gl, disposed: window.glStorage?.() };
+      return {
+        revokeMs,
+        cleared,
+        interrupted: window.displayInterrupted,
+        requests,
+        gl,
+        disposed: window.glStorage?.(),
+      };
     },
   };
   return load('initial', cache);

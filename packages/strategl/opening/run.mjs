@@ -159,7 +159,13 @@ async function run(input, version, mode, path, expected, edgeCount) {
     ]);
     assert.equal(moved.log.resumed, undefined);
     const pixel = await topPixel(page);
-    await page.evaluate(() => globalThis.opening.release());
+    const zoomProbe = path === 'custom' && version.source === 'balanced-10000';
+    await page.evaluate((track) => {
+      if (track) {
+        globalThis.opening.chunkIds = [];
+      }
+      globalThis.opening.release();
+    }, zoomProbe);
     const final = await wait('ready');
     assert.deepEqual(final.pose, moved.pose);
     assert.equal(final.focus, winner.id);
@@ -219,8 +225,41 @@ async function run(input, version, mode, path, expected, edgeCount) {
     assert.equal(returned.stats.detailTransition, null);
     assert.ok(returned.stats.submittedInstances > 0);
     assert.deepEqual(await page.evaluate(() => globalThis.inspect()), geometry);
+    // The complete graph keeps its pages resident until disposal. A new
+    // detail cut may upload pages even on the way back. Count each ID once.
+    let residency;
+    if (zoomProbe) {
+      residency = await page.evaluate(async () => {
+        const { engine, opening } = globalThis;
+        const tick = () => new Promise((resolve) => globalThis.requestAnimationFrame(resolve));
+        engine.setReducedMotion(false);
+        engine.flyTo({ centerU: 120, centerV: 136, zoom: 2 }, 0);
+        await tick();
+        const initial = opening.chunkIds.length;
+        const frames = [];
+        for (let i = 0; i < 120; i++) {
+          engine.zoomAt(640, 360, i < 60 ? 1.04 : 1 / 1.04);
+          await tick();
+          const stats = engine.getStats();
+          frames.push({ id: stats.frameId, uploads: stats.chunkUploads });
+        }
+        return { initial, frames, ids: opening.chunkIds };
+      });
+      assert.equal(new Set(residency.frames.map((f) => f.id)).size, 120);
+      assert(residency.initial > 0 && residency.ids.length > residency.initial);
+      assert.equal(
+        residency.ids.length - residency.initial,
+        residency.frames.reduce((n, f) => n + f.uploads, 0),
+      );
+      assert.equal(
+        new Set(residency.ids).size,
+        residency.ids.length,
+        'Resident page uploaded twice',
+      );
+    }
     assert.deepEqual(errors, []);
     return {
+      residency,
       version,
       mode,
       path,

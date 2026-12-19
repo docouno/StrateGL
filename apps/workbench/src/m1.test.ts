@@ -1,7 +1,8 @@
 // @vitest-environment node
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { EngineStats } from 'strategl';
-import { referenceHardware, scoreSeries } from '../benchmark/m1.js';
+import { acceleration, referenceHardware, scoreSeries } from '../benchmark/m1.js';
+import { monitorDisplay } from '../benchmark/pyramid-proof.js';
 import { distribution, stepCount } from './benchmark-report.js';
 
 const gpu = 'NVIDIA GeForce RTX 3070';
@@ -15,7 +16,28 @@ const profile = {
   refreshHz: 120,
   displayMode: '2560 x 1440',
 };
-const adapter = { glRenderer: renderer, webgl2: 'enabled', disqualifyingFlags: [] };
+const adapter = {
+  glRenderer: renderer,
+  ...acceleration({ webgl: 'enabled', gpu_compositing: 'enabled' }),
+  disqualifyingFlags: [],
+};
+
+it('retains a blur even if a visible window has already regained focus', () => {
+  const target = new EventTarget();
+  vi.stubGlobal('window', target);
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true }),
+  );
+  try {
+    monitorDisplay();
+    expect(target).toHaveProperty('displayInterrupted', false);
+    target.dispatchEvent(new Event('blur'));
+    expect(target).toHaveProperty('displayInterrupted', true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it('checks the actual adapter, unmasked context, display and acceleration together', () => {
   expect(referenceHardware(profile, adapter, renderer)).toBe(true);
@@ -40,6 +62,10 @@ it('checks the actual adapter, unmasked context, display and acceleration togeth
   expect(referenceHardware(null, adapter, renderer)).toBe(false);
   expect(referenceHardware(profile, adapter, renderer + ' ')).toBe(false);
   expect(referenceHardware(profile, { ...adapter, webgl2: 'disabled' }, renderer)).toBe(false);
+  expect(referenceHardware(profile, { ...adapter, webgl: 'disabled' }, renderer)).toBe(false);
+  expect(referenceHardware(profile, { ...adapter, gpu_compositing: 'disabled' }, renderer)).toBe(
+    false,
+  );
   expect(
     referenceHardware(profile, { ...adapter, disqualifyingFlags: ['--headless'] }, renderer),
   ).toBe(false);
@@ -94,6 +120,8 @@ it('keeps every interval and separates frame starts from submissions', () => {
     { frameId: 90 },
     { frameTimeMs: null },
     { gpuRenderer: null },
+    { chunkUploads: 1 },
+    { chunkUploads: -1 },
     { submittedInstances: 10001 },
     { detailTransition: { submittedA: 8000, submittedB: 8000 }, submittedInstances: 16000 },
   ]) {

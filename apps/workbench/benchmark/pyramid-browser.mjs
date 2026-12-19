@@ -5,7 +5,7 @@ import process from 'node:process';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
-import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
+import { blockSamples, checkCapture, clientRecords, monitorDisplay } from './pyramid-proof.ts';
 
 async function open(page, url, hardware) {
   await page.goto(url);
@@ -21,6 +21,7 @@ async function open(page, url, hardware) {
   await page.waitForFunction(
     ({ width, height, dpr }) =>
       !document.hidden &&
+      document.hasFocus() &&
       innerWidth >= width &&
       innerHeight >= height &&
       screen.width >= width &&
@@ -29,6 +30,7 @@ async function open(page, url, hardware) {
     hardwareViewport,
     { timeout: process.stdin.isTTY ? 120000 : 5000 },
   );
+  await page.evaluate(monitorDisplay);
   return client;
 }
 

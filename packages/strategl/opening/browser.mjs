@@ -155,7 +155,7 @@ export async function open(path, version, mode) {
   const engine = mount(globalThis.document.body, {
     graph,
     viewMode: mode,
-    lod: { maxInstances: 200_000 },
+    lod: { maxInstances: path === 'custom' && input.nodes.length === 10000 ? 5000 : 200_000 },
     reducedMotion: true,
     onGraphState({ stage, version: key, execution, installation: token, reason }) {
       installation ??= token;

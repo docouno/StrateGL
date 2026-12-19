@@ -24,6 +24,7 @@ const hardware = !!env.BENCHMARK_CDP;
 const output = argv[2];
 const reasons = new Set();
 const report = {
+  operator: null,
   source: {
     commit: env.BENCHMARK_SHA,
     tree: env.BENCHMARK_TREE,

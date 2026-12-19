@@ -37,6 +37,11 @@ export default defineConfig({
           );
         }
         if (id.endsWith('/render/webgl2.ts')) {
+          code = inject(
+            code,
+            'pendingChunkUploads++;',
+            '$& globalThis.opening?.chunkIds?.push(id);',
+          );
           return inject(
             code,
             'function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {',

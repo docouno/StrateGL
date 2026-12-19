@@ -11,10 +11,16 @@ interface Profile {
   cpu: string;
 }
 
-interface Adapter {
+type Adapter = ReturnType<typeof acceleration> & {
   glRenderer?: string;
-  webgl2?: string;
   disqualifyingFlags: string[];
+};
+
+// Current Chromium groups both contexts under webgl. Preserve separate
+// WebGL2 results when supplied and reject an explicit downgrade.
+export function acceleration(features: Record<string, string> = {}) {
+  const { webgl, webgl2, gpu_compositing } = features;
+  return { webgl, webgl2, gpu_compositing };
 }
 
 // Match the model reported by the active context. A device in the machine's
@@ -42,7 +48,9 @@ export function referenceHardware(
     profile.refreshHz &&
     profile.refreshHz > 0 &&
     !adapter.disqualifyingFlags.length &&
-    adapter.webgl2 === 'enabled' &&
+    adapter.webgl === 'enabled' &&
+    (adapter.webgl2 === undefined || adapter.webgl2 === 'enabled') &&
+    adapter.gpu_compositing === 'enabled' &&
     adapter.glRenderer &&
     desktop3070(adapter.glRenderer) &&
     renderer &&
@@ -97,6 +105,8 @@ export function scoreSeries(
       s.gpuRenderer !== renderer ||
       s.dpr !== 2 ||
       s.requiredInstances !== null ||
+      !Number.isSafeInteger(s.chunkUploads) ||
+      s.chunkUploads < 0 ||
       !Number.isSafeInteger(s.submittedInstances) ||
       s.submittedInstances <= 0 ||
       s.submittedInstances > 10000 ||
@@ -154,7 +164,9 @@ export function scoreSeries(
     frames.push(dt);
     submissions.push(submitted);
   }
-  if (held && uploads) {
+  // Zoom can cross new detail cuts in either direction. The untimed graph
+  // probe checks the identity of those lazy uploads on a round trip.
+  if (!zoom && uploads) {
     return { error: 'Resident geometry re-uploaded' };
   }
   return { frames: summarize(frames), submissions: summarize(submissions), mixed, peak, uploads };

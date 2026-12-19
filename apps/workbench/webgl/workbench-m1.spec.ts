@@ -1,9 +1,46 @@
 import { writeFile } from 'node:fs/promises';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import type { ViewMode } from 'strategl';
 import { createEdgeRouter, layoutGraph, openPyramidPart } from 'strategl/layout';
+import { stride } from './labels-geometry.js';
 import { destination, namedMap } from './packet-names.js';
 import { cleared, limits, pyramidPage, readState, ready } from './pyramid-fixture.js';
-import { traceGraph, traceRows } from './trace-fixture.js';
+import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
+
+// Draw a single district at the same pose without any ancestor titles in
+// the cache. Compare the actual pointers, glyph positions and atlas UVs.
+async function reference(page: Page, mode: ViewMode, index: number) {
+  const graph = traceGraph();
+  const node = layoutGraph(graph).scene.placements[14]!;
+  const initial = namedMap(index === 5 ? destination : { B: '北'.repeat(index + 1) });
+  const part = await openTrace(page, { initial, mode }, true);
+  return page.evaluate(
+    async ({ u, v, part, index, mode }) => {
+      const { engine, resetTrace, step, ticks, trace } = window.runtimeLab;
+      const draw = (zoom: number) => {
+        resetTrace();
+        engine.flyTo(
+          { centerU: u - 0.5, centerV: v + 0.5, zoom: zoom * (mode === 'plan' ? 1 : 2) },
+          0,
+        );
+        step();
+        return trace.labelDraws.flatMap((d) => d.rows);
+      };
+      const title = draw(25 + index * 2);
+      if (index !== 5) {
+        return { title };
+      }
+      window.pyramidLab.release(part);
+      for (let i = 0; i < 10 && !engine.interaction.getTarget('n14'); i++) {
+        await ticks(1);
+        step();
+      }
+      engine.interaction.setFocus('n14');
+      return { title, terminal: draw(80) };
+    },
+    { u: node.u, v: node.v, part, index, mode },
+  );
+}
 
 // Coincident primary rectangles have distinct owners. A change in the zoom
 // factor alone cannot prove that the correct level took over the route.
@@ -148,7 +185,8 @@ for (const mode of ['plan', 'isometric'] as const) {
               active: active(),
               missing: !input.getTarget('n14'),
               edge: stats.edgeHighlight,
-              rows: trace.labelDraws.flatMap((d) => d.rows).length / 11,
+              png: canvas.toDataURL().split(',')[1]!,
+              rows: trace.labelDraws.flatMap((d) => d.rows),
               detail: stats.detail,
               uploads: stats.chunkUploads,
             });
@@ -199,6 +237,12 @@ for (const mode of ['plan', 'isometric'] as const) {
           far();
           await waitFor('exit', () => true);
           const returned = await destinationFrame();
+          const reads = calls.map(({ ref, signal }) => ({
+            id: ref.partId,
+            bytes: ref.byteLength,
+            records: ref.recordCount,
+            aborted: signal.aborted,
+          }));
           let releaseReply!: () => void;
           window.pyramidLab.onEdges = (reply) =>
             new Promise((resolve) => {
@@ -218,12 +262,7 @@ for (const mode of ['plan', 'isometric'] as const) {
             returned,
             reloads: count() - old,
             evictions: away.pyramid?.state === 'ready' ? away.pyramid.detail.evictions : 0,
-            reads: calls.map(({ ref, signal }) => ({
-              id: ref.partId,
-              bytes: ref.byteLength,
-              records: ref.recordCount,
-              aborted: signal.aborted,
-            })),
+            reads,
             edges: edgeReads.length,
             locates: locates.length,
             stale: result.status,
@@ -232,13 +271,24 @@ for (const mode of ['plan', 'isometric'] as const) {
         },
         { path, mode, ...pose },
       );
-      const { first, warm, returned, frames, ...details } = evidence;
+      const { first, warm, returned, frames: captured, ...details } = evidence;
+      const frames = [];
+      for (const { png, ...frame } of captured) {
+        const file = 'portal-' + frame.id + '.png';
+        await writeFile(info.outputPath(file), Buffer.from(png, 'base64'));
+        frames.push({ ...frame, file });
+      }
       for (const [label, frame] of Object.entries({ first, returned })) {
         await writeFile(info.outputPath(label + '.png'), Buffer.from(frame.png, 'base64'));
       }
       await writeFile(
         info.outputPath('journey.json'),
-        JSON.stringify({ mode, path, cache, frames, ...details }, null, 2),
+        JSON.stringify({ mode, path, cache, frames, terminal: first.rows, ...details }, null, 2),
+      );
+      expect(await page.evaluate(readState)).toMatchObject(cleared);
+      expect(details.reads[0]).toMatchObject({ id: initial.root.partId, aborted: false });
+      expect(details.reads.filter((r) => r.aborted && r.id === path.at(-1)!.partId)).toHaveLength(
+        1,
       );
       for (const [i, f] of frames.entries()) {
         expect(f).toMatchObject({
@@ -250,7 +300,12 @@ for (const mode of ['plan', 'isometric'] as const) {
           active: mode === 'plan' ? 'R' : 'A1',
           edge: { edgeId: 'e14', status: 'portal' },
         });
-        expect(f.rows).toBe(i < 5 ? i + 3 : 7);
+        const control = await reference(page, mode, i);
+        expect(f.rows).toHaveLength((i < 5 ? i + 3 : 7) * stride);
+        expect(f.rows).toEqual(control.title);
+        if (i === 5) {
+          expect(first.rows).toEqual(control.terminal);
+        }
       }
       expect(first).toMatchObject({
         focus: 'n14',
@@ -271,7 +326,6 @@ for (const mode of ['plan', 'isometric'] as const) {
         stale: 'cancelled',
         revoked: null,
       });
-      expect(await page.evaluate(readState)).toMatchObject(cleared);
     },
   );
 }
