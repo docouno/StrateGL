@@ -1,6 +1,48 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('drains earlier WebGL errors only when taking over a canvas', async ({ page }) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const prototype = WebGL2RenderingContext.prototype;
+    const getError = Reflect.get(prototype, 'getError');
+    const createProgram = Reflect.get(prototype, 'createProgram');
+    const beforePrograms: number[][] = [];
+    const started = new Set<WebGL2RenderingContext>();
+    let errors: number[] = [];
+    prototype.getError = function () {
+      const error = getError.call(this);
+      if (!started.has(this)) {
+        errors.push(error);
+      }
+      return error;
+    };
+    prototype.createProgram = function () {
+      if (!started.has(this)) {
+        started.add(this);
+        beforePrograms.push(errors);
+        errors = [];
+      }
+      return createProgram.call(this);
+    };
+    try {
+      lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2')!;
+      gl.enable(0xffffffff);
+      const backend = lab.api.createWebGL2Backend(canvas);
+      backend.dispose();
+      return { beforePrograms, expected: [gl.INVALID_ENUM, gl.NO_ERROR] };
+    } finally {
+      prototype.getError = getError;
+      prototype.createProgram = createProgram;
+    }
+  });
+  expect(proof.beforePrograms).toEqual([[], proof.expected]);
+  await rendered(page);
+});
+
 test('preserves a pending entity fit when updating the current snapshot accents', async ({
   page,
 }) => {

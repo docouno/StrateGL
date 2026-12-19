@@ -393,7 +393,7 @@ function createBackend(
     return false;
   }
 
-  function start(): void {
+  function start(freshOwnedContext: boolean): void {
     if (state !== 'pending') {
       return;
     }
@@ -404,8 +404,9 @@ function createBackend(
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
     try {
-      // Errors from the previous canvas owner must precede our diagnostics.
-      while (context.getError() !== context.NO_ERROR) {
+      // Only a handoff or restoration can leave earlier errors to drain.
+      // On a fresh canvas this query can stall before the first shader command.
+      while (!freshOwnedContext && context.getError() !== context.NO_ERROR) {
         if (context.isContextLost()) {
           return;
         }
@@ -503,7 +504,7 @@ function createBackend(
       try {
         transition('pending');
       } finally {
-        start();
+        start(false);
       }
     }
   }
@@ -595,7 +596,7 @@ function createBackend(
 
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
-  start();
+  start(ownsContext);
 
   function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {
