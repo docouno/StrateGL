@@ -237,8 +237,8 @@ export function observeNavigation() {
     true,
   );
 
-  // The renderer clears one color/depth target for each complete view,
-  // composites, then draws a shared outline and scissored specimens.
+  // The initial storage clear happens inside mount, before any view.
+  // After mount, count every non-scissored clear, even for an empty side.
   const view = () => ({ instances: 0, buffers: [], draws: [] });
   tap('enable', ([cap]) => {
     if (cap === gl.SCISSOR_TEST) {
@@ -251,7 +251,7 @@ export function observeNavigation() {
     }
   });
   tap('clear', () => {
-    if (!scissor) {
+    if (readStats && !scissor) {
       views.push(view());
     }
   });

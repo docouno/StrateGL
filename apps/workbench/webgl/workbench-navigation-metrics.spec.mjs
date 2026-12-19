@@ -1,10 +1,37 @@
 import { expect, test } from '@playwright/test';
+import { trackStorage } from '../benchmark/gl-memory.mjs';
 import {
   checkCoverage,
   packetAvailability,
   releasePage,
   residentPages,
 } from '../benchmark/navigation-metrics-coverage.mjs';
+import { observeNavigation } from '../benchmark/navigation-metrics-page.mjs';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('counts the first scene view without the storage initialization clear', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(trackStorage);
+  await page.evaluate(observeNavigation);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    window.journey = { pose: () => null };
+    const engine = lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onFrame() {
+        window.__measureNavigation({ type: 'frame', stats: engine.getStats() });
+      },
+    });
+    window.__measureNavigation({ type: 'mount', engine });
+  });
+  await rendered(page);
+  const first = await page.evaluate(
+    () => JSON.parse(window.__takeNavigationMeasurements()).frames[0],
+  );
+  expect(first.submitted).toBeGreaterThan(0);
+  expect(first.views).toHaveLength(1);
+  expect(first.views[0].instances).toBe(first.submitted);
+});
 
 test('requires a completed client read for every expansion in this installation', () => {
   const packets = packetAvailability([
