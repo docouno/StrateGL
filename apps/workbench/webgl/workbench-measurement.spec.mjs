@@ -1,8 +1,18 @@
+import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 import { writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
-import { guardDisplay, measurementDpr, preparePage } from '../benchmark/m1-browser.mjs';
-import { checkMemoryReplay, checkMapPresentation } from '../benchmark/m1-evidence.mjs';
+import {
+  finishTrace,
+  guardDisplay,
+  measurementDpr,
+  preparePage,
+} from '../benchmark/m1-browser.mjs';
+import {
+  checkMemoryReplay,
+  checkMapPresentation,
+  checkMapReplay,
+} from '../benchmark/m1-evidence.mjs';
 import { readProfile } from '../benchmark/operator.mjs';
 import { serveInput } from '../benchmark/opening-provider.mjs';
 
@@ -88,6 +98,17 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
   ]);
 });
 
+test('a blur while waiting for stable dimensions cancels placement', async ({ page }) => {
+  const wait = page.waitForFunction.bind(page);
+  page.waitForFunction = async (...args) => {
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    return wait(...args);
+  };
+  await expect(preparePage(page, 'about:blank', null, 1)).rejects.toThrow(/interrupted|closed/i);
+});
+
 test('removing a focused surface keeps the window guard armed', async ({ page }) => {
   await guardDisplay(page, 10000);
   await page.evaluate(() => {
@@ -123,6 +144,7 @@ for (const event of ['blur', 'visibilitychange', 'timeout']) {
 }
 
 test('requires the memory replay and both map presentations when rechecking evidence', () => {
+  expect(() => checkMapReplay({})).toThrow('map memory evidence');
   const memory = {
     dumpComplete: true,
     page: { frames: [{}] },
@@ -137,4 +159,23 @@ test('requires the memory replay and both map presentations when rechecking evid
   checkMapPresentation(presentation);
   expect(() => checkMapPresentation(undefined)).toThrow('presentation');
   expect(() => checkMapPresentation({ ...presentation, elapsedMs: 1 })).toThrow('presentation');
+});
+
+test('finishes traces even when events arrive early and abandons a disconnected stream', async () => {
+  for (const event of ['Tracing.tracingComplete', 'close', 'timeout']) {
+    const session = new EventEmitter();
+    session.send = async (method) => {
+      expect(method).toBe('Tracing.end');
+      if (event !== 'timeout') {
+        session.emit(event, { stream: 'id' });
+      }
+    };
+    const result = finishTrace(session, 100);
+    if (event === 'Tracing.tracingComplete') {
+      await expect(result).resolves.toEqual({ stream: 'id' });
+    } else {
+      await expect(result).rejects.toThrow(/disconnected|Timed out/);
+    }
+    expect(session.eventNames()).toEqual([]);
+  }
 });

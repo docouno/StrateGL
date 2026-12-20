@@ -23,7 +23,7 @@ async function drive({ names, steps, small, hash, maxInstances }) {
         record = undefined;
         faults.push(type);
       },
-      true,
+      type !== 'blur',
     );
   }
   let ready = false;

@@ -35,7 +35,7 @@ export async function guardDisplay(page, timeout = 240000) {
     // Disposing a focused canvas blurs that element while the window
     // still has focus. Do not capture descendant blur events.
     window.addEventListener('blur', abort, { once: true });
-    for (const type of ['visibilitychange', 'resize', 'webglcontextlost']) {
+    for (const type of ['visibilitychange', 'webglcontextlost']) {
       window.addEventListener(type, abort, { capture: true, once: true });
     }
     if (window.displayInterrupted) {
@@ -49,6 +49,12 @@ export async function preparePage(page, url, operator, dpr) {
   const session = await page.context().newCDPSession(page);
   if (operator) {
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  }
+  // Keep a blur during initial placement, even if focus returns before
+  // the surface settles. Fullscreen itself can legitimately resize it.
+  await page.evaluate(monitorDisplay);
+  await guardDisplay(page, operator || process.env.M1_BACKGROUND === '1' ? 240000 : 1800000);
+  if (operator) {
     const { windowId } = await session.send('Browser.getWindowForTarget');
     const setBounds = (bounds) => session.send('Browser.setWindowBounds', { windowId, bounds });
     if (operator.displayPoint) {
@@ -92,7 +98,41 @@ export async function preparePage(page, url, operator, dpr) {
     { ...hardwareViewport, dpr, point: operator?.displayPoint, settleMs: operator ? 500 : 0 },
     { timeout: 15000 },
   );
-  await page.evaluate(monitorDisplay);
-  await guardDisplay(page, operator || process.env.M1_BACKGROUND === '1' ? 240000 : 1800000);
+  await page.evaluate(() => {
+    if (window.displayInterrupted) {
+      throw new Error('Display interrupted during placement.');
+    }
+    window.addEventListener(
+      'resize',
+      () => window.__stopMeasurement('Display interrupted: resize'),
+      { once: true },
+    );
+  });
   return session;
+}
+
+// Chromium acknowledges Tracing.end before the trace is ready. A renderer
+// failure or a closed browser can prevent the final event from ever arriving.
+export async function finishTrace(session, timeout = 30000) {
+  const complete = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const close = () =>
+    interrupted.reject(new Error('Browser disconnected while finishing the trace'));
+  const timer = setTimeout(
+    () => interrupted.reject(new Error('Timed out waiting for the trace')),
+    timeout,
+  );
+  session.once('Tracing.tracingComplete', complete.resolve);
+  session.once('close', close);
+  try {
+    const [result] = await Promise.race([
+      Promise.all([complete.promise, session.send('Tracing.end')]),
+      interrupted.promise,
+    ]);
+    return result;
+  } finally {
+    clearTimeout(timer);
+    session.off('Tracing.tracingComplete', complete.resolve);
+    session.off('close', close);
+  }
 }

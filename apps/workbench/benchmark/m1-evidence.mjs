@@ -21,3 +21,20 @@ export function checkMapPresentation(p) {
     'Missing or inconsistent map presentation',
   );
 }
+
+export function checkMapReplay({ storage, revocation }) {
+  for (const name of [
+    'initial',
+    'initialCheck',
+    'replacement',
+    'replacementCheck',
+    'revokeAndDispose',
+  ]) {
+    const phase = storage?.phases?.[name];
+    assert(
+      phase?.samples?.length && phase.rendererPeakRssBytes > 0 && phase.gl,
+      'Missing map memory evidence for ' + name,
+    );
+  }
+  assert.equal(revocation?.disposed?.bytes, 0, 'Map still owns WebGL storage');
+}

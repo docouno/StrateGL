@@ -7,7 +7,7 @@ import { measurementVerdict, verifiedHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
 import { buildDigest } from './driver.ts';
 import { matrix } from './pyramid-inputs.mjs';
-import { checkMemoryReplay, checkMapPresentation } from './m1-evidence.mjs';
+import { checkMemoryReplay, checkMapPresentation, checkMapReplay } from './m1-evidence.mjs';
 
 const [, , commit, tree, failed] = argv;
 const timingsOnly = argv[5] === '--timings-only';
@@ -69,7 +69,10 @@ async function collect(name, prefix, verify) {
       assert(data.source);
       assert.equal(data.buildSha ?? data.source.modulesSha, modules, 'Library changed');
       const { operator, gpu, browserVersion: browser } = data;
-      assert(operator !== undefined && gpu && browser, 'Missing device metadata');
+      if (operator) {
+        report.requestedProfile ??= operator;
+      }
+      assert(operator !== undefined && gpu && browser, data.error ?? 'Missing device metadata');
       const { dpr } = data;
       assert([1, 2].includes(dpr));
       if (operator) {
@@ -246,8 +249,12 @@ await collect('pyramid', 'run.', (pyramid) => {
     for (const mode of modes) {
       for (const trial of scored ? [1, 2, 3, 'memory'] : [1, 'memory']) {
         const id = mode + '-' + trial;
-        const { phases, memory } = cases[name].runs.find((r) => r.id === id);
+        const run = cases[name].runs.find((r) => r.id === id);
+        const { phases, memory } = run;
         assert.equal(memory, trial === 'memory');
+        if (memory) {
+          checkMapReplay(run);
+        }
         for (const phase of [phases.initial, phases.replacement]) {
           assert.equal(phase.stats.dpr, pyramid.dpr);
           assert.deepEqual(phase.viewport, [
@@ -291,8 +298,8 @@ if (inputError) {
   report.errors.push(outcome.error);
 }
 const verdict = inputError ? 'invalid' : outcome.status;
-report.target = report.device?.operator
-  ? (report.device.operator.target ?? 'reference')
+report.target = report.requestedProfile
+  ? (report.requestedProfile.target ?? 'reference')
   : 'diagnostic';
 report.measurement = verdict;
 if (checks.opening && checks.movement && checks.pyramid) {

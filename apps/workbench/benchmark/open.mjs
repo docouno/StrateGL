@@ -7,7 +7,7 @@ import { chromium } from '@playwright/test';
 import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import { motion } from './motion.mjs';
 import { serveInput } from './opening-provider.mjs';
-import { measurementContext, measurementDpr, preparePage } from './m1-browser.mjs';
+import { finishTrace, measurementContext, measurementDpr, preparePage } from './m1-browser.mjs';
 import { verifiedHardware, stageExit } from './m1.ts';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
@@ -85,9 +85,7 @@ async function startTrace(session, memory) {
 }
 
 async function stopTrace(session, name) {
-  const complete = new Promise((resolve) => session.once('Tracing.tracingComplete', resolve));
-  await session.send('Tracing.end');
-  const { stream, dataLossOccurred } = await complete;
+  const { stream, dataLossOccurred } = await finishTrace(session);
   const blocks = [];
   try {
     let chunk;

@@ -62,7 +62,7 @@ export async function start({ warm, hash, viewMode, maxInstances, peak, recovery
   });
   longTasks.observe({ type: 'longtask' });
   for (const type of ['visibilitychange', 'resize', 'blur', 'webglcontextlost']) {
-    window.addEventListener(type, () => errors.push(type), true);
+    window.addEventListener(type, () => errors.push(type), type !== 'blur');
   }
 
   function onGraphState({ installation, ...event }) {

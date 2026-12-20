@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
-import { measurementContext, preparePage } from './m1-browser.mjs';
+import { finishTrace, measurementContext, preparePage } from './m1-browser.mjs';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
 import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
@@ -17,7 +17,7 @@ async function record(browser, memory) {
     'PipelineReporter',
     'FireAnimationFrame',
   ]);
-  trace.on('Tracing.dataCollected', ({ value }) => {
+  const collect = ({ value }) => {
     for (const event of value) {
       if (
         names.has(event.name) ||
@@ -27,7 +27,8 @@ async function record(browser, memory) {
         events.push(event);
       }
     }
-  });
+  };
+  trace.on('Tracing.dataCollected', collect);
   const categories = '-*,blink.user_timing,benchmark,devtools.timeline';
   await trace.send('Tracing.start', {
     categories: memory ? categories + ',disabled-by-default-memory-infra' : categories,
@@ -35,12 +36,14 @@ async function record(browser, memory) {
   return {
     dump: () => trace.send('Tracing.requestMemoryDump', { levelOfDetail: 'light' }),
     async stop() {
-      const done = new Promise((resolve) => trace.once('Tracing.tracingComplete', resolve));
-      await trace.send('Tracing.end');
-      const { dataLossOccurred } = await done;
-      await trace.detach();
-      assert.ok(!dataLossOccurred, 'Incomplete trace');
-      return events.sort((a, b) => a.ts - b.ts);
+      try {
+        const { dataLossOccurred } = await finishTrace(trace);
+        assert.ok(!dataLossOccurred, 'Incomplete trace');
+        return events.sort((a, b) => a.ts - b.ts);
+      } finally {
+        trace.off('Tracing.dataCollected', collect);
+        await trace.detach().catch(() => {});
+      }
     },
   };
 }
@@ -123,7 +126,15 @@ async function measureMemory(page, client, trace, provider, phase, action) {
 }
 
 async function checkScreenshot(page, png, proof, part) {
-  const blocks = blockSamples(part, proof.corners, proof.pitch >= 6);
+  const blocks = blockSamples(
+    part,
+    proof.corners,
+    proof.pitch >= 6,
+    proof.stats.dpr === 1 && proof.stats.viewMode === 'plan',
+  );
+  proof.unsampledBlocks = blocks.map(
+    (region) => region.filter((point) => point.noPixelCenter).length,
+  );
   // Decode the saved compositor capture after timing. This never touches
   // the map's WebGL buffer or requests more data from the supplier.
   const pixels = await page.evaluate(
@@ -144,7 +155,10 @@ async function checkScreenshot(page, png, proof, part) {
           const offset = 4 * (v * width + u);
           return [...rgba.subarray(offset, offset + 3)];
         }
-        return { peak: rgb(point), blocks: blocks.map((points) => points.map(rgb)) };
+        return {
+          peak: rgb(point),
+          blocks: blocks.map((points) => points.filter((p) => !p.noPixelCenter).map(rgb)),
+        };
       } finally {
         image.close();
         decoder.close();
@@ -153,7 +167,12 @@ async function checkScreenshot(page, png, proof, part) {
     { capture: png.toString('base64'), point: proof.point, blocks, dpr: proof.stats.dpr },
   );
   proof.point.rgb = pixels.peak;
-  proof.blockCoverage = checkCapture(proof.stats.viewMode, pixels.peak, pixels.blocks);
+  proof.blockCoverage = checkCapture(
+    proof.stats.viewMode,
+    pixels.peak,
+    pixels.blocks,
+    proof.stats.dpr,
+  );
 }
 
 async function examine(page, client, proof, data, capture, maxInstances, dpr) {
@@ -314,8 +333,9 @@ export async function trial(browser, provider, host, operator, dpr, mode, memory
     );
     assert.ok(result.revocation.cleared && !result.revocation.interrupted);
     assert.deepEqual(result.revocation.requests, [host.initial.root, host.replacement.root]);
-    const events = await trace.stop();
+    const currentTrace = trace;
     trace = null;
+    const events = await currentTrace.stop();
     await writeFile(path + '.json.gz', gzipSync(JSON.stringify({ traceEvents: events })));
     result.requests = await provider.getRequests();
     // Offline reference only. Reopen a private copy of the root after the browser
