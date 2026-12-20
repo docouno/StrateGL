@@ -24,6 +24,7 @@ export function observeNavigation() {
   let readOrder = 0;
   const attempts = new WeakMap();
   let readStats;
+  let rendererReady = false;
   let submitted;
   let lastFrame;
   const cache = (stats) => {
@@ -239,6 +240,7 @@ export function observeNavigation() {
     () => {
       handles = new WeakMap();
       liveBuffers = 0;
+      rendererReady = false;
       bound.clear();
       vao = null;
       views = [];
@@ -247,8 +249,8 @@ export function observeNavigation() {
     true,
   );
 
-  // The initial storage clear happens inside mount, before any view.
-  // After mount, count every non-scissored clear, even for an empty side.
+  // Target storage can be cleared before or after mount. Only a ready
+  // renderer draws views. Count empty sides of transitions as well.
   const view = () => ({ instances: 0, buffers: [], draws: [] });
   tap('enable', ([cap]) => {
     if (cap === gl.SCISSOR_TEST) {
@@ -262,7 +264,10 @@ export function observeNavigation() {
   });
   tap('clear', () => {
     if (readStats && !scissor) {
-      views.push(view());
+      rendererReady ||= readStats().state === 'ready';
+      if (rendererReady) {
+        views.push(view());
+      }
     }
   });
   tap('blendColor', ([, , , alpha]) => {
@@ -288,6 +293,7 @@ export function observeNavigation() {
 
   window.__measureNavigation = (event) => {
     if (event.type === 'mount') {
+      rendererReady = false;
       readStats = () => event.engine.getStats();
     } else if (event.type === 'part' && !event.signal.aborted) {
       const id = attempts.get(event.signal);

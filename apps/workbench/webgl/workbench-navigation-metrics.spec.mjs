@@ -7,6 +7,7 @@ import {
   residentPages,
 } from '../benchmark/navigation-metrics-coverage.mjs';
 import { observeNavigation } from '../benchmark/navigation-metrics-page.mjs';
+import { delivery, limits } from './pyramid-fixture.js';
 import { mountRenderer } from './renderer-fixture.js';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
@@ -37,29 +38,48 @@ test('separates summary blocks from object pages even for one instance', async (
   expect(kinds).toEqual([false, true, false, true]);
 });
 
-test('counts the first scene view without the storage initialization clear', async ({ page }) => {
-  await runtimePage(page);
-  await page.evaluate(trackStorage);
-  await page.evaluate(observeNavigation);
-  await page.evaluate(() => {
-    const lab = window.runtimeLab;
-    window.journey = { pose: () => null };
-    const engine = lab.mount({
-      scene: lab.layout.packScene(lab.scene()),
-      onFrame() {
-        window.__measureNavigation({ type: 'frame', stats: engine.getStats() });
+for (const kind of ['snapshot', 'map']) {
+  test('counts only the first scene view after initializing a ' + kind, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate(trackStorage);
+    await page.evaluate(observeNavigation);
+    await page.evaluate(
+      ({ map, limits }) => {
+        const lab = window.runtimeLab;
+        window.journey = { pose: () => null };
+        const engine = lab.mount({
+          scene: map
+            ? {
+                source: {
+                  root: map.root,
+                  loadPart: async () => Uint8Array.from(map.bytes).buffer,
+                  locate: async () => null,
+                  loadEntityEdges: async () => {
+                    throw new Error('Unexpected edge request');
+                  },
+                },
+                cache: map.cache,
+                limits,
+              }
+            : lab.layout.packScene(lab.scene()),
+          ...(map && { lod: { maxInstances: 32000 } }),
+          onFrame() {
+            window.__measureNavigation({ type: 'frame', stats: engine.getStats() });
+          },
+        });
+        window.__measureNavigation({ type: 'mount', engine });
       },
-    });
-    window.__measureNavigation({ type: 'mount', engine });
+      { map: kind === 'map' ? delivery() : null, limits },
+    );
+    await rendered(page);
+    const first = await page.evaluate(
+      () => JSON.parse(window.__takeNavigationMeasurements()).frames[0],
+    );
+    expect(first.submitted).toBeGreaterThan(0);
+    expect(first.views).toHaveLength(1);
+    expect(first.views[0].instances).toBe(first.submitted);
   });
-  await rendered(page);
-  const first = await page.evaluate(
-    () => JSON.parse(window.__takeNavigationMeasurements()).frames[0],
-  );
-  expect(first.submitted).toBeGreaterThan(0);
-  expect(first.views).toHaveLength(1);
-  expect(first.views[0].instances).toBe(first.submitted);
-});
+}
 
 test('requires a completed client read for every expansion in this installation', () => {
   const packets = packetAvailability([
