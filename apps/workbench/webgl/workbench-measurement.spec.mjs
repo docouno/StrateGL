@@ -85,6 +85,10 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     async goto() {},
     context: () => ({ newCDPSession: async () => session }),
     async waitForFunction(_, options) {
+      if (options === true) {
+        expect(calls).toHaveLength(1);
+        return;
+      }
       expect(options.point).toEqual([-800, 400]);
     },
     async evaluate() {},
@@ -93,7 +97,7 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
   expect(calls[0]).toEqual(['Emulation.setFocusEmulationEnabled', { enabled: false }]);
   expect(calls.slice(2).map(([, p]) => p.bounds)).toEqual([
     { windowState: 'normal' },
-    { left: -1120, top: 160, width: 640, height: 480 },
+    { left: -1440, top: 40, width: 1280, height: 720 },
     { windowState: 'fullscreen' },
   ]);
 });

@@ -18,8 +18,13 @@ export function engineModules(read: (path: string) => string): Set<string> {
 
 // Install before the timed import. A visible window on a second monitor
 // can lose and regain focus without ever becoming hidden.
-export function monitorDisplay() {
+export function monitorDisplay(waitForActivation = false) {
   let interrupted = document.hidden || !document.hasFocus();
+  // An empty window may be mapped before its first native focus. Start
+  // watching in the same task that observes activation, before any inputs.
+  if (waitForActivation && interrupted) {
+    return false;
+  }
   function interrupt() {
     interrupted = true;
   }
@@ -34,6 +39,7 @@ export function monitorDisplay() {
       return interrupted || document.hidden || !document.hasFocus();
     },
   });
+  return true;
 }
 
 export function buildDigest(files: ReadonlyMap<string, string>): string {

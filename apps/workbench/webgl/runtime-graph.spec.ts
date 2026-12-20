@@ -2147,7 +2147,7 @@ async function openingProbes(page: Page, move: boolean) {
   await page.route(url, (route) =>
     route.fulfill({ path: 'benchmark/open-page.mjs', contentType: 'text/javascript' }),
   );
-  await page.evaluate(monitorDisplay);
+  await page.evaluate(monitorDisplay, false);
   return page.evaluate(async (move) => {
     const { api } = window.runtimeLab;
     const host = document.createElement('main');

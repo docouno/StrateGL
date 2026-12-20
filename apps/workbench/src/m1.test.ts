@@ -77,6 +77,27 @@ it('rejects a visible page that starts without focus even if focus returns befor
   }
 });
 
+it('waits for the empty window only until its first real activation', () => {
+  const target = new EventTarget();
+  let focused = false;
+  const page = Object.assign(new EventTarget(), { hidden: true, hasFocus: () => focused });
+  vi.stubGlobal('window', target);
+  vi.stubGlobal('document', page);
+  try {
+    expect(monitorDisplay(true)).toBe(false);
+    page.hidden = false;
+    expect(monitorDisplay(true)).toBe(false);
+    expect(target).not.toHaveProperty('displayInterrupted');
+    focused = true;
+    expect(monitorDisplay(true)).toBe(true);
+    expect(target).toHaveProperty('displayInterrupted', false);
+    target.dispatchEvent(new Event('blur'));
+    expect(target).toHaveProperty('displayInterrupted', true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('retains a monitor move even without a focus or size change', () => {
   const target = Object.assign(new EventTarget(), {
     screenX: -1920,

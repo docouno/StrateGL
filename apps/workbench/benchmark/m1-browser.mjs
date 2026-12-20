@@ -49,10 +49,13 @@ export async function preparePage(page, url, operator, dpr) {
   const session = await page.context().newCDPSession(page);
   if (operator) {
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    // Wait only on the empty shell. Never take focus back from another app.
+    await page.waitForFunction(monitorDisplay, true, { polling: 25, timeout: 5000 });
+  } else {
+    await page.evaluate(monitorDisplay);
   }
   // Keep a blur during initial placement, even if focus returns before
   // the surface settles. Fullscreen itself can legitimately resize it.
-  await page.evaluate(monitorDisplay);
   await guardDisplay(page, operator || process.env.M1_BACKGROUND === '1' ? 240000 : 1800000);
   if (operator) {
     const { windowId } = await session.send('Browser.getWindowForTarget');
@@ -61,8 +64,9 @@ export async function preparePage(page, url, operator, dpr) {
       // Position in normal state first. Fullscreen and coordinates cannot be
       // requested together. Verify the actual output even if the WM ignores us.
       const [x, y] = operator.displayPoint;
+      const { width, height } = hardwareViewport;
       await setBounds({ windowState: 'normal' });
-      await setBounds({ left: x - 320, top: y - 240, width: 640, height: 480 });
+      await setBounds({ left: x - width / 2, top: y - height / 2, width, height });
     }
     await setBounds({ windowState: 'fullscreen' }).catch(() => {});
   }
