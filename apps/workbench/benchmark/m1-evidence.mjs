@@ -15,6 +15,16 @@ export function checkMemoryReplay(memory) {
 export function checkMapPresentation(p) {
   assert(
     p &&
+      Number.isSafeInteger(p.sequence?.source_id) &&
+      Number.isSafeInteger(p.sequence?.sequence_number) &&
+      Number.isSafeInteger(p.rendererPid) &&
+      typeof p.animationId === 'string' &&
+      p.animationId.length > 0 &&
+      Number.isFinite(p.startUs) &&
+      Number.isFinite(p.submittedUs) &&
+      Number.isFinite(p.presentedUs) &&
+      p.startUs < p.submittedUs &&
+      p.submittedUs < p.presentedUs &&
       Number.isFinite(p.elapsedMs) &&
       p.elapsedMs > 0 &&
       (p.presentedUs - p.startUs) / 1000 === p.elapsedMs,

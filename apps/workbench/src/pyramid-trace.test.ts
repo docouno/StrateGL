@@ -58,6 +58,24 @@ it('declines unlinked and incomplete compositor frames', () => {
   }
 });
 
+it('does not link a different compositor frame through missing identifiers', () => {
+  for (const [source, number] of [
+    [undefined, 14],
+    [3, undefined],
+    [undefined, undefined],
+    [3, 14.5],
+    [Number.MAX_SAFE_INTEGER + 1, 14],
+  ] as const) {
+    const begin_frame_id = {
+      ...(source !== undefined && { source_id: source }),
+      ...(number !== undefined && { sequence_number: number }),
+    };
+    const incomplete = { ...shown, args: { ...shown.args, begin_frame_id } };
+    const other = compositor({ frame_source: source, frame_sequence: number });
+    expect(presentation([...drawn, incomplete, other], 'initial', 5)).toBeNull();
+  }
+});
+
 it('separates renderer high-water readings by phase and rejects missing dumps', () => {
   const mark = (name: string, ts: number) => ({ name, ts, pid: 3 });
   const dump = (pid: number, ts: number, bytes: number) => ({

@@ -8,10 +8,10 @@ interface Event {
   id2?: { local?: string };
   args?: {
     id?: string;
-    begin_frame_id?: { sequence_number: number; source_id: number };
+    begin_frame_id?: { sequence_number?: number; source_id?: number };
     frame_reporter?: {
-      frame_source: number;
-      frame_sequence: number;
+      frame_source?: number;
+      frame_sequence?: number;
       state: string;
       has_missing_content: boolean;
       checkerboarded_needs_raster: boolean;
@@ -30,7 +30,17 @@ function unique(events: readonly Event[], test: (item: Event) => boolean) {
 export function presentation(events: Event[], phase: string, frameId: number) {
   const start = unique(events, (item) => item.name === phase + ':start');
   const draw = unique(events, (item) => item.name === phase + ':draw:' + frameId);
-  if (!start || !draw || start.ts >= draw.ts || draw.pid !== start.pid || draw.tid !== start.tid) {
+  if (
+    !start ||
+    !draw ||
+    !Number.isFinite(start.ts) ||
+    !Number.isFinite(draw.ts) ||
+    start.ts >= draw.ts ||
+    !Number.isSafeInteger(draw.pid) ||
+    !Number.isSafeInteger(draw.tid) ||
+    draw.pid !== start.pid ||
+    draw.tid !== start.tid
+  ) {
     return null;
   }
   const main = events.filter((event) => event.pid === draw.pid && event.tid === draw.tid);
@@ -54,7 +64,7 @@ export function presentation(events: Event[], phase: string, frameId: number) {
     return !!end && end.ts >= draw.ts;
   });
   const id = frame?.args?.id;
-  if (!frame || !id) {
+  if (!frame || typeof id !== 'string' || !id) {
     return null;
   }
   const shown = unique(
@@ -66,7 +76,14 @@ export function presentation(events: Event[], phase: string, frameId: number) {
       item.ts > draw.ts,
   );
   const sequence = shown?.args?.begin_frame_id;
-  if (!shown || !sequence) {
+  // Two missing identifiers must never link unrelated frames.
+  if (
+    !shown ||
+    !Number.isFinite(shown.ts) ||
+    !sequence ||
+    !Number.isSafeInteger(sequence.source_id) ||
+    !Number.isSafeInteger(sequence.sequence_number)
+  ) {
     return null;
   }
   // A forked or dropped report may coexist with a successful one. Use the

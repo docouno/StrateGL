@@ -266,8 +266,29 @@ test('requires the memory replay and both map presentations when rechecking evid
   expect(() => checkMemoryReplay(null)).toThrow('memory replay');
   expect(() => checkMemoryReplay({ ...memory, peakRss: [] })).toThrow('high-water');
   expect(() => checkMemoryReplay({ ...memory, dumpComplete: false })).toThrow('memory replay');
-  const presentation = { elapsedMs: 3, startUs: 1000, presentedUs: 4000 };
+  const presentation = {
+    elapsedMs: 3,
+    startUs: 1000,
+    submittedUs: 2000,
+    presentedUs: 4000,
+    rendererPid: 3,
+    animationId: 'frame',
+    sequence: { source_id: 4294967297, sequence_number: 14 },
+  };
   checkMapPresentation(presentation);
+  for (const sequence of [
+    undefined,
+    {},
+    { source_id: 3 },
+    { sequence_number: 14 },
+    { source_id: 3, sequence_number: 0.5 },
+    { source_id: Number.MAX_SAFE_INTEGER + 1, sequence_number: 14 },
+  ]) {
+    expect(() => checkMapPresentation({ ...presentation, sequence })).toThrow('presentation');
+  }
+  expect(() => checkMapPresentation({ ...presentation, submittedUs: 5000 })).toThrow(
+    'presentation',
+  );
   expect(() => checkMapPresentation(undefined)).toThrow('presentation');
   expect(() => checkMapPresentation({ ...presentation, elapsedMs: 1 })).toThrow('presentation');
 });
