@@ -77,6 +77,9 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     },
   };
   const page = {
+    async bringToFront() {
+      throw new Error('Already focused');
+    },
     once(event, callback) {
       expect(event).toBe('close');
       callback();
@@ -85,13 +88,11 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     async goto() {},
     context: () => ({ newCDPSession: async () => session }),
     async waitForFunction(_, options) {
-      if (options === true) {
-        expect(calls).toHaveLength(1);
-        return;
-      }
       expect(options.point).toEqual([-800, 400]);
     },
-    async evaluate() {},
+    async evaluate(_, activation) {
+      return activation === true;
+    },
   };
   await preparePage(page, 'http://127.0.0.1/', { displayPoint: [-800, 400] }, 1);
   expect(calls[0]).toEqual(['Emulation.setFocusEmulationEnabled', { enabled: false }]);
@@ -100,6 +101,38 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     { left: -1440, top: 40, width: 1280, height: 720 },
     { windowState: 'fullscreen' },
   ]);
+});
+
+test('selects an inactive empty tab once and stops if activation fails', async () => {
+  const calls = [];
+  const page = {
+    async goto() {},
+    context: () => ({
+      newCDPSession: async () => ({
+        async send(method, params) {
+          expect(method).toBe('Emulation.setFocusEmulationEnabled');
+          expect(params.enabled).toBe(false);
+          calls.push('native');
+        },
+      }),
+    }),
+    async evaluate(_, wait) {
+      expect(wait).toBe(true);
+      calls.push('check');
+      return false;
+    },
+    async bringToFront() {
+      calls.push('select');
+    },
+    async waitForFunction(_, wait, options) {
+      expect(wait).toBe(true);
+      expect(options.timeout).toBe(5000);
+      calls.push('wait');
+      throw new Error('No activation');
+    },
+  };
+  await expect(preparePage(page, 'about:blank', {}, 1)).rejects.toThrow('No activation');
+  expect(calls).toEqual(['native', 'check', 'select', 'wait']);
 });
 
 test('a blur while waiting for stable dimensions cancels placement', async ({ page }) => {

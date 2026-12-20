@@ -49,8 +49,12 @@ export async function preparePage(page, url, operator, dpr) {
   const session = await page.context().newCDPSession(page);
   if (operator) {
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    // Wait only on the empty shell. Never take focus back from another app.
-    await page.waitForFunction(monitorDisplay, true, { polling: 25, timeout: 5000 });
+    // The window manager can activate Chrome while its new tab stays
+    // inactive. Select the empty tab once, never after monitoring starts.
+    if (!(await page.evaluate(monitorDisplay, true))) {
+      await page.bringToFront();
+      await page.waitForFunction(monitorDisplay, true, { polling: 25, timeout: 5000 });
+    }
   } else {
     await page.evaluate(monitorDisplay);
   }
