@@ -15,6 +15,54 @@ import {
 } from '../benchmark/m1-evidence.mjs';
 import { readProfile } from '../benchmark/operator.mjs';
 import { serveInput } from '../benchmark/opening-provider.mjs';
+import { dumpMapMemory } from '../benchmark/pyramid-browser.mjs';
+import { memoryWindow } from '../benchmark/pyramid-trace.ts';
+
+test('only retries an explicitly declined dump in the same map phase', async ({ page }) => {
+  const dump = (...answers) => ({
+    async dump() {
+      const success = answers.shift();
+      if (success instanceof Error) {
+        throw success;
+      }
+      return { success };
+    },
+  });
+  expect(await dumpMapMemory(dump(true), page, 'initial')).toBe(1);
+  expect(await dumpMapMemory(dump(false, true), page, 'replacement')).toBe(2);
+  const marks = await page.evaluate(() => performance.getEntriesByType('mark').map((e) => e.name));
+  expect(marks).toContain('memory:replacement:retry');
+  expect(marks).not.toContain('memory:initial:retry');
+  await expect(dumpMapMemory(dump(false, false, true), page, 'check')).rejects.toThrow(
+    'declined twice',
+  );
+  await expect(dumpMapMemory(dump(undefined, true), page, 'check')).rejects.toThrow(
+    'Missing memory',
+  );
+  await expect(dumpMapMemory(dump(new Error('Disconnected'), true), page, 'check')).rejects.toThrow(
+    'Disconnected',
+  );
+});
+
+test('keeps the larger peak but requires a renderer dump after the retry', () => {
+  const at = (ts, name) => ({ ts, name, pid: 4 });
+  const peak = (ts, bytes) => ({
+    ...at(ts, 'dump'),
+    args: { dumps: { process_totals: { peak_resident_set_size: bytes } } },
+  });
+  const events = [
+    at(1, 'initial:start'),
+    at(2, 'memory:check:start'),
+    peak(3, 'ff'),
+    at(4, 'memory:check:retry'),
+    at(6, 'memory:check:end'),
+  ];
+  expect(() => memoryWindow(events, 'check', 2)).toThrow('renderer');
+  expect(() => memoryWindow([...events, { ...peak(5, 'bb'), pid: 3 }], 'check', 2)).toThrow(
+    'renderer',
+  );
+  expect(memoryWindow([...events, peak(5, 'aa')], 'check', 2).rendererPeakRssBytes).toBe(255);
+});
 
 test('serves exactly one graph over loopback and closes the listener after the trial', async () => {
   const body = Buffer.alloc(1024 * 1024 + 1, 237);
@@ -241,4 +289,43 @@ test('finishes traces even when events arrive early and abandons a disconnected 
     }
     expect(session.eventNames()).toEqual([]);
   }
+});
+
+test('bounds the map startup even if the engine import never resolves', async ({ page }) => {
+  const faults = [];
+  page.on('pageerror', (error) => faults.push(error.message));
+  await page.route('https://map.test/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/client.mjs') {
+      await route.fulfill({ path: 'benchmark/pyramid-client.mjs', contentType: 'text/javascript' });
+    } else if (url.pathname === '/starter.mjs') {
+      await route.fulfill({
+        contentType: 'text/javascript',
+        body: `export function mountAsync(element,options,signal){
+          window.pendingSignal=signal;
+          return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+        }`,
+      });
+    } else {
+      await route.fulfill({
+        contentType: 'text/html',
+        body: '<script type="importmap">{"imports":{"strategl/start":"/starter.mjs"}}</script><main></main>',
+      });
+    }
+  });
+  await page.goto('https://map.test/');
+  await page.clock.install();
+  await page.evaluate(async () => {
+    const { start } = await import('./client.mjs');
+    const data = new Response('{}', { headers: { 'content-length': '2' } });
+    window.finished = start({ limits: { maxBytes: 64 } }, data).then(
+      () => null,
+      (e) => e.message,
+    );
+  });
+  await page.waitForFunction(() => !!window.pendingSignal);
+  await page.evaluate(() => document.dispatchEvent(new PointerEvent('pointerdown')));
+  await page.clock.fastForward(31000);
+  expect(await page.evaluate(() => window.finished)).toBe('No selectable frame');
+  expect(faults).toEqual([]);
 });

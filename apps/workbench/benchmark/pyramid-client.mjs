@@ -28,6 +28,9 @@ export function start({ limits, maxInstances, mode, cache }, initialRef) {
   document.addEventListener(
     'pointerdown',
     (event) => {
+      if (!engine) {
+        return;
+      }
       pressed = engine.getStats().frameId;
       pressedAt = { x: event.clientX, y: event.clientY };
     },
@@ -101,10 +104,22 @@ export function start({ limits, maxInstances, mode, cache }, initialRef) {
     };
     const scene = { source, limits, cache: openingCache };
     const ready = (next = Promise.withResolvers());
-    const timeout = setTimeout(() => ready.reject(new Error('No selectable frame')), 30000);
+    const opening = new AbortController();
+    const timeout = setTimeout(() => {
+      const error = new Error('No selectable frame');
+      if (engine) {
+        ready.reject(error);
+      } else {
+        opening.abort(error);
+      }
+    }, 30000);
     try {
       if (!engine) {
-        engine = await mountAsync(document.querySelector('main'), { scene, ...options });
+        engine = await mountAsync(
+          document.querySelector('main'),
+          { scene, ...options },
+          opening.signal,
+        );
         mark('mounted');
       } else {
         engine.setScene(scene, { lod });

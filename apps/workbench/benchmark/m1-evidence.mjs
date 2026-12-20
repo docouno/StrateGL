@@ -32,7 +32,10 @@ export function checkMapReplay({ storage, revocation }) {
   ]) {
     const phase = storage?.phases?.[name];
     assert(
-      phase?.samples?.length && phase.rendererPeakRssBytes > 0 && phase.gl,
+      phase?.samples?.length &&
+        (phase.dumpAttempts === 1 || phase.dumpAttempts === 2) &&
+        phase.rendererPeakRssBytes > 0 &&
+        phase.gl,
       'Missing map memory evidence for ' + name,
     );
   }

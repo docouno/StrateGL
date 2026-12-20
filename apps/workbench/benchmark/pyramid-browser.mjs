@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
+import { setTimeout as delay } from 'node:timers/promises';
 import { finishTrace, measurementContext, preparePage } from './m1-browser.mjs';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
@@ -46,6 +47,22 @@ async function record(browser, memory) {
       }
     },
   };
+}
+
+// Chromium can decline an individual dump. Keep the same trace and page,
+// repeat only the snapshot request and retain the original high-water mark.
+export async function dumpMapMemory(trace, page, phase) {
+  const first = await trace.dump();
+  if (first.success === true) {
+    return 1;
+  }
+  assert.equal(first.success, false, 'Missing memory dump status for ' + phase);
+  await delay(50);
+  await page.evaluate((name) => {
+    performance.mark('memory:' + name + ':retry');
+  }, phase);
+  assert.equal((await trace.dump()).success, true, 'Memory dump declined twice for ' + phase);
+  return 2;
 }
 
 // Keep the interval and the phase boundaries on the same Node clock. A slow
@@ -99,7 +116,7 @@ async function measureMemory(page, client, trace, provider, phase, action) {
   }
   await sample();
   const endMs = performance.now();
-  assert.ok((await trace.dump()).success);
+  const dumpAttempts = await dumpMapMemory(trace, page, phase);
   const gl = await page.evaluate((name) => {
     performance.mark('memory:' + name + ':end');
     return window.glStorage();
@@ -119,6 +136,7 @@ async function measureMemory(page, client, trace, provider, phase, action) {
       samples,
       gl,
       providerHighWaterRssKiB,
+      dumpAttempts,
       clientSampledPeakBytes: peak('clientBytes'),
       providerSampledPeakBytes: peak('providerBytes'),
     },
@@ -381,7 +399,7 @@ export async function trial(browser, provider, host, operator, dpr, mode, memory
     assert.deepEqual(result.requests, expected);
     if (memory) {
       for (const [phase, storage] of Object.entries(result.storage.phases)) {
-        Object.assign(storage, memoryWindow(events, phase));
+        Object.assign(storage, memoryWindow(events, phase, storage.dumpAttempts));
       }
       assert.equal(result.revocation.disposed.bytes, 0);
     }

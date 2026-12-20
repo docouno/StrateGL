@@ -107,7 +107,7 @@ interface MemoryEvent {
 
 // Chromium may reset its RSS high-water counter after each dump. Keep
 // readings for the measured renderer inside each explicitly marked phase.
-export function memoryWindow(events: MemoryEvent[], phase: string) {
+export function memoryWindow(events: MemoryEvent[], phase: string, dumpAttempts = 1) {
   const pid = events.find((e) => e.name === 'initial:start')?.pid;
   const mark = (suffix: string) =>
     events.find((e) => e.pid === pid && e.name === 'memory:' + phase + ':' + suffix)?.ts;
@@ -116,14 +116,21 @@ export function memoryWindow(events: MemoryEvent[], phase: string) {
   if (startUs === undefined || endUs === undefined || endUs <= startUs) {
     throw new Error('Missing memory boundaries for ' + phase);
   }
+  const lastRequest = dumpAttempts === 2 ? mark('retry') : startUs;
+  if (lastRequest === undefined || lastRequest < startUs || lastRequest >= endUs) {
+    throw new Error('Missing memory request boundary for ' + phase);
+  }
+  let confirmed = false;
   let rendererPeakRssBytes = 0;
   for (const event of events) {
     const peak = event.args?.dumps?.process_totals?.peak_resident_set_size;
     if (peak && event.pid === pid && event.ts >= startUs && event.ts <= endUs) {
-      rendererPeakRssBytes = Math.max(rendererPeakRssBytes, parseInt(peak, 16));
+      const bytes = parseInt(peak, 16);
+      rendererPeakRssBytes = Math.max(rendererPeakRssBytes, bytes);
+      confirmed ||= event.ts >= lastRequest && bytes > 0;
     }
   }
-  if (!(rendererPeakRssBytes > 0)) {
+  if (!confirmed || !(rendererPeakRssBytes > 0)) {
     throw new Error('Missing renderer memory dump for ' + phase);
   }
   return { startUs, endUs, rendererPeakRssBytes };
