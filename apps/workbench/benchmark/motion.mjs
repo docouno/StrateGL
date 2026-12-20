@@ -15,10 +15,17 @@ async function drive({ names, steps, small, hash, maxInstances }) {
   };
   const lod = { maxInstances };
   const faults = [];
-  for (const type of ['visibilitychange', 'resize', 'blur', 'webglcontextlost']) {
-    window.addEventListener(type, () => faults.push(type), true);
-  }
   let record;
+  for (const type of ['visibilitychange', 'resize', 'blur', 'webglcontextlost']) {
+    window.addEventListener(
+      type,
+      () => {
+        record = undefined;
+        faults.push(type);
+      },
+      true,
+    );
+  }
   let ready = false;
   const engine = window.api.mount(host, {
     graph: { input: window.input, version },

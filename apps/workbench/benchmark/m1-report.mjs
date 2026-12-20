@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import process, { argv } from 'node:process';
 import { checkCoverage, reportTests } from '../webgl/coverage.ts';
 import { distribution, stepCount, trajectoryNames } from '../src/benchmark-report.ts';
-import { verifiedHardware, scoreSeries } from './m1.ts';
+import { measurementVerdict, verifiedHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
 import { buildDigest } from './driver.ts';
 import { matrix } from './pyramid-inputs.mjs';
@@ -270,9 +270,17 @@ await collect('pyramid', 'run.', (pyramid) => {
   }
   checks.pyramid = { status, gates, reasons };
 });
-const verdict = ['invalid', 'fail', 'unverified', 'pass'].find((status) =>
-  timings.some((name) => report.stages[name] === status),
+const outcome = measurementVerdict(
+  timings.map((name) => report.stages[name]),
+  failed !== '0',
 );
+const inputError = (await readdir(root)).includes('input-error.txt');
+if (inputError) {
+  report.errors.push((await text('input-error.txt')).trim());
+} else if (outcome.error) {
+  report.errors.push(outcome.error);
+}
+const verdict = inputError ? 'invalid' : outcome.status;
 report.target = report.device?.operator
   ? (report.device.operator.target ?? 'reference')
   : 'diagnostic';
@@ -301,14 +309,13 @@ if (checks.opening && checks.movement && checks.pyramid) {
 }
 // Results from other machines and synthetic displays cannot qualify the reference run.
 report.hardware = report.target === 'reference' ? verdict : 'unverified';
-report.status =
-  report.errors.length || (failed !== '0' && verdict === 'pass')
-    ? 'invalid'
-    : timingsOnly
-      ? verdict
-      : report.hardware === 'pass'
-        ? 'awaiting visual review'
-        : report.hardware;
+report.status = report.errors.length
+  ? 'invalid'
+  : timingsOnly
+    ? verdict
+    : report.hardware === 'pass'
+      ? 'awaiting visual review'
+      : report.hardware;
 await writeFile(root + 'report.json', JSON.stringify(report, null, 2) + '\n');
 console.log(report.target, report.status, ...report.errors);
 if (['fail', 'invalid', 'incomplete'].includes(report.status)) {

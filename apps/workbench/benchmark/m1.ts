@@ -107,6 +107,18 @@ interface Sample {
   visible: boolean;
 }
 
+export function measurementVerdict(stages: readonly string[], commandFailed: boolean) {
+  const status = ['invalid', 'fail', 'unverified', 'pass'].find((value) => stages.includes(value));
+  if (commandFailed && status === 'pass') {
+    return {
+      status: 'invalid',
+      error:
+        'The measurement command or its integrity checks failed despite passing stage reports.',
+    };
+  }
+  return { status: status ?? 'invalid' };
+}
+
 export function scoreSeries(
   { name, samples, mode }: { name: string; samples: Sample[]; mode: ViewMode },
   expected: string,

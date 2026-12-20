@@ -114,9 +114,11 @@ if [[ $M1_BACKGROUND == 1 ]]; then
   export BENCHMARK_CDP="http://127.0.0.1:$port"
 fi
 failed=0
+interrupted=0
 measure() {
   local stage=$1 prefix=$2 dir
   shift 2
+  if ((interrupted)); then return 0; fi
   clean
   assets | cmp - "$out/assets.sha256"
   mkdir "$out/$stage"
@@ -128,7 +130,7 @@ measure() {
     "$PLAYWRIGHT_IMAGE" node "$@" 2>&1 | tee "$out/benchmark-$stage.log"; then
     failed=1
     # Never reopen another window after a cancelled or interrupted series.
-    if ! grep -Eq '^  "status": "fail",?$' "$dir/report.json"; then return 1; fi
+    if ! grep -Eq '^  "status": "fail",?$' "$dir/report.json"; then interrupted=1; fi
   fi
 }
 measure opening benchmark benchmark/open.mjs /data/inputs /results benchmark-opening
@@ -136,7 +138,10 @@ measure motion benchmark benchmark/open.mjs /data/inputs /results benchmark-moti
 measure pyramid run benchmark/pyramid.mjs /results
 clean
 assets | cmp - "$out/assets.sha256"
-inventory "$prepared" | cmp - "$out/inputs.sha256"
+if ! inventory "$prepared" | cmp - "$out/inputs.sha256"; then
+  echo 'Prepared inputs changed during measurement.' | tee "$out/input-error.txt" >&2
+  failed=1
+fi
 if [[ -z ${2:-} ]]; then
   container --network "${M1_PREPARE_NETWORK:-none}" -v "$PWD/$out:/results" "$PLAYWRIGHT_IMAGE" \
     node benchmark/m1-report.mjs "$commit" "$tree" "$failed" --timings-only

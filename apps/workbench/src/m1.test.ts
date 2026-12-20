@@ -1,9 +1,24 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import type { EngineStats } from 'strategl';
-import { acceleration, referenceHardware, verifiedHardware, scoreSeries } from '../benchmark/m1.js';
+import {
+  acceleration,
+  measurementVerdict,
+  referenceHardware,
+  verifiedHardware,
+  scoreSeries,
+} from '../benchmark/m1.js';
 import { engineModules, monitorDisplay } from '../benchmark/driver.js';
 import { distribution, stepCount } from './benchmark-report.js';
+
+it('rejects a failed integrity check even when every timing stage passed', () => {
+  const passed = ['pass', 'pass', 'pass'];
+  expect(measurementVerdict(passed, false).status).toBe('pass');
+  expect(measurementVerdict(passed, true).status).toBe('invalid');
+  expect(measurementVerdict(passed, true).error).toContain('integrity');
+  expect(measurementVerdict(['pass', 'fail', 'pass'], true).status).toBe('fail');
+  expect(measurementVerdict(['pass', 'unverified', 'pass'], true).status).toBe('unverified');
+});
 
 const gpu = 'NVIDIA GeForce RTX 3070';
 const renderer = 'ANGLE (NVIDIA, ' + gpu + ' (0x2484) Direct3D11, D3D11)';

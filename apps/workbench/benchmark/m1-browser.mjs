@@ -20,6 +20,26 @@ export function measurementContext(browser, operator, dpr) {
   });
 }
 
+// A hidden page can stop receiving animation frames. Closing that one
+// target rejects pending evaluations even when its own timers are frozen.
+export async function guardDisplay(page, timeout = 240000) {
+  const stop = (reason) => {
+    void page.close({ reason }).catch(() => {});
+  };
+  const timer = setTimeout(() => stop('Measurement deadline exceeded'), timeout);
+  page.once('close', () => clearTimeout(timer));
+  await page.exposeFunction('__stopMeasurement', stop);
+  await page.evaluate(() => {
+    const abort = ({ type }) => window.__stopMeasurement('Display interrupted: ' + type);
+    for (const type of ['visibilitychange', 'blur', 'resize', 'webglcontextlost']) {
+      window.addEventListener(type, abort, { capture: true, once: true });
+    }
+    if (window.displayInterrupted) {
+      abort({ type: 'focus' });
+    }
+  });
+}
+
 export async function preparePage(page, url, operator, dpr) {
   await page.goto(url);
   const session = await page.context().newCDPSession(page);
@@ -69,5 +89,8 @@ export async function preparePage(page, url, operator, dpr) {
     { timeout: 15000 },
   );
   await page.evaluate(monitorDisplay);
+  if (operator) {
+    await guardDisplay(page);
+  }
   return session;
 }

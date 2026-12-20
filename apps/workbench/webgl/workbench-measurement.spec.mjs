@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
-import { measurementDpr, preparePage } from '../benchmark/m1-browser.mjs';
+import { guardDisplay, measurementDpr, preparePage } from '../benchmark/m1-browser.mjs';
 import { readProfile } from '../benchmark/operator.mjs';
 import { serveInput } from '../benchmark/opening-provider.mjs';
 
@@ -66,6 +66,11 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     },
   };
   const page = {
+    once(event, callback) {
+      expect(event).toBe('close');
+      callback();
+    },
+    async exposeFunction() {},
     async goto() {},
     context: () => ({ newCDPSession: async () => session }),
     async waitForFunction(_, options) {
@@ -81,3 +86,18 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
     { windowState: 'fullscreen' },
   ]);
 });
+
+for (const event of ['blur', 'visibilitychange', 'timeout']) {
+  test('closes a measurement suspended between frames on ' + event, async ({ page }) => {
+    await guardDisplay(page, event === 'timeout' ? 500 : 10000);
+    const closed = page.waitForEvent('close', { timeout: 3000 });
+    const pending = page.evaluate((name) => {
+      window.requestAnimationFrame = () => 0;
+      if (name !== 'timeout') {
+        document.dispatchEvent(new Event(name));
+      }
+      return new Promise((resolve) => requestAnimationFrame(resolve));
+    }, event);
+    await Promise.all([closed, expect(pending).rejects.toThrow()]);
+  });
+}
