@@ -290,6 +290,27 @@ it('checks every motion frame against the measured device pixel ratio', () => {
   expect(run().error).toBeDefined();
 });
 
+it('allows the full budget on each side of a transition but never pools the limits', () => {
+  const data = samples();
+  const set = (a: number, b: number) => {
+    Object.assign(data[1]!.stats, {
+      submittedInstances: a + b,
+      detailTransition: { submittedA: a, submittedB: b, weightB: 0.5 },
+    });
+  };
+  set(5000, 5000);
+  expect(score(data)).toMatchObject({ mixed: 1, peak: 10000 });
+  for (const [a, b] of [
+    [6000, 1000],
+    [1000, 5001],
+    [-1, 200],
+    [1.5, 2.5],
+  ] as const) {
+    set(a, b);
+    expect(score(data).error).toBeTruthy();
+  }
+});
+
 it('keeps every interval and separates frame starts from submissions', () => {
   const data = samples();
   expect(score(data)).toMatchObject({ frames: { p95: 17 }, submissions: { p95: 16 } });
@@ -300,6 +321,7 @@ it('keeps every interval and separates frame starts from submissions', () => {
     { gpuRenderer: null },
     { chunkUploads: 1 },
     { chunkUploads: -1 },
+    { submittedInstances: 5001 },
     { submittedInstances: 10001 },
     { detailTransition: { submittedA: 8000, submittedB: 8000 }, submittedInstances: 16000 },
   ]) {

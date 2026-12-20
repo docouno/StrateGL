@@ -128,6 +128,12 @@ export function measurementVerdict(stages: readonly string[], commandFailed: boo
   return { status: status ?? 'invalid' };
 }
 
+export const motionViewLimit = 5000;
+
+function withinViewLimit(count: number) {
+  return Number.isSafeInteger(count) && count >= 0 && count <= motionViewLimit;
+}
+
 export function scoreSeries(
   { name, samples, mode }: { name: string; samples: Sample[]; mode: ViewMode },
   expected: string,
@@ -171,10 +177,13 @@ export function scoreSeries(
       s.chunkUploads < 0 ||
       !Number.isSafeInteger(s.submittedInstances) ||
       s.submittedInstances <= 0 ||
-      s.submittedInstances > 10000 ||
       !Number.isSafeInteger(s.visibleInstances) ||
       s.visibleInstances <= 0 ||
-      (blend && blend.submittedA + blend.submittedB !== s.submittedInstances) ||
+      (blend
+        ? !withinViewLimit(blend.submittedA) ||
+          !withinViewLimit(blend.submittedB) ||
+          blend.submittedA + blend.submittedB !== s.submittedInstances
+        : s.submittedInstances > motionViewLimit) ||
       !close(point.x, 640 + (pan ? displacement * 2 : 0)) ||
       !close(point.y, 360) ||
       !(pitch > 0) ||

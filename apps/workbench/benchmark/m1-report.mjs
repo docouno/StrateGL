@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import process, { argv } from 'node:process';
 import { checkCoverage, reportTests } from '../webgl/coverage.ts';
 import { distribution, stepCount, trajectoryNames } from '../src/benchmark-report.ts';
-import { measurementVerdict, verifiedHardware, scoreSeries } from './m1.ts';
+import { measurementVerdict, motionViewLimit, verifiedHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
 import { buildDigest } from './driver.ts';
 import { matrix } from './pyramid-inputs.mjs';
@@ -216,6 +216,7 @@ await collect('opening', 'benchmark.', (opening) => {
 });
 await collect('motion', 'benchmark.', (movement) => {
   const m = movement.motion;
+  assert.equal(movement.maxInstances, motionViewLimit);
   const names = [
     ...trajectoryNames,
     ...modes.flatMap((mode) => [mode + '-held-plain', mode + '-held-trace']),

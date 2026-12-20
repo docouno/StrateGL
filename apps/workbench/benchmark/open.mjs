@@ -8,7 +8,7 @@ import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import { motion } from './motion.mjs';
 import { serveInput } from './opening-provider.mjs';
 import { finishTrace, measurementContext, measurementDpr, preparePage } from './m1-browser.mjs';
-import { verifiedHardware, stageExit } from './m1.ts';
+import { motionViewLimit, verifiedHardware, stageExit } from './m1.ts';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
@@ -20,7 +20,7 @@ import { loseFirstWorker, observeTransfers, processPeaks, sampleHeap } from './o
 
 const [, , inputs, results] = argv;
 const movement = argv[4] === 'benchmark-motion';
-const maxInstances = movement ? 5000 : 200_000;
+const maxInstances = movement ? motionViewLimit : 200_000;
 const diagnostic = !env.BENCHMARK_CDP || env.M1_BACKGROUND === '1';
 const filter = new RegExp(diagnostic ? (env.OPENING_CASES ?? '') : '');
 const source = {
