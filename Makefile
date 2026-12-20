@@ -176,3 +176,14 @@ verify-m1: export M1_CDP := $(cdp)
 verify-m1: export M1_PROFILE := $(profile)
 verify-m1:
 	@bash apps/workbench/benchmark/verify-m1.sh
+
+.PHONY: prepare-m1 measure-m1
+prepare-m1 measure-m1 verify-m1: export M1_PREPARED := $(prepared)
+prepare-m1 measure-m1: export M1_PREPARE_NETWORK := $(or $(prepare_network),host)
+prepare-m1 measure-m1: export PLAYWRIGHT_IMAGE := $(PLAYWRIGHT_IMAGE)
+measure-m1: export M1_CDP := $(cdp)
+measure-m1: export M1_PROFILE := $(profile)
+measure-m1: export M1_CHROME := $(chrome)
+measure-m1: export M1_DPR := $(dpr)
+prepare-m1 measure-m1:
+	@bash apps/workbench/benchmark/measure-m1.sh $(patsubst %-m1,%,$@)

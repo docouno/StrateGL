@@ -3,11 +3,13 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import process, { argv } from 'node:process';
 import { checkCoverage, reportTests } from '../webgl/coverage.ts';
 import { distribution, stepCount, trajectoryNames } from '../src/benchmark-report.ts';
-import { referenceHardware, scoreSeries } from './m1.ts';
+import { verifiedHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
 import { buildDigest } from './driver.ts';
+import { matrix } from './pyramid-inputs.mjs';
 
 const [, , commit, tree, failed] = argv;
+const timingsOnly = argv[5] === '--timings-only';
 const root = '/results/';
 const text = (path) => readFile(root + path, 'utf8');
 const inventory = (await text('assets.sha256'))
@@ -23,7 +25,7 @@ const modules = digest('packages/strategl/dist', /\.mjs$/);
 const workbench = digest('apps/workbench/dist/', /\.(html|js|css|svg|woff2)$/);
 const report = {
   source: { commit, tree, modules, workbench, files: 'assets.sha256' },
-  command: 'make verify-m1',
+  command: timingsOnly ? 'make measure-m1' : 'make verify-m1',
   raw: {},
   stages: {},
   checks: {},
@@ -50,6 +52,9 @@ const timings = ['opening', 'motion', 'pyramid'];
 // Keep the evidence for unaffected stages even if a command failed or one
 // file is missing. Only a consistent, complete set can qualify the build.
 async function collect(name, prefix, verify) {
+  if (timingsOnly && !timings.includes(name)) {
+    return;
+  }
   try {
     const data = await read(name, prefix);
     if (data.source) {
@@ -65,7 +70,12 @@ async function collect(name, prefix, verify) {
       assert(['pass', 'fail', 'unverified'].includes(data.status), data.error ?? data.status);
       const { operator, gpu, browserVersion: browser } = data;
       assert(operator !== undefined && gpu && browser, 'Missing device metadata');
-      const device = { operator, gpu, browser };
+      const { dpr } = data;
+      assert([1, 2].includes(dpr));
+      if (operator) {
+        assert.equal(dpr, operator.dpr ?? 2);
+      }
+      const device = { operator, gpu, browser, dpr };
       report.device ??= device;
       assert.deepEqual(device, report.device, 'Device changed');
     }
@@ -80,7 +90,7 @@ async function collect(name, prefix, verify) {
 function verified(stage, confirmation, renderer) {
   assert.equal(confirmation.displayConfirmation, 'unchanged');
   assert.equal(confirmation.entireFrameConfirmed, true);
-  assert(referenceHardware(stage.operator, stage.gpu, renderer), 'Unverified GPU');
+  assert(verifiedHardware(stage.operator, stage.gpu, renderer), 'Unverified GPU');
 }
 
 await collect('webgl', 'run.', async (webgl) => {
@@ -159,6 +169,7 @@ await collect('opening', 'benchmark.', (opening) => {
   const status = ['fail', 'unverified', 'pass'].find((s) =>
     opening.cells.some((c) => c.status === s),
   );
+  assert(opening.cells.every((c) => ['pass', 'fail', 'unverified'].includes(c.status)));
   assert.equal(opening.status, status);
   checks.opening = opening.cells.map((c) => {
     const [input, mode, trial] = c.id.split('/');
@@ -171,6 +182,12 @@ await collect('opening', 'benchmark.', (opening) => {
     assert.deepEqual(time.errors, []);
     assert.deepEqual(time.selection, [c.peak]);
     assert(time.page.frames.length > 0);
+    for (const { surface, stats } of [...time.page.frames, ...(c.memory?.page.frames ?? [])]) {
+      assert.equal(stats.dpr, opening.dpr);
+      assert.equal(surface.dpr, opening.dpr);
+      assert.equal(surface.backingWidth, 1280 * opening.dpr);
+      assert.equal(surface.backingHeight, 720 * opening.dpr);
+    }
     const ms = time.presentation?.durationMs;
     if (c.status !== 'unverified') {
       assert(Number.isFinite(ms) && ms > 0);
@@ -202,7 +219,7 @@ await collect('motion', 'benchmark.', (movement) => {
   assert(m.idle && !m.faults.length && m.reads.filter((id) => id === m.target).length === 1);
   assert.equal(m.series.length, names.length);
   const series = m.series.map((s, i) => {
-    const result = scoreSeries(s, names[i], m.renderer, stepCount, distribution);
+    const result = scoreSeries(s, names[i], m.renderer, stepCount, distribution, movement.dpr);
     assert(!result.error, result.error);
     assert.deepEqual(s.frames, result.frames);
     assert.deepEqual(s.submissions, result.submissions);
@@ -218,21 +235,24 @@ await collect('motion', 'benchmark.', (movement) => {
 await collect('pyramid', 'run.', (pyramid) => {
   const { gates, status, reasons, cases } = pyramid;
   const expected = [];
-  for (const name of [
-    'balanced:36',
-    'balanced:1000000',
-    'wide:10000',
-    'wide:100000',
-    'wide:1000000',
-    'flat:100000',
-    'star:100000',
-    'wide-star:1000000',
-  ]) {
+  assert.deepEqual(Object.keys(cases).sort(), [...matrix].sort());
+  for (const name of matrix) {
     const scored = name === 'balanced:1000000' || name === 'wide:1000000';
+    assert.equal(cases[name].runs.length, scored ? 8 : 4);
     for (const mode of modes) {
       for (const trial of scored ? [1, 2, 3, 'memory'] : [1, 'memory']) {
         const id = mode + '-' + trial;
         const { phases } = cases[name].runs.find((r) => r.id === id);
+        for (const phase of [phases.initial, phases.replacement]) {
+          assert.equal(phase.stats.dpr, pyramid.dpr);
+          assert.deepEqual(phase.viewport, [
+            1280,
+            720,
+            pyramid.dpr,
+            1280 * pyramid.dpr,
+            720 * pyramid.dpr,
+          ]);
+        }
         if (status !== 'unverified') {
           verified(pyramid, pyramid, phases.initial.stats.gpuRenderer);
           verified(pyramid, pyramid, phases.replacement.stats.gpuRenderer);
@@ -250,17 +270,47 @@ await collect('pyramid', 'run.', (pyramid) => {
   }
   checks.pyramid = { status, gates, reasons };
 });
-report.hardware = ['invalid', 'fail', 'unverified', 'pass'].find((status) =>
+const verdict = ['invalid', 'fail', 'unverified', 'pass'].find((status) =>
   timings.some((name) => report.stages[name] === status),
 );
+report.target = report.device?.operator
+  ? (report.device.operator.target ?? 'reference')
+  : 'diagnostic';
+report.measurement = verdict;
+if (checks.opening && checks.movement && checks.pyramid) {
+  const observed = (values, withinLimit) => ({
+    total: values.length,
+    measured: values.filter(Number.isFinite).length,
+    withinLimit: values.filter((value) => Number.isFinite(value) && withinLimit(value)).length,
+  });
+  report.observed = {
+    opening: observed(
+      checks.opening.map((c) => (c.ms > 0 ? c.ms / c.belowMs : null)),
+      (x) => x < 1,
+    ),
+    motion: observed(
+      checks.movement.series.map((s) => s.frames.p95),
+      (x) => x <= 16.6,
+    ),
+    pyramid: observed(
+      checks.pyramid.gates.map((g) => (g.elapsedMs > 0 ? g.elapsedMs : null)),
+      (x) => x < 100,
+    ),
+  };
+  console.log('Observed timings', report.observed);
+}
+// Results from other machines and synthetic displays cannot qualify the reference run.
+report.hardware = report.target === 'reference' ? verdict : 'unverified';
 report.status =
-  report.errors.length || (failed !== '0' && report.hardware === 'pass')
+  report.errors.length || (failed !== '0' && verdict === 'pass')
     ? 'invalid'
-    : report.hardware === 'pass'
-      ? 'awaiting visual review'
-      : report.hardware;
+    : timingsOnly
+      ? verdict
+      : report.hardware === 'pass'
+        ? 'awaiting visual review'
+        : report.hardware;
 await writeFile(root + 'report.json', JSON.stringify(report, null, 2) + '\n');
-console.log(report.status, ...report.errors);
+console.log(report.target, report.status, ...report.errors);
 if (['fail', 'invalid', 'incomplete'].includes(report.status)) {
   process.exitCode = 1;
 }

@@ -2,6 +2,9 @@ import type { EngineStats, ScreenPoint, ViewMode } from 'strategl';
 import type { distribution } from '../src/benchmark-report.js';
 
 interface Profile {
+  target?: 'device' | 'reference';
+  dpr?: number;
+  expectedAdapter?: string;
   gpu: string;
   hardwareAccelerationConfirmed: boolean;
   expectedRenderer: string;
@@ -34,28 +37,65 @@ function desktop3070(renderer: string) {
   );
 }
 
+function activeHardware(profile: Profile | null, adapter: Adapter, renderer: string | null) {
+  return !!(
+    profile?.hardwareAccelerationConfirmed === true &&
+    profile.gpu &&
+    profile.cpu &&
+    profile.machine &&
+    profile.displayMode &&
+    profile.refreshHz &&
+    Number.isFinite(profile.refreshHz) &&
+    profile.refreshHz > 0 &&
+    !adapter.disqualifyingFlags.length &&
+    adapter.webgl === 'enabled' &&
+    (adapter.webgl2 === undefined || adapter.webgl2 === 'enabled') &&
+    adapter.gpu_compositing === 'enabled' &&
+    renderer &&
+    renderer === profile.expectedRenderer
+  );
+}
+
 export function referenceHardware(
   profile: Profile | null,
   adapter: Adapter,
   renderer: string | null,
 ) {
   return !!(
-    profile?.hardwareAccelerationConfirmed === true &&
+    profile &&
+    (profile.target === undefined || profile.target === 'reference') &&
+    (profile.dpr === undefined || profile.dpr === 2) &&
     profile.gpu === 'NVIDIA GeForce RTX 3070' &&
-    profile.cpu &&
-    profile.machine &&
-    profile.displayMode &&
-    profile.refreshHz &&
-    profile.refreshHz > 0 &&
-    !adapter.disqualifyingFlags.length &&
-    adapter.webgl === 'enabled' &&
-    (adapter.webgl2 === undefined || adapter.webgl2 === 'enabled') &&
-    adapter.gpu_compositing === 'enabled' &&
+    activeHardware(profile, adapter, renderer) &&
     adapter.glRenderer &&
     desktop3070(adapter.glRenderer) &&
     renderer &&
-    desktop3070(renderer) &&
-    renderer === profile.expectedRenderer
+    desktop3070(renderer)
+  );
+}
+
+// A device result describes only the recorded hardware and pixel density.
+// Chromium may include a driver version in CDP but omit it in WebGL.
+export function verifiedHardware(
+  profile: Profile | null,
+  adapter: Adapter,
+  renderer: string | null,
+) {
+  if (profile?.target !== 'device') {
+    return referenceHardware(profile, adapter, renderer);
+  }
+  const software =
+    /swiftshader|llvmpipe|softpipe|software|lavapipe|virgl|virtual|basic render|\bwarp\b|unknown|masked/i;
+  return !!(
+    activeHardware(profile, adapter, renderer) &&
+    (profile.dpr === 1 || profile.dpr === 2) &&
+    adapter.glRenderer &&
+    adapter.glRenderer === profile.expectedAdapter &&
+    renderer &&
+    adapter.glRenderer.includes(profile.gpu) &&
+    renderer.includes(profile.gpu) &&
+    !software.test(adapter.glRenderer) &&
+    !software.test(renderer)
   );
 }
 
@@ -73,6 +113,7 @@ export function scoreSeries(
   renderer: string | null,
   steps: number,
   summarize: typeof distribution,
+  dpr = 2,
 ) {
   if (
     name !== expected ||
@@ -103,7 +144,7 @@ export function scoreSeries(
       s.state !== 'ready' ||
       s.viewMode !== view ||
       s.gpuRenderer !== renderer ||
-      s.dpr !== 2 ||
+      s.dpr !== dpr ||
       s.requiredInstances !== null ||
       !Number.isSafeInteger(s.chunkUploads) ||
       s.chunkUploads < 0 ||

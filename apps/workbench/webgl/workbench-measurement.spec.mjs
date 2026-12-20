@@ -1,0 +1,83 @@
+import { Buffer } from 'node:buffer';
+import { writeFile } from 'node:fs/promises';
+import { test, expect } from '@playwright/test';
+import { measurementDpr, preparePage } from '../benchmark/m1-browser.mjs';
+import { readProfile } from '../benchmark/operator.mjs';
+import { serveInput } from '../benchmark/opening-provider.mjs';
+
+test('serves exactly one graph over loopback and closes the listener after the trial', async () => {
+  const body = Buffer.alloc(1024 * 1024 + 1, 237);
+  const input = await serveInput(body);
+  const url = input.origin + '/input';
+  try {
+    const response = await fetch(url);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(Buffer.from(await response.arrayBuffer()).equals(body)).toBe(true);
+    expect((await fetch(input.origin + '/other')).status).toBe(404);
+    expect((await fetch(url, { method: 'POST' })).status).toBe(404);
+  } finally {
+    input.close();
+  }
+  await expect(fetch(url)).rejects.toThrow();
+});
+
+test('accepts a pinned desktop point and keeps diagnostics separate from physical profiles', async () => {
+  const path = test.info().outputPath('operator.json');
+  const device = {
+    target: 'device',
+    machine: 'laptop',
+    cpu: 'CPU',
+    gpu: 'GPU',
+    expectedRenderer: 'GPU',
+    expectedAdapter: 'GPU',
+    hardwareAccelerationConfirmed: true,
+    displayMode: 'native',
+    refreshHz: 60,
+    dpr: 1,
+    displayPoint: [-600, 480],
+  };
+  const read = async (overrides) => {
+    await writeFile(path, JSON.stringify({ ...device, ...overrides }));
+    return readProfile(path);
+  };
+  expect(await read({})).toEqual(device);
+  expect(measurementDpr(device, '2')).toBe(1);
+  expect(measurementDpr(null, '1')).toBe(1);
+  expect(measurementDpr(null)).toBe(2);
+  expect(() => measurementDpr(null, '3')).toThrow();
+  for (const bad of [
+    { displayPoint: [1] },
+    { displayPoint: ['1', 1] },
+    { expectedAdapter: '' },
+    { target: 'typo' },
+    { target: 'reference' },
+    { dpr: 1.5 },
+  ]) {
+    await expect(read(bad)).rejects.toThrow();
+  }
+});
+
+test('moves the dedicated window before fullscreen and never simulates focus', async () => {
+  const calls = [];
+  const session = {
+    async send(method, params) {
+      calls.push([method, params]);
+      return { windowId: 17 };
+    },
+  };
+  const page = {
+    async goto() {},
+    context: () => ({ newCDPSession: async () => session }),
+    async waitForFunction(_, options) {
+      expect(options.point).toEqual([-800, 400]);
+    },
+    async evaluate() {},
+  };
+  await preparePage(page, 'http://127.0.0.1/', { displayPoint: [-800, 400] }, 1);
+  expect(calls[0]).toEqual(['Emulation.setFocusEmulationEnabled', { enabled: false }]);
+  expect(calls.slice(2).map(([, p]) => p.bounds)).toEqual([
+    { windowState: 'normal' },
+    { left: -1120, top: 160, width: 640, height: 480 },
+    { windowState: 'fullscreen' },
+  ]);
+});

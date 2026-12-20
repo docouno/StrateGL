@@ -10,6 +10,8 @@ OPENING_CASES='^balanced-50000/isometric/main$' make benchmark-opening
 
 ## Target hardware
 
+Use [device measurements](m1.md#measure-a-device) for background diagnostics or a visible profile on an integrated or discrete GPU. The reference run below is specific to M1.
+
 Follow the [Chromium and display instructions](../apps/workbench/benchmark/README.md#prepare-the-display-and-chromium) on the [M1 reference workstation](m1.md). Use a dedicated Chromium profile. Record the [operator profile](../apps/workbench/benchmark/README.md#record-the-operator-profile) in `.artifacts/25/operator.json` after confirming the active NVIDIA GeForce RTX 3070. Confirm the exact unmasked renderer, display mode, refresh rate and hardware acceleration. Keep the whole measurement window visible and focused. The driver asks for display confirmation after the series.
 
 ```sh

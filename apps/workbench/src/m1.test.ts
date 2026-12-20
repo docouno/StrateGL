@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import type { EngineStats } from 'strategl';
-import { acceleration, referenceHardware, scoreSeries } from '../benchmark/m1.js';
+import { acceleration, referenceHardware, verifiedHardware, scoreSeries } from '../benchmark/m1.js';
 import { engineModules, monitorDisplay } from '../benchmark/driver.js';
 import { distribution, stepCount } from './benchmark-report.js';
 
@@ -108,6 +108,43 @@ it('checks the actual adapter, unmasked context, display and acceleration togeth
   }
 });
 
+it('qualifies an integrated GPU against its own profile without certifying the reference machine', () => {
+  const gpu = 'Intel(R) Iris(R) Xe Graphics';
+  const context = 'ANGLE (Intel, ' + gpu + ', OpenGL 4.6)';
+  const glRenderer = context + ' driver 123';
+  const device = {
+    ...profile,
+    target: 'device' as const,
+    dpr: 1,
+    gpu,
+    expectedRenderer: context,
+    expectedAdapter: glRenderer,
+  };
+  const active = { ...adapter, glRenderer };
+  expect(verifiedHardware(device, active, context)).toBe(true);
+  expect(verifiedHardware({ ...device, dpr: 2 }, active, context)).toBe(true);
+  expect(referenceHardware(device, active, context)).toBe(false);
+  expect(verifiedHardware({ ...device, dpr: 3 }, active, context)).toBe(false);
+  expect(verifiedHardware({ ...device, expectedAdapter: renderer }, active, context)).toBe(false);
+  expect(verifiedHardware(device, active, renderer)).toBe(false);
+  expect(verifiedHardware(device, { ...active, disqualifyingFlags: ['--headless'] }, context)).toBe(
+    false,
+  );
+  expect(verifiedHardware(device, { ...active, gpu_compositing: 'disabled' }, context)).toBe(false);
+  for (const software of ['SwiftShader', 'llvmpipe', 'Microsoft Basic Render Driver']) {
+    const name = context + ' ' + software;
+    expect(
+      verifiedHardware(
+        { ...device, expectedAdapter: name, expectedRenderer: name },
+        { ...active, glRenderer: name },
+        name,
+      ),
+    ).toBe(false);
+  }
+  expect(verifiedHardware(profile, adapter, renderer)).toBe(true);
+  expect(referenceHardware({ ...profile, dpr: 1 }, adapter, renderer)).toBe(false);
+});
+
 function samples() {
   return Array.from({ length: stepCount + 1 }, (_, i) => ({
     stats: {
@@ -140,6 +177,26 @@ function score(data: ReturnType<typeof samples>) {
     distribution,
   );
 }
+
+it('checks every motion frame against the measured device pixel ratio', () => {
+  const data = samples();
+  for (const sample of data) {
+    sample.stats = { ...sample.stats, dpr: 1 };
+  }
+  const run = () =>
+    scoreSeries(
+      { name: 'plan-pan', mode: 'plan', samples: data },
+      'plan-pan',
+      renderer,
+      stepCount,
+      distribution,
+      1,
+    );
+  expect(run().error).toBeUndefined();
+  expect(score(data).error).toBeDefined();
+  data[5]!.stats = { ...data[5]!.stats, dpr: 2 };
+  expect(run().error).toBeDefined();
+});
 
 it('keeps every interval and separates frame starts from submissions', () => {
   const data = samples();

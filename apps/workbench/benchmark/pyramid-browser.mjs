@@ -1,39 +1,10 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
-import process from 'node:process';
-import { hardwareViewport } from '../src/benchmark-report.ts';
-import { monitorDisplay } from './driver.ts';
+import { measurementContext, preparePage } from './m1-browser.mjs';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
 import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
-
-async function open(page, url, hardware) {
-  await page.goto(url);
-  await page.bringToFront();
-  const client = await page.context().newCDPSession(page);
-  if (hardware) {
-    await client.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    const { windowId } = await client.send('Browser.getWindowForTarget');
-    await client
-      .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
-      .catch(() => {});
-  }
-  await page.waitForFunction(
-    ({ width, height, dpr }) =>
-      !document.hidden &&
-      document.hasFocus() &&
-      innerWidth >= width &&
-      innerHeight >= height &&
-      screen.width >= width &&
-      screen.height >= height &&
-      devicePixelRatio === dpr,
-    hardwareViewport,
-    { timeout: process.stdin.isTTY ? 120000 : 5000 },
-  );
-  await page.evaluate(monitorDisplay);
-  return client;
-}
 
 // Save only the benchmark's categories and process totals. Never persist
 // command lines, unrelated URLs or allocator dumps from a connected browser.
@@ -185,11 +156,12 @@ async function checkScreenshot(page, png, proof, part) {
   proof.blockCoverage = checkCapture(proof.stats.viewMode, pixels.peak, pixels.blocks);
 }
 
-async function examine(page, client, proof, data, capture, maxInstances) {
+async function examine(page, client, proof, data, capture, maxInstances, dpr) {
   const { click, root, overview } = data;
   assert.equal(proof.reads, 1);
-  assert.deepEqual(proof.viewport, [1280, 720, 2, 2560, 1440]);
+  assert.deepEqual(proof.viewport, [1280, 720, dpr, 1280 * dpr, 720 * dpr]);
   const { frameId, stats } = proof;
+  assert.equal(stats.dpr, dpr);
   assert.equal(stats.frameId, frameId);
   assert.ok(
     stats.detail !== 'empty' &&
@@ -253,13 +225,9 @@ async function examine(page, client, proof, data, capture, maxInstances) {
   return { ...proof, corners: check.corners, pitch: check.pitch, point: { x, y }, ...result };
 }
 
-export async function trial(browser, provider, host, hardware, mode, memory, path) {
+export async function trial(browser, provider, host, operator, dpr, mode, memory, path) {
   const { limits, maxInstances } = host;
-  const context = await browser.newContext({
-    serviceWorkers: 'block',
-    viewport: hardware ? null : { width: 1280, height: 720 },
-    ...(hardware ? {} : { deviceScaleFactor: 2 }),
-  });
+  const context = await measurementContext(browser, operator, dpr);
   const result = { mode, memory, phases: {} };
   const faults = [];
   await provider.resetRequests();
@@ -271,7 +239,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     if (memory) {
       await page.addInitScript(trackStorage);
     }
-    const client = await open(page, provider.url, hardware);
+    const client = await preparePage(page, provider.url, operator, dpr);
     result.platform = await page.evaluate(async () => {
       const info = await navigator.userAgentData?.getHighEntropyValues([
         'platform',
@@ -338,7 +306,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
         captures.set(phase, png);
       };
       result.phases[phase] = await run(phase + 'Check', () =>
-        examine(page, client, proof, host[phase], memory ? null : capture, maxInstances),
+        examine(page, client, proof, host[phase], memory ? null : capture, maxInstances, dpr),
       );
     }
     result.revocation = await run('revokeAndDispose', () =>
@@ -396,6 +364,13 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
         Object.assign(storage, memoryWindow(events, phase));
       }
       assert.equal(result.revocation.disposed.bytes, 0);
+    }
+    if (operator) {
+      assert.equal(
+        await page.evaluate(() => window.displayInterrupted),
+        false,
+        'Display interrupted.',
+      );
     }
     assert.deepEqual(faults, []);
     return result;

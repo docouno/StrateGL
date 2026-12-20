@@ -46,9 +46,15 @@ run() {
 run test-webgl group= snapshot_options= snapshot_mount= WEBGL_OPTIONS= verify_all=1 WEBGL_ARTIFACTS_DIR="$out/webgl"
 run test-opening OPENING_DIR="$out/held" OPENING_CASES=
 run benchmark-navigation NAVIGATION_ARTIFACTS_DIR="$out/navigation" navigation_cases=
-run benchmark-opening OPENING_DIR="$out/opening" OPENING_CASES=
-run benchmark-motion OPENING_DIR="$out/motion"
-run benchmark-pyramid PYRAMID_ARTIFACTS_DIR="$out/pyramid" pyramid_cases=
+if [[ -n ${M1_CDP:-} ]]; then
+  bash apps/workbench/benchmark/measure-m1.sh measure "$out" || failed=1
+  check_source
+  assets | cmp - "$out/assets.sha256"
+else
+  run benchmark-opening OPENING_DIR="$out/opening" OPENING_CASES=
+  run benchmark-motion OPENING_DIR="$out/motion"
+  run benchmark-pyramid PYRAMID_ARTIFACTS_DIR="$out/pyramid" pyramid_cases=
+fi
 
 docker run --rm --init --network none --user "$(id -u):$(id -g)" \
   -v "$PWD/apps/workbench:/app:ro" -v "$PWD/$out:/results" -w /app \

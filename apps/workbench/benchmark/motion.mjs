@@ -1,5 +1,5 @@
 import { distribution, stepCount, trajectoryNames } from '../src/benchmark-report.ts';
-import { referenceHardware, scoreSeries } from './m1.ts';
+import { verifiedHardware, scoreSeries } from './m1.ts';
 import { summaryGraph } from '../webgl/summary-graph.ts';
 
 // Playwright evaluates this function in the production package's page. Keep
@@ -96,8 +96,8 @@ async function drive({ names, steps, small, hash, maxInstances }) {
           rect.height === 720 &&
           rect.right <= innerWidth &&
           rect.bottom <= innerHeight &&
-          gl.drawingBufferWidth === 2560 &&
-          gl.drawingBufferHeight === 1440 &&
+          gl.drawingBufferWidth === 1280 * devicePixelRatio &&
+          gl.drawingBufferHeight === 720 * devicePixelRatio &&
           canvas.checkVisibility({ visibilityProperty: true, opacityProperty: true }),
       });
       const step = samples.length;
@@ -230,7 +230,7 @@ export async function motion(page, fixture, report) {
     hash: fixture.sha256,
   });
   const reasons = [...result.faults];
-  const qualified = referenceHardware(report.operator, report.gpu, result.renderer);
+  const qualified = verifiedHardware(report.operator, report.gpu, result.renderer);
   const names = [
     ...trajectoryNames,
     'plan-held-plain',
@@ -246,7 +246,14 @@ export async function motion(page, fixture, report) {
     reasons.push('Idle, held packet or series count mismatch');
   }
   for (const [i, series] of result.series.entries()) {
-    const verdict = scoreSeries(series, names[i], result.renderer, stepCount, distribution);
+    const verdict = scoreSeries(
+      series,
+      names[i],
+      result.renderer,
+      stepCount,
+      distribution,
+      report.dpr,
+    );
     Object.assign(series, verdict);
     if (verdict.error) {
       reasons.push(series.name + ': ' + verdict.error);
@@ -261,7 +268,7 @@ export async function motion(page, fixture, report) {
         ? 'pass'
         : 'fail';
   if (!qualified) {
-    reasons.push('Unverified RTX 3070 renderer or display profile');
+    reasons.push('Unverified device or display profile');
   }
   if (missingBlend) {
     reasons.push('Missing blended zoom frame');

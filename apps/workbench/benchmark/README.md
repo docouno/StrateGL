@@ -1,12 +1,12 @@
 # Hardware benchmark
 
-Run `make setup` on the machine you want to measure. The original Controls benchmark accepts desktop and laptop GPUs. [M1 verification](../../../docs/m1.md) requires an active NVIDIA GeForce RTX 3070 for opening and movement timings. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
+Run `make setup` on the machine you want to measure. The original Controls benchmark and [device measurements](../../../docs/m1.md#measure-a-device) accept desktop and laptop GPUs. The M1 reference comparison requires an active NVIDIA GeForce RTX 3070. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
 
 The Make target builds the Workbench and runs the Playwright client in the pinned container. The visible Chromium window uses the host GPU. Linux Docker host networking provides access to Chromium's loopback debugging port.
 
 ## Prepare the display and Chromium
 
-Use a display mode that fits 2560 × 1440 physical pixels and set the Chromium display scale to DPR 2. Keep display synchronization enabled, choose a fixed display mode and refresh rate, and keep power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
+For the reference run use a display mode that fits 2560 × 1440 physical pixels and set Chromium to DPR 2. Device measurements can also use 1280 × 720 physical pixels at DPR 1. Keep display synchronization enabled, choose a fixed display mode and refresh rate, and keep power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
 
 ```sh
 run_dir=".artifacts/8-visual-workbench-and-benchmarks"

@@ -1,0 +1,73 @@
+import { hardwareViewport } from '../src/benchmark-report.ts';
+import { monitorDisplay } from './driver.ts';
+
+export function measurementDpr(operator, backgroundDpr) {
+  if (operator) {
+    return operator.dpr ?? hardwareViewport.dpr;
+  }
+  const dpr = Number(backgroundDpr ?? hardwareViewport.dpr);
+  if (dpr !== 1 && dpr !== 2) {
+    throw new Error('Expected DPR 1 or 2.');
+  }
+  return dpr;
+}
+
+export function measurementContext(browser, operator, dpr) {
+  const { width, height } = hardwareViewport;
+  return browser.newContext({
+    serviceWorkers: 'block',
+    ...(operator ? { viewport: null } : { viewport: { width, height }, deviceScaleFactor: dpr }),
+  });
+}
+
+export async function preparePage(page, url, operator, dpr) {
+  await page.goto(url);
+  const session = await page.context().newCDPSession(page);
+  if (operator) {
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    const { windowId } = await session.send('Browser.getWindowForTarget');
+    const setBounds = (bounds) => session.send('Browser.setWindowBounds', { windowId, bounds });
+    if (operator.displayPoint) {
+      // Position in normal state first. Fullscreen and coordinates cannot be
+      // requested together. Verify the actual output even if the WM ignores us.
+      const [x, y] = operator.displayPoint;
+      await setBounds({ windowState: 'normal' });
+      await setBounds({ left: x - 320, top: y - 240, width: 640, height: 480 });
+    }
+    await setBounds({ windowState: 'fullscreen' }).catch(() => {});
+  }
+  await page.waitForFunction(
+    ({ width, height, dpr, point, settleMs }) => {
+      const ok =
+        !document.hidden &&
+        document.hasFocus() &&
+        innerWidth >= width &&
+        innerHeight >= height &&
+        screen.width >= width &&
+        screen.height >= height &&
+        devicePixelRatio === dpr &&
+        (!point ||
+          (point[0] >= screenX &&
+            point[0] < screenX + innerWidth &&
+            point[1] >= screenY &&
+            point[1] < screenY + innerHeight));
+      if (!ok) {
+        window.__openingStable = undefined;
+        return false;
+      }
+      if (!settleMs) {
+        return true;
+      }
+      const key = [screenX, screenY, innerWidth, innerHeight, dpr].join('/');
+      const now = performance.now();
+      if (window.__openingStable?.key !== key) {
+        window.__openingStable = { key, since: now };
+      }
+      return now - window.__openingStable.since >= settleMs;
+    },
+    { ...hardwareViewport, dpr, point: operator?.displayPoint, settleMs: operator ? 500 : 0 },
+    { timeout: 15000 },
+  );
+  await page.evaluate(monitorDisplay);
+  return session;
+}

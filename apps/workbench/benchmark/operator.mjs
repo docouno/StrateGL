@@ -18,6 +18,32 @@ export async function readProfile(path) {
   ) {
     throw new Error('Invalid hardwareAccelerationConfirmed or refreshHz in the operator profile.');
   }
+  if (json.target !== undefined && !['reference', 'device'].includes(json.target)) {
+    throw new Error('Expected target reference or device.');
+  }
+  if (json.target === 'device') {
+    if (
+      ![1, 2].includes(json.dpr) ||
+      typeof json.expectedAdapter !== 'string' ||
+      !json.expectedAdapter.trim()
+    ) {
+      throw new Error('A device profile needs dpr 1 or 2 and the exact CDP expectedAdapter.');
+    }
+    Object.assign(profile, {
+      target: 'device',
+      dpr: json.dpr,
+      expectedAdapter: json.expectedAdapter.trim(),
+    });
+  } else if (json.dpr !== undefined && json.dpr !== 2) {
+    throw new Error('The reference profile requires DPR 2.');
+  }
+  if (json.displayPoint !== undefined) {
+    const point = json.displayPoint;
+    if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isSafeInteger)) {
+      throw new Error('displayPoint must be a pair of integer screen coordinates.');
+    }
+    profile.displayPoint = point;
+  }
   return {
     ...profile,
     hardwareAccelerationConfirmed: json.hardwareAccelerationConfirmed,

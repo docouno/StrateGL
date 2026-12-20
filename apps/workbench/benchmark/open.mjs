@@ -6,9 +6,11 @@ import { gunzipSync } from 'node:zlib';
 import { chromium } from '@playwright/test';
 import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import { motion } from './motion.mjs';
-import { referenceHardware } from './m1.ts';
+import { serveInput } from './opening-provider.mjs';
+import { measurementContext, measurementDpr, preparePage } from './m1-browser.mjs';
+import { verifiedHardware } from './m1.ts';
 import { hardwareViewport } from '../src/benchmark-report.ts';
-import { buildDigest, confirmDisplay, displayVerdict, monitorDisplay } from './driver.ts';
+import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
 import { openingReference, matchesOpening } from './open-coverage.ts';
 import { measurePresentation } from './open-trace.ts';
@@ -19,8 +21,7 @@ import { loseFirstWorker, observeTransfers, processPeaks, sampleHeap } from './o
 const [, , inputs, results] = argv;
 const movement = argv[4] === 'benchmark-motion';
 const maxInstances = movement ? 5000 : 200_000;
-const origin = 'https://opening.test';
-const diagnostic = !env.BENCHMARK_CDP;
+const diagnostic = !env.BENCHMARK_CDP || env.M1_BACKGROUND === '1';
 const filter = new RegExp(diagnostic ? (env.OPENING_CASES ?? '') : '');
 const source = {
   commit: env.BENCHMARK_SHA,
@@ -38,7 +39,9 @@ const hashes = new Map(
   [...modules].map(([name, body]) => [name, createHash('sha256').update(body).digest('hex')]),
 );
 const operator = diagnostic ? null : await readProfile('/operator.json');
+const dpr = measurementDpr(operator, env.M1_DPR);
 const report = {
+  dpr,
   source,
   startedAt: new Date().toISOString(),
   buildSha: buildDigest(hashes),
@@ -55,7 +58,7 @@ async function save() {
 }
 
 async function connect() {
-  if (diagnostic) {
+  if (!env.BENCHMARK_CDP) {
     return chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader'] });
   }
   return connectChromium(env.BENCHMARK_CDP);
@@ -103,7 +106,7 @@ async function stopTrace(session, name) {
   return { events: traceEvents, dataLossOccurred };
 }
 
-async function serve(route, fixture, memory) {
+async function serve(route, origin, memory) {
   const request = route.request();
   const url = new URL(request.url());
   if (url.origin !== origin) {
@@ -120,7 +123,7 @@ async function serve(route, fixture, memory) {
     });
   }
   if (url.pathname === '/input') {
-    return route.fulfill({ path: inputs + '/' + fixture.file });
+    return route.continue();
   }
   if (url.pathname === '/favicon.ico') {
     return route.fulfill({ status: 204 });
@@ -135,63 +138,44 @@ async function serve(route, fixture, memory) {
   await route.fulfill({ body, contentType: 'text/javascript' });
 }
 
-async function prepare(page, session) {
-  await page.goto(origin);
-  await page.bringToFront();
-  if (!diagnostic) {
-    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    const { windowId } = await session.send('Browser.getWindowForTarget');
-    await session
-      .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
-      .catch(() => {});
+async function withInput(fixture, memory, run) {
+  const name = fixture.shape + '-' + fixture.n + '.json';
+  if (fixture.file !== name) {
+    throw new Error('Unexpected input file');
   }
-  await page.waitForFunction(
-    ({ width, height, dpr, settleMs }) => {
-      const ok =
-        !document.hidden &&
-        document.hasFocus() &&
-        innerWidth >= width &&
-        innerHeight >= height &&
-        screen.width >= width &&
-        screen.height >= height &&
-        devicePixelRatio === dpr;
-      const key = `${innerWidth}x${innerHeight}@${devicePixelRatio}`;
-      if (!ok) {
-        window.__openingStable = undefined;
-        return false;
+  const input = await serveInput(await readFile(inputs + '/' + name));
+  try {
+    const context = await measurementContext(browser, operator, dpr);
+    try {
+      await context.route('**/*', (route) => serve(route, input.origin, memory));
+      const result = await run(context, input.origin);
+      if (operator && (await context.pages()[0].evaluate(() => window.displayInterrupted))) {
+        throw new Error('Display interrupted.');
       }
-      if (!settleMs) {
-        return true;
-      }
-      const now = performance.now();
-      if (!window.__openingStable || window.__openingStable.key !== key) {
-        window.__openingStable = { key, since: now };
-        return false;
-      }
-      return now - window.__openingStable.since >= settleMs;
-    },
-    { ...hardwareViewport, settleMs: diagnostic ? 0 : 500 },
-    { timeout: 15000 },
-  );
-  await page.evaluate(monitorDisplay);
+      return result;
+    } finally {
+      await context.close();
+    }
+  } finally {
+    input.close();
+  }
 }
 
-async function measure({ expected, ...options }, memory) {
-  const { id, fixture, recovery, execution } = options;
+async function measure(options, memory) {
+  return withInput(options.fixture, memory, (context, origin) =>
+    measurePage(context, origin, options, memory),
+  );
+}
+
+async function measurePage(context, origin, { expected, ...options }, memory) {
+  const { id, recovery, execution } = options;
   const trace = id.replaceAll('/', '-') + (memory ? '-memory' : '') + '.json.gz';
-  const context = await browser.newContext({
-    serviceWorkers: 'block',
-    ...(diagnostic
-      ? { viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 }
-      : { viewport: null }),
-  });
   const result = { trace, errors: [], transfers: [], samples: [] };
   let timer;
   let sampling = Promise.resolve();
   let tracing = false;
   let polling = false;
   try {
-    await context.route('**/*', (route) => serve(route, fixture, memory));
     if (memory) {
       await context.addInitScript(trackStorage);
       await context.addInitScript(observeTransfers);
@@ -200,14 +184,13 @@ async function measure({ expected, ...options }, memory) {
       }
     }
     const page = await context.newPage();
-    const tab = await context.newCDPSession(page);
     page.on('pageerror', (err) => result.errors.push(err.message));
     page.on('console', (msg) => {
       if (memory && msg.text().startsWith('buffers ')) {
         result.transfers.push(JSON.parse(msg.text().slice(8)));
       }
     });
-    await prepare(page, tab);
+    const tab = await preparePage(page, origin, operator, dpr);
     result.platform = await page.evaluate(() => navigator.platform);
     await page.evaluate(initialize, options);
     await startTrace(client, memory);
@@ -328,7 +311,9 @@ async function measure({ expected, ...options }, memory) {
     } catch (error) {
       result.errors.push(String(error));
     }
-    await context.close();
+  }
+  if (operator && result.errors.length) {
+    throw new Error(id + ': ' + result.errors.join(' '));
   }
   return result;
 }
@@ -341,16 +326,16 @@ function classify(cell) {
   }
   const reasons = [];
   for (const { stats, surface } of [...time.page.frames, ...(memory?.page.frames ?? [])]) {
-    if (!referenceHardware(operator, report.gpu, stats.gpuRenderer)) {
-      reasons.push('Unverified RTX 3070 renderer or display profile.');
+    if (!verifiedHardware(operator, report.gpu, stats.gpuRenderer)) {
+      reasons.push('Unverified device or display profile.');
     }
     if (
       !surface.visible ||
       surface.width !== 1280 ||
       surface.height !== 720 ||
-      surface.dpr !== 2 ||
-      surface.backingWidth !== 2560 ||
-      surface.backingHeight !== 1440
+      surface.dpr !== dpr ||
+      surface.backingWidth !== 1280 * dpr ||
+      surface.backingHeight !== 720 * dpr
     ) {
       return { status: 'invalid', reasons: ['Unexpected drawing surface.'] };
     }
@@ -372,48 +357,42 @@ function classify(cell) {
 }
 
 async function runMotion(fixture) {
-  const context = await browser.newContext({
-    serviceWorkers: 'block',
-    ...(diagnostic
-      ? { viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 }
-      : { viewport: null }),
-  });
-  const errors = [];
-  try {
-    await context.route('**/*', (route) => serve(route, fixture, false));
+  const result = await withInput(fixture, false, async (context, origin) => {
+    const errors = [];
     const page = await context.newPage();
     page.on('pageerror', (err) => errors.push(err.message));
-    await prepare(page, await context.newCDPSession(page));
+    await preparePage(page, origin, operator, dpr);
     await page.evaluate(initialize, { execution: 'worker', hash: fixture.sha256 });
     const result = await motion(page, fixture, report);
-    report.motion = result;
+
     if (errors.length) {
       throw new Error(errors.join(' '));
     }
-    if (result.status === 'pass' || result.status === 'fail') {
-      const measured = result.status;
-      Object.assign(result, displayVerdict(measured, [], 'unconfirmed'));
-      await save();
-      if (stdin.isTTY) {
-        const answer = await confirmDisplay(
-          stdin,
-          stdout,
-          operator.displayMode,
-          operator.refreshHz,
-        );
-        Object.assign(result, displayVerdict(measured, [], answer));
-      }
+    return result;
+  });
+  report.motion = result;
+  if (result.status === 'pass' || result.status === 'fail') {
+    const measured = result.status;
+    Object.assign(result, displayVerdict(measured, [], 'unconfirmed'));
+    await save();
+    if (stdin.isTTY) {
+      const answer = await confirmDisplay(stdin, stdout, operator.displayMode, operator.refreshHz);
+      Object.assign(result, displayVerdict(measured, [], answer));
     }
-    report.status = result.status;
-    console.log(result.status, ...result.reasons);
-  } finally {
-    await context.close();
   }
+  report.status = result.status;
+  console.log(result.status, ...result.reasons);
 }
 
 async function run() {
   report.browserVersion = browser.version();
   report.gpu = await inspectChromium(browser, []);
+  if (
+    env.M1_BACKGROUND === '1' &&
+    !report.gpu.disqualifyingFlags.some((flag) => flag.startsWith('--headless'))
+  ) {
+    throw new Error('Background measurements require a headless browser');
+  }
   const manifest = JSON.parse(await readFile(inputs + '/manifest.json', 'utf8'));
   if (movement) {
     const fixture = manifest.find(
@@ -439,8 +418,11 @@ async function run() {
           if (!filter.test(id)) {
             continue;
           }
+          const expected = openingReference(fixture, viewMode);
           if (!peak) {
-            const { nodes } = JSON.parse(await readFile(inputs + '/' + fixture.file, 'utf8'));
+            const { nodes } = JSON.parse(
+              await readFile(inputs + '/' + shape + '-' + n + '.json', 'utf8'),
+            );
             peak = nodes.reduce((a, b) =>
               a.heightEnvelope > b.heightEnvelope ||
               (a.heightEnvelope === b.heightEnvelope && a.id < b.id)
@@ -453,7 +435,7 @@ async function run() {
             fixture,
             warm: trial.startsWith('warm'),
             limitMs: n !== 10000 ? 250 : trial === 'cold' ? 300 : 150,
-            expected: openingReference(fixture, viewMode),
+            expected,
             hash: fixture.sha256,
             maxInstances,
             peak,

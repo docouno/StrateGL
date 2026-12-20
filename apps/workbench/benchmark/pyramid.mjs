@@ -1,26 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { matrix, preparePyramids } from './pyramid-inputs.mjs';
+import { measurementDpr } from './m1-browser.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
-import process, { argv, env, execPath, stdin, stdout } from 'node:process';
+import process, { argv, env, stdin, stdout } from 'node:process';
 import { chromium } from '@playwright/test';
 import { confirmDisplay, displayVerdict } from './driver.ts';
 import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
-import { referenceHardware } from './m1.ts';
+import { verifiedHardware } from './m1.ts';
 import { serve } from './pyramid-provider.mjs';
 import { trial } from './pyramid-browser.mjs';
 
-const matrix = [
-  'balanced:36',
-  'balanced:1000000',
-  'wide:10000',
-  'wide:100000',
-  'wide:1000000',
-  'flat:100000',
-  'star:100000',
-  'wide-star:1000000',
-];
 const cases = env.PYRAMID_CASES ? env.PYRAMID_CASES.split(',') : matrix;
-const hardware = !!env.BENCHMARK_CDP;
+const hardware = !!env.BENCHMARK_CDP && env.M1_BACKGROUND !== '1';
 const output = argv[2];
 const reasons = new Set();
 const report = {
@@ -32,7 +23,6 @@ const report = {
   },
   startedAt: new Date().toISOString(),
   profile: {
-    viewport: '1280x720 CSS, DPR 2',
     worldPack: 'Prisms',
     reducedMotion: false,
     cache: 'Fresh browser context per trial, loopback HTTP no-store, driver caches untouched',
@@ -49,12 +39,6 @@ const save = () => writeFile(output + '/report.json', JSON.stringify(report, nul
 async function measure(name) {
   const [shape, n] = name.split(':');
   const dir = output + '/' + shape + '-' + n;
-  console.log('Preparing', name);
-  execFileSync(
-    execPath,
-    ['--max-old-space-size=5632', '--expose-gc', 'benchmark/pyramid-host.mjs', dir, shape, n],
-    { stdio: 'inherit' },
-  );
   const host = JSON.parse(await readFile(dir + '/host.json', 'utf8'));
   const provider = await serve(dir, host);
   const runs = [];
@@ -67,13 +51,16 @@ async function measure(name) {
     assert.equal(provider.buildSha, report.source.buildSha, 'Client build changed during the run');
     report.source.modulesSha ??= provider.modulesSha;
     assert.equal(provider.modulesSha, report.source.modulesSha, 'Library changed during the run');
-    browser = hardware
+    browser = env.BENCHMARK_CDP
       ? await connectChromium(env.BENCHMARK_CDP)
       : await chromium.launch({
           args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-precise-memory-info'],
         });
     const flags = [];
     const gpu = await inspectChromium(browser, flags);
+    if (env.M1_BACKGROUND === '1' && !gpu.disqualifyingFlags.includes('--headless')) {
+      throw new Error('Background measurements require a headless browser');
+    }
     const version = browser.version();
     report.gpu ??= gpu;
     report.browserVersion ??= version;
@@ -87,12 +74,21 @@ async function measure(name) {
         const memory = i === repetitions;
         const id = mode + '-' + (memory ? 'memory' : i + 1);
         console.log(name, id);
-        const run = await trial(browser, provider, host, hardware, mode, memory, dir + '/' + id);
+        const run = await trial(
+          browser,
+          provider,
+          host,
+          report.operator,
+          report.dpr,
+          mode,
+          memory,
+          dir + '/' + id,
+        );
         runs.push({ id, ...run });
         const { initial, replacement } = run.phases;
         for (const phase of [initial, replacement]) {
-          if (!referenceHardware(report.operator, gpu, phase.stats.gpuRenderer)) {
-            reasons.add('Unverified RTX 3070 renderer or display profile');
+          if (!verifiedHardware(report.operator, gpu, phase.stats.gpuRenderer)) {
+            reasons.add('Unverified device or display profile');
           }
         }
         if (!memory) {
@@ -124,16 +120,14 @@ async function measure(name) {
 }
 
 try {
-  assert.ok(
-    cases.every((c) => matrix.includes(c)),
-    'Choose pyramid_cases from ' + matrix,
-  );
-  assert.equal(new Set(cases).size, cases.length);
   if (!hardware) {
-    reasons.add('Container diagnostics only');
+    reasons.add('Diagnostics without physical display confirmation');
   } else {
     report.operator = await readProfile('/operator.json');
   }
+  report.dpr = measurementDpr(report.operator, env.M1_DPR);
+  report.profile.viewport = '1280x720 CSS, DPR ' + report.dpr;
+  await preparePyramids(output, cases, env.M1_MAPS);
   for (const name of cases) {
     await measure(name);
   }

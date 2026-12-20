@@ -43,7 +43,7 @@ After `make setup`, run `make test-webgl` for the full browser suite. It builds 
 
 Pull requests targeting `main` and pushes to `main` run the workspace commands above in `quality` alongside three independent browser jobs. To reproduce a browser failure, run `make test-webgl group=engine`, `make test-webgl group=workbench` or `make test-webgl group=benchmark`. See the [Workbench guide](docs/workbench.md#verify-the-build) for test selection and snapshot updates. The required `verify` check needs all four jobs to pass. For a transient failure, rerun the failed jobs in GitHub Actions to repeat the affected checks and `verify`.
 
-Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). Run `make verify-m1` for the [full M1 checks](docs/m1.md). Hardware acceptance requires the [RTX 3070 reference workstation](docs/m1.md#reference-workstation).
+Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). Run `make verify-m1` for the [full M1 checks](docs/m1.md). After the build, run [`make measure-m1`](docs/m1.md#measure-a-device) in the background on a desktop or laptop. An optional visible run verifies the device. The [RTX 3070 reference comparison](docs/m1.md#reference-workstation) uses a separate verdict.
 
 Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
 
