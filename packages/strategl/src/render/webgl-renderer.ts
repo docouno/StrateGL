@@ -118,7 +118,7 @@ interface Labels {
 
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
-  readonly solidAxis: boolean;
+  solidAxis: boolean;
   retainedData?: Float32Array;
   capacity: number;
 }
@@ -802,8 +802,9 @@ export class WebGLRenderer {
     // Whole spans need only their original endpoints. Dynamic meshes reserve
     // space for clipped endpoints so later updates keep the same VAO layout.
     const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
-    // Mutable overlays reserve cuts even when their first update has none.
-    let solidAxis = !cutOffset && !source.dash;
+    // A dynamic buffer always reserves cut coordinates, even when the
+    // current overlay consists entirely of uncut horizontal or vertical spans.
+    let solidAxis = !source.dash;
     const data = new Float32Array((length / SEGMENT_STRIDE) * stride);
     for (let i = 0, j = 0; i < length; i += SEGMENT_STRIDE, j += stride) {
       const t0 = rows[i + 13]!;
@@ -833,7 +834,7 @@ export class WebGLRenderer {
       data[j + 21] = prefixHi;
       data[j + 22] = prefix - prefixHi;
       const axial = dz === 0 && (du === 0) !== (dv === 0);
-      solidAxis &&= axial;
+      solidAxis &&= axial && t0 === 0 && t1 === 1;
       data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1) + 4 * Number(axial);
     }
     const count = data.length / stride;
@@ -851,6 +852,7 @@ export class WebGLRenderer {
         previous.count = count;
         previous.retainedData = data;
       }
+      previous.solidAxis = solidAxis;
       previous.source = source;
       previous.linearColor = prepareColor(source.color);
       return previous;

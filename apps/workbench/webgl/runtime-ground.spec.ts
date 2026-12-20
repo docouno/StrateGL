@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { rendered, runtimePage } from './runtime-fixture';
+import { rendered, runtimePage, startFrames } from './runtime-fixture';
 
 for (const viewMode of ['plan', 'isometric'] as const) {
   test(`matches a solid outline joint across whole and split spans in ${viewMode}`, async ({
@@ -431,3 +431,68 @@ for (const dpr of [1, 2]) {
     });
   });
 }
+
+test('rechecks the line program when a selected object changes height or gains focus', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene, pack } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(scene()),
+      worldPack: pack(),
+      viewMode: 'isometric',
+      reducedMotion: true,
+    });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 64 }, 0);
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, gl, step, area } = window.runtimeLab;
+    const draw = gl.drawArraysInstanced.bind(gl);
+    const programs: boolean[] = [];
+    const buffers = new Set<WebGLBuffer>();
+    gl.drawArraysInstanced = (...args) => {
+      // Only mutable contours reserve cut coordinates in this scene.
+      if (gl.getVertexAttrib(6, gl.VERTEX_ATTRIB_ARRAY_ENABLED)) {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram;
+        programs.push(gl.getUniformLocation(program, 'u_dash') !== null);
+        buffers.add(gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) as WebGLBuffer);
+      }
+      draw(...args);
+    };
+    const read = () => {
+      programs.length = 0;
+      step();
+      return { programs: [...programs], pixels: area(256, 146, 128, 128) };
+    };
+    engine.interaction.select('test-0');
+    const raised = read();
+    engine.patchAttribute('test-0', 'height', 0);
+    const flat = read();
+    engine.patchAttribute('test-0', 'height', 1);
+    const restored = read();
+    const reused = buffers.size;
+    engine.patchAttribute('test-0', 'height', 0);
+    engine.interaction.setFocus('test-0');
+    const focused = read();
+    engine.interaction.setFocus(null);
+    const selected = read();
+    return {
+      reused,
+      programs: [raised, flat, restored, focused, selected].map((frame) => frame.programs),
+      restored: raised.pixels.every((x, i) => x === restored.pixels[i]),
+      selected: flat.pixels.every((x, i) => x === selected.pixels[i]),
+      distinct: flat.pixels.some((x, i) => x !== focused.pixels[i]),
+      error: gl.getError(),
+    };
+  });
+  expect(proof).toEqual({
+    reused: 1,
+    programs: [[true], [false], [true], [true], [false]],
+    restored: true,
+    selected: true,
+    distinct: true,
+    error: 0,
+  });
+});
