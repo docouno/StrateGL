@@ -269,7 +269,7 @@ await collect('pyramid', 'run.', (pyramid) => {
         if (status !== 'unverified') {
           if (!memory) {
             for (const phase of [phases.initial, phases.replacement]) {
-              checkMapPresentation(phase.presentation);
+              checkMapPresentation(phase);
             }
           }
           verified(pyramid, pyramid, phases.initial.stats.gpuRenderer);

@@ -12,7 +12,8 @@ export function checkMemoryReplay(memory) {
   );
 }
 
-export function checkMapPresentation(p) {
+export function checkMapPresentation(phase) {
+  const p = phase?.presentation;
   assert(
     p &&
       Number.isSafeInteger(p.sequence?.source_id) &&
@@ -23,6 +24,8 @@ export function checkMapPresentation(p) {
       Number.isFinite(p.startUs) &&
       Number.isFinite(p.submittedUs) &&
       Number.isFinite(p.presentedUs) &&
+      p.startUs === phase.marksUs?.start &&
+      p.submittedUs === phase.marksUs?.['draw:' + phase.frameId] &&
       p.startUs < p.submittedUs &&
       p.submittedUs < p.presentedUs &&
       Number.isFinite(p.elapsedMs) &&

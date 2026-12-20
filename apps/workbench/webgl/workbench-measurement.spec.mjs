@@ -275,7 +275,13 @@ test('requires the memory replay and both map presentations when rechecking evid
     animationId: 'frame',
     sequence: { source_id: 4294967297, sequence_number: 14 },
   };
-  checkMapPresentation(presentation);
+  const phase = { frameId: 2, marksUs: { start: 1000, 'draw:2': 2000 }, presentation };
+  const check = (value) => checkMapPresentation({ ...phase, presentation: value });
+  check(presentation);
+  expect(() => checkMapPresentation({ ...phase, frameId: 3 })).toThrow('presentation');
+  expect(() =>
+    checkMapPresentation({ ...phase, marksUs: { ...phase.marksUs, start: 3000 } }),
+  ).toThrow('presentation');
   for (const sequence of [
     undefined,
     {},
@@ -284,13 +290,11 @@ test('requires the memory replay and both map presentations when rechecking evid
     { source_id: 3, sequence_number: 0.5 },
     { source_id: Number.MAX_SAFE_INTEGER + 1, sequence_number: 14 },
   ]) {
-    expect(() => checkMapPresentation({ ...presentation, sequence })).toThrow('presentation');
+    expect(() => check({ ...presentation, sequence })).toThrow('presentation');
   }
-  expect(() => checkMapPresentation({ ...presentation, submittedUs: 5000 })).toThrow(
-    'presentation',
-  );
-  expect(() => checkMapPresentation(undefined)).toThrow('presentation');
-  expect(() => checkMapPresentation({ ...presentation, elapsedMs: 1 })).toThrow('presentation');
+  expect(() => check({ ...presentation, submittedUs: 5000 })).toThrow('presentation');
+  expect(() => check(undefined)).toThrow('presentation');
+  expect(() => check({ ...presentation, elapsedMs: 1 })).toThrow('presentation');
 });
 
 test('finishes traces even when events arrive early and abandons a disconnected stream', async () => {
