@@ -182,6 +182,11 @@ export function observeNavigation() {
   tap('vertexAttribPointer', ([location, size, , , , offset]) => {
     if (vao && !meshes.has(vao)) {
       const handle = bound.get(gl.ARRAY_BUFFER);
+      // A prepared surface borrows template vertices before its first
+      // instance stream. This VAO has no scene data or instance draws.
+      if (handle.kind === 'template') {
+        return;
+      }
       handle.kind =
         location === 3 ? 'volume' : size === 4 ? 'ground' : handle.dynamic ? 'outline' : 'line';
       if (handle.kind === 'ground') {

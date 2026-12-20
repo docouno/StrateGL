@@ -297,7 +297,11 @@ function createBackend(
   // During restoration only the CPU descriptors are live. A host may
   // revoke or replace them synchronously inside an upload. Reconcile
   // just the differences before publishing this renderer generation.
-  function syncRetained(generation: WebGLRenderer, current: () => boolean): boolean {
+  function syncRetained(
+    generation: WebGLRenderer,
+    current: () => boolean,
+    prepareSurface: boolean,
+  ): boolean {
     let uploadedAtlas: AtlasData | null | undefined = null;
     const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
     const uploadedChunks = new Map<ResourceId, RegisteredChunk | null>();
@@ -377,6 +381,10 @@ function createBackend(
       generation.resources.check('Upload retained scene chunks');
       if (stillSyncing()) {
         const name = rendererName(context);
+        if (prepareSurface && stillSyncing()) {
+          prepareSurface = false;
+          generation.prepareSurfaceDraws();
+        }
         if (stillSyncing()) {
           gpuRenderer = name;
           return true;
@@ -466,7 +474,7 @@ function createBackend(
             options.beforeSceneUpload?.();
           }
         }
-        if (!syncRetained(generation, current)) {
+        if (!syncRetained(generation, current, prepared !== undefined)) {
           return;
         }
       } catch (cause) {

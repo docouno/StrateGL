@@ -497,6 +497,50 @@ export class WebGLRenderer {
     resources.check('Initialize renderer');
   }
 
+  /**
+   * Some drivers specialize a linked program only on its first draw.
+   * Queue the field and outline pipelines while waiting for the first RAF.
+   * A zero viewport on the offscreen target produces no pixels.
+   */
+  prepareSurfaceDraws(): void {
+    const { gl, outlines } = this;
+    const template = this.templates.values().next().value;
+    if (!outlines || !this.width || !this.height || !template?.count) {
+      return;
+    }
+    const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
+    try {
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, template.vertices);
+      // Engine templates have at least one quad. Reuse 16 of their floats
+      // for all inputs up to the last endpoint attribute. Constant inputs
+      // can trigger another driver specialization on the first frame.
+      for (let location = 0; location <= 9; location++) {
+        gl.enableVertexAttribArray(location);
+        gl.vertexAttribPointer(location, 4, gl.FLOAT, false, 0, 0);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+      gl.viewport(0, 0, 0, 0);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      gl.useProgram(this.ground.program);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.useProgram(outlines.program);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.resources.deferCheck('Prepare surface draws');
+    } finally {
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindVertexArray(null);
+      this.resources.remove(vao);
+      gl.useProgram(null);
+      gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    }
+    gl.flush();
+  }
+
   private createTargets(): void {
     const { gl, resources } = this;
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
@@ -1879,6 +1923,10 @@ export class WebGLRenderer {
   ): number | undefined {
     this.drawInterrupted = false;
     this.enteredResolve = false;
+    this.resources.checkDeferred();
+    if (this.drawInterrupted) {
+      return;
+    }
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;

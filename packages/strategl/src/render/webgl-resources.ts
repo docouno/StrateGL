@@ -20,6 +20,7 @@ export interface ShaderSource<U extends string> {
 }
 
 export class GLResources {
+  private deferredCheck: string | undefined;
   private readonly owned = new Map<object, () => void>();
 
   constructor(readonly gl: WebGL2RenderingContext) {}
@@ -52,7 +53,20 @@ export class GLResources {
     this.owned.clear();
   }
 
+  // The next upload check also sees earlier errors. Avoid a second
+  // synchronous round trip when a new scene already performed that check.
+  deferCheck(operation: string): void {
+    this.deferredCheck = operation;
+  }
+
+  checkDeferred(): void {
+    if (this.deferredCheck) {
+      this.check(this.deferredCheck);
+    }
+  }
+
   check(operation: string): void {
+    this.deferredCheck = undefined;
     const error = this.gl.getError();
     if (error !== this.gl.NO_ERROR) {
       throw new WebGL2Error(

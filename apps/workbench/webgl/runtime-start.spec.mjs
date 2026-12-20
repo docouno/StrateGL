@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { observeNavigation } from '../benchmark/navigation-metrics-page.mjs';
 import { delivery, limits } from './pyramid-fixture.js';
 
 // Serve the shipped ESM. Hold only modules that are still missing after
@@ -504,3 +505,104 @@ for (const [owner, visibility] of [
     },
   );
 }
+
+test('prepares the field and outlines without exposing a frame or retaining a scratch VAO', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  await page.evaluate(observeNavigation);
+  const result = await page.evaluate(async () => {
+    const { host, scene, mountAsync } = window.testMount;
+    const gl = WebGL2RenderingContext.prototype;
+    const draw = gl.drawArrays;
+    const primed = [];
+    let scratch;
+    let frames = 0;
+    gl.drawArrays = function (...args) {
+      const offscreen = this.getParameter(this.DRAW_FRAMEBUFFER_BINDING) !== null;
+      const area = Array.from(this.getParameter(this.VIEWPORT));
+      if (offscreen && !area[2] && !area[3]) {
+        scratch = this.getParameter(this.VERTEX_ARRAY_BINDING);
+        primed.push({
+          frames,
+          count: args[2],
+          buffer: !!this.getVertexAttrib(0, this.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),
+        });
+      }
+      return draw.apply(this, args);
+    };
+    const done = Promise.withResolvers();
+    const engine = await mountAsync(host, {
+      scene,
+      onFrame() {
+        frames++;
+        done.resolve();
+      },
+    });
+    window.__measureNavigation({ type: 'mount', engine });
+    await done.promise;
+    const context = host.querySelector('canvas').getContext('webgl2');
+    const stats = engine.getStats();
+    const result = {
+      primed,
+      released: !!scratch && !context.isVertexArray(scratch),
+      first: stats.frameId,
+      frames,
+      size: Array.from(context.getParameter(context.VIEWPORT)),
+      state: stats.state,
+      error: context.getError(),
+      target: engine.interaction.getTarget('obj')?.id,
+    };
+    engine.dispose();
+    return result;
+  });
+  const pass = { frames: 0, count: 4, buffer: true };
+  expect(result).toEqual({
+    primed: [pass, pass],
+    released: true,
+    first: 1,
+    frames: 1,
+    size: [0, 0, 320, 180],
+    state: 'ready',
+    error: 0,
+    target: 'obj',
+  });
+});
+
+test('rejects a failed surface preparation before publishing a visible frame', async ({ page }) => {
+  const gate = await fixture(page);
+  gate.release();
+  const result = await page.evaluate(async () => {
+    const { host, scene, mountAsync } = window.testMount;
+    const gl = WebGL2RenderingContext.prototype;
+    const draw = gl.drawArrays;
+    let frames = 0;
+    let injected = false;
+    const done = Promise.withResolvers();
+    gl.drawArrays = function (...args) {
+      if (!injected && !this.getParameter(this.VIEWPORT)[2]) {
+        injected = true;
+        this.enable(0xffffffff);
+      }
+      return draw.apply(this, args);
+    };
+    const engine = await mountAsync(host, {
+      scene,
+      onStateChange(state) {
+        if (state === 'failed') {
+          done.resolve();
+        }
+      },
+      onFrame() {
+        frames++;
+        done.resolve();
+      },
+    });
+    await done.promise;
+    const state = engine.getStats().state;
+    engine.dispose();
+    return { state, frames, injected };
+  });
+  expect(result).toEqual({ state: 'failed', frames: 0, injected: true });
+});
