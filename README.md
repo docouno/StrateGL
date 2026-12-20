@@ -2,7 +2,7 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, routes individual edges, packs scenes and builds spatial indexes, and `strategl/worker` runs the [progressive layout worker](docs/worker.md) with automatic main-thread fallback.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. All entry points are safe to import in Node. Use [`strategl/start`](docs/engine.md#load-the-engine-on-demand) to start WebGL while loading the engine. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, routes individual edges, packs scenes and builds spatial indexes, and `strategl/worker` runs the [progressive layout worker](docs/worker.md) with automatic main-thread fallback.
 - [`apps/workbench`](apps/workbench) is a full-screen visual workbench for exploring Prisms scenes, inspecting the specimen catalog, and measuring the public engine.
 
 To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-graph), pass `graph` and an instance budget to `mount`. Try `/?scene=progressive-mixed` or `/?scene=progressive-100k&mode=plan` in Workbench.

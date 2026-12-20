@@ -2,7 +2,7 @@ import { defineConfig } from 'tsdown';
 
 export default defineConfig([
   {
-    entry: ['src/index.ts', 'src/layout.ts', 'src/worker.ts'],
+    entry: ['src/index.ts', 'src/layout.ts', 'src/worker.ts', 'src/start.ts'],
     format: ['esm'],
     minify: true,
     // Let browsers parse the embedded font and the runtime in parallel.

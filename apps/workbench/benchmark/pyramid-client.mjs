@@ -1,4 +1,4 @@
-import { mount } from 'strategl';
+import { mountAsync } from 'strategl/start';
 
 async function read(response, path, budget) {
   const length = Number(response.headers.get('content-length'));
@@ -104,7 +104,7 @@ export function start({ limits, maxInstances, mode, cache }, initialRef) {
     const timeout = setTimeout(() => ready.reject(new Error('No selectable frame')), 30000);
     try {
       if (!engine) {
-        engine = mount(document.querySelector('main'), { scene, ...options });
+        engine = await mountAsync(document.querySelector('main'), { scene, ...options });
         mark('mounted');
       } else {
         engine.setScene(scene, { lod });

@@ -2,7 +2,6 @@ import { pointAt } from '../segment.js';
 import { isTypedArray, typedArrayLength } from '../guards.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
 import { LABEL_STRIDE, type LabelBatches } from './label-batch.js';
-import { FONT_HEIGHT, FONT_WIDTH, fontPixels } from '../labels/font.js';
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
@@ -1593,9 +1592,9 @@ export class WebGLRenderer {
     return submitted;
   }
 
-  private createLabels(): Labels {
+  private createLabels(range: number): Labels {
     const { gl, resources } = this;
-    const program = new GLProgram(resources, createLabelShaders());
+    const program = new GLProgram(resources, createLabelShaders(range));
     program.finish(resources);
     gl.useProgram(program.program);
     gl.uniform1i(program.locations.u_msdf, 0);
@@ -1604,7 +1603,11 @@ export class WebGLRenderer {
     return { program };
   }
 
-  private allocateLabelTexture(labels: Labels, key: 'msdf' | 'sdf' | 'runs'): void {
+  private allocateLabelTexture(
+    labels: Labels,
+    key: 'msdf' | 'sdf' | 'runs',
+    batch: LabelBatches,
+  ): void {
     const { gl, resources } = this;
     gl.activeTexture(key === 'msdf' ? gl.TEXTURE0 : key === 'sdf' ? gl.TEXTURE1 : gl.TEXTURE2);
     if (this.drawInterrupted) {
@@ -1620,12 +1623,12 @@ export class WebGLRenderer {
           gl.TEXTURE_2D,
           0,
           gl.RGBA8,
-          FONT_WIDTH,
-          FONT_HEIGHT,
+          batch.font.width,
+          batch.font.height,
           0,
           gl.RGBA,
           gl.UNSIGNED_BYTE,
-          fontPixels(),
+          batch.font.pixels(),
         );
         resources.check('Upload label atlas');
         if (!this.drawInterrupted) {
@@ -1647,19 +1650,19 @@ export class WebGLRenderer {
   private bindLabelTextures(labels: Labels, batch: LabelBatches): void {
     const { gl } = this;
     if (batch.msdf && !labels.msdf) {
-      this.allocateLabelTexture(labels, 'msdf');
+      this.allocateLabelTexture(labels, 'msdf', batch);
       if (this.drawInterrupted) {
         return;
       }
     }
     if (batch.sdf && !labels.sdf) {
-      this.allocateLabelTexture(labels, 'sdf');
+      this.allocateLabelTexture(labels, 'sdf', batch);
       if (this.drawInterrupted) {
         return;
       }
     }
     if (batch.runs && !labels.runs) {
-      this.allocateLabelTexture(labels, 'runs');
+      this.allocateLabelTexture(labels, 'runs', batch);
       if (this.drawInterrupted) {
         return;
       }
@@ -1765,7 +1768,7 @@ export class WebGLRenderer {
     const { gl } = this;
     const count = layer === 'ground' ? batch.groundCount : batch.screenCount;
     try {
-      const labels = (this.labels ??= this.createLabels());
+      const labels = (this.labels ??= this.createLabels(batch.font.range));
       if (this.drawInterrupted) {
         return 0;
       }

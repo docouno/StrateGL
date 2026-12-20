@@ -5,8 +5,8 @@ import type { Locator, Page } from '@playwright/test';
 
 // Follow the local static imports emitted by the package build, including
 // consecutive minified imports. The graph excludes separate entry points.
-export function engineModules(read: (path: string) => string): Set<string> {
-  const files = new Set(['index.mjs']);
+export function engineModules(read: (path: string) => string, entry = 'index.mjs'): Set<string> {
+  const files = new Set([entry]);
   const imports = /(?:^|;)\s*import\s*(?:[^'"\n;]*\bfrom\s*)?["']\.\/([\w-]+\.mjs)["']/gm;
   for (const file of files) {
     for (const [, dependency] of read(file).matchAll(imports)) {

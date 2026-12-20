@@ -33,6 +33,12 @@ export interface LabelPage {
 
 /** Counts are in quads. Storage is owned and reused by placement. */
 export interface LabelBatches {
+  readonly font: {
+    readonly width: number;
+    readonly height: number;
+    readonly range: number;
+    pixels(): Uint8Array<ArrayBuffer>;
+  };
   readonly lightInk: boolean;
   readonly msdf: boolean;
   readonly sdf: LabelPage | undefined;

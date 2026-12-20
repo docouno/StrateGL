@@ -1,3 +1,5 @@
+import type { PendingSurface } from '../render/webgl-surface.js';
+import { mounted, mountView } from './mount-host.js';
 import {
   prepareHighlight,
   preparePyramidHighlight,
@@ -281,7 +283,6 @@ type Fit = {
   readonly options: Required<FitOptions>;
   readonly automatic: boolean;
 };
-const mounted = new WeakSet<object>();
 const borrowed = new WeakSet<SceneSnapshot>();
 
 function fitTargetBounds(
@@ -361,12 +362,15 @@ function checkVisibility(visible: boolean): void {
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
-  let view = container?.ownerDocument?.defaultView;
-  check(
-    view !== null && view !== undefined && container instanceof view.HTMLElement,
-    'Expected an HTML mount container',
-  );
-  check(!mounted.has(container), 'Container already has a mounted engine');
+  return installEngine(container, options);
+}
+
+export function installEngine(
+  container: Surface,
+  options: EngineOptions,
+  pending?: PendingSurface,
+): Engine {
+  let view: (Window & typeof globalThis) | null = mountView(container);
   check(isPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
   const hasScene = initial !== undefined && initial !== null;
@@ -419,7 +423,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   surface.tabIndex = 0;
   surface.style.cssText =
     'position:relative;box-sizing:border-box;width:100%;height:100%;overflow:hidden;touch-action:none';
-  const canvas = doc.createElement('canvas');
+  const canvas = pending?.canvas ?? doc.createElement('canvas');
   canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   canvas.setAttribute('aria-hidden', 'true');
   const lifecycle = new view.AbortController();
@@ -3111,28 +3115,32 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     // This first layout is only a storage hint. ResizeObserver still publishes
     // the camera size, and each frame confirms the live layout before drawing.
     const size = surfaceSize.readSize();
-    backend = createOwnedWebGL2Backend(canvas, {
-      initialSize: { width: size.width * dpr, height: size.height * dpr },
-      // Start the Worker before color format queries, then initialize the
-      // target during layout instead of blocking the first visible frame.
-      deferTarget: hasGraph,
-      invalidate,
-      onStateChange: notifyState,
-      beforeSceneUpload() {
-        // The request may have changed while frames were suspended. Only the
-        // next frame should install new pages, including after context loss.
-        cache?.trace.resetAnchors();
-        if (
-          backend &&
-          residentEdge &&
-          (scene?.storage === 'pyramid' || residentEdge !== requested)
-        ) {
-          const previous = residentEdge;
-          residentEdge = undefined;
-          previous.release(backend);
-        }
+    backend = createOwnedWebGL2Backend(
+      canvas,
+      {
+        initialSize: { width: size.width * dpr, height: size.height * dpr },
+        // Start the Worker before color format queries, then initialize the
+        // target during layout instead of blocking the first visible frame.
+        deferTarget: hasGraph,
+        invalidate,
+        onStateChange: notifyState,
+        beforeSceneUpload() {
+          // The request may have changed while frames were suspended. Only the
+          // next frame should install new pages, including after context loss.
+          cache?.trace.resetAnchors();
+          if (
+            backend &&
+            residentEdge &&
+            (scene?.storage === 'pyramid' || residentEdge !== requested)
+          ) {
+            const previous = residentEdge;
+            residentEdge = undefined;
+            previous.release(backend);
+          }
+        },
       },
-    });
+      pending,
+    );
     previews = createPreviews(backend);
     registerPack(backend, world);
     // Keep the new canvas private until the backend owns its WebGL context.

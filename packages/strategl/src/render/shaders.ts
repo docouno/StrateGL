@@ -1,4 +1,3 @@
-import { FONT_RANGE } from '../labels/font.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import { LABEL_ATLAS_SIZE, SDF_RANGE } from './label-batch.js';
 import type { ShaderSource } from './webgl-resources.js';
@@ -611,7 +610,7 @@ void main() {
   };
 }
 
-export function createLabelShaders(): ShaderSource<LabelUniform> {
+export function createLabelShaders(range: number): ShaderSource<LabelUniform> {
   return {
     name: 'labels',
     uniforms: [
@@ -685,7 +684,7 @@ void main() {
   // projected em normal as a lower bound when the local gradient collapses.
   float scale = v_kind == 3.0
     ? float(${LABEL_ATLAS_SIZE}) / float(${SDF_RANGE})
-    : float(textureSize(u_msdf, 0).y) / float(${FONT_RANGE});
+    : float(textureSize(u_msdf, 0).y) / float(${range});
   vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * scale;
   vec3 ink = u_lightInk ? vec3(0.90) : vec3(0.009);
   vec3 paper = mix(u_field, u_lightInk ? vec3(0.008) : vec3(1.0), 0.6);

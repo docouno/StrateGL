@@ -10,7 +10,7 @@ import { buildDigest, engineModules } from './driver.ts';
 
 const shell =
   '<!doctype html><meta charset=utf-8><title>Precomputed map</title>' +
-  '<script type="importmap">{"imports":{"strategl":"/index.mjs"}}</script>' +
+  '<script type="importmap">{"imports":{"strategl/start":"/start.mjs"}}</script>' +
   '<link rel="icon" href="data:,"><body style="margin:0"><main style="width:1280px;height:720px"></main>';
 
 // Preload a bounded pair of responses for each edition. Disk I/O never runs
@@ -27,7 +27,13 @@ async function startServer(dir, host) {
     }
   }
   // Template contents are inert until the measured opening starts.
-  const modules = engineModules((name) => files.get('/' + name).toString('utf8'));
+  const read = (name) => files.get('/' + name).toString('utf8');
+  const modules = engineModules(read, 'start.mjs');
+  for (const name of engineModules(read)) {
+    if (name !== 'index.mjs') {
+      modules.add(name);
+    }
+  }
   const links = Array.from(modules, (name) => '<link rel="modulepreload" href="/' + name + '">');
   files.set('/', Buffer.from(shell + '<template>' + links.join('') + '</template>'));
   const hashes = new Map(

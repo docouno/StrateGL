@@ -108,7 +108,7 @@ Change all applicable keys. Never reuse the same tuple for different contents. G
 Run this browser module with a bundler or an import map. It assumes a trusted, size-limited static server for the example files. For a streaming provider, see how [Workbench caps decoded responses](../apps/workbench/src/precomputed.ts).
 
 ```js
-import { mount } from 'strategl';
+import { mountAsync } from 'strategl/start';
 
 const root = await (await fetch('./root.json')).json();
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -151,7 +151,7 @@ const source = {
 };
 const host = document.body.appendChild(document.createElement('div'));
 host.style.height = '480px';
-const engine = mount(host, {
+const engine = await mountAsync(host, {
   scene: { source, limits, cache },
   lod: { maxInstances: 32_000 },
   viewMode: 'plan',
@@ -165,7 +165,7 @@ const engine = mount(host, {
 });
 ```
 
-Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet and the latest label visibility setting. You can call `engine.setLabelsVisible(false)` immediately, including while `engine.pyramid` is still `null`. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
+The [asynchronous entry](engine.md#load-the-engine-on-demand) resolves with the engine handle. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet and the latest label visibility setting. You can call `engine.setLabelsVisible(false)` immediately, including while `engine.pyramid` is still `null`. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
 
 Forward the signal supplied to each `loadPart`, `locate` or `loadEntityEdges` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 

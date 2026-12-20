@@ -1,3 +1,4 @@
+import { mountAsync } from 'strategl/start';
 import {
   compileWorldPack,
   createFrameLoop,
@@ -108,6 +109,7 @@ declare const leakedRootVersion: LeakedRootSnapshotVersion;
 declare const leakedLayoutVersion: LeakedLayoutSnapshotVersion;
 declare const input: LayoutGraph;
 declare const options: LayoutOptions;
+void mountAsync;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
 const router: EdgeRouter = createEdgeRouter(layout);

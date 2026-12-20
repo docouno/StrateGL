@@ -33,6 +33,7 @@ import {
 } from './descriptors.js';
 import { WebGLRenderer, type DetailBlend } from './webgl-renderer.js';
 import { WebGL2Error } from './webgl-resources.js';
+import { canPrepare, openContext, type PendingSurface } from './webgl-surface.js';
 
 export type { DetailBlend };
 
@@ -116,8 +117,9 @@ export function createExperimentalLodBackend(
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
+  pending?: PendingSurface,
 ): OwnedWebGL2Backend {
-  const { backend, scene } = createBackend(canvas, options, true);
+  const { backend, scene } = createBackend(canvas, options, true, false, pending);
   return Object.assign(backend, scene);
 }
 
@@ -153,40 +155,11 @@ function createBackend(
   options: OwnedBackendOptions,
   ownsContext: boolean,
   experimentalLod = false,
+  pending?: PendingSurface,
 ) {
-  // Keep speculative storage within 64 MiB (RGBA8 canvas, RGBA16F color
-  // and a 32-bit depth slot per pixel). Large or fractional layouts wait
-  // for the normal device-clamped resize, as do hidden surfaces.
-  const { width = 0, height = 0 } = (ownsContext && options.initialSize) || {};
-  const sizeKnown =
-    Number.isInteger(width) &&
-    Number.isInteger(height) &&
-    width > 0 &&
-    height > 0 &&
-    width <= 4096 &&
-    height <= 4096 &&
-    width * height <= 4 * 1024 * 1024;
-  if (sizeKnown) {
-    canvas.width = width;
-    canvas.height = height;
-  }
-  let gl: WebGL2RenderingContext | null;
-  try {
-    gl = canvas.getContext('webgl2', {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-      // The owned canvas receives only the fullscreen resolve. All depth
-      // testing uses the shared offscreen DEPTH_COMPONENT24 attachment.
-      depth: !ownsContext,
-    });
-  } catch {
-    gl = null;
-  }
-  if (!gl) {
-    throw new WebGL2Error('WEBGL2_UNAVAILABLE', 'A WebGL 2 canvas context is required');
-  }
-  const context = gl;
+  const size = ownsContext ? options.initialSize : undefined;
+  const sizeKnown = canPrepare(size);
+  const context = pending?.context ?? openContext(canvas, ownsContext, size);
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let gpuRenderer: string | null = null;
@@ -411,7 +384,7 @@ function createBackend(
     return false;
   }
 
-  function start(freshOwnedContext: boolean): void {
+  function start(freshOwnedContext: boolean, prepared?: PendingSurface): void {
     if (state !== 'pending') {
       return;
     }
@@ -422,7 +395,7 @@ function createBackend(
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
     const prepare = freshOwnedContext && sizeKnown;
-    const beforeLink = prepare && !options.deferTarget;
+    const beforeLink = prepared !== undefined || (prepare && !options.deferTarget);
     try {
       // Only a handoff or restoration can leave earlier errors to drain.
       // On a fresh canvas this query can stall before the first shader command.
@@ -435,7 +408,8 @@ function createBackend(
       if (token !== epoch) {
         return;
       }
-      generation = new WebGLRenderer(context, ownsContext, experimentalLod, beforeLink);
+      generation =
+        prepared?.take() ?? new WebGLRenderer(context, ownsContext, experimentalLod, beforeLink);
       if (token !== epoch) {
         generation.dispose();
         return;
@@ -508,7 +482,8 @@ function createBackend(
       }
     }
 
-    if (beforeLink) {
+    // Let an async caller receive its engine before a ready callback.
+    if (beforeLink && !prepared) {
       queueMicrotask(waitForPrograms);
     } else {
       pollTimer = setTimeout(waitForPrograms, 0);
@@ -620,7 +595,7 @@ function createBackend(
 
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
-  start(ownsContext);
+  start(ownsContext, pending);
 
   function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {
