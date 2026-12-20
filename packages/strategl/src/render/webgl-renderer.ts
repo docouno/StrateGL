@@ -568,19 +568,20 @@ export class WebGLRenderer {
     try {
       for (const chunk of this.chunks.values()) {
         for (const mesh of chunk.volumes) {
-          if (typeof mesh.material !== 'string') {
-            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
-            const rows = { first: 0, end: mesh.material.length, slots: mesh.slots };
-            if (drawnRows(rows) > 0) {
-              gl.bufferSubData(
-                gl.ARRAY_BUFFER,
-                4 * mesh.regionOffset,
-                this.packRegions(mesh.material, rows),
-              );
-              if (isCurrent && !isCurrent()) {
-                return;
-              }
-            }
+          // A shared region must stay current even when all slots are
+          // hidden. A geometry-only patch can reveal them later.
+          const { material, regionOffset, slots } = mesh;
+          if (!regionOffset || (!mesh.count && typeof material !== 'string')) {
+            continue;
+          }
+          const regions =
+            typeof material === 'string'
+              ? new Float32Array(atlas.uvRegions.get(material)!)
+              : this.packRegions(material, { first: 0, end: material.length, slots });
+          gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 4 * regionOffset, regions);
+          if (isCurrent && !isCurrent()) {
+            return;
           }
         }
       }
@@ -1037,11 +1038,16 @@ export class WebGLRenderer {
         const attributeOffset = capacity * VOLUME_INSTANCE_STRIDE;
         const regionOffset = attributeOffset + capacity * ATTRIBUTE_STRIDE;
         const perInstance = typeof batch.material !== 'string';
-        const words = regionOffset + (perInstance ? capacity * MATERIAL_STRIDE : 0);
+        // Keep one vertex layout for both material modes. A divisor equal
+        // to the batch capacity broadcasts a single UV rect to all rows.
+        const regionCount = perInstance ? capacity : Math.min(capacity, 1);
+        const words = regionOffset + regionCount * MATERIAL_STRIDE;
         const data = new Float32Array(words);
         packVolumes(batch.geometry, rows, data);
         this.decodeAttributes(batch.attributes, rows, data.subarray(attributeOffset, regionOffset));
-        if (perInstance) {
+        if (capacity && !perInstance) {
+          data.set(this.atlas!.uvRegions.get(batch.material)!, regionOffset);
+        } else if (capacity && perInstance) {
           this.packRegions(batch.material, rows, data.subarray(regionOffset));
         }
         const mesh = this.mesh(data, drawnRows(rows), true);
@@ -1055,9 +1061,13 @@ export class WebGLRenderer {
         this.attribute(6, 3, VOLUME_INSTANCE_STRIDE, 9, 1);
         this.attribute(7, 3, VOLUME_INSTANCE_STRIDE, 12, 1);
         this.attribute(8, 4, ATTRIBUTE_STRIDE, attributeOffset, 1);
-        if (perInstance) {
-          this.attribute(9, 4, MATERIAL_STRIDE, regionOffset, 1);
-        }
+        this.attribute(
+          9,
+          4,
+          MATERIAL_STRIDE,
+          regionOffset,
+          perInstance ? 1 : Math.max(1, capacity),
+        );
         const template = this.templates.get(batch.template)!;
         this.templateInputs(template);
         volumes.push({
@@ -1544,8 +1554,6 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.masks);
 
-    let lastMaterial: ResourceId | null = null;
-    let lastPerInstance: boolean | undefined;
     let submitted = 0;
     for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
@@ -1569,16 +1577,6 @@ export class WebGLRenderer {
         const mesh = meshes[j]!;
         if (mesh.count === 0) {
           continue;
-        }
-        const perInstance = typeof mesh.material !== 'string';
-        if (perInstance !== lastPerInstance) {
-          gl.uniform1i(u.u_instanceRegion, Number(perInstance));
-          lastPerInstance = perInstance;
-        }
-        if (typeof mesh.material === 'string' && mesh.material !== lastMaterial) {
-          const region = atlas.uvRegions.get(mesh.material)!;
-          gl.uniform4f(u.u_region, region[0], region[1], region[2], region[3]);
-          lastMaterial = mesh.material;
         }
         gl.bindVertexArray(mesh.vao);
         gl.drawElementsInstanced(

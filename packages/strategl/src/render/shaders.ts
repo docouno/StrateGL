@@ -18,8 +18,6 @@ export type VolumeUniform =
   | 'u_assemblyRay'
   | 'u_albedo'
   | 'u_masks'
-  | 'u_region'
-  | 'u_instanceRegion'
   | 'u_accentTint'
   | 'u_outlineTint'
   | 'u_monochrome';
@@ -140,8 +138,6 @@ export function createVolumeShaders(
       'u_depthShift',
       'u_albedo',
       'u_masks',
-      'u_region',
-      'u_instanceRegion',
       'u_accentTint',
       'u_outlineTint',
       'u_monochrome',
@@ -166,8 +162,6 @@ uniform vec3 u_outlineTint;
 uniform bool u_monochrome;
 uniform float u_depthScale;
 uniform vec2 u_depthShift;
-uniform vec4 u_region;
-uniform bool u_instanceRegion;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
@@ -282,7 +276,7 @@ void main() {
   if (u_monochrome) tint = vec3(dot(tint, vec3(0.2126, 0.7152, 0.0722)));
   v_tintEmissive = vec4(tint, a_tintEmissive.a);
   v_logScale = a_logScale;
-  v_region = u_instanceRegion ? a_region : u_region;
+  v_region = a_region;
 }
 `,
     fragment:
