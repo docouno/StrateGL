@@ -19,27 +19,41 @@ export function engineModules(read: (path: string) => string): Set<string> {
 // Install before the timed import. A visible window on a second monitor
 // can lose and regain focus without ever becoming hidden.
 export function monitorDisplay(waitForActivation = false) {
-  let interrupted = document.hidden || !document.hasFocus();
-  // An empty window may be mapped before its first native focus. Start
-  // watching in the same task that observes activation, before any inputs.
-  if (waitForActivation && interrupted) {
-    return false;
+  const focused = () => !document.hidden && document.hasFocus();
+  let active = focused();
+  let interrupted = !waitForActivation && !active;
+  // Focus can arrive and leave again before bringToFront resolves. Arm
+  // from the native event, independently of the controller's next poll.
+  function activate() {
+    active ||= focused();
   }
   function interrupt() {
-    interrupted = true;
+    interrupted ||= active;
   }
+  window.addEventListener('focus', activate);
   window.addEventListener('blur', interrupt);
-  document.addEventListener('visibilitychange', interrupt);
+  document.addEventListener('visibilitychange', () => {
+    if (active) {
+      interrupt();
+    } else {
+      activate();
+    }
+  });
   Object.defineProperty(window, 'displayInterrupted', {
     get() {
+      activate();
+      if (!active && !interrupted) {
+        return undefined;
+      }
       const origin = (window as Window & { __m1WindowOrigin?: [number, number] }).__m1WindowOrigin;
       if (origin && (window.screenX !== origin[0] || window.screenY !== origin[1])) {
         interrupt();
       }
-      return interrupted || document.hidden || !document.hasFocus();
+      interrupted ||= !focused();
+      return interrupted;
     },
   });
-  return true;
+  return active;
 }
 
 export function buildDigest(files: ReadonlyMap<string, string>): string {

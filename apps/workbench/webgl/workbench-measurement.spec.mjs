@@ -124,8 +124,8 @@ test('selects an inactive empty tab once and stops if activation fails', async (
     async bringToFront() {
       calls.push('select');
     },
-    async waitForFunction(_, wait, options) {
-      expect(wait).toBe(true);
+    async waitForFunction(_, arg, options) {
+      expect(arg).toBeUndefined();
       expect(options.timeout).toBe(5000);
       calls.push('wait');
       throw new Error('No activation');

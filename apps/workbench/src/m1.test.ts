@@ -86,12 +86,34 @@ it('waits for the empty window only until its first real activation', () => {
   try {
     expect(monitorDisplay(true)).toBe(false);
     page.hidden = false;
-    expect(monitorDisplay(true)).toBe(false);
-    expect(target).not.toHaveProperty('displayInterrupted');
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(target).toHaveProperty('displayInterrupted', undefined);
     focused = true;
-    expect(monitorDisplay(true)).toBe(true);
+    target.dispatchEvent(new Event('focus'));
     expect(target).toHaveProperty('displayInterrupted', false);
     target.dispatchEvent(new Event('blur'));
+    expect(target).toHaveProperty('displayInterrupted', true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('retains a focus loss even before the first activation poll', () => {
+  const target = new EventTarget();
+  let focused = false;
+  vi.stubGlobal('window', target);
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), { hidden: false, hasFocus: () => focused }),
+  );
+  try {
+    expect(monitorDisplay(true)).toBe(false);
+    focused = true;
+    target.dispatchEvent(new Event('focus'));
+    focused = false;
+    target.dispatchEvent(new Event('blur'));
+    focused = true;
+    target.dispatchEvent(new Event('focus'));
     expect(target).toHaveProperty('displayInterrupted', true);
   } finally {
     vi.unstubAllGlobals();
