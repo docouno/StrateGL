@@ -3135,9 +3135,9 @@ export function installEngine(
       canvas,
       {
         initialSize: { width: size.width * dpr, height: size.height * dpr },
-        // Start the Worker before color format queries, then initialize the
-        // target during layout instead of blocking the first visible frame.
-        deferTarget: hasGraph,
+        // Let the Worker or map supplier start before a color format query
+        // can block the caller on a new WebGL context.
+        deferTarget: hasGraph || isPyramid,
         deferReady: asynchronous,
         invalidate,
         onStateChange: notifyState,

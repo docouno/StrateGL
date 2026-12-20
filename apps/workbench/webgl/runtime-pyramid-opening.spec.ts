@@ -761,3 +761,54 @@ for (const { heights, height, unit, target, price, minimum } of [
     },
   );
 }
+
+test('starts the root read before querying the color target and waits for the map to draw', async ({
+  page,
+}) => {
+  const initial = delivery();
+  await page.addInitScript(() => {
+    const reads: number[] = [];
+    Object.defineProperty(window, 'readsAtColorQuery', { value: reads });
+    const proto = WebGL2RenderingContext.prototype;
+    const extension: (this: WebGL2RenderingContext, name: string) => unknown = Reflect.get(
+      proto,
+      'getExtension',
+    );
+    Object.defineProperty(proto, 'getExtension', {
+      configurable: true,
+      value(this: WebGL2RenderingContext, name: string) {
+        if (name === 'EXT_color_buffer_float' && window.pyramidLab) {
+          reads.push(window.pyramidLab.calls.length);
+        }
+        return extension.call(this, name);
+      },
+    });
+  });
+  await pyramidPage(page, { initial, hold: [initial.root.partId] });
+  await page.waitForFunction(() => window.runtimeLab.engine.getStats().state === 'ready');
+  expect(
+    await page.evaluate(() => {
+      const { calls } = window.pyramidLab;
+      const stats = window.runtimeLab.step();
+      return {
+        readsAtQuery: Reflect.get(window, 'readsAtColorQuery') as number[],
+        reads: calls.length,
+        frame: stats.frameId,
+        state: stats.pyramid?.state,
+      };
+    }),
+  ).toEqual({ readsAtQuery: [1], reads: 1, frame: 0, state: 'loading' });
+  await page.evaluate((id) => window.pyramidLab.release(id), initial.root.partId);
+  await ready(page);
+  expect(await page.evaluate(readState)).toMatchObject({
+    root: 'R',
+    visible: true,
+    status: 'ready',
+  });
+  expect(
+    await page.evaluate(
+      (id) => window.pyramidLab.calls.filter((c) => c.ref.partId === id).length,
+      initial.root.partId,
+    ),
+  ).toBe(1);
+});
