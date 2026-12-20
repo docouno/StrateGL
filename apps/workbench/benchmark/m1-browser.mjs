@@ -44,27 +44,36 @@ export async function guardDisplay(page, timeout = 240000) {
   });
 }
 
+// Only an installed, still pending monitor can request tab selection.
+function activated() {
+  const interrupted = window.displayInterrupted;
+  if (interrupted === null) {
+    return false;
+  }
+  if (interrupted !== false) {
+    throw new Error('Display interrupted during activation.');
+  }
+  return true;
+}
+
 export async function preparePage(page, url, operator, dpr) {
-  await page.goto(url);
   const session = await page.context().newCDPSession(page);
   if (operator) {
+    // Only the initial blank tab can request activation. Never bring a
+    // measurement document back to the front, even while it loads.
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    // The window manager can activate Chrome while its new tab stays
-    // inactive. Request selection once while the empty tab awaits focus.
     if (!(await page.evaluate(monitorDisplay, true))) {
       await page.bringToFront();
-      await page.waitForFunction(
-        () => {
-          const interrupted = window.displayInterrupted;
-          if (interrupted) {
-            throw new Error('Display interrupted during activation.');
-          }
-          return interrupted === false;
-        },
-        undefined,
-        { polling: 25, timeout: 5000 },
-      );
+      await page.waitForFunction(activated, undefined, { polling: 25, timeout: 5000 });
     }
+    await page.addInitScript(monitorDisplay);
+    await page.evaluate(activated);
+  }
+  await page.goto(url);
+  if (operator) {
+    // A renderer change can restore Playwright's default focus override.
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    await page.evaluate(activated);
   } else {
     await page.evaluate(monitorDisplay);
   }

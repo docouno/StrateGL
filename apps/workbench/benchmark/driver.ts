@@ -43,7 +43,7 @@ export function monitorDisplay(waitForActivation = false) {
     get() {
       activate();
       if (!active && !interrupted) {
-        return undefined;
+        return null;
       }
       const origin = (window as Window & { __m1WindowOrigin?: [number, number] }).__m1WindowOrigin;
       if (origin && (window.screenX !== origin[0] || window.screenY !== origin[1])) {

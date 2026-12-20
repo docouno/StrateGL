@@ -87,7 +87,7 @@ it('waits for the empty window only until its first real activation', () => {
     expect(monitorDisplay(true)).toBe(false);
     page.hidden = false;
     page.dispatchEvent(new Event('visibilitychange'));
-    expect(target).toHaveProperty('displayInterrupted', undefined);
+    expect(target).toHaveProperty('displayInterrupted', null);
     focused = true;
     target.dispatchEvent(new Event('focus'));
     expect(target).toHaveProperty('displayInterrupted', false);

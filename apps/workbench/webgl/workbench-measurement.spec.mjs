@@ -85,18 +85,30 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
       callback();
     },
     async exposeFunction() {},
-    async goto() {},
+    async addInitScript(_, wait) {
+      expect(wait).toBeUndefined();
+      calls.push(['watch']);
+    },
+    async goto() {
+      calls.push(['navigate']);
+    },
     context: () => ({ newCDPSession: async () => session }),
     async waitForFunction(_, options) {
       expect(options.point).toEqual([-800, 400]);
     },
-    async evaluate(_, activation) {
-      return activation === true;
+    async evaluate() {
+      return true;
     },
   };
   await preparePage(page, 'http://127.0.0.1/', { displayPoint: [-800, 400] }, 1);
-  expect(calls[0]).toEqual(['Emulation.setFocusEmulationEnabled', { enabled: false }]);
-  expect(calls.slice(2).map(([, p]) => p.bounds)).toEqual([
+  expect(calls.slice(0, 5)).toEqual([
+    ['Emulation.setFocusEmulationEnabled', { enabled: false }],
+    ['watch'],
+    ['navigate'],
+    ['Emulation.setFocusEmulationEnabled', { enabled: false }],
+    ['Browser.getWindowForTarget', undefined],
+  ]);
+  expect(calls.slice(5).map(([, p]) => p.bounds)).toEqual([
     { windowState: 'normal' },
     { left: -1440, top: 40, width: 1280, height: 720 },
     { windowState: 'fullscreen' },
@@ -106,7 +118,6 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
 test('selects an inactive empty tab once and stops if activation fails', async () => {
   const calls = [];
   const page = {
-    async goto() {},
     context: () => ({
       newCDPSession: async () => ({
         async send(method, params) {
@@ -133,6 +144,21 @@ test('selects an inactive empty tab once and stops if activation fails', async (
   };
   await expect(preparePage(page, 'about:blank', {}, 1)).rejects.toThrow('No activation');
   expect(calls).toEqual(['native', 'check', 'select', 'wait']);
+});
+
+test('never reclaims focus lost during the empty document load', async ({ page }) => {
+  await page.route('http://127.0.0.1/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<script>window.dispatchEvent(new Event("blur"))</script>',
+    }),
+  );
+  page.bringToFront = async () => {
+    throw new Error('Attempted to reclaim focus');
+  };
+  await expect(preparePage(page, 'http://127.0.0.1/', {}, 1)).rejects.toThrow(
+    'Display interrupted during activation.',
+  );
 });
 
 test('a blur while waiting for stable dimensions cancels placement', async ({ page }) => {
