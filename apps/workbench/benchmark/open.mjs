@@ -8,7 +8,7 @@ import { connectChromium, inspectChromium, readProfile } from './operator.mjs';
 import { motion } from './motion.mjs';
 import { serveInput } from './opening-provider.mjs';
 import { measurementContext, measurementDpr, preparePage } from './m1-browser.mjs';
-import { verifiedHardware } from './m1.ts';
+import { verifiedHardware, stageExit } from './m1.ts';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
@@ -371,13 +371,18 @@ async function runMotion(fixture) {
     return result;
   });
   report.motion = result;
-  if (result.status === 'pass' || result.status === 'fail') {
+  if (operator && result.status !== 'invalid') {
     const measured = result.status;
-    Object.assign(result, displayVerdict(measured, [], 'unconfirmed'));
+    if (measured !== 'unverified') {
+      Object.assign(result, displayVerdict(measured, [], 'unconfirmed'));
+    }
     await save();
     if (stdin.isTTY) {
       const answer = await confirmDisplay(stdin, stdout, operator.displayMode, operator.refreshHz);
-      Object.assign(result, displayVerdict(measured, [], answer));
+      report.operatorAnswer = answer;
+      if (measured !== 'unverified') {
+        Object.assign(result, displayVerdict(measured, [], answer));
+      }
     }
   }
   report.status = result.status;
@@ -479,10 +484,11 @@ async function run() {
   if (!report.cells.length) {
     throw new Error('No matching case.');
   }
-  if (report.cells.some((c) => c.displayConfirmation === 'unconfirmed')) {
+  if (operator && report.cells.every((c) => c.status !== 'invalid')) {
     const answer = stdin.isTTY
       ? await confirmDisplay(stdin, stdout, operator.displayMode, operator.refreshHz)
       : 'unconfirmed';
+    report.operatorAnswer = answer;
     for (const cell of report.cells) {
       if (cell.displayConfirmation === 'unconfirmed') {
         Object.assign(cell, displayVerdict(cell.time.presentation.status, [], answer));
@@ -510,6 +516,4 @@ try {
   await browser?.close();
 }
 console.log(report.status.toUpperCase(), report.error ?? '');
-if (report.status !== 'pass' && !(diagnostic && report.status === 'unverified')) {
-  process.exitCode = 1;
-}
+process.exitCode = stageExit(report.status, diagnostic, report.operatorAnswer);

@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 import { guardDisplay, measurementDpr, preparePage } from '../benchmark/m1-browser.mjs';
+import { checkMemoryReplay, checkMapPresentation } from '../benchmark/m1-evidence.mjs';
 import { readProfile } from '../benchmark/operator.mjs';
 import { serveInput } from '../benchmark/opening-provider.mjs';
 
@@ -87,6 +88,25 @@ test('moves the dedicated window before fullscreen and never simulates focus', a
   ]);
 });
 
+test('removing a focused surface keeps the window guard armed', async ({ page }) => {
+  await guardDisplay(page, 10000);
+  await page.evaluate(() => {
+    const surface = document.createElement('div');
+    surface.tabIndex = 0;
+    document.body.append(surface);
+    surface.focus();
+    surface.remove();
+  });
+  expect(await page.evaluate(() => document.hasFocus())).toBe(true);
+  const closed = page.waitForEvent('close', { timeout: 3000 });
+  await page
+    .evaluate(() => {
+      window.dispatchEvent(new Event('blur'));
+    })
+    .catch(() => {});
+  await closed;
+});
+
 for (const event of ['blur', 'visibilitychange', 'timeout']) {
   test('closes a measurement suspended between frames on ' + event, async ({ page }) => {
     await guardDisplay(page, event === 'timeout' ? 500 : 10000);
@@ -94,10 +114,27 @@ for (const event of ['blur', 'visibilitychange', 'timeout']) {
     const pending = page.evaluate((name) => {
       window.requestAnimationFrame = () => 0;
       if (name !== 'timeout') {
-        document.dispatchEvent(new Event(name));
+        (name === 'blur' ? window : document).dispatchEvent(new Event(name));
       }
       return new Promise((resolve) => requestAnimationFrame(resolve));
     }, event);
     await Promise.all([closed, expect(pending).rejects.toThrow()]);
   });
 }
+
+test('requires the memory replay and both map presentations when rechecking evidence', () => {
+  const memory = {
+    dumpComplete: true,
+    page: { frames: [{}] },
+    errors: [],
+    peakRss: [{ page: true, bytes: 42 }],
+  };
+  checkMemoryReplay(memory);
+  expect(() => checkMemoryReplay(null)).toThrow('memory replay');
+  expect(() => checkMemoryReplay({ ...memory, peakRss: [] })).toThrow('high-water');
+  expect(() => checkMemoryReplay({ ...memory, dumpComplete: false })).toThrow('memory replay');
+  const presentation = { elapsedMs: 3, startUs: 1000, presentedUs: 4000 };
+  checkMapPresentation(presentation);
+  expect(() => checkMapPresentation(undefined)).toThrow('presentation');
+  expect(() => checkMapPresentation({ ...presentation, elapsedMs: 1 })).toThrow('presentation');
+});

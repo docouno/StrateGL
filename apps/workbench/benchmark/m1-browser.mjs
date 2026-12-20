@@ -1,4 +1,5 @@
 import { hardwareViewport } from '../src/benchmark-report.ts';
+import process from 'node:process';
 import { monitorDisplay } from './driver.ts';
 
 export function measurementDpr(operator, backgroundDpr) {
@@ -31,7 +32,10 @@ export async function guardDisplay(page, timeout = 240000) {
   await page.exposeFunction('__stopMeasurement', stop);
   await page.evaluate(() => {
     const abort = ({ type }) => window.__stopMeasurement('Display interrupted: ' + type);
-    for (const type of ['visibilitychange', 'blur', 'resize', 'webglcontextlost']) {
+    // Disposing a focused canvas blurs that element while the window
+    // still has focus. Do not capture descendant blur events.
+    window.addEventListener('blur', abort, { once: true });
+    for (const type of ['visibilitychange', 'resize', 'webglcontextlost']) {
       window.addEventListener(type, abort, { capture: true, once: true });
     }
     if (window.displayInterrupted) {
@@ -89,8 +93,6 @@ export async function preparePage(page, url, operator, dpr) {
     { timeout: 15000 },
   );
   await page.evaluate(monitorDisplay);
-  if (operator) {
-    await guardDisplay(page);
-  }
+  await guardDisplay(page, operator || process.env.M1_BACKGROUND === '1' ? 240000 : 1800000);
   return session;
 }

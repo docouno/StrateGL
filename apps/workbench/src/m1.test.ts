@@ -4,12 +4,23 @@ import type { EngineStats } from 'strategl';
 import {
   acceleration,
   measurementVerdict,
+  stageExit,
   referenceHardware,
   verifiedHardware,
   scoreSeries,
 } from '../benchmark/m1.js';
 import { engineModules, monitorDisplay } from '../benchmark/driver.js';
 import { distribution, stepCount } from './benchmark-report.js';
+
+it('continues a physical sequence only after a completed, confirmed series', () => {
+  expect(stageExit('pass', false, 'unchanged')).toBe(0);
+  expect(stageExit('fail', false, 'unchanged')).toBe(3);
+  expect(stageExit('unverified', false, 'unchanged')).toBe(3);
+  expect(stageExit('unverified', false, 'unconfirmed')).toBe(1);
+  expect(stageExit('unverified', false, 'changed')).toBe(1);
+  expect(stageExit('invalid', false, 'unchanged')).toBe(1);
+  expect(stageExit('unverified', true)).toBe(0);
+});
 
 it('rejects a failed integrity check even when every timing stage passed', () => {
   const passed = ['pass', 'pass', 'pass'];

@@ -124,13 +124,17 @@ measure() {
   mkdir "$out/$stage"
   dir=$(mktemp -d "$PWD/$out/$stage/$prefix.XXXXXXXX")
   echo "Measuring $stage"
-  if ! container --network host "${profile[@]}" -e BENCHMARK_CDP -e M1_BACKGROUND -e M1_DPR \
+  if container --network host "${profile[@]}" -e BENCHMARK_CDP -e M1_BACKGROUND -e M1_DPR \
     -e BENCHMARK_SHA="$commit" -e BENCHMARK_TREE="$tree" -e BENCHMARK_DIRTY=0 \
     -v "$prepared:/data:ro" -v "$dir:/results" -e M1_MAPS=/data/maps \
     "$PLAYWRIGHT_IMAGE" node "$@" 2>&1 | tee "$out/benchmark-$stage.log"; then
+    return 0
+  else
+    # Only a completed series with positive operator confirmation may
+    # proceed after a missed threshold or incomplete timing evidence.
+    local codes=("${PIPESTATUS[@]}")
     failed=1
-    # Never reopen another window after a cancelled or interrupted series.
-    if ! grep -Eq '^  "status": "fail",?$' "$dir/report.json"; then interrupted=1; fi
+    if [[ ${codes[0]} != 3 || ${codes[1]} != 0 ]]; then interrupted=1; fi
   fi
 }
 measure opening benchmark benchmark/open.mjs /data/inputs /results benchmark-opening

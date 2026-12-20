@@ -7,6 +7,7 @@ import { measurementVerdict, verifiedHardware, scoreSeries } from './m1.ts';
 import { openingReference } from './open-coverage.ts';
 import { buildDigest } from './driver.ts';
 import { matrix } from './pyramid-inputs.mjs';
+import { checkMemoryReplay, checkMapPresentation } from './m1-evidence.mjs';
 
 const [, , commit, tree, failed] = argv;
 const timingsOnly = argv[5] === '--timings-only';
@@ -67,7 +68,6 @@ async function collect(name, prefix, verify) {
     if (timings.includes(name)) {
       assert(data.source);
       assert.equal(data.buildSha ?? data.source.modulesSha, modules, 'Library changed');
-      assert(['pass', 'fail', 'unverified'].includes(data.status), data.error ?? data.status);
       const { operator, gpu, browserVersion: browser } = data;
       assert(operator !== undefined && gpu && browser, 'Missing device metadata');
       const { dpr } = data;
@@ -78,6 +78,7 @@ async function collect(name, prefix, verify) {
       const device = { operator, gpu, browser, dpr };
       report.device ??= device;
       assert.deepEqual(device, report.device, 'Device changed');
+      assert(['pass', 'fail', 'unverified'].includes(data.status), data.error ?? data.status);
     }
     await verify(data);
     report.stages[name] = timings.includes(name) ? data.status : 'pass';
@@ -190,6 +191,9 @@ await collect('opening', 'benchmark.', (opening) => {
     }
     const ms = time.presentation?.durationMs;
     if (c.status !== 'unverified') {
+      if (!trial.startsWith('warm-')) {
+        checkMemoryReplay(c.memory);
+      }
       assert(Number.isFinite(ms) && ms > 0);
       assert.equal(c.status, ms < limit ? 'pass' : 'fail');
       for (const frame of [...time.page.frames, ...(c.memory?.page.frames ?? [])]) {
@@ -242,7 +246,8 @@ await collect('pyramid', 'run.', (pyramid) => {
     for (const mode of modes) {
       for (const trial of scored ? [1, 2, 3, 'memory'] : [1, 'memory']) {
         const id = mode + '-' + trial;
-        const { phases } = cases[name].runs.find((r) => r.id === id);
+        const { phases, memory } = cases[name].runs.find((r) => r.id === id);
+        assert.equal(memory, trial === 'memory');
         for (const phase of [phases.initial, phases.replacement]) {
           assert.equal(phase.stats.dpr, pyramid.dpr);
           assert.deepEqual(phase.viewport, [
@@ -254,6 +259,11 @@ await collect('pyramid', 'run.', (pyramid) => {
           ]);
         }
         if (status !== 'unverified') {
+          if (!memory) {
+            for (const phase of [phases.initial, phases.replacement]) {
+              checkMapPresentation(phase.presentation);
+            }
+          }
           verified(pyramid, pyramid, phases.initial.stats.gpuRenderer);
           verified(pyramid, pyramid, phases.replacement.stats.gpuRenderer);
         }

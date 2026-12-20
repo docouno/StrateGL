@@ -107,6 +107,15 @@ interface Sample {
   visible: boolean;
 }
 
+export function stageExit(status: string, diagnostic: boolean, answer?: string) {
+  if (status === 'pass' || (diagnostic && status === 'unverified')) {
+    return 0;
+  }
+  return !diagnostic && answer === 'unchanged' && (status === 'fail' || status === 'unverified')
+    ? 3
+    : 1;
+}
+
 export function measurementVerdict(stages: readonly string[], commandFailed: boolean) {
   const status = ['invalid', 'fail', 'unverified', 'pass'].find((value) => stages.includes(value));
   if (commandFailed && status === 'pass') {
