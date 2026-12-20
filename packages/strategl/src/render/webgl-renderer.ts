@@ -1038,8 +1038,9 @@ export class WebGLRenderer {
         const attributeOffset = capacity * VOLUME_INSTANCE_STRIDE;
         const regionOffset = attributeOffset + capacity * ATTRIBUTE_STRIDE;
         const perInstance = typeof batch.material !== 'string';
-        // Keep one vertex layout for both material modes. A divisor equal
-        // to the batch capacity broadcasts a single UV rect to all rows.
+        // A shared UV rectangle covers the entire capacity, even if a
+        // patch reveals hidden rows. Only per-row materials advance on
+        // every instance, including in a batch with a single slot.
         const regionCount = perInstance ? capacity : Math.min(capacity, 1);
         const words = regionOffset + regionCount * MATERIAL_STRIDE;
         const data = new Float32Array(words);
@@ -1066,7 +1067,7 @@ export class WebGLRenderer {
           4,
           MATERIAL_STRIDE,
           regionOffset,
-          perInstance ? 1 : Math.max(1, capacity),
+          perInstance ? 1 : Math.max(2, capacity),
         );
         const template = this.templates.get(batch.template)!;
         this.templateInputs(template);

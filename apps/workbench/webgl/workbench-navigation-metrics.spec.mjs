@@ -7,7 +7,35 @@ import {
   residentPages,
 } from '../benchmark/navigation-metrics-coverage.mjs';
 import { observeNavigation } from '../benchmark/navigation-metrics-page.mjs';
+import { mountRenderer } from './renderer-fixture.js';
 import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('separates summary blocks from object pages even for one instance', async ({ page }) => {
+  await page.addInitScript(trackStorage);
+  await page.addInitScript(observeNavigation);
+  await mountRenderer(page);
+  const kinds = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.backend.setTemplate('box', lab.box());
+    lab.backend.setMaterialAtlas(lab.atlas());
+    const one = lab.volume([0, 0, 0, 1, 1, 1], [1, 0, 0, 0]);
+    const two = lab.volume([0, 0, 0, 1, 1, 1, 2, 0, 0, 1, 1, 1], [1, 0, 0, 0, 0, 1, 0, 0]);
+    lab.backend.setChunk(
+      'summary',
+      lab.chunk([
+        one,
+        { ...one, material: ['plain'] },
+        two,
+        { ...two, material: ['plain', 'glow'] },
+      ]),
+    );
+    return JSON.parse(window.__takeNavigationMeasurements())
+      .writes.filter((write) => write.method === 'bufferData' && write.handle.kind === 'volume')
+      .map((write) => write.handle.object);
+  });
+  expect(kinds).toEqual([false, true, false, true]);
+});
 
 test('counts the first scene view without the storage initialization clear', async ({ page }) => {
   await runtimePage(page);

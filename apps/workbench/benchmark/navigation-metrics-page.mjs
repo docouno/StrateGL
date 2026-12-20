@@ -220,9 +220,14 @@ export function observeNavigation() {
       out.writes.at(-1).anchors = anchors;
       upload = undefined;
     }
-    if (location === 9) {
-      handle.object = true;
-    } // per-instance atlas region
+  });
+  // Both summary blocks and exact objects bind a UV rectangle. Only
+  // objects and promoted peaks advance the region on every instance.
+  tap('vertexAttribDivisor', ([location, divisor]) => {
+    const handle = meshes.get(vao);
+    if (location === 9 && handle?.kind === 'volume') {
+      handle.object = divisor === 1;
+    }
   });
   window.addEventListener(
     'webglcontextlost',
@@ -265,7 +270,11 @@ export function observeNavigation() {
     if (!scissor) {
       const side = overlay ?? views.at(-1);
       side.instances += count;
-      side.buffers.push(meshes.get(vao).id);
+      const handle = meshes.get(vao);
+      if (handle.kind === 'volume' && handle.object === undefined) {
+        throw new Error('Missing volume material layout');
+      }
+      side.buffers.push(handle.id);
       side.draws.push(originU, originV, count, indices);
     }
   }
