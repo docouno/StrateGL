@@ -11,6 +11,6 @@ export function start(options: {
   peak: string;
   warm?: boolean;
 }): Promise<{
-  frames: { ground?: Probe; tower?: Probe }[];
+  frames: { surface: { visible: boolean }; ground?: Probe; tower?: Probe }[];
   errors: string[];
 }>;

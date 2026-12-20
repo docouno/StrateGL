@@ -60,7 +60,11 @@ export function start({ limits, maxInstances, mode, cache }, initialRef) {
     onFrame(frameId) {
       if (next && engine.getStats().pyramid?.state === 'ready') {
         mark('draw:' + frameId);
-        next.resolve(frameId);
+        if (window.displayInterrupted) {
+          next.reject(new Error('Display interrupted during map submission'));
+        } else {
+          next.resolve(frameId);
+        }
         next = null;
       }
     },

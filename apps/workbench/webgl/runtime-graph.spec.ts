@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { GraphInstallation, GraphSnapshot, GraphSource, GraphState } from 'strategl';
+import { monitorDisplay } from '../benchmark/driver.js';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
 test('prepares the first color target between layout dispatch and backend readiness', async ({
@@ -2140,13 +2141,14 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.events5).toContain('revoked');
 });
 
-test('opening probes resolve both targets after hovering the same ground', async ({ page }) => {
+async function openingProbes(page: Page, move: boolean) {
   await runtimePage(page);
   const url = 'https://runtime.test/benchmark/open-page.mjs';
   await page.route(url, (route) =>
     route.fulfill({ path: 'benchmark/open-page.mjs', contentType: 'text/javascript' }),
   );
-  const results = await page.evaluate(async () => {
+  await page.evaluate(monitorDisplay);
+  return page.evaluate(async (move) => {
     const { api } = window.runtimeLab;
     const host = document.createElement('main');
     host.style.cssText = 'position:fixed;inset:0';
@@ -2185,12 +2187,23 @@ test('opening probes resolve both targets after hovering the same ground', async
               clientY: y,
             }),
           );
+          const xBefore = window.screenX;
+          if (move) {
+            Object.defineProperty(window, 'screenX', { configurable: true, value: xBefore + 1920 });
+          }
           options.onFrame!(id);
+          if (move) {
+            Object.defineProperty(window, 'screenX', { configurable: true, value: xBefore });
+          }
         },
       });
       return engine;
     }
-    Object.assign(window, { displayInterrupted: false, input, api: { mount } });
+    const screen = Object.assign(window, {
+      __m1WindowOrigin: [window.screenX, window.screenY],
+      input,
+      api: { mount },
+    });
     const { start } = await import('../benchmark/open-page.mjs');
     const report = await start({
       hash: 'seed',
@@ -2201,10 +2214,25 @@ test('opening probes resolve both targets after hovering the same ground', async
     engine!.dispose();
     return {
       seeds,
+      visible: report.frames.map((f) => f.surface.visible),
+      interrupted: Reflect.get(screen, 'displayInterrupted') === true,
       errors: report.errors,
       hits: report.frames.map((f) => [f.ground?.hit?.id, f.tower?.hit?.id]),
     };
-  });
+  }, move);
+}
+
+test('remembers a move during the frame even after returning to the same display', async ({
+  page,
+}) => {
+  const result = await openingProbes(page, true);
+  expect(result.visible[0]).toBe(false);
+  expect(result.interrupted).toBe(true);
+});
+
+test('opening probes resolve both targets after hovering the same ground', async ({ page }) => {
+  const results = await openingProbes(page, false);
+  expect(results.interrupted).toBe(false);
   expect(results.errors).toEqual([]);
   expect(results.seeds).toContain('c0');
   expect(results.hits.length).toBeGreaterThan(0);

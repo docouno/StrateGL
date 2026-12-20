@@ -162,8 +162,7 @@ export async function start({ warm, hash, viewMode, maxInstances, peak, recovery
       tower.hit.id === peak;
     const surface = {
       visible:
-        !document.hidden &&
-        document.hasFocus() &&
+        window.displayInterrupted === false &&
         canvas.checkVisibility({
           visibilityProperty: true,
           opacityProperty: true,
