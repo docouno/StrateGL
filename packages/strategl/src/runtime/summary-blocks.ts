@@ -65,7 +65,6 @@ function encodeBlocks(
   id: string,
   cells: readonly SummaryCell[],
   anchor: Point,
-  material: string,
   mode: ViewMode,
   promotable: boolean,
   mutable: boolean,
@@ -106,10 +105,11 @@ function encodeBlocks(
   } else if (mutable && !plan && promotable) {
     counts[1] = counts[1]! + largest - 1;
   }
+  // The entire block batch uses one material, including after edits.
   const batches: Batch[] = [];
   for (let copies = 1; copies <= MAX_COPIES; copies++) {
     if (counts[copies]) {
-      batches[copies] = { copies, page: makePage(id, counts[copies]!, material), rows: 0 };
+      batches[copies] = { copies, page: makePage(id, counts[copies]!), rows: 0 };
     }
   }
   for (const { runs, blockCount, blockHeight, density, meanHeight, peakOffset } of cells) {
@@ -278,9 +278,7 @@ export function prepareBlocks(
     // when an editable grid changes its winner.
     const { minU: originU, minV: originV } = bounds;
     const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
-    function create(mode: ViewMode): readonly Batch[] {
-      const id = prefix + 'block:' + serial++;
-      const batches = encodeBlocks(id, cells, anchor, material, mode, promotable, mutable);
+    function registerView(id: string, mode: ViewMode, batches: readonly Batch[]): void {
       register(id, {
         originU,
         originV,
@@ -294,17 +292,21 @@ export function prepareBlocks(
           };
         }),
       });
-      return batches;
     }
-    const plan = reusePlan?.batches.plan ?? create('plan');
-    const isometric = create('isometric');
-    return {
-      bounds,
-      anchor,
-      plan: plan[0]!.page.id,
-      isometric: isometric[0]!.page.id,
-      batches: { plan, isometric },
-    };
+    const plan = reusePlan?.plan ?? prefix + 'block:' + serial++;
+    const isometric = prefix + 'block:' + serial++;
+    const boxes = encodeBlocks(isometric, cells, anchor, 'isometric', promotable, mutable);
+    // Flat templates ignore height. Keep separate rows when a near peak
+    // is omitted in isometric view or edits can change the winner.
+    const share = !mutable && cells.every((cell) => cell.peakOffset === -1);
+    const flat =
+      reusePlan?.batches.plan ??
+      (share ? boxes : encodeBlocks(plan, cells, anchor, 'plan', promotable, mutable));
+    if (!reusePlan) {
+      registerView(plan, 'plan', flat);
+    }
+    registerView(isometric, 'isometric', boxes);
+    return { bounds, anchor, plan, isometric, batches: { plan: flat, isometric: boxes } };
   }
 
   for (const { cells, placements } of groupTiles(regions, mutable)) {
@@ -362,7 +364,6 @@ export function prepareBlocks(
             id,
             next,
             tile.anchor,
-            material,
             mode,
             tile === binding.promoted,
             true,
@@ -489,7 +490,7 @@ export function buildLazyBlockChunk(
   const originU = bounds.minU;
   const originV = bounds.minV;
   const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
-  const batches = encodeBlocks(id, cells, anchor, material, mode, true, false);
+  const batches = encodeBlocks(id, cells, anchor, mode, true, false);
   return {
     originU,
     originV,

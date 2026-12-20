@@ -246,7 +246,9 @@ void main() {
   // unbounded corners first can round a narrow face down to a line.
   // Keep the original depth plane and move the UVs with the clipped edges.
   float radius = (u_css.x + u_css.y) / u_zoom;
-  if (max(max(a_scale.x, a_scale.y), a_scale.z) > radius) {
+  // Flat templates can share scale data with their isometric view.
+  // Their stored elevation must not change planar clipping or UVs.
+  if (max(max(a_scale.x, a_scale.y), u_iso ? a_scale.z : 1.0) > radius) {
     if (v_faceAxis == 2) {
       vec2 face = vec2(du.x, dv.x);
       vec2 clipped = clamp(face, -radius, radius);

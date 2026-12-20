@@ -22,7 +22,7 @@ const templates = new Map(
 );
 templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
 
-export function blockPages(model: SummaryModel) {
+export function blockPages(model: SummaryModel, mutable = true) {
   const chunks = new Map<string, RenderChunk>();
   const blocks = prepareBlocks(
     model.regions,
@@ -33,7 +33,7 @@ export function blockPages(model: SummaryModel) {
       validateChunk(chunk, templates, atlas);
       chunks.set(id, chunk);
     },
-    true,
+    mutable,
   );
 
   const { pages } = blocks;
