@@ -98,16 +98,29 @@ export async function preparePage(page, url, operator, dpr) {
     { ...hardwareViewport, dpr, point: operator?.displayPoint, settleMs: operator ? 500 : 0 },
     { timeout: 15000 },
   );
-  await page.evaluate(() => {
+  await page.evaluate((point) => {
     if (window.displayInterrupted) {
       throw new Error('Display interrupted during placement.');
+    }
+    if (point) {
+      // The window manager may move a focused window without resizing it.
+      // Pin the observed origin after fullscreen animation has settled.
+      if (
+        point[0] < screenX ||
+        point[0] >= screenX + innerWidth ||
+        point[1] < screenY ||
+        point[1] >= screenY + innerHeight
+      ) {
+        throw new Error('The requested monitor changed during placement.');
+      }
+      window.__m1WindowOrigin = [screenX, screenY];
     }
     window.addEventListener(
       'resize',
       () => window.__stopMeasurement('Display interrupted: resize'),
       { once: true },
     );
-  });
+  }, operator?.displayPoint);
   return session;
 }
 

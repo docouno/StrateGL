@@ -26,7 +26,13 @@ export function monitorDisplay() {
   window.addEventListener('blur', interrupt);
   document.addEventListener('visibilitychange', interrupt);
   Object.defineProperty(window, 'displayInterrupted', {
-    get: () => interrupted || document.hidden || !document.hasFocus(),
+    get() {
+      const origin = (window as Window & { __m1WindowOrigin?: [number, number] }).__m1WindowOrigin;
+      if (origin && (window.screenX !== origin[0] || window.screenY !== origin[1])) {
+        interrupt();
+      }
+      return interrupted || document.hidden || !document.hasFocus();
+    },
   });
 }
 

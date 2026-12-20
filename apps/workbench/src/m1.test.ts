@@ -77,6 +77,29 @@ it('rejects a visible page that starts without focus even if focus returns befor
   }
 });
 
+it('retains a monitor move even without a focus or size change', () => {
+  const target = Object.assign(new EventTarget(), {
+    screenX: -1920,
+    screenY: 0,
+    __m1WindowOrigin: [-1920, 0],
+  });
+  vi.stubGlobal('window', target);
+  vi.stubGlobal(
+    'document',
+    Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true }),
+  );
+  try {
+    monitorDisplay();
+    expect(target).toHaveProperty('displayInterrupted', false);
+    target.screenX = 0;
+    expect(target).toHaveProperty('displayInterrupted', true);
+    target.screenX = -1920;
+    expect(target).toHaveProperty('displayInterrupted', true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('retains a blur even if a visible window has already regained focus', () => {
   const target = new EventTarget();
   vi.stubGlobal('window', target);
