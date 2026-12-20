@@ -1,5 +1,4 @@
-import type { PendingSurface } from '../render/webgl-surface.js';
-import { mounted, mountView } from './mount-host.js';
+import { mounted, mountView, type MountRequest } from './mount-host.js';
 import {
   prepareHighlight,
   preparePyramidHighlight,
@@ -368,9 +367,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 export function installEngine(
   container: Surface,
   options: EngineOptions,
-  pending?: PendingSurface,
+  startup?: MountRequest,
 ): Engine {
-  let view: (Window & typeof globalThis) | null = mountView(container);
+  let view: (Window & typeof globalThis) | null = mountView(container, startup);
+  const asynchronous = startup !== undefined;
   check(isPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
   const hasScene = initial !== undefined && initial !== null;
@@ -423,7 +423,7 @@ export function installEngine(
   surface.tabIndex = 0;
   surface.style.cssText =
     'position:relative;box-sizing:border-box;width:100%;height:100%;overflow:hidden;touch-action:none';
-  const canvas = pending?.canvas ?? doc.createElement('canvas');
+  const canvas = startup?.surface?.canvas ?? doc.createElement('canvas');
   canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   canvas.setAttribute('aria-hidden', 'true');
   const lifecycle = new view.AbortController();
@@ -2219,7 +2219,16 @@ export function installEngine(
 
   function setPyramidState(state: PyramidState): void {
     pyramid = Object.freeze(state);
-    notifyPyramid?.(pyramid);
+    if (asynchronous && !published) {
+      const initialState = pyramid;
+      setTimeout(() => {
+        if (!disposed && pyramid === initialState) {
+          notifyPyramid?.(initialState);
+        }
+      }, 0);
+    } else {
+      notifyPyramid?.(pyramid);
+    }
   }
 
   function switchPack(nextWorld: CompiledWorldPack): void {
@@ -2481,7 +2490,13 @@ export function installEngine(
       if (disposed || token !== lifetime) {
         return;
       }
-      requestRoot(captured, operation.signal, handlers);
+      if (asynchronous) {
+        // The supplier can call back into the engine. A replacement or
+        // disposal before this task aborts the request before any read.
+        setTimeout(() => requestRoot(captured, operation.signal, handlers), 0);
+      } else {
+        requestRoot(captured, operation.signal, handlers);
+      }
     } else {
       try {
         setPyramidState({ state: 'loading', error: null });
@@ -3102,15 +3117,16 @@ export function installEngine(
     },
   };
 
-  check(!mounted.has(container), 'Container already has a mounted engine');
+  check(mounted.get(container) === startup, 'Container already has a mounted engine');
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   attachment = { container, surface, canvas };
-  mounted.add(container);
+  mounted.set(container, engine);
   if (snapshot) {
     borrowed.add(snapshot);
   }
   try {
     container.append(surface);
+    startup?.validate();
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     // This first layout is only a storage hint. ResizeObserver still publishes
     // the camera size, and each frame confirms the live layout before drawing.
@@ -3122,6 +3138,7 @@ export function installEngine(
         // Start the Worker before color format queries, then initialize the
         // target during layout instead of blocking the first visible frame.
         deferTarget: hasGraph,
+        deferReady: asynchronous,
         invalidate,
         onStateChange: notifyState,
         beforeSceneUpload() {
@@ -3139,7 +3156,7 @@ export function installEngine(
           }
         },
       },
-      pending,
+      startup?.surface,
     );
     previews = createPreviews(backend);
     registerPack(backend, world);
@@ -3155,13 +3172,20 @@ export function installEngine(
     watchResolution();
     if (hasGraph) {
       const { lod, containerAccents } = options;
-      graphHost.install(graph, {
-        lod,
-        ...(containerAccents === undefined ? {} : { containerAccents }),
-      });
+      graphHost.install(
+        graph,
+        {
+          lod,
+          ...(containerAccents === undefined ? {} : { containerAccents }),
+        },
+        asynchronous,
+      );
     } else if (isPyramid) {
       openSource(initial, initialBudget!, undefined, true);
     }
+    // User-supplied options and DOM hooks can cancel or move the host
+    // during installation. Roll back before exposing any live callbacks.
+    startup?.validate();
     published = true;
   } catch (error) {
     close();

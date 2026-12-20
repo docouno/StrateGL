@@ -24,7 +24,7 @@ export function openMap(host: HTMLElement, options: EngineOptions) {
 }
 ```
 
-Await `openMap(host, options).engine` to get the engine handle. Use `onFrame` to observe a successful draw. The promise can resolve while scene data or shaders are still loading. The options and scene must stay valid during startup. The host is reserved until the promise settles. A second mount on the same host fails.
+Await `openMap(host, options).engine` to get the engine handle. Use `onFrame` to observe a successful draw. The promise can resolve while scene data or shaders are still loading. A direct `await mountAsync(...)` receives the handle before the initial Worker factory, loading notifications and ready callback. The options and scene must stay valid during startup. The host is reserved until the promise settles. A second mount on the same host fails.
 
 The optional third argument is an `AbortSignal`. Abort while the import is pending to release the private surface and reject startup. After a successful mount the engine owns its resources, so call `engine.dispose()` to close it. A failed import or setup leaves the host available for another mount. If the application has already loaded the engine and needs immediate access to the handle, use the synchronous `mount` entry.
 

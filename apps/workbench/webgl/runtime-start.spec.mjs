@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { delivery, limits } from './pyramid-fixture.js';
 
 // Serve the shipped ESM. Hold only modules that are still missing after
 // loading the starter and preparing the in-memory scene.
@@ -258,4 +259,196 @@ test('rejects invalid scene options without retaining resources or blocking a ne
       return [a, gl.isContextLost(), rejected, host.childElementCount];
     }),
   ).toEqual([true, true, true, 0]);
+});
+
+test('publishes the engine before readiness even without a prepared surface or parallel compilation', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  await page.evaluate(() => {
+    document.querySelector('main').style.border = '1px solid';
+    const p = WebGL2RenderingContext.prototype;
+    const get = p.getExtension;
+    p.getExtension = function (name) {
+      return name === 'KHR_parallel_shader_compile' ? null : get.call(this, name);
+    };
+    window.begin();
+  });
+  expect(await page.evaluate(() => window.result)).toBe('mounted');
+  await page.waitForFunction(() => window.engine.getStats().state === 'ready');
+  expect(await page.evaluate(() => window.readyWithEngine)).toBe(true);
+});
+
+test('gives the application the graph handle before starting its Worker or loading observer', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  await page.evaluate(async () => {
+    const { host, mountAsync } = window.testMount;
+    const events = (window.events = []);
+    let available = false;
+    const engine = await mountAsync(host, {
+      graph: {
+        version: { source: 'db', view: 'map', data: '1', access: 'a', layout: 'grid' },
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n', containerId: 'root' }],
+          edges: [],
+          landmarks: [],
+        },
+        workerFactory() {
+          events.push(available ? 'worker' : 'early worker');
+          return new Worker('/layout-worker.mjs', { type: 'module' });
+        },
+      },
+      lod: { maxInstances: 4096 },
+      onGraphState(event) {
+        if (event.stage === 'loading') {
+          events.push(available ? 'loading' : 'early loading');
+          engine.getStats();
+        }
+      },
+    });
+    available = true;
+    window.engine = engine;
+    events.push('mounted');
+  });
+  await page.waitForFunction(() => window.events.length >= 3);
+  expect(await page.evaluate(() => window.events)).toEqual(['mounted', 'worker', 'loading']);
+  await page.waitForFunction(() => window.engine.getStats().frameId > 0);
+});
+
+test('keeps the host reserved while reading options and rolls back an adopted host', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  const result = await page.evaluate(async () => {
+    const { host, scene, mountAsync } = window.testMount;
+    const { mount } = await import('strategl');
+    let nested;
+    let rejected = false;
+    const options = {
+      get scene() {
+        try {
+          nested = mount(host, { scene });
+        } catch (e) {
+          rejected = e instanceof RangeError;
+        }
+        return scene;
+      },
+    };
+    const installed = await mountAsync(host, options).catch(() => null);
+    const outer = !!installed;
+    installed?.dispose();
+    nested?.dispose();
+    const adopt = host.append.bind(host);
+    const doc = document.implementation.createHTMLDocument();
+    host.append = (...nodes) => {
+      adopt(...nodes);
+      doc.adoptNode(host);
+    };
+    const adoption = await mountAsync(host, { scene }).then(
+      (e) => {
+        e.dispose();
+        return 'mounted';
+      },
+      (e) => e.name,
+    );
+    const released = [...window.contexts].every((gl) => gl.isContextLost());
+    return { rejected, outer, adoption, released, children: host.childElementCount };
+  });
+  expect(result).toEqual({
+    rejected: true,
+    outer: true,
+    adoption: 'RangeError',
+    released: true,
+    children: 0,
+  });
+});
+
+test('starts a map after handoff and never reads a root revoked by its loading callback', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  const { root, cache } = delivery();
+  const history = await page.evaluate(
+    async ({ root, cache, limits }) => {
+      const { host, mountAsync } = window.testMount;
+      const events = [];
+      const scene = {
+        source: {
+          root,
+          loadPart() {
+            events.push('read');
+            return new Promise(() => {});
+          },
+          locate() {
+            throw new Error('Unexpected locate');
+          },
+          loadEntityEdges() {
+            throw new Error('Unexpected edge lookup');
+          },
+        },
+        limits,
+        cache,
+      };
+      const engine = await mountAsync(host, {
+        scene,
+        lod: { maxInstances: 32000 },
+        onPyramidStateChange(value) {
+          events.push(value.state);
+          if (value.state === 'loading') {
+            engine.setScene(null);
+          }
+        },
+      });
+      events.push('mounted');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      engine.dispose();
+      return events;
+    },
+    { root, cache, limits },
+  );
+  expect(history).toEqual(['mounted', 'loading']);
+});
+
+test('cancels during installation without leaking the reservation or notifying a ghost engine', async ({
+  page,
+}) => {
+  const gate = await fixture(page);
+  gate.release();
+  const result = await page.evaluate(async () => {
+    const { host, scene, controller, mountAsync } = window.testMount;
+    const events = [];
+    const prepend = Element.prototype.prepend;
+    Element.prototype.prepend = function (...nodes) {
+      prepend.apply(this, nodes);
+      if (nodes[0] instanceof HTMLCanvasElement) {
+        controller.abort();
+      }
+    };
+    const status = await mountAsync(
+      host,
+      {
+        scene,
+        onStateChange(state) {
+          events.push(state);
+        },
+      },
+      controller.signal,
+    ).then(
+      () => 'mounted',
+      (error) => error.name,
+    );
+    Element.prototype.prepend = prepend;
+    const released = [...window.contexts].every((gl) => gl.isContextLost());
+    const next = await mountAsync(host, { scene });
+    next.dispose();
+    return { status, released, events, children: host.childElementCount };
+  });
+  expect(result).toEqual({ status: 'AbortError', released: true, events: [], children: 0 });
 });

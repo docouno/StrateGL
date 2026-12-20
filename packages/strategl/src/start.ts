@@ -1,7 +1,7 @@
 import { check } from './guards.js';
 import { canPrepare, PendingSurface } from './render/webgl-surface.js';
 import type * as Runtime from './runtime/engine.js';
-import { mounted, mountView } from './runtime/mount-host.js';
+import { mounted, mountView, type MountRequest } from './runtime/mount-host.js';
 import type { Surface } from './viewport/surface-events.js';
 
 type Signal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
@@ -16,10 +16,14 @@ export async function mountAsync(
   const doc = container.ownerDocument;
   const cancellation = signal && view.AbortSignal.any([signal]);
   cancellation?.throwIfAborted();
-  let pending: PendingSurface | undefined;
+  const request: MountRequest = {
+    validate() {
+      cancellation?.throwIfAborted();
+      check(container.ownerDocument === doc, 'Mount container changed documents during startup');
+    },
+  };
   let abort: (() => void) | undefined;
-  let reserved = true;
-  mounted.add(container);
+  mounted.set(container, request);
   try {
     const runtime = await new Promise<typeof Runtime | undefined>((resolve, reject) => {
       // Attach both handlers before allocating resources. A failed import
@@ -39,29 +43,20 @@ export async function mountAsync(
         box.height === container.clientHeight &&
         canPrepare(size)
       ) {
-        pending = new PendingSurface(doc.createElement('canvas'), size);
+        request.surface = new PendingSurface(doc.createElement('canvas'), size);
       }
     });
-    cancellation?.throwIfAborted();
+    request.validate();
     check(runtime !== undefined, 'Missing engine module');
-    check(container.ownerDocument === doc, 'Mount container changed documents during startup');
-    pending?.assertLive();
-    // Installation rechecks the host and takes its own lifetime lease.
-    mounted.delete(container);
-    reserved = false;
-    const engine = runtime.installEngine(container, options, pending);
-    if (cancellation?.aborted) {
-      engine.dispose();
-      cancellation.throwIfAborted();
-    }
-    return engine;
+    request.surface?.assertLive();
+    return runtime.installEngine(container, options, request);
   } finally {
-    if (reserved) {
+    if (mounted.get(container) === request) {
       mounted.delete(container);
     }
     if (abort) {
       cancellation?.removeEventListener('abort', abort);
     }
-    pending?.dispose();
+    request.surface?.dispose();
   }
 }

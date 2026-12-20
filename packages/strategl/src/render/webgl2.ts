@@ -90,6 +90,7 @@ export interface WebGL2BackendOptions {
 interface OwnedBackendOptions extends WebGL2BackendOptions {
   readonly initialSize?: { width: number; height: number };
   readonly deferTarget?: boolean;
+  readonly deferReady?: boolean;
   /** Drop obsolete registrations before replaying the scene into a fresh context. */
   readonly beforeSceneUpload?: () => void;
 }
@@ -160,6 +161,7 @@ function createBackend(
   const size = ownsContext ? options.initialSize : undefined;
   const sizeKnown = canPrepare(size);
   const context = pending?.context ?? openContext(canvas, ownsContext, size);
+  pending?.assertLive();
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let gpuRenderer: string | null = null;
@@ -483,7 +485,7 @@ function createBackend(
     }
 
     // Let an async caller receive its engine before a ready callback.
-    if (beforeLink && !prepared) {
+    if (beforeLink && !options.deferReady) {
       queueMicrotask(waitForPrograms);
     } else {
       pollTimer = setTimeout(waitForPrograms, 0);
