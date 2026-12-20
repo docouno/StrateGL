@@ -452,3 +452,55 @@ test('cancels during installation without leaking the reservation or notifying a
   });
   expect(result).toEqual({ status: 'AbortError', released: true, events: [], children: 0 });
 });
+
+for (const [owner, visibility] of [
+  ['host', 'hidden'],
+  ['host', 'auto'],
+  ['parent', 'auto'],
+]) {
+  test(
+    'skips speculative GL for skipped content on the ' + owner + ' with ' + visibility,
+    async ({ page }) => {
+      const gate = await fixture(page);
+      try {
+        await page.evaluate(
+          ({ owner, visibility }) => {
+            const { host } = window.testMount;
+            const parent = document.createElement('div');
+            host.replaceWith(parent);
+            parent.append(host);
+            parent.style.cssText = 'position:absolute;top:20000px;width:320px;height:180px';
+            (owner === 'host' ? host : parent).style.contentVisibility = visibility;
+            host.append(document.createElement('div'));
+          },
+          { owner, visibility },
+        );
+        await page.waitForFunction(
+          () => !window.testMount.host.firstChild.checkVisibility({ contentVisibilityAuto: true }),
+        );
+        await page.evaluate(() => window.begin());
+        await gate.requested;
+        const contexts = await page.evaluate(() => {
+          const { host } = window.testMount;
+          const count = window.contexts.size;
+          host.style.contentVisibility = 'visible';
+          host.parentElement.style.cssText = '';
+          return count;
+        });
+        gate.release();
+        expect(await page.evaluate(() => window.result)).toBe('mounted');
+        await page.waitForFunction(() => window.engine.getStats().frameId > 0);
+        expect(
+          await page.evaluate(() => {
+            const id = window.engine.interaction.getTarget('obj')?.id;
+            window.engine.dispose();
+            return id;
+          }),
+        ).toBe('obj');
+        expect(contexts).toBe(0);
+      } finally {
+        gate.release();
+      }
+    },
+  );
+}

@@ -33,12 +33,23 @@ export async function mountAsync(
         abort = () => resolve(undefined);
         cancellation.addEventListener('abort', abort, { once: true });
       }
+      // The host can keep its own box while the browser skips its
+      // children. Only speculate when the entire subtree participates.
+      if (
+        !container.isConnected ||
+        !container.checkVisibility({
+          visibilityProperty: true,
+          contentVisibilityAuto: true,
+          opacityProperty: true,
+        }) ||
+        view.getComputedStyle(container).contentVisibility !== 'visible'
+      ) {
+        return;
+      }
       const ratio = view.devicePixelRatio || 1;
       const box = container.getBoundingClientRect();
       const size = { width: box.width * ratio, height: box.height * ratio };
       if (
-        container.isConnected &&
-        container.checkVisibility({ visibilityProperty: true }) &&
         box.width === container.clientWidth &&
         box.height === container.clientHeight &&
         canPrepare(size)
