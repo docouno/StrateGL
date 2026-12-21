@@ -10,7 +10,7 @@ function node(id, containerId, width = 1) {
   };
 }
 
-const layout = layoutGraph({
+const graph = {
   containers: [
     { id: 'root', parentId: null },
     { id: 'wrap', parentId: 'root' },
@@ -29,27 +29,35 @@ const layout = layoutGraph({
       metadata: { label: 'sample' },
     },
   ],
-});
+};
 
-const { scene, leaves } = layout;
-const result = createEdgeRouter(layout).route('cross');
-if (result.status === 'blocked') {
-  throw new Error('Expected the direct block to reach its sibling');
+for (const mode of ['separated', 'continuous', 'docked']) {
+  const layout = layoutGraph(graph, { placementMode: () => mode });
+  const { scene, leaves, branches } = layout;
+  const result = createEdgeRouter(layout).route('cross');
+  if (result.status === 'blocked') {
+    throw new Error('Expected the direct block to reach its sibling');
+  }
+  const direct = scene.nodes.find((item) => item.id === 'direct');
+  const placement = scene.placements.find((item) => item.entityId === direct.id);
+  const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
+  const { grid } = leaf;
+  const snapshot = packScene(layout);
+  const index = buildSpatialIndex(snapshot);
+  console.dir(
+    {
+      mode,
+      contacts: branches[0].contacts,
+      owner: direct.containerId,
+      placement,
+      leaf: leaf.id,
+      grid,
+      freeSlots: grid ? grid.columns * grid.rows - grid.occupied : 0,
+      edge: result.edge,
+      route: result.route.points,
+      fragments: index.fragmentCount,
+      objects: index.entityCount,
+    },
+    { depth: null },
+  );
 }
-const direct = scene.nodes.find((item) => item.id === 'direct');
-const placement = scene.placements.find((item) => item.entityId === direct.id);
-const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
-const { grid } = leaf;
-const snapshot = packScene(layout);
-const index = buildSpatialIndex(snapshot);
-console.log({
-  owner: direct.containerId,
-  placement,
-  leaf: leaf.id,
-  grid,
-  freeSlots: grid ? grid.columns * grid.rows - grid.occupied : 0,
-  edge: result.edge,
-  route: result.route.points,
-  fragments: index.fragmentCount,
-  objects: index.entityCount,
-});

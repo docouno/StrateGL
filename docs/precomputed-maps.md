@@ -23,7 +23,7 @@ import { writeFileSync } from 'node:fs';
 import { buildLayoutPyramid, pyramidEdgeReplyCost } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: 'named-edge', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: 'named-edge', access: 'public', layout: 'grid-2' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -74,6 +74,8 @@ writeFileSync('root.json', JSON.stringify(root));
 ```
 
 `buildLayoutPyramid(graph, { version, limits, layout?, worldPack?, labelFor?, onLocation? }, emit)` runs synchronously. It uses [the grid layout](graph-layout.md) and the resolved [WorldPack](world-packs.md) heights, with Prisms as the default. It calls `emit(ref, buffer)` once per part, children before parent. Each buffer is independent and can be transferred immediately.
+
+Precomputed maps use separated shelves. Omit `placementMode` from `layout`. A defined value fails the build before any parts are emitted. The same [leaf-local slot assignment](graph-layout.md#weighted-placement-and-progressive-opening) runs in `layoutGraph` and the progressive producer. Publish a new `version.layout` when regenerating parts after an assignment change, even if the packet format is unchanged.
 
 The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the indexes, edge rows, parts and root atomically. If any callback or validation fails, discard the entire build, including parts and locations already emitted.
 

@@ -39,9 +39,15 @@ The engine accepts a local snapshot, an in-memory graph or a [precomputed map](p
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and static edge paths throw before replacing the current scene.
 
+### Shared edges in local scenes
+
+Pass `packScene(layout)` for all three [placement modes](graph-layout.md#placement-modes). A collapsed parent has no internal walls. A continuous field stays open as siblings appear or disappear. For a docked contact the renderer shows one solid edge when only one side is represented and one wall with a centered opening when both are represented. The opening spans `min(1, (end - start) / 2)` world units.
+
+A primary counts even at summary detail. A direct block counts while its parent is open and the physical block reaches the view, including the stroke margin. Its occupied slots can be entirely off screen. Neither the block nor a technical group becomes a target. Selection and focus use the full primary perimeter even where the normal outline is absent.
+
 ## Progressive opening
 
-When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object (when the graph has nodes or landmarks; otherwise `null`) and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak, if any, are the only interaction targets at this stage. When present, the peak already has its final ID, owner, primary fragment and footprint, with detail address `null`.
+When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph and omit `placementMode`. Progressive opening uses separated shelves. It resolves [local slot groups](graph-layout.md#weighted-placement-and-progressive-opening) early when they cross overview cells or contain the peak. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object (when the graph has nodes or landmarks; otherwise `null`) and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak, if any, are the only interaction targets at this stage. When present, the peak already has its final ID, owner, primary fragment and footprint, with detail address `null`.
 
 Both deliveries normally group progressive primary fields (root and child primaries) and near summary blocks into 64 × 64 world-unit render pages. On very large extents, the adaptive `groundTileStep` increases ground and grid tiles beyond 64 × 64 world units to bound the tile count. Far summary blocks batch up to 64 occupied far cells per page (or 1 per page when a region exceeds the Float32 volume extent cap). This reduces setup work, draw calls, and GPU buffer allocations while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Explicitly placed scenes keep their smaller pages.
 
@@ -72,6 +78,8 @@ Use `camera.cellPitchCss(extent)` for these measures. A visible child contribute
 The queue tries the explicit focus path first, then retained steps in their last acceptance order. New steps prefer larger projected measures, then nearer screen centers and finally a stable spatial key. An explicit focus on a large leaf keeps its chosen eligible part across small camera movements. Repeating the command chooses again. Selection, hover and automatic focus fallback have no priority.
 
 New steps that increase cost reserve space for incoming coverage in a band of `1 + 0.011 * max(widthCss, heightCss)` CSS pixels, with a floor of 2% of the limit rounded up. Retained and focused steps can use the reserve. A cheaper replacement can make a deferred step feasible in the same frame.
+
+For docked siblings the engine prices the shared sections once for both the visible view and the wider band. Opening a neighbor can make an earlier step affordable even if the total instance count grew. The selector checks that step again. Each side of a transition gets its own wall geometry and instance count.
 
 ## Interrupting a transition
 

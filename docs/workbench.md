@@ -12,6 +12,14 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Placement modes
+
+Open `/?scene=placement-modes&placement=docked&mode=plan&drawer=controls`. Under **Highlight edge**, choose **Cross** to follow `gate.east` through the opening between west and east to `bar.west`. Choose **Inner** to trace the link from the 3×2 marker to the tower within west. Zoom in to inspect the shared walls and the opening into the block of direct objects.
+
+Select an object, then change **Placement**. **Separated** leaves space for corridors. **Continuous** joins the ground across siblings. **Docked** marks their shared walls and openings. Each choice [lays out the same graph](graph-layout.md#placement-modes), fits it to the viewport and keeps the selected IDs and requested edge. Switch to **Isometric** to inspect the same layout in another projection. Zoom out to see the summary and back in to recover the detailed route.
+
+The URL records the placement for this preset only. Back and Forward restore earlier choices. Switching to another preset resets placement to **Separated**.
+
 ## Shared corridors
 
 Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
@@ -76,7 +84,8 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

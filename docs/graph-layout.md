@@ -1,11 +1,11 @@
 # Nested graph layout
 
-Use `layoutGraph(graph, options?)` from `strategl/layout` to place a tree without a camera, theme or browser. It returns a `GraphLayout`. Read `leaves` to inspect space for direct objects and pass the layout to [packScene](spatial-snapshots.md) when you need chunks for indexing, transfer or display with on-demand routing.
+Use `layoutGraph(graph, options?)` from `strategl/layout` to place a tree without a camera, theme or browser. It returns a `GraphLayout`. Read `leaves` for direct objects and `branches` for sibling contacts. Pass the whole layout to [packScene](spatial-snapshots.md) when you need chunks for indexing, transfer or display with on-demand routing.
 
 ```js
 import { layoutGraph, packScene } from 'strategl/layout';
 
-const layout = layoutGraph({
+const graph = {
   containers: [
     { id: 'root', parentId: null },
     { id: 'child', parentId: 'root' },
@@ -13,7 +13,8 @@ const layout = layoutGraph({
   nodes: [{ id: 'direct', containerId: 'root' }],
   landmarks: [{ id: 'marker', kind: 'fixture', containerId: 'root', footprint: [3, 2] }],
   edges: [{ id: 'cross', source: { entityId: 'direct' }, target: { entityId: 'child' }, directed: true }],
-});
+};
+const layout = layoutGraph(graph);
 const snapshot = packScene(layout);
 ```
 
@@ -24,13 +25,42 @@ make build package=strategl
 make exec package=strategl command='node examples/nested-graph.mjs'
 ```
 
-Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
+Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example runs all three placement modes and prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
+
+## Placement modes
+
+Choose how each parent places its immediate children. A mixed parent counts its block of direct objects as one more child. The default is `separated`. Change the placement by calling `layoutGraph` again with the same graph.
+
+```js
+const docked = layoutGraph(graph, { placementMode: () => 'docked' });
+const mixed = layoutGraph(graph, {
+  placementMode: (parent) => parent.id === 'root' ? 'docked' : 'continuous',
+});
+const next = packScene(mixed, { geometryRevision: 2 });
+```
+
+| `PlacementMode` | Siblings | Crossing between neighbors |
+| --- | --- | --- |
+| `separated` | Each rectangle keeps its outline and a gap | Follow the free lanes between shelves |
+| `continuous` | Rectangles touch on a continuous field without internal outlines | The whole interval is open |
+| `docked` | Each shared interval has one wall | Cross at the central portal |
+
+`LocalLayoutOptions` extends `LayoutOptions` with `placementMode?: (parent: Container) => PlacementMode`. The synchronous selector receives a frozen `{ id, parentId }` once per parent with at least two physical children, in tree preorder. It skips leaves and unary wrappers. Each decision applies to one level. Returning an unsupported value, returning a promise or throwing aborts the layout. Packing and rendering use the recorded decisions.
+
+Changing only the placement can translate or resize groups. Objects keep their owners, local ports, orientation and positions relative to their **physical leaf**, including a direct block. A container port must still lie on its declared face after resizing. Switching between `plan` and `isometric` uses the same snapshot. Try [Placement modes in Workbench](workbench.md#placement-modes) to follow a named edge through both changes.
+
+The selector is local to `layoutGraph`. Progressive graphs, [Worker runs](worker.md) and [precomputed builds](precomputed-maps.md) use `separated` and reject a defined `placementMode`, even a selector that always returns `'separated'`. Omit the option for these inputs.
 
 ## Physical connections
 
-`GraphLayout.portalLinks` connects each child primary and each separate block of direct objects to its physical parent. The root has no outgoing link. `childId` and `parentId` identify physical rectangles. Use `fragmentId` for a primary and `id` for a leaf block. Logical entity IDs occupy a separate namespace.
+`GraphLayout.branches` holds one `LayoutBranch` per branching parent in preorder. Each has a physical `parentId`, its `mode` and a sorted `contacts` array, empty for `separated`. A shared edge of positive length between physical siblings gives one `LayoutContact`. Corners alone and coincident wrappers give none. A T junction splits the edge into separate contacts. Open pockets between shelves belong to the parent.
 
-The points are Float64 offsets from the parent's top left. For a child at `(x, y)`, the link starts at `(x + 0.5, y)`, crosses the free lane above its shelf at `y - 0.5`, then follows the left inset at `x = 0.5` to `(0.5, 0)`. Coincident unary rectangles share one point. Each connection is stored once regardless of edge count. [Precomputed maps](precomputed-maps.md) preserve these links across technical group boundaries.
+Contact coordinates are relative to the parent. For `axis: 'u'` the maximum-u face of `beforeId` meets the minimum-u face of `afterId` at `u = at` along `start ≤ v ≤ end`. For `axis: 'v'` exchange u and v. Contacts sort by `axis`, `at`, `start` and `end`. A docked contact stores one shared `portal` at the midpoint. A continuous contact stores `portal: null`. For example, two siblings meeting at `u = 7` from `v = 2` to `5` share the docked portal `{ u: 7, v: 3.5 }`.
+
+`GraphLayout.portalLinks` describes a different connection, from each physical child to its parent. The root has no outgoing link. `childId` and `parentId` identify physical rectangles, using the primary's `fragmentId` or a direct block's `id`. Each link stores Float64 offsets from the parent's top left and ends at `(0.5, 0)`. Coincident rectangles share that single point.
+
+- For separated shelves a child at `(x, y)` exits at `(x + 0.5, y)`. The link runs along the free lane at `y - 0.5` to the left inset at `u = 0.5`.
+- For touching shelves the link follows the row edge at `y` to the same inset. If a contact covers the nominal exit from above, the link starts at that contact's midpoint.
 
 ## Input and ownership
 
@@ -46,7 +76,7 @@ Each `LayoutLeaf` describes the space for one container's direct objects. A chil
 
 ## Route one edge
 
-Pass the complete result of `layoutGraph`, including `leaves`, to `createEdgeRouter`. Keep that layout and its borrowed records immutable. The [Node example](../packages/strategl/examples/nested-graph.mjs) routes the edge from the direct block to its sibling.
+Pass the complete result of `layoutGraph`, including `leaves`, `branches` and `portalLinks`, to `createEdgeRouter`. Keep that layout and its borrowed records immutable. The [Node example](../packages/strategl/examples/nested-graph.mjs) routes the edge from the direct block to its sibling.
 
 ```js
 import { createEdgeRouter } from 'strategl/layout';
@@ -60,17 +90,21 @@ if (result.status === 'routed') {
 }
 ```
 
-Both results borrow the original layout edge, including its direction, named ports, weight and metadata. The factory captures validated endpoints once during preparation so later `route()` calls never re-read external getters. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. Both `createEdgeRouter(layout)` and `packScene(layout)` check each portal link against the physical rectangles. The snapshot keeps enough geometry to derive these links again, so it needs no separate point arrays for them. The router rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry. Both `strategl/layout` and `strategl` export the `EdgeRouter` and `EdgeRouteResult` types.
+Both results borrow the original layout edge, including its direction, named ports, weight and metadata. The factory captures validated endpoints once during preparation so later `route()` calls never re-read external getters. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. Both `createEdgeRouter(layout)` and `packScene(layout)` check every branch, contact and portal link against the physical rectangles. The snapshot keeps enough geometry to derive these links again, so it needs no separate point arrays for them. The router rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry. Both `strategl/layout` and `strategl` export the `EdgeRouter` and `EdgeRouteResult` types.
 
-The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. Each object reaches the clear lane above its shelf. The router can go straight across this lane or use a clear column between rows. For separate regions it follows parent links to the lowest common physical ancestor. Each transit boundary has one portal half a unit from the left on its minimum-v edge. Coincident wrappers share the crossing. An addressed container uses its own exit through all coincident boundaries.
+The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. Each object reaches the clear lane above its shelf. The router can go straight across this lane or use a clear column between rows. For different regions the router follows the two branches to their lowest common physical ancestor.
 
-The router folds collinear runs and returns `blocked` without points if no usable path remains. Examples include an enclosing container connected to its descendant, a loop using the same entrance twice and a path that loses a required offset or a nonzero chunk section to rounding. Different ports on one object can form a loop. Edges can overlap and cross. A single portal can produce long detours even between nearby objects.
+When the branches meet across a contact, an object-to-object path crosses the midpoint along the normal. The midpoint can lie inside a segment after collinear points are removed. A longer path can follow a shared boundary tangentially. It stays out of unrelated regions, occupied footprints and reserved slots. Each parent supplies its own rule.
+
+An addressed container must leave by its port, including through coincident wrappers. A port on a contact can enter the neighbor only when the other end lies strictly inside that neighbor. The port must be strictly inside the open interval for `continuous` or exactly at the portal for `docked`. The visible gap in the wall marks a single crossing point. An endpoint of a contact cannot serve as a crossing.
+
+The router folds collinear runs and returns `blocked` without points if no usable path remains. Examples include an enclosing container connected to its descendant, a loop using the same entrance twice and a path that loses a required offset or a nonzero chunk section to rounding. Different ports on one object can form a loop. Edges can overlap and cross. The router favors deterministic paths and does not guarantee a shortest path.
 
 At large origins a fractional offset can round to a different position even inside the same face. A fractional exit must stay fractional after adding the world origin of the object and after encoding its chunk-local position as two Float32 words. Its recovered offset may differ by at most 2⁻²⁴ world units, allowing for decimal rounding. At chunk cuts the router checks both directions using the same interpolation and high and low Float32 words as the renderer.
 
 Preparation takes linear space and at most O(N log N) time for the input records, including ports and edges. A request looks up one edge and two owners. It walks only their branches up to the meeting point. With h traversed links and s returned segments, expected query time and temporary space are O(1 + h + s). The headless check uses only the extreme cells of each segment. [Rendering](engine.md#highlight-one-edge) adds work proportional to the number of submitted sections. See [measurements and ADR 03 controls](edge-routing-measurements.md).
 
-[Precomputed maps](precomputed-maps.md#trace-one-edge) use the same physical links and endpoint rules. The two terminal addresses select the relevant branches. A grouping step can partition a leaf or group siblings without adding a physical portal. A temporary entrance on an enclosing region is approached from inside, so the trace stays within the common ancestor. When the destination opens, the path extends to its real port. This does not turn an edge addressed to an enclosing container into a valid exact route.
+[Precomputed maps](precomputed-maps.md#trace-one-edge) use separated shelves and their physical links. The two terminal addresses select the relevant branches. A grouping step can partition a leaf or group siblings without adding a physical portal. A temporary entrance on an enclosing region is approached from inside, so the trace stays within the common ancestor. When the destination opens, the path extends to its real port. This does not turn an edge addressed to an enclosing container into a valid exact route.
 
 ## Spacing and free cells
 
@@ -79,12 +113,12 @@ All corners and spans use absolute world units with equal scale on both axes. Co
 | LayoutOptions field | Default | Meaning |
 | --- | --- | --- |
 | `origin` | `{ u: 0, v: 0 }` | Root corner and chunk grid origin, both coordinates safe integers |
-| `gap` | 4 at the first branch, then 2 | Positive integer between sibling rectangles |
+| `gap` | 4 at the first branch, then 2 | Positive integer between separated siblings |
 | `padding` | 2 at the first branch, then 1 | Positive integer around the group of siblings |
 | `reserveRatio` | 0.1 | Finite nonnegative fraction of the number of unit objects in each leaf |
 | `minFreeSlots` | 1 | Nonnegative integer minimum reserve per leaf |
 
-Explicit gap and padding apply at every branch. Wrappers add no spacing and consume no branching level. At each branch the layout sorts rectangles by descending height then width, retaining input order for ties with the direct block last among equals. It tries five [shelf widths](adr/003-recursive-packing.md) and scores actual area with a penalty for a long side.
+Explicit padding applies at every branch. A positive `gap` applies only at separated branches. The other modes use zero internal spacing automatically and still reject `gap: 0`. Wrappers add no spacing and consume no branching level. At each branch the layout sorts rectangles by descending height then width, retaining input order for ties with the direct block last among equals. It tries five [shelf widths](adr/003-recursive-packing.md) and scores actual area with a penalty for a long side.
 
 Multi-cell objects keep their size and orientation on shelves above the unit grid. Their shelves use at least the width already reserved by unit rows. A one-unit lane surrounds each leaf's contents, separates the two fields and separates adjacent objects. These lanes remain open space. A leaf with `n` unit objects requests `n + max(minFreeSlots, ceil(n * reserveRatio))` slots. Rounding up to complete rows can leave extra slots. Set both reserve options to zero to disable the requested reserve. Zero capacity yields `grid: null`. The minimum size of an empty leaf is 3×3. For example, `minFreeSlots: 2` expands it to 5×3.
 
@@ -101,10 +135,10 @@ const v = grid.v + 2 * row;
 
 The synchronous `layoutGraph` call runs both stages of the same calculation used by [the engine](engine.md). Only links between distinct direct objects of the same leaf influence placement. Each contributes in both directions. Parallel weights add in input order using binary64 arithmetic. An omitted weight contributes 1 and zero contributes nothing. Object ranks follow source order, with landmarks after nodes.
 
-1. Begin each leaf at its lowest unused rank. Follow the strongest total link to another unused object, breaking ties by lower rank. Restart at the lowest unused rank when no such link remains. Use this walk to place multi-cell objects and distribute unit objects among 8-unit sub-cells aligned inside each occupied cell of the root [summary grid](spatial-summaries.md) (whether near 8-unit cells or bounded 16 × 16 far cells). Each group belongs to one leaf and one sub-cell inside a single root cell. Its member IDs and set of occupied slots are final. This determines coverage, open lanes and per-cell statistics before most units have individual positions.
-2. Within each group, visit slots row by row from the upper left, reversing direction each row. Assign the greatest internal weighted degree first. For each later slot, choose the remaining member with the greatest sum of link weight divided by Manhattan distance to each already placed neighbor in the group. Lower rank wins ties, including the case with no edges. Because sub-cells are at most 8 × 8 units on a 2-unit slot pitch, every group has at most 16 unit objects and needs no positions from other groups.
+1. Begin each leaf at its lowest unused rank. Follow the strongest total link to another unused object, breaking ties by lower rank. Restart at the lowest unused rank when no such link remains. Use this walk to place multi-cell objects and divide unit objects into groups. Group occupied slots by their lower corners in 8 × 8 cells starting at the physical leaf's corner. Visit the cells in order of first appearance when scanning slots by increasing v, then u. Give each cell the next consecutive ranks from the walk, one per occupied slot.
+2. Within each group, visit slots row by row from the upper left, reversing direction each row. Assign the greatest internal weighted degree first. For each later slot, choose the remaining member with the greatest sum of link weight divided by Manhattan distance to each already placed neighbor in the group. Lower rank wins ties, including the case with no edges. The two-unit pitch limits a group to 16 objects.
 
-For a progressive opening the group of the tallest visible shape runs early so that the overview can draw and pick the exact object. Tied heights favor the smaller string ID. The winner gets the same position it would get if its group ran last. A change of appearance can change which object appears in the overview without moving any objects.
+The [root summary grid](spatial-summaries.md) is independent of these local cells. A progressive opening assigns the group containing the tallest visible shape early, along with every group whose slots span multiple root cells. This gives the overview exact per-cell totals and a pickable peak while other placements can wait. Tied heights favor the smaller string ID. The winner gets the same position it would get if its group ran last. A change of appearance can change which object appears in the overview without moving any objects.
 
 The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. An individual link has no guarantee of becoming shorter. See the [route comparison](opening-study.md#route-results) for costs on flat and nested trees.
 

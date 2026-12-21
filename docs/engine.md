@@ -66,6 +66,8 @@ export function open(host: HTMLElement, input: LayoutGraph, version: GraphVersio
 | `access` | Changing permissions or the authorized audience |
 | `layout` | Changing the layout algorithm, options or height mapping |
 
+Progressive graphs use separated placement. Omit `placementMode` from `GraphSource.layout`. The engine rejects a defined selector before cache lookup or worker startup. To use adjoining regions, [mount a local snapshot](#local-snapshots).
+
 The [layout worker](worker.md) starts after mount returns. You can already set the camera, theme or projection. These changes keep the same keys. The initial fit uses the first complete root bounds once the surface has room. Explicit motion cancels the fit. Until the first successful frame, there are no pick targets or background taps.
 
 Installing, replacing or revoking a graph cancels active camera flights.
@@ -138,6 +140,21 @@ Changing the theme or projection keeps the installation. A projection change can
 
 ## Local snapshots
 
+Choose [placement](graph-layout.md#placement-modes) when building the layout. To change it on the same graph, pack an independent snapshot with a new geometry revision. The following update keeps the requested edge by ID and fits the new bounds.
+
+```js
+const edgeId = engine.highlightedEdgeId;
+const layout = layoutGraph(graph, { placementMode: () => 'docked' });
+const snapshot = packScene(layout, { geometryRevision: nextRevision });
+engine.setScene(snapshot, { routing: true, lod: { maxInstances: 32_000 } });
+if (edgeId !== null) {
+  engine.setEdgeHighlight(edgeId);
+}
+engine.fitBounds(snapshot.fragments[0].bounds, { paddingCss: 24, durationMs: 0 });
+```
+
+An explicit scene replacement keeps selections by ID and accessible focus. It cancels the current press and pending focus restoration. [Adaptive detail](spatial-summaries.md#shared-edges-in-local-scenes) may show an ancestor in place of a hidden target. Switching projection or theme on the installed scene uses the same geometry.
+
 The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and make edits only through `engine.patchAttribute`. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
 `setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
@@ -198,7 +215,7 @@ Map labels have no interaction targets. Picking through a plaque, changing names
 
 On a [precomputed map](precomputed-maps.md#trace-one-edge), use `map.loadEntityEdges` and pass the returned row to `map.setEdgeHighlight(edge)`. Clear it with `map.setEdgeHighlight(null)`. The map resolves the route from the current view. It requests no extra parts for the trace. Use `map.reveal(edge.target)` to move to the real destination. Calling `engine.setEdgeHighlight` on a loading or ready map throws.
 
-For a **local snapshot**, pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
+For a **local snapshot**, pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves and contacts, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
 
 ```js
 import { mount } from 'strategl';

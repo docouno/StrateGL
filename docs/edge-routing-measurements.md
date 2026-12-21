@@ -14,6 +14,8 @@ The three Node commands print JSON Lines. We measured the routing changes on top
 
 ## Route lengths and segments
 
+These measurements predate [leaf-local slot assignment](graph-layout.md#weighted-placement-and-progressive-opening). Running the commands with the current package can change object positions, path lengths and segment counts.
+
 Both controls use the [ADR 03 generator](adr/003-recursive-packing.md) on balanced trees with seed 9, shelf packing, conductance enabled and the original fan-out. Fragment IDs become `c<i>` in preorder, objects become `n<i>` with their original owner, footprint and height. Arc `e<i>` goes from `n<floor(i/3)>` to `n<target[i]>` with repeating weights 3, 2, 1. Both routers use the midpoint of the top side. The package uses default layout settings. Local edges share a leaf. Cross edges connect different leaves.
 
 - **10,000 nodes, same graph.** The reference is the original shelf row from the quick run. Positions differ for 9,993 of 10,000 objects and positions or sizes differ for all 73 primary rectangles. Differences include the effect of placement.
