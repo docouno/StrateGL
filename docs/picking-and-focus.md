@@ -39,6 +39,14 @@ An index holds one opaque, read-only `ArrayBuffer`. It stores world bounds in Fl
 
 Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. The controller rejects any hit whose `geometryRevision` or structural identity does not match the active snapshot.
 
+## Diagram steps
+
+A mounted [plan diagram](plan-diagrams.md) exposes its steps and container through `engine.interaction`. A rectangle includes its boundary. A diamond with center `(cu, cv)` and size `[w, h]` includes points satisfying `abs(2 * (u - cu) / w) + abs(2 * (v - cv) / h) <= 1`. Its empty corners fall through to the underlying field. A label, stroke or arrow adds no hit target. The same geometry drives the visible outline and the dashed focus contour. Standalone `pick()` takes an ordinary snapshot.
+
+Use `interaction.select(id)` and `interaction.setFocus(id)` to follow an application-defined order. Supply readable step names with `accessibility.describeTarget`, including during scene replacement. The built-in spatial traversal has no knowledge of the application's paths.
+
+On a successful replacement, losing a step clears its engine-owned selection, hover and focus. A press spanning two installations cannot activate a new step. With [controlled interaction](#interaction-state), reconcile each host-owned field yourself. Keep surviving IDs and call `sync` to remove missing ones. Replacing the document emits no selection or hover proposal. For a late reply, compare the host's captured installation object with its current object before calling `sync`. Create a fresh object on every successful installation, even when returning to the same IDs and revision. Keep the existing object on validation failure. When a subscriber throws, check [which sheet is installed](plan-diagrams.md#replace-a-sheet) before deciding which object to use.
+
 ## Open parts
 
 Call `pick({ part, camera, world, xCss, yCss })` with an [opened part](precomputed-maps.md#reading-one-part). It tests the immediate summaries of a composite or the Coarse objects of a terminal. The part supplies its own index. The deepest presented primary wins on the ground. A technical group's bounds limit the query without creating a selectable rectangle.

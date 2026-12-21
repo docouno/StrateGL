@@ -1,6 +1,6 @@
 # Engine runtime
 
-Import `mount` from `strategl`. Supply an in-memory `graph`, a placed `SceneSnapshot`, or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run the TypeScript examples with a bundler such as Vite.
+Import `mount` from `strategl`. Supply an in-memory `graph`, a placed `SceneSnapshot`, a [routed `PlanDiagram`](plan-diagrams.md), or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run the TypeScript examples with a bundler such as Vite.
 
 ## Load the engine on demand
 
@@ -112,6 +112,14 @@ export function dispose() {
 }
 ```
 
+## Mounting a routed plan
+
+Use `mount(host, { scene: diagram })` or `mountAsync` with a [checked sheet](plan-diagrams.md). The default projection for this input is `plan`. `engine.setScene(diagram)` enters plan as part of installation. Returning to a map keeps plan until you change it. While a diagram is active, requesting isometric view throws.
+
+Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels` and `setEdgeHighlight` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
+
+Use `engine.setDiagramHighlight(connectionIds)` to [trace supplied connections](plan-diagrams.md#trace-a-path). Theme, monochrome, world pack and camera changes preserve the request. Context restoration uses the latest valid request. A new scene clears it. For edits, build a new diagram and [replace the sheet](plan-diagrams.md#replace-a-sheet). The installed data is a private copy.
+
 ## Opening and revoking a map
 
 Pass `scene: { source, limits, cache }` with a positive `lod.maxInstances`. The [map guide](precomputed-maps.md) covers the host's `loadPart`, `locate` and `loadEntityEdges` methods and the separate limits for a single packet, the cache and each rendered view. Read `engine.getStats().pyramid` for current state. `onPyramidStateChange` reports state and error changes, so a ready map can emit more than one `ready` notification.
@@ -146,7 +154,7 @@ Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setS
 
 ## Map labels
 
-Set `labelsVisible` when calling `mount` (default `true`). Call `engine.setLabelsVisible(false)` to hide all visual names or `engine.setLabelsVisible(true)` to show eligible names. Both inputs take a boolean. The preference belongs to the engine and survives scene changes, revocation and context restoration. You can set it before a map becomes ready, while the scene is empty or while displaying a progressive graph. The next frame uses the latest setting.
+Set `labelsVisible` when calling `mount` (default `true`). Call `engine.setLabelsVisible(false)` to hide map names or `engine.setLabelsVisible(true)` to show eligible names. Both inputs take a boolean. The preference belongs to the engine and survives scene changes, revocation and context restoration. You can set it before a map becomes ready, while the scene is empty or while displaying a progressive graph. The next frame uses the latest setting.
 
 Hiding labels leaves their data in place. It keeps the camera, gesture, selection, focus, detail transition and requested route. It does not trigger a packet read or change the price of geometry. A committed hidden frame clears placement history. Showing labels again recomputes placement using current fonts. To withdraw access to a map, [revoke the scene](#opening-and-revoking-a-map).
 
