@@ -110,6 +110,7 @@ function distanceSquared(a: Box, b: Box): number {
 }
 
 interface PackedGrid {
+  steps: readonly DiagramStep[];
   origin: Point;
   base: Point;
 }
@@ -125,26 +126,28 @@ function units(value: number): bigint {
   return BigInt(value) << BigInt(shift);
 }
 
-function clearsMinimum(
-  a: Part,
-  b: Part,
-  steps: readonly DiagramStep[],
-  grid?: PackedGrid,
-): boolean {
-  function edge(part: Part, side: keyof Box): bigint {
-    const offset = units(part.offset[side]);
-    if (grid && part.kind === 'step') {
-      // Keep the chunk origin separate until the opposing edges cancel.
-      const axis = side === 'top' || side === 'bottom' ? 'v' : 'u';
-      const world = steps[part.index]![axis];
-      const start = grid.origin[axis];
-      const anchor = boundary(start, cellAt(world, start));
-      return units(anchor) - units(grid.base[axis]) + units(local(world, anchor)) + offset;
-    }
-    return units(part.anchor[side]) + offset;
+function edge(part: Part | Exit, side: keyof Box, grid?: PackedGrid): bigint {
+  let offset = units(part.offset[side]);
+  if (part.kind === 'exit') {
+    offset += units(side === 'left' || side === 'top' ? -padding : padding);
   }
+  if (grid && part.kind === 'step') {
+    // Keep the chunk origin separate until the opposing edges cancel.
+    const axis = side === 'top' || side === 'bottom' ? 'v' : 'u';
+    const world = grid.steps[part.index]![axis];
+    const start = grid.origin[axis];
+    const anchor = boundary(start, cellAt(world, start));
+    return units(anchor) - units(grid.base[axis]) + units(local(world, anchor)) + offset;
+  }
+  return units(part.anchor[side]) + offset;
+}
+
+function clearsMinimum(a: Part, b: Part, grid?: PackedGrid): boolean {
   function squaredGap(lo: keyof Box, hi: keyof Box): bigint {
-    const gap = a.anchor[lo] > b.anchor[lo] ? edge(a, lo) - edge(b, hi) : edge(b, lo) - edge(a, hi);
+    const gap =
+      a.anchor[lo] > b.anchor[lo]
+        ? edge(a, lo, grid) - edge(b, hi, grid)
+        : edge(b, lo, grid) - edge(a, hi, grid);
     return gap > 0n ? gap * gap : 0n;
   }
   return squaredGap('left', 'right') + squaredGap('top', 'bottom') >= units(clearance) ** 2n;
@@ -189,13 +192,13 @@ function stepBounds(step: DiagramStep, label: BaseMetrics, base: Point): Box {
   return box(u - base.u, v - base.v, u - base.u + w, v - base.v + h);
 }
 
-interface Marker {
+interface Region {
   anchor: Box;
   offset: Box;
   bounds: Box;
 }
 
-function marker(tip: Point, start: Point, base: Point): Marker {
+function marker(tip: Point, start: Point, base: Point): Region {
   const x = tip.u - base.u,
     y = tip.v - base.v;
   const offset =
@@ -209,25 +212,63 @@ function marker(tip: Point, start: Point, base: Point): Marker {
   };
 }
 
-interface Exit {
+interface Exit extends Region {
+  kind: 'exit';
   id: string;
   index: number;
-  center: Box;
-  bounds: Box;
 }
 
-function touches(a: Box, b: Box): boolean {
-  return a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom;
+interface Part extends Region {
+  kind: 'step' | 'line' | 'marker';
+  index: number;
+}
+
+function touches(a: Part | Exit, b: Part | Exit, grid?: PackedGrid): boolean {
+  const x = a.bounds,
+    y = b.bounds;
+  const gap = Math.max(x.left - y.right, y.left - x.right, x.top - y.bottom, y.top - x.bottom);
+  if (Math.abs(gap) > uncertainty) {
+    return gap < 0;
+  }
+  // An exit may neither touch another box nor block its leader. Compare
+  // the centre, half extent and padding before rounding the combined edge.
+  return (
+    edge(a, 'left', grid) <= edge(b, 'right', grid) &&
+    edge(b, 'left', grid) <= edge(a, 'right', grid) &&
+    edge(a, 'top', grid) <= edge(b, 'bottom', grid) &&
+    edge(b, 'top', grid) <= edge(a, 'bottom', grid)
+  );
+}
+
+function linePart(index: number, line: Box): Part {
+  return { kind: 'line', index, anchor: line, offset: zero, bounds: line };
+}
+
+// Do not turn the rounding bound into a forbidden band around a bisector.
+// Only tied or nearly tied strokes need exact point-to-segment distances.
+function nearer(center: Box, axis: Box, distance: number, other: Box): boolean {
+  const rival = distanceSquared(center, other);
+  if (Math.abs(distance - rival) > 4 * Number.EPSILON * distance) {
+    return distance < rival;
+  }
+  function exact(line: Box) {
+    const { left: x, top: y } = center;
+    const dx = units(x) - units(Math.max(line.left, Math.min(x, line.right)));
+    const dy = units(y) - units(Math.max(line.top, Math.min(y, line.bottom)));
+    return dx * dx + dy * dy;
+  }
+  return exact(axis) < exact(other);
 }
 
 function checkExits(
   exits: Exit[],
   lines: Box[],
-  blocks: Box[],
-  markers: Map<number, Marker>,
+  parts: Part[],
+  wide: boolean,
+  grid?: PackedGrid,
 ): void {
   for (const exit of exits) {
-    const { id, index, center, bounds } = exit;
+    const { id, index, anchor: center } = exit;
     const axis = lines[index]!;
     const x = center.left,
       y = center.top;
@@ -236,43 +277,47 @@ function checkExits(
       alongU ? axis.left < x && x < axis.right : axis.top < y && y < axis.bottom,
       `Exit outside first segment of ${id}`,
     );
-    // Account for rounding in the differences, squares and final sum.
-    // The first stroke must be distinguishably nearer, including at a tip.
-    const gapSquared = distanceSquared(center, axis) * (1 + 4 * Number.EPSILON);
-    const leader = alongU ? box(x, y, x, axis.top) : box(x, y, axis.left, y);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (touches(bounds, line)) {
-        throw new RangeError(`Exit intersects line at ${id}`);
-      }
-      if (i !== index && gapSquared >= distanceSquared(center, line)) {
-        throw new RangeError(`Ambiguous exit of ${id}`);
-      }
+    const gapSquared = distanceSquared(center, axis);
+    const leader = linePart(index, alongU ? box(x, y, x, axis.top) : box(x, y, axis.left, y));
+    // Only strokes within this radius can compete for the label. The
+    // same window covers the entire leader and the padded text box.
+    const radius = Math.sqrt(gapSquared);
+    const area = box(x - radius, y - radius, x + radius, y + radius);
+    include(area, exit.bounds);
+    const left = area.left - uncertainty,
+      right = area.right + uncertainty;
+    const top = area.top - uncertainty,
+      bottom = area.bottom + uncertainty;
+    function outside(b: Box) {
+      return b.left > right || b.right < left || b.top > bottom || b.bottom < top;
     }
-    function clear(other: Box) {
-      if (touches(bounds, other) || touches(leader, other)) {
+    function clear(other: Part | Exit) {
+      if (touches(exit, other, grid) || touches(leader, other, grid)) {
         throw new RangeError(`Obstructed exit of ${id}`);
       }
     }
-    for (const block of blocks) {
-      clear(block);
-    }
-    for (const arrow of markers.values()) {
-      clear(arrow.bounds);
+    for (const part of parts) {
+      // The clearance pass has already sorted anchors on this axis.
+      if (wide ? part.anchor.left > right + arrowLength : part.anchor.top > bottom + arrowLength) {
+        break;
+      }
+      if (outside(part.bounds)) {
+        continue;
+      }
+      if (part.kind !== 'line') {
+        clear(part);
+      } else if (touches(exit, part, grid)) {
+        throw new RangeError(`Exit intersects line at ${id}`);
+      } else if (part.index !== index && !nearer(center, axis, gapSquared, part.bounds)) {
+        throw new RangeError(`Ambiguous exit of ${id}`);
+      }
     }
     for (const other of exits) {
-      if (other !== exit) {
-        clear(other.bounds);
+      if (other !== exit && !outside(other.bounds)) {
+        clear(other);
       }
     }
   }
-}
-
-interface Part {
-  kind: 'step' | 'line' | 'marker';
-  index: number;
-  anchor: Box;
-  offset: Box;
 }
 
 function checkSpacing(
@@ -280,8 +325,9 @@ function checkSpacing(
   topology: DiagramTopology,
   lines: Box[],
   blocks: Box[],
-  markers: Map<number, Marker>,
+  markers: Map<number, Region>,
   wide: boolean,
+  exits: Exit[],
   grid?: PackedGrid,
 ): number {
   const { links } = topology;
@@ -290,6 +336,7 @@ function checkSpacing(
     kind: 'step',
     index,
     anchor: box(left, top),
+    bounds: blocks[index]!,
     offset: box(0, 0, ...steps[index]!.footprint),
   }));
   let gap = Infinity;
@@ -302,9 +349,9 @@ function checkSpacing(
       `Short segment ${segments[i]!.id}`,
     );
     gap = Math.min(gap, length);
-    parts.push({ kind: 'line', index: i, anchor: line, offset: zero });
+    parts.push(linePart(i, line));
     if (arrow) {
-      parts.push({ kind: 'marker', index: i, anchor: arrow.anchor, offset: arrow.offset });
+      parts.push({ kind: 'marker', index: i, ...arrow });
     }
   }
 
@@ -346,7 +393,7 @@ function checkSpacing(
       }
       let d = spacing(a, b);
       if (Math.abs(d - clearance) <= uncertainty) {
-        d = clearsMinimum(a, b, steps, grid) ? Math.max(d, clearance) : 0;
+        d = clearsMinimum(a, b, grid) ? Math.max(d, clearance) : 0;
       }
       if (d >= gap || attached(a, b)) {
         continue;
@@ -361,6 +408,7 @@ function checkSpacing(
       }
     }
   }
+  checkExits(exits, lines, parts, wide, grid);
   return gap;
 }
 
@@ -453,7 +501,7 @@ export function checkDiagramGeometry(
   for (const block of blocks) {
     include(field, block);
   }
-  const markers = new Map<number, Marker>();
+  const markers = new Map<number, Region>();
   const lines = segments.map(({ from, to }, i) => {
     const line = box(from.u - base.u, from.v - base.v, to.u - base.u, to.v - base.v);
     include(field, line);
@@ -479,7 +527,14 @@ export function checkDiagramGeometry(
       y + h / 2 + padding,
     );
     include(field, bounds);
-    exits.push({ id, index: topology.paths.get(id)![0]!, bounds, center: box(x, y) });
+    exits.push({
+      kind: 'exit',
+      id,
+      index: topology.paths.get(id)![0]!,
+      bounds,
+      anchor: box(x, y),
+      offset: box(-w / 2, -h / 2, w / 2, h / 2),
+    });
   }
   const horizontal = fieldAxis(base.u, field.left, field.right, 'u');
   const vertical = fieldAxis(base.v, field.top, field.bottom, 'v');
@@ -487,8 +542,9 @@ export function checkDiagramGeometry(
   const spanU = horizontal.span,
     spanV = vertical.span;
   checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
-  let gap = checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV);
-  checkExits(exits, lines, blocks, markers);
+  const validate = (grid?: PackedGrid) =>
+    checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV, exits, grid);
+  let gap = validate();
 
   // Steps alone store a Float32 lower corner. Recheck tight clearances
   // with the same chunk-local values that picking and outlines will use.
@@ -520,11 +576,7 @@ export function checkDiagramGeometry(
     }
   }
   if (shifted) {
-    gap = Math.min(
-      gap,
-      checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV, { origin, base }),
-    );
-    checkExits(exits, lines, blocks, markers);
+    gap = Math.min(gap, validate({ origin, base, steps }));
   }
   return { origin, spanU, spanV, gap };
 }

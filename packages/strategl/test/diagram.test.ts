@@ -561,6 +561,23 @@ it('preserves the wing clearance when the anchor difference rounds in either dir
   }
 });
 
+it('includes the reach of a later arrow when sweeping past a step', () => {
+  function approach(h: number, directed = true) {
+    return draw({
+      steps: [
+        { ...step('a', 0, 0, port('uMax', 1, 1)), footprint: [1, 1] },
+        step('b', 5, 1, port('uMin', 0, 0)),
+        { ...step('c', 3.75, 0), footprint: [1, h] },
+      ],
+      segments: [line('p', 1, 1, 1.1875, 1), line('q', 1.1875, 1, 5, 1)],
+      connections: [{ ...link('s', 'a', 'b', 'p', 'q'), directed }],
+    });
+  }
+  expect(approach(0.8125, false).steps).toHaveLength(3);
+  expect(() => approach(0.8125)).toThrow(/clearance/);
+  expect(approach(0.75).steps).toHaveLength(3);
+});
+
 it('rejects a step that clears the axis and target but obstructs the arrow', () => {
   function approach(directed: boolean) {
     return draw({
@@ -595,6 +612,8 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
     });
   }
   expect(parallel(0.5).connections[0]!.exit?.text).toBe('Yes');
+  // The last representable position before the bisector is still closer.
+  expect(parallel(2 - 2 ** -52).connections).toHaveLength(2);
   for (const u of [0, 2, 4.5]) {
     expect(() => parallel(u)).toThrow(RangeError);
   }
@@ -605,6 +624,35 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
   expect(() => parallel(0.38)).toThrow(/Exit intersects line/);
   expect(() => parallel(-0.9, 1.3)).toThrow(/Obstructed exit/);
   expect(() => parallel(1.9, 3, [{ ...step('x', 0.25, 2.5), footprint: [1, 1] }])).toThrow(/exit/);
+});
+
+it('separates padded exit boxes from the first stroke before rounding their edges', () => {
+  function label(x: number, left: number, center: number, extra: DiagramStep[] = []) {
+    return draw({
+      steps: [
+        { ...step('a', left, 0, port('vMax', x - left, 1)), footprint: [1, 1] },
+        { ...step('b', left, 5, port('vMin', x - left, 0)), footprint: [1, 1] },
+        ...extra,
+      ],
+      segments: [line('s', x, 1, x, 5)],
+      connections: [{ ...link('s', 'a', 'b', 's'), exit: { text: 'Yes', u: center, v: 3 } }],
+    });
+  }
+  // With this font the exact left edge of the padded title is 0.407.
+  const touch = 0.8302499967018763;
+  expect(() => label(0.407, 0, touch)).toThrow(/Exit intersects line/);
+  expect(label(0.407, 0, touch + 2 ** -53).steps).toHaveLength(2);
+  const block: DiagramStep = { ...step('i', 0, 2.5), footprint: [0.407, 1] };
+  expect(() => label(2, 1.5, touch, [block])).toThrow(/Obstructed exit/);
+  expect(label(2, 1.5, touch + 2 ** -53, [block]).steps).toHaveLength(3);
+  const far = step('far', 0, 2.5);
+  for (const extra of [[], [far]]) {
+    expect(label(8, 7.5, 8.423249996701877, extra).steps).toHaveLength(2 + extra.length);
+  }
+  // Packing the distant corner into the same chunk can close the gap.
+  const obstacle = (u: number) => label(0, -0.5, 0.5, [step('c', u, 2.5)]);
+  expect(() => obstacle(0.92325)).toThrow(/Obstructed exit/);
+  expect(obstacle(0.923251).steps).toHaveLength(3);
 });
 
 it('protects the exit from the arrow at a corner port independently of its target', () => {
@@ -629,6 +677,23 @@ it('reserves the horizontal padding of step text', () => {
     });
   expect(narrow(0.75).steps).toHaveLength(1);
   expect(() => narrow(0.45)).toThrow(/Text does not fit/);
+});
+
+it('rejects a collapsed reverse section before packing', () => {
+  function reverse(w: number) {
+    return draw({
+      steps: [
+        { ...step('a', 0, 0, port('uMax', w, 0.5)), footprint: [w, 1] },
+        step('b', 64, 0, port('uMin', 0, 0.5)),
+      ],
+      segments: [line('s', 64, 0.5, w, 0.5)],
+      connections: [link('s', 'b', 'a', 's')],
+    });
+  }
+  expect(() => reverse(15.5 - 2 ** -49)).toThrow(/Collapsed section/);
+  for (const w of [15.5, 15.5 - 2 ** -47]) {
+    expect(packDiagram(checkDiagram(reverse(w))).chunks).toHaveLength(5);
+  }
 });
 
 it('checks physical port precision after packing at large positive and negative origins', () => {
