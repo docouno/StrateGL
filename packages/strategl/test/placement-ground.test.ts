@@ -181,6 +181,34 @@ it.each([29, 34])('charges the wall exactly once from either side at u=%i', (cen
   expect(seam(expanded.ids.map((id) => probe.pages.get(id)!))).toEqual(open);
 });
 
+it('queries the visible sections of a wall spanning 96 chunk rows as the camera moves', () => {
+  const children = ['a', 'b'].map((id) => ({ id, parentId: 'r' }));
+  const layout = layoutGraph(
+    {
+      containers: [root, ...children],
+      nodes: children.map(({ id }) => ({ id: 'n' + id, containerId: id, footprint: [14, 1530] })),
+      landmarks: [],
+      edges: [],
+    },
+    { placementMode: () => 'docked', minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const probe = drawProbe(packScene(layout));
+  const camera = createViewportCamera({ ...pose, centerU: 18, centerV: 8, zoom: 64 });
+  const draw = probe.replay(camera, 1);
+  function wallAt(centerV: number) {
+    camera.flyTo({ centerU: 18, centerV, zoom: 64 }, 0);
+    const chunks = draw().ids.map((id) => probe.pages.get(id)!);
+    return intervals(chunks, 'u', 18, 2, 1534);
+  }
+  expect(wallAt(8)).toEqual([[2, 16]]);
+  expect(wallAt(768)).toEqual([
+    [752, 767.5],
+    [768.5, 784],
+  ]);
+  expect(wallAt(1528)).toEqual([[1520, 1534]]);
+  expect(wallAt(8)).toEqual([[2, 16]]);
+});
+
 it('retries a rejected neighbor when a growing frame makes shared walls cheaper', () => {
   const { binding, index, pages } = drawProbe(grid('docked'));
   const camera = createViewportCamera({

@@ -104,18 +104,8 @@ export function prepareBoundaries(
   const noGuides = new Set<number>();
   const walls = new Map<number, WallPage[]>();
   const fixed = new Map<Chunk, number[]>();
-  // A local layout is rooted at the chunk grid origin and covers the field.
-  // Continuous fields need only the perimeter mask, with no chunk lookups.
-  const cells = new Map<number, Chunk>();
-  let stride = 0;
-  if (branches.some((branch) => branch.mode === 'docked')) {
-    for (const chunk of chunks) {
-      stride = Math.max(stride, chunk.cellU + 1);
-    }
-    for (const chunk of chunks) {
-      cells.set(chunk.cellV * stride + chunk.cellU, chunk);
-    }
-  }
+  // The validated root covers a dense grid from (0, 0), ordered by u then v.
+  const rowsPerColumn = chunks[chunks.length - 1]!.cellV + 1;
   let serial = 0;
 
   function add(owner: number, page: WallPage) {
@@ -161,7 +151,7 @@ export function prepareBoundaries(
     const before = model && side(contact.beforeId, parentIndex);
     const after = model && side(contact.afterId, parentIndex);
     for (let i = first; i < last; i++) {
-      const chunk = cells.get(vertical ? i * stride + cell : cell * stride + i)!;
+      const chunk = chunks[vertical ? cell * rowsPerColumn + i : i * rowsPerColumn + cell]!;
       const anchor = i * CHUNK_SIZE - offset;
       const rows = fixed.get(chunk) ?? [];
       section(rows, vertical, at, anchor, start, center - radius);
