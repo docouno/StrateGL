@@ -25,6 +25,7 @@ import type {
   GraphLayout,
   LayoutBranch,
   LayoutLeaf,
+  Node,
   PlacedScene,
   Point,
   Port,
@@ -422,7 +423,9 @@ export function packScene(
   check(isPlainObject(rawOrigin), 'Invalid scene origin');
   const origin = { u: rawOrigin.u, v: rawOrigin.v };
   checkOrigin(origin);
-  const index = indexScene(scene);
+  // A graph layout measures every row immediately, just like the headless router.
+  const deferredSizes = hasScene ? undefined : new Map<string, Node>();
+  const index = indexScene(scene, deferredSizes);
   const { drafts, chunkAt } = createDrafts<ObjectRow>(origin);
   const { fragments, edges } = index;
 
@@ -481,14 +484,15 @@ export function packScene(
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  for (const [id, source] of deferredSizes ?? []) {
+    if (Object.getOwnPropertyDescriptor(source, 'id')?.value !== id) {
+      throw new RangeError(`Changed source identity for ${id}`);
+    }
+    readFootprint(source.footprint, id, index.placements.get(id)!);
+  }
   const totalObjects = index.nodes.length + index.landmarks.length;
-  const layoutSpans: Float64Array | undefined = hasScene
-    ? new Float64Array(totalObjects * 2)
-    : undefined;
   const bounds = emptyBounds();
-  const size = { spanU: 1, spanV: 1 };
-  const indirectIds = new Map<object, string>();
-  for (let row = 0; row < index.sources.length; row++) {
+  for (let row = 0; row < totalObjects; row++) {
     const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
     const entityIndex = kind === 'nodes' ? row : row - index.nodes.length;
     const { id, containerId, ports } = index[kind][entityIndex]!;
@@ -498,28 +502,9 @@ export function packScene(
       v: worldV,
       baseZ: worldZ,
       heightEnvelope: height,
+      spanU,
+      spanV,
     } = index.placements.get(id)!;
-    const source = index.sources[row]!;
-    // A row can reuse its last footprint for different IDs. Check stored
-    // IDs directly and remember indirect ones even if a getter caches its value.
-    const previous = indirectIds.get(source);
-    if (previous !== undefined) {
-      throw new RangeError(`Changed source identity for ${previous}`);
-    }
-    const identity = Object.getOwnPropertyDescriptor(source, 'id');
-    if (identity && Object.hasOwn(identity, 'value')) {
-      if (identity.value !== id) {
-        throw new RangeError(`Changed source identity for ${id}`);
-      }
-    } else {
-      indirectIds.set(source, id);
-    }
-    readFootprint(source.footprint, id, size);
-    const { spanU, spanV } = size;
-    if (layoutSpans) {
-      layoutSpans[row * 2] = spanU;
-      layoutSpans[row * 2 + 1] = spanV;
-    }
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, worldZ, height);
@@ -552,8 +537,7 @@ export function packScene(
     chunk[kind].push(object);
   }
 
-  if (layoutSpans) {
-    const spans = layoutSpans;
+  if (hasScene) {
     for (let i = 0; i < edges.length; i++) {
       check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
     }
@@ -569,35 +553,8 @@ export function packScene(
         leaves,
         branches,
         visitObjects(visit) {
-          const nodeCount = index.nodes.length;
-          for (let i = 0; i < nodeCount; i++) {
-            const obj = index.nodes[i]!;
-            const p = index.placements.get(obj.id)!;
-            visit(
-              obj.id,
-              obj.containerId,
-              p.u,
-              p.v,
-              spans[i * 2]!,
-              spans[i * 2 + 1]!,
-              p.baseZ,
-              undefined,
-            );
-          }
-          for (let i = 0; i < index.landmarks.length; i++) {
-            const obj = index.landmarks[i]!;
-            const p = index.placements.get(obj.id)!;
-            const row = nodeCount + i;
-            visit(
-              obj.id,
-              obj.containerId,
-              p.u,
-              p.v,
-              spans[row * 2]!,
-              spans[row * 2 + 1]!,
-              p.baseZ,
-              undefined,
-            );
+          for (const [id, p] of index.placements) {
+            visit(id, p.containerId, p.u, p.v, p.spanU, p.spanV, p.baseZ, undefined);
           }
         },
       },

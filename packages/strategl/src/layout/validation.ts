@@ -383,19 +383,38 @@ export function emptyBounds(): MutableBounds {
 export interface SceneIndex {
   readonly containers: Container[];
   readonly parents: Map<string, string | null>;
-  readonly sources: Node[];
   readonly nodes: PackedNode[];
   readonly landmarks: PackedLandmark[];
   readonly parentFirst: string[];
   readonly primary: Map<string, number>;
-  readonly placements: Map<string, Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'>>;
+  readonly placements: Map<
+    string,
+    Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'> & {
+      readonly containerId: string;
+      spanU: number;
+      spanV: number;
+    }
+  >;
   readonly fragments: (PackedFragment & { readonly ports: readonly Port[] })[];
   readonly edges: Edge[];
   readonly ports: Map<string, Map<string, Port>>;
   readonly edgeIndices: Map<string, number>;
 }
 
-export function indexScene(scene: PlacedScene): SceneIndex {
+// An explicit scene may measure a fixed record lazily, after capturing
+// the other owners and static paths. A computed row or identity can be
+// backed by a temporary view and must be consumed before advancing.
+function hasLazySize(table: readonly Node[], i: number, node: Node): boolean {
+  return (
+    'footprint' in node &&
+    !!Object.getOwnPropertyDescriptor(node, 'footprint')?.get &&
+    Object.getOwnPropertyDescriptor(table, i)?.value === node &&
+    Object.getOwnPropertyDescriptor(node, 'id')?.value !== undefined &&
+    Object.getOwnPropertyDescriptor(node, 'containerId')?.value !== undefined
+  );
+}
+
+export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>): SceneIndex {
   const containers: Container[] = [];
   const parents = new Map<string, string | null>();
   const owners = new Map<string, Map<string, Port>>();
@@ -457,10 +476,21 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   }
 
-  // Keep the checked owner in the output record before any object footprint is evaluated.
-  const objects = new Map<string, string>();
-  // A second table lookup could pair the checked ID with another row's footprint.
-  const sources: Node[] = [];
+  // The placement owns the checked dimensions used by both routing and packing.
+  const placements: SceneIndex['placements'] = new Map();
+  forEachRow(scene.placements, 'placements', (p) => {
+    const { entityId, fragmentId, u, v, baseZ, heightEnvelope } = p;
+    checkId(entityId, 'placement.entityId');
+    checkId(fragmentId, 'placement.fragmentId');
+    const containerId = fragmentOwners.get(fragmentId);
+    if (containerId === undefined) {
+      throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
+    }
+    const placement = { containerId, u, v, baseZ, heightEnvelope, spanU: 1, spanV: 1 };
+    unique(placements, entityId, placement, 'placement');
+  });
+
+  const sources = new Map<Node, string>();
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
   function addObjects<T extends Node>(
@@ -471,21 +501,35 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     const count = tableSize(table, name);
     for (let i = 0; i < count; i++) {
       const node = readRow(table, i, name);
+      const previous = sources.get(node);
+      if (previous !== undefined) {
+        throw new RangeError(`Changed source identity for ${previous}`);
+      }
+      const deferred = deferredSizes && hasLazySize(table, i, node);
+      const { id, containerId } = node;
+      const footprint = deferred ? undefined : node.footprint;
+      const source = node.ports;
       let kind: string | undefined;
       if (readKind) {
         kind = readKind(node);
         checkId(kind, 'landmark.kind');
       }
-      const { id, containerId } = node;
       checkId(id, 'entity ID');
       if (!parents.has(containerId)) {
         throw new RangeError(`Unknown container for ${id}`);
       }
-      const source = node.ports;
+      const placement = placements.get(id);
+      if (!placement || placement.containerId !== containerId) {
+        throw new RangeError(`Invalid placement of ${id}`);
+      }
       const rows = source === undefined ? [] : drain(readPortSteps(source, id));
       addOwner(id, rows.length ? drain(portNameSteps(rows, id)) : emptyNames);
-      objects.set(id, containerId);
-      sources.push(node);
+      sources.set(node, id);
+      if (deferred) {
+        deferredSizes.set(id, node);
+      } else {
+        readFootprint(footprint, id, placement);
+      }
       const attributes = node.attributes;
       const record = {
         id,
@@ -502,23 +546,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   }
   addObjects(scene.nodes, 'nodes');
   addObjects(scene.landmarks, 'landmarks', (node) => node.kind);
-  const placements: SceneIndex['placements'] = new Map();
-  forEachRow(scene.placements, 'placements', (p) => {
-    const { entityId, fragmentId } = p;
-    checkId(entityId, 'placement.entityId');
-    checkId(fragmentId, 'placement.fragmentId');
-    const containerId = objects.get(entityId);
-    if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
-      throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
-    }
-    // Capture placement coordinates once so later readers cannot observe a mutated getter.
-    const placement = { u: p.u, v: p.v, baseZ: p.baseZ, heightEnvelope: p.heightEnvelope };
-    unique(placements, entityId, placement, 'placement');
-  });
-  for (const id of objects.keys()) {
-    if (!placements.has(id)) {
-      throw new RangeError(`Missing placement for ${id}`);
-    }
+  if (placements.size !== sources.size) {
+    throw new RangeError('Unexpected placement');
   }
 
   const edges: Edge[] = [];
@@ -526,7 +555,6 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   return {
     containers,
     parents,
-    sources,
     nodes,
     landmarks,
     parentFirst,

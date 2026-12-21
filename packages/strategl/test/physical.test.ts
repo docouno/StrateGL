@@ -295,7 +295,8 @@ it.each(['nodes', 'landmarks'] as const)(
   'rejects a reused %s record with different dimensions',
   (kind) => {
     const input = scene();
-    for (const identity of ['stored', 'getter', 'cached']) {
+    for (const identity of ['stored', 'getter', 'cached', 'reset']) {
+      const stored = identity === 'stored' || identity === 'reset';
       const rows = input.nodes.slice();
       let active = 0;
       const id = () => input.nodes[active]!.id;
@@ -305,7 +306,16 @@ it.each(['nodes', 'landmarks'] as const)(
         get ports() {
           return input.nodes[active]!.ports;
         },
+        get attributes() {
+          if (identity === 'reset') {
+            Object.assign(this, { id: input.nodes[0]!.id });
+          }
+          return {};
+        },
         get footprint() {
+          if (identity === 'reset') {
+            Object.assign(this, { id: id() });
+          }
           // A lazy row can cache its ID when it materializes its dimensions.
           if (identity === 'cached') {
             Object.defineProperty(this, 'id', { value: id() });
@@ -313,14 +323,14 @@ it.each(['nodes', 'landmarks'] as const)(
           return active ? [1.5, 0.75] : [0.5, 1];
         },
       };
-      if (identity !== 'stored') {
+      if (!stored) {
         Object.defineProperty(shared, 'id', { configurable: true, get: id });
       }
       for (let i = 0; i < rows.length; i++) {
         Object.defineProperty(rows, i, {
           get() {
             active = i;
-            if (identity === 'stored') {
+            if (stored) {
               Object.assign(shared, { id: id() });
             }
             return shared;

@@ -17,6 +17,7 @@ import {
   type PlacementMode,
   type SceneSnapshot,
 } from '../src/layout.js';
+import { routeEdgePath } from '../src/layout/edge-router.js';
 import { prepareExplicit, prepareScene, readSceneOptions } from '../src/runtime/scene.js';
 
 const world = compileWorldPack(Prisms);
@@ -208,6 +209,55 @@ it('captures a single value for each object ID during packing', () => {
   expect(snapshot.nodes[0]!.id).toBe('left');
   expect(snapshot.landmarks[0]!.id).toBe('wide');
 });
+
+it.each(['nodes', 'landmarks'] as const)(
+  'captures dimensions in %s before the next row reuses storage',
+  (kind) => {
+    const source = [
+      { id: 'x', containerId: 'a', kind: 'fixture', footprint: [3, 2] },
+      { id: 'y', containerId: 'b', kind: 'fixture', footprint: [2, 2] },
+    ] as const;
+    const graph = {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'a', parentId: 'root' },
+        { id: 'b', parentId: 'root' },
+      ],
+      nodes: [],
+      landmarks: [],
+      [kind]: source,
+      edges: [{ id: 'e', source: { entityId: 'x' }, target: { entityId: 'y' }, directed: true }],
+    };
+    const layout = layoutGraph(graph, {
+      placementMode: () => 'docked',
+      minFreeSlots: 0,
+      reserveRatio: 0,
+    });
+    const pair = [0, 0];
+    const records = source.map((row) => Object.freeze({ ...row, footprint: pair }));
+    const rows = layout.scene[kind];
+    for (const [i, row] of source.entries()) {
+      Object.defineProperty(rows, i, {
+        get() {
+          pair[0] = row.footprint[0];
+          pair[1] = row.footprint[1];
+          return records[i];
+        },
+      });
+    }
+    const route = createEdgeRouter(layout).route('e');
+    const snapshot = packScene(layout);
+    expect([...snapshot.chunks[0]![kind].spanU]).toEqual([3, 2]);
+    expect([...packScene(layout.scene).chunks[0]![kind].spanU]).toEqual([3, 2]);
+    const scene = prepareScene(snapshot, world, 'view', {
+      routing: true,
+      lod: { maxInstances: 200 },
+    });
+    const installed = routeEdgePath(scene.routing!, 'e').route;
+    expect(installed?.points[0]).toEqual({ u: 4.5, v: 3 });
+    expect(route).toMatchObject({ status: 'routed', route: installed });
+  },
+);
 
 it('rejects a primary bound that would fail on a later switch to adaptive detail', () => {
   for (const change of [{ maxU: 2 }, { minZ: 1 }, { maxHeightZ: 0 }]) {
