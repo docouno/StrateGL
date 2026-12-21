@@ -407,6 +407,25 @@ it('keeps leaf-local places when the root grid moves across them', () => {
   }
 });
 
+it('starts a new cell band at the occupied end of a partial odd row', () => {
+  const input = {
+    ...flat(19),
+    landmarks: [{ id: 'shelf', kind: 'fixture', containerId: 'root', footprint: [2, 5] as const }],
+  };
+  // Sixteen columns. The shelf pushes the lower row into its own band.
+  const plan = planLayout(
+    { ...input, edges: encodeEdges(input) },
+    { minFreeSlots: 237, reserveRatio: 0 },
+  );
+  expect(plan.leaves[0]!.grid).toMatchObject({ columns: 16, v: 7 });
+  expect(plan.groups.at(-1)!.members).toEqual([16, 17, 18]);
+  expect(slotPairs(plan.groups.at(-1)!.slots)).toEqual([
+    [27, 9],
+    [29, 9],
+    [31, 9],
+  ]);
+});
+
 it('solves a whole local group when it crosses a far cell and defers the others', () => {
   const input = flat(5000);
   const graph = { ...input, edges: encodeEdges(input) };
@@ -431,10 +450,16 @@ it('solves a whole local group when it crosses a far cell and defers the others'
     expect(cells(8).size).toBe(1);
     expect(group.members.length).toBeLessThanOrEqual(16);
     if (cells(step).size > 1 || group.members.includes(0)) {
-      if (!group.members.includes(0)) crossing++;
-      for (const rank of group.members) expect(scheduled.get(rank)!.members).toEqual([rank]);
+      if (!group.members.includes(0)) {
+        crossing++;
+      }
+      for (const rank of group.members) {
+        expect(scheduled.get(rank)!.members).toEqual([rank]);
+      }
     } else {
-      if (group.members.length > 1) deferred++;
+      if (group.members.length > 1) {
+        deferred++;
+      }
       expect(scheduled.get(group.members[0]!)).toEqual(group);
     }
   }

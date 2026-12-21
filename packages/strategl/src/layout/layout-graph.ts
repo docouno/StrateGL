@@ -124,6 +124,47 @@ function crossesOverview(slots: Float64Array, root: Box, step: number): boolean 
   return false;
 }
 
+// Visit occupied cells in order of first appearance. The left inset is
+// one unit, so four pitch-two columns fit in each cell. The vertical inset
+// varies with the height of the multi-slot shelf above the unit grid.
+function* occupiedCells(
+  leaf: Box,
+  grid: NonNullable<LayoutLeaf['grid']>,
+  total: number,
+): Generator<Float64Array> {
+  const { columns } = grid;
+  const perCell = LOCAL_CELL / SLOT_PITCH;
+  const last = Math.floor((total - 1) / columns);
+  // Only the last row can be partial. A snake fills odd rows from the right.
+  const length = total - last * columns;
+  const start = last & 1 ? columns - length : 0;
+  const end = start + length;
+  const slots = new Float64Array(2 * total);
+  let next = 0;
+  for (let row = 0; row <= last;) {
+    const top = grid.v + row * SLOT_PITCH;
+    const rows = Math.ceil((LOCAL_CELL - (top % LOCAL_CELL)) / SLOT_PITCH);
+    const bottom = Math.min(row + rows, last + 1);
+    // A band containing just the final row can start or end inside a cell.
+    const left = row === last ? start - (start % perCell) : 0;
+    const right = row === last ? end : columns;
+    for (let col = left; col < right; col += perCell) {
+      const first = next;
+      const limit = Math.min(col + perCell, columns);
+      for (let r = row; r < bottom; r++) {
+        const lo = r === last ? Math.max(start, col) : col;
+        const hi = r === last ? Math.min(end, limit) : limit;
+        for (let c = lo; c < hi; c++) {
+          slots[next++] = leaf.u + grid.u + c * SLOT_PITCH;
+          slots[next++] = leaf.v + grid.v + r * SLOT_PITCH;
+        }
+      }
+      yield slots.subarray(first, next);
+    }
+    row = bottom;
+  }
+}
+
 function* groupUnits(
   fragmentId: string,
   fragmentIndex: number,
@@ -138,56 +179,13 @@ function* groupUnits(
   scratch: AssignScratch,
   budget: ReadBudget,
 ): Generator<void> {
-  const { columns } = grid;
-  const gridU = leaf.u + grid.u;
-  const gridV = leaf.v + grid.v;
-  const total = units.length;
-  if (total === 1) {
-    if (budget.spent()) {
-      yield;
-    }
-    groups.push({
-      fragmentId,
-      fragmentIndex,
-      members: [units[0]!],
-      slots: Float64Array.of(gridU, gridV),
-      spanU: 1,
-      spanV: 1,
-    });
-    return;
-  }
-  // The grid starts one unit from the left. Only the occupied columns
-  // need storage, even if a large reserve leaves most of the grid empty.
-  const stride = Math.ceil((Math.min(total, columns) * SLOT_PITCH) / LOCAL_CELL);
-  const firstBand = Math.floor(grid.v / LOCAL_CELL);
-  const cells: number[][] = [];
-  for (let i = 0; i < total; i++) {
-    if (budget.spent()) {
-      yield;
-    }
-    const row = Math.floor(i / columns);
-    // A partial odd row occupies the rightmost slots, in geometric order.
-    const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
-    const u = grid.u + SLOT_PITCH * (i - row * columns + inset);
-    const v = grid.v + SLOT_PITCH * row;
-    const key = (Math.floor(v / LOCAL_CELL) - firstBand) * stride + Math.floor(u / LOCAL_CELL);
-    (cells[key] ??= []).push(leaf.u + u, leaf.v + v);
-  }
-  const packed = new Float64Array(total * 2);
   let first = 0;
-  for (const coords of cells) {
-    if (!coords) {
-      continue;
-    }
-    const count = coords.length >>> 1;
-    if (budget.spent(count)) {
+  for (const slots of occupiedCells(leaf, grid, units.length)) {
+    const count = slots.length / 2;
+    // Account for generating each coordinate pair and copying its member.
+    if (budget.spent(count * 2)) {
       yield;
     }
-    const coordStart = first * 2;
-    for (let i = 0; i < coords.length; i++) {
-      packed[coordStart + i] = coords[i]!;
-    }
-    const slots = packed.subarray(coordStart, coordStart + coords.length);
     const members = units.slice(first, first + count);
     first += count;
     const group: SlotGroup = { fragmentId, fragmentIndex, members, slots, spanU: 1, spanV: 1 };
@@ -204,7 +202,7 @@ function* groupUnits(
           fragmentId,
           fragmentIndex,
           members: [assigned[i]!],
-          slots: packed.subarray(coordStart + 2 * i, coordStart + 2 * i + 2),
+          slots: slots.subarray(2 * i, 2 * i + 2),
           spanU: 1,
           spanV: 1,
         });
