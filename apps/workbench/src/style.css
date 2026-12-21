@@ -45,6 +45,10 @@ main {
   letter-spacing: -0.025em;
   pointer-events: none;
 }
+.brand.editing {
+  pointer-events: auto;
+  user-select: none;
+}
 .brand-symbol {
   font-size: 24px;
   color: var(--accent);
@@ -361,6 +365,11 @@ a:focus-visible {
   flex-direction: row;
   align-items: center;
   gap: 12px;
+}
+@media (max-height: 480px) {
+  .brand.editing .brand-product {
+    display: none;
+  }
 }
 @media (max-width: 560px) {
   .brand-product {

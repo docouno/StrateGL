@@ -291,6 +291,44 @@ test('chooses a destination without diagnostics and restores automatic mode afte
   });
 });
 
+test('prevents dropping through the Workbench heading', async ({ page }) => {
+  await openApp(page, plan + controls);
+  const { floor } = points(await frame(page));
+  await drag(page, floor(1, 1), floor(15, 17));
+  await page.mouse.up();
+  await position(page, 15, 17, true);
+  const before = await raw(page);
+  const target = points(await zoomTo(page, 18)).floor(5, 17);
+  // Place the free slot behind the heading while the source stays exposed.
+  await drag(page, { x: 840, y: 640 }, { x: 840 + 110 - target.x, y: 640 + 35 - target.y });
+  await page.mouse.up();
+  await waitIdle(page);
+  const view = points(await frame(page));
+  const hidden = view.floor(5, 17);
+  const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
+  expect(hidden.x).toBeGreaterThan(heading.x);
+  expect(hidden.x).toBeLessThan(heading.x + heading.width);
+  expect(hidden.y).toBeGreaterThan(heading.y);
+  expect(hidden.y).toBeLessThan(heading.y + heading.height);
+  await drag(page, view.floor(15, 17), hidden);
+  await page.mouse.up();
+  await position(page, 15, 17, true);
+  expect(await raw(page)).toBe(before);
+});
+
+test('exposes A next to the heading on a short screen', async ({ page }) => {
+  await page.setViewportSize({ width: 580, height: 300 });
+  await openApp(page, plan);
+  const { roof } = points(await frame(page));
+  const { x, y } = roof(1, 1);
+  const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
+  expect(x).toBeGreaterThan(heading.x + heading.width);
+  expect(
+    await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.localName, { x, y }),
+  ).toBe('canvas');
+  await moveAcross(page);
+});
+
 test('keeps A accessible with Controls closed and reports an occupied destination', async ({
   page,
 }, info) => {

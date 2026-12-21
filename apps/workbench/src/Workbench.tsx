@@ -336,7 +336,7 @@ export function Workbench({
   return (
     <main aria-label="StrateGL Workbench">
       <div className="graph-host" ref={host} inert={running || failed} />
-      <h1 className="brand">
+      <h1 className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
         <span className="brand-symbol" aria-hidden="true">
           ◇
         </span>
