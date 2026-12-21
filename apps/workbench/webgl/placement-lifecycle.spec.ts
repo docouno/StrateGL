@@ -439,6 +439,230 @@ for (const effect of ['release capture', 'request frame'] as const) {
   });
 }
 
+for (const operation of ['replace', 'clear', 'pack', 'dispose'] as const) {
+  test(`hands off the scene before releasing a held pointer on ${operation}`, async ({ page }) => {
+    await placementPage(page);
+    const locked = operation === 'clear';
+    const start = await point(page, locked ? 5.5 : 1.5, 1.5);
+    await drag(page, start, locked ? { x: start.x + 1, y: start.y } : await point(page, 1.5, 19.5));
+    await step(page);
+    const result = await page.evaluate(
+      ({ operation, target }) => {
+        const { engine, canvas, layout, api, step, host } = window.runtimeLab;
+        const { scene, options, graph, previews } = window.placementLab;
+        const original = engine.placement!;
+        const surface = canvas.parentElement!;
+        const release = surface.releasePointerCapture.bind(surface);
+        const atRelease: (string | null)[] = [];
+        surface.releasePointerCapture = (id) => {
+          surface.releasePointerCapture = release;
+          release(id);
+          atRelease.push(engine.placement?.save().baseKey ?? null);
+          if (operation === 'dispose') {
+            engine.dispose();
+          } else {
+            engine.setScene(scene, { placement: { ...options, baseKey: 'nested' } });
+          }
+        };
+        if (operation === 'pack') {
+          engine.setWorldPack(api.Prisms);
+        } else if (operation === 'clear') {
+          engine.setScene(null);
+        } else {
+          const incoming = layout.packScene(graph);
+          engine.setScene(incoming, { placement: { ...options, baseKey: 'outer' } });
+          // The interrupted installation must release the borrowed snapshot.
+          const other = document.createElement('div');
+          host.after(other);
+          api.mount(other, { scene: incoming }).dispose();
+          other.remove();
+        }
+        const state = step().state;
+        const current = engine.placement?.save().baseKey ?? null;
+        const moved = engine.placement?.move('n0', target).ok ?? false;
+        step();
+        return {
+          atRelease,
+          current,
+          state,
+          moved,
+          retired: original.get('n0'),
+          notices: previews.map((p) => p?.reason ?? (p ? 'valid' : null)),
+        };
+      },
+      { operation, target: destination },
+    );
+    await page.mouse.up();
+    expect(result).toEqual({
+      atRelease: [locked ? null : operation === 'pack' ? 'fixture-100' : 'outer'],
+      current: operation === 'dispose' ? null : 'nested',
+      state: operation === 'dispose' ? 'disposed' : 'ready',
+      moved: operation !== 'dispose',
+      retired: null,
+      notices: locked ? [] : ['valid', 'cancelled', null],
+    });
+  });
+}
+
+for (const observer of ['upload', 'frame request'] as const) {
+  test(`publishes restored targets with their editor before a nested scene change on ${observer}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const result = await page.evaluate(
+      ({ observer, target }) => {
+        const { engine, gl, step } = window.runtimeLab;
+        const { scene, options } = window.placementLab;
+        const editor = engine.placement!;
+        const change = editor.move('n0', target);
+        const initial = editor.save();
+        step();
+        if (!change.ok || !editor.undo(change.transaction).ok) {
+          throw new Error('Expected an undoable move');
+        }
+        step();
+        const position = () => [
+          engine.placement!.get('n0')!.slot.localV,
+          engine.interaction.getTarget('n0')!.bounds.minV,
+        ];
+        let during: number[] | undefined;
+        function replace() {
+          during = position();
+          engine.setScene(scene, { placement: { ...options, baseKey: 'nested' } });
+        }
+        if (observer === 'upload') {
+          const check = gl.getError.bind(gl);
+          gl.getError = () => {
+            gl.getError = check;
+            const error = check();
+            replace();
+            return error;
+          };
+        } else {
+          const request = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (callback) => {
+            window.requestAnimationFrame = request;
+            const id = request(callback);
+            replace();
+            return id;
+          };
+        }
+        const { trace } = window.runtimeLab;
+        const before = trace.requests;
+        engine.setScene(scene, { placement: { ...options, initial } });
+        const requests = trace.requests - before;
+        step();
+        const current = engine.placement!;
+        const moved = current.move('n1', target).ok;
+        step();
+        return {
+          during,
+          requests,
+          after: position(),
+          key: current.save().baseKey,
+          moved,
+          next: engine.interaction.getTarget('n1')!.bounds.minV,
+        };
+      },
+      { observer, target: destination },
+    );
+    expect(result).toEqual({
+      during: [19, 19],
+      requests: 1,
+      after: [1, 1],
+      key: 'nested',
+      moved: true,
+      next: 19,
+    });
+  });
+}
+
+test('cancels the frame when the engine closes inside the scheduling call', async ({ page }) => {
+  await placementPage(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const request = window.requestAnimationFrame.bind(window);
+    const cancel = window.cancelAnimationFrame.bind(window);
+    let id: number | undefined;
+    const cancelled: number[] = [];
+    window.cancelAnimationFrame = (pending) => {
+      cancelled.push(pending);
+      cancel(pending);
+    };
+    window.requestAnimationFrame = (callback) => {
+      window.requestAnimationFrame = request;
+      id = request(callback);
+      engine.dispose();
+      return id;
+    };
+    engine.setScene(scene, { placement: options });
+    window.cancelAnimationFrame = cancel;
+    return {
+      cancelled: cancelled.length === 1 && cancelled[0] === id,
+      state: step().state,
+      editor: engine.placement,
+    };
+  });
+  expect(proof).toEqual({ cancelled: true, state: 'disposed', editor: null });
+});
+
+test('does not resume a press withdrawn during initial capture', async ({ page }) => {
+  await placementPage(page);
+  const from = await point(page, 1.5, 1.5);
+  await page.mouse.move(from.x, from.y);
+  await step(page);
+  await page.evaluate(() => {
+    const { engine, canvas } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const surface = canvas.parentElement!;
+    const set = surface.setPointerCapture.bind(surface);
+    surface.setPointerCapture = (id) => {
+      surface.setPointerCapture = set;
+      set(id);
+      engine.setScene(scene, { placement: options });
+    };
+  });
+  await page.mouse.down();
+  const result = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    step();
+    return {
+      focused: document.activeElement === canvas.parentElement,
+      begin: engine.placement!.begin('n0'),
+    };
+  });
+  await page.mouse.up();
+  expect(result).toEqual({ focused: false, begin: null });
+});
+
+test('keeps pages restored from the cancellation of an outgoing frame', async ({ page }) => {
+  await placementPage(page);
+  const result = await page.evaluate((target) => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const moved = engine.placement!.move('n0', target);
+    const initial = engine.placement!.save();
+    const before = engine.getStats().frameId;
+    const cancel = window.cancelAnimationFrame.bind(window);
+    window.cancelAnimationFrame = (id) => {
+      window.cancelAnimationFrame = cancel;
+      cancel(id);
+      engine.setScene(scene, { placement: { ...options, initial } });
+    };
+    engine.setScene(null);
+    const frame = step();
+    return {
+      moved: moved.ok,
+      frames: frame.frameId - before,
+      idle: frame.idle,
+      place: engine.placement!.get('n0'),
+      row: engine.interaction.getTarget('n0')!.bounds.minV,
+    };
+  }, destination);
+  expect(result).toEqual({ moved: true, frames: 1, idle: true, place: pinned, row: 19 });
+});
+
 test('preserves a newer camera request from the cancellation callback during pan', async ({
   page,
 }) => {

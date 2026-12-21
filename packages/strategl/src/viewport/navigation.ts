@@ -77,6 +77,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   pointer?: PointerNavigation<Press>,
 ): {
   readonly trackingPress: boolean;
+  detachContacts(): (() => void) | undefined;
   reset(): void;
   focus(): boolean;
   abandon(id: number): void;
@@ -310,15 +311,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (startingId !== event.pointerId) {
       return;
     }
-    startingId = undefined;
     try {
       surface.setPointerCapture(event.pointerId);
     } catch (error) {
-      if (tap?.action) {
-        pointer!.interrupt();
-      }
+      interruptStart(event.pointerId);
       throw error;
     }
+    // The host can withdraw a press even while granting capture.
+    if (startingId !== event.pointerId) {
+      if (contactIndex(event.pointerId) < 0) {
+        release(event.pointerId);
+      }
+      return;
+    }
+    startingId = undefined;
     const contact = {
       id: event.pointerId,
       x,
@@ -504,7 +510,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     camera.panBy(dx / 2, dy / 2);
   }
 
-  function release({ id, pendingCapture }: Contact): void {
+  function release(id: number, pendingCapture?: AbortController): void {
     pendingCapture?.abort();
     if (surface.hasPointerCapture(id)) {
       surface.releasePointerCapture(id);
@@ -523,7 +529,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (index < 2) {
       pinch = null;
     }
-    release(contact);
+    release(contact.id, contact.pendingCapture);
   }
 
   function up(event: PointerEvent): void {
@@ -609,15 +615,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function reset(): void {
-    pointer?.keys.reset();
+  // A scene change can retire input before it is safe to call DOM capture
+  // methods. Only release the contacts that belonged to the old scene.
+  function detachContacts(): (() => void) | undefined {
     startingId = undefined;
     pinch = null;
     press = null;
     dragging = false;
-    while (contacts.length) {
-      release(contacts.pop()!);
+    if (contacts.length) {
+      const previous = contacts.splice(0);
+      return () => {
+        for (const contact of previous) {
+          release(contact.id, contact.pendingCapture);
+        }
+      };
     }
+  }
+
+  function reset(): void {
+    pointer?.keys.reset();
+    detachContacts()?.();
     pointer?.interrupt();
   }
 
@@ -759,6 +776,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     get trackingPress() {
       return press !== null;
     },
+    detachContacts,
     reset,
     focus() {
       if (disposed || contacts.length || startingId !== undefined) {

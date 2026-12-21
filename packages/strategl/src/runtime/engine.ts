@@ -447,8 +447,17 @@ export function installEngine(
   const lifecycle = new view.AbortController();
   const clock: FrameClock = {
     now: () => view!.performance.now(),
-    requestFrame: (fn) => view!.requestAnimationFrame(fn),
-    cancelFrame: (id) => view!.cancelAnimationFrame(id),
+    requestFrame(fn) {
+      // Disposal during the request drops the engine's window reference
+      // before the loop receives the handle. Only this call still owns it.
+      const owner = view!;
+      const id = owner.requestAnimationFrame(fn);
+      if (!view) {
+        owner.cancelAnimationFrame(id);
+      }
+      return id;
+    },
+    cancelFrame: (id) => view?.cancelAnimationFrame(id),
     setTimer: (fn, delay) => view!.setTimeout(fn, delay),
     clearTimer: (id) => view!.clearTimeout(id),
   };
@@ -527,7 +536,7 @@ export function installEngine(
     invalidate() {
       if (!fittingOpening) {
         invalidate();
-        detachPlacement();
+        detachInput();
       }
     },
     now: () => clock.now(),
@@ -851,38 +860,39 @@ export function installEngine(
     input?.reset();
   }
 
-  // Release capture before tearing down the outgoing scene. Notify its
-  // host only after the new controller, pages and editor agree.
-  let endPreview: (() => void) | undefined;
-  function detachPlacement(): void {
-    endPreview ??= input?.placement.detach();
+  // Retire contact state now. Both capture release and preview callbacks
+  // can synchronously replace the scene or dispose this engine.
+  let endInput: (() => void) | undefined;
+  function detachInput(resetPress = false): void {
+    endInput ??= input?.detach(resetPress);
   }
 
-  function flushPlacement(): void {
+  function flushInput(): void {
     if (mutationDepth) {
       return;
     }
-    const notify = endPreview;
-    endPreview = undefined;
-    notify?.();
+    const finish = endInput;
+    endInput = undefined;
+    finish?.();
   }
 
   // An onPreview cancellation can install a new scene or request another
   // fit. Finish the camera command before handing control back to the host.
   function finishNavigation(): void {
     navigation?.cancel();
-    flushPlacement();
+    flushInput();
   }
 
   function stopFrames(): void {
     deferredSurfaceFrame = false;
     continuous = false;
     if (frameQueued) {
-      loop.dispose();
+      const previous = loop;
       frameQueued = false;
       if (!disposed) {
         loop = createFrameLoop(frame, clock);
       }
+      previous.dispose();
     }
   }
 
@@ -890,7 +900,7 @@ export function installEngine(
     if (state === 'ready') {
       graphHost.onBackendReady();
     } else {
-      detachPlacement();
+      detachInput(true);
       discardPresentation();
       stopFrames();
       if (state === 'lost') {
@@ -967,7 +977,7 @@ export function installEngine(
           flushBackendState();
         }
       } finally {
-        flushPlacement();
+        flushInput();
       }
     }
   }
@@ -1119,7 +1129,7 @@ export function installEngine(
     } else if (wasAwaiting && presentedView()) {
       input?.flush(true);
     }
-    flushPlacement();
+    flushInput();
   }
 
   function applyMotion(): void {
@@ -1133,7 +1143,7 @@ export function installEngine(
       } else if (preparing) {
         invalidate();
       }
-      flushPlacement();
+      flushInput();
     }
   }
 
@@ -2033,7 +2043,7 @@ export function installEngine(
     staging = undefined;
     residentRevision = 0;
     const previous = scene;
-    detachPlacement();
+    detachInput(true);
     scene = null;
     placement.install();
     if (previous?.kind === 'explicit') {
@@ -2093,6 +2103,8 @@ export function installEngine(
         // A progressive upload can be interrupted before handing its
         // binding to the host. Its pages also belong to the outgoing scene.
         renderer.clearSceneChunks();
+        // A cancellation observer may immediately mount the next scene.
+        stopFrames();
       });
     } finally {
       // Removing a focused tree can synchronously close the engine or install
@@ -2120,7 +2132,6 @@ export function installEngine(
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphHost.clearTransient();
-    stopFrames();
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
     const expectedLifetime = switchingMode ? ++lifetime : lifetime;
@@ -2238,6 +2249,8 @@ export function installEngine(
     const initialDebug = debug;
     const needsControllerScene = replacingSnapshot || controller?.snapshot !== next.snapshot;
     const replacingRegions = !!previous?.lod !== !!next.lod;
+    const resetInput =
+      !changingPack && (replacingSnapshot || replacingRegions || replacingPlacement);
     const targets = needsControllerScene
       ? buildTargetIndex(next.snapshot, next.targets)
       : undefined;
@@ -2263,6 +2276,54 @@ export function installEngine(
     );
     assertSnapshotUnchanged(next);
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
+
+    // Both the scheduler and the GL upload can synchronously hand control
+    // to the host. Publish the controller inside the same CPU commit as
+    // the pages, then schedule even if a subsequent subscriber throws.
+    function onCommit(): void {
+      if (!current()) {
+        return;
+      }
+      highlights = nextHighlights;
+      if (debug !== initialDebug) {
+        nextHighlights.setDebug(debug);
+      }
+      if (fit?.bounds && confirmSurfaceSize() && current()) {
+        applyFit();
+      }
+      if (current()) {
+        invalidate();
+      }
+    }
+
+    function bindInteraction(): void {
+      if (!targets) {
+        onCommit();
+        if (current()) {
+          nextHighlights.sync(controller!.getHighlights());
+        }
+        if (replacingRegions && current()) {
+          presentation!.flush();
+        }
+        return;
+      }
+      try {
+        presentation!.setScene(targets, onCommit);
+      } catch (error) {
+        if (current() && controller?.snapshot !== next.snapshot) {
+          try {
+            revoke();
+          } catch {
+            // Preserve the error that prevented the controller from committing.
+          }
+        }
+        throw error;
+      }
+      if (current() && controller?.snapshot !== next.snapshot) {
+        revoke();
+      }
+    }
+
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.source);
@@ -2271,7 +2332,7 @@ export function installEngine(
         }
       }
       previous?.labels?.cache.clear();
-      detachPlacement();
+      detachInput(resetInput);
       scene = next;
       if (!changingPack) {
         placement.install();
@@ -2295,7 +2356,7 @@ export function installEngine(
           shapeRevision++;
         }
         previewsDirty = true;
-      } else if (replacingSnapshot || replacingRegions || replacingPlacement) {
+      } else if (resetInput) {
         discardPresentation();
         regions = undefined;
         selection = undefined;
@@ -2313,10 +2374,7 @@ export function installEngine(
           previews!.clear();
         }
         highlights?.dispose();
-        if (debug !== initialDebug) {
-          nextHighlights.setDebug(debug);
-        }
-        highlights = targets ? undefined : nextHighlights;
+        highlights = undefined;
         if (!changingPack) {
           const edge = residentEdge;
           residentEdge = undefined;
@@ -2331,45 +2389,10 @@ export function installEngine(
           registerPack(renderer, next.world);
         }
         next.install(renderer);
+        if (current()) {
+          bindInteraction();
+        }
       });
-      if (!current()) {
-        return;
-      }
-      if (fit?.bounds && confirmSurfaceSize()) {
-        applyFit();
-      }
-      invalidate();
-      if (targets) {
-        let setSceneFailed = false;
-        try {
-          presentation!.setScene(targets, () => {
-            if (current()) {
-              highlights = nextHighlights;
-              nextHighlights.setDebug(debug);
-            }
-          });
-        } catch (error) {
-          setSceneFailed = true;
-          throw error;
-        } finally {
-          if (current() && controller?.snapshot !== next.snapshot) {
-            if (setSceneFailed) {
-              try {
-                revoke();
-              } catch {
-                // Preserve the scene preparation error while rolling back the uncommitted binding.
-              }
-            } else {
-              revoke();
-            }
-          }
-        }
-      } else {
-        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
-        if (replacingRegions && current()) {
-          presentation!.flush();
-        }
-      }
     });
   }
 
@@ -2421,7 +2444,6 @@ export function installEngine(
     attachment!.canvas.style.visibility = 'hidden';
     const tree = detachController();
     camera.flyTo(outgoing.pose ?? camera, 0);
-    stopFrames();
     if (!preserveStats) {
       clearSampleStats();
     }
@@ -2859,7 +2881,7 @@ export function installEngine(
           try {
             disposeHighlights();
           } finally {
-            flushPlacement();
+            flushInput();
           }
         }
       }
@@ -3105,7 +3127,7 @@ export function installEngine(
         }
         if (shown && (changedSummary || (displayed && reshaped.includes(displayed)))) {
           shapeRevision++;
-          detachPlacement();
+          detachInput();
         }
         if (reshaped.length > 0) {
           highlights?.patch(id, displayed);

@@ -55,6 +55,7 @@ interface RuntimeInput {
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commit(): void;
   commitMove(notify: () => void): void;
+  detach(resetPress: boolean): (() => void) | undefined;
   flush(refresh?: boolean): void;
   reset(clearPointer?: boolean): void;
   dispose(): void;
@@ -480,6 +481,21 @@ export function attachRuntimeInput(
           navigation.reset();
         }
       }
+    },
+    detach(resetPress) {
+      // Changing only the pack or camera preserves an ordinary pan.
+      const release = resetPress || placement.active ? navigation.detachContacts() : undefined;
+      const notify = placement.detach();
+      if (!release || !notify) {
+        return release ?? notify;
+      }
+      return () => {
+        try {
+          release();
+        } finally {
+          notify();
+        }
+      };
     },
     flush(refresh = false): void {
       try {

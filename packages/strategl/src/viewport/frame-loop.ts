@@ -29,6 +29,7 @@ export function createFrameLoop(
 ): FrameLoop {
   let disposed = false;
   let frame: number | null = null;
+  let requesting = false;
   let timer: number | null = null;
   let deadline: number | null = null;
   let generation = 0;
@@ -56,8 +57,20 @@ export function createFrameLoop(
   }
 
   function invalidate(): void {
-    if (!disposed && frame === null) {
-      frame = clock.requestFrame(deliver);
+    if (disposed || requesting || frame !== null) {
+      return;
+    }
+    // The host can replace or dispose the scene before returning a handle.
+    requesting = true;
+    try {
+      const handle = clock.requestFrame(deliver);
+      if (disposed) {
+        clock.cancelFrame(handle);
+      } else {
+        frame = handle;
+      }
+    } finally {
+      requesting = false;
     }
   }
 
