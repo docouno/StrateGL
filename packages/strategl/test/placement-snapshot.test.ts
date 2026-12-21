@@ -135,6 +135,7 @@ it('checks every shared interval and portal before accepting geometry', () => {
     [{ ...branch, contacts: [] }],
     [{ ...branch, contacts: [upright!, left!] }],
     [{ ...branch, contacts: [upright!, right!, left!] }],
+    [{ ...branch, contacts: [upright!, { ...left!, portal: { u: 3, v: 5 } }, right!] }],
   ];
   for (const patch of [
     { beforeId: 'p:a' },

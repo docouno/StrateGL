@@ -176,6 +176,29 @@ const pose = {
   heightCss: 480,
 } as const;
 
+it('keeps both ends of a one-unit wall between two T junctions', () => {
+  const graph: LayoutGraph = {
+    containers: [root, ...['a', 'b', 'c'].map((id) => ({ id, parentId: 'r' }))],
+    nodes: [
+      { id: 'direct', containerId: 'r', footprint: [2, 2] },
+      { id: 'tall', containerId: 'a', footprint: [1, 2] },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const snapshot = packScene(
+    layoutGraph(graph, { placementMode: () => 'docked', minFreeSlots: 0, reserveRatio: 0 }),
+  );
+  const { replay, pages } = drawProbe(snapshot);
+  const frame = replay(createViewportCamera({ ...pose, centerU: 5.5, centerV: 6 }), 1)();
+  for (const chunks of [direct(snapshot), frame.ids.map((id) => pages.get(id)!)]) {
+    expect(intervals(chunks, 'v', 6, 5, 6)).toEqual([
+      [5, 5.25],
+      [5.75, 6],
+    ]);
+  }
+});
+
 it.each(['continuous', 'docked'] as const)(
   'charges one outer perimeter above a wrapped %s branch',
   (mode) => {
