@@ -1681,7 +1681,7 @@ it.each([
       {
         heights: {
           A: [293, 230, 294],
-          B: [282, 279, 279, 279, 265, 265, 265, 265, 265, 279, 279, 279, 265],
+          B: [282, 279, 279, 279, 279, 279, 265, 265, 265, 265, 265, 279, 265],
           C: Array<number>(12).fill(100),
           D: [108],
         },
@@ -1707,7 +1707,7 @@ it.each([
     const covered = frame();
     expect(covered.count).toBe(14);
     expect(covered.view.targets.visible('A0')).toBe(true);
-    expect(covered.view.targets.visible('B5')).toBe(false);
+    expect(covered.view.targets.visible('B7')).toBe(false);
     expect(pending().map((read) => read.id)).toEqual([id('B')]);
     if (retry) {
       // Even with space available, the rejected C and D must stay rejected.
@@ -1720,7 +1720,7 @@ it.each([
     const shown = frame();
     expect(shown.count).toBe(21);
     expect(shown.view.targets.visible('A0')).toBe(true);
-    expect(shown.view.targets.visible('B5')).toBe(true);
+    expect(shown.view.targets.visible('B7')).toBe(true);
     expect(runtime.detail()).toMatchObject({
       pending: 0,
       failed: 0,
@@ -1734,7 +1734,7 @@ it('keeps an invisible child ruled out when a new roof restores its evicted pare
   const { camera, runtime, frame, reply, requests, id } = roofMap(['A', 'PB', 'PC', 'D'], 'APBC', {
     heights: {
       A: [303.5, 230, 304.5],
-      B: [282, 279, 279, 265, 279, 265, 265, 279, 265, 265],
+      B: [282, 279, 279, 265, 265, 279, 279, 265, 265, 265],
       C: Array<number>(5).fill(100.5),
       D: Array<number>(12).fill(104.2),
     },

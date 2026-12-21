@@ -107,7 +107,9 @@ function checkGeometry(
   const regions = [...scene.fragments, ...leaves];
   const obstacles: Box[] = [...objects, ...regions];
   for (const { grid } of leaves) {
-    if (!grid) continue;
+    if (!grid) {
+      continue;
+    }
     for (let i = grid.occupied; i < grid.rows * grid.columns; i++) {
       const row = Math.floor(i / grid.columns);
       const col = i % grid.columns;

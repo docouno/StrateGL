@@ -173,7 +173,9 @@ function readOnce<T extends object>(row: T, key: keyof T) {
   let read = false;
   Object.defineProperty(row, key, {
     get() {
-      if (read) throw new Error('Second read of ' + String(key));
+      if (read) {
+        throw new Error('Second read of ' + String(key));
+      }
       read = true;
       return value;
     },

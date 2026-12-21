@@ -1,7 +1,6 @@
 import { check } from '../guards.js';
 import type { GraphInstallation } from '../interaction/controller.js';
-import type { SeparatedLayoutOptions } from '../layout/layout-graph.js';
-import type { LayoutGraph } from '../layout/model.js';
+import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 
 export type { GraphInstallation } from '../interaction/controller.js';
 
@@ -95,7 +94,7 @@ export interface AbortSignalLike {
 export interface GraphSource {
   readonly input: LayoutGraph;
   readonly version: GraphVersion;
-  readonly layout?: SeparatedLayoutOptions;
+  readonly layout?: LayoutOptions & { readonly placementMode?: never };
   readonly initialSnapshot?: GraphSnapshot;
   readonly onSnapshot?: (snapshot: GraphSnapshot) => void;
   readonly workerFactory?: () => WorkerLike;

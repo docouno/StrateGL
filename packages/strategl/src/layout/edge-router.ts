@@ -209,6 +209,16 @@ function crosses(
 }
 
 function join(a: Branch, b: Branch): Point[] | undefined {
+  // Two container ports can name the same exposed corner. Their separate
+  // turns back to the row must not manufacture a loop with no span.
+  if (
+    a.onBoundary &&
+    b.onBoundary &&
+    a.points[0]!.u === b.points[0]!.u &&
+    a.points[0]!.v === b.points[0]!.v
+  ) {
+    return;
+  }
   const grid = a.region === b.region && a.unit && b.unit;
   while (a.region !== b.region) {
     // Test the pair before taking either exit to the parent. A port on a

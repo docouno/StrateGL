@@ -367,7 +367,9 @@ export function buildRouteEnds(
     } else {
       check(parents.has(parent), 'Unknown routing parent');
       let siblings = children.get(parent);
-      if (!siblings) children.set(parent, (siblings = []));
+      if (!siblings) {
+        children.set(parent, (siblings = []));
+      }
       siblings.push(id);
     }
   }
@@ -396,7 +398,9 @@ export function buildRouteEnds(
       regions?.set(primary.fragmentId, current);
       if (leaf) {
         const owner = childIds ? region(leaf, current) : current;
-        if (childIds) regions?.set(leaf.id, owner);
+        if (childIds) {
+          regions?.set(leaf.id, owner);
+        }
         leafRegions!.set(id, owner);
       }
     }
@@ -407,7 +411,9 @@ export function buildRouteEnds(
       );
       continue;
     }
-    for (let i = childIds.length - 1; i >= 0; i--) pending.push(childIds[i]!);
+    for (let i = childIds.length - 1; i >= 0; i--) {
+      pending.push(childIds[i]!);
+    }
     const boxes: (RoutePrimaryBox | LayoutLeaf)[] = childIds.map((child) => getPrimary(child)!);
     if (leaf) {
       check(leaf.id === 'b:' + id, 'Invalid mixed block address');
@@ -449,9 +455,13 @@ export function buildRouteEnds(
   }
   check(visited === parents.size, 'Cycle in routing containers');
   check(branchIndex === branches.length, 'Unexpected branch');
-  if (links) check(links.size === 0, 'Unexpected portal link');
+  if (links) {
+    check(links.size === 0, 'Unexpected portal link');
+  }
 
-  if (regions) prepareRouteContacts(branches, regions, ends!);
+  if (regions) {
+    prepareRouteContacts(branches, regions, ends!);
+  }
 
   visitObjects((id, containerId, objU, objV, spanU, spanV, baseZ, ports) => {
     let box: Box;

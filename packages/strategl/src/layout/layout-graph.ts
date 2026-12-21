@@ -40,13 +40,7 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 
-export interface SeparatedLayoutOptions extends LayoutOptions {
-  readonly placementMode?: never;
-}
-
-export function captureLayout(
-  options: LayoutOptions = {},
-): SeparatedLayoutOptions & { origin: Point } {
+export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { origin: Point } {
   const { placementMode, ...layout } = readOptions(options);
   if (placementMode !== undefined) {
     throw new Error('placementMode is only supported by layoutGraph');
@@ -276,7 +270,9 @@ type LayoutMetadata = Pick<PlacementPlan, 'leaves' | 'portalLinks' | 'branches'>
 
 function recordBranch(group: Group, meta: LayoutMetadata): ReadonlyMap<string, number> | undefined {
   const { mode, fragmentId: parentId, children, leaf } = group;
-  if (!mode) return;
+  if (!mode) {
+    return;
+  }
   if (mode === 'separated') {
     meta.branches.push({ parentId, mode, contacts: [] });
     return;
@@ -289,7 +285,7 @@ function recordBranch(group: Group, meta: LayoutMetadata): ReadonlyMap<string, n
     spanU,
     spanV,
   }));
-  if (leaf)
+  if (leaf) {
     boxes.push({
       id: 'b:' + group.container.id,
       u: leaf.u,
@@ -297,6 +293,7 @@ function recordBranch(group: Group, meta: LayoutMetadata): ReadonlyMap<string, n
       spanU: leaf.spanU,
       spanV: leaf.spanV,
     });
+  }
   const { contacts, exits } = contactShelves(group, boxes, mode);
   meta.branches.push({ parentId, mode, contacts });
   return exits;
@@ -427,7 +424,9 @@ export function planLayout(
   const { placementMode, ...layout } = readOptions(options);
   const prepared = prepareGraph(graph);
   for (const group of prepared.order) {
-    if (group.children.length + Number(group.members.length > 0) < 2) continue;
+    if (group.children.length + Number(group.members.length > 0) < 2) {
+      continue;
+    }
     const { id, parentId } = group.container;
     const mode = placementMode ? placementMode(Object.freeze({ id, parentId })) : 'separated';
     checkMode(mode, id);

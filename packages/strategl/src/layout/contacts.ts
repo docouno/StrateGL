@@ -143,11 +143,17 @@ export function contactShelves(
         });
         // With integral faces, a contact covering the first half-unit
         // must start on this child's left edge.
-        if (start === b.u) exits.set(b.id, middle);
+        if (start === b.u) {
+          exits.set(b.id, middle);
+        }
         joined = true;
       }
-      if (ar <= br) above++;
-      if (br <= ar) below++;
+      if (ar <= br) {
+        above++;
+      }
+      if (br <= ar) {
+        below++;
+      }
     }
     check(joined, 'Disconnected contact shelves');
     previous = row;

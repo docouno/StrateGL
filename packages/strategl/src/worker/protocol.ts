@@ -1,4 +1,4 @@
-import type { SeparatedLayoutOptions } from '../layout/layout-graph.js';
+import type { LayoutOptions } from '../layout/model.js';
 import type { GraphVersion } from '../progressive/source.js';
 import type { WireDelivery } from '../progressive/wire.js';
 import type { GraphColumns } from './input.js';
@@ -10,7 +10,7 @@ export interface Job {
   readonly attempt: number;
   readonly version: GraphVersion;
   readonly input: GraphColumns;
-  readonly layout: SeparatedLayoutOptions;
+  readonly layout: LayoutOptions;
 }
 
 export type Response =

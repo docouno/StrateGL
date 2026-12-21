@@ -56,7 +56,9 @@ function checkPaths(
         expect(result).not.toHaveProperty('route');
         expect(installed).not.toHaveProperty('route');
       } else {
-        if (result.status !== 'routed') throw new Error('Unexpected block for ' + id);
+        if (result.status !== 'routed') {
+          throw new Error('Unexpected block for ' + id);
+        }
         expect(installed.route).toEqual(result.route);
         if (id === edge.id) {
           results.set(id, result.route.points);
@@ -127,6 +129,23 @@ function verticalWall(): LayoutGraph {
     ],
   };
 }
+
+it('blocks two container exits at the same exposed corner', () => {
+  const graph = verticalWall();
+  checkPaths(
+    {
+      ...graph,
+      containers: [
+        root,
+        { id: 'a', parentId: 'r', ports: [{ id: 'top', side: 'vMin', u: 3, v: 0, z: 0 }] },
+        { id: 'b', parentId: 'r', ports: [{ id: 'top', side: 'vMin', u: 0, v: 0, z: 0 }] },
+      ],
+      edges: [{ ...edge('same', 'a', 'b', 'top'), target: { entityId: 'b', portId: 'top' } }],
+    },
+    'continuous',
+    ['same'],
+  );
+});
 
 it('keeps a fractional normal near an open corner and blocks the same port on a wall', () => {
   const graph = verticalWall();
@@ -252,7 +271,9 @@ it('looks up only the two branches, independent of unrelated walls', () => {
       let region: Region | undefined = index.ends.get(id)!.region;
       while (region) {
         const parent: Region | undefined = region.parent;
-        if (!parent) break;
+        if (!parent) {
+          break;
+        }
         Object.defineProperty(region, 'parent', {
           get() {
             visits++;
