@@ -533,6 +533,7 @@ export function packScene(
         },
         leaves,
         branches,
+        objectCount: totalObjects,
         visitObjects(visit) {
           for (const [id, p] of index.placements) {
             visit(id, p.containerId, p.u, p.v, p.spanU, p.spanV, p.baseZ, undefined);

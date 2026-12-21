@@ -27,7 +27,7 @@ function validSite(row: Box, leaf: LayoutLeaf | null): boolean {
     grid.v > leaf.v &&
     grid.u - leaf.u + grid.columns * SLOT_PITCH <= leaf.spanU &&
     grid.v - leaf.v + grid.rows * SLOT_PITCH <= leaf.spanV &&
-    routingSlot(grid, row) >= 0
+    routingSlot(grid, row.u, row.v) >= 0
   );
 }
 

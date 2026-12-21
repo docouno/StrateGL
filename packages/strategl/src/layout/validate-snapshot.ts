@@ -1266,6 +1266,7 @@ export function validateSceneSnapshot(
       getPrimary: (id) => routePrimaryBoxes!.get(id),
       leaves,
       branches,
+      objectCount: totalEntities,
       visitObjects(visit) {
         function visitKind(
           cols: ObjectColumns,

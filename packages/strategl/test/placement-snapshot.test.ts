@@ -164,6 +164,37 @@ it('checks every shared interval and portal before accepting geometry', () => {
   rejectSnapshot(moved);
 });
 
+it('counts occupied slots per leaf across nodes and landmarks', () => {
+  const layout = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'child', parentId: 'root' },
+      ],
+      nodes: [
+        { id: 'a', containerId: 'child' },
+        { id: 'b', containerId: 'root' },
+        { id: 'site', containerId: 'root', footprint: [2, 1] },
+      ],
+      landmarks: [{ id: 'marker', kind: 'fixture', containerId: 'child' }],
+      edges: [],
+    },
+    { placementMode: () => 'docked', minFreeSlots: 2 },
+  );
+  const snapshot = packScene(layout);
+  expect(openSnapshot(snapshot)).toBeDefined();
+
+  const missing = structuredClone(snapshot);
+  const child = missing.leaves.find((leaf) => leaf.logicalContainerId === 'child')!;
+  Object.assign(child.grid!, { occupied: 3 });
+  rejectSnapshot(missing);
+
+  const { nodes, landmarks } = snapshot.chunks[0]!;
+  landmarks.u[0] = nodes.u[0]!;
+  landmarks.v[0] = nodes.v[0]!;
+  rejectSnapshot(snapshot);
+});
+
 it('requires the complete snapshot schema even for an empty tree', () => {
   const layout = layoutGraph({
     containers: [{ id: 'root', parentId: null }],
