@@ -19,6 +19,27 @@ World coordinates use binary64 numbers. The global plan axes `u` and `v` have eq
 
 `buildFlatScene({ nodeCount, seed, origin })` supplies a reproducible flat fixture with row corridors, short routed edges, 1×1 and 3×1 nodes and a separate 3×2 landmark. Defaults are 100 nodes, seed 0 and origin (0, 0). The fixture supports 100 through 10,000 nodes and a Uint32 seed. The builder rejects origins at which the entry port loses its half-slot offset at local Float32 precision. Custom producers can pass their own ordered inputs to `packScene`.
 
+## Save an arrangement
+
+For [editable grid scenes](engine.md#move-and-restore-a-node), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Use a new key if the base changes. The engine relies on this identity and performs no reconciliation across different inputs.
+
+Import `NodeSlot`, `NodePlace`, `NodePin`, `LayoutPatch`, `PlacementState`, `PlacementStep` and `LayoutTransaction` as types from `strategl/layout`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
+
+The host saves one JSON record containing the state from `engine.placement.save()` and the last accepted move transaction, or `null` after undo. Keep them together in one write.
+
+| State field | Meaning |
+| --- | --- |
+| `baseKey` | Host identity of the input layout |
+| `revision` | Safe integer starting at zero, increasing once per move or undo |
+| `patch.nodePins` | One slot with a `nodeId` per pinned node, sorted by ID in code unit order |
+| `undoOf` | The last moved ID and its previous place, or `null` when no move can be undone |
+
+A node moved back to its original position by hand stays pinned. `save()` visits the pins and sorts them in O(p log p) time for p pins. To store edits incrementally, apply the accepted transaction's `forward` step to your records. Each step contains `nodeId`, `from` and `to`. Each place includes a `slot` and an independent `pinned` flag. The inverse swaps the two places. Store the new revision and undo binding in the same write.
+
+To reopen, pass the saved state as `placement.initial`. Installation vacates all pinned nodes' original positions before checking the destinations together. A key mismatch, duplicate, conflict, invalid record or inconsistent undo binding throws a `RangeError` before the new installation takes effect. The host owns the authenticity of the pair. The engine verifies the separate transaction when you call `undo`.
+
+The mounted editor owns its working positions. Base geometry, its revision, and separate spatial and routing indices built from that snapshot keep describing the input. Public snapshot addresses in interaction events, `getTarget` and `AttributePatch` identify the original record and chunk, even when a node crosses a chunk boundary. Read current positions from the editor and current world bounds from `getTarget`. Patches still advance the original chunk's attribute revision. Undo changes only placement and preserves later attribute edits.
+
 ## Chunk ownership and precision
 
 The grid has a side of 16 world units. On either axis the boundary at index `i` is `scene.origin[axis] + i * 16`. A point on a boundary belongs to the cell on its positive side. Each node or landmark lives entirely in the chunk containing its lower corner. Its footprint and ports can extend beyond that cell. Ground rectangles and path spans split at interior grid boundaries. A piece belongs to the cell containing its lower endpoint on each varying axis. The source span index and increasing subinterval preserve traversal order even for a span that runs toward lower world coordinates.
