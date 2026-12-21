@@ -105,6 +105,45 @@ for (const mode of ['plan', 'isometric'] as const) {
   }
 }
 
+for (const gesture of ['begin', 'release']) {
+  test(`a specimen click interrupts a pending ${gesture} before the next frame`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4 });
+    await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      engine.setPreviews([
+        {
+          key: 'card',
+          specimenId: engine.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: { x: 10, y: 10, width: 100, height: 100 },
+        },
+      ]);
+      step();
+    });
+    const end = await point(page, 1.5, 3.5);
+    if (gesture === 'begin') {
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+      await page.mouse.move(end.x, end.y);
+    } else {
+      await drag(page, await point(page, 1.5, 1.5), end);
+      await page.mouse.up();
+    }
+    expect(await state(page)).toMatchObject({ ...original, preview: { reason: null } });
+    await page.mouse.click(60, 60);
+    await step(page);
+    expect(await state(page)).toMatchObject({
+      ...original,
+      last: { reason: 'cancelled' },
+      preview: null,
+    });
+    await page.mouse.click(end.x, end.y);
+    await step(page);
+    expect(await state(page)).toMatchObject({ selection: ['root'], revision: 0 });
+  });
+}
+
 test('distinguishes a destination in a closed shadow root from an outside click', async ({
   page,
 }) => {

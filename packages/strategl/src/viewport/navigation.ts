@@ -159,7 +159,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   function targetsSurface(event: PointerEvent): boolean {
     const path = event.composedPath();
     if (path.includes(surface)) {
-      return !pathHasControl(path, view);
+      // Specimens share the canvas but have no map interaction.
+      return (
+        !pathHasControl(path, view) &&
+        allowsPoint(event.clientX, event.clientY, surface.getBoundingClientRect())
+      );
     }
     // At window capture, a closed shadow ancestor hides the surface and
     // its siblings alike. Check the actual hit from inside the tree.
