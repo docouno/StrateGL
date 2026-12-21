@@ -190,14 +190,14 @@ export function openSession(
     if (!next) {
       return;
     }
-    // Keep local controls and interaction intact if the replacement fails.
-    // Live sources need their actions withdrawn before synchronous cancellation.
+    // Only a new placement keeps the same actions. Withdraw other commands
+    // synchronously before cancellation or replacement can expose stale IDs.
     const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
-    if (!localChange && next.kind !== 'precomputed') {
+    const sameGraph = localChange && applied.scene === settings.scene;
+    if (!sameGraph && next.kind !== 'precomputed') {
       publish(null);
     }
     if (next.kind === 'placed') {
-      const sameGraph = localChange && applied.scene === settings.scene;
       const edgeId = sameGraph ? engine.highlightedEdgeId : null;
       engine.setScene(next.snapshot, sceneOptions(next, settings));
       if (!active || engine.getStats().state === 'failed') {
@@ -258,6 +258,9 @@ export function openSession(
           return;
         }
         if (settings.scene !== 'precomputed') {
+          if (!source && prepared?.kind === 'placed') {
+            publishInstalled();
+          }
           throw error;
         }
         // A bad descriptor or budget can fail before the engine withdraws

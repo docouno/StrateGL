@@ -135,6 +135,15 @@ it('keeps the active placement and its controls when preparation or installation
   expect(engine.interaction.setHover).not.toHaveBeenCalled();
   expect(engine.fitBounds).toHaveBeenCalledOnce();
   expect(onSource).toHaveBeenCalledOnce();
+  engine.setScene.mockImplementationOnce(() => {
+    expect(onSource).toHaveBeenLastCalledWith(null);
+    throw new Error('Rejected preset');
+  });
+  expect(() => session.apply({ ...settings, scene: 'shared-corridors' })).toThrow(
+    'Rejected preset',
+  );
+  expect(onSource.mock.lastCall).toEqual(onSource.mock.calls[0]);
+  expect(session.specimenSource).toBe(original);
   session.apply(next);
   expect(session.specimenSource).not.toBe(original);
   expect(engine.setEdgeHighlight).toHaveBeenCalledWith('Inner');

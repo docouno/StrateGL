@@ -261,7 +261,12 @@ test('restores focus through visible ancestors and excludes offscreen resident r
   await showPitch(page, 80, 'n12');
   await page.keyboard.press('End');
   const end = (await state(page)).focusedId;
-  expect(end).toBe('n15');
+  // At pitch 80 the 640×420 viewport ends at u=7.5, v=6.125.
+  // The second row of B's first local cell runs n19, n18, n17, n16.
+  expect(end).toBe('n17');
+  expect(
+    await page.evaluate(() => window.runtimeLab.engine.interaction.getTarget('n17')!.bounds),
+  ).toMatchObject({ minU: 7, minV: 5 });
   await showPitch(page, 12, 'n3');
   expect(await state(page)).toMatchObject({ focusedId: end, selection: ['n3'] });
 });

@@ -82,7 +82,7 @@ export function prepareSource(
       view: scene,
       data: '1',
       access: String(revision),
-      layout: 'prisms-grid-1',
+      layout: 'prisms-grid-2',
     },
     ...(large && {
       workerFactory: () =>
