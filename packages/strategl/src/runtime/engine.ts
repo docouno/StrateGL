@@ -1561,6 +1561,7 @@ export function installEngine(
       }
       let hint: PlacementOverlay | undefined;
       if (binding.kind === 'explicit' && binding.placement) {
+        const { portTop } = binding;
         // A scene replacement during upload must retire both markers together.
         renderer.commitSceneChunks(() => {
           hint = input!.placement.prepare(
@@ -1571,7 +1572,7 @@ export function installEngine(
             detail,
           );
           if (!candidate && canSubmit()) {
-            overlay!.prepareDirect(chunks, camera, frustum.marginCss);
+            overlay!.prepareDirect(chunks, camera, frustum.marginCss, portTop);
           }
         }, true);
         if (!canSubmit()) {

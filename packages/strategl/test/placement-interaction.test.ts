@@ -346,14 +346,14 @@ test('a queued selection replacement cannot erase the contour taking a vacated r
   }
   const camera = createViewportCamera({
     mode: 'plan',
-    centerU: 4.5,
-    centerV: 4.5,
+    centerU: 3.5,
+    centerV: 1.5,
     widthCss: 64,
     heightCss: 64,
     zoom: 32,
   });
   function pages() {
-    overlay.prepareDirect([0], camera, 0);
+    overlay.prepareDirect([0], camera, 0, () => 0);
     return overlay.append(0, 'plan', 'full', [], 0);
   }
   apply(null);
@@ -651,7 +651,7 @@ test(
       }
       const ids = controller.selection;
       overlay.sync(controller.getHighlights());
-      overlay.prepareDirect(visible, camera, 0);
+      overlay.prepareDirect(visible, camera, 0, () => 0);
       expect(snapshots).toHaveBeenCalled();
       expect(reads).toBeGreaterThanOrEqual(size);
       snapshots.mockClear();
@@ -677,7 +677,7 @@ test(
           throw new Error('Expected two changed roles');
         }
         overlay.apply(changes);
-        overlay.prepareDirect(visible, camera, 0);
+        overlay.prepareDirect(visible, camera, 0, () => 0);
         overlay.append(0, 'plan', 'full', [], 0);
         if (commit) {
           presentation.commit();

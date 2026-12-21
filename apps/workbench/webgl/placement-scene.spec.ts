@@ -1,7 +1,98 @@
 import { expect, test } from '@playwright/test';
 import { checkErrors, placementPage, point, slot, step } from './placement-fixture.js';
+import { runtimePage, startFrames } from './runtime-fixture.js';
 
 test.afterEach(checkErrors);
+
+test('keeps hidden port markers out of a chunk exposed by a taller neighbor', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  // One more port than an ordinary decoration page can hold.
+  const count = 513;
+  await page.evaluate((count) => {
+    const { host, layout, mount } = window.runtimeLab;
+    host.style.width = '352px';
+    host.style.height = '224px';
+    const ports = Array.from({ length: count }, (_, i) => ({
+      id: 'p' + i,
+      side: 'vMin' as const,
+      u: (i + 0.5) / count,
+      v: 0,
+      // Separate one cross from the dense row of contact rings.
+      z: i === 0 ? 1 : 0,
+    }));
+    const graph = layout.layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [
+          { id: 'fixed', containerId: 'root', heightEnvelope: 1, ports },
+          { id: 'tall', containerId: 'root', heightEnvelope: 12, attributes: { metric: 1 } },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 254, reserveRatio: 0 },
+    );
+    const scene = layout.packScene({
+      ...graph,
+      scene: {
+        ...graph.scene,
+        placements: graph.scene.placements.map((row) => ({
+          ...row,
+          u: row.entityId === 'fixed' ? 1 : 17,
+          v: 1,
+        })),
+      },
+    });
+    const engine = mount({
+      scene,
+      viewMode: 'isometric',
+      placement: { baseKey: 'grid', canMove: (id) => id === 'tall' },
+    });
+    engine.setDebug({ ports: true });
+    engine.flyTo({ centerU: 3.5, centerV: -10.5, zoom: 64 }, 0);
+  }, count);
+  await startFrames(page);
+  const proof = await page.evaluate(
+    (target) => {
+      const { engine, step, resetTrace, trace, area } = window.runtimeLab;
+      const editor = engine.placement!;
+      function measure() {
+        const { visibleInstances, submittedInstances } = step();
+        return {
+          visibleInstances,
+          submittedInstances,
+          bytes: trace.writes.reduce((n, w) => n + w.bytes, 0),
+        };
+      }
+      function cycle() {
+        resetTrace();
+        const move = editor.move('tall', target);
+        const forward = measure();
+        resetTrace();
+        if (!move.ok || !editor.undo(move.transaction).ok) {
+          throw new Error('Expected a move and undo');
+        }
+        return [forward, measure()];
+      }
+      const baseline = cycle();
+      engine.interaction.select('fixed');
+      step();
+      const selected = cycle();
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 64 }, 0);
+      const withPorts = step().submittedInstances;
+      const on = area(0, 0, 352, 224);
+      engine.setDebug({ ports: false });
+      const markers = withPorts - step().submittedInstances;
+      const off = area(0, 0, 352, 224);
+      return { baseline, selected, markers, changed: on.some((c, i) => c !== off[i]) };
+    },
+    slot(13, 1),
+  );
+  expect(proof.baseline.map((frame) => frame.visibleInstances)).toEqual([1, 1]);
+  expect(proof.selected).toEqual(proof.baseline);
+  expect(proof.changed).toBe(true);
+  expect(proof.markers).toBe(2 * count);
+});
 
 for (const mode of ['plan', 'isometric'] as const) {
   for (const adaptive of [false, true]) {

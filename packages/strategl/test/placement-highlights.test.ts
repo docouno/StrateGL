@@ -23,6 +23,7 @@ import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 
 const world = compileWorldPack(Prisms);
+const portTop = () => 0.5;
 
 function grid(count: number) {
   return layoutGraph(
@@ -36,7 +37,7 @@ function grid(count: number) {
           side: 'uMin' as const,
           u: 0,
           v: 0.5,
-          z: 0.5,
+          z: portTop(),
         })),
       })),
       landmarks: [],
@@ -115,7 +116,7 @@ test.each([100, 10_000, 100_000])(
         zoom: 64,
       };
       const visible = queryFrustumChunks(index, camera, { marginCss: 12 });
-      highlights.prepareDirect(visible, camera, 12);
+      highlights.prepareDirect(visible, camera, 12, portTop);
       const pages: string[] = [];
       for (const chunk of visible) {
         highlights.append(chunk, 'plan', 'full', pages, pages.length);
@@ -196,16 +197,16 @@ test('materializes visible selected rows on pan with current role, debug and att
   const { highlights, calls, chunks, overlays } = record(snapshot);
   function show(chunk: typeof first) {
     const camera: CameraView = {
-      centerU: chunk.origin[0]! + 8,
-      centerV: chunk.origin[1]! + 8,
+      centerU: chunk.origin[0]! + chunk.nodes.u[0]! + 0.5,
+      centerV: chunk.origin[1]! + chunk.nodes.v[0]! + 0.5,
       widthCss: 128,
       heightCss: 128,
       mode: 'isometric',
-      zoom: 64,
+      zoom: 256,
     };
     const visible = queryFrustumChunks(spatial, camera);
     expect(visible).toEqual([snapshot.chunks.indexOf(chunk)]);
-    highlights.prepareDirect(visible, camera, 0);
+    highlights.prepareDirect(visible, camera, 0, portTop);
     const pages: string[] = [];
     highlights.append(visible[0]!, camera.mode, 'full', pages, 0);
     return pages.map((id) => overlays.get(id)!.polylines[0]!);
@@ -236,6 +237,40 @@ test('materializes visible selected rows on pan with current role, debug and att
   expect(chunks.size).toBe(0);
   expect(show(first)).toEqual([]);
   expect(calls.created).toBe(calls.released);
+  highlights.dispose();
+});
+
+test('admits a new selection in a live chunk only within its own stroke margin', () => {
+  const snapshot = packScene(grid(100));
+  const chunk = snapshot.chunks[0]!;
+  const [first, second] = [...chunk.nodes.entityIndex].map((rank) => snapshot.nodes[rank]!.id);
+  const controller = createInteractionController({ snapshot, defaultSelection: [first!] });
+  const { calls, highlights, chunks } = record(snapshot);
+  const camera: CameraView = {
+    mode: 'plan',
+    centerU: chunk.origin[0]! + chunk.nodes.u[0]! + 0.5,
+    centerV: chunk.origin[1]! + chunk.nodes.v[0]! + 0.5,
+    widthCss: 64,
+    heightCss: 64,
+    zoom: 64,
+  };
+  highlights.sync(controller.getHighlights());
+  highlights.prepareDirect([0], camera, 1, portTop);
+  const before = calls.uploads;
+  expect(before).toBeGreaterThan(0);
+  controller.select(second!, 'add');
+  highlights.sync(controller.getHighlights());
+  highlights.prepareDirect([0], camera, 1, portTop);
+  expect(calls.uploads).toBe(before);
+  const outside: CameraView = {
+    ...camera,
+    centerU: chunk.origin[0]! + chunk.nodes.u[1]! + 1.5 + 1 / 64,
+    centerV: chunk.origin[1]! + chunk.nodes.v[1]! + 0.5,
+  };
+  highlights.prepareDirect([0], outside, 0, portTop);
+  expect(chunks.size).toBe(0);
+  highlights.prepareDirect([0], outside, 2, portTop);
+  expect(chunks.size).toBeGreaterThan(0);
   highlights.dispose();
 });
 
@@ -330,13 +365,14 @@ test('stops materializing selected rows on reentrant disposal', () => {
     [0],
     {
       mode: 'plan',
-      centerU: snapshot.origin.u + 8,
-      centerV: snapshot.origin.v + 8,
+      centerU: first.origin[0]! + first.nodes.u[0]! + 0.5,
+      centerV: first.origin[1]! + first.nodes.v[0]! + 0.5,
       widthCss: 128,
       heightCss: 128,
       zoom: 64,
     },
     0,
+    portTop,
   );
   expect(calls.created).toBe(0);
 });
@@ -354,11 +390,11 @@ test('rejects detached visible ground even after caching the perimeter', () => {
     zoom: 64,
   };
   highlights.sync(controller.getHighlights());
-  highlights.prepareDirect([0], camera, 0);
+  highlights.prepareDirect([0], camera, 0, portTop);
   expect(calls.created).toBe(1);
   const buffer = snapshot.chunks[0]!.ground.fragmentIndex.buffer;
   structuredClone(buffer, { transfer: [buffer] });
-  expect(() => highlights.prepareDirect([0], camera, 0)).toThrow('Invalid or detached');
+  expect(() => highlights.prepareDirect([0], camera, 0, portTop)).toThrow('Invalid or detached');
   highlights.dispose();
   expect(calls.released).toBe(1);
 });
@@ -384,14 +420,16 @@ test('retires every affected contour after a failed upload or reentrant disposal
     upload(id, overlay);
   };
   highlights.sync(controller.getHighlights());
-  expect(() => highlights.prepareDirect(visible, camera, 0)).toThrow('Second upload failed');
+  expect(() => highlights.prepareDirect(visible, camera, 0, portTop)).toThrow(
+    'Second upload failed',
+  );
   expect(chunks.size).toBe(0);
   backend.setOverlay = (id, overlay) => {
     upload(id, overlay);
     highlights.dispose();
   };
   highlights.sync(controller.getHighlights());
-  highlights.prepareDirect(visible, camera, 0);
+  highlights.prepareDirect(visible, camera, 0, portTop);
   expect(calls.uploads).toBe(2);
   expect(calls.created).toBe(calls.released);
   expect(chunks.size).toBe(0);
@@ -434,6 +472,7 @@ function draw(snapshot: SceneSnapshot, targets: readonly HighlightTarget[], lod:
             zoom: 1,
           },
           0,
+          portTop,
         );
         for (const index of snapshot.chunks.keys()) {
           highlights.append(index, mode, detail, ids, ids.length);

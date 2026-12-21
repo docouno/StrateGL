@@ -36,7 +36,7 @@ import {
 } from './lines.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
-import { visibleGround as intersectsGround } from './visibility.js';
+import { intersects, visibleGround as intersectsGround } from './visibility.js';
 
 const PAGE_SIZE = 32;
 // Container targets span chunks and are addressed through visible ground.
@@ -133,7 +133,12 @@ export interface RuntimeHighlights {
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
-  prepareDirect(chunks: readonly number[], camera: CameraView, marginCss: number): void;
+  prepareDirect(
+    chunks: readonly number[],
+    camera: CameraView,
+    marginCss: number,
+    portTop: (address: RowAddress) => number,
+  ): void;
   append(
     chunk: number,
     mode: ViewMode,
@@ -642,7 +647,12 @@ export function createHighlights(
 
   // A move can expose the whole owning field to a stationary pointer.
   // Visit ground rows from the frustum, never all rows of that field.
-  function prepareDirect(chunks: readonly number[], camera: CameraView, marginCss: number): void {
+  function prepareDirect(
+    chunks: readonly number[],
+    camera: CameraView,
+    marginCss: number,
+    portTop: (address: RowAddress) => number,
+  ): void {
     if (!direct || !byChunk || !targets?.size || disposed) {
       return;
     }
@@ -654,6 +664,21 @@ export function createHighlights(
       if (ids) {
         for (const id of ids) {
           const target = targets.get(id)!;
+          // A tall neighbor can bring the chunk into view while this entire
+          // row stays hidden. A port can exceed the rounded column height.
+          const { bounds } = target;
+          let top = bounds.maxHeightZ;
+          if (
+            debug.ports &&
+            camera.mode === 'isometric' &&
+            target.storage === 'snapshot' &&
+            target.kind !== 'container'
+          ) {
+            top = Math.max(top, portTop(target.address!));
+          }
+          if (!intersects(camera, bounds, marginCss, top)) {
+            continue;
+          }
           const entry = entries.get(id) ?? upsert(target);
           entry.frame = pass;
           if (!entry.contours.length) {
@@ -911,9 +936,10 @@ export function createHighlights(
             byChunk.set(to, (ids = new Set()));
           }
           ids.add(id);
-          // A destination without pages waits until it enters the frustum.
-          active = chunkPages.has(to);
-          if (entry && !active) {
+          // Admission belongs to the next row visibility check. Another
+          // selection may already own pages in this chunk.
+          active = false;
+          if (entry) {
             evict(id, entry);
           }
         }

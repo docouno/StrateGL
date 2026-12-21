@@ -44,7 +44,12 @@ function intersectsLocal(
   return intersectsFrustum(mode, 0, 0, x, y, y + x / 2, u0, v0, z0, u1, v1, z1);
 }
 
-export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): boolean {
+export function intersects(
+  camera: CameraView,
+  bounds: Bounds,
+  marginCss = 0,
+  top: number = bounds.maxHeightZ,
+): boolean {
   const { centerU, centerV } = camera;
   return intersectsLocal(
     camera,
@@ -54,7 +59,7 @@ export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): b
     bounds.minZ,
     bounds.maxU - centerU,
     bounds.maxV - centerV,
-    bounds.maxHeightZ,
+    top,
   );
 }
 

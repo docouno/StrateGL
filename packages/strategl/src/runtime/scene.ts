@@ -12,7 +12,12 @@ import {
 } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { createSnapshotEditor, defineAttribute, type AttributePatch } from '../layout/handle.js';
+import {
+  createSnapshotEditor,
+  defineAttribute,
+  type AttributePatch,
+  type RowAddress,
+} from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import { createPlacement, type PlacementDraft, type PlacementModel } from '../layout/placement.js';
 import {
@@ -223,6 +228,7 @@ export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
     isCurrent?: () => boolean,
   ): ScenePatch;
   countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
+  portTop(this: void, address: RowAddress): number;
   append(
     chunks: readonly number[],
     mode: CameraView['mode'],
@@ -1190,6 +1196,10 @@ export function preparePages(
         visualChanged: updates.length > 0 || !!edit?.changes.length,
         changes: edit?.changes ?? [],
       };
+    },
+    portTop({ chunk, kind, row }) {
+      const ordinal = kind === 'nodes' ? row : chunkNodeCounts[chunk]! + row;
+      return draw[chunk]!.portTops[ordinal]!;
     },
     countVisible(camera, chunks, marginCss) {
       const { mode, centerU, centerV } = camera;
