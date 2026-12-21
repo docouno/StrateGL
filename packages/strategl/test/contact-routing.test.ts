@@ -234,6 +234,37 @@ it.each(['continuous', 'docked'] as const)(
   },
 );
 
+it.each(['continuous', 'docked'] as const)(
+  'uses the exact corner of the addressed box when the far %s inset would round away',
+  (mode) => {
+    const origin = { u: 2 ** 52 - 6, v: 0 };
+    const paths = checkPaths(
+      {
+        containers: [
+          root,
+          { id: 'a', parentId: 'r', ports: [{ id: 'out', side: 'uMin', u: 0, v: 3, z: 0 }] },
+          { id: 'b', parentId: 'r' },
+        ],
+        nodes: [{ id: 'n', containerId: 'b' }],
+        landmarks: [],
+        edges: [edge('next', 'a', 'n', 'out')],
+      },
+      mode,
+      [],
+      { origin, padding: 2 },
+    );
+    expect(paths.get('next')!.map(({ u, v }) => [u - origin.u, v])).toEqual([
+      [2, 5],
+      [1.5, 5],
+      [1.5, 2],
+      [5, 2],
+      [5, 5],
+      [3.5, 5],
+      [3.5, 6],
+    ]);
+  },
+);
+
 function expectClear(points: readonly Point[], left: number, top: number, bottom: number) {
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!;

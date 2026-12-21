@@ -35,7 +35,7 @@ interface Branch {
   readonly points: Point[];
   readonly side: Port['side'];
   readonly unit: boolean;
-  readonly left: number;
+  readonly box: Region['box'];
 }
 
 function lost(base: number, offset: number, grid: number): boolean {
@@ -81,7 +81,7 @@ function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branc
       side,
       onBoundary: true,
       unit: false,
-      left: x,
+      box: owner,
       ...portExit,
     };
   }
@@ -108,7 +108,7 @@ function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branc
     side,
     onBoundary: container,
     unit: !container && spanU === 1 && spanV === 1,
-    left: x,
+    box: owner,
   };
 }
 
@@ -279,17 +279,18 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   const from = a.points[a.points.length - 1]!.v;
   const to = b.points[b.points.length - 1]!.v;
   if (from !== to) {
-    // At a bottom-left corner the next row can start on the port's
-    // normal. Joining on the left would retrace it through the port.
-    const right =
-      (a.side === 'uMin' && a.points[0]!.v === to) ||
-      (b.side === 'uMin' && b.points[0]!.v === from);
+    // If the next row starts on the normal of a free bottom-left corner,
+    // a return along the left inset would retrace the exit. Follow the
+    // opposite edge of that box, which is an exact tangent to both rows.
+    const upper = from < to ? a : b;
+    const corner =
+      upper.side === 'uMin' && upper.turn === 0 && upper.points[0]!.v === Math.max(from, to);
     const u = grid
-      ? Math.min(a.left, b.left) - 0.5
-      : right
-        ? a.region.u + a.region.box.spanU - 0.5
+      ? Math.min(a.box.u, b.box.u) - 0.5
+      : corner
+        ? upper.box.u + upper.box.spanU
         : a.region.u + 0.5;
-    if (Number.isInteger(u)) {
+    if (!corner && Number.isInteger(u)) {
       return;
     }
     a.points.push({ u, v: from }, { u, v: to });
@@ -366,7 +367,7 @@ function start(anchor: Anchor, port: string | undefined, origin: Point): Branch 
     onBoundary: true,
     side: 'vMin',
     unit: false,
-    left: anchor.u,
+    box: anchor.box,
   };
 }
 
