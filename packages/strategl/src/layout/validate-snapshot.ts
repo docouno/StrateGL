@@ -85,6 +85,8 @@ export interface ValidatedSnapshotStructure extends SpatialStructure {
 }
 
 export interface ValidatedTargetData {
+  /** Stable addresses of the borrowed snapshot behind a placement installation. */
+  readonly base?: ValidatedTargetData;
   readonly slots: ReadonlyMap<string, number>;
   readonly containerCount: number;
   readonly nodeCount: number;
@@ -564,6 +566,7 @@ export function validateSceneSnapshot(
   options?: {
     readonly collectTargets: true;
     readonly buildRouting?: boolean;
+    readonly captureAttributes?: boolean;
   },
 ): ValidatedSnapshotStructure;
 export function validateSceneSnapshot(
@@ -580,6 +583,7 @@ export function validateSceneSnapshot(
     readonly targetsOnly?: boolean;
     readonly collectTargets?: boolean;
     readonly buildRouting?: boolean;
+    readonly captureAttributes?: boolean;
   } = {},
 ): ValidatedSnapshotStructure | (ValidatedTargetData & { readonly snapshot: SceneSnapshot }) {
   const targetsOnly = options.targetsOnly === true;
@@ -867,7 +871,8 @@ export function validateSceneSnapshot(
     const id = readId(snapshotField(raw, 'id'));
     const attributes = raw.attributes;
     check(isPlainObject(attributes), 'Invalid snapshot attributes');
-    for (const [key, value] of Object.entries(attributes)) {
+    const entries = Object.entries(attributes);
+    for (const [key, value] of entries) {
       check(
         typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number',
         'Invalid snapshot attribute value',
@@ -930,6 +935,11 @@ export function validateSceneSnapshot(
         containers[containerSlot]!.id,
         outPorts.get(outSlots.length - 1)?.ports ?? NO_PORTS,
       );
+      if (options.captureAttributes) {
+        // A move rebuilds pages after the final permission check. Use the
+        // validated scalars, without re-entering any source accessors.
+        Object.defineProperty(record, 'attributes', { value: Object.fromEntries(entries) });
+      }
       if (kind !== undefined) {
         landmarks.push(Object.assign(record, { kind }));
       } else {

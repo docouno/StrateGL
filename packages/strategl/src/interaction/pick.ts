@@ -130,6 +130,7 @@ export type PickQuery = {
 export interface PickOverview {
   readonly model: SummaryTree;
   readonly index: OverviewIndex;
+  readonly sections?: readonly OverviewIndex[] | undefined;
   readonly level: Uint8Array;
   /** Presented parts in preorder and inclusive ranges of the overview tree. */
   readonly active: readonly number[];
@@ -231,7 +232,7 @@ function createScratch() {
     stackLevels: new Uint32Array(STACK_CAPACITY),
     stackExits: new Float64Array(STACK_CAPACITY),
     candidates: new Candidates(),
-    // Global regions whose packet indices intersect this ray.
+    // Global regions whose local indices intersect this ray.
     pendingParts: [] as number[],
     silhouette: {
       flat: false,
@@ -450,11 +451,11 @@ function considerGround(
   }
 }
 
-/** A packet index names its own region as 0 and its immediate children
- * as 1..n. Snapshot indices already use the full tree's preorder. */
+/** A packet names its region as 0 and its immediate children as 1..n.
+ * A snapshot spans the full preorder or a single placement section. */
 function overviewOwner(local: number, pyramid: PyramidPickView | undefined, base: number): number {
   if (!pyramid) {
-    return local;
+    return base + local;
   }
   return local === 0 ? base : pyramid.model.regions[base]!.children[local - 1]!;
 }
@@ -510,7 +511,13 @@ function collectCandidates(
     }
     const index = indices[offset / 6]!;
     if (level > 0) {
-      if (!detail && !pyramid && overview && !hasActivePart(overview, offset / 6)) {
+      if (
+        !detail &&
+        !pyramid &&
+        overview &&
+        tree === overview.index &&
+        !hasActivePart(overview, offset / 6)
+      ) {
         continue;
       }
       sp = pushRange(
@@ -536,7 +543,7 @@ function collectCandidates(
       const region = (overview ?? pyramid)!.model.regions[owner]!;
       // The parent owns this summary and its ground. Only terminal rows
       // can add hits for the packet's own region on a deeper visit.
-      if (base !== 0 && local === 0 && row <= region.cells.length) {
+      if (pyramid && base !== 0 && local === 0 && row <= region.cells.length) {
         continue;
       }
       // A standalone part presents one complete expansion. The mounted
@@ -811,17 +818,33 @@ function scanOverview(
   base = 0,
   press?: PressGeometry,
   depths?: Uint32Array,
+  section?: OverviewIndex,
 ): void {
   const { regions } = query.model;
   const pyramid = 'part' in query ? query : undefined;
   const presented = 'part' in query ? mounted : query;
   const index =
-    'part' in query ? query.parts.get(query.model.regions[base]!.partId!)!.index : query.index;
+    section ??
+    ('part' in query ? query.parts.get(query.model.regions[base]!.partId!)!.index : query.index);
   const { boxes, refs } = index;
   check(isAttachedArrayBuffer(boxes.buffer), 'Detached overview index');
   const fragmentDepths = depths ?? pyramid?.fragmentDepths;
   collectCandidates(index, iso, scratch, presented, fragmentDepths, pyramid, base);
   const candidates = scratch.candidates;
+  if (!section && presented?.sections) {
+    // Reuse the heap for each local tree. The top pass has already considered
+    // the ground of every open part and rejected all inactive regions.
+    const pending = scratch.pendingParts;
+    while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
+      pending.push(candidates.pop());
+    }
+    for (let i = 0; i < pending.length; i++) {
+      const owner = pending[i]!;
+      scanOverview(query, iso, scratch, presented, owner, press, depths, presented.sections[owner]);
+    }
+    pending.length = 0;
+    return;
+  }
   while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
     const leaf = candidates.pop();
     const owner = overviewOwner(refs[2 * leaf]! - 1, pyramid, base);
@@ -893,10 +916,15 @@ function scanChunk(
   const uHi = upper(scratch.localRay[0]!);
   const vLo = lower(scratch.localRay[2]!);
   const vHi = upper(scratch.localRay[2]!);
-  const levelOffset = tree.chunkEntityLevelOffsets[ci]!;
-  const nodeOffset = tree.chunkEntityNodeOffsets[ci]!;
-  const { entityTreeLevels: levels, entityTreeBoxes: boxes, entityTreeIndices: indices } = tree;
-  let level = tree.chunkEntityLevelOffsets[ci + 1]! - levelOffset - 1;
+  const section = tree.entitySections?.[ci];
+  const levelOffset = section ? 0 : tree.chunkEntityLevelOffsets[ci]!;
+  const nodeOffset = section ? 0 : tree.chunkEntityNodeOffsets[ci]!;
+  const {
+    entityTreeLevels: levels,
+    entityTreeBoxes: boxes,
+    entityTreeIndices: indices,
+  } = section ?? tree;
+  let level = (section ? levels.length : tree.chunkEntityLevelOffsets[ci + 1]! - levelOffset) - 1;
   let start = level > 0 ? levels[levelOffset + level - 1]! : 0;
   let end = levels[levelOffset + level]!;
   let sp = 0;
