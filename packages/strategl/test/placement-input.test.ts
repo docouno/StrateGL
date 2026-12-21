@@ -187,8 +187,8 @@ it('requires a frame of the final drop target and leaves no stale overlay', () =
     expect.objectContaining({ reason: null, target: first }),
     expect.objectContaining({ reason: 'outside', target: null }),
     expect.objectContaining({ reason: null, target: second }),
-    null,
     'change',
+    null,
   ]);
   expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
   expect(editor.get('n0')).toEqual({ slot: second, pinned: true });

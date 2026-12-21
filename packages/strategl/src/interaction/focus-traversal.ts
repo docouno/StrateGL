@@ -182,6 +182,10 @@ function presentedInfo(
   const slot = index.slots.get(target.id)!;
   const parent = view.parent(slot);
   const container = target.kind === 'container';
+  // Host lookups already use accepted rows. Until the frame commits, rank
+  // the moved node at its displayed corner, as either target or sibling.
+  const previous = index.storage === 'snapshot' ? index.previousPlacement : undefined;
+  const { minU, minV } = previous?.rank === slot - containerCount ? previous.bounds : target.bounds;
   let childCount = 0;
   let posInSet = 1;
   let setSize = 0;
@@ -212,21 +216,26 @@ function presentedInfo(
       posInSet++;
     } else {
       const rank = sibling - containerCount;
-      const chunkIndex = index.entityChunks[rank]!;
-      if (chunkIndex !== lastChunk) {
-        assertChunkAttached(index, chunkIndex);
-        lastChunk = chunkIndex;
+      let u: number;
+      let v: number;
+      if (rank === previous?.rank) {
+        u = previous.bounds.minU;
+        v = previous.bounds.minV;
+      } else {
+        const chunkIndex = index.entityChunks[rank]!;
+        if (chunkIndex !== lastChunk) {
+          assertChunkAttached(index, chunkIndex);
+          lastChunk = chunkIndex;
+        }
+        const chunk = snapshot.chunks[chunkIndex]!;
+        const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+        const row = index.entityRows[rank]!;
+        v = chunk.origin[1]! + columns.v[row]!;
+        u = chunk.origin[0]! + columns.u[row]!;
       }
-      const chunk = snapshot.chunks[chunkIndex]!;
-      const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
-      const row = index.entityRows[rank]!;
-      const v = chunk.origin[1]! + columns.v[row]!;
-      const u = chunk.origin[0]! + columns.u[row]!;
       if (
-        v < target.bounds.minV ||
-        (v === target.bounds.minV &&
-          (u < target.bounds.minU ||
-            (u === target.bounds.minU && idAtSlot(snapshot, sibling) < target.id)))
+        v < minV ||
+        (v === minV && (u < minU || (u === minU && idAtSlot(snapshot, sibling) < target.id)))
       ) {
         posInSet++;
       }

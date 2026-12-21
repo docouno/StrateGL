@@ -299,6 +299,73 @@ test('does not resume stale commands or preview callbacks after reentrant replac
   });
 });
 
+test('saves the accepted drop before the final preview callback replaces its scene', async ({
+  page,
+}) => {
+  await placementPage(page);
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options, changes } = window.placementLab;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onChange(change) {
+          if (
+            editor === engine.placement &&
+            editor.save().revision === change.transaction.revision
+          ) {
+            changes.push(change);
+          }
+        },
+        onPreview(preview) {
+          if (preview === null) {
+            engine.setScene(scene, { placement: { ...options, baseKey: 'replacement' } });
+          }
+        },
+      },
+    });
+    const editor = engine.placement!;
+    step();
+  });
+  await drag(page, await point(page, 1.5, 1.5), await point(page, 1.5, 19.5));
+  await page.mouse.up();
+  await step(page);
+  const result = await page.evaluate(() => ({
+    changes: window.placementLab.changes,
+    current: window.runtimeLab.engine.placement!.save(),
+  }));
+  expect(result).toMatchObject({
+    changes: [{ transaction: { baseKey: 'fixture-100', revision: 1 } }],
+    current: { baseKey: 'replacement', revision: 0 },
+  });
+});
+
+test('saves a committed command even if the subsequent upload fails', async ({ page }) => {
+  await placementPage(page);
+  const result = await page.evaluate((target) => {
+    const { engine, gl, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const saved: PlacementState[] = [];
+    engine.setScene(scene, {
+      lod: { maxInstances: 48_000 },
+      placement: { ...options, onChange: () => saved.push(engine.placement!.save()) },
+    });
+    step();
+    const getError = gl.getError.bind(gl);
+    gl.getError = () => {
+      gl.getError = getError;
+      return gl.OUT_OF_MEMORY;
+    };
+    const move = engine.placement!.move('n0', target);
+    return { move, saved, state: engine.getStats().state };
+  }, destination);
+  expect(result).toMatchObject({
+    move: { ok: true },
+    saved: [{ revision: 1, patch: { nodePins: [{ nodeId: 'n0', ...destination }] } }],
+    state: 'failed',
+  });
+});
+
 test('preserves a newer camera request from the cancellation callback during pan', async ({
   page,
 }) => {

@@ -218,6 +218,7 @@ function trackWork({ snapshot, targets }: PlacementGeometry, adaptive: boolean) 
   controller.setFocus('n1');
   return {
     presentation,
+    view,
     frame,
     handle,
     controller,
@@ -234,6 +235,37 @@ function trackWork({ snapshot, targets }: PlacementGeometry, adaptive: boolean) 
     },
   };
 }
+
+it('keeps cold adaptive positions on the displayed frame during a move and its undo', () => {
+  const graph = layoutGraph({ containers: [root], nodes: units(100), landmarks: [], edges: [] });
+  const { state, geometry, accept } = install(graph);
+  const { controller, presentation, view, frame, position, handle } = trackWork(geometry, true);
+  const move = state.move('n0', state.slotAt('n0', 1, 19)!);
+  if (typeof move === 'string') {
+    throw new Error(move);
+  }
+  function positions() {
+    controller.setFocus('n0');
+    const node = position();
+    controller.setFocus('n1');
+    return [node, position()];
+  }
+  expect(positions()).toEqual([1, 2]);
+  accept(move, presentation);
+  expect(controller.getTarget('n0')!.bounds.minV).toBe(19);
+  presentation.prepare(view);
+  presentation.discard();
+  expect(positions()).toEqual([1, 2]);
+  frame();
+  expect(positions()).toEqual([4, 1]);
+  accept(state.undo(move.transaction), presentation);
+  expect(controller.getTarget('n0')!.bounds.minV).toBe(1);
+  expect(positions()).toEqual([4, 1]);
+  frame();
+  expect(positions()).toEqual([1, 2]);
+  expect(spatial.buildFocusSpatialTree).not.toHaveBeenCalled();
+  handle.dispose();
+});
 
 it.each(
   [100, 10_000, 100_000].flatMap((count) => [false, true].map((adaptive) => ({ count, adaptive }))),

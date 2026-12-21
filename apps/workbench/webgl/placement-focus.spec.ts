@@ -94,11 +94,8 @@ for (const adaptive of [false, true]) {
       await page.keyboard.press('[');
       expect(await active(page)).toEqual(before);
       await step(page);
-      expect(await active(page)).toEqual({
-        ...before,
-        position: moved,
-        label: id + ' at ' + moved,
-      });
+      const displayed = { ...before, position: moved, label: id + ' at ' + moved };
+      expect(await active(page)).toEqual(displayed);
 
       await page.keyboard.press('Home');
       await page.keyboard.press(']');
@@ -124,6 +121,7 @@ for (const adaptive of [false, true]) {
         interaction.setFocus(id === 'n0' ? 'n1' : 'n0');
         interaction.setFocus(id);
       }, id);
+      expect(await active(page)).toEqual(displayed);
       await step(page);
       expect(await active(page)).toEqual(before);
       await page.keyboard.press('Home');
@@ -163,7 +161,13 @@ test('restores a hidden focus on undo until the user moves focus elsewhere', asy
   await step(page);
   await page.getByRole('application').focus();
   for (const redirect of [false, true]) {
+    const displayed = await active(page);
+    expect(displayed).toMatchObject({ id: 'n0', position: 1 });
     const transaction = await move(page, 1, 19);
+    await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n1'));
+    expect(await active(page)).toMatchObject({ id: 'n1', position: 2, size: displayed.size });
+    await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+    expect(await active(page)).toEqual(displayed);
     await step(page);
     expect(await active(page)).toMatchObject({ id: 'root', selection: ['n0'], selected: 'false' });
     if (redirect) {

@@ -36,7 +36,7 @@ export interface PlacementOptions {
   readonly canMove: (nodeId: string) => boolean;
   /** Receives null when the gesture ends. No location changes during preview. */
   readonly onPreview?: (preview: PlacementPreview | null) => void;
-  /** Called once per accepted step, after the new state is available to save. */
+  /** Called once per accepted step, with the new state available to save before preview cleanup. */
   readonly onChange?: (change: PlacementChange) => void;
 }
 
@@ -153,8 +153,6 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       }
     };
     checking = true;
-    let committed: PlacementChange | undefined;
-    let notify: (() => void) | undefined;
     try {
       const unavailable = invalid();
       if (unavailable) {
@@ -175,19 +173,19 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         return { ok: false, reason: reason ?? 'denied' };
       }
       host.publish(scene, draft, () => {
-        committed = Object.freeze({ kind, transaction });
-        notify = drop?.accepted();
+        const notify = drop?.accepted();
+        // The last preview callback and the first GPU upload can both
+        // retire this editor. Let the host save the committed state first.
+        checking = false;
+        try {
+          onChange?.(Object.freeze({ kind, transaction }));
+        } finally {
+          notify?.();
+        }
       });
       return { ok: true, kind, transaction };
     } finally {
       checking = false;
-      if (committed) {
-        try {
-          notify?.();
-        } finally {
-          onChange?.(committed);
-        }
-      }
     }
   }
 

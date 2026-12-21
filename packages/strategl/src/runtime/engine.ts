@@ -688,15 +688,16 @@ export function installEngine(
         pressed = undefined;
         lodFrame?.reset(staged.regions);
         const changes = publishRoles();
-        if (changes.length) {
+        if (changes === null) {
+          highlights!.sync(controller!.getHighlights());
+        } else if (changes.length) {
           highlights!.apply(changes);
         }
-        const fromInput = input!.placement.active;
-        accepted();
         invalidate();
-        if (!fromInput) {
+        if (!input!.placement.active) {
           input!.reset();
         }
+        accepted();
       });
     },
   });

@@ -12,6 +12,7 @@ import {
   createInteractionControllerWithLifetime,
   dispatchInput,
   subscribeHighlightChanges,
+  type HighlightTarget,
   type HoverChangeEvent,
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
@@ -134,7 +135,10 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   const { changes, transaction } = publish(placement.move('0', destination));
   expect(acceptsKeyboardInput(controller)).toBe(false);
   expect(listener).not.toHaveBeenCalled();
-  expect(index).toMatchObject({ placementRevision: 0 });
+  expect(index).toMatchObject({
+    placementRevision: 0,
+    previousPlacement: { rank: 0, bounds: before.bounds },
+  });
   expect(changes).toHaveLength(2);
   expect(changes).toContainEqual(
     expect.objectContaining({ id: '1', address: { kind: 'nodes', chunk: 0, row: 0 } }),
@@ -165,12 +169,16 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
     { id: '0', roles: ['selected', 'hovered', 'focused'] },
     'root',
   ]);
-  expect(index).toMatchObject({ placementRevision: 0 });
+  expect(index).toMatchObject({
+    placementRevision: 0,
+    previousPlacement: { rank: 0, bounds: before.bounds },
+  });
   expect(onHoverChange).not.toHaveBeenCalled();
   presentation.prepare(undefined, ground);
   presentation.commit();
   presentation.flush();
   expect(index).toMatchObject({ placementRevision: 1, movedRank: 0 });
+  expect(index.storage === 'snapshot' && index.previousPlacement).toBeUndefined();
   expect(acceptsKeyboardInput(controller)).toBe(true);
   expect(listener).toHaveBeenCalledOnce();
   expect(onHoverChange).toHaveBeenLastCalledWith(
@@ -209,6 +217,7 @@ test('rebinds shifted and moved highlights, but publishes the original rows with
   controller.setFocus('0');
   controller.setHover('0');
   const undo = publish(placement.undo(transaction));
+  expect(index).toMatchObject({ previousPlacement: { rank: 0, bounds: { minV: 19 } } });
   expect(undo.changes).toHaveLength(2);
   presentation.prepare(undefined);
   presentation.commit();
@@ -270,6 +279,169 @@ test('coalesces reentrant role changes by ID without resyncing the selection', (
   controller.setFocus('1');
   expect(notify).toHaveBeenCalledTimes(2);
   expect(notify).toHaveBeenLastCalledWith(controller.getHighlights());
+});
+
+test.each([false, true])(
+  'publishes a pending selection delta with the repacked last row (controlled = %s)',
+  (controlled) => {
+    const snapshot = field();
+    const last = snapshot.nodes[snapshot.chunks[0]!.nodes.entityIndex.at(-1)!]!.id;
+    const { controller, presentation, placement, publish } = placed(
+      snapshot,
+      controlled ? { selection: ['1'] } : { defaultSelection: ['1'] },
+    );
+    const notify = vi.fn();
+    subscribeHighlightChanges(controller, notify);
+    let move: ReturnType<typeof publish> | undefined;
+    const unsubscribe = controller.subscribe(() => {
+      unsubscribe();
+      if (controlled) {
+        controller.sync({ selection: ['1', last] });
+      } else {
+        controller.select(last, 'add');
+      }
+      move = publish(placement.move(last, destination));
+    });
+    controller.setHover('root');
+    expect(move!.changes).toEqual([
+      expect.objectContaining({ id: last, address: { kind: 'nodes', chunk: 1, row: 0 } }),
+    ]);
+    // The engine has already applied the move batch. No queued delta can replay its old row.
+    expect(notify).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ id: 'root' })]);
+    presentation.prepare(undefined);
+    presentation.commit();
+    presentation.flush();
+    notify.mockClear();
+    const unsubscribeUndo = controller.subscribe(() => {
+      unsubscribeUndo();
+      if (controlled) {
+        controller.sync({ selection: ['1'] });
+      } else {
+        controller.select(last, 'remove');
+      }
+      expect(publish(placement.undo(move!.transaction)).changes).toEqual([last]);
+    });
+    controller.setHover(null);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(['root']);
+  },
+);
+
+test('a queued selection replacement cannot erase the contour taking a vacated row', () => {
+  const { controller, geometry, placement, publish } = placed(field(), {
+    defaultSelection: ['0', '1', '2'],
+  });
+  const overlay = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    geometry.snapshot,
+    world,
+    'test:',
+    { editable: true },
+  );
+  function apply(changes: readonly (HighlightTarget | string)[] | null) {
+    if (changes) {
+      overlay.apply(changes);
+    } else {
+      overlay.sync(controller.getHighlights());
+    }
+  }
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 4.5,
+    centerV: 4.5,
+    widthCss: 64,
+    heightCss: 64,
+    zoom: 32,
+  });
+  function pages() {
+    overlay.prepareDirect([0], camera, 0);
+    return overlay.append(0, 'plan', 'full', [], 0);
+  }
+  apply(null);
+  expect(pages()).toBe(1);
+  subscribeHighlightChanges(controller, apply);
+  const unsubscribe = controller.subscribe(() => {
+    unsubscribe();
+    controller.select('1');
+    apply(publish(placement.move('0', destination)).changes);
+  });
+  controller.setHover('root');
+  expect(controller.selection).toEqual(['1']);
+  expect(pages()).toBe(1);
+  overlay.dispose();
+});
+
+test.each(['selection', 'focus', 'hover'] as const)(
+  'delivers the current %s target when a subscriber moves it or undoes the move',
+  (role) => {
+    const changed = vi.fn();
+    const { controller, placement, presentation, publish } = placed(field(), {
+      onSelectionChange: changed,
+      onFocusChange: changed,
+      onHoverChange: changed,
+    });
+    function activate(id: string) {
+      if (role === 'hover') {
+        controller.setHover(id);
+      } else if (role === 'focus') {
+        controller.setFocus(id, 'keyboard');
+      } else {
+        controller.select(id, 'replace', 'keyboard');
+      }
+    }
+    function verify(step: PlacementDraft | PlacementReason) {
+      activate('1');
+      changed.mockClear();
+      const previous = role === 'selection' ? ['1'] : controller.getTarget('1');
+      let move: ReturnType<typeof publish> | undefined;
+      const unsubscribe = controller.subscribe(() => {
+        unsubscribe();
+        move = publish(step);
+      });
+      activate('0');
+      expect(changed).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          previous,
+          [role === 'selection' ? 'target' : 'next']: controller.getTarget('0'),
+          source: role === 'hover' ? 'programmatic' : 'keyboard',
+        }),
+      );
+      return move!.transaction;
+    }
+    const transaction = verify(placement.move('0', destination));
+    presentation.prepare(undefined);
+    presentation.commit();
+    presentation.flush();
+    verify(placement.undo(transaction));
+  },
+);
+
+test('refreshes pending controlled proposals without confirming or replacing them', () => {
+  const onHoverChange = vi.fn();
+  const onSelectionChange = vi.fn();
+  const { controller, placement, presentation, publish } = placed(field(), {
+    hover: null,
+    selection: [],
+    onHoverChange,
+    onSelectionChange,
+  });
+  const unsubscribe = controller.subscribe(() => {
+    unsubscribe();
+    controller.select('0');
+    controller.setHover('0', 'pointer');
+    publish(placement.move('0', destination));
+    presentation.prepare(undefined);
+    presentation.commit();
+  });
+  controller.setFocus('root');
+  const current = controller.getTarget('0');
+  expect(onHoverChange).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ next: current, source: 'pointer' }),
+  );
+  expect(onSelectionChange).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ target: current, source: 'programmatic' }),
+  );
+  expect(controller.hoveredId).toBeNull();
+  expect(controller.selection).toEqual([]);
 });
 
 test.each(['selection', 'hover'] as const)(
@@ -527,10 +699,10 @@ test(
       hover(node);
       const roles = sample();
       const move = publish(placement.move('0', end));
-      overlay.apply(move.changes);
+      overlay.apply(move.changes!);
       hover(at(1, 1));
       const undo = publish(placement.undo(move.transaction));
-      overlay.apply(undo.changes);
+      overlay.apply(undo.changes!);
       hover(at(1, 1));
       const edits = sample();
       attached.mockRestore();

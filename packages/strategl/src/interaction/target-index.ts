@@ -76,6 +76,8 @@ export interface SnapshotTargets extends TargetSlots, ValidatedTargetData {
   /** Advanced only when the replacement geometry reaches the display. */
   placementRevision?: number;
   movedRank?: number;
+  /** Position in the displayed frame while the working rows are already current. */
+  previousPlacement?: { readonly rank: number; readonly bounds: Bounds } | undefined;
 }
 
 interface PyramidTargets extends TargetSlots {
@@ -1056,6 +1058,11 @@ export class PlacementHighlights {
   } {
     this.validate();
     const { index } = this;
+    const moving = index.snapshot.nodes[edit.rank]!.id;
+    const previousPlacement = {
+      rank: edit.rank,
+      bounds: this.byId.get(moving)?.bounds ?? targetFor(index, moving)!.bounds,
+    };
     const destination = edit.addresses.get(edit.rank)!;
     const next = edit.chunks.get(destination.chunk)!;
     const bounds = entityBounds(next.origin, next.nodes, destination.row);
@@ -1089,6 +1096,7 @@ export class PlacementHighlights {
       bounds,
       changes,
       commit: () => {
+        index.previousPlacement = previousPlacement;
         for (const [buffer, delta] of deltas) {
           countBuffer(this.references, buffer, delta);
         }

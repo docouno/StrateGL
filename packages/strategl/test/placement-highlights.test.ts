@@ -498,7 +498,7 @@ test.each([
       const publish = presentation.prepareMove(edit);
       edit.commit();
       step.commit();
-      current.highlights.apply(publish());
+      current.highlights.apply(publish()!);
       return step.transaction;
     }
 
