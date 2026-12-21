@@ -7,6 +7,7 @@ import type {
   Edge,
   EdgeEnd,
   Footprint,
+  Landmark,
   Node,
   PlacedScene,
   Placement,
@@ -405,14 +406,12 @@ export interface SceneIndex {
   readonly edgeIndices: Map<string, number>;
 }
 
-// An explicit scene may measure a fixed record lazily, after capturing
-// the other owners and static paths. A computed row or identity can be
-// backed by a temporary view and must be consumed before advancing.
-function hasLazySize(table: readonly Node[], i: number, node: Node): boolean {
+// Only a fixed record in a stored table can wait until all owners and
+// static paths are captured. A computed table or row may be a temporary view.
+function hasLazySize(node: Node): boolean {
   return (
     'footprint' in node &&
     !!Object.getOwnPropertyDescriptor(node, 'footprint')?.get &&
-    Object.getOwnPropertyDescriptor(table, i)?.value === node &&
     Object.getOwnPropertyDescriptor(node, 'id')?.value !== undefined &&
     Object.getOwnPropertyDescriptor(node, 'containerId')?.value !== undefined
   );
@@ -497,25 +496,24 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
   const sources = new Map<Node, string>();
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  function addObjects<T extends Node>(
-    table: readonly T[],
-    name: string,
-    readKind?: (node: T) => string,
-  ): void {
+  for (const name of ['nodes', 'landmarks'] as const) {
+    // Look before reading. A getter can cache the row or table on first use.
+    const field = deferredSizes && Object.getOwnPropertyDescriptor(scene, name);
+    const table = scene[name];
     const count = tableSize(table, name);
+    const pending = field?.value === table ? deferredSizes : undefined;
     for (let i = 0; i < count; i++) {
+      const slot = pending && Object.getOwnPropertyDescriptor(table, i);
       const node = readRow(table, i, name);
       const previous = sources.get(node);
       if (previous !== undefined) {
         throw new RangeError(`Changed source identity for ${previous}`);
       }
-      const deferred = deferredSizes && hasLazySize(table, i, node);
+      const deferred = pending && slot?.value === node && hasLazySize(node);
       const { id, containerId } = node;
-      const footprint = deferred ? undefined : node.footprint;
-      const source = node.ports;
       let kind: string | undefined;
-      if (readKind) {
-        kind = readKind(node);
+      if (name === 'landmarks') {
+        kind = (node as Landmark).kind;
         checkId(kind, 'landmark.kind');
       }
       checkId(id, 'entity ID');
@@ -526,13 +524,14 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
       if (!placement || placement.containerId !== containerId) {
         throw new RangeError(`Invalid placement of ${id}`);
       }
+      const source = node.ports;
       const rows = source === undefined ? [] : drain(readPortSteps(source, id));
       addOwner(id, rows.length ? drain(portNameSteps(rows, id)) : emptyNames);
       sources.set(node, id);
       if (deferred) {
-        deferredSizes.set(id, node);
+        pending.set(id, node);
       } else {
-        readFootprint(footprint, id, placement);
+        readFootprint(node.footprint, id, placement);
       }
       const attributes = node.attributes;
       const record = {
@@ -548,8 +547,6 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
       }
     }
   }
-  addObjects(scene.nodes, 'nodes');
-  addObjects(scene.landmarks, 'landmarks', (node) => node.kind);
   if (placements.size !== sources.size) {
     throw new RangeError('Unexpected placement');
   }

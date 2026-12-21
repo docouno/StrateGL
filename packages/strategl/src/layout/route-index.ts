@@ -584,14 +584,15 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
   const size = { spanU: 1, spanV: 1 };
   function addObject(raw: unknown, landmark: boolean): void {
     check(isPlainObject(raw), landmark ? 'Invalid landmark' : 'Invalid node');
-    const { id, containerId, footprint, ports } = raw as unknown as Node;
+    const node = raw as unknown as Node;
+    const { id, containerId } = node;
     if (landmark) {
-      checkId((raw as unknown as Landmark).kind, 'landmark.kind');
+      checkId((node as Landmark).kind, 'landmark.kind');
     }
     checkId(id, 'entity ID');
     check(parents.has(containerId), `Unknown container for ${id}`);
-    const portList = addOwnerPorts(id, ports);
-    readFootprint(footprint, id, size);
+    const portList = addOwnerPorts(id, node.ports);
+    readFootprint(node.footprint, id, size);
     const { spanU, spanV } = size;
     objectSpecs.set(id, {
       containerId,

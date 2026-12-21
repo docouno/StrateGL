@@ -50,14 +50,17 @@ export function readGraph(input: LayoutGraph): GraphInput {
     const count = tableSize(rows, name);
     for (let i = 0; i < count; i++) {
       const row = readRow(rows, i, name);
-      const { id, containerId, ports: source, footprint, attributes, heightEnvelope } = row;
+      const { id, containerId, ports: source } = row;
       checkId(id, 'object.id');
       const ports = source === undefined ? undefined : drain(readPortSteps(source, id));
+      const footprint = row.footprint;
       readFootprint(footprint, id, size);
       checkGridFootprint(id, size.spanU, size.spanV);
+      const heightEnvelope = row.heightEnvelope;
       if (heightEnvelope !== undefined) {
         verticalExtent(id, 0, heightEnvelope);
       }
+      const attributes = row.attributes;
       append(
         {
           id,

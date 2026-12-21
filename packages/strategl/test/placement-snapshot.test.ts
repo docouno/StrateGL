@@ -212,6 +212,45 @@ it('captures a single value for each object ID during packing', () => {
   expect(snapshot.landmarks[0]!.id).toBe('wide');
 });
 
+it('finishes reading a landmark field before requesting another view of the same pair', () => {
+  const layout = junction();
+  const marker = layout.scene.landmarks[0]!;
+  const pair: [number, number] = [4, 1];
+  const port = {
+    id: 'bottom',
+    side: 'vMax',
+    get u() {
+      return pair[0];
+    },
+    v: 1,
+    z: 0,
+  } as const;
+  const landmark = {
+    ...marker,
+    get footprint() {
+      pair[0] = 4;
+      return pair;
+    },
+    get ports() {
+      pair[0] = 2;
+      return [port];
+    },
+    get attributes() {
+      pair[0] = 1;
+      return { size: pair[0] };
+    },
+  };
+  const edge = { ...layout.scene.edges[0]!, source: { entityId: marker.id } };
+  const scene = { ...layout.scene, landmarks: [landmark], edges: [edge] };
+  const input = { ...layout, scene };
+  const copy = structuredClone(input);
+  const route = createEdgeRouter(copy).route(edge.id);
+  expect(route.status).toBe('routed');
+  expect.soft(layoutGraph(scene)).toEqual(layoutGraph(copy.scene));
+  expect.soft(createEdgeRouter(input).route(edge.id)).toEqual(route);
+  expect(packScene(input)).toEqual(packScene(copy));
+});
+
 it.each(['nodes', 'landmarks', 'mixed tables'] as const)(
   'captures dimensions in %s before advancing to the next record',
   (kind) => {
@@ -266,6 +305,39 @@ it.each(['nodes', 'landmarks', 'mixed tables'] as const)(
     expect(route).toMatchObject({ status: 'routed', route: installed });
   },
 );
+
+it.each(['table', 'row'])('measures a manual %s that caches its first result', (kind) => {
+  const source = junction().scene;
+  let width = 0;
+  const left = {
+    ...source.nodes[0]!,
+    get footprint() {
+      return [width, 1] as const;
+    },
+  };
+  const nodes = [left, source.nodes[1]!];
+  const scene = {
+    ...source,
+    nodes,
+    get landmarks() {
+      width = 4;
+      return source.landmarks;
+    },
+  };
+  const [owner, key, value] =
+    kind === 'table' ? ([scene, 'nodes', nodes] as const) : ([nodes, 0, left] as const);
+  Object.defineProperty(owner, key, {
+    configurable: true,
+    get() {
+      width = 1;
+      Object.defineProperty(owner, key, { value });
+      return value;
+    },
+  });
+  const snapshot = packScene(scene);
+  expect([...snapshot.chunks[0]!.nodes.spanU]).toEqual([1, 1]);
+  expect([...snapshot.chunks[0]!.landmarks.spanU]).toEqual([4]);
+});
 
 it('rejects a primary bound that would fail on a later switch to adaptive detail', () => {
   for (const change of [{ maxU: 2 }, { minZ: 1 }, { maxHeightZ: 0 }]) {
