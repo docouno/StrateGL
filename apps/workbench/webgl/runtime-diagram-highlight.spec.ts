@@ -412,7 +412,7 @@ test('restores only the latest request or replacement after context loss and ret
 }) => {
   const diagram = draw(fork());
   await openDiagram(page, diagram);
-  for (const action of ['replace-path', 'clear', 'replace-sheet'] as const) {
+  for (const action of ['replace-path', 'clear', 'clear-during-upload', 'replace-sheet'] as const) {
     const suspended = await page.evaluate(
       async ({ diagram, paths: [a, b], action }) => {
         const { engine, step, gl, canvas, trace, resetTrace, ticks } = window.runtimeLab;
@@ -425,7 +425,14 @@ test('restores only the latest request or replacement after context loss and ret
         ext.loseContext();
         await lost;
         resetTrace();
-        engine.setDiagramHighlight(b);
+        if (action === 'clear-during-upload') {
+          window.runtimeLab.afterUpload = () => {
+            delete window.runtimeLab.afterUpload;
+            engine.setDiagramHighlight([]);
+          };
+        } else {
+          engine.setDiagramHighlight(b);
+        }
         if (action === 'replace-sheet') {
           engine.setScene(diagram);
           engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
@@ -459,6 +466,7 @@ test('restores only the latest request or replacement after context loss and ret
         latest: after.frameId,
         state: after.state,
         extra: trace.requests - requests,
+        dropped: trace.deletedBuffers,
         rows: after.submittedInstances,
         left: pixel(224, 180),
         right: pixel(416, 180),
@@ -472,6 +480,9 @@ test('restores only the latest request or replacement after context loss and ret
       extra: 0,
       rows: action === 'replace-path' ? 71 : 59,
     });
+    if (action === 'clear-during-upload') {
+      expect(shown.dropped).toBe(0);
+    }
     expect(shown.left).not.toEqual(accent);
     if (action === 'replace-path') {
       expect(shown.right).toEqual(accent);
@@ -638,11 +649,10 @@ test('culls distant cells without clipping the end of a long exit label', async 
   expect(proof).toMatchObject({ visible: true, glyphs: 44 });
 });
 
-test('uploads the shared path only where the camera visits it', async ({ page }) => {
-  const end = 15995;
+function sharedTail(end: number) {
   const source = (id: string, v: number) =>
     step(id, 1.5, v, [{ id: 'down', u: 3, v: 0.5, side: 'uMax', z: 0 }]);
-  const diagram = draw({
+  return draw({
     containerId: 'sheet',
     steps: [
       source('a', 0),
@@ -661,7 +671,89 @@ test('uploads the shared path only where the camera visits it', async ({ page })
       connection('b', 'c', 'b', 'up', 'tail'),
     ],
   });
-  await openDiagram(page, diagram, -100, 2.5);
+}
+
+test('keeps one camera for path allocation and drawing across nested changes', async ({ page }) => {
+  const end = 155;
+  await openDiagram(page, sharedTail(end), end, 2.5);
+  const proof = await page.evaluate((centerU) => {
+    const { engine, step, gl, pixel } = window.runtimeLab;
+    const move = (zoom: number) => engine.flyTo({ centerU, centerV: 2.5, zoom }, 0);
+    function branch(id: string) {
+      engine.setDiagramHighlight([id]);
+      const rows = step().submittedInstances;
+      return { rows, wing: pixel(314, 291) };
+    }
+    const before = branch('a-c');
+    const release = gl.deleteBuffer.bind(gl);
+    let moves = 0;
+    gl.deleteBuffer = (buffer) => {
+      gl.deleteBuffer = release;
+      release(buffer);
+      move(16);
+      window.runtimeLab.afterUpload = () => {
+        delete window.runtimeLab.afterUpload;
+        moves++;
+        move(48);
+      };
+    };
+    const uploaded = branch('b-c');
+    const viewport = gl.viewport.bind(gl);
+    const clear = gl.clear.bind(gl);
+    gl.viewport = (...args) => {
+      gl.viewport = viewport;
+      viewport(...args);
+      move(2);
+      gl.clear = (mask) => {
+        gl.clear = clear;
+        clear(mask);
+        moves++;
+        move(48);
+      };
+    };
+    const drawn = branch('a-c');
+    return { before, uploaded, drawn, moves };
+  }, end);
+  expect(proof.moves).toBe(2);
+  expect(proof.before.wing).toEqual(accent);
+  expect(proof.uploaded).toEqual(proof.before);
+  expect(proof.drawn).toEqual(proof.before);
+});
+
+test('picks the pending hover in the camera used for the frame', async ({ page }) => {
+  await openDiagram(page, sharedTail(155), 1.5, 0.5);
+  await page.mouse.move(320, 288);
+  const proof = await page.evaluate(() => {
+    const { engine, gl, step } = window.runtimeLab;
+    engine.setDiagramHighlight(['a-c']);
+    step();
+    const before = engine.interaction.hoveredId;
+    const check = gl.isContextLost.bind(gl);
+    let calls = 0;
+    gl.isContextLost = () => {
+      const lost = check();
+      calls++;
+      // Move after culling and return before the prepared view is validated.
+      if (calls === 2 || calls === 3) {
+        engine.flyTo({ centerU: 1.5, centerV: calls === 2 ? 4.5 : 0.5, zoom: 48 }, 0);
+        if (calls === 3) {
+          gl.isContextLost = check;
+        }
+      }
+      return lost;
+    };
+    engine.setDiagramHighlight(['b-c']);
+    step();
+    const after = engine.interaction.hoveredId;
+    step();
+    return { before, after, calls, idle: engine.interaction.hoveredId };
+  });
+  expect(proof).toEqual({ before: 'a', after: 'a', calls: 3, idle: 'a' });
+});
+
+test('uploads the shared path only where the camera visits it', async ({ page }) => {
+  const end = 15995;
+  await openDiagram(page, sharedTail(end), -100, 2.5);
   const proof = await page.evaluate((end) => {
     const { engine, step, pixel, trace, resetTrace } = window.runtimeLab;
     function inspect(centerU: number, id?: string) {
@@ -801,7 +893,25 @@ test('keeps a wide step visible without drawing remote strokes from its cell', a
     resetTrace();
     engine.interaction.setHover('sheet');
     const hovered = step().submittedInstances;
-    return { base, remote, writes, line, back, blank, hovered, hoverWrites: trace.writes.length };
+    const hoverWrites = trace.writes.length;
+    const visit = (centerU: number) => {
+      engine.flyTo({ centerU, centerV: 12.5, zoom: 48 }, 0);
+      return step().submittedInstances;
+    };
+    const fresh = visit(5000);
+    visit(2);
+    return {
+      base,
+      remote,
+      writes,
+      line,
+      back,
+      blank,
+      hovered,
+      hoverWrites,
+      fresh,
+      cached: visit(5000),
+    };
   }, paths[0]);
   // Three ground cells, six four-sided outlines in the owner cell and four glyphs.
   expect(proof.base).toMatchObject({ visibleInstances: 1, submittedInstances: 31 });
@@ -812,6 +922,7 @@ test('keeps a wide step visible without drawing remote strokes from its cell', a
   expect(proof.blank).toMatchObject({ visibleInstances: 0, submittedInstances: 2 });
   expect(proof.hovered).toBe(6);
   expect(proof.hoverWrites).toBe(2);
+  expect(proof.cached).toBe(proof.fresh);
 });
 
 test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {

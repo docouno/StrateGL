@@ -684,8 +684,11 @@ export function installEngine(
     attributeUploadBytes: 0,
   };
   const initialPaint = worldPalette(world, camera.mode, theme, monochrome);
+  // A nested command can move the live camera and return it to the same
+  // pose before validation. Keep one view for picking, uploads and drawing.
+  const frameCamera = { ...presented };
   const submission: Mutable<RenderFrame> = {
-    camera,
+    camera: frameCamera,
     widthPx: 0,
     heightPx: 0,
     chunks: drawIds,
@@ -1132,12 +1135,6 @@ export function installEngine(
     );
   }
 
-  let frameMode: ViewMode;
-  let frameCenterU: number;
-  let frameCenterV: number;
-  let frameZoom: number;
-  let frameWidthCss: number;
-  let frameHeightCss: number;
   let frameShape: number;
   let frameInteraction: number;
   let frameCache: number | undefined;
@@ -1148,13 +1145,19 @@ export function installEngine(
   let frameReduced: boolean;
   let framePatched = false;
 
+  function releaseRoute(renderer: OwnedWebGL2Backend): void {
+    const previous = residentRoute;
+    residentRoute = undefined;
+    previous?.release(renderer);
+  }
+
   function captureFrameView(): void {
-    frameMode = camera.mode;
-    frameCenterU = camera.centerU;
-    frameCenterV = camera.centerV;
-    frameZoom = camera.zoom;
-    frameWidthCss = camera.widthCss;
-    frameHeightCss = camera.heightCss;
+    frameCamera.mode = camera.mode;
+    frameCamera.centerU = camera.centerU;
+    frameCamera.centerV = camera.centerV;
+    frameCamera.zoom = camera.zoom;
+    frameCamera.widthCss = camera.widthCss;
+    frameCamera.heightCss = camera.heightCss;
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
     frameCache = cache?.revision;
@@ -1178,12 +1181,12 @@ export function installEngine(
 
   function frameNonTextIntact(): boolean {
     return (
-      camera.mode === frameMode &&
-      camera.centerU === frameCenterU &&
-      camera.centerV === frameCenterV &&
-      camera.zoom === frameZoom &&
-      camera.widthCss === frameWidthCss &&
-      camera.heightCss === frameHeightCss &&
+      camera.mode === frameCamera.mode &&
+      camera.centerU === frameCamera.centerU &&
+      camera.centerV === frameCamera.centerV &&
+      camera.zoom === frameCamera.zoom &&
+      camera.widthCss === frameCamera.widthCss &&
+      camera.heightCss === frameCamera.heightCss &&
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
       cache?.revision === frameCache &&
@@ -1367,12 +1370,12 @@ export function installEngine(
         const pitch = camera.cellPitchCss(1);
         const paint = preparePaint(pitch);
         frustum.marginCss =
-          binding.diagram?.marginCss(camera.zoom) ?? strokeMarginCss(paint, camera);
-        queryFrustumChunks(binding.index, camera, frustum);
+          binding.diagram?.marginCss(frameCamera.zoom) ?? strokeMarginCss(paint, frameCamera);
+        queryFrustumChunks(binding.index, frameCamera, frustum);
         if (binding.diagram) {
-          cells = binding.diagram.prepareCells(camera, chunks);
+          cells = binding.diagram.prepareCells(frameCamera, chunks);
         }
-        visible = binding.countVisible(camera, chunks, frustum.marginCss);
+        visible = binding.countVisible(frameCamera, chunks, frustum.marginCss);
         if (!frameReady()) {
           continuous = false;
           return;
@@ -1385,12 +1388,12 @@ export function installEngine(
         !shown ||
         shownShape !== shapeRevision ||
         (candidate ? candidate.detailChanged : directDetail !== detail) ||
-        presented.mode !== camera.mode ||
-        presented.zoom !== camera.zoom ||
-        presented.centerU !== camera.centerU ||
-        presented.centerV !== camera.centerV ||
-        presented.widthCss !== camera.widthCss ||
-        presented.heightCss !== camera.heightCss ||
+        presented.mode !== frameCamera.mode ||
+        presented.zoom !== frameCamera.zoom ||
+        presented.centerU !== frameCamera.centerU ||
+        presented.centerV !== frameCamera.centerV ||
+        presented.widthCss !== frameCamera.widthCss ||
+        presented.heightCss !== frameCamera.heightCss ||
         previewsDirty ||
         sample.dpr !== dpr;
       const controlledId =
@@ -1401,7 +1404,7 @@ export function installEngine(
           (candidate?.targets.visible(controlledId) ?? true);
       const hover =
         changed || input!.hoverPending
-          ? input!.prepareHover(camera, detail, recheckHover)
+          ? input!.prepareHover(frameCamera, detail, recheckHover)
           : undefined;
       if (!frameReady() || !frameViewIntact()) {
         continuous = false;
@@ -1453,7 +1456,7 @@ export function installEngine(
               trace,
               binding.snapshot,
               candidate!,
-              camera,
+              frameCamera,
               preparedLod!.mandatoryRemaining,
               mapEdge(residentRoute),
             )
@@ -1468,9 +1471,7 @@ export function installEngine(
       if (route !== residentRoute || (sheet && route)) {
         renderer.batchSceneChunks(() => {
           if (route !== residentRoute) {
-            const previous = residentRoute;
-            residentRoute = undefined;
-            previous?.release(renderer);
+            releaseRoute(renderer);
           }
           // A pack change replaces the local binding but preserves the
           // requested path. Text-only changes keep the same map detail cut.
@@ -1481,7 +1482,7 @@ export function installEngine(
               : requested === route);
           if (route && isCurrent()) {
             residentRoute = route;
-            route.install(renderer, isCurrent, cells, camera.zoom);
+            route.install(renderer, isCurrent, cells, frameCamera.zoom);
             if (residentRoute === route && !isCurrent()) {
               residentRoute = undefined;
               route.release(renderer);
@@ -1513,15 +1514,22 @@ export function installEngine(
         expected = rows;
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
-        let draws = binding.append(chunks, camera, detail, drawIds);
+        let draws = binding.append(chunks, frameCamera, detail, drawIds);
+        // The visible cells are an ordered subset of the step owners.
+        // A remote owner can have a cached perimeter from an earlier view.
+        let cell = 0;
         for (const index of chunks) {
-          draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+          const inside = !sheet || cells[cell] === index;
+          if (sheet && inside) {
+            cell++;
+          }
+          draws = highlights!.append(index, frameCamera.mode, detail, drawIds, draws, inside);
         }
         drawIds.length = draws;
         if (route && 'appendVisible' in route) {
-          route.appendVisible(cells, camera.zoom, drawIds);
+          route.appendVisible(cells, frameCamera.zoom, drawIds);
         } else if (edge) {
-          edgeStatus = edge.admit(camera, Infinity);
+          edgeStatus = edge.admit(frameCamera, Infinity);
           if (edgeStatus === 'shown') {
             edge.append(drawIds);
           }
@@ -1651,19 +1659,19 @@ export function installEngine(
       } else {
         sample.edgeHighlight = null;
       }
-      sample.viewMode = camera.mode;
+      sample.viewMode = frameCamera.mode;
       sample.visibleInstances = visible;
       sample.detail = candidate?.detail ?? detail;
       sample.dpr = dpr;
       sample.chunkUploads = renderer.chunkUploads;
       sample.previewChunkUploads = renderer.previewChunkUploads;
       sample.attributeUploadBytes = renderer.attributeUploadBytes;
-      presented.mode = camera.mode;
-      presented.centerU = camera.centerU;
-      presented.centerV = camera.centerV;
-      presented.zoom = camera.zoom;
-      presented.widthCss = camera.widthCss;
-      presented.heightCss = camera.heightCss;
+      presented.mode = frameCamera.mode;
+      presented.centerU = frameCamera.centerU;
+      presented.centerV = frameCamera.centerV;
+      presented.zoom = frameCamera.zoom;
+      presented.widthCss = frameCamera.widthCss;
+      presented.heightCss = frameCamera.heightCss;
       previews!.commit();
       previewsDirty = false;
       shownShape = shapeRevision;
@@ -2652,7 +2660,7 @@ export function installEngine(
             const next = source === 'candidate';
             return pickScene(
               (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
-              next ? camera : presented,
+              next ? frameCamera : presented,
               xCss,
               yCss,
               next ? detail : directDetail,
@@ -2998,6 +3006,11 @@ export function installEngine(
         return;
       }
       requested = next;
+      // The command can arrive while a restored context is replaying its
+      // retained pages, even after the initial pre-upload reconciliation.
+      if (backend?.state === 'pending') {
+        releaseRoute(backend);
+      }
       if (preparing) {
         framePatched = true;
       }
@@ -3303,9 +3316,7 @@ export function installEngine(
             residentRoute &&
             (scene?.storage === 'pyramid' || residentRoute !== requested)
           ) {
-            const previous = residentRoute;
-            residentRoute = undefined;
-            previous.release(backend);
+            releaseRoute(backend);
           }
         },
       },

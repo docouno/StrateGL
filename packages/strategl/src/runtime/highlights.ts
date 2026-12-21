@@ -124,6 +124,7 @@ export interface RuntimeHighlights {
     detail: AssemblyDetail,
     out: ResourceId[],
     offset: number,
+    includeContainer: boolean,
   ): number;
   objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
   appendLod(
@@ -1080,7 +1081,7 @@ export function createHighlights(
         flush();
       }
     },
-    append(chunk, mode, detail, out, offset) {
+    append(chunk, mode, detail, out, offset, includeContainer) {
       if (disposed) {
         return offset;
       }
@@ -1093,6 +1094,9 @@ export function createHighlights(
         const pages = groups.get(group);
         if (pages) {
           for (const page of pages.values()) {
+            if (page.variant === 'container' && !includeContainer) {
+              continue;
+            }
             if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
               continue;
             }
