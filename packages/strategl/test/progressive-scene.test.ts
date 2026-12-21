@@ -473,9 +473,10 @@ function graphSurface() {
     };
   });
   const base = renderer();
-  const batch = vi.fn((apply: () => void) => {
+  const batch = vi.fn((apply: () => void, _onlyIfMutated?: boolean, publish?: () => void) => {
     const before = base.pages.size;
     apply();
+    publish?.();
     return before - base.pages.size;
   });
   const install = vi.spyOn(base, 'installSceneChunk');

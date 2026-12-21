@@ -473,8 +473,10 @@ export interface InteractionPresentation {
   reset(waitForFrame: boolean, restoreHover?: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
-  /** Publish the explicit scene index validated before replacing the current source. */
-  setScene(targets: TargetIndex, onCommit?: () => void): void;
+  /** Bind the new index now, or keep it when only visibility changes. */
+  bindScene(targets: TargetIndex | undefined): void;
+  /** Notify observers once the renderer accepts the replacement. */
+  publishScene(this: void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
   /** Stage address changes before publishing the replacement object rows. */
@@ -670,6 +672,9 @@ export function createInteractionControllerWithLifetime(
   const accessibilityListeners = new Set<AccessibilityListener>();
   const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
+  // Synchronous commands see the current catalog. Until its upload succeeds,
+  // observers still need a transition from the last published catalog.
+  let pendingScene: (() => void) | undefined;
   let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
@@ -799,7 +804,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   function drain(): void {
-    if (draining) {
+    if (draining || pendingScene) {
       return;
     }
     draining = true;
@@ -1340,7 +1345,8 @@ export function createInteractionControllerWithLifetime(
       return staged?.selected ?? selectionSet;
     },
     clear(token, notifySceneRemoval = false) {
-      const notify = notifySceneRemoval ? sceneChanges() : undefined;
+      const notify = notifySceneRemoval ? (pendingScene ?? sceneChanges()) : undefined;
+      pendingScene = undefined;
       if (installation !== null || token === null) {
         initial = undefined;
       }
@@ -1356,17 +1362,10 @@ export function createInteractionControllerWithLifetime(
         refresh(true);
       }
     },
-    setScene(nextIndex, onCommit) {
+    bindScene(nextIndex = index) {
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
-        const committed = generation;
-        onCommit?.();
-        if (isCurrent(committed)) {
-          if (onCommit && overlayListeners.size) {
-            highlightChanges = null;
-          }
-          drain();
-        }
+        pendingScene ??= sceneChanges();
         return;
       }
 
@@ -1375,7 +1374,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       for (let attempt = 0; attempt < 8; attempt++) {
-        const notify = sceneChanges();
+        const notify = pendingScene ?? sceneChanges();
         const nextSelection = selectionControlled
           ? selection
           : selection.every((id) => nextIndex.slots.has(id))
@@ -1385,17 +1384,14 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-          const committed = ++generation;
+          generation++;
           prepared = undefined;
           preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
           pendingHoverProposal = undefined;
-          onCommit?.();
-          if (isCurrent(committed)) {
-            notify();
-            drain();
-          }
+          pendingScene = notify;
+          notify();
           return;
         }
         if (!isCurrent(owner)) {
@@ -1403,6 +1399,12 @@ export function createInteractionControllerWithLifetime(
         }
       }
       throw new RangeError('Scene changed during preparation');
+    },
+    publishScene() {
+      if (pendingScene) {
+        pendingScene = undefined;
+        drain();
+      }
     },
     stage(next) {
       check(installation !== null, 'No active installation');
@@ -1919,7 +1921,8 @@ export function createInteractionControllerWithLifetime(
       const next =
         snapshot === (index.source ?? index.snapshot) ? index : buildTargetIndex(snapshot);
       if (isCurrent(owner)) {
-        presentation.setScene(next);
+        presentation.bindScene(next);
+        presentation.publishScene();
       }
     },
     subscribe(listener) {

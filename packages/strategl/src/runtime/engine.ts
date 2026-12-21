@@ -2278,50 +2278,43 @@ export function installEngine(
     assertSnapshotUnchanged(next);
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
 
-    // Both the scheduler and the GL upload can synchronously hand control
-    // to the host. Publish the controller inside the same CPU commit as
-    // the pages, then schedule even if a subsequent subscriber throws.
-    function onCommit(): void {
+    // The scheduler and GL can both call the host. Synchronous reads need
+    // the same rows as the editor, but a failed upload must never announce
+    // the replacement to subscribers.
+    function bindInteraction(): void {
+      if (targets || replacingRegions) {
+        try {
+          presentation!.bindScene(targets);
+        } catch (error) {
+          if (current() && controller?.snapshot !== next.snapshot) {
+            try {
+              revoke();
+            } catch {
+              // Keep the original error from binding the catalog.
+            }
+          }
+          throw error;
+        }
+      }
       if (!current()) {
+        return;
+      }
+      if (controller?.snapshot !== next.snapshot) {
+        revoke();
         return;
       }
       highlights = nextHighlights;
       if (debug !== initialDebug) {
         nextHighlights.setDebug(debug);
       }
+      if (!targets) {
+        nextHighlights.sync(controller.getHighlights());
+      }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
         applyFit();
       }
       if (current()) {
         invalidate();
-      }
-    }
-
-    function bindInteraction(): void {
-      if (!targets) {
-        onCommit();
-        if (current()) {
-          nextHighlights.sync(controller!.getHighlights());
-        }
-        if (replacingRegions && current()) {
-          presentation!.flush();
-        }
-        return;
-      }
-      try {
-        presentation!.setScene(targets, onCommit);
-      } catch (error) {
-        if (current() && controller?.snapshot !== next.snapshot) {
-          try {
-            revoke();
-          } catch {
-            // Preserve the error that prevented the controller from committing.
-          }
-        }
-        throw error;
-      }
-      if (current() && controller?.snapshot !== next.snapshot) {
-        revoke();
       }
     }
 
@@ -2367,33 +2360,37 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      renderer.commitSceneChunks(() => {
-        if (replacingPlacement || changingPack) {
-          input?.placement.release(renderer);
-        }
-        if (changingPack) {
-          previews!.clear();
-        }
-        highlights?.dispose();
-        highlights = undefined;
-        if (!changingPack) {
-          const edge = residentEdge;
-          residentEdge = undefined;
-          requested = undefined;
-          edge?.release(renderer);
-        }
-        previous?.release(renderer);
-        if (changingPack) {
-          for (const id of previous!.world.templates.keys()) {
-            renderer.setTemplate(id, null);
+      renderer.commitSceneChunks(
+        () => {
+          if (replacingPlacement || changingPack) {
+            input?.placement.release(renderer);
           }
-          registerPack(renderer, next.world);
-        }
-        next.install(renderer);
-        if (current()) {
-          bindInteraction();
-        }
-      });
+          if (changingPack) {
+            previews!.clear();
+          }
+          highlights?.dispose();
+          highlights = undefined;
+          if (!changingPack) {
+            const edge = residentEdge;
+            residentEdge = undefined;
+            requested = undefined;
+            edge?.release(renderer);
+          }
+          previous?.release(renderer);
+          if (changingPack) {
+            for (const id of previous!.world.templates.keys()) {
+              renderer.setTemplate(id, null);
+            }
+            registerPack(renderer, next.world);
+          }
+          next.install(renderer);
+          if (current()) {
+            bindInteraction();
+          }
+        },
+        false,
+        presentation!.publishScene,
+      );
     });
   }
 

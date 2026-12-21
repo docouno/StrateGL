@@ -535,7 +535,8 @@ test('separates many transferable columns and resets attachment tracking on an e
   controller.setHover('root');
   expect(controller.getTarget('0')).toMatchObject({ id: '0' });
   const other = placed(input, { selection: ['0'] });
-  presentation.setScene(buildTargetIndex(other.geometry.snapshot, other.geometry.targets));
+  presentation.bindScene(buildTargetIndex(other.geometry.snapshot, other.geometry.targets));
+  presentation.publishScene();
   const next = input.chunks[0]!.nodes.entityIndex.buffer;
   structuredClone(next, { transfer: [next] });
   expect(() => controller.setHover(null)).toThrow(/detached/);

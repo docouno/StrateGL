@@ -1573,12 +1573,13 @@ it('rolls back a presentation that cannot stabilize after repeated interaction c
       return u;
     },
   });
-  expect(() => presentation.setScene(targets)).toThrow(/Scene changed during preparation/);
+  expect(() => presentation.bindScene(targets)).toThrow(/Scene changed during preparation/);
   expect(changes).toBeGreaterThanOrEqual(8);
   expect(controller.snapshot).toBe(snapshot);
   expect(controller.getTarget('only2')).toBeNull();
   Object.defineProperty(fragment, 'u', { value: u });
-  presentation.setScene(targets);
+  presentation.bindScene(targets);
+  presentation.publishScene();
   expect(controller.getTarget('only2')?.id).toBe('only2');
 });
 

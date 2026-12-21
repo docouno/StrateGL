@@ -69,8 +69,9 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
-  /** Publish all registrations in a scene edit before its first WebGL call. */
-  commitSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
+  /** Bind all pages before the first WebGL call. Publish only the latest
+   * replacement catalog after the outer upload succeeds. */
+  commitSceneChunks(update: () => void, onlyIfMutated?: boolean, publish?: () => void): void;
   /** Drop every scene registration, including pages still being prepared. */
   clearSceneChunks(): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
@@ -172,6 +173,7 @@ function createBackend(
   let batchedGpuOps = false;
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
+  let publishCatalog: (() => void) | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -241,6 +243,8 @@ function createBackend(
   }
 
   function releaseBindings(active: WebGLRenderer): void {
+    const publish = publishCatalog;
+    publishCatalog = undefined;
     deferred = undefined;
     bindingOwner = null;
     // Disposal can detach a generation while its VAO is still being set up.
@@ -249,6 +253,9 @@ function createBackend(
       if (state === 'disposed') {
         releaseContext();
       }
+    }
+    if (publish && canUpdate()) {
+      publish();
     }
   }
 
@@ -632,16 +639,27 @@ function createBackend(
     }
   }
 
-  function commitSceneChunks(update: () => void, onlyIfMutated = false): void {
+  function commitSceneChunks(
+    update: () => void,
+    onlyIfMutated = false,
+    publish?: () => void,
+  ): void {
     const active = renderer;
     if (bindingOwner || state !== 'ready' || !active) {
+      if (bindingOwner && publish) {
+        publishCatalog = publish;
+      }
       batchSceneChunks(update, onlyIfMutated);
+      if (!bindingOwner && publish && canUpdate()) {
+        publish();
+      }
       return;
     }
     // Even a context query can synchronously install another scene. Give
     // nested edits the complete set of pages, templates and overlays. Their
     // writes join the same queue behind the edit they observed.
     bindingOwner = active;
+    publishCatalog = publish;
     try {
       batchSceneChunks(update, onlyIfMutated);
     } finally {
