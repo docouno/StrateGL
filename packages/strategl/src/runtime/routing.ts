@@ -3,6 +3,7 @@ import { assertObjectAttached } from '../interaction/target-index.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
 import { routeEdgePath } from '../layout/edge-router.js';
+import type { Point } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import type { Bounds } from '../layout/snapshot.js';
 import type { RenderBackend } from '../render/backend.js';
@@ -191,4 +192,32 @@ function routePages(
       }
     },
   };
+}
+
+/** This installation owns the resolved endpoint records. All port offsets
+ * and physical ancestors stay unchanged within the leaf. */
+export function moveRouteEnd(routing: RouteIndex, id: string, { u, v }: Point): void {
+  Object.assign(routing.ends.get(id)!, { u, v });
+}
+
+/** Trace against the two candidate endpoints before publishing either the
+ * new coordinates or a replacement set of sections. */
+export function prepareMovedHighlight(
+  routing: RouteIndex,
+  index: ValidatedTargetData,
+  requested: RequestedEdge,
+  id: string,
+  { u, v }: Point,
+  budget: number,
+): RequestedEdge {
+  const { sourceId, targetId } = routing.edges.get(requested.edgeId)!;
+  if (sourceId !== id && targetId !== id) {
+    return requested;
+  }
+  const ends = new Map([
+    [sourceId, routing.ends.get(sourceId)!],
+    [targetId, routing.ends.get(targetId)!],
+  ]);
+  ends.set(id, { ...ends.get(id)!, u, v });
+  return prepareHighlight({ ...routing, ends }, index, requested.edgeId, budget);
 }

@@ -12,8 +12,14 @@ import {
 } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
+import { createSnapshotEditor, defineAttribute, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
+import { createPlacement, type PlacementDraft, type PlacementModel } from '../layout/placement.js';
+import {
+  createPlacementGeometry,
+  type PlacementGeometry,
+  type PlacementGeometryEdit,
+} from '../layout/placement-geometry.js';
 import type { PyramidPart } from '../layout/pyramid.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndexFromStructure, type SpatialIndex } from '../layout/spatial-index.js';
@@ -63,7 +69,7 @@ import {
   publishInstanceEdits,
   SCENE_BOX,
   volumeFor,
-  type InstancePage,
+  type ChunkInstances,
   type ObjectEntry,
   type PlanRun,
   type Representation,
@@ -75,9 +81,11 @@ import {
   type GroundPage,
   type LodPages,
 } from './lod-pages.js';
+import { readPlacementOptions, type PlacementOptions } from './placement.js';
 import { orderedPlanChunks } from './plan-order.js';
 import { visitPyramidRows } from './pyramid-residency.js';
 import { createPyramidView, type PyramidView } from './pyramid-view.js';
+import { moveRouteEnd } from './routing.js';
 import {
   preparePyramidPages,
   preparePyramidSummary,
@@ -184,6 +192,9 @@ interface ExplicitGeometry {
   readonly sourceTables: SourceTables;
   readonly targets: ValidatedTargetData;
   readonly routing: RouteIndex | undefined;
+  readonly placement: PlacementModel | undefined;
+  readonly placementOptions: PlacementOptions | undefined;
+  readonly working: PlacementGeometry | undefined;
   readonly index: SpatialIndex;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
@@ -197,6 +208,11 @@ export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
   readonly world: CompiledWorldPack;
   readonly lod: LodPages | undefined;
   readonly overview: Overview<SummaryModel> | undefined;
+  prepareMove(draft: PlacementDraft): {
+    readonly geometry: PlacementGeometryEdit;
+    readonly regions: Iterable<number> | undefined;
+    commit(backend: Pick<OwnedWebGL2Backend, 'installSceneChunk' | 'setChunk'>): void;
+  };
   patch(
     backend: Pick<RenderBackend, 'patchInstances'>,
     id: string,
@@ -570,11 +586,8 @@ export function checkLodBudget(budget: unknown): asserts budget is number {
   );
 }
 
-interface DrawChunk {
+interface DrawChunk extends ChunkInstances {
   ground: { id: string }[];
-  pages: InstancePage[];
-  portTops: Float64Array;
-  ordinals: Uint32Array | undefined;
 }
 
 /** Copy and validate container accent color strings up front. */
@@ -688,12 +701,16 @@ export function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
   }
   targets.slots.forEach((slot, id) => assertTargetId(binding, slot, id));
   verifySnapshotBuffers(targets, error);
+  if (targets.base) {
+    verifySnapshotBuffers(targets.base, error);
+  }
 }
 
 interface ResolvedSceneOptions {
   readonly budget: number | undefined;
   readonly accents: ReadonlyMap<string, string>;
   readonly enabled: boolean;
+  readonly placement: PlacementOptions | undefined;
 }
 
 export function readSceneOptions(options: SceneOptions = {}): ResolvedSceneOptions {
@@ -709,7 +726,12 @@ export function readSceneOptions(options: SceneOptions = {}): ResolvedSceneOptio
     checkLodBudget(budget);
   }
   const accents = copyContainerAccents(containerAccents);
-  return { budget, accents, enabled: enabled === true };
+  return {
+    budget,
+    accents,
+    enabled: enabled === true,
+    placement: readPlacementOptions(options.placement),
+  };
 }
 
 export function prepareScene(
@@ -727,31 +749,50 @@ export function prepareExplicit(
   source: SceneSnapshot,
   world: CompiledWorldPack,
   namespace: string,
-  { budget, accents, enabled }: ResolvedSceneOptions,
+  { budget, accents, enabled, placement: options }: ResolvedSceneOptions,
   current?: ExplicitSceneBinding,
 ): ExplicitSceneBinding {
   // Options on a borrowed snapshot change the presentation, not its target identity.
-  if (current?.source === source) {
+  if (current?.source === source && !current.placement && !options) {
     validateContainerAccents(accents, current.snapshot.containers, current.targets);
     const routing = enabled
       ? (current.routing ?? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing)
       : undefined;
     return preparePages({ ...current, accents, routing }, world, namespace, budget);
   }
-  const validated = validateSceneSnapshot(source, { collectTargets: true, buildRouting: enabled });
-  const targets = validated.targets!;
-  const snapshot = validated.captured!;
+  const validated = validateSceneSnapshot(source, {
+    collectTargets: true,
+    buildRouting: enabled || !!options,
+    captureAttributes: !!options,
+  });
   const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
-  validateContainerAccents(accents, snapshot.containers, targets);
+  validateContainerAccents(accents, validated.captured!.containers, validated.targets);
+  const routing = enabled ? validated.routing : undefined;
+  let placement: PlacementModel | undefined;
+  let working: PlacementGeometry | undefined;
+  let placementOptions: PlacementOptions | undefined;
+  if (options) {
+    const { initial, ...policy } = options;
+    placement = createPlacement(validated, policy.baseKey, initial);
+    placementOptions = policy;
+    verifySnapshotBuffers(validated.targets!);
+    working = createPlacementGeometry(validated, placement);
+    if (routing) {
+      placement.forEachPin((id, point) => moveRouteEnd(routing, id, point));
+    }
+  }
   return preparePages(
     {
       source,
-      snapshot,
-      targets,
-      routing: validated.routing,
+      snapshot: working?.snapshot ?? validated.captured!,
+      targets: working?.targets ?? validated.targets!,
+      routing,
+      placement,
+      placementOptions,
+      working,
       bounds,
       accents,
-      index: drain(buildSpatialIndexFromStructure(validated)),
+      index: working?.index ?? drain(buildSpatialIndexFromStructure(validated)),
       sourceChunks: validated.sourceChunks!,
       sourceTables: validated.sourceTables!,
     },
@@ -761,6 +802,58 @@ export function prepareExplicit(
   );
 }
 
+// Keep decoration interning local to a single batch. A long-lived editor
+// must not retain every arrangement of the same few footprints.
+function instanceBuilder(
+  snapshot: CapturedSnapshot,
+  world: CompiledWorldPack,
+  put: (object: ObjectEntry) => void,
+  register: ReturnType<typeof prepareResources>['register'],
+  regionFor: ((rank: number) => number) | undefined,
+  ordered: PlanRun[] = [],
+) {
+  const prepareDecorations = createDecorationBuilder(world);
+  return (
+    chunk: Chunk,
+    prefix: string,
+    ground: DrawChunk['ground'],
+    resolved: ReturnType<typeof prepareRows>,
+    keys?: Uint32Array,
+  ): DrawChunk => {
+    const ordinals = groupRegionRows(resolved, regionFor, keys);
+    const pages = prepareInstances(
+      ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
+      chunk.origin,
+      chunk.bounds,
+      world.atlas.materials[0]!.id,
+      prefix,
+      put,
+      register,
+      regionFor,
+      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
+      ordered,
+    );
+    const portTops = new Float64Array(resolved.length);
+    for (const page of pages) {
+      const { decor, first, end } = page;
+      const parts = typeof decor === 'string' ? 1 : decor.length;
+      for (let i = 0; i < parts; i++) {
+        const offset = i * PORTS_PER_PAGE;
+        register(
+          typeof decor === 'string' ? decor : decor[i]!,
+          {
+            originU: chunk.origin[0]!,
+            originV: chunk.origin[1]!,
+            geometryRevision: 0,
+          },
+          prepareDecorations(snapshot, chunk, first, end, portTops, ordinals, offset),
+        );
+      }
+    }
+    return { ground, pages, portTops, ordinals };
+  };
+}
+
 // A pack change replaces recipes and pages without reopening host geometry.
 export function preparePages(
   {
@@ -768,6 +861,9 @@ export function preparePages(
     snapshot,
     targets,
     routing,
+    placement,
+    placementOptions,
+    working,
     bounds,
     accents,
     index,
@@ -788,7 +884,11 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, { targets, sourceChunks, captured: snapshot });
+  const handle = createSnapshotEditor(source, {
+    targets: targets.base ?? targets,
+    sourceChunks,
+    captured: snapshot,
+  });
   // The target catalog already owns the ID-to-rank mapping. Index draw
   // entries by the same rank used for picking and attribute edits.
   const objects = new Array<ObjectEntry>(targets.entityRows.length);
@@ -817,15 +917,29 @@ export function preparePages(
   }
   const model =
     rows &&
-    buildSummaries(snapshot, ({ chunk, kind, row }) => {
-      const first = kind === 'nodes' ? 0 : chunkNodeCounts[chunk]!;
-      return rows[chunk]![first + row]!.recipe.actualHeight;
-    });
+    buildSummaries(
+      snapshot,
+      ({ chunk, kind, row }) => {
+        const first = kind === 'nodes' ? 0 : chunkNodeCounts[chunk]!;
+        return rows[chunk]![first + row]!.recipe.actualHeight;
+      },
+      !!placement,
+    );
   verifySnapshotBuffers(targets);
-  const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
+  const conflicts = model || placement ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
-  const prepareDecorations = createDecorationBuilder(world);
+  const regionFor = model && ((rank: number) => model.regionByRank[rank]!);
+  const build = instanceBuilder(
+    snapshot,
+    world,
+    (object) => {
+      objects[object.rank] = object;
+    },
+    register,
+    regionFor,
+    ordered,
+  );
   const lodPages = model && createLodPages(budget!, register);
   const draw: DrawChunk[] = [];
   for (let chunkIndex = 0; chunkIndex < snapshot.chunks.length; chunkIndex++) {
@@ -858,42 +972,10 @@ export function preparePages(
         'Invalid or detached snapshot chunk',
       );
     }
-    const keys = conflicts?.get(chunkIndex);
-    const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
-    const pages = prepareInstances(
-      ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
-      chunk.origin,
-      chunk.bounds,
-      world.atlas.materials[0]!.id,
-      prefix,
-      objects,
-      register,
-      model?.regionByRank,
-      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
-      ordered,
-    );
-    const portTops = new Float64Array(
-      chunkNodeCounts[chunkIndex]! + targets.chunkLandmarkCounts[chunkIndex]!,
-    );
-    for (const page of pages) {
-      const { decor, first, end } = page;
-      const parts = typeof decor === 'string' ? 1 : decor.length;
-      for (let i = 0; i < parts; i++) {
-        const offset = i * PORTS_PER_PAGE;
-        register(
-          typeof decor === 'string' ? decor : decor[i]!,
-          {
-            originU: chunk.origin[0]!,
-            originV: chunk.origin[1]!,
-            geometryRevision: 0,
-          },
-          prepareDecorations(snapshot, chunk, first, end, portTops, ordinals, offset),
-        );
-      }
-      lodPages?.addDetail(chunk, page, ordinals, portTops);
-    }
-    if (!lodPages) {
-      draw.push({ ground, pages, portTops, ordinals });
+    const entry = build(chunk, prefix, ground, resolved, conflicts?.get(chunkIndex));
+    lodPages?.addDetails(chunkIndex, chunk, entry);
+    if (!lodPages || placement) {
+      draw.push(entry);
     }
   }
   ordered.sort((a, b) => a.order - b.order);
@@ -916,6 +998,9 @@ export function preparePages(
     labels: undefined,
     targets,
     routing,
+    placement,
+    placementOptions,
+    working,
     world,
     index,
     lod: summary && lodPages!.finish(summary),
@@ -923,6 +1008,71 @@ export function preparePages(
     bounds,
     accents,
     ...resources,
+    prepareMove({ transaction, point }) {
+      check(!!working, 'Placement requires an editable snapshot');
+      const rank = targets.slots.get(transaction.forward.nodeId)! - targets.containerCount;
+      const geometry = working.prepare(rank, point.u, point.v);
+      const move = model?.prepareMove!(rank, point.u, point.v, geometry.addresses);
+      const staged = prepareResources(world, !!summary);
+      const removed = new Set<string>();
+      const nextObjects = new Map<number, ObjectEntry>();
+      const nextDraw = new Map<number, DrawChunk>();
+      function stage(id: string, page: RenderChunk, overlay?: RenderOverlay) {
+        staged.register(id, { ...page, geometryRevision: transaction.revision }, overlay);
+      }
+      const prepare = instanceBuilder(
+        snapshot,
+        world,
+        (object) => nextObjects.set(object.rank, object),
+        stage,
+        move && ((row) => (row === rank ? move.region : regionFor!(row))),
+      );
+      for (const [ci, chunk] of geometry.chunks) {
+        const old = draw[ci]!;
+        for (const { plan, full, coarse, decor } of old.pages) {
+          check(typeof plan === 'string', 'Expected a disjoint grid page');
+          removed.add(plan).add(full).add(coarse);
+          if (typeof decor === 'string') {
+            removed.add(decor);
+          } else {
+            for (const id of decor) {
+              removed.add(id);
+            }
+          }
+        }
+        nextDraw.set(ci, prepare(chunk, namespace + ':' + ci, old.ground, resolveRows(chunk)));
+      }
+      const details = lodPages?.prepareDetails(geometry.chunks, draw, nextDraw);
+      const overview = move && summary!.prepareMove(move, stage, (id) => removed.add(id));
+      const labels = this.labels?.prepareMove(geometry, nextObjects);
+      return {
+        geometry,
+        regions: move?.regions.keys(),
+        commit(backend) {
+          geometry.commit();
+          move?.commit();
+          details?.();
+          overview?.();
+          for (const [ci, entry] of nextDraw) {
+            draw[ci] = entry;
+          }
+          for (const [row, object] of nextObjects) {
+            objects[row] = object;
+          }
+          labels?.();
+          // A repacked chunk may have fewer pages or decorations. Drop
+          // all old registrations, including overlays sharing a page ID.
+          for (const id of removed) {
+            registrations.delete(id);
+            backend.setChunk(id, null);
+          }
+          for (const [id, entry] of staged.registrations) {
+            registrations.set(id, entry);
+            backend.installSceneChunk(id, entry.chunk, entry.overlay);
+          }
+        },
+      };
+    },
     patch(
       backend: Pick<RenderBackend, 'patchInstances'>,
       id: string,
@@ -966,7 +1116,12 @@ export function preparePages(
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const { patch } = result;
-      (target.request as { attributes: typeof attributes }).attributes = result.attributes;
+      if (placement) {
+        // The working request and picker share the captured scalar record.
+        defineAttribute(attributes, key, value);
+      } else {
+        (target.request as { attributes: typeof attributes }).attributes = result.attributes;
+      }
       if (previous) {
         press!.attributes.set(id, previous);
       }

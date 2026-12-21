@@ -1,0 +1,353 @@
+import { expect, it, vi } from 'vitest';
+import { pickScene } from '../src/interaction/pick.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { layoutGraph, packScene } from '../src/layout.js';
+import { FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
+import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
+import { createPlacementInput } from '../src/runtime/placement-input.js';
+import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
+import { prepareScene } from '../src/runtime/scene.js';
+import { createViewportCamera } from '../src/viewport/camera.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+
+const world = compileWorldPack(Prisms);
+const first = { explicitContainerId: 'root', localU: 1, localV: 3 };
+const second = { ...first, localU: 3 };
+
+function mountInput(origin = 0, adaptive = false, reserve = 1) {
+  const events: (PlacementPreview | 'change' | null)[] = [];
+  const host = {
+    visible: true,
+    allowed: true,
+    focus: () => true,
+    onPreview: (p: PlacementPreview | null) => {
+      events.push(p);
+    },
+  };
+  const graph = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 4 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    },
+    { origin: { u: origin, v: origin }, minFreeSlots: reserve },
+  );
+  const scene = prepareScene(packScene(graph), world, 'test', {
+    ...(adaptive && { lod: { maxInstances: 500 } }),
+    placement: {
+      baseKey: 'fixture',
+      canMove: () => host.allowed,
+      onPreview: (p) => host.onPreview(p),
+      onChange: () => events.push('change'),
+    },
+  });
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: origin + 3,
+    centerV: origin + 3,
+    widthCss: 600,
+    heightCss: 600,
+    zoom: 60,
+  });
+  const overlays = new Map<string, RenderOverlay>();
+  const chunks = new Map<string, RenderChunk>();
+  const renderer = {
+    setChunk(id: string, value: RenderChunk | null) {
+      if (value) {
+        chunks.set(id, value);
+      } else {
+        chunks.delete(id);
+        overlays.delete(id);
+      }
+    },
+    setOverlay: vi.fn((id: string, value: RenderOverlay | null) => {
+      if (value) {
+        overlays.set(id, value);
+      }
+    }),
+  };
+  let regions: RegionView | undefined;
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready: () => true,
+    active: () => input.active,
+    begin: (id) => input.begin(id),
+    cancel: () => input.cancel(),
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const invalidate = vi.fn();
+  const abandon = vi.fn();
+  function sample(x: number, y: number) {
+    return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
+  }
+  const input: ReturnType<typeof createPlacementInput> = createPlacementInput(
+    {
+      scene: () => scene,
+      regions: () => regions,
+      allow: runtime.allow,
+      move: runtime.move,
+      invalidate,
+    },
+    {
+      view: () => camera,
+      canPick: () => true,
+      shapeRevision: () => 1,
+      sample: (x, y) => (host.visible ? sample(x, y) : null),
+      owns: () => host.visible,
+      remember() {},
+      focus: () => host.focus(),
+      abandon,
+      clearPress() {},
+    },
+  );
+  runtime.install();
+  const editor = runtime.editor!;
+
+  function frame(budget = Infinity, summary = false) {
+    if (scene.overview) {
+      const index = buildTargetIndex(scene.snapshot, scene.targets);
+      const { regions: parts } = scene.overview.model;
+      const level = Uint8Array.from(parts, (part) =>
+        part.children.length ? OPEN : part.count ? FULL : SUMMARY,
+      );
+      const active = summary ? [0] : Array.from(level.keys());
+      if (summary) {
+        level.fill(0);
+        level[0] = SUMMARY;
+      }
+      regions = createRegionView(index, scene.overview).prepare(camera, {
+        level,
+        active,
+        requiredInstances: null,
+      });
+    }
+    const overlay = input.prepare(renderer, camera, regions, budget);
+    const ids: string[] = [];
+    overlay?.append(ids);
+    const lines = ids.flatMap((id) => overlays.get(id)!.polylines);
+    const count = lines.reduce((price, p) => price + p.segments.length / SEGMENT_STRIDE, 0);
+    expect(overlay?.cost ?? 0).toBe(count);
+    input.commit();
+    input.flush();
+    return count;
+  }
+
+  function press(x: number, y: number) {
+    return input.press(
+      {
+        pointerId: 7,
+        isPrimary: true,
+        pointerType: 'mouse',
+        shiftKey: false,
+        clientX: x,
+        clientY: y,
+      },
+      sample(x, y).hit,
+    );
+  }
+  frame();
+  return {
+    editor,
+    host,
+    input,
+    camera,
+    events,
+    press,
+    frame,
+    invalidate,
+    abandon,
+    renderer,
+    chunks,
+  };
+}
+
+// Plan centers are (210,210) for n0, (210,330) and (330,330) for the two holes.
+it('requires a frame of the final drop target and leaves no stale overlay', () => {
+  const { press, input, editor, events, invalidate, renderer, frame, chunks } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(210, 330, true);
+  expect(frame()).toBe(8);
+  expect(events).toHaveLength(1);
+  drag.move(215, 330, true);
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  drag.move(270, 330, true);
+  expect(frame()).toBe(4);
+  drag.release(330, 330, true);
+  expect(editor.revision).toBe(0);
+  expect(editor.move('n0', first)).toEqual({ ok: false, reason: 'unavailable' });
+  expect(frame()).toBe(8);
+  expect(events).toEqual([
+    expect.objectContaining({ reason: null, target: first }),
+    expect.objectContaining({ reason: 'outside', target: null }),
+    expect.objectContaining({ reason: null, target: second }),
+    null,
+    'change',
+  ]);
+  expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
+  expect(editor.get('n0')).toEqual({ slot: second, pinned: true });
+  expect(input.active).toBe(false);
+  expect(frame()).toBe(0);
+  expect(chunks.size).toBe(0);
+});
+
+it('gives both indicators their full price or refuses the whole hint', () => {
+  const { press, editor, frame, events, chunks } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(frame(10)).toBe(10);
+  drag.move(210, 330, true);
+  expect(frame(7)).toBe(0);
+  expect(chunks.size).toBe(0);
+  expect(events.at(-1)).toMatchObject({ reason: 'unavailable' });
+  drag.release(210, 330, true);
+  expect(events.at(-1)).toBeNull();
+  expect(editor.revision).toBe(0);
+});
+
+it('binds a destination click to the same revealed slot throughout the contact', () => {
+  const { press, editor, input, events, frame, abandon } = mountInput(0, true);
+  expect(editor.begin('n0')).toBeNull();
+  input.hover(210, 330, true);
+  expect(frame()).toBe(8);
+  const choice = press(210, 330)!;
+  expect(choice.blocksTap).toBe(true);
+  choice.move(239, 330, false);
+  choice.move(240, 330, false);
+  choice.release(239, 330, false);
+  expect(abandon).toHaveBeenCalledWith(7);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(editor.revision).toBe(0);
+  expect(editor.begin('n0')).toBeNull();
+  press(210, 330)!.release(210, 330, false);
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+});
+
+it('cancels a release when a later frame promotes the source as a summary peak', () => {
+  const { editor, press, input, frame } = mountInput(0, true);
+  press(210, 210)!.release(210, 330, true);
+  expect(frame(Infinity, true)).toBe(0);
+  expect(input.active).toBe(false);
+  expect(editor.begin('n0')).toBe('unavailable');
+  frame();
+  expect(editor.revision).toBe(0);
+});
+
+it('allows a free slot in an empty terminal with no visible summary blocks', () => {
+  // A 17 × 16 grid splits after column eight. All four nodes are on the left.
+  const { camera, press, editor, frame } = mountInput(0, true, 256);
+  camera.flyTo({ centerU: 10, centerV: 3, zoom: 20 }, 0);
+  frame();
+  press(130, 270)!.release(450, 270, true);
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')?.slot).toEqual({ ...first, localU: 17, localV: 1 });
+});
+
+it('retires the candidate if it disappears before crossing the threshold', () => {
+  const { press, editor, input, frame } = mountInput(0, true);
+  const drag = press(210, 210)!;
+  frame(Infinity, true);
+  expect(input.active).toBe(false);
+  frame();
+  drag.release(210, 330, true);
+  frame();
+  expect(editor.revision).toBe(0);
+});
+
+it('cannot recover a destination that vanished for a frame while held', () => {
+  const { host, press, editor, events, frame } = mountInput();
+  const drag = press(210, 210)!;
+  drag.move(210, 330, true);
+  frame();
+  host.visible = false;
+  frame();
+  host.visible = true;
+  drag.release(210, 330, true);
+  frame();
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(editor.revision).toBe(0);
+});
+
+it.each(['revoked', 'covered', 'cancelled', 'camera'])(
+  'checks the deferred release again when %s',
+  (kind) => {
+    const { host, press, editor, frame, camera, input, events } = mountInput();
+    press(210, 210)!.release(210, 330, true);
+    if (kind === 'revoked') {
+      host.allowed = false;
+    }
+    if (kind === 'covered') {
+      host.visible = false;
+    }
+    if (kind === 'cancelled') {
+      expect(editor.cancel()).toBe(true);
+    }
+    if (kind === 'camera') {
+      camera.panBy(1, 0);
+    }
+    frame();
+    expect(events.at(-2)).toMatchObject({
+      reason: kind === 'revoked' ? 'denied' : kind === 'covered' ? 'unavailable' : 'cancelled',
+    });
+    expect(events.at(-1)).toBeNull();
+    expect(editor.revision).toBe(0);
+    expect(input.active).toBe(false);
+    expect(editor.cancel()).toBe(false);
+  },
+);
+
+it('keeps focus and notification reentry from reviving an old gesture', () => {
+  const { host, input, editor, press, frame } = mountInput();
+  host.focus = () => editor.cancel();
+  expect(editor.begin('n0')).toBe('unavailable');
+  host.focus = () => true;
+  host.onPreview = (value) => {
+    if (value?.reason === null) {
+      expect(editor.cancel()).toBe(true);
+      expect(editor.begin('n1')).toBeNull();
+    }
+  };
+  press(210, 210)!.release(210, 330, true);
+  expect(frame()).toBe(4);
+  expect(input.active).toBe(true);
+  expect(editor.revision).toBe(0);
+  expect(editor.cancel()).toBe(true);
+});
+
+it('clears capture and leaves input reusable when onPreview throws', () => {
+  const { host, editor, press, input, abandon, events } = mountInput();
+  const report = host.onPreview;
+  host.onPreview = (value) => {
+    report(value);
+    throw new Error(value ? 'preview failed' : 'cleanup failed');
+  };
+  const drag = press(210, 210)!;
+  expect(() => drag.move(210, 330, true)).toThrow('preview failed');
+  expect(events.at(-1)).toBeNull();
+  expect(input.active).toBe(false);
+  expect(abandon).toHaveBeenCalledWith(7);
+  host.onPreview = report;
+  expect(editor.begin('n0')).toBeNull();
+  expect(editor.cancel()).toBe(true);
+});
+
+it('preserves local fractions at a large origin and does not snap across a lane', () => {
+  const { editor, input, events, frame, chunks } = mountInput(2 ** 52);
+  expect(editor.begin('n0')).toBeNull();
+  input.hover(239, 330, true);
+  expect(events.at(-1)).toMatchObject({ target: first, reason: null });
+  expect(frame()).toBe(8);
+  expect([...chunks.values()]).toContainEqual(
+    expect.objectContaining({ originU: 2 ** 52 + 1, originV: 2 ** 52 + 3 }),
+  );
+  input.hover(240, 330, true);
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'outside' });
+});

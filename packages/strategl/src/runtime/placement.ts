@@ -1,0 +1,243 @@
+import { check, hasPlainObject } from '../guards.js';
+import type {
+  LayoutTransaction,
+  NodePlace,
+  NodeSlot,
+  PlacementDraft,
+  PlacementModel,
+  PlacementReason,
+  PlacementState,
+} from '../layout/placement.js';
+import type { ExplicitSceneBinding } from './scene.js';
+
+export type { PlacementReason };
+
+export interface PlacementChange {
+  readonly kind: 'move' | 'undo';
+  readonly transaction: LayoutTransaction;
+}
+
+export type PlacementResult =
+  | ({ readonly ok: true } & PlacementChange)
+  | { readonly ok: false; readonly reason: PlacementReason };
+
+export interface PlacementPreview {
+  readonly nodeId: string;
+  readonly from: NodePlace;
+  readonly target: NodeSlot | null;
+  readonly reason: PlacementReason | null;
+}
+
+export interface PlacementOptions {
+  /** Identity of the complete, unchanged input layout, assigned by the host. */
+  readonly baseKey: string;
+  readonly initial?: PlacementState;
+  /** Called again immediately before accepting a move or an undo. */
+  readonly canMove: (nodeId: string) => boolean;
+  /** Receives null when the gesture ends. No location changes during preview. */
+  readonly onPreview?: (preview: PlacementPreview | null) => void;
+  /** Called once per accepted step, after the new state is available to save. */
+  readonly onChange?: (change: PlacementChange) => void;
+}
+
+/** One installation. Replacing or clearing its scene retires the handle. */
+export interface PlacementEditor {
+  readonly revision: number;
+  /** Current place of a unit node, even when moving it is forbidden. */
+  get(nodeId: string): NodePlace | null;
+  /** Wait for a destination click on the map. A null result means the gesture started. */
+  begin(nodeId: string): PlacementReason | null;
+  cancel(): boolean;
+  /** A known destination can be offscreen. Wait for a draw between steps. */
+  move(nodeId: string, destination: NodeSlot): PlacementResult;
+  /** Restore the previous place and pin status of the latest accepted move. */
+  undo(transaction: LayoutTransaction): PlacementResult;
+  save(): PlacementState;
+}
+
+export function readPlacementOptions(value?: PlacementOptions): PlacementOptions | undefined {
+  if (value === undefined) {
+    return;
+  }
+  check(hasPlainObject(value), 'Invalid placement options');
+  const { baseKey, initial, canMove, onPreview, onChange } = value;
+  check(typeof baseKey === 'string' && baseKey.length > 0, 'Invalid placement baseKey');
+  check(typeof canMove === 'function', 'Placement requires canMove');
+  check(onPreview === undefined || typeof onPreview === 'function', 'Invalid placement onPreview');
+  check(onChange === undefined || typeof onChange === 'function', 'Invalid placement onChange');
+  return {
+    baseKey,
+    canMove,
+    ...(initial === undefined ? {} : { initial }),
+    ...(onPreview && { onPreview }),
+    ...(onChange && { onChange }),
+  };
+}
+
+interface PendingDrop {
+  current(final: boolean): boolean;
+  /** Clear input synchronously and return any host notification for later. */
+  accepted(): (() => void) | undefined;
+}
+
+export interface PlacementCommands {
+  allow(this: void, nodeId: string): boolean;
+  move(this: void, nodeId: string, target: NodeSlot, drop: PendingDrop): PlacementResult;
+}
+
+interface PlacementRuntime extends PlacementCommands {
+  readonly editor: PlacementEditor | null;
+  install(): void;
+}
+
+interface PlacementRuntimeHost {
+  scene(): ExplicitSceneBinding | undefined;
+  ready(): boolean;
+  active(): boolean;
+  begin(nodeId: string): PlacementReason | null;
+  cancel(): boolean;
+  publish(binding: ExplicitSceneBinding, draft: PlacementDraft, accepted: () => void): void;
+}
+
+function allowed(canMove: PlacementOptions['canMove'], nodeId: string): boolean {
+  try {
+    return canMove(nodeId) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Share the final authorization and publication barrier across input and commands.
+ * Handles point back to the installation, never to its borrowed snapshot. */
+export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRuntime {
+  let editor: PlacementEditor | null = null;
+  let checking = false;
+
+  function allow(nodeId: string): boolean {
+    const scene = host.scene();
+    if (checking || !scene?.placementOptions) {
+      return false;
+    }
+    checking = true;
+    try {
+      return allowed(scene.placementOptions.canMove, nodeId) && scene === host.scene();
+    } finally {
+      checking = false;
+    }
+  }
+
+  function run(
+    owner: PlacementEditor | null,
+    kind: PlacementChange['kind'],
+    prepare: (model: PlacementModel) => PlacementDraft | PlacementReason,
+    drop?: PendingDrop,
+  ): PlacementResult {
+    const scene = host.scene();
+    const model = scene?.placement;
+    if (!owner || owner !== editor || !scene || !model) {
+      return { ok: false, reason: 'stale' };
+    }
+    if (checking || (!drop && host.active())) {
+      return { ok: false, reason: 'unavailable' };
+    }
+    const { canMove, onChange } = scene.placementOptions!;
+    const revision = model.revision;
+    const invalid = (final = false): PlacementReason | undefined => {
+      // A context query can itself release or replace the installation.
+      const ready = host.ready() && (drop ? drop.current(final) : !host.active());
+      if (owner !== editor || scene !== host.scene() || revision !== model.revision) {
+        return 'stale';
+      }
+      if (!ready) {
+        return 'unavailable';
+      }
+    };
+    checking = true;
+    let committed: PlacementChange | undefined;
+    let notify: (() => void) | undefined;
+    try {
+      const unavailable = invalid();
+      if (unavailable) {
+        return { ok: false, reason: unavailable };
+      }
+      const draft = prepare(model);
+      const changed = invalid();
+      if (changed) {
+        return { ok: false, reason: changed };
+      }
+      if (typeof draft === 'string') {
+        return { ok: false, reason: draft };
+      }
+      const { transaction } = draft;
+      const permitted = allowed(canMove, transaction.forward.nodeId);
+      const reason = invalid(true);
+      if (reason || !permitted) {
+        return { ok: false, reason: reason ?? 'denied' };
+      }
+      host.publish(scene, draft, () => {
+        committed = Object.freeze({ kind, transaction });
+        notify = drop?.accepted();
+      });
+      return { ok: true, kind, transaction };
+    } finally {
+      checking = false;
+      if (committed) {
+        try {
+          notify?.();
+        } finally {
+          onChange?.(committed);
+        }
+      }
+    }
+  }
+
+  function createEditor(): PlacementEditor {
+    function current() {
+      check(owner === editor, 'Stale placement editor');
+      return host.scene()!.placement!;
+    }
+    const owner: PlacementEditor = {
+      get revision() {
+        return current().revision;
+      },
+      get(nodeId) {
+        return owner === editor ? current().get(nodeId) : null;
+      },
+      begin(nodeId) {
+        if (owner !== editor) {
+          return 'stale';
+        }
+        if (checking || host.active() || !host.ready()) {
+          return 'unavailable';
+        }
+        return owner === editor ? host.begin(nodeId) : 'stale';
+      },
+      cancel() {
+        return owner === editor && host.cancel();
+      },
+      move(nodeId, destination) {
+        return run(owner, 'move', (model) => model.move(nodeId, destination));
+      },
+      undo(transaction) {
+        return run(owner, 'undo', (model) => model.undo(transaction));
+      },
+      save() {
+        return current().save();
+      },
+    };
+    return Object.freeze(owner);
+  }
+
+  return {
+    get editor() {
+      return editor;
+    },
+    install() {
+      editor = host.scene()?.placement ? createEditor() : null;
+    },
+    allow,
+    move(nodeId, target, drop) {
+      return run(editor, 'move', (model) => model.move(nodeId, target), drop);
+    },
+  };
+}

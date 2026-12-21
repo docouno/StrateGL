@@ -54,6 +54,14 @@ vi.mock('../src/runtime/surface-size.js', () => ({
 }));
 vi.mock('../src/runtime/input.js', () => ({
   attachRuntimeInput: () => ({
+    placement: {
+      active: false,
+      revision: 0,
+      cancel: () => false,
+      detach() {},
+      prepare() {},
+      release() {},
+    },
     reset() {},
     prepareHover() {},
     recordHover() {},
@@ -1015,7 +1023,7 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
     delivery.phase === 'complete'
       ? buildTargetIndex(delivery.snapshot)
       : buildOverviewTargets(delivery);
-  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
   function draw(budget: number) {
     const chunks: string[] = [];
     const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
@@ -1379,7 +1387,7 @@ it.each(['plan', 'isometric'] as const)(
         delivery.phase === 'overview'
           ? buildOverviewTargets(delivery)
           : buildTargetIndex(delivery.snapshot);
-      const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+      const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
       highlights.sync(buildHighlights(index, [], 'R', 'tower').targets);
       function draw(budget: number) {
         const chunks: string[] = [];
@@ -1435,7 +1443,7 @@ function frame(
   backend: ReturnType<typeof renderer>,
   fromOverview = false,
 ) {
-  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', { lod: true });
   const targets = ['R', 'tower'];
   highlights.sync(buildHighlights(index, targets, null, 'tower').targets);
   return createLodFrame(
@@ -1599,7 +1607,7 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
     const view = frame(binding, index, camera, backend, delivery === second).prepare(0, 0, false);
     expect(view.detailAt(first.root.peak!.rank)).toBe('coarse');
     const resolved = vi.spyOn(assemblies, 'resolveAssemblyOutline');
-    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
+    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', { lod: true });
     highlights.sync(buildHighlights(index, [], 'tower', null).targets);
     const used = new Set<string>();
     for (const mode of ['plan', 'isometric'] as const) {

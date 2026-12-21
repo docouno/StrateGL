@@ -3,6 +3,7 @@ import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import { boundary, cellAt } from '../layout/grid.js';
 import { copyLabelValue } from '../layout/label-value.js';
+import type { PlacementGeometryEdit } from '../layout/placement-geometry.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import { forEachRow, unique } from '../layout/validation.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
@@ -323,6 +324,51 @@ export function bindOwners(
     },
     owners,
     visible,
+    prepareMove({ rank, address, chunks }, objects) {
+      // Repacked rows can keep their coordinates but acquire new volume
+      // pages. Only the moving label can change its anchor or membership.
+      const bindings = new Map<Owner, ObjectEntry>();
+      for (const [row, object] of objects) {
+        const node = row < snapshot.nodes.length;
+        const record = node
+          ? snapshot.nodes[row]!
+          : snapshot.landmarks[row - snapshot.nodes.length]!;
+        const owner = byKind[node ? 'node' : 'landmark'].get(record.id);
+        if (owner) {
+          bindings.set(owner, object);
+        }
+      }
+      const owner = byKind.node.get(snapshot.nodes[rank]!.id);
+      let relocate: (() => void) | undefined;
+      if (owner) {
+        const target = objects.get(rank)!;
+        const { origin } = chunks.get(address.chunk)!;
+        const to = overview ? target.region : address.chunk;
+        const from = overview ? owner.object!.region : index.entityChunks[rank]!;
+        const page = pages.get(from)!;
+        const position = from === to ? -1 : page.ranks.findIndex((i) => owners[i] === owner);
+        check(from === to || position >= 0, 'Unknown label page');
+        relocate = () => {
+          owner.u = origin[0]!;
+          owner.v = origin[1]!;
+          owner.du = target.u + 0.5;
+          owner.dv = target.v + 0.5;
+          if (position >= 0) {
+            const [label] = page.ranks.splice(position, 1);
+            if (!page.ranks.length && !page.ground) {
+              pages.delete(from);
+            }
+            pageAt(pages, to).ranks.push(label!);
+          }
+        };
+      }
+      return () => {
+        for (const [label, object] of bindings) {
+          label.object = object;
+        }
+        relocate?.();
+      };
+    },
     collect(
       camera: CameraView,
       chunks: readonly number[],
@@ -386,4 +432,5 @@ export interface Owners extends LabelSource {
   readonly owners: readonly Owner[];
   readonly visible: readonly number[];
   readonly byKind: Record<MapLabel['kind'], ReadonlyMap<string, Owner>>;
+  prepareMove(edit: PlacementGeometryEdit, objects: ReadonlyMap<number, ObjectEntry>): () => void;
 }

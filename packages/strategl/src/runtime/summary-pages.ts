@@ -1,9 +1,19 @@
 import type { PressGeometry } from '../interaction/pick.js';
 import type { Point } from '../layout/model.js';
-import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
-import type { Bounds } from '../layout/snapshot.js';
+import {
+  buildOverviewIndex,
+  buildPlacementOverview,
+  type OverviewIndex,
+} from '../layout/overview-index.js';
+import { sameBounds, type Bounds } from '../layout/snapshot.js';
 import { drain } from '../layout/steps.js';
-import type { SummaryModel, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
+import type {
+  SummaryModel,
+  SummaryMove,
+  SummaryPeak,
+  SummaryRegion,
+  SummaryTree,
+} from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { coarseSilhouette, resolveAssemblyRender } from '../world/compile.js';
@@ -32,6 +42,7 @@ export { summaryTemplates } from './summary-blocks.js';
 export interface Overview<T extends SummaryTree = SummaryTree> {
   readonly model: T;
   readonly index: OverviewIndex;
+  readonly sections?: readonly OverviewIndex[];
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
 }
 
@@ -78,6 +89,11 @@ export interface SummaryPages<T extends SummaryTree = SummaryTree> {
 }
 
 export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
+  prepareMove(
+    move: SummaryMove,
+    stage: (id: string, chunk: RenderChunk) => void,
+    release: (id: string) => void,
+  ): () => void;
   prepareEdit(
     id: string,
     region: number,
@@ -87,6 +103,22 @@ export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
     changes: readonly SummaryPageChange[];
     commit(press?: PressGeometry): void;
   };
+}
+
+// Equal counts cease to imply equal membership as soon as a sibling receives
+// its first node. Only coincident unary regions keep sharing after a move.
+function placementOwners(regions: readonly SummaryRegion[]): Int32Array {
+  const owners = new Int32Array(regions.length);
+  for (const [i, { parent, cells, bounds }] of regions.entries()) {
+    const previous = regions[parent];
+    owners[i] =
+      previous?.children.length === 1 &&
+      previous.cells === cells &&
+      sameBounds(previous.bounds, bounds)
+        ? owners[parent]!
+        : i;
+  }
+  return owners;
 }
 
 function registerPeak(
@@ -176,6 +208,8 @@ export function prepareSummaryPages(
 ): EditableSummaryPages {
   const { regions } = model;
   const prefix = namespace + ':region:';
+  const owners = model.prepareMove && placementOwners(regions);
+  const local = owners && buildPlacementOverview(regions, owners);
   const blocks = prepareBlocks(
     regions,
     world.atlas.materials[0]!.id,
@@ -183,6 +217,7 @@ export function prepareSummaryPages(
     prefix,
     register,
     true,
+    owners,
   );
   const peaks: (PeakPages | null)[] = [];
   const silhouettes: (AssemblySilhouette | null)[] = [];
@@ -193,7 +228,7 @@ export function prepareSummaryPages(
       continue;
     }
     const parent = region.parent;
-    if (parent >= 0 && regions[parent]!.count === region.count) {
+    if (owners ? owners[i] !== i : parent >= 0 && regions[parent]!.count === region.count) {
       peaks.push(peaks[parent]!);
       silhouettes.push(silhouettes[parent]!);
       continue;
@@ -213,10 +248,70 @@ export function prepareSummaryPages(
     silhouettes.push(coarseSilhouette(data));
   }
   return {
-    overview: { model, index: buildOverviewIndex(regions), silhouettes },
+    overview: local
+      ? { model, index: local.index, sections: local.sections, silhouettes }
+      : { model, index: buildOverviewIndex(regions), silhouettes },
     blocks: blocks.pages,
     peakPage(region, mode) {
       return peaks[region]![mode].id;
+    },
+    prepareMove({ regions: changes }, stage, release) {
+      const commitIndex = local!.prepareMove(changes);
+      const commitBlocks = blocks.prepareMove(changes, stage, release);
+      const replacements = new Map<
+        number,
+        { pages: PeakPages | null; silhouette: AssemblySilhouette | null }
+      >();
+      for (const [i, region] of changes) {
+        if (owners![i] !== i) {
+          continue;
+        }
+        const { peak } = region;
+        const previous = regions[i]!;
+        // A later height patch may promote the highest envelope in this region.
+        // Moving one member within the region preserves that envelope, even
+        // though the peak itself may keep its ID while changing position.
+        if (
+          previous.peak?.rank === peak?.rank &&
+          previous.peak?.u === peak?.u &&
+          previous.peak?.v === peak?.v &&
+          (previous.count === region.count ||
+            promotionBounds(previous).maxHeightZ === promotionBounds(region).maxHeightZ)
+        ) {
+          continue;
+        }
+        const old = peaks[i];
+        if (old) {
+          release(old.plan.id);
+          release(old.isometric.id);
+        }
+        if (!peak) {
+          replacements.set(i, { pages: null, silhouette: null });
+          continue;
+        }
+        const data = resolveAssemblyRender(world, objects[peak.rank]!.request);
+        const pages = registerPeak(
+          prefix + i,
+          region.fragment,
+          peak,
+          data,
+          promotionBounds(region),
+          geometryRevision,
+          stage,
+        );
+        replacements.set(i, { pages, silhouette: coarseSilhouette(data) });
+      }
+      return () => {
+        commitIndex();
+        commitBlocks();
+        for (const i of changes.keys()) {
+          const replacement = replacements.get(owners![i]!);
+          if (replacement) {
+            peaks[i] = replacement.pages;
+            silhouettes[i] = replacement.silhouette;
+          }
+        }
+      };
     },
     prepareEdit(id, region, resolved, updates) {
       const patch = model.preparePatch(id, resolved.actualHeight);

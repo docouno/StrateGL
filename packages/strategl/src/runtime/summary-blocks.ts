@@ -1,5 +1,5 @@
 import type { Point } from '../layout/model.js';
-import type { Bounds } from '../layout/snapshot.js';
+import { sameBounds, type Bounds } from '../layout/snapshot.js';
 import {
   RUN_STRIDE,
   type SummaryCell,
@@ -176,11 +176,7 @@ function sameSupport(a: SummaryCell, b: SummaryCell): boolean {
     (a.runs === b.runs &&
       a.far === b.far &&
       a.density === b.density &&
-      a.bounds.minU === b.bounds.minU &&
-      a.bounds.minV === b.bounds.minV &&
-      a.bounds.maxU === b.bounds.maxU &&
-      a.bounds.maxV === b.bounds.maxV &&
-      a.bounds.maxHeightZ === b.bounds.maxHeightZ)
+      sameBounds(a.bounds, b.bounds))
   );
 }
 
@@ -194,31 +190,36 @@ function farBatchFor(bounds: Bounds): number {
     : 64;
 }
 
+function tileIndices({ cells, bounds }: SummaryRegion, mutable: boolean) {
+  const farBatch = farBatchFor(bounds);
+  const tiles = new Map<string, number[]>();
+  for (const [index, cell] of cells.entries()) {
+    if (mutable ? cell.far || cell.count : cell.blockCount) {
+      // A far cell can cover many physical tiles. Batch its short, ordered
+      // runs instead of creating one draw call per occupied cell.
+      const key = cell.far
+        ? 'far:' + Math.floor(index / farBatch)
+        : Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
+      const indices = tiles.get(key);
+      if (indices) {
+        indices.push(index);
+      } else {
+        tiles.set(key, [index]);
+      }
+    }
+  }
+  return tiles.values();
+}
+
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
 function groupTiles(regions: readonly SummaryRegion[], mutable: boolean): Group[] {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
-  for (const [region, { cells, bounds }] of regions.entries()) {
-    const farBatch = farBatchFor(bounds);
-    const tiles = new Map<string, number[]>();
-    for (const [index, cell] of cells.entries()) {
-      if (mutable ? cell.far || cell.count : cell.blockCount) {
-        // A far cell can cover many physical tiles. Batch its short, ordered
-        // runs instead of creating one draw call per occupied cell.
-        const key = cell.far
-          ? 'far:' + Math.floor(index / farBatch)
-          : Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
-        const indices = tiles.get(key);
-        if (indices) {
-          indices.push(index);
-        } else {
-          tiles.set(key, [index]);
-        }
-      }
-    }
+  for (const [region, part] of regions.entries()) {
+    const { cells } = part;
     let offset = 0;
-    for (const indices of tiles.values()) {
+    for (const indices of tileIndices(part, mutable)) {
       const first = cells[indices[0]!]!;
       const key = first.runs;
       const candidates = matching.get(key) ?? [];
@@ -246,6 +247,11 @@ function hasPeak(cell: SummaryCell): boolean {
 interface BlockPages {
   readonly pages: readonly (readonly BlockPage[])[];
   prepareEdit(changes: readonly SummaryChange[], updates: InstanceEdit[]): () => void;
+  prepareMove(
+    changes: ReadonlyMap<number, SummaryRegion>,
+    stage: (id: string, chunk: RenderChunk) => void,
+    release: (id: string) => void,
+  ): () => void;
 }
 
 export function prepareBlocks(
@@ -255,6 +261,7 @@ export function prepareBlocks(
   prefix: string,
   register: (id: string, chunk: RenderChunk) => void,
   mutable: boolean,
+  owners?: Int32Array,
 ): BlockPages {
   const pages = regions.map((): BlockPage[] => []);
   const byCell = mutable ? regions.map((): Binding[] => []) : undefined;
@@ -265,6 +272,7 @@ export function prepareBlocks(
     cells: SummaryCell[],
     promotable: boolean,
     reusePlan?: Tile,
+    stage = register,
   ): Tile {
     const bounds: Bounds = {
       minU: Math.min(...cells.map((c) => c.bounds.minU)),
@@ -279,7 +287,7 @@ export function prepareBlocks(
     const { minU: originU, minV: originV } = bounds;
     const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
     function registerView(id: string, mode: ViewMode, batches: readonly Batch[]): void {
-      register(id, {
+      stage(id, {
         originU,
         originV,
         geometryRevision,
@@ -309,33 +317,104 @@ export function prepareBlocks(
     return { bounds, anchor, plan, isometric, batches: { plan: flat, isometric: boxes } };
   }
 
-  for (const { cells, placements } of groupTiles(regions, mutable)) {
-    const region = regions[placements[0]!.region]!;
-    // The full tile and the tile minus its winner cover every ancestor.
-    // Equal populations on one path always elect the same winner.
-    const shared = placements.some((p) => regions[p.region]!.count !== region.count);
-    const ordinary = install(region, cells, !shared);
-    let promoted = ordinary;
-    if (shared) {
-      const current = placements.find((p) =>
-        p.indices.some((i) => hasPeak(regions[p.region]!.cells[i]!)),
-      );
-      const variant = current
-        ? current.indices.map((i) => regions[current.region]!.cells[i]!)
-        : cells;
-      const reusePlan = variant.every((cell) => !cell.far && cell.count > 1);
-      promoted = install(region, variant, true, reusePlan ? ordinary : undefined);
+  // A move may change both the number of cells and their offsets in a tile.
+  // Keep the GPU allocation for each unchanged list of cell identities, even
+  // if its local page or cell numbers have shifted.
+  function prepareTiles(
+    i: number,
+    region: SummaryRegion,
+    stage: typeof register,
+    release?: (id: string) => void,
+  ) {
+    const previous = regions[i]!.cells;
+    const old = byCell![i]!;
+    if (
+      release &&
+      previous.length === region.cells.length &&
+      previous.every((cell, k) => cell === region.cells[k])
+    ) {
+      return { next: pages[i]!, bindings: old };
     }
-    for (const { region, indices, offset } of placements) {
-      if (byCell) {
-        const binding = { region, indices, offset, ordinary, promoted };
-        for (const i of indices) {
-          byCell[region]![i] = binding;
-        }
+    const available = new Map<SummaryCell, Binding>();
+    for (let k = 0; k < old.length; k++) {
+      const binding = old[k];
+      if (binding?.indices[0] === k) {
+        available.set(previous[k]!, binding);
       }
-      pages[region]![offset] = indices.some((i) => hasPeak(regions[region]!.cells[i]!))
-        ? promoted
-        : ordinary;
+    }
+    const next: BlockPage[] = [];
+    const bindings: Binding[] = [];
+    for (const indices of tileIndices(region, true)) {
+      const cells = indices.map((k) => region.cells[k]!);
+      const first = cells[0]!;
+      const match = available.get(first);
+      let tile: Tile;
+      if (
+        match &&
+        match.indices.length === cells.length &&
+        match.indices.every((k, j) => previous[k] === cells[j])
+      ) {
+        tile = match.promoted;
+        available.delete(first);
+      } else {
+        tile = install(region, cells, true, undefined, stage);
+      }
+      const binding = { region: i, indices, offset: next.length, ordinary: tile, promoted: tile };
+      next.push(tile);
+      for (const k of indices) {
+        bindings[k] = binding;
+      }
+    }
+    if (release) {
+      for (const { promoted } of available.values()) {
+        release(promoted.plan);
+        release(promoted.isometric);
+      }
+    }
+    return { next, bindings };
+  }
+
+  if (owners) {
+    for (const [i, region] of regions.entries()) {
+      const owner = owners[i]!;
+      if (owner === i) {
+        const { next, bindings } = prepareTiles(i, region, register);
+        pages[i] = next;
+        byCell![i] = bindings;
+      } else {
+        pages[i] = pages[owner]!;
+        byCell![i] = byCell![owner]!;
+      }
+    }
+  } else {
+    for (const { cells, placements } of groupTiles(regions, mutable)) {
+      const region = regions[placements[0]!.region]!;
+      // The full tile and the tile minus its winner cover every ancestor.
+      // Equal populations on one path always elect the same winner.
+      const shared = placements.some((p) => regions[p.region]!.count !== region.count);
+      const ordinary = install(region, cells, !shared);
+      let promoted = ordinary;
+      if (shared) {
+        const current = placements.find((p) =>
+          p.indices.some((i) => hasPeak(regions[p.region]!.cells[i]!)),
+        );
+        const variant = current
+          ? current.indices.map((i) => regions[current.region]!.cells[i]!)
+          : cells;
+        const reusePlan = variant.every((cell) => !cell.far && cell.count > 1);
+        promoted = install(region, variant, true, reusePlan ? ordinary : undefined);
+      }
+      for (const { region, indices, offset } of placements) {
+        if (byCell) {
+          const binding = { region, indices, offset, ordinary, promoted };
+          for (const i of indices) {
+            byCell[region]![i] = binding;
+          }
+        }
+        pages[region]![offset] = indices.some((i) => hasPeak(regions[region]!.cells[i]!))
+          ? promoted
+          : ordinary;
+      }
     }
   }
 
@@ -388,7 +467,25 @@ export function prepareBlocks(
     };
   }
 
-  return { pages, prepareEdit };
+  return {
+    pages,
+    prepareEdit,
+    prepareMove(changes, stage, release) {
+      const staged = new Map<number, ReturnType<typeof prepareTiles>>();
+      for (const [i, region] of changes) {
+        if (owners![i] === i) {
+          staged.set(i, prepareTiles(i, region, stage, release));
+        }
+      }
+      return () => {
+        for (const i of changes.keys()) {
+          const { next, bindings } = staged.get(owners![i]!)!;
+          pages[i] = next;
+          byCell![i] = bindings;
+        }
+      };
+    },
+  };
 }
 
 /**

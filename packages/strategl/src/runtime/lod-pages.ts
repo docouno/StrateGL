@@ -18,7 +18,8 @@ import type { ViewMode } from '../viewport/geometry.js';
 import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
 import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
-import type { InstancePage } from './instances.js';
+import type { ChunkInstances, InstancePage } from './instances.js';
+import type { PlacementOverlay } from './placement-overlay.js';
 import type { PyramidCache } from './pyramid-cache.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import {
@@ -51,6 +52,7 @@ export interface LazyGroundPrice {
 }
 
 export interface DetailPage {
+  readonly chunk?: number;
   readonly bounds: Bounds;
   readonly plan: string;
   readonly coarse: string;
@@ -111,13 +113,43 @@ export interface LodPageBuilder {
   ): void;
   addGroundPage(part: number, page: GroundPage): void;
   addTerminal(part: number, page: DetailPage): void;
-  addDetail(
-    chunk: Chunk,
-    page: InstancePage,
-    ordinals: Uint32Array | undefined,
-    portTops: Float64Array,
-  ): void;
+  addDetails(index: number, chunk: Chunk, draw: ChunkInstances): void;
+  prepareDetails(
+    chunks: ReadonlyMap<number, Chunk>,
+    previous: readonly ChunkInstances[],
+    updated: ReadonlyMap<number, ChunkInstances>,
+  ): () => void;
   finish(summary: SummaryPages): LodPages;
+}
+
+function detailPage(
+  index: number,
+  chunk: Chunk,
+  { ordinals, portTops }: ChunkInstances,
+  page: InstancePage,
+): DetailPage {
+  const { first, end, plan, coarse, full, decor } = page;
+  check(typeof plan === 'string', 'Expected a disjoint grid page');
+  let minU = Infinity;
+  let minV = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
+  let maxHeightZ = 0;
+  const count = typedArrayLength(chunk.nodes.entityIndex);
+  for (let i = first; i < end; i++) {
+    const ordinal = ordinals?.[i] ?? i;
+    const columns = ordinal < count ? chunk.nodes : chunk.landmarks;
+    const row = ordinal < count ? ordinal : ordinal - count;
+    const u = chunk.origin[0]! + columns.u[row]!;
+    const v = chunk.origin[1]! + columns.v[row]!;
+    minU = Math.min(minU, u);
+    minV = Math.min(minV, v);
+    maxU = Math.max(maxU, u + columns.spanU[row]!);
+    maxV = Math.max(maxV, v + columns.spanV[row]!);
+    maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
+  }
+  const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
+  return { chunk: index, bounds, plan, coarse, full: { volume: full, decor } };
 }
 
 /** Every page has a single activation condition. Shared summary pages occur
@@ -166,34 +198,40 @@ export function createLodPages(
     addTerminal(part: number, page: DetailPage): void {
       (detail[part] ??= []).push(page);
     },
-    addDetail(
-      chunk: Chunk,
-      page: InstancePage,
-      ordinals: Uint32Array | undefined,
-      portTops: Float64Array,
-    ): void {
-      const { region, first, end, plan, coarse, full, decor } = page;
-      check(typeof plan === 'string', 'Expected a disjoint grid page');
-      let minU = Infinity;
-      let minV = Infinity;
-      let maxU = -Infinity;
-      let maxV = -Infinity;
-      let maxHeightZ = 0;
-      const count = typedArrayLength(chunk.nodes.entityIndex);
-      for (let i = first; i < end; i++) {
-        const ordinal = ordinals?.[i] ?? i;
-        const columns = ordinal < count ? chunk.nodes : chunk.landmarks;
-        const row = ordinal < count ? ordinal : ordinal - count;
-        const u = chunk.origin[0]! + columns.u[row]!;
-        const v = chunk.origin[1]! + columns.v[row]!;
-        minU = Math.min(minU, u);
-        minV = Math.min(minV, v);
-        maxU = Math.max(maxU, u + columns.spanU[row]!);
-        maxV = Math.max(maxV, v + columns.spanV[row]!);
-        maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
+    addDetails(index, chunk, draw) {
+      for (const page of draw.pages) {
+        (detail[page.region] ??= []).push(detailPage(index, chunk, draw, page));
       }
-      const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
-      (detail[region] ??= []).push({ bounds, plan, coarse, full: { volume: full, decor } });
+    },
+    prepareDetails(chunks, previous, updated) {
+      // A terminal can span multiple chunks. Preserve the pages of the
+      // other chunks and the submission order of a fresh installation.
+      const changed = new Map<number, DetailPage[]>();
+      function pages(region: number) {
+        let list = changed.get(region);
+        if (!list) {
+          list = detail[region]?.filter((page) => !chunks.has(page.chunk!)) ?? [];
+          changed.set(region, list);
+        }
+        return list;
+      }
+      for (const [index, chunk] of chunks) {
+        for (const page of previous[index]!.pages) {
+          pages(page.region);
+        }
+        const draw = updated.get(index)!;
+        for (const page of draw.pages) {
+          pages(page.region).push(detailPage(index, chunk, draw, page));
+        }
+      }
+      for (const list of changed.values()) {
+        list.sort((a, b) => a.chunk! - b.chunk!);
+      }
+      return () => {
+        for (const [region, list] of changed) {
+          detail[region] = list;
+        }
+      };
     },
     finish(summary: SummaryPages): LodPages {
       return lazy ? { budget, summary, ground, detail, lazy } : { budget, summary, ground, detail };
@@ -994,8 +1032,19 @@ export function createLodFrame(
     get expectedB(): number {
       return rowsB;
     },
-    reset(): void {
+    reset(changedRegions?: Iterable<number>): void {
       transition.reset();
+      if (changedRegions) {
+        // The same focus ID can now belong to a different terminal.
+        origin = null;
+        path.length = 0;
+        rank = -1;
+        if (blockTrees) {
+          for (const region of changedRegions) {
+            blockTrees[region] = undefined;
+          }
+        }
+      }
     },
     get transitioning(): boolean {
       return transition.running;
@@ -1096,6 +1145,7 @@ export function createLodFrame(
       out: string[],
       intact?: () => boolean,
       edge?: RequestedEdge,
+      hint?: PlacementOverlay,
     ): number | null {
       try {
         edgeStatus = undefined;
@@ -1134,6 +1184,10 @@ export function createLodFrame(
           count === activeCost && count <= budget && (!double || secondary <= otherCost),
           'Inconsistent mandatory instance count',
         );
+        if (hint) {
+          count += hint.cost;
+          check(count <= budget, 'Inconsistent placement hint cost');
+        }
         if (edge) {
           edgeStatus = edge.admit(camera, budget - count, view);
           if (edgeStatus === 'shown' || edgeStatus === 'portal') {
@@ -1201,6 +1255,7 @@ export function createLodFrame(
         if (edge && (edgeStatus === 'shown' || edgeStatus === 'portal')) {
           edge.append(lines);
         }
+        hint?.append(lines);
         rowsB = a ? secondary : count;
         return count + secondary;
       } finally {

@@ -190,8 +190,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
             targets.snapshot,
             binding.world,
             'highlight:' + id,
-            host.getDebug(),
-            true,
+            { debug: host.getDebug(), lod: true },
           );
           dropPending();
           if (signal.aborted || opening !== job) {
@@ -238,6 +237,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       const { pack, world } = host.getWorld();
       // A pre-aborted graph skips input preparation but still replaces the scene.
       check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
+      check(options?.placement === undefined, 'Placement requires a packed grid snapshot');
       const job = new Opening(source, {
         pack,
         heightSpec: getHeightSpec(world),

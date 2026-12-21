@@ -138,17 +138,82 @@ Changing the theme or projection keeps the installation. A projection change can
 
 ## Local snapshots
 
-The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and make edits only through `engine.patchAttribute`. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
+The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached. Use `engine.patchAttribute` for attribute changes and the [placement editor](#move-and-restore-a-node) for positions. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
 `setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
 
 Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setScene` to enable [adaptive detail](spatial-summaries.md) for a grid layout. Theme, projection and pack changes keep the limit. The limit covers each complete main view across all passes. An [interrupted transition](spatial-summaries.md#interrupting-a-transition) can submit two such views in a frame. Invalid limits and unsupported layouts throw before replacing the displayed scene.
 
+## Move and restore a node
+
+For an editable map, pack a complete [grid layout](graph-layout.md) and pass `placement` on `mount` or `setScene`. A 1×1 node can take a free slot in its own container. The node stays pinned there, its old slot becomes available and every neighbor keeps its place. The same commands work in plan and isometric views, with or without adaptive detail. Progressive graphs, precomputed maps and scenes with authored paths do not accept this option.
+
+```ts
+import { mount } from 'strategl';
+import { layoutGraph, packScene, type LayoutTransaction, type PlacementState } from 'strategl/layout';
+
+type Saved = { state: PlacementState; transaction: LayoutTransaction | null };
+
+export function openGrid(host: HTMLElement, write: (data: Saved) => void, saved?: Saved) {
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: ['a', 'b', 'c', 'd'].map(id => ({ id, containerId: 'root' })),
+    landmarks: [],
+    edges: [],
+  });
+  let last = saved?.transaction ?? null;
+  const engine = mount(host, {
+    scene: packScene(layout),
+    placement: {
+      baseKey: 'four-nodes',
+      ...(saved && { initial: saved.state }),
+      canMove: id => id !== 'd',
+      onPreview(preview) {
+        if (preview) console.info(preview.nodeId, preview.target, preview.reason);
+      },
+      onChange({ kind, transaction }) {
+        last = kind === 'move' ? transaction : null;
+        write({ state: editor.save(), transaction: last });
+      },
+    },
+  });
+  const editor = engine.placement!;
+  return {
+    engine,
+    choose: () => editor.begin('a'),
+    cancel: () => editor.cancel(),
+    move: () => editor.move('a', { explicitContainerId: 'root', localU: 1, localV: 3 }),
+    undo: () => last && editor.undo(last),
+  };
+}
+```
+
+Wait for the first successful frame before calling a command. Drag a permitted node with the primary mouse button, or call `begin(id)` for a visible node and click a destination. A successful `begin` returns `null`. The [pointer guide](viewport.md#move-a-node-on-a-mounted-map) covers the preview, visibility and input rules. `cancel()` returns whether it stopped an attempt, including a release waiting for a frame. A host that knows the destination can use `move` even for an offscreen node.
+
+`get(id)` returns the node's current slot and pin status regardless of move permission, or `null` for an unknown or unsupported ID. `canMove` must return exactly `true`. The engine checks permission again before committing, including on undo. Throwing denies access. To show a saved arrangement with dragging disabled, pass its state and return `false` for every ID. Omit `placement` for ordinary viewing of the base. In that case `engine.placement` is `null`.
+
+A successful `move` or `undo` returns `{ ok: true, kind, transaction }`. Each accepted command or gesture calls `onChange` once. The new `revision`, `get`, `save` and target bounds are available synchronously. Picking and further moves wait for the next successful draw. The camera, selection and requested edge ID stay in place. The engine updates the active route when an endpoint moves. Undo restores the previous slot **and** pin status, including a previous manual position.
+
+A refusal returns `{ ok: false, reason }` from a command or the reason itself from `begin`. During a gesture, `onPreview` reports the source, target when known and any reason, then receives `null` when the preview ends. A refusal leaves the arrangement and last accepted move intact.
+
+| Reason | Meaning |
+| --- | --- |
+| `unknown`, `unsupported` | Missing ID or an object other than a unit node |
+| `denied` | Host permission failed |
+| `outside`, `occupied`, `same` | Outside the owner's grid slots, blocked by another object, or already there |
+| `stale`, `invalid` | Replaced editor or outdated transaction, malformed data or exhausted revision range |
+| `unavailable` | Another action is pending, the view is unavailable or the gesture cannot show a valid target |
+| `cancelled` | The gesture ended without a move |
+
+See [saving an arrangement](spatial-snapshots.md#save-an-arrangement) for base identity and validation. If a write fails, keep the accepted pair for retry and show an unsaved state. Exceptions from notifications cannot reverse a committed change. The host owns storage and the last transaction. The engine keeps no history stack.
+
+Changing the view, theme or WorldPack and restoring a WebGL context retain the accepted arrangement. Each successful scene replacement retires the editor, even for the same snapshot. Pass `initial` again to keep a saved arrangement. Clearing the scene and disposing the engine also retire the handle. On a retired handle commands return `stale`, `get` returns `null`, `cancel` returns `false`, and `save` and reading `revision` throw a `RangeError`. A failed installation leaves the current editor usable.
+
 ## Map labels
 
 Set `labelsVisible` when calling `mount` (default `true`). Call `engine.setLabelsVisible(false)` to hide all visual names or `engine.setLabelsVisible(true)` to show eligible names. Both inputs take a boolean. The preference belongs to the engine and survives scene changes, revocation and context restoration. You can set it before a map becomes ready, while the scene is empty or while displaying a progressive graph. The next frame uses the latest setting.
 
-Hiding labels leaves their data in place. It keeps the camera, gesture, selection, focus, detail transition and requested route. It does not trigger a packet read or change the price of geometry. A committed hidden frame clears placement history. Showing labels again recomputes placement using current fonts. To withdraw access to a map, [revoke the scene](#opening-and-revoking-a-map).
+Hiding labels leaves their data in place. It keeps the camera, gesture, selection, focus, detail transition and requested route. It does not trigger a packet read or change the price of geometry. A committed hidden frame clears the previous label positions. Showing labels again recomputes placement using current fonts. To withdraw access to a map, [revoke the scene](#opening-and-revoking-a-map).
 
 | Source | Supply names |
 | --- | --- |
@@ -231,7 +296,7 @@ Container endpoints use their flat ground bounds (`z = 0`) for visibility checks
 
 `panBy` and `zoomAt` use local CSS pixels, as does `project`. `flyTo` takes a world center and a zoom. `fitBounds` frames world bounds and `flyToEntity` frames a resident ID. On a precomputed map `flyToEntity` returns `false` for an unknown ID. Use `engine.pyramid.reveal(id)` to request an address and move keyboard focus. Both camera fit methods wait for a confirmed CSS border box with enough room. If the surface size is changing, the next confirmed size determines the fit. The runtime measures the resolved layout size before visual transforms. Place decorative borders and padding on the host. The reduced-motion preference follows the window by default. Use `setReducedMotion(true)`, `false`, or `'system'` to choose another policy. The preference applies to camera flights and adaptive detail. With motion enabled, even a zero-duration camera move can start a detail transition. Enabling reduced motion during a transition presents the current destination on the next frame. Re-enabling motion affects future changes.
 
-Tap to select and Shift+tap to toggle. Drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape clears focus first and then selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
+Tap to select and Shift+tap to toggle. In viewing mode drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape cancels an active move, then on separate presses clears focus and selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
 
 When a requested frame is waiting for a resize measurement, the engine completes it after the browser finishes delivering the new border box. Picking follows the last successfully presented camera and detail. Eligible releases wait while a shape, size or pack update leaves hit geometry unavailable. During a press, movement follows the camera and geometry on screen even if a pending edit has changed the next frame. The press, movements within tap tolerance, intervening presented frames and release must all agree on the same target kind and ID or on background. A target change cancels the gesture permanently, even if the original object reappears. A press without a reliable displayed target cannot start a tap. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. Coplanar Assembly faces use the same depth at the pixel center and keep their stable submission order. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
 

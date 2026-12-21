@@ -9,15 +9,24 @@ import { ISO_HEIGHT, lower, upper } from '../viewport/geometry.js';
 
 /**
  * Compact internal-only Hilbert R-Tree over focus-item centers.
- * Stores AABBs and pre-order index ranges only for internal buckets (level >= 1,
- * fan-out 16), keeping memory proportional to N/16 while preserving exact O(log N)
- * branch-and-bound queries for both global and container-subtree directional steps.
+ * Internal nodes store AABBs and stable preorder ranges for branch-and-bound
+ * searches across the map or inside one container subtree. Placement keeps a
+ * variable-size bucket per occupied chunk and refits the two changed paths.
  */
 export interface FocusSpatialTree {
   readonly leafOrder: Uint32Array;
   readonly nodeBoxes: Float64Array;
   readonly nodeOrderRanges: Uint32Array;
   readonly levelBounds: Uint32Array;
+  readonly groups?: readonly (readonly number[] | undefined)[];
+  position?(entry: number): number;
+  move?(entry: number): void;
+}
+
+interface EditableGroups {
+  readonly origins: readonly Float64Array[];
+  chunk(entry: number): number;
+  position(this: void, entry: number): number;
 }
 
 class SearchHeap {
@@ -211,6 +220,7 @@ function sortLeafOrder(orders: Uint32Array, centers: Float64Array): Uint32Array 
 export function buildFocusSpatialTree(
   orders: Uint32Array,
   centers: Float64Array,
+  editable?: EditableGroups,
 ): FocusSpatialTree {
   const n = orders.length;
   if (n < RADIX_SORT_THRESHOLD) {
@@ -219,108 +229,146 @@ export function buildFocusSpatialTree(
       nodeBoxes: EMPTY_F64,
       nodeOrderRanges: EMPTY_U32,
       levelBounds: EMPTY_U32,
+      ...(editable && { position: editable.position }),
     };
   }
 
-  const leafOrder = sortLeafOrder(orders, centers);
-
-  let levelCount = 0;
-  let totalNodes = 0;
-  let current = n;
-  while (current > 1) {
-    current = Math.ceil(current / SPATIAL_NODE_SIZE);
-    totalNodes += current;
-    levelCount++;
+  // Physical chunks already bound the number of grid rows. Group their
+  // origins once, including empty chunks. Moving entries between groups
+  // keeps search boxes tight even after many long-distance moves.
+  const groups = editable && chunkGroups(orders, centers.length / 3, editable);
+  const leafOrder = groups ? orders : sortLeafOrder(orders, centers);
+  const count0 = groups?.rows.length ?? Math.ceil(n / SPATIAL_NODE_SIZE);
+  const levels = [0, count0];
+  let totalNodes = count0;
+  for (let count = count0; count > 1;) {
+    count = Math.ceil(count / SPATIAL_NODE_SIZE);
+    totalNodes += count;
+    levels.push(totalNodes);
   }
-  const levelBounds = new Uint32Array(levelCount + 1);
+  const levelBounds = Uint32Array.from(levels);
   const nodeBoxes = new Float64Array(totalNodes * 6);
   const nodeOrderRanges = new Uint32Array(totalNodes * 2);
-
-  const count0 = Math.ceil(n / SPATIAL_NODE_SIZE);
-  levelBounds[0] = 0;
-  levelBounds[1] = count0;
-  for (let p = 0; p < count0; p++) {
-    const first = p * SPATIAL_NODE_SIZE;
-    const end = Math.min(n, first + SPATIAL_NODE_SIZE);
-    const o0 = leafOrder[first]!;
-    const c0 = o0 * 3;
-    let bMinU = centers[c0]!;
-    let bMaxU = bMinU;
-    let bMinV = centers[c0 + 1]!;
-    let bMaxV = bMinV;
-    let bMinZ = centers[c0 + 2]!;
-    let bMaxZ = bMinZ;
-    let minOrd = o0;
-    let maxOrd = o0;
-    for (let i = first + 1; i < end; i++) {
-      const ord = leafOrder[i]!;
-      const c = ord * 3;
-      const cu = centers[c]!;
-      const cv = centers[c + 1]!;
-      const cz = centers[c + 2]!;
-      bMinU = Math.min(bMinU, cu);
-      bMaxU = Math.max(bMaxU, cu);
-      bMinV = Math.min(bMinV, cv);
-      bMaxV = Math.max(bMaxV, cv);
-      bMinZ = Math.min(bMinZ, cz);
-      bMaxZ = Math.max(bMaxZ, cz);
-      minOrd = Math.min(minOrd, ord);
-      maxOrd = Math.max(maxOrd, ord);
+  for (let level = 0; level < levels.length - 1; level++) {
+    for (let node = levels[level]!; node < levels[level + 1]!; node++) {
+      refit(node, level);
     }
-    const bo = p * 6;
-    nodeBoxes[bo] = bMinU;
-    nodeBoxes[bo + 1] = bMinV;
-    nodeBoxes[bo + 2] = bMinZ;
-    nodeBoxes[bo + 3] = bMaxU;
-    nodeBoxes[bo + 4] = bMaxV;
-    nodeBoxes[bo + 5] = bMaxZ;
-    nodeOrderRanges[p * 2] = minOrd;
-    nodeOrderRanges[p * 2 + 1] = maxOrd;
   }
 
-  for (let lvl = 1; lvl < levelCount; lvl++) {
-    const childStart = levelBounds[lvl - 1]!;
-    const childEnd = levelBounds[lvl]!;
-    const parentStart = childEnd;
-    const parentCount = Math.ceil((childEnd - childStart) / SPATIAL_NODE_SIZE);
-    levelBounds[lvl + 1] = parentStart + parentCount;
-    for (let p = 0; p < parentCount; p++) {
-      const first = childStart + p * SPATIAL_NODE_SIZE;
-      const end = Math.min(childEnd, first + SPATIAL_NODE_SIZE);
-      const fb = first * 6;
-      let bMinU = nodeBoxes[fb]!;
-      let bMinV = nodeBoxes[fb + 1]!;
-      let bMinZ = nodeBoxes[fb + 2]!;
-      let bMaxU = nodeBoxes[fb + 3]!;
-      let bMaxV = nodeBoxes[fb + 4]!;
-      let bMaxZ = nodeBoxes[fb + 5]!;
-      let minOrd = nodeOrderRanges[first * 2]!;
-      let maxOrd = nodeOrderRanges[first * 2 + 1]!;
-      for (let child = first + 1; child < end; child++) {
-        const cb = child * 6;
-        bMinU = Math.min(bMinU, nodeBoxes[cb]!);
-        bMinV = Math.min(bMinV, nodeBoxes[cb + 1]!);
-        bMinZ = Math.min(bMinZ, nodeBoxes[cb + 2]!);
-        bMaxU = Math.max(bMaxU, nodeBoxes[cb + 3]!);
-        bMaxV = Math.max(bMaxV, nodeBoxes[cb + 4]!);
-        bMaxZ = Math.max(bMaxZ, nodeBoxes[cb + 5]!);
-        minOrd = Math.min(minOrd, nodeOrderRanges[child * 2]!);
-        maxOrd = Math.max(maxOrd, nodeOrderRanges[child * 2 + 1]!);
+  function refit(node: number, level: number): void {
+    const group = level === 0 && groups ? (groups.rows[node] ?? EMPTY_U32) : undefined;
+    const entries = group ?? leafOrder;
+    const offset = level === 0 ? 0 : levelBounds[level - 1]!;
+    const first = group ? 0 : offset + (node - levelBounds[level]!) * SPATIAL_NODE_SIZE;
+    const limit = level === 0 ? entries.length : levelBounds[level]!;
+    const end = group ? limit : Math.min(limit, first + SPATIAL_NODE_SIZE);
+    let minU = Infinity;
+    let minV = Infinity;
+    let minZ = Infinity;
+    let maxU = -Infinity;
+    let maxV = -Infinity;
+    let maxZ = -Infinity;
+    let minOrder = 0xffffffff;
+    let maxOrder = 0;
+    for (let i = first; i < end; i++) {
+      if (level === 0) {
+        const entry = entries[i]!;
+        const c = entry * 3;
+        const u = centers[c]!;
+        const v = centers[c + 1]!;
+        const z = centers[c + 2]!;
+        minU = Math.min(minU, u);
+        minV = Math.min(minV, v);
+        minZ = Math.min(minZ, z);
+        maxU = Math.max(maxU, u);
+        maxV = Math.max(maxV, v);
+        maxZ = Math.max(maxZ, z);
+        minOrder = Math.min(minOrder, entry);
+        maxOrder = Math.max(maxOrder, entry);
+      } else {
+        const b = i * 6;
+        minU = Math.min(minU, nodeBoxes[b]!);
+        minV = Math.min(minV, nodeBoxes[b + 1]!);
+        minZ = Math.min(minZ, nodeBoxes[b + 2]!);
+        maxU = Math.max(maxU, nodeBoxes[b + 3]!);
+        maxV = Math.max(maxV, nodeBoxes[b + 4]!);
+        maxZ = Math.max(maxZ, nodeBoxes[b + 5]!);
+        minOrder = Math.min(minOrder, nodeOrderRanges[i * 2]!);
+        maxOrder = Math.max(maxOrder, nodeOrderRanges[i * 2 + 1]!);
       }
-      const parent = parentStart + p;
-      const pb = parent * 6;
-      nodeBoxes[pb] = bMinU;
-      nodeBoxes[pb + 1] = bMinV;
-      nodeBoxes[pb + 2] = bMinZ;
-      nodeBoxes[pb + 3] = bMaxU;
-      nodeBoxes[pb + 4] = bMaxV;
-      nodeBoxes[pb + 5] = bMaxZ;
-      nodeOrderRanges[parent * 2] = minOrd;
-      nodeOrderRanges[parent * 2 + 1] = maxOrd;
     }
+    const b = node * 6;
+    nodeBoxes[b] = minU;
+    nodeBoxes[b + 1] = minV;
+    nodeBoxes[b + 2] = minZ;
+    nodeBoxes[b + 3] = maxU;
+    nodeBoxes[b + 4] = maxV;
+    nodeBoxes[b + 5] = maxZ;
+    nodeOrderRanges[node * 2] = minOrder;
+    nodeOrderRanges[node * 2 + 1] = maxOrder;
   }
 
-  return { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds };
+  const tree = { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds };
+  if (!groups || !editable) {
+    return tree;
+  }
+  return {
+    ...tree,
+    groups: groups.rows,
+    position: editable.position,
+    move(entry) {
+      let from = groups.leaves[entry]!;
+      let to = groups.byChunk[editable.chunk(entry)]!;
+      if (from !== to) {
+        const previous = groups.rows[from]!;
+        previous[previous.indexOf(entry)] = previous[previous.length - 1]!;
+        previous.pop();
+        if (!previous.length) {
+          groups.rows[from] = undefined;
+        }
+        (groups.rows[to] ??= []).push(entry);
+        groups.leaves[entry] = to;
+      }
+      for (let level = 0; level < levelBounds.length - 1; level++) {
+        refit(from, level);
+        if (to !== from) {
+          refit(to, level);
+        }
+        const start = levelBounds[level]!;
+        const next = levelBounds[level + 1]!;
+        from = next + Math.floor((from - start) / SPATIAL_NODE_SIZE);
+        to = next + Math.floor((to - start) / SPATIAL_NODE_SIZE);
+      }
+    },
+  };
+}
+
+function chunkGroups(orders: Uint32Array, count: number, editable: EditableGroups) {
+  const { origins } = editable;
+  const keys = new Uint32Array(origins.length);
+  const points = new Float64Array(origins.length * 3);
+  for (let i = 0; i < origins.length; i++) {
+    keys[i] = i;
+    points[i * 3] = origins[i]![0]!;
+    points[i * 3 + 1] = origins[i]![1]!;
+  }
+  const sorted = sortLeafOrder(keys, points);
+  const byChunk = new Uint32Array(origins.length);
+  for (let i = 0; i < sorted.length; i++) {
+    byChunk[sorted[i]!] = i;
+  }
+  const rows = new Array<number[] | undefined>(origins.length);
+  const leaves = new Uint32Array(count);
+  for (const entry of orders) {
+    const leaf = byChunk[editable.chunk(entry)]!;
+    (rows[leaf] ??= []).push(entry);
+    leaves[entry] = leaf;
+  }
+  return { byChunk, rows, leaves };
+}
+
+function earlier(tree: FocusSpatialTree, entry: number, best: number): boolean {
+  return tree.position ? tree.position(entry) < tree.position(best) : entry < best;
 }
 
 function intersectsOrder(
@@ -461,6 +509,7 @@ export function queryDirection(
       );
     }
     for (;;) {
+      let entries: ArrayLike<number> = leafOrder;
       let first = 0;
       let limit = n;
       if (!flat) {
@@ -478,8 +527,13 @@ export function queryDirection(
           sharedHeap.pop();
           const localIdx = node - levelBounds[lvl]!;
           if (lvl === 0) {
-            first = localIdx * SPATIAL_NODE_SIZE;
-            limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            if (tree.groups) {
+              entries = tree.groups[localIdx]!;
+              limit = entries.length;
+            } else {
+              first = localIdx * SPATIAL_NODE_SIZE;
+              limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            }
             break;
           }
           const childBase = levelBounds[lvl - 1]!;
@@ -510,7 +564,7 @@ export function queryDirection(
         }
       }
       for (let cursor = first; cursor < limit; cursor++) {
-        const i = leafOrder[cursor]!;
+        const i = entries[cursor]!;
         if (i < start || i >= end) {
           continue;
         }
@@ -537,7 +591,7 @@ export function queryDirection(
               (score === bestScore &&
                 (across < bestAcross ||
                   (across === bestAcross &&
-                    (along < bestAlong || (along === bestAlong && i < best))))))
+                    (along < bestAlong || (along === bestAlong && earlier(tree, i, best)))))))
         ) {
           best = i;
           bestCone = inCone;
@@ -583,6 +637,7 @@ export function queryNearest(
       enqueueNearestNode(tree, levelBounds[top]!, top, u, v, z, iso, start, end, best, bestRadius);
     }
     for (;;) {
+      let entries: ArrayLike<number> = leafOrder;
       let first = 0;
       let limit = n;
       if (!flat) {
@@ -596,8 +651,13 @@ export function queryNearest(
           sharedHeap.pop();
           const localIdx = node - levelBounds[lvl]!;
           if (lvl === 0) {
-            first = localIdx * SPATIAL_NODE_SIZE;
-            limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            if (tree.groups) {
+              entries = tree.groups[localIdx]!;
+              limit = entries.length;
+            } else {
+              first = localIdx * SPATIAL_NODE_SIZE;
+              limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            }
             break;
           }
           const childBase = levelBounds[lvl - 1]!;
@@ -612,7 +672,7 @@ export function queryNearest(
         }
       }
       for (let cursor = first; cursor < limit; cursor++) {
-        const i = leafOrder[cursor]!;
+        const i = entries[cursor]!;
         if (i < start || i >= end) {
           continue;
         }
@@ -624,7 +684,7 @@ export function queryNearest(
         if (!useHypot) {
           const d2 = sx * sx + sy * sy;
           if (Number.isFinite(d2) && (d2 >= MIN_NORMAL_D2 || (sx === 0 && sy === 0))) {
-            if (best < 0 || d2 < bestDistance || (d2 === bestDistance && i < best)) {
+            if (best < 0 || d2 < bestDistance || (d2 === bestDistance && earlier(tree, i, best))) {
               best = i;
               bestDistance = d2;
               bestRadius = upper(Math.sqrt(d2));
@@ -643,7 +703,11 @@ export function queryNearest(
           }
         }
         const distance = Math.hypot(sx, sy);
-        if (best < 0 || distance < bestDistance || (distance === bestDistance && i < best)) {
+        if (
+          best < 0 ||
+          distance < bestDistance ||
+          (distance === bestDistance && earlier(tree, i, best))
+        ) {
           best = i;
           bestDistance = distance;
           bestRadius = upper(distance);

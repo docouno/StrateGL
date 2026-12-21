@@ -1,0 +1,545 @@
+import { expect, test } from 'vitest';
+import {
+  createInteractionController,
+  createInteractionControllerWithLifetime,
+  type HighlightTarget,
+} from '../src/interaction/controller.js';
+import {
+  buildSpatialIndex,
+  layoutGraph,
+  openSnapshot,
+  packScene,
+  type SceneSnapshot,
+} from '../src/layout.js';
+import { createPlacement } from '../src/layout/placement.js';
+import { createPlacementGeometry } from '../src/layout/placement-geometry.js';
+import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
+import type { RenderBackend, RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { createHighlights } from '../src/runtime/highlights.js';
+import type { CameraView } from '../src/viewport/camera.js';
+import { queryFrustumChunks } from '../src/viewport/frustum.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+
+const world = compileWorldPack(Prisms);
+
+function grid(count: number) {
+  return layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: count }, (_, rank) => ({
+        id: 'n' + rank,
+        containerId: 'root',
+        ...(rank === 0
+          ? { ports: [{ id: 'port', side: 'uMin' as const, u: 0, v: 0.5, z: 0.5 }] }
+          : {}),
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 300, origin: { u: 2 ** 40, v: -(2 ** 40) } },
+  );
+}
+
+function record(snapshot: SceneSnapshot, lod = false, editable = true) {
+  const chunks = new Map<string, RenderChunk>();
+  const overlays = new Map<string, RenderOverlay>();
+  const writes: string[] = [];
+  const calls = { created: 0, released: 0, uploads: 0 };
+  const backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'> = {
+    setChunk(id, chunk) {
+      if (chunk) {
+        chunks.set(id, chunk);
+        calls.created++;
+      } else {
+        expect(chunks.delete(id)).toBe(true);
+        overlays.delete(id);
+        calls.released++;
+      }
+    },
+    setOverlay(id, overlay) {
+      expect(chunks.has(id)).toBe(true);
+      overlays.set(id, overlay!);
+      writes.push(id);
+      calls.uploads++;
+    },
+  };
+  const highlights = createHighlights(backend, snapshot, world, 'page/', { lod, editable });
+  return { highlights, calls, chunks, overlays, backend, writes };
+}
+
+test.each([100, 10_000, 100_000])(
+  'limits direct field hover to visible perimeter pieces with %i objects',
+  { timeout: 30_000 },
+  (count) => {
+    const source = packScene(grid(count));
+    const { u, v } = source.origin;
+    const index = buildSpatialIndex(source);
+    const controller = createInteractionController({ snapshot: source, defaultHover: 'root' });
+    const [field] = controller.getHighlights();
+    const reads = { chunks: 0, ground: 0 };
+    const snapshot = {
+      ...source,
+      chunks: new Proxy(
+        source.chunks.map((chunk) => ({
+          ...chunk,
+          get ground() {
+            reads.ground++;
+            return chunk.ground;
+          },
+        })),
+        {
+          get(rows, key): unknown {
+            if (typeof key === 'string' && key !== 'length') {
+              reads.chunks++;
+            }
+            return Reflect.get(rows, key);
+          },
+        },
+      ),
+    };
+    const { highlights, chunks, overlays, calls } = record(snapshot);
+
+    function show(centerU: number, centerV: number, highlighted = true) {
+      const camera: CameraView = {
+        centerU: u + centerU,
+        centerV: v + centerV,
+        widthCss: 128,
+        heightCss: 128,
+        mode: 'plan',
+        zoom: 64,
+      };
+      const visible = queryFrustumChunks(index, camera, { marginCss: 12 });
+      highlights.prepareDirect(visible, camera, 12);
+      const pages: string[] = [];
+      for (const chunk of visible) {
+        highlights.append(chunk, 'plan', 'full', pages, pages.length);
+      }
+      expect(chunks.size).toBe(pages.length);
+      expect(reads.chunks).toBe(highlighted ? visible.length : 0);
+      expect(reads.ground).toBe(highlighted ? visible.length : 0);
+      reads.chunks = reads.ground = 0;
+      return pages.map((page) => overlays.get(page)!.polylines[0]!);
+    }
+
+    expect(reads).toEqual({ chunks: 0, ground: 0 });
+    for (let visit = 0; visit < 2; visit++) {
+      highlights.apply([field!]);
+      expect(reads).toEqual({ chunks: 0, ground: 0 });
+      const before = calls.uploads;
+      expect(show(8, 8)).toEqual([]);
+      expect(show(0, 8)).toHaveLength(1);
+      // The AA margin keeps this stroke alive just outside the viewport.
+      expect(show(1.1, 8)).toHaveLength(1);
+      expect(calls.uploads - before).toBe(1);
+      expect(show(2, 8)).toEqual([]);
+      expect(show(0, 8)).toHaveLength(1);
+      const adjacent = show(0, 16);
+      expect(adjacent).toHaveLength(2);
+      expect(adjacent[0]!.segments).toHaveLength(SEGMENT_STRIDE);
+      expect(adjacent[0]!.segments[13]).toBe(adjacent[1]!.segments[14]);
+      expect(adjacent[0]!.width).toBe(1.5);
+      expect(calls.uploads - before).toBe(3);
+      expect(show(0, 24)).toHaveLength(1);
+      expect(calls.uploads - before).toBe(3);
+      highlights.apply(['root']);
+      expect(reads).toEqual({ chunks: 0, ground: 0 });
+      expect(show(0, 8, false)).toEqual([]);
+      expect(chunks.size).toBe(0);
+      expect(calls.created).toBe(calls.released);
+    }
+
+    highlights.apply([{ ...field!, roles: ['selected', 'hovered', 'focused'] }]);
+    const { spanU, spanV } = source.fragments[0]!;
+    const [near] = show(0, 0);
+    expect(near!.segments).toHaveLength(2 * SEGMENT_STRIDE);
+    expect(near!.segments[12]).toBe(0);
+    expect(near!.segments[SEGMENT_STRIDE + 12]).toBe(2 * spanU + spanV);
+    const [far] = show(spanU, spanV);
+    expect(far!.segments).toHaveLength(2 * SEGMENT_STRIDE);
+    expect(far!.segments[12]).toBe(spanU);
+    expect(far!.segments[SEGMENT_STRIDE + 12]).toBe(spanU + spanV);
+    for (let centerV = 8; centerV < spanV; centerV += 16) {
+      const [stroke] = show(0, centerV);
+      expect(stroke!.dash).toBeDefined();
+      // The final viewport can include the bottom edge before the left edge.
+      const { segments } = stroke!;
+      expect(segments[segments.length - SEGMENT_STRIDE + 12]).toBe(2 * spanU + spanV);
+      expect(chunks.size).toBe(1);
+    }
+    highlights.dispose();
+    expect(chunks.size).toBe(0);
+
+    // Negative control. Eagerly enumerating a field would fail the read bound
+    // even if a later append happened to draw only one page.
+    const eager = record(snapshot, false, false);
+    reads.chunks = 0;
+    eager.highlights.apply([field!]);
+    expect(reads.chunks).toBeGreaterThanOrEqual(source.chunks.length);
+    eager.highlights.dispose();
+  },
+);
+
+test('materializes visible selected rows on pan with current role, debug and attributes', () => {
+  const snapshot = packScene(grid(100));
+  const spatial = buildSpatialIndex(snapshot);
+  const occupied = snapshot.chunks.filter((chunk) => chunk.nodes.entityIndex.length > 0);
+  const first = occupied[0]!;
+  const other = occupied[1]!;
+  const selected = [first, other].map((chunk) => snapshot.nodes[chunk.nodes.entityIndex[0]!]!.id);
+  const controller = createInteractionController({ snapshot, defaultSelection: selected });
+  const { highlights, calls, chunks, overlays } = record(snapshot);
+  function show(chunk: typeof first) {
+    const camera: CameraView = {
+      centerU: chunk.origin[0]! + 8,
+      centerV: chunk.origin[1]! + 8,
+      widthCss: 128,
+      heightCss: 128,
+      mode: 'isometric',
+      zoom: 64,
+    };
+    const visible = queryFrustumChunks(spatial, camera);
+    expect(visible).toEqual([snapshot.chunks.indexOf(chunk)]);
+    highlights.prepareDirect(visible, camera, 0);
+    const pages: string[] = [];
+    highlights.append(visible[0]!, camera.mode, 'full', pages, 0);
+    return pages.map((id) => overlays.get(id)!.polylines[0]!);
+  }
+  highlights.sync(controller.getHighlights());
+  expect(calls.created).toBe(0);
+  const [before] = show(first);
+  expect(show(first)).toEqual([before]);
+  expect(calls.uploads).toBe(3);
+  expect(show(other)).toHaveLength(1);
+  expect(calls).toEqual({ created: 6, released: 3, uploads: 6 });
+  highlights.setDebug({ footprint: true });
+  controller.setFocus(selected[0]!);
+  highlights.sync(controller.getHighlights());
+  openSnapshot(snapshot).patchAttribute(selected[0]!, 'metric', 1);
+  highlights.patch(selected[0]!);
+  expect(calls.uploads).toBe(8);
+  const [debug, focus] = show(first);
+  expect(chunks.size).toBe(5);
+  expect(debug!.dash).toBeUndefined();
+  expect(focus!.dash).toBeDefined();
+  // The taller patched prism projects farther along the negative u axis.
+  const minU = (segments: Float64Array) =>
+    Math.min(...segments.filter((_, i) => i % SEGMENT_STRIDE === 0));
+  expect(minU(focus!.segments)).toBeLessThan(minU(before!.segments));
+  expect(calls).toEqual({ created: 13, released: 8, uploads: 13 });
+  highlights.apply(selected);
+  expect(chunks.size).toBe(0);
+  expect(show(first)).toEqual([]);
+  expect(calls.created).toBe(calls.released);
+  highlights.dispose();
+});
+
+test('bounds adaptive object and debug pages by the current view across a large selection', () => {
+  const snapshot = packScene(grid(100));
+  const controller = createInteractionController({
+    snapshot,
+    defaultSelection: snapshot.nodes.map(({ id }) => id),
+  });
+  const { highlights, calls, chunks } = record(snapshot, true);
+  highlights.setDebug({ footprint: true });
+  highlights.sync(controller.getHighlights());
+  function show(rank?: number) {
+    const view = {
+      targets: {
+        slots: rank === undefined ? [] : [rank + 1],
+        unsupported: false,
+        visible: () => true,
+        parent: () => -1,
+      },
+      detailAt: () => 'full' as const,
+    };
+    const ids: string[] = [];
+    for (const layer of ['mandatory', 'hover', 'debug'] as const) {
+      highlights.appendLod(view, 'isometric', () => [], layer, ids, ids.length);
+    }
+    return ids;
+  }
+  for (const rank of snapshot.nodes.keys()) {
+    const ids = show(rank);
+    expect(ids).toHaveLength(2);
+    expect(show(rank)).toEqual(ids);
+    expect(chunks.size).toBe(3);
+    expect(calls.uploads).toBe((rank + 1) * 3);
+  }
+  expect(show()).toEqual([]);
+  expect(calls.created).toBe(calls.released);
+  highlights.dispose();
+});
+
+test('retires unvisited adaptive contour pages, including refused hover', () => {
+  const snapshot = packScene(grid(100));
+  const controller = createInteractionController({ snapshot, defaultHover: 'root' });
+  const { highlights, calls, chunks } = record(snapshot, true);
+  const pieces = snapshot.chunks.map(({ origin }) => ({
+    originU: origin[0]!,
+    originV: origin[1]!,
+    perimeter: new Float64Array(SEGMENT_STRIDE),
+  }));
+  const view = {
+    targets: { slots: [0], unsupported: false, visible: () => true, parent: () => -1 },
+    detailAt: () => undefined,
+  };
+  function show(from: number, budget = 2) {
+    const visible = () => pieces.slice(from, from + 2);
+    const ids: string[] = [];
+    highlights.appendLod(view, 'plan', visible, 'mandatory', ids, 0);
+    highlights.appendLod(view, 'plan', visible, 'hover', ids, ids.length, budget);
+    expect([...chunks.keys()]).toEqual(ids);
+    return ids;
+  }
+  highlights.sync(controller.getHighlights());
+  const first = show(0);
+  expect(first).toHaveLength(2);
+  expect(show(1)[0]).toBe(first[1]);
+  expect(calls.uploads).toBe(3);
+  expect(show(2, 1)).toEqual([]);
+  controller.select('root');
+  highlights.sync(controller.getHighlights());
+  expect(show(2, 0)).toHaveLength(2);
+  expect(show(pieces.length)).toEqual([]);
+  expect(calls.created).toBe(calls.released);
+  highlights.dispose();
+});
+
+test('stops materializing selected rows on reentrant disposal', () => {
+  const snapshot = packScene(grid(100));
+  const first = snapshot.chunks[0]!;
+  const selected = [...first.nodes.entityIndex].map((rank) => snapshot.nodes[rank]!.id);
+  const controller = createInteractionController({ snapshot, defaultSelection: selected });
+  const { calls, highlights } = record(snapshot);
+  highlights.sync(controller.getHighlights());
+  const node = snapshot.nodes[first.nodes.entityIndex[0]!]!;
+  const attributes = node.attributes;
+  Object.defineProperty(node, 'attributes', {
+    get() {
+      highlights.dispose();
+      return attributes;
+    },
+  });
+  highlights.prepareDirect(
+    [0],
+    {
+      mode: 'plan',
+      centerU: snapshot.origin.u + 8,
+      centerV: snapshot.origin.v + 8,
+      widthCss: 128,
+      heightCss: 128,
+      zoom: 64,
+    },
+    0,
+  );
+  expect(calls.created).toBe(0);
+});
+
+test('rejects detached visible ground even after caching the perimeter', () => {
+  const snapshot = packScene(grid(100));
+  const controller = createInteractionController({ snapshot, defaultHover: 'root' });
+  const { calls, highlights } = record(snapshot);
+  const camera: CameraView = {
+    centerU: snapshot.origin.u,
+    centerV: snapshot.origin.v + 8,
+    widthCss: 128,
+    heightCss: 128,
+    mode: 'plan',
+    zoom: 64,
+  };
+  highlights.sync(controller.getHighlights());
+  highlights.prepareDirect([0], camera, 0);
+  expect(calls.created).toBe(1);
+  const buffer = snapshot.chunks[0]!.ground.fragmentIndex.buffer;
+  structuredClone(buffer, { transfer: [buffer] });
+  expect(() => highlights.prepareDirect([0], camera, 0)).toThrow('Invalid or detached');
+  highlights.dispose();
+  expect(calls.released).toBe(1);
+});
+
+test('retires every affected contour after a failed upload or reentrant disposal', () => {
+  const snapshot = packScene(grid(100));
+  const controller = createInteractionController({ snapshot, defaultSelection: ['root'] });
+  const { backend, calls, chunks, highlights } = record(snapshot);
+  const camera: CameraView = {
+    centerU: snapshot.origin.u,
+    centerV: snapshot.origin.v + 16,
+    widthCss: 128,
+    heightCss: 128,
+    mode: 'isometric',
+    zoom: 64,
+  };
+  const visible = queryFrustumChunks(buildSpatialIndex(snapshot), camera);
+  const upload = backend.setOverlay.bind(backend);
+  backend.setOverlay = (id, overlay) => {
+    if (calls.uploads === 1) {
+      throw new Error('Second upload failed');
+    }
+    upload(id, overlay);
+  };
+  highlights.sync(controller.getHighlights());
+  expect(() => highlights.prepareDirect(visible, camera, 0)).toThrow('Second upload failed');
+  expect(chunks.size).toBe(0);
+  backend.setOverlay = (id, overlay) => {
+    upload(id, overlay);
+    highlights.dispose();
+  };
+  highlights.sync(controller.getHighlights());
+  highlights.prepareDirect(visible, camera, 0);
+  expect(calls.uploads).toBe(2);
+  expect(calls.created).toBe(calls.released);
+  expect(chunks.size).toBe(0);
+});
+
+function draw(snapshot: SceneSnapshot, targets: readonly HighlightTarget[], lod: boolean) {
+  const { highlights, chunks, overlays, writes } = record(snapshot, lod);
+  highlights.setDebug({ footprint: true, ports: true });
+  highlights.sync(targets);
+  function strokes() {
+    const result: string[] = [];
+    for (const [mode, detail] of [
+      ['plan', 'full'],
+      ['isometric', 'full'],
+      ['isometric', 'coarse'],
+    ] as const) {
+      const ids: string[] = [];
+      if (lod) {
+        const view = {
+          detailAt: () => detail,
+          targets: {
+            visible: () => true,
+            slots: snapshot.nodes.map((_, i) => i + 1),
+            unsupported: false,
+            parent: () => -1,
+          },
+        };
+        for (const layer of ['mandatory', 'hover', 'debug'] as const) {
+          highlights.appendLod(view, mode, () => [], layer, ids, ids.length);
+        }
+      } else {
+        highlights.prepareDirect(
+          [...snapshot.chunks.keys()],
+          {
+            mode,
+            centerU: snapshot.origin.u + 20,
+            centerV: snapshot.origin.v + 20,
+            widthCss: 100,
+            heightCss: 100,
+            zoom: 1,
+          },
+          0,
+        );
+        for (const index of snapshot.chunks.keys()) {
+          highlights.append(index, mode, detail, ids, ids.length);
+        }
+      }
+      for (const id of ids) {
+        const { originU, originV } = chunks.get(id)!;
+        for (const { segments, ...style } of overlays.get(id)!.polylines) {
+          for (let i = 0; i < segments.length; i += SEGMENT_STRIDE) {
+            result.push(
+              JSON.stringify([
+                mode,
+                detail,
+                originU,
+                originV,
+                style,
+                ...segments.subarray(i, i + SEGMENT_STRIDE),
+              ]),
+            );
+          }
+        }
+      }
+    }
+    return result.sort();
+  }
+  return { highlights, strokes, chunks, writes };
+}
+
+test.each([
+  { lod: false, focused: false },
+  { lod: false, focused: true },
+  { lod: true, focused: true },
+])(
+  'matches fresh selection, focus and debug contours after row shifts and undo (lod=$lod, focused=$focused)',
+  ({ lod, focused }) => {
+    const layout = grid(100);
+    const validated = validateSceneSnapshot(packScene(layout), {
+      collectTargets: true,
+      buildRouting: true,
+      captureAttributes: true,
+    });
+    const placement = createPlacement(validated, 'grid');
+    const geometry = createPlacementGeometry(validated, placement);
+    const { snapshot, targets } = geometry;
+    const interaction = {
+      defaultSelection: ['n0', 'n1', 'n2', 'n8', 'n9', 'n12', 'n16', 'n19', 'n40', 'n90'],
+      defaultHover: 'n7',
+    };
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      { snapshot, interaction, validatedTargets: targets },
+      () => true,
+    );
+    if (focused) {
+      controller.setFocus('n0');
+    }
+    const current = draw(snapshot, controller.getHighlights(), lod);
+    const baseline = current.strokes();
+    expect(baseline.length).toBeGreaterThan(0);
+
+    function accept(step: ReturnType<typeof placement.move>) {
+      if (typeof step === 'string') {
+        throw new Error(step);
+      }
+      const { u, v } = step.point;
+      const edit = geometry.prepare(0, u, v);
+      const publish = presentation.prepareMove(edit);
+      edit.commit();
+      step.commit();
+      current.highlights.apply(publish());
+      return step.transaction;
+    }
+
+    // Same row, a new row among other selected neighbors, then an empty chunk.
+    for (const [localU, localV] of [
+      [1, 11],
+      [17, 11],
+      [39, 39],
+    ] as const) {
+      current.writes.length = 0;
+      const transaction = accept(
+        placement.move('n0', { explicitContainerId: 'root', localU, localV }),
+      );
+      const { scene } = layout;
+      const rebuilt = packScene({
+        ...layout,
+        scene: {
+          ...scene,
+          placements: scene.placements.map((row) =>
+            row.entityId === 'n0'
+              ? { ...row, u: scene.origin.u + localU, v: scene.origin.v + localV }
+              : row,
+          ),
+        },
+      });
+      const reference = createInteractionController({ snapshot: rebuilt, ...interaction });
+      if (focused) {
+        reference.setFocus('n0');
+      }
+      const oracle = draw(rebuilt, reference.getHighlights(), lod);
+      const moved = current.strokes();
+      expect(moved).not.toEqual(baseline);
+      expect(moved).toEqual(oracle.strokes());
+      expect(new Set(current.writes).size).toBe(current.writes.length);
+      oracle.highlights.dispose();
+      current.writes.length = 0;
+      accept(placement.undo(transaction));
+      expect(current.strokes()).toEqual(baseline);
+      expect(new Set(current.writes).size).toBe(current.writes.length);
+    }
+    current.highlights.dispose();
+    expect(current.chunks.size).toBe(0);
+  },
+);

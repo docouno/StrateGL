@@ -19,15 +19,18 @@ import {
   isResident,
   logicalParentId,
   patchHighlights,
+  PlacementHighlights,
   registerControllerIndex,
   requireTarget,
   resolveVisibleFocus,
   restagePyramidHighlights,
   sameArray,
   sameHighlights,
+  sourceAddress,
   targetFor,
   type HighlightPatch,
   type HighlightState,
+  type InteractionMove,
   type SelectionDelta,
   type TargetIndex,
   type TargetView,
@@ -473,6 +476,12 @@ export interface InteractionPresentation {
   setScene(targets: TargetIndex, onCommit?: () => void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
+  /** Stage address changes before publishing the replacement object rows. */
+  prepareMove(edit: InteractionMove): () => readonly HighlightTarget[];
+  /** Recover just the roles touched in an abandoned frame of an editable scene. */
+  restoreHighlights(
+    changes: readonly (HighlightTarget | string)[],
+  ): readonly (HighlightTarget | string)[] | null;
   discard(): void;
   prepare(
     view: TargetView | undefined,
@@ -650,8 +659,9 @@ export function createInteractionControllerWithLifetime(
   if (!hoverControlled && hoveredId !== null) {
     check(index.slots.has(hoveredId), 'Unknown interaction target');
   }
-  let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId);
+  let hoveredTarget = onHoverChange === undefined ? null : hostTarget(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;
+  let movedRank: number | undefined;
   let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
 
@@ -695,13 +705,21 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function hostTarget(
+    next: TargetIndex,
+    id: string | null,
+    view = next.view,
+  ): InteractionTarget | null {
+    return sourceAddress(next, targetFor(next, id, view));
+  }
+
   function hoverTargetFor(
     next: TargetIndex,
     id: string | null,
     view = next.view,
   ): InteractionTarget | null {
     return onHoverChange && (next !== index || id !== hoveredId || (pyramid && view !== index.view))
-      ? targetFor(next, id, view)
+      ? hostTarget(next, id, view)
       : hoveredTarget;
   }
 
@@ -711,7 +729,7 @@ export function createInteractionControllerWithLifetime(
     view = next.view,
   ): InteractionTarget | null {
     return onFocusChange && (next !== index || id !== focusedId || (pyramid && view !== index.view))
-      ? targetFor(next, id, view)
+      ? hostTarget(next, id, view)
       : focusedTarget;
   }
 
@@ -943,6 +961,16 @@ export function createInteractionControllerWithLifetime(
 
     revision++;
     index = nextIndex;
+    if (sceneChanged) {
+      movedRank = undefined;
+      // Even identical descriptors can refer to a different set of borrowed buffers.
+      if (
+        nextHighlightState instanceof PlacementHighlights ||
+        highlightState instanceof PlacementHighlights
+      ) {
+        highlightState = nextHighlightState!;
+      }
+    }
     if (selectionChanged) {
       selection = nextSelection;
     }
@@ -980,7 +1008,15 @@ export function createInteractionControllerWithLifetime(
       }
     }
     if (!frame && overlayListeners.size && (highlightsChanged || sceneChanged)) {
-      highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
+      const changes = highlightPatch?.changes ?? null;
+      if (highlightChanges === undefined) {
+        highlightChanges = changes;
+      } else {
+        highlightChanges =
+          highlightChanges && changes && highlightState instanceof PlacementHighlights
+            ? highlightState.restore(highlightChanges.concat(changes))
+            : null;
+      }
     }
     dirtySubscribe = true;
     if (membershipChanged) {
@@ -1023,7 +1059,7 @@ export function createInteractionControllerWithLifetime(
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
     const notify = next !== previous && onSelectionChange;
-    const target = notify ? targetFor(index, id) : null;
+    const target = notify ? hostTarget(index, id) : null;
     if (!isCurrent(owner, before, false)) {
       return false;
     }
@@ -1043,7 +1079,15 @@ export function createInteractionControllerWithLifetime(
     if (notify) {
       enqueue(
         notify,
-        { ...(installation ? { installation } : {}), previous, next, target, hit, mode, source },
+        {
+          ...(installation ? { installation } : {}),
+          previous,
+          next,
+          target,
+          hit: sourceAddress(index, hit),
+          mode,
+          source,
+        },
         hit !== null,
         recoverSelection,
       );
@@ -1056,7 +1100,9 @@ export function createInteractionControllerWithLifetime(
 
   function recoverSelection(event: SelectionChangeEvent): void {
     if (!selectionControlled && selection === event.next) {
-      onSelectionChange?.({ ...event, hit: null, source: 'scene' });
+      const target =
+        movedRank !== undefined && event.target ? hostTarget(index, event.target.id) : event.target;
+      onSelectionChange?.({ ...event, target, hit: null, source: 'scene' });
     }
   }
 
@@ -1066,10 +1112,16 @@ export function createInteractionControllerWithLifetime(
         pendingHoverProposal = undefined;
         recordHover?.(undefined);
       }
-    } else if (hoveredTarget === event.next) {
-      // The logical change was already committed. Its hit belonged to the
-      // presentation invalidated by an earlier observer.
-      onHoverChange?.({ ...event, hit: null, source: 'scene' });
+    } else if (
+      hoveredTarget === event.next ||
+      // Placement updates the bounds while retaining this exact address object.
+      // Leaving and returning to the same ID creates a different address.
+      (movedRank !== undefined &&
+        hoveredTarget?.kind === 'node' &&
+        event.next?.kind === 'node' &&
+        hoveredTarget.address === event.next.address)
+    ) {
+      onHoverChange?.({ ...event, next: hoveredTarget, hit: null, source: 'scene' });
     }
   }
 
@@ -1119,7 +1171,7 @@ export function createInteractionControllerWithLifetime(
       if (native && hit && !isHitCurrent()) {
         applied = false;
       } else {
-        next = targetFor(index, nextId);
+        next = hostTarget(index, nextId);
         if (!isCurrent(owner, before)) {
           applied = false;
         }
@@ -1150,7 +1202,7 @@ export function createInteractionControllerWithLifetime(
         previousId,
         previous,
         next,
-        hit,
+        hit: sourceAddress(index, hit),
         source,
       });
     }
@@ -1357,6 +1409,40 @@ export function createInteractionControllerWithLifetime(
       };
       return highlights.targets;
     },
+    prepareMove(edit) {
+      check(
+        index.storage === 'snapshot' && highlightState instanceof PlacementHighlights,
+        'Expected editable interaction',
+      );
+      const moving = index.snapshot.nodes[edit.rank]!.id;
+      const update = highlightState.prepareMove(edit);
+      check(
+        !update.changes.length || highlightRevision < Number.MAX_SAFE_INTEGER,
+        'Interaction highlight revision exhausted',
+      );
+      const nextHover =
+        hoveredTarget?.id === moving
+          ? Object.freeze({ ...hoveredTarget, bounds: update.bounds })
+          : hoveredTarget;
+      const nextFocus =
+        focusedTarget?.id === moving
+          ? Object.freeze({ ...focusedTarget, bounds: update.bounds })
+          : focusedTarget;
+      return () => {
+        update.commit();
+        hoveredTarget = nextHover;
+        focusedTarget = nextFocus;
+        movedRank = edit.rank;
+        revision++;
+        if (update.changes.length) {
+          highlightRevision++;
+        }
+        return update.changes;
+      };
+    },
+    restoreHighlights(changes) {
+      return highlightState instanceof PlacementHighlights ? highlightState.restore(changes) : null;
+    },
     discard() {
       prepared = undefined;
       preparedOwner = -1;
@@ -1388,6 +1474,7 @@ export function createInteractionControllerWithLifetime(
       const before = readRevision();
       if (
         !staged &&
+        movedRank === undefined &&
         view === index.view &&
         hit === undefined &&
         (!pyramidFocus || (!pyramidFocus.focusedReveal && pyramidFocus.focusId === focusedId))
@@ -1452,9 +1539,9 @@ export function createInteractionControllerWithLifetime(
       const focusTarget = focusTargetFor(next, focus, view);
       const notifyHover = onHoverChange && currentHover !== proposal;
       const previousHover =
-        notifyHover && initial && staged ? targetFor(next, currentHover) : hoveredTarget;
+        notifyHover && initial && staged ? hostTarget(next, currentHover) : hoveredTarget;
       const proposalTarget =
-        notifyHover && hoverControlled ? targetFor(next, proposal, view) : hoverTarget;
+        notifyHover && hoverControlled ? hostTarget(next, proposal, view) : hoverTarget;
       if (!isCurrent(owner, before)) {
         return false;
       }
@@ -1514,6 +1601,12 @@ export function createInteractionControllerWithLifetime(
       }
       staged = undefined;
       initial = undefined;
+      if (movedRank !== undefined && next.storage === 'snapshot') {
+        next.movedRank = movedRank;
+        next.placementRevision = next.placementRevision! + 1;
+        movedRank = undefined;
+        dirtySubscribe = true;
+      }
       if (frame.focusedReveal) {
         rememberFocus(focusedId);
         pendingReveal = false;
@@ -1537,7 +1630,7 @@ export function createInteractionControllerWithLifetime(
           previousId: previousHoverId,
           previous: frame.previousHover,
           next: frame.proposalTarget,
-          hit: frame.hit ?? null,
+          hit: sourceAddress(next, frame.hit ?? null),
           source: frame.hit === undefined ? 'scene' : 'pointer',
         });
       }
@@ -1559,7 +1652,7 @@ export function createInteractionControllerWithLifetime(
   function commands(native: boolean): InputCommands {
     return {
       getTarget(id) {
-        return targetFor(index, id);
+        return native ? targetFor(index, id) : hostTarget(index, id);
       },
       applyHoverHit(hit, source = 'pointer') {
         validateSource(source);
@@ -1816,7 +1909,7 @@ export function createInteractionControllerWithLifetime(
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
-    hasPresentation,
+    hasPresentation: () => hasPresentation() && movedRank === undefined,
     awaitingFocus: () => restoreId !== null || pendingReveal,
   });
   return {

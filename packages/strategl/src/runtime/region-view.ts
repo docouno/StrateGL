@@ -87,7 +87,7 @@ function targetBuffer(index: TargetIndex) {
  * every keyboard address and parent, even when the hit silhouettes change. */
 export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
-  let partRanges: Uint32Array | undefined;
+  let partRanges = overview.sections ? buildPartRanges(overview.index) : undefined;
   const { containerCount, snapshot } = index;
   const pyramid = index.storage === 'pyramid' ? index.snapshot : undefined;
   const peak = index.peak;
@@ -98,11 +98,15 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
     const owners = new Int32Array(peak ? 1 : index.entityRows.length);
     const ranks: number[] = [];
     const detailChunks = new Uint8Array(snapshot.chunks.length);
+    // A move can change a rank's chunk while the previous cut is still displayed.
+    const displayedChunks: number[] | undefined = overview.sections ? [] : undefined;
+    let displayed = 0;
     return {
       // A spread here can leave the first getter (and its packet) reachable
       // from V8's cached object shape after the scene has been released.
       model: overview.model,
       index: overview.index,
+      sections: overview.sections,
       silhouettes: overview.silhouettes,
       get partRanges() {
         return (partRanges ??= buildPartRanges(overview.index));
@@ -125,8 +129,13 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         for (let i = 0; i < this.visibleInstances; i++) {
           const rank = ranks[i]!;
           owners[rank] = 0;
-          if (!peak) {
+          if (!peak && !displayedChunks) {
             detailChunks[index.entityChunks[rank]!] = 0;
+          }
+        }
+        if (displayedChunks) {
+          while (displayed > 0) {
+            detailChunks[displayedChunks[--displayed]!] = 0;
           }
         }
         this.visibleInstances = 0;
@@ -135,7 +144,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         owners[rank] = part + 1;
         ranks[this.visibleInstances++] = rank;
         if (this.level[part] !== SUMMARY) {
-          detailChunks[index.entityChunks[rank]!] = 1;
+          const chunk = index.entityChunks[rank]!;
+          if (displayedChunks && !detailChunks[chunk]) {
+            displayedChunks[displayed++] = chunk;
+          }
+          detailChunks[chunk] = 1;
         }
       },
     };

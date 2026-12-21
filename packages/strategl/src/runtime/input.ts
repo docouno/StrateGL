@@ -2,21 +2,23 @@ import { dispatchInput, getNativeInput, type ActiveController } from '../interac
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { attachNavigation } from '../viewport/navigation.js';
+import { attachNavigation, type PointerAction } from '../viewport/navigation.js';
 import { pathHasControl, type SurfaceKeys } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
+import { createPlacementInput, type PlacementHost } from './placement-input.js';
 
 type HitSource = 'displayed' | 'pressed' | 'candidate';
 
 interface RuntimeInputOptions {
   readonly controller: ActiveController;
+  readonly placement: PlacementHost;
   size(this: void): { readonly width: number; readonly height: number };
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
-  view(): CameraView | null;
-  shapeRevision(): number;
+  view(this: void): CameraView | null;
+  shapeRevision(this: void): number;
   canResolve(): boolean;
-  canPick(): boolean;
+  canPick(this: void): boolean;
   blocked(xCss: number, yCss: number, candidate: boolean): boolean;
   resolve(
     source: HitSource,
@@ -33,6 +35,7 @@ interface Press {
   readonly generation: number;
   readonly kind: PickResult['kind'];
   readonly changed: (id: string | null) => boolean;
+  readonly action: PointerAction | undefined;
 }
 
 interface Tap {
@@ -45,6 +48,7 @@ interface Tap {
 type Hover = PickResult | null | undefined;
 
 interface RuntimeInput {
+  readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
   recordHover(id: string | null | undefined): void;
@@ -210,7 +214,7 @@ export function attachRuntimeInput(
     hover.pending = true;
   }
 
-  function startTap(x: number, y: number): Press | null {
+  function startTap(event: PointerEvent): Press | null {
     if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
     }
@@ -222,9 +226,17 @@ export function attachRuntimeInput(
       return null;
     }
     const id = targetId(hit);
+    const action = placement.press(event, hit);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
-    return { generation, x, y, kind: hit.kind, changed: (next) => next !== id };
+    return {
+      generation: owner,
+      x: event.clientX,
+      y: event.clientY,
+      kind: hit.kind,
+      changed: (next) => next !== id,
+      action,
+    };
   }
 
   function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
@@ -305,6 +317,40 @@ export function attachRuntimeInput(
     }
   }
 
+  function clearPress(): void {
+    generation++;
+    hover.revision++;
+    taps.length = 0;
+    proposed = undefined;
+  }
+
+  const placement = createPlacementInput(options.placement, {
+    view: options.view,
+    canPick: options.canPick,
+    shapeRevision: options.shapeRevision,
+    sample(clientX, clientY) {
+      if (!allowsPoint(clientX, clientY, surface.getBoundingClientRect())) {
+        return null;
+      }
+      const { x, y } = local;
+      const hit = resolve('displayed', x, y);
+      return hit && { x, y, hit };
+    },
+    owns(x, y, sample) {
+      return (
+        allowsPoint(x, y, surface.getBoundingClientRect()) &&
+        local.x === sample.x &&
+        local.y === sample.y
+      );
+    },
+    remember(x, y) {
+      deferHover(true, x, y);
+    },
+    focus: () => navigation.focus(),
+    abandon: (id) => navigation.abandon(id),
+    clearPress,
+  });
+
   const navigation = attachNavigation<Press>(surface, camera, view, {
     get hoverRevision() {
       return hover.revision;
@@ -316,13 +362,17 @@ export function attachRuntimeInput(
     zoomAt: options.zoomAt,
     allowsPoint,
     startTap,
+    interrupt: placement.cancel,
+    get active() {
+      return placement.active;
+    },
     checkTap,
     tap(press, x, y, toggle) {
       taps.push({ press, x, y, toggle });
       drain();
     },
-    hover(x, y, accepted) {
-      hover.revision++;
+    hover(x, y, accepted, mouse) {
+      const intent = ++hover.revision;
       if (!options.view()) {
         deferHover(accepted, x, y);
         return;
@@ -330,6 +380,12 @@ export function attachRuntimeInput(
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
+      if (mouse) {
+        placement.hover(x, y, accepted);
+      }
+      if (disposed || intent !== hover.revision) {
+        return;
+      }
       if (accepted) {
         refreshHover();
       } else {
@@ -337,17 +393,21 @@ export function attachRuntimeInput(
       }
     },
     clearHover() {
-      hover.revision++;
+      const intent = ++hover.revision;
       if (!options.view()) {
         deferHover(false);
         return;
       }
       pointerKnown = false;
-      publishHover(null);
+      placement.hover(0, 0, false);
+      if (!disposed && intent === hover.revision) {
+        publishHover(null);
+      }
     },
   });
 
   return {
+    placement,
     get trackingPress() {
       return navigation.trackingPress || taps.length > 0;
     },
@@ -375,6 +435,7 @@ export function attachRuntimeInput(
       return owner === generation && hit ? hit : undefined;
     },
     commit(): void {
+      placement.commit();
       hover.pending = false;
       navigation.recheck();
       if (taps.length) {
@@ -393,6 +454,7 @@ export function attachRuntimeInput(
     },
     flush(refresh = false): void {
       try {
+        placement.flush();
         drain();
       } finally {
         if (refresh) {
@@ -401,14 +463,11 @@ export function attachRuntimeInput(
       }
     },
     reset(clearPointer = false) {
-      generation++;
-      hover.revision++;
+      clearPress();
       if (clearPointer) {
         pointerKnown = false;
         hover.pending = false;
       }
-      taps.length = 0;
-      proposed = undefined;
       navigation.reset();
     },
     dispose() {

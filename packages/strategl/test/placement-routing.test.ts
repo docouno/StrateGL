@@ -1,0 +1,153 @@
+import { expect, it, vi } from 'vitest';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import { createEdgeRouter, layoutGraph, packScene, type GraphLayout } from '../src/layout.js';
+import { routeEdgePath } from '../src/layout/edge-router.js';
+import { prepareScene } from '../src/runtime/scene.js';
+import {
+  moveRouteEnd,
+  prepareHighlight,
+  prepareMovedHighlight,
+  type RequestedEdge,
+} from '../src/runtime/routing.js';
+
+const world = compileWorldPack(Prisms);
+const a = { entityId: 'n0', portId: 'corner' };
+const b = { entityId: 'n1', portId: 'entry' };
+const c = { entityId: 'n2' };
+const edge = { id: 'out', source: a, target: b, directed: true };
+const placement = { baseKey: 'layout', canMove: () => true };
+const destination = { explicitContainerId: 'root', localU: 1, localV: 19 };
+
+function makeLayout(extra: number, u = 0): GraphLayout {
+  return layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 100 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'root',
+        ports: [
+          { id: 'corner', side: 'uMin', u: 0, v: 0, z: 1 },
+          { id: 'entry', side: 'uMax', u: 1, v: 0.5, z: 0.5 },
+        ],
+      })),
+      landmarks: [],
+      edges: [
+        edge,
+        { ...edge, id: 'in', source: b, target: a },
+        { ...edge, id: 'loop', target: { entityId: 'n0', portId: 'entry' } },
+        { ...edge, id: 'other', source: c },
+        ...Array.from({ length: extra }, (_, i) => ({ ...edge, id: 'extra' + i, target: c })),
+      ],
+    },
+    { origin: { u, v: 0 } },
+  );
+}
+
+function sections(edge: RequestedEdge) {
+  const pages = new Map<string, unknown>();
+  edge.install(
+    {
+      setChunk(id, chunk) {
+        pages.set(id, chunk);
+      },
+      setOverlay(id, overlay) {
+        pages.set(id, [pages.get(id), overlay]);
+      },
+    },
+    () => true,
+  );
+  return pages;
+}
+
+it.each([0, 2 ** 40])(
+  'stages only the selected path and retains port offsets at origin %i',
+  (u) => {
+    const layout = makeLayout(0, u);
+    const binding = prepareScene(packScene(layout), world, 'base', { routing: true, placement });
+    const { targets } = binding;
+    const routing = binding.routing!;
+    const step = binding.placement!.move('n0', destination);
+    if (typeof step === 'string') {
+      throw new Error(step);
+    }
+    const { scene } = layout;
+    const moved = {
+      ...layout,
+      scene: {
+        ...scene,
+        placements: scene.placements.map((row) =>
+          row.entityId === 'n0' ? { ...row, u: u + 1, v: 19 } : row,
+        ),
+      },
+    };
+    const independent = createEdgeRouter(moved);
+    const reference = prepareScene(packScene(moved), world, 'moved', { routing: true });
+    for (const { id } of scene.edges) {
+      const active = prepareHighlight(routing, targets, id, Infinity);
+      const next = prepareMovedHighlight(routing, targets, active, 'n0', step.point, Infinity);
+      expect(next === active).toBe(id === 'other');
+      const oracle = prepareHighlight(reference.routing!, reference.targets, id, Infinity);
+      expect(next.cost).toBe(oracle.cost);
+      expect(sections(next)).toEqual(sections(oracle));
+    }
+    expect(routing.ends.get('n0')!.v).not.toBe(19);
+    moveRouteEnd(routing, 'n0', step.point);
+    step.commit();
+    const restored = prepareScene(packScene(layout), world, 'restored', {
+      placement: { ...placement, initial: binding.placement!.save() },
+      routing: true,
+    });
+    for (const { id } of scene.edges) {
+      const expected = independent.route(id);
+      const route = expected.status === 'routed' ? expected.route : undefined;
+      expect(routeEdgePath(routing, id).route).toEqual(route);
+      expect(routeEdgePath(restored.routing!, id).route).toEqual(route);
+    }
+    const undo = restored.placement!.undo(step.transaction);
+    if (typeof undo === 'string') {
+      throw new Error(undo);
+    }
+    moveRouteEnd(restored.routing!, 'n0', undo.point);
+    undo.commit();
+    const base = createEdgeRouter(layout);
+    for (const { id } of scene.edges) {
+      const original = base.route(id);
+      expect(routeEdgePath(restored.routing!, id).route).toEqual(
+        original.status === 'routed' ? original.route : undefined,
+      );
+    }
+  },
+);
+
+it.each([100, 10_000])(
+  'never enumerates %i other routes while moving a shared endpoint',
+  (extra) => {
+    const binding = prepareScene(packScene(makeLayout(extra)), world, 'test', {
+      routing: true,
+      placement,
+    });
+    const routing = binding.routing!;
+    const { targets } = binding;
+    const edge = prepareHighlight(routing, targets, 'out', Infinity);
+    const step = binding.placement!.move('n0', destination);
+    if (typeof step === 'string') {
+      throw new Error(step);
+    }
+    const lookup = vi.spyOn(routing.edges, 'get');
+    const end = vi.spyOn(routing.ends, 'get');
+    const scan = () => {
+      throw new Error('Global scan');
+    };
+    for (const map of [routing.ends, routing.edges]) {
+      for (const key of [Symbol.iterator, 'entries', 'keys', 'values', 'forEach']) {
+        Object.defineProperty(map, key, { value: scan });
+      }
+    }
+    expect(() => new Map(routing.edges)).toThrow('Global scan');
+    const next = prepareMovedHighlight(routing, targets, edge, 'n0', step.point, Infinity);
+    moveRouteEnd(routing, 'n0', step.point);
+    expect(next).not.toBe(edge);
+    expect(lookup.mock.calls).toEqual([['out'], ['out']]);
+    expect(end.mock.calls).toEqual([['n0'], ['n1'], ['n0']]);
+  },
+);

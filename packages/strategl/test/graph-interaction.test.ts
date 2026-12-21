@@ -166,8 +166,7 @@ it.each([true, false])(
       first.targets.snapshot,
       world,
       'test',
-      {},
-      true,
+      { lod: true },
     );
     highlights.sync(controller.getHighlights());
     const ids: string[] = [];

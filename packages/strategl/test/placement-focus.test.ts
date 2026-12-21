@@ -1,0 +1,300 @@
+import { expect, it, vi } from 'vitest';
+import { attachRuntimeAccessibility } from '../src/interaction/accessibility.js';
+import {
+  createInteractionControllerWithLifetime,
+  type InteractionPresentation,
+} from '../src/interaction/controller.js';
+import * as order from '../src/interaction/focus-order.js';
+import * as spatial from '../src/interaction/focus-spatial.js';
+import { buildFocusTraversal, type FocusTraversal } from '../src/interaction/focus-traversal.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
+import { createPlacement, type PlacementDraft } from '../src/layout/placement.js';
+import {
+  createPlacementGeometry,
+  type PlacementGeometry,
+} from '../src/layout/placement-geometry.js';
+import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
+import { Element } from './accessibility-fixture.js';
+
+const root = { id: 'root', parentId: null };
+const plan = { mode: 'plan' as const, centerU: 2.5, centerV: 2.5 };
+
+function units(count: number, containerId = 'root') {
+  return Array.from({ length: count }, (_, i) => ({ id: 'n' + i, containerId }));
+}
+
+function install(graph: GraphLayout, initial?: PlacementState) {
+  const validated = validateSceneSnapshot(packScene(graph), {
+    collectTargets: true,
+    buildRouting: true,
+  });
+  const state = createPlacement(validated, 'focus', initial);
+  const geometry = createPlacementGeometry(validated, state);
+  const index = buildTargetIndex(geometry.snapshot, geometry.targets);
+  function accept(value: PlacementDraft | string, presentation?: InteractionPresentation): number {
+    if (typeof value === 'string') {
+      throw new Error(value);
+    }
+    const rank = index.slots.get(value.transaction.forward.nodeId)! - index.containerCount;
+    const edit = geometry.prepare(rank, value.point.u, value.point.v);
+    const publish = presentation?.prepareMove(edit);
+    edit.commit();
+    value.commit();
+    publish?.();
+    return rank;
+  }
+  return { index, geometry, state, accept };
+}
+
+function walk(table: FocusTraversal, count: number) {
+  const ids: string[] = [];
+  let previous: string | null = null;
+  for (let i = 0; i < count; i++) {
+    previous = table.byOrder(previous, ']')!;
+    ids.push(previous);
+  }
+  return ids;
+}
+
+it('breaks directional search ties by the new order, including a flat four-item index', () => {
+  const base = layoutGraph({ containers: [root], nodes: units(4), landmarks: [], edges: [] });
+  const { index, state, accept } = install(base);
+  const table = buildFocusTraversal(index);
+  expect(table.byDirection(null, 'ArrowRight', plan)).toBe('n0');
+  const moved = state.move('n0', state.slotAt('n0', 1, 3)!);
+  table.move!(accept(moved));
+  expect(walk(table, 5)).toEqual(['root', 'n1', 'n2', 'n0', 'n3']);
+  // Both n0 and n1 are now exactly sqrt(2) from the camera center.
+  expect(table.byDirection(null, 'ArrowRight', plan)).toBe('n1');
+  expect(table.byOrder('n0', '[')).toBe('n2');
+  expect(table.info('n0', true)).toMatchObject({ posInSet: 3, setSize: 4, selected: true });
+
+  const restored = install(base, state.save());
+  const reopened = buildFocusTraversal(restored.index);
+  expect(walk(reopened, 5)).toEqual(walk(table, 5));
+  const back = restored.state.move('n0', restored.state.slotAt('n0', 1, 1)!);
+  reopened.move!(restored.accept(back));
+  expect(walk(reopened, 5)).toEqual(['root', 'n0', 'n1', 'n2', 'n3']);
+});
+
+it('matches fresh traversal across holes, shelves, nested owners, both projections and undo', () => {
+  const count = 96;
+  const graph = layoutGraph(
+    {
+      containers: [root, { id: 'child', parentId: 'root' }],
+      nodes: [
+        ...units(count),
+        { id: 'site', footprint: [3, 5], containerId: root.id },
+        { id: 'single', containerId: 'child' },
+      ],
+      landmarks: [{ id: 'fixed', kind: 'test', containerId: root.id }],
+      edges: [],
+    },
+    { minFreeSlots: 36, origin: { u: -(2 ** 48), v: 2 ** 48 } },
+  );
+  const { index, state, accept } = install(graph);
+  const live = buildFocusTraversal(index);
+  const grid = graph.leaves.find((leaf) => leaf.logicalContainerId === root.id)!.grid!;
+  const free = [];
+  for (let i = grid.occupied; i < grid.columns * grid.rows; i++) {
+    const row = Math.floor(i / grid.columns);
+    const column = i % grid.columns;
+    const u = grid.u + 2 * (row % 2 ? grid.columns - 1 - column : column);
+    free.push(state.slotAt('n0', u, grid.v + 2 * row)!);
+  }
+  let seed = 44;
+  function choose(length: number) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * length);
+  }
+  const slots = index.slots.size;
+  for (let step = 0; step < 240; step++) {
+    const id = 'n' + choose(count);
+    const i = choose(free.length);
+    const prior = state.get(id)!.slot;
+    const move = state.move(id, free[i]!);
+    if (typeof move === 'string') {
+      throw new Error(move);
+    }
+    live.move!(accept(move));
+    if (step % 5 === 0) {
+      live.move!(accept(state.undo(move.transaction)));
+    } else {
+      free[i] = prior;
+    }
+
+    if (step % 11 === 0) {
+      const row = state.get('single')!;
+      const other = graph.leaves.find((leaf) => leaf.logicalContainerId === 'child')!.grid!;
+      const u = other.u + (state.world(row.slot).u === other.u ? 2 : 0);
+      live.move!(accept(state.move('single', state.slotAt('single', u, other.v)!)));
+    }
+    if (step % 7 !== 0 && step !== 239) {
+      continue;
+    }
+
+    // Repack from the complete layout at the accepted places. The oracle
+    // uses the ordinary immutable Hilbert index and its own sorted preorder.
+    const placements = graph.scene.placements.map((row) => {
+      const place = state.get(row.entityId);
+      return place ? { ...row, ...state.world(place.slot) } : row;
+    });
+    const rebuilt = packScene({ ...graph, scene: { ...graph.scene, placements } });
+    const expected = buildFocusTraversal(buildTargetIndex(rebuilt));
+    const ids = walk(expected, slots);
+    expect(walk(live, slots)).toEqual(ids);
+    for (const id of [null, root.id, 'fixed', 'site', 'child', 'single', 'n' + choose(count)]) {
+      if (id) {
+        expect(live.info(id, false)).toEqual(expected.info(id, false));
+      }
+      for (const mode of ['plan', 'isometric'] as const) {
+        const camera = { mode, centerU: grid.u + choose(24), centerV: grid.v + choose(24) };
+        for (const key of ['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight'] as const) {
+          expect(live.byDirection(id, key, camera)).toBe(expected.byDirection(id, key, camera));
+        }
+      }
+    }
+  }
+});
+
+function trackWork({ snapshot, targets }: PlacementGeometry, adaptive: boolean) {
+  const counts = { rows: 0, order: 0, refit: 0, navigation: 0 };
+  function tracked<T extends object>(array: T, phase: keyof typeof counts): T {
+    return new Proxy(array, {
+      get(target, key) {
+        if (typeof key === 'string' && key !== 'length') {
+          counts[phase]++;
+        }
+        return Reflect.get(target, key, target);
+      },
+    });
+  }
+
+  const create = order.createFocusOrder;
+  vi.spyOn(order, 'createFocusOrder').mockImplementation((targets, entries, centers, parent) =>
+    create(targets, entries, tracked(centers, 'order'), parent),
+  );
+  const build = spatial.buildFocusSpatialTree;
+  vi.spyOn(spatial, 'buildFocusSpatialTree').mockImplementation((entries, centers, groups) =>
+    build(entries, tracked(centers, 'refit'), groups),
+  );
+  const query = spatial.queryDirection;
+  vi.spyOn(spatial, 'queryDirection').mockImplementation((tree, centers, ...args) =>
+    query(tree, tracked(centers, 'navigation'), ...args),
+  );
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      interaction: {},
+      snapshot: { ...snapshot, chunks: tracked(snapshot.chunks, 'rows') },
+      validatedTargets: {
+        ...targets,
+        entityChunks: tracked(targets.entityChunks, 'rows'),
+        entityRows: tracked(targets.entityRows, 'rows'),
+      },
+    },
+    () => true,
+  );
+  // Keep the same four displayed objects as unrelated resident rows grow.
+  const view = adaptive
+    ? {
+        slots: [0, 1, 2, 3, 4],
+        parent: (slot: number) => (slot ? 0 : -1),
+        visible: (id: string) => targets.slots.get(id)! < 5,
+        unsupported: false,
+      }
+    : undefined;
+  function frame() {
+    presentation.prepare(view);
+    presentation.commit();
+    presentation.flush();
+  }
+  frame();
+  const element = new Element();
+  const handle = attachRuntimeAccessibility(element as unknown as HTMLElement, {
+    controller,
+    camera: plan,
+  });
+  controller.setFocus('n1');
+  return {
+    presentation,
+    frame,
+    handle,
+    controller,
+    element,
+    position(this: void) {
+      const current = element.getAttribute('aria-activedescendant');
+      const entry = element.children[0]!.children[0]!.children.find((item) => item.id === current);
+      return Number(entry?.getAttribute('aria-posinset'));
+    },
+    sample(this: void) {
+      const result = { ...counts };
+      counts.rows = counts.order = counts.refit = counts.navigation = 0;
+      return result;
+    },
+  };
+}
+
+it.each(
+  [100, 10_000, 100_000].flatMap((count) => [false, true].map((adaptive) => ({ count, adaptive }))),
+)(
+  'bounds the placement update through the next focus command with $count siblings, adaptive=$adaptive',
+  ({ count, adaptive }) => {
+    const base = layoutGraph(
+      { containers: [root], nodes: units(count), landmarks: [], edges: [] },
+      { minFreeSlots: count },
+    );
+    const { state, index, geometry, accept } = install(base);
+    const grid = base.leaves[0]!.grid!;
+    const slot = state.slotAt('n0', 2 * grid.columns - 1, 2 * grid.rows - 1)!;
+    const { controller, presentation, frame, handle, element, position, sample } = trackWork(
+      geometry,
+      adaptive,
+    );
+    const full = sample();
+    if (!adaptive) {
+      expect(full.rows).toBeGreaterThan(count);
+    }
+    function navigate(moved: boolean) {
+      expect(controller.focusedId).toBe('n1');
+      expect(position()).toBe(moved ? 1 : 2);
+      element.key('Home');
+      expect(controller.focusedId).toBe(root.id);
+      element.key(']');
+      expect(controller.focusedId).toBe(moved ? 'n1' : 'n0');
+      element.key('ArrowRight');
+      expect(controller.focusedId).toBe(moved ? 'n2' : 'n1');
+      element.key('End');
+      expect(controller.focusedId === 'n0').toBe(moved);
+      expect(position()).toBe(adaptive ? 4 : count);
+      controller.setFocus('n1');
+      return sample();
+    }
+    const original = navigate(false);
+    const move = state.move('n0', slot);
+    if (typeof move === 'string') {
+      throw new Error(move);
+    }
+    const rank = accept(move, presentation);
+    expect(index.entityChunks[rank]!).toBeGreaterThan(index.fragmentMaxChunk[0]!);
+    // The active placement traversal must never use these stale extrema.
+    index.fragmentMinChunk.fill(0xffffffff);
+    index.fragmentMaxChunk.fill(0xffffffff);
+    frame();
+    const moved = navigate(true);
+    accept(state.undo(move.transaction), presentation);
+    frame();
+    const restored = navigate(false);
+    for (const result of [moved, restored]) {
+      expect(result.rows).toBeLessThan(100);
+      expect(result.order > 0).toBe(!adaptive);
+      expect(result.order).toBeLessThan(64 * Math.ceil(Math.log2(count)));
+      expect(result.refit).toBeLessThanOrEqual(64 * 2 * 3);
+      expect(result.navigation).toBeLessThanOrEqual(64 * 4);
+    }
+    expect(spatial.buildFocusSpatialTree).toHaveBeenCalledTimes(adaptive ? 6 : 2);
+    handle.dispose();
+    console.info('Placement focus', { count, adaptive, original, moved, restored });
+  },
+  30_000,
+);

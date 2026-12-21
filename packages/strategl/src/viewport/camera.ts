@@ -55,6 +55,31 @@ export type CameraView = Pick<
   'mode' | 'centerU' | 'centerV' | 'zoom' | 'widthCss' | 'heightCss'
 >;
 
+/** Use a local origin when a fractional hit would round into a neighboring
+ * cell at a large absolute coordinate. */
+export function unprojectView(
+  view: CameraView,
+  x: number,
+  y: number,
+  z: number,
+  out: WorldPoint,
+  originU = 0,
+  originV = 0,
+): WorldPoint {
+  const plan = view.mode === 'plan';
+  const scale = plan ? view.zoom : view.zoom * 0.5;
+  const dx = (finite(x, 'x') - view.widthCss / 2) / scale;
+  const dy = (finite(y, 'y') - view.heightCss / 2) / scale;
+  nonnegative(z, 'z');
+  const groundY = plan ? dy : dy + ISO_HEIGHT * z;
+  const u = finite(view.centerU - originU + (plan ? dx : groundY + dx / 2), 'u');
+  const v = finite(view.centerV - originV + (plan ? dy : groundY - dx / 2), 'v');
+  out.u = u;
+  out.v = v;
+  out.z = plan ? 0 : z;
+  return out;
+}
+
 export interface ReadCameraView {
   mode: ViewMode;
   centerU: number;
@@ -308,7 +333,7 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     invalidate();
   }
 
-  return {
+  const camera: ViewportCamera = {
     get mode() {
       return mode;
     },
@@ -341,16 +366,7 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       return out;
     },
     unproject(x, y, z, out) {
-      const dx = (finite(x, 'x') - width / 2) / pose.planZoom,
-        dy = (finite(y, 'y') - height / 2) / pose.planZoom;
-      nonnegative(z, 'z');
-      const groundY = mode === 'plan' ? dy : dy + ISO_HEIGHT * z;
-      const u = finite(pose.centerU + (mode === 'plan' ? dx : groundY + dx / 2), 'u');
-      const v = finite(pose.centerV + (mode === 'plan' ? dy : groundY - dx / 2), 'v');
-      out.u = u;
-      out.v = v;
-      out.z = mode === 'plan' ? 0 : z;
-      return out;
+      return unprojectView(camera, x, y, z, out);
     },
     cellPitchCss(extent = 1) {
       return finite(
@@ -416,4 +432,5 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     },
     advance,
   };
+  return camera;
 }

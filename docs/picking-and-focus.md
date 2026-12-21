@@ -39,6 +39,12 @@ An index holds one opaque, read-only `ArrayBuffer`. It stores world bounds in Fl
 
 Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. The controller rejects any hit whose `geometryRevision` or structural identity does not match the active snapshot.
 
+### Editable snapshots
+
+When a mounted [engine](engine.md) accepts a move or undo, `engine.interaction.getTarget(id)` immediately reports the updated bounds. Pointer hits resume once the engine presents the new geometry. A stationary pointer can leave the moved node and enter its container. Selection and focus follow IDs, including when a neighboring row changes position in a chunk's object table. A move alone never proposes a new selection.
+
+The `address` on an interaction target or event hit still identifies the row in the snapshot supplied by the host. Read the current bounds from the target and the current slot and pin from `engine.placement.get(id)`. A standalone spatial index and `pick()` built on the supplied snapshot continue to describe the base arrangement. Keep its buffers attached for the lifetime of the installation.
+
 ## Open parts
 
 Call `pick({ part, camera, world, xCss, yCss })` with an [opened part](precomputed-maps.md#reading-one-part). It tests the immediate summaries of a composite or the Coarse objects of a terminal. The part supplies its own index. The deepest presented primary wins on the ground. A technical group's bounds limit the query without creating a selectable rectangle.
@@ -155,8 +161,10 @@ Use a wrapper such as a `<div>` in the document or inside the graph's shadow roo
 | Home, End | Focus the first or last item |
 | Enter, Space | Select the focused item |
 | Ctrl or Shift + Enter or Space | Toggle the focused item's selection |
-| Escape | Clear graph focus or cancel its pending return. Clear selection if neither applies |
+| Escape | Cancel an active placement gesture, then clear focus or its pending return on the next press. With neither active, clear selection |
 | Tab, Shift + Tab | Move browser focus normally |
+
+Moving a node or undoing its move keeps focus and selection on their IDs. Keyboard focus and selection commands pause until the first frame showing the accepted placement. That frame updates the active item's position, its accessible description and keyboard neighbors, including when a different node passes the focused item in the traversal. Direct scenes update the affected sibling order and spatial search branches locally. Adaptive scenes use the targets in the displayed frame, with the usual focus fallback when the item becomes hidden.
 
 Tree navigation visits each container, its direct entities and then its child containers. Directional navigation uses the current camera projection and can descend from a container to its entities. The host can observe focus changes through `onFocusChange` (`previous`, `next`, `source`) and move the camera using `event.next.bounds` (for example `camera.fitBounds(event.next.bounds)`).
 

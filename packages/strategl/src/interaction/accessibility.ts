@@ -395,6 +395,16 @@ function classifySelection(
   return { type: 'selection-updated', selectionCount: next.size };
 }
 
+function placementVersion(index: TargetIndex | null): number | undefined {
+  return index?.storage === 'snapshot' ? index.placementRevision : undefined;
+}
+
+function installedTraversal(index: TargetIndex | null): FocusTraversal | undefined {
+  return index?.storage === 'snapshot' && index.base && index.view === undefined
+    ? buildFocusTraversal(index)
+    : undefined;
+}
+
 export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
@@ -409,6 +419,7 @@ export function attachRuntimeAccessibility(
   keys?: SurfaceKeys,
   explicitReceiver?: object,
   onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+  cancelPlacement?: () => boolean,
 ): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
@@ -481,7 +492,9 @@ export function attachRuntimeAccessibility(
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
   let focusedTarget: FocusTargetInfo | null = null;
-  let traversal: FocusTraversal | undefined;
+  let placement = placementVersion(index);
+  let traversal = installedTraversal(index);
+  let cancelledWithEscape = false;
   let fallbackIndex: TargetIndex | undefined;
   let fallbackScanWork = 0;
   let refreshing = false;
@@ -575,6 +588,7 @@ export function attachRuntimeAccessibility(
       !disposed &&
       getControllerTargetIndex(controller) === owner &&
       owner?.view === shown &&
+      (owner !== index || placementVersion(owner) === placement) &&
       (owner?.snapshot ?? controller.snapshot) === source
     );
   }
@@ -582,6 +596,9 @@ export function attachRuntimeAccessibility(
   function table(owner: TargetIndex | null): FocusTraversal | undefined {
     const shown = owner?.view;
     const current = targetIndexFor(owner);
+    if (current === index && placementVersion(current) !== placement) {
+      return undefined;
+    }
     if (traversal && current === (index ?? fallbackIndex) && shown === targets) {
       return traversal;
     }
@@ -608,7 +625,10 @@ export function attachRuntimeAccessibility(
     const currentIndex = getControllerTargetIndex(controller);
     const currentSnapshot = currentIndex?.snapshot ?? controller.snapshot;
     const currentView = currentIndex?.view;
-    if (!isPresented(currentView, targetId)) {
+    if (
+      !isPresented(currentView, targetId) ||
+      (currentIndex === index && placementVersion(currentIndex) !== placement)
+    ) {
       return null;
     }
     if (currentSnapshot === snapshot && currentIndex === index && currentView === targets) {
@@ -714,6 +734,7 @@ export function attachRuntimeAccessibility(
     index = getControllerTargetIndex(controller);
     snapshot = index?.snapshot;
     targets = index?.view;
+    placement = placementVersion(index);
     traversal = undefined;
     fallbackIndex = undefined;
     fallbackScanWork = 0;
@@ -812,16 +833,27 @@ export function attachRuntimeAccessibility(
     const selectionChanged = !sameArray(nextSelection, selection);
     const viewChanged = nextTargets !== targets;
     const rebind = viewChanged || nextSnapshot !== snapshot || nextIndex !== index;
-    const presentationChanged = rebind && !samePyramidTargets(index, nextIndex);
+    const nextPlacement = placementVersion(nextIndex);
+    const moved = nextPlacement !== placement;
+    const presentationChanged = moved || (rebind && !samePyramidTargets(index, nextIndex));
     // Even when the ARIA tree is unchanged, traversal must use the new slots.
     if (rebind) {
       snapshot = nextSnapshot;
       index = nextIndex;
       targets = nextTargets;
-      traversal = undefined;
+      traversal = installedTraversal(index);
       fallbackIndex = undefined;
       fallbackScanWork = 0;
+    } else if (moved && nextIndex?.storage === 'snapshot') {
+      // The visible IDs and owners can stay unchanged even when their
+      // traversal order, directional neighbors and descriptions change.
+      if (traversal?.move) {
+        traversal.move(nextIndex.movedRank!);
+      } else {
+        traversal = undefined;
+      }
     }
+    placement = nextPlacement;
     if (
       notify &&
       !activeDomDirty &&
@@ -1119,6 +1151,15 @@ export function attachRuntimeAccessibility(
         }
         break;
       case 'Escape': {
+        if (unmodified && cancelPlacement) {
+          if (!repeat) {
+            cancelledWithEscape = cancelPlacement();
+          }
+          if (cancelledWithEscape) {
+            event.preventDefault();
+            return;
+          }
+        }
         const clearFocus = currentFocus !== null || awaitingFocus(controller);
         if (unmodified && (clearFocus || controller.selection.length > 0)) {
           event.preventDefault();

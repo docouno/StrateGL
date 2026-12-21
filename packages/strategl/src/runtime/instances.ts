@@ -49,6 +49,12 @@ export interface InstancePage {
   visible: number;
 }
 
+export interface ChunkInstances {
+  readonly pages: InstancePage[];
+  readonly portTops: Float64Array;
+  readonly ordinals: Uint32Array | undefined;
+}
+
 export interface ObjectEntry {
   readonly region: number;
   readonly rank: number;
@@ -223,16 +229,16 @@ export function prepareRows(
 // For direct scenes only reorder already rank-sorted rows by their plan layer.
 export function groupRegionRows(
   rows: PreparedRow[],
-  regions: Int32Array | undefined,
+  regionFor: ((rank: number) => number) | undefined,
   plan: Uint32Array | undefined,
 ): Uint32Array | undefined {
-  if (!regions && !plan?.length) {
+  if (!regionFor && !plan?.length) {
     return;
   }
-  const key = (i: number) => (regions ? regions[rows[i]!.rank]! : plan![i]!);
+  const key = (i: number) => (regionFor ? regionFor(rows[i]!.rank) : plan![i]!);
   let grouped = true;
   for (let i = 1; i < rows.length; i++) {
-    if (!regions && rows[i - 1]!.rank > rows[i]!.rank) {
+    if (!regionFor && rows[i - 1]!.rank > rows[i]!.rank) {
       return;
     }
     grouped &&= key(i - 1) <= key(i);
@@ -252,9 +258,9 @@ export function prepareInstances(
   chunkBounds: Bounds,
   fallback: string,
   prefix: string,
-  objects: ObjectEntry[],
+  put: (entry: ObjectEntry) => void,
   register: (id: string, descriptor: RenderChunk) => void,
-  regionByRank: Int32Array | undefined,
+  regionFor: ((rank: number) => number) | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
 ): InstancePage[] {
@@ -287,7 +293,7 @@ export function prepareInstances(
     return i;
   }
   for (let start = 0; start < rows.length;) {
-    const region = regionByRank?.[rows[start]!.rank] ?? -1;
+    const region = regionFor?.(rows[start]!.rank) ?? -1;
     let portCount = 0;
     let fullRows = 0;
     let maxHeightZ = 0;
@@ -295,7 +301,7 @@ export function prepareInstances(
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
-      (regionByRank?.[rows[end]!.rank] ?? -1) === region
+      (regionFor?.(rows[end]!.rank) ?? -1) === region
     ) {
       const row = rows[end]!;
       const count = row.record.ports.length;
@@ -306,14 +312,14 @@ export function prepareInstances(
       }
       portCount += count;
       fullRows += capacity;
-      if (regionByRank) {
+      if (regionFor) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
       end++;
     }
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
-    const bounds = regionByRank ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
+    const bounds = regionFor ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
     const coarsePage = makePage(prefix + ':coarse:' + start, end - start, fallback);
     let plan: string | PlanRun[] = order ? [] : '';
@@ -328,7 +334,7 @@ export function prepareInstances(
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        objects[entry.rank] = {
+        put({
           region,
           rank: entry.rank,
           request,
@@ -341,7 +347,7 @@ export function prepareInstances(
             { page: planPage, offset: i - first, capacity: 1 },
           ],
           mappedAttributes: recipe.mappedAttributes,
-        };
+        });
         offset += capacity;
       }
       install(planPage, true, bounds);

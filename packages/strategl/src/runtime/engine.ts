@@ -1,5 +1,7 @@
 import { mounted, mountView, type MountRequest } from './mount-host.js';
 import {
+  moveRouteEnd,
+  prepareMovedHighlight,
   prepareHighlight,
   preparePyramidHighlight,
   type EdgeHighlight,
@@ -17,6 +19,7 @@ import {
   type ActiveController,
   type ControlledInteractionState,
   type GraphInstallation,
+  type HighlightTarget,
   type InteractionControllerOptions,
   type InteractionSource,
   type InteractionTarget,
@@ -84,6 +87,12 @@ import { createGraphHost } from './graph-host.js';
 import { strokeMarginCss } from './ground.js';
 import { createHighlights } from './highlights.js';
 import { attachRuntimeInput } from './input.js';
+import type { PlacementOverlay } from './placement-overlay.js';
+import {
+  createPlacementRuntime,
+  type PlacementEditor,
+  type PlacementOptions,
+} from './placement.js';
 import { SCENE_BOX } from './instances.js';
 import { createLodFrame } from './lod-pages.js';
 import {
@@ -144,6 +153,8 @@ export type {
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
+  /** Allow the host to move and pin unit nodes in a fully resident grid. */
+  readonly placement?: PlacementOptions;
   /** Complete set for this snapshot. Omit to show no map labels. */
   readonly labels?: readonly MapLabel[];
   /** Enable requests for individual edges of a packed grid layout. */
@@ -153,13 +164,15 @@ export interface SceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
-export interface GraphOptions extends Omit<SceneOptions, 'routing' | 'labels'> {
+export interface GraphOptions extends Omit<SceneOptions, 'routing' | 'labels' | 'placement'> {
+  readonly placement?: never;
   readonly routing?: never;
   readonly labels?: never;
   readonly lod: { readonly maxInstances: number };
 }
 
 export interface PyramidSceneOptions {
+  readonly placement?: never;
   readonly routing?: never;
   readonly labels?: never;
   readonly lod: { readonly maxInstances: number };
@@ -240,6 +253,7 @@ export interface EngineStats {
 }
 
 export interface Engine {
+  readonly placement: PlacementEditor | null;
   /** Available after the first successful frame and until replacement or revocation. */
   readonly pyramid: PyramidNavigation | null;
   readonly interaction: EngineInteraction;
@@ -379,6 +393,10 @@ export function installEngine(
   const isPyramid = hasScene && isSource(initial);
   const snapshot = hasScene && !isPyramid ? initial : null;
   check(
+    snapshot !== null || options.placement === undefined,
+    'Placement requires a packed grid snapshot',
+  );
+  check(
     snapshot !== null || options.routing === undefined,
     'Routing requires a packed layout snapshot',
   );
@@ -450,6 +468,9 @@ export function installEngine(
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let drawingHighlights: typeof highlights;
+  // Keep speculative overlay edits and any commands deferred during draw.
+  // Null denotes a wholesale change, undefined an untouched overlay.
+  let frameHighlights: readonly (HighlightTarget | string)[] | null | undefined;
   let generation = 0;
   // A nested rename (even set then clear) supersedes pending names. It
   // does not invalidate camera commands or replace the scene geometry.
@@ -506,6 +527,7 @@ export function installEngine(
     invalidate() {
       if (!fittingOpening) {
         invalidate();
+        detachPlacement();
       }
     },
     now: () => clock.now(),
@@ -566,7 +588,14 @@ export function installEngine(
     controller = owner;
     unsubscribe = subscribeHighlightChanges(owner, (changes) => {
       const current = highlights;
-      if (controller !== owner || !current || current === drawingHighlights) {
+      if (controller !== owner || !current) {
+        return;
+      }
+      if (current === drawingHighlights) {
+        frameHighlights =
+          changes && frameHighlights !== null
+            ? (frameHighlights?.concat(changes) ?? changes)
+            : null;
         return;
       }
       mutatePages(() => {
@@ -621,6 +650,57 @@ export function installEngine(
   let requested: RequestedEdge | undefined;
   let residentEdge: RequestedEdge | undefined;
   let patchGeneration = 0;
+  let committedFrame = false;
+  function explicitScene(): ExplicitSceneBinding | undefined {
+    return scene?.kind === 'explicit' ? scene : undefined;
+  }
+  const placement = createPlacementRuntime({
+    scene: explicitScene,
+    ready: () => (!preparing || committedFrame) && !!input && canResolve(),
+    active: () => !!input?.placement.active,
+    begin: (id) => input!.placement.begin(id),
+    cancel: () => input?.placement.cancel() ?? false,
+    publish(binding, draft, accepted) {
+      const { nodeId } = draft.transaction.forward;
+      const { routing, targets, lod } = binding;
+      const staged = binding.prepareMove(draft);
+      const publishRoles = presentation!.prepareMove(staged.geometry);
+      const edge =
+        routing && requested
+          ? prepareMovedHighlight(
+              routing,
+              targets,
+              requested,
+              nodeId,
+              draft.point,
+              lod?.budget ?? Infinity,
+            )
+          : requested;
+      mutatePages(() => {
+        staged.commit(backend!);
+        if (routing) {
+          moveRouteEnd(routing, nodeId, draft.point);
+        }
+        requested = edge;
+        draft.commit();
+        patchGeneration++;
+        shapeRevision++;
+        pressed = undefined;
+        lodFrame?.reset(staged.regions);
+        const changes = publishRoles();
+        if (changes.length) {
+          highlights!.apply(changes);
+        }
+        const fromInput = input!.placement.active;
+        accepted();
+        invalidate();
+        if (!fromInput) {
+          input!.reset();
+        }
+      });
+    },
+  });
+  placement.install();
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const sample: Mutable<FrameStats> = {
     edgeHighlight: null,
@@ -765,6 +845,29 @@ export function installEngine(
     input?.reset();
   }
 
+  // Release capture before tearing down the outgoing scene. Notify its
+  // host only after the new controller, pages and editor agree.
+  let endPreview: (() => void) | undefined;
+  function detachPlacement(): void {
+    endPreview ??= input?.placement.detach();
+  }
+
+  function flushPlacement(): void {
+    if (mutationDepth) {
+      return;
+    }
+    const notify = endPreview;
+    endPreview = undefined;
+    notify?.();
+  }
+
+  // An onPreview cancellation can install a new scene or request another
+  // fit. Finish the camera command before handing control back to the host.
+  function finishNavigation(): void {
+    navigation?.cancel();
+    flushPlacement();
+  }
+
   function stopFrames(): void {
     deferredSurfaceFrame = false;
     continuous = false;
@@ -781,6 +884,7 @@ export function installEngine(
     if (state === 'ready') {
       graphHost.onBackendReady();
     } else {
+      detachPlacement();
       discardPresentation();
       stopFrames();
       if (state === 'lost') {
@@ -852,8 +956,12 @@ export function installEngine(
       }
       graphHost.flushFailure();
     } finally {
-      if (stateNotification !== undefined) {
-        flushBackendState();
+      try {
+        if (stateNotification !== undefined) {
+          flushBackendState();
+        }
+      } finally {
+        flushPlacement();
       }
     }
   }
@@ -969,7 +1077,7 @@ export function installEngine(
     if (confirmSurfaceSize()) {
       applyFit();
     }
-    navigation?.cancel();
+    finishNavigation();
   }
 
   function resize(width: number, height: number): void {
@@ -1005,6 +1113,7 @@ export function installEngine(
     } else if (wasAwaiting && presentedView()) {
       input?.flush(true);
     }
+    flushPlacement();
   }
 
   function applyMotion(): void {
@@ -1018,6 +1127,7 @@ export function installEngine(
       } else if (preparing) {
         invalidate();
       }
+      flushPlacement();
     }
   }
 
@@ -1097,6 +1207,7 @@ export function installEngine(
   let frameHeightCss: number;
   let frameShape: number;
   let frameInteraction: number;
+  let frameGesture: number;
   let frameCache: number | undefined;
   let frameDebug: DebugFlags;
   let framePreviews: number;
@@ -1114,6 +1225,7 @@ export function installEngine(
     frameHeightCss = camera.heightCss;
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
+    frameGesture = input?.placement.revision ?? 0;
     frameCache = cache?.revision;
     frameDebug = debug;
     framePreviews = previewRevision;
@@ -1143,6 +1255,7 @@ export function installEngine(
       camera.heightCss === frameHeightCss &&
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
+      frameGesture === (input?.placement.revision ?? 0) &&
       cache?.revision === frameCache &&
       debug === frameDebug &&
       previewRevision === framePreviews &&
@@ -1191,7 +1304,7 @@ export function installEngine(
       return;
     }
     let stagedHighlights: typeof highlights;
-    let committedFrame = false;
+    committedFrame = false;
     const token = lifetime;
     const currentScene = scene;
     let widthPx = 0;
@@ -1233,9 +1346,7 @@ export function installEngine(
               next.snapshot,
               next.world,
               'highlight:' + ++generation,
-              debug,
-              true,
-              highlights?.retained,
+              { debug, lod: true, previous: highlights?.retained },
             );
           }
           assertPyramidAttached(binding.snapshot);
@@ -1375,6 +1486,7 @@ export function installEngine(
       }
       if (updates) {
         stagedHighlights = overlay;
+        frameHighlights = updates;
         batchHighlights(() => overlay!.apply(updates));
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -1431,11 +1543,32 @@ export function installEngine(
           return;
         }
       }
+      let hint: PlacementOverlay | undefined;
+      if (binding.kind === 'explicit' && binding.placement) {
+        batchHighlights(() => {
+          hint = input!.placement.prepare(
+            renderer,
+            camera,
+            candidate,
+            preparedLod?.mandatoryRemaining ?? Infinity,
+          );
+          if (!candidate && canSubmit()) {
+            overlay!.prepareDirect(chunks, camera, frustum.marginCss);
+          }
+        });
+        if (!canSubmit()) {
+          continuous = false;
+          if (frameReady()) {
+            invalidate();
+          }
+          return;
+        }
+      }
       let expected: number | undefined;
       if (candidate) {
         let rows: number | null = null;
         renderer.batchSceneChunks(() => {
-          rows = preparedLod!.append(candidate!, drawIds, canSubmit, edge);
+          rows = preparedLod!.append(candidate!, drawIds, canSubmit, edge, hint);
         }, true);
         if (rows === null || !frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -1459,6 +1592,7 @@ export function installEngine(
             edge.append(drawIds);
           }
         }
+        hint?.append(drawIds);
       }
       if (!presentation!.isPrepared() || !frameViewIntact()) {
         presentation!.discard();
@@ -1756,8 +1890,15 @@ export function installEngine(
       candidate = undefined;
       preparing = false;
       continuous = committedFrame && frameQueued;
+      const affected = frameHighlights;
+      frameHighlights = undefined;
       if (stagedHighlights && stagedHighlights === highlights) {
-        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+        const restore = affected === null ? null : presentation!.restoreHighlights(affected ?? []);
+        if (!restore) {
+          batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+        } else if (restore.length) {
+          batchHighlights(() => highlights!.apply(restore));
+        }
       }
     }
   }
@@ -1795,7 +1936,7 @@ export function installEngine(
     active();
     camera.panBy(x, y);
     fit = null;
-    navigation?.cancel();
+    finishNavigation();
   }
 
   function zoomAt(x: number, y: number, factor: number): void {
@@ -1803,7 +1944,7 @@ export function installEngine(
     camera.zoomAt(x, y, factor);
     resizeAnchor = null;
     fit = null;
-    navigation?.cancel();
+    finishNavigation();
   }
 
   function zoomFromPointer(x: number, y: number, factor: number): void {
@@ -1815,7 +1956,7 @@ export function installEngine(
     if (resizing && !resizeAnchor && camera.zoom !== previousZoom) {
       resizeAnchor = { x, y, zoom: previousZoom };
     }
-    navigation?.cancel();
+    finishNavigation();
   }
 
   function clearSampleStats(): void {
@@ -1883,7 +2024,9 @@ export function installEngine(
     staging = undefined;
     residentRevision = 0;
     const previous = scene;
+    detachPlacement();
     scene = null;
+    placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
     }
@@ -1930,6 +2073,7 @@ export function installEngine(
     try {
       renderer?.commitSceneChunks(() => {
         graphHost.dropPending();
+        input?.placement.release(renderer);
         outgoing.disposeHighlights();
         if (clearPreviews) {
           previews?.clear();
@@ -2081,6 +2225,7 @@ export function installEngine(
     const renderer = installationBackend();
     const current = () => scene === next && renderer.state !== 'failed';
     const replacingSnapshot = previous?.source !== next.source;
+    const replacingPlacement = !changingPack && !!(previous?.placement || next.placement);
     const initialDebug = debug;
     const needsControllerScene = replacingSnapshot || controller?.snapshot !== next.snapshot;
     const replacingRegions = !!previous?.lod !== !!next.lod;
@@ -2092,8 +2237,7 @@ export function installEngine(
       next.snapshot,
       next.world,
       'highlight:' + revision,
-      debug,
-      !!next.lod,
+      { debug, lod: !!next.lod, editable: !!next.placement },
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2118,8 +2262,12 @@ export function installEngine(
         }
       }
       previous?.labels?.cache.clear();
+      detachPlacement();
       scene = next;
-      if (replacingSnapshot) {
+      if (!changingPack) {
+        placement.install();
+      }
+      if (replacingSnapshot || replacingPlacement) {
         if (hadShownLabels) {
           attachment!.canvas.style.visibility = 'hidden';
         }
@@ -2138,7 +2286,7 @@ export function installEngine(
           shapeRevision++;
         }
         previewsDirty = true;
-      } else if (replacingSnapshot || replacingRegions) {
+      } else if (replacingSnapshot || replacingRegions || replacingPlacement) {
         discardPresentation();
         regions = undefined;
         selection = undefined;
@@ -2149,6 +2297,9 @@ export function installEngine(
         }
       }
       renderer.commitSceneChunks(() => {
+        if (replacingPlacement || changingPack) {
+          input?.placement.release(renderer);
+        }
         if (changingPack) {
           previews!.clear();
         }
@@ -2315,6 +2466,7 @@ export function installEngine(
     mutate(() => {
       try {
         scene = binding;
+        placement.install();
         bindController(
           binding.snapshot,
           resetInteraction,
@@ -2527,6 +2679,7 @@ export function installEngine(
       keys,
       accessibilityOptions?.receiver,
       attachInput,
+      () => placement.editor?.cancel() ?? false,
     );
 
     function attachInput(handle: RuntimeAccessibilityHandle) {
@@ -2556,6 +2709,13 @@ export function installEngine(
           canResolve,
           canPick,
           shapeRevision: () => shapeRevision,
+          placement: {
+            scene: explicitScene,
+            regions: () => regions,
+            allow: placement.allow,
+            move: placement.move,
+            invalidate,
+          },
           resolve(source, xCss, yCss, needsHit, detail) {
             const next = source === 'candidate';
             return pickScene(
@@ -2584,8 +2744,11 @@ export function installEngine(
       binding.snapshot,
       world,
       'highlight:' + generation,
-      debug,
-      !!binding.lod,
+      {
+        debug,
+        lod: !!binding.lod,
+        editable: binding.kind === 'explicit' && !!binding.placement,
+      },
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
@@ -2682,7 +2845,11 @@ export function installEngine(
         try {
           pendingHighlights?.dispose();
         } finally {
-          disposeHighlights();
+          try {
+            disposeHighlights();
+          } finally {
+            flushPlacement();
+          }
         }
       }
     }
@@ -2697,6 +2864,7 @@ export function installEngine(
   ): void {
     alive();
     if (next === null) {
+      check(sceneOptions?.placement === undefined, 'Placement requires a packed grid snapshot');
       revoke(undefined, true);
       return;
     }
@@ -2708,6 +2876,7 @@ export function installEngine(
     if (isSource(next)) {
       const current = scene;
       const options = sceneOptions as PyramidSceneOptions | undefined;
+      check(options?.placement === undefined, 'Placement requires a packed grid snapshot');
       check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
       const budget = sourceBudget(options);
       const nextPack = options?.worldPack;
@@ -2735,7 +2904,7 @@ export function installEngine(
       return;
     }
     check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
-    if (previous && sameStyle(previous, settings)) {
+    if (previous && !previous.placement && !settings.placement && sameStyle(previous, settings)) {
       replaceLabels(previous, names, labelRev);
       // A setScene call supersedes a pending installation even if it can
       // reuse every page. setLabels alone leaves that lifetime unchanged.
@@ -2819,6 +2988,9 @@ export function installEngine(
 
   let terminalError: Error | null = null;
   const engine: Engine = {
+    get placement() {
+      return placement.editor;
+    },
     get pyramid() {
       return pyramid?.state === 'ready' ? navigation!.installation : null;
     },
@@ -2922,6 +3094,7 @@ export function installEngine(
         }
         if (shown && (changedSummary || (displayed && reshaped.includes(displayed)))) {
           shapeRevision++;
+          detachPlacement();
         }
         if (reshaped.length > 0) {
           highlights?.patch(id, displayed);
@@ -2989,7 +3162,7 @@ export function installEngine(
         if (graphHost.active && !scene && fit?.automatic && fit.bounds && confirmSurfaceSize()) {
           applyFit();
         }
-        navigation?.cancel();
+        finishNavigation();
       }
     },
     setTheme(next, mono = false) {
@@ -3020,7 +3193,7 @@ export function installEngine(
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
       fit = null;
       resizeAnchor = null;
-      navigation?.cancel();
+      finishNavigation();
     },
     fitBounds(bounds, fitOptions) {
       const { token } = active();

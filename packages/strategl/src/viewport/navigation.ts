@@ -12,11 +12,21 @@ interface Contact {
   x: number;
   y: number;
   valid: boolean;
+  readonly action: PointerAction | undefined;
+}
+
+/** A surface action may claim the whole contact or just its drag.
+ * The tap can expire over a different face before travel reaches the threshold. */
+export interface PointerAction {
+  readonly blocksTap: boolean;
+  move(x: number, y: number, dragging: boolean): void;
+  release(x: number, y: number, dragging: boolean): void;
 }
 
 interface PointerNavigation<Press> {
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
+  readonly active: boolean;
   readonly keys: SurfaceKeys;
   canNavigate(): boolean;
   size(): { readonly width: number; readonly height: number };
@@ -24,10 +34,11 @@ interface PointerNavigation<Press> {
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   /** A null press still allows a drag. */
-  startTap(x: number, y: number): Press | null;
+  startTap(event: PointerEvent): Press | null;
+  interrupt(): void;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
-  hover(x: number, y: number, accepted: boolean): void;
+  hover(x: number, y: number, accepted: boolean, mouse: boolean): void;
   clearHover(): void;
 }
 
@@ -58,12 +69,19 @@ function gestureSpan(resolved: number, observed: number, rounded: number): numbe
   return Math.round(observed) === rounded ? observed : rounded;
 }
 
-export function attachNavigation<Press>(
+export function attachNavigation<Press extends { readonly action: PointerAction | undefined }>(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   view: Window & typeof globalThis,
   pointer?: PointerNavigation<Press>,
-): { readonly trackingPress: boolean; reset(): void; recheck(): void; dispose(): void } {
+): {
+  readonly trackingPress: boolean;
+  reset(): void;
+  focus(): boolean;
+  abandon(id: number): void;
+  recheck(): void;
+  dispose(): void;
+} {
   let disposed = false;
   const contacts: Contact[] = [];
   const style = view.getComputedStyle(surface);
@@ -77,6 +95,7 @@ export function attachNavigation<Press>(
   let panY = 0;
   let dragging = false;
   let startingId: number | undefined;
+  let secondaryDown: WeakSet<PointerEvent> | undefined;
   let press: Press | null = null;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
@@ -93,6 +112,7 @@ export function attachNavigation<Press>(
     for (const contact of contacts) {
       contact.valid = false;
     }
+    pointer?.interrupt();
   }
 
   function usable(rect: DOMRect): boolean {
@@ -123,6 +143,7 @@ export function attachNavigation<Press>(
     // the in-flight hit at the original position.
     if (startingId === id) {
       startingId = undefined;
+      pointer?.interrupt();
     }
   }
 
@@ -188,17 +209,17 @@ export function attachNavigation<Press>(
     }
   }
 
-  function startTap(x: number, y: number): Press | null {
+  function startTap(event: PointerEvent): Press | null {
     const root = focusScope();
     const previous = root.activeElement;
     if (previous === surface) {
-      return pointer!.startTap(x, y);
+      return pointer!.startTap(event);
     }
     // Before the first surface focus there is no surface blur. Catch even
     // a temporary transfer, then check for blur without a new focus target.
     root.addEventListener('focusin', interruptOnFocusChange, true);
     try {
-      const tap = pointer!.startTap(x, y);
+      const tap = pointer!.startTap(event);
       if (root.activeElement !== previous) {
         interruptOnFocusChange();
       }
@@ -222,6 +243,12 @@ export function attachNavigation<Press>(
     ) {
       return;
     }
+    if (secondaryDown?.has(event)) {
+      // Capture already interrupted the drag. This contact cannot start
+      // a new tap on the object underneath it.
+      event.preventDefault();
+      return;
+    }
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     if (!usable(rect) || !allowsPoint(x, y, rect)) {
@@ -235,17 +262,24 @@ export function attachNavigation<Press>(
     startingId = event.pointerId;
     const tap =
       pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
-        ? startTap(x, y)
+        ? startTap(event)
         : null;
     if (startingId !== event.pointerId) {
       return;
     }
     startingId = undefined;
-    surface.setPointerCapture(event.pointerId);
-    const contact = { id: event.pointerId, x, y, valid: true };
+    try {
+      surface.setPointerCapture(event.pointerId);
+    } catch (error) {
+      if (tap?.action) {
+        pointer!.interrupt();
+      }
+      throw error;
+    }
+    const contact = { id: event.pointerId, x, y, valid: true, action: tap?.action };
     contacts.push(contact);
     dragging = contacts.length > 1;
-    press = tap;
+    press = contact.action?.blocksTap ? null : tap;
     if (!dragging) {
       startX = panX = x;
       startY = panY = y;
@@ -264,7 +298,7 @@ export function attachNavigation<Press>(
       pointer?.clearHover();
     } else if (contacts[0] === contact && !dragging && event.pointerType !== 'touch') {
       // The mouse can press without moving after blur cleared its position.
-      pointer?.hover(contact.x, contact.y, true);
+      pointer?.hover(contact.x, contact.y, true, event.pointerType === 'mouse');
     }
   }
 
@@ -278,6 +312,7 @@ export function attachNavigation<Press>(
         event.clientX,
         event.clientY,
         !event.defaultPrevented && !pathHasControl(event.composedPath(), view),
+        event.pointerType === 'mouse',
       );
     }
   }
@@ -341,6 +376,9 @@ export function attachNavigation<Press>(
           for (const { clientX, clientY } of samples) {
             if (clientX !== c.x || clientY !== c.y) {
               trackTravel(clientX, clientY, rect);
+              if (!dragging && c.action?.blocksTap && contacts[0] === c) {
+                c.action.move(clientX, clientY, false);
+              }
               if (dragging || contacts[0] !== c) {
                 break;
               }
@@ -350,6 +388,14 @@ export function attachNavigation<Press>(
         if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) {
           return;
         }
+      }
+      if (c.action && (dragging || c.action.blocksTap)) {
+        if (event.defaultPrevented) {
+          pointer!.interrupt();
+        } else {
+          c.action.move(c.x, c.y, dragging);
+        }
+        return;
       }
       if (event.defaultPrevented) {
         // A consumed move still counts as travel for tap classification.
@@ -434,7 +480,7 @@ export function attachNavigation<Press>(
       reportHover(event);
       return;
     }
-    const contact = contacts[index];
+    const contact = contacts[index]!;
     const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
@@ -445,19 +491,22 @@ export function attachNavigation<Press>(
     const crossed = usablePoint && !dragging && exceedsRadius(x, y);
     // A nested drag during the hit test owns its own camera delta.
     const pan =
+      !contact.action &&
       usablePoint &&
       contacts.length === 1 &&
-      contact!.valid &&
+      contact.valid &&
       (dragging || (crossed && containsPoint(x, y, rect)));
-    const tap =
-      press !== null &&
-      !crossed &&
+    const accepted =
       usablePoint &&
       !event.defaultPrevented &&
       event.button === 0 &&
       !event.altKey &&
       !event.ctrlKey &&
-      !event.metaKey &&
+      !event.metaKey;
+    const tap =
+      press !== null &&
+      !crossed &&
+      accepted &&
       !pathHasControl(event.composedPath(), view) &&
       pointer!.checkTap(press, x, y, rect)
         ? press
@@ -468,7 +517,19 @@ export function attachNavigation<Press>(
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
+    const travel = dragging || crossed;
     end(index, event.pointerId);
+    if (contact.action) {
+      if (
+        !accepted ||
+        ((travel || contact.action.blocksTap) &&
+          (event.shiftKey || pathHasControl(event.composedPath(), view)))
+      ) {
+        pointer!.interrupt();
+      } else {
+        contact.action.release(x, y, travel);
+      }
+    }
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
     }
@@ -486,7 +547,11 @@ export function attachNavigation<Press>(
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
+      const action = contacts[index]!.action;
       end(index, event.pointerId);
+      if (action) {
+        pointer!.interrupt();
+      }
       pointer?.clearHover();
     }
   }
@@ -500,6 +565,7 @@ export function attachNavigation<Press>(
     while (contacts.length) {
       release(contacts.pop()!.id);
     }
+    pointer?.interrupt();
   }
 
   function blur(): void {
@@ -604,10 +670,27 @@ export function attachNavigation<Press>(
   surface.addEventListener('blur', blur, options);
   view.addEventListener('blur', blur, options);
   if (pointer) {
+    surface.ownerDocument.addEventListener(
+      'visibilitychange',
+      () => {
+        if (surface.ownerDocument.hidden && pointer.active) {
+          pointer.interrupt();
+        }
+      },
+      options,
+    );
     surface.addEventListener('keyup', pointer.keys.release, { ...options, capture: true });
     view.addEventListener(
       'pointerdown',
       (event) => {
+        if (pointer.active) {
+          if (contacts.length || startingId !== undefined) {
+            (secondaryDown ??= new WeakSet()).add(event);
+            pointer.interrupt();
+          } else if (event.pointerType !== 'mouse' || !event.composedPath().includes(surface)) {
+            pointer.interrupt();
+          }
+        }
         if (
           press !== null &&
           event.pointerType === 'touch' &&
@@ -624,6 +707,22 @@ export function attachNavigation<Press>(
       return press !== null;
     },
     reset,
+    focus() {
+      if (disposed || contacts.length || startingId !== undefined) {
+        return false;
+      }
+      surface.focus({ preventScroll: true });
+      return !disposed && focusScope().activeElement === surface;
+    },
+    abandon(id: number) {
+      if (startingId === id) {
+        startingId = undefined;
+      }
+      const index = contactIndex(id);
+      if (index >= 0) {
+        end(index, id);
+      }
+    },
     recheck() {
       if (press !== null) {
         const contact = contacts[0]!;

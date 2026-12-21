@@ -6,6 +6,7 @@ import {
 } from '../src/interaction/target-index.js';
 import type { Bounds, SceneSnapshot } from '../src/layout.js';
 import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import type { OwnedWebGL2Backend } from '../src/render/webgl2.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
@@ -71,40 +72,37 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
   const index =
     binding.storage === 'pyramid'
       ? buildPyramidTargetIndex(binding.snapshot)
-      : buildTargetIndex(binding.snapshot);
+      : buildTargetIndex(binding.snapshot, binding.placement ? binding.targets : undefined);
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
-  binding.install({
+  const backend: Pick<OwnedWebGL2Backend, 'installSceneChunk' | 'setChunk' | 'setOverlay'> = {
     installSceneChunk(id, chunk, overlay) {
       pages.set(id, chunk.source);
       if (overlay) {
         overlays.set(id, overlay);
       }
     },
-  });
-  const highlights = createHighlights(
-    {
-      setChunk(id, chunk) {
-        if (chunk) {
-          pages.set(id, chunk);
-        } else {
-          pages.delete(id);
-        }
-      },
-      setOverlay(id, overlay) {
-        if (overlay) {
-          overlays.set(id, overlay);
-        } else {
-          overlays.delete(id);
-        }
-      },
+    setChunk(id, chunk) {
+      if (chunk) {
+        pages.set(id, chunk);
+      } else {
+        pages.delete(id);
+        overlays.delete(id);
+      }
     },
-    snapshot,
-    world,
-    'probe',
-    {},
-    true,
-  );
+    setOverlay(id, overlay) {
+      if (overlay) {
+        overlays.set(id, overlay);
+      } else {
+        overlays.delete(id);
+      }
+    },
+  };
+  binding.install(backend);
+  const highlights = createHighlights(backend, snapshot, world, 'probe', {
+    lod: true,
+    editable: binding.kind === 'explicit' && !!binding.placement,
+  });
   function instanceCount(id: string, frame: RenderFrame) {
     const chunk = pages.get(id)!;
     let count = 0;
@@ -248,5 +246,5 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     }
     return owners;
   }
-  return { binding, index, replay, decode, groundAt, pages };
+  return { binding, index, replay, decode, groundAt, pages, backend };
 }

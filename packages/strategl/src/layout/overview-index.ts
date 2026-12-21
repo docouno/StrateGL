@@ -8,6 +8,7 @@ import {
   typedArrayByteOffset,
 } from '../guards.js';
 import {
+  createTreeRefit,
   INDEX_BATCH,
   packTreeSteps,
   RADIX_SORT_THRESHOLD,
@@ -17,11 +18,11 @@ import {
   validatePackedTree,
 } from './packed-tree.js';
 import type { PyramidObject } from './pyramid.js';
-import type { Bounds } from './snapshot.js';
+import { sameBounds, type Bounds } from './snapshot.js';
 import { drain } from './steps.js';
 import type { SummaryShape } from './summary.js';
 
-/** One immutable buffer per overview. Peaks and block heights can change in place. */
+/** One buffer per packed tree. Bounds refits preserve the permutation. */
 export interface OverviewIndex {
   readonly dimensions: 3;
   readonly boxes: Float64Array<ArrayBuffer>;
@@ -165,6 +166,63 @@ export function buildOverviewIndex(
   objects: readonly PyramidObject[] = [],
 ): OverviewIndex {
   return drain(buildOverviewIndexSteps(regions, objects));
+}
+
+// Heights, population and the clipped runs can change without altering a
+// single index entry. Rows still point into the region's current cells.
+function sameSection(previous: Region, next: Region): boolean {
+  return (
+    sameBounds(previous.bounds, next.bounds) &&
+    previous.cells.length === next.cells.length &&
+    next.cells.every((cell, i) => {
+      const old = previous.cells[i]!;
+      return (
+        cell === old ||
+        ((cell.far || cell.count > 0) === (old.far || old.count > 0) &&
+          sameBounds(cell.bounds, old.bounds))
+      );
+    })
+  );
+}
+
+/** A cell may disappear, leaving its region and all later leaf addresses intact.
+ * The top tree never changes its permutation, so its part ranges remain valid. */
+export function buildPlacementOverview(
+  regions: readonly Region[],
+  owners: Int32Array,
+): {
+  readonly index: OverviewIndex;
+  readonly sections: readonly OverviewIndex[];
+  prepareMove(changes: ReadonlyMap<number, Region>): () => void;
+} {
+  const top = buildOverviewIndex(regions.map(({ bounds }) => ({ bounds, cells: [] })));
+  const refit = createTreeRefit(top);
+  const sections: OverviewIndex[] = [];
+  for (const [i, region] of regions.entries()) {
+    const owner = owners[i]!;
+    sections.push(owner === i ? buildOverviewIndex([region]) : sections[owner]!);
+  }
+  return {
+    index: top,
+    sections,
+    prepareMove(changes: ReadonlyMap<number, Region>) {
+      const staged = new Map<number, OverviewIndex>();
+      for (const [i, region] of changes) {
+        if (owners[i] === i && !sameSection(regions[i]!, region)) {
+          staged.set(i, buildOverviewIndex([region]));
+        }
+      }
+      return () => {
+        for (const [i, { bounds }] of changes) {
+          const section = staged.get(owners[i]!);
+          if (section) {
+            sections[i] = section;
+            refit(i, bounds);
+          }
+        }
+      };
+    },
+  };
 }
 
 /** Inclusive part range per internal node of a resident overview. Spatial

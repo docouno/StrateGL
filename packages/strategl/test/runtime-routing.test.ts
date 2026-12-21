@@ -379,7 +379,7 @@ it('captures snapshot metadata once and resists shadowed iterators, lengths and 
   expect(bound.lod!.detail).toEqual(reference.lod!.detail);
   expect(bound.routing).toBeDefined();
   const noopBackend = { setChunk() {}, setOverlay() {} };
-  expect(() => createHighlights(noopBackend, control, world, 'hl:', {}, false)).not.toThrow();
+  expect(() => createHighlights(noopBackend, control, world, 'hl:')).not.toThrow();
 
   // A mutating edge ID getter must be read once and never bypass duplicate detection.
   const dup = packScene(layout);
@@ -578,8 +578,7 @@ it('drops highlight writes if disposed reentrantly while reading lazy entity att
     snapshot,
     world,
     'hl:',
-    {},
-    true,
+    { lod: true },
   );
   const binding = prepareScene(snapshot, world, 'reentrant-hl', { lod: { maxInstances: 500 } });
   const index = buildTargetIndex(snapshot);
@@ -1052,7 +1051,7 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
     },
   };
   const controller = createInteractionController({ snapshot: snap });
-  const highlights = createHighlights(backend, snap, world, 're:', {}, false);
+  const highlights = createHighlights(backend, snap, world, 're:');
   const nodeA = snap.nodes[0]!;
   const nodeB = snap.nodes[1]!;
   const attrsB = nodeB.attributes;
@@ -1131,7 +1130,7 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   const detachSnap = packScene(layout);
   const detachCtrl = createInteractionController({ snapshot: detachSnap });
   detachCtrl.select('a');
-  const detachHighlights = createHighlights(backend, detachSnap, world, 'dh:', {}, false);
+  const detachHighlights = createHighlights(backend, detachSnap, world, 'dh:');
   const targetA = detachCtrl.getHighlights();
   const nodeBuf = detachSnap.chunks[0]!.nodes.entityIndex.buffer;
   structuredClone(nodeBuf, { transfer: [nodeBuf] });
@@ -1271,7 +1270,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     },
   };
   const originCtrl = createInteractionController({ snapshot: originSnap });
-  const originHighlights = createHighlights(originBackend, originSnap, world, 'oh:', {}, false);
+  const originHighlights = createHighlights(originBackend, originSnap, world, 'oh:');
   originCtrl.select('a');
   originHighlights.sync(originCtrl.getHighlights());
   const originBuf = originSnap.chunks[0]!.origin.buffer;
@@ -1325,8 +1324,6 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     flushSnap,
     world,
     'fl:',
-    {},
-    false,
   );
   flushCtrl.select('a');
   flushHighlights.sync(flushCtrl.getHighlights());
@@ -1355,7 +1352,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       expect(failRegistered.has(id)).toBe(true);
     },
   };
-  const failHighlights = createHighlights(failBackend, failSnap, world, 'fail:', {}, false);
+  const failHighlights = createHighlights(failBackend, failSnap, world, 'fail:');
   failCtrl.select('a');
   failHighlights.sync(failCtrl.getHighlights());
   const droppedSelectedIds = Array.from(failRegistered);
@@ -1416,7 +1413,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       }
     },
   };
-  const lodHighlights = createHighlights(lodBackend, lodSnap, world, 'lod:', {}, true);
+  const lodHighlights = createHighlights(lodBackend, lodSnap, world, 'lod:', { lod: true });
   lodCtrl.select('a');
   lodHighlights.sync(lodCtrl.getHighlights());
   const lodView = {
@@ -1489,8 +1486,6 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     dispSnap,
     world,
     'dt:',
-    {},
-    false,
   );
   dispCtrl.select('a');
   dispHighlights.sync(dispCtrl.getHighlights());
@@ -1598,8 +1593,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       dbgSnap,
       world,
       isLod ? 'dbg-lod:' : 'dbg-dir:',
-      { footprint: true },
-      isLod,
+      { debug: { footprint: true }, lod: isLod },
     );
     dbgCtrl.select('a');
     if (isLod) {

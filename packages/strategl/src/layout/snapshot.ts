@@ -18,6 +18,18 @@ export interface Bounds {
   readonly maxHeightZ: number;
 }
 
+export function sameBounds(a: Bounds, b: Bounds): boolean {
+  return (
+    a === b ||
+    (a.minU === b.minU &&
+      a.minV === b.minV &&
+      a.minZ === b.minZ &&
+      a.maxU === b.maxU &&
+      a.maxV === b.maxV &&
+      a.maxHeightZ === b.maxHeightZ)
+  );
+}
+
 export interface Chunk {
   readonly cellU: number;
   readonly cellV: number;
