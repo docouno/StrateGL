@@ -10,8 +10,9 @@ import {
   type FarBucket,
   type ItemPeakComparator,
 } from './summary-far.js';
+import { buildFieldGrid, patchFieldGrid, type FieldGrid } from './summary-field.js';
 import { MAX_ROWS } from './summary-partition.js';
-import { stableSort } from './summary-sort.js';
+import { cellIndex, stableSort } from './summary-sort.js';
 import type { SummaryPeak } from './summary.js';
 
 export const NEAR_GRID_STEP = 8;
@@ -47,7 +48,7 @@ export type SummaryItem = Pick<SummaryPeak, 'id' | 'height' | 'heightEnvelope' |
 
 export interface GridMember {
   peak: SummaryItem;
-  /** Stable member order shared by all ancestor grids. */
+  /** Position in a fixed membership list, or the terminal number for placement. */
   order: number;
 }
 
@@ -68,7 +69,7 @@ export interface FarSummaryGrid {
   readonly cells: SummaryCell[];
 }
 
-export type SummaryGrid = NearSummaryGrid | FarSummaryGrid;
+export type SummaryGrid = NearSummaryGrid | FarSummaryGrid | FieldGrid;
 
 /** Shared near/far step threshold used by grid summaries and unit slot sub-bucketing. */
 export function farStepFor(
@@ -128,25 +129,14 @@ function sameItem(a: SummaryItem, b: SummaryItem | null): boolean {
 function memberCell(
   cells: readonly SummaryCell[],
   fragment: PackedFragment,
-  member: SummaryPeak,
+  member: SummaryItem,
 ): number {
   // Match the sorted sparse grid. Use the same origin-relative midpoint as construction.
   const u =
     Math.floor((member.u - fragment.u + member.spanU / 2) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
   const v =
     Math.floor((member.v - fragment.v + member.spanV / 2) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
-  let lo = 0;
-  let hi = cells.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const cell = cells[mid]!;
-    if (cell.v < v || (cell.v === v && cell.u < u)) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
+  return cellIndex(cells, u, v);
 }
 
 export function checkGridBox(box: Box, parent?: Box): void {
@@ -599,11 +589,18 @@ export function* buildGridSteps(
   end: number,
   peak: SummaryPeak | null,
   exact: boolean,
-  shared?: Map<GridMember, SharedCell>,
-  editable = true,
-  better: ItemPeakComparator = defaultBetterItem,
+  options: {
+    readonly shared?: Map<GridMember, SharedCell>;
+    readonly editable?: boolean;
+    readonly better?: ItemPeakComparator;
+    readonly field?: { readonly first: number; readonly limit: number };
+  },
 ): Generator<void, SummaryGrid> {
+  const { field, shared, editable = true, better = defaultBetterItem } = options;
   const grid = gridFor(fragment, bounds, end - start, exact);
+  if (grid.far && field) {
+    return buildFieldGrid(fragment, grid, members, start, end, peak, field.first, field.limit);
+  }
   return grid.far && peak
     ? yield* buildFarGridSteps(fragment, grid, members, start, end, peak, editable, better)
     : yield* buildNearGridSteps(fragment, members, start, end, peak, shared);
@@ -617,6 +614,9 @@ export function editGrid(
   previous: SummaryPeak,
   peak: SummaryPeak,
 ): CellEdit {
+  if ('field' in grid) {
+    return patchFieldGrid(grid, fragment, member, replacement, previous, peak);
+  }
   if ('buckets' in grid) {
     return editFarGrid(fragment, grid.buckets, member, replacement, previous, peak);
   }
@@ -635,4 +635,64 @@ export function editGrid(
     return measureCell(grid.cells[index]!, group, peak, replacement);
   });
   return { cells, nextCells, visited };
+}
+
+/** A grounded unit contributes one center and one whole intersection. Large
+ * neighbors can still cover this cell without their centers being in it. */
+export function moveNearGrid(
+  grid: NearSummaryGrid,
+  fragment: PackedFragment,
+  removed: GridMember | undefined,
+  added: GridMember | undefined,
+  previous: SummaryPeak | null,
+  peak: SummaryPeak | null,
+): NearSummaryGrid {
+  const cells = grid.cells.slice();
+  const groups = grid.groups.slice();
+  function update(member: GridMember, delta: number): void {
+    const item = member.peak;
+    const u = Math.floor((item.u - fragment.u) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
+    const v = Math.floor((item.v - fragment.v) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
+    const at = cellIndex(cells, u, v);
+    const found = cells[at]?.u === u && cells[at].v === v;
+    const occupiedArea = (found ? cells[at]!.occupiedArea : 0) + delta;
+    if (!occupiedArea) {
+      cells.splice(at, 1);
+      groups.splice(at, 1);
+      return;
+    }
+    const current = found ? groups[at]! : [];
+    const group =
+      delta < 0
+        ? current.filter((entry) => entry !== member)
+        : [...current, member].sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
+    const draft = {
+      u,
+      v,
+      spanU: Math.min(NEAR_GRID_STEP, fragment.spanU - u),
+      spanV: Math.min(NEAR_GRID_STEP, fragment.spanV - v),
+      occupiedArea,
+      group,
+    };
+    const slots = group.map((entry) => entry.peak);
+    const maxHeightZ = slots.reduce((z, slot) => Math.max(z, slot.heightEnvelope), 0);
+    const cell = measureCell(support(fragment, draft, slots, maxHeightZ), group, peak);
+    cells.splice(at, Number(found), cell);
+    groups.splice(at, Number(found), group);
+  }
+  if (removed) {
+    update(removed, -1);
+  }
+  if (added) {
+    update(added, 1);
+  }
+  // The old or new leader can be in an otherwise unchanged cell.
+  if (previous?.id !== peak?.id) {
+    const other = removed ? peak : previous;
+    if (other) {
+      const index = memberCell(cells, fragment, other);
+      cells[index] = measureCell(cells[index]!, groups[index]!, peak);
+    }
+  }
+  return { cells, groups };
 }

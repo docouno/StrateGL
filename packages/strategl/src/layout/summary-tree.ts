@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import type { Box } from './graph.js';
-import type { Container, Port } from './model.js';
+import type { Container, LayoutLeaf, Port } from './model.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import { drain } from './steps.js';
 import { checkDisjointSteps, checkGridBox } from './summary-grid.js';
@@ -133,12 +133,80 @@ function keepExact(part: Part): void {
   }
 }
 
-function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Generator<void> {
+// A cell vacated by an edit must have the same owner after a reload. Split the
+// physical field, including reserve, rather than its current set of occupants.
+// Each split leaves a whole routing lane between its two rectangles.
+function partitionField(
+  fragmentIndex: number,
+  grid: NonNullable<LayoutLeaf['grid']>,
+  rows: SummaryRow[],
+): Part {
+  function split(x: number, y: number, columns: number, count: number, items: SummaryRow[]): Part {
+    const minU = grid.u + x * SLOT_PITCH;
+    const minV = grid.v + y * SLOT_PITCH;
+    const children: Part[] = [];
+    if (columns * count > MAX_ROWS) {
+      const vertical = columns >= count;
+      const half = Math.floor((vertical ? columns : count) / 2);
+      const cut = (vertical ? minU : minV) + half * SLOT_PITCH;
+      const left: SummaryRow[] = [];
+      const right: SummaryRow[] = [];
+      for (const row of items) {
+        ((vertical ? row.u : row.v) < cut ? left : right).push(row);
+      }
+      if (vertical) {
+        children.push(
+          split(x, y, half, count, left),
+          split(x + half, y, columns - half, count, right),
+        );
+      } else {
+        children.push(
+          split(x, y, columns, half, left),
+          split(x, y + half, columns, count - half, right),
+        );
+      }
+    }
+    const maxHeightZ = children.length
+      ? Math.max(children[0]!.bounds.maxHeightZ, children[1]!.bounds.maxHeightZ)
+      : items.reduce((z, row) => Math.max(z, row.maxPortZ ?? row.heightEnvelope), 0);
+    return {
+      kind: 'direct',
+      fragmentIndex,
+      children,
+      rows: children.length ? [] : items.map((row) => row.rank),
+      level: children.length ? Math.max(children[0]!.level, children[1]!.level) + 1 : 0,
+      tileU: x,
+      tileV: y,
+      bounds: {
+        minU,
+        minV,
+        minZ: 0,
+        maxU: minU + (columns - 1) * SLOT_PITCH + 1,
+        maxV: minV + (count - 1) * SLOT_PITCH + 1,
+        maxHeightZ,
+      },
+      extent: items.length ? SLOT_PITCH : 0,
+      exact: false,
+    };
+  }
+  return split(0, 0, grid.columns, grid.rows, rows);
+}
+
+function* subdivide(
+  source: SummarySource,
+  owner: Part,
+  rows: SummaryRow[],
+  leaf?: LayoutLeaf,
+): Generator<void> {
   const { fragments } = source;
   const { children, fragmentIndex } = owner;
   const fragment = fragments[fragmentIndex]!;
   const sortedRows = yield* stableSort(rows, (a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
-  if (!children.length && sortedRows.length <= MAX_ROWS) {
+  const grid = leaf?.grid?.occupied ? leaf.grid : undefined;
+  const capacity = grid
+    ? grid.columns * grid.rows + sortedRows.length - grid.occupied
+    : sortedRows.length;
+  if (!children.length && capacity <= MAX_ROWS) {
     yield* checkDisjointSteps(sortedRows, []);
     owner.rows = sortedRows.map((row) => row.rank);
     owner.extent = sortedRows.length ? SLOT_PITCH : 0;
@@ -206,9 +274,9 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
     } else {
       // Preserve the shelf and the space to either side of the direct leaf.
       // Its first occupied row and leftmost item have a one-unit inset.
-      const top = sortedRows[0]!.v - 1;
-      let left = Infinity;
-      for (let i = 0; i < sortedRows.length; i++) {
+      const top = leaf?.v ?? sortedRows[0]!.v - 1;
+      let left = leaf?.u ?? Infinity;
+      for (let i = 0; !leaf && i < sortedRows.length; i++) {
         left = Math.min(left, sortedRows[i]!.u - 1);
         if ((i + 1) % 4096 === 0) {
           yield;
@@ -233,26 +301,39 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
     }
   }
   if (sortedRows.length) {
-    const direct = yield* partitionSteps(
-      fragment,
-      sortedRows,
-      MAX_ROWS,
-      (row) => row,
-      (items): Part => ({
-        kind: 'direct',
+    const field =
+      grid &&
+      partitionField(
         fragmentIndex,
-        children: [],
-        rows: items.map((row) => row.rank),
-        level: 0,
-        tileU: 0,
-        tileV: 0,
-        bounds: rowBounds(source, items),
-        extent: SLOT_PITCH,
-        exact: false,
-      }),
-      (items) => branch('direct', items),
-      keepExact,
-    );
+        grid,
+        sortedRows.filter((item) => item.spanU === 1 && item.spanV === 1),
+      );
+    const sites = field
+      ? sortedRows.filter((item) => item.spanU !== 1 || item.spanV !== 1)
+      : sortedRows;
+    const shelf = sites.length
+      ? yield* partitionSteps(
+          fragment,
+          sites,
+          MAX_ROWS,
+          (row) => row,
+          (items): Part => ({
+            kind: 'direct',
+            fragmentIndex,
+            children: [],
+            rows: items.map((row) => row.rank),
+            level: 0,
+            tileU: 0,
+            tileV: 0,
+            bounds: rowBounds(source, items),
+            extent: SLOT_PITCH,
+            exact: false,
+          }),
+          (items) => branch('direct', items),
+          keepExact,
+        )
+      : undefined;
+    const direct = field && shelf ? branch('direct', [shelf, field]) : (field ?? shelf!);
     if (sortedChildren.length) {
       owner.children.push(direct);
       // A hand-placed scene can surround an unrelated primary with direct rows.
@@ -277,6 +358,7 @@ interface SummaryTreeParts {
 export function* buildSummaryTreeSteps(
   source: SummarySource,
   direct: SummaryRow[][],
+  placement?: readonly LayoutLeaf[],
 ): Generator<void, SummaryTreeParts> {
   const { fragments } = source;
   const byId = new Map<string, Part>();
@@ -336,6 +418,7 @@ export function* buildSummaryTreeSteps(
     }
   }
   check(root !== undefined, 'Missing summary root');
+  const leaves = placement && new Map(placement.map((leaf) => [leaf.logicalContainerId, leaf]));
   let visited = 0;
   for (const owner of parts) {
     const rows = direct[owner.fragmentIndex] ?? [];
@@ -344,7 +427,12 @@ export function* buildSummaryTreeSteps(
       visited = 0;
       yield;
     }
-    yield* subdivide(source, owner, rows);
+    yield* subdivide(
+      source,
+      owner,
+      rows,
+      leaves?.get(fragments[owner.fragmentIndex]!.logicalContainerId),
+    );
   }
   const order: SummaryTreeParts['order'] = [];
   const regionByFragment = new Int32Array(fragments.length);

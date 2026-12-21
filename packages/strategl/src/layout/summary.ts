@@ -1,21 +1,26 @@
 import { check, typedArrayLength } from '../guards.js';
 import type { RowAddress } from './handle.js';
+import type { LayoutLeaf } from './model.js';
 import type { PackedColumnsResult } from './pack.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
 import { defaultBetterItem, type ItemPeakComparator } from './summary-far.js';
+import { editFieldGrid } from './summary-field.js';
 import {
   buildGridSteps,
   checkGridBox,
   editGrid,
   FAR_GRID_SIDE,
+  gridFor,
+  moveNearGrid,
   type GridMember,
   type SharedCell,
   type SummaryCell,
   type SummaryGrid,
   type SummaryItem,
 } from './summary-grid.js';
+import { SLOT_PITCH } from './summary-partition.js';
 import { buildSummaryTreeSteps, type SummaryRow, type SummarySource } from './summary-tree.js';
 
 export { RUN_STRIDE, type SummaryCell } from './summary-grid.js';
@@ -91,6 +96,49 @@ export interface SummaryTree {
 
 export interface SummaryModel extends SummaryTree {
   preparePatch(id: string, height: number): SummaryPatch | null;
+  prepareMove?(
+    rank: number,
+    u: number,
+    v: number,
+    addresses: ReadonlyMap<number, RowAddress>,
+  ): SummaryMove;
+}
+
+export interface SummaryMove {
+  readonly region: number;
+  readonly regions: ReadonlyMap<number, SummaryRegion>;
+  readonly visited: number;
+  commit(): void;
+}
+
+/** Locate a validated unit slot, including a completely empty terminal. */
+export function placementRegion(
+  model: SummaryTree,
+  fragmentIndex: number,
+  u: number,
+  v: number,
+): number {
+  let index = model.regionByFragment[fragmentIndex]!;
+  for (;;) {
+    const region = model.regions[index]!;
+    if (!region.children.length) {
+      return index;
+    }
+    const next = region.children.find((child) => {
+      const { kind, bounds } = model.regions[child]!;
+      return (
+        kind === 'direct' &&
+        u >= bounds.minU &&
+        v >= bounds.minV &&
+        u < bounds.maxU &&
+        v < bounds.maxV
+      );
+    });
+    if (next === undefined) {
+      return -1;
+    }
+    index = next;
+  }
 }
 
 interface Measure<T = SummaryPeak> {
@@ -106,7 +154,7 @@ interface Reduction extends Measure {
   occupiedArea: number;
 }
 
-type Leaf = Reduction & GridMember & { peak: SummaryPeak };
+type Leaf = Reduction & GridMember & { peak: SummaryPeak; maxPortZ?: number };
 type Candidate = Pick<SummaryPeak, 'id' | 'height'>;
 type PeakComparator<T> = (candidate: T, current: T) => boolean;
 
@@ -136,7 +184,11 @@ function measure<T extends Candidate>(
   return { heightSum, peak };
 }
 
-function join(children: Reduction[], betterPeak: PeakComparator<SummaryPeak>): Reduction {
+function join(
+  children: Reduction[],
+  betterPeak: PeakComparator<SummaryPeak>,
+  links?: [Reduction, Reduction][],
+): Reduction {
   const parent: Reduction = {
     ...measure(children, betterPeak),
     children,
@@ -144,7 +196,11 @@ function join(children: Reduction[], betterPeak: PeakComparator<SummaryPeak>): R
     occupiedArea: 0,
   };
   for (const child of children) {
-    child.parent = parent;
+    if (links) {
+      links.push([child, parent]);
+    } else {
+      child.parent = parent;
+    }
     parent.count += child.count;
     parent.occupiedArea += child.occupiedArea;
   }
@@ -173,7 +229,7 @@ function checkHeight(height: number, envelope: number): void {
 
 // Only bounded near grids need to match the initial overview's cell order.
 function regionHeightSum(grid: SummaryGrid, reduced: number): number {
-  if ('buckets' in grid || grid.cells.length > FAR_GRID_SIDE * FAR_GRID_SIDE) {
+  if (!('groups' in grid) || grid.cells.length > FAR_GRID_SIDE * FAR_GRID_SIDE) {
     return reduced;
   }
   let sum = 0;
@@ -183,6 +239,12 @@ function regionHeightSum(grid: SummaryGrid, reduced: number): number {
   return sum;
 }
 
+interface PlacementPart {
+  readonly bounds: Bounds;
+  readonly exact: boolean;
+  branch: Reduction;
+}
+
 function* assembleTree(
   source: SummarySource,
   direct: SummaryRow[][],
@@ -190,19 +252,28 @@ function* assembleTree(
   editable: boolean,
   betterPeak: PeakComparator<SummaryPeak>,
   betterItem: ItemPeakComparator,
-): Generator<void, { tree: SummaryTree; grids: SummaryGrid[] }> {
+  fields?: readonly LayoutLeaf[],
+): Generator<
+  void,
+  { tree: SummaryTree; grids: SummaryGrid[]; parts: PlacementPart[] | undefined }
+> {
   const { fragments } = source;
-  const { order, regionByFragment, regionByRank } = yield* buildSummaryTreeSteps(source, direct);
+  const { order, regionByFragment, regionByRank } = yield* buildSummaryTreeSteps(
+    source,
+    direct,
+    fields,
+  );
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
   const grids = new Array<SummaryGrid>(order.length);
-  const shared = new Map<GridMember, SharedCell>();
+  const options = { shared: new Map<GridMember, SharedCell>(), editable, better: betterItem };
   // Each subtree owns a contiguous interval of this one list. The reduction
   // tree and the sparse cells retain references to the same mutable leaves.
   const offsets = [0];
   const members: Leaf[] = [];
   let scanned = 0;
-  for (const { rows } of order) {
+  for (let i = 0; i < order.length; i++) {
+    const { rows } = order[i]!;
     scanned += 1 + rows.length;
     if (scanned >= 2048) {
       scanned = 0;
@@ -210,7 +281,7 @@ function* assembleTree(
     }
     for (const rank of rows) {
       const leaf = leaves[rank]!;
-      leaf.order = members.length;
+      leaf.order = fields ? i : members.length;
       members.push(leaf);
     }
     offsets.push(members.length);
@@ -252,9 +323,7 @@ function* assembleTree(
             offsets[end]!,
             peak,
             part.exact,
-            shared,
-            editable,
-            betterItem,
+            fields ? { ...options, field: { first: i, limit: end } } : options,
           );
     grids[i] = grid;
     const heightSum = regionHeightSum(grid, branch.heightSum);
@@ -285,6 +354,7 @@ function* assembleTree(
   return {
     tree: { regions, root: 0, regionByFragment, regionByRank },
     grids,
+    parts: fields && order.map(({ bounds, exact }, i) => ({ bounds, exact, branch: branches[i]! })),
   };
 }
 
@@ -292,6 +362,7 @@ function* assembleTree(
 export function buildSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
+  placement = false,
 ): SummaryModel {
   const { fragments } = snapshot;
   check(
@@ -370,14 +441,25 @@ export function buildSummaries(
           check(maxPortZ <= maxFragmentZ, 'Summary bounds exclude a port');
         }
         direct[fragmentIndex]!.push(maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak);
+        if (placement && maxPortZ > peak.heightEnvelope) {
+          leaf.maxPortZ = maxPortZ;
+        }
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }
     }
   }
 
-  const { tree, grids } = drain(
-    assembleTree(snapshot, direct, leaves, true, defaultBetterPeak, defaultBetterItem),
+  const { tree, grids, parts } = drain(
+    assembleTree(
+      snapshot,
+      direct,
+      leaves,
+      true,
+      defaultBetterPeak,
+      defaultBetterItem,
+      placement ? snapshot.leaves : undefined,
+    ),
   );
   const { regions, root, regionByFragment, regionByRank } = tree;
   return {
@@ -385,6 +467,7 @@ export function buildSummaries(
     root,
     regionByFragment,
     regionByRank,
+    ...(parts && { prepareMove: prepareMoves(tree, parts, leaves, byId, grids) }),
     preparePatch(id, height) {
       const leaf = byId.get(id);
       check(leaf !== undefined, 'Unknown summary target');
@@ -453,6 +536,155 @@ export function buildSummaries(
         },
       };
     },
+  };
+}
+
+function prepareMoves(
+  tree: SummaryTree,
+  parts: PlacementPart[],
+  leaves: Leaf[],
+  byId: Map<string, Leaf>,
+  grids: SummaryGrid[],
+): NonNullable<SummaryModel['prepareMove']> {
+  const { regions, regionByRank } = tree;
+  return (rank, u, v, addresses) => {
+    const leaf = leaves[rank]!;
+    const from = regionByRank[rank]!;
+    const to = placementRegion(tree, leaf.peak.fragmentIndex, u, v);
+    const address = addresses.get(rank);
+    check(to >= 0 && address !== undefined, 'Missing placement summary address');
+    const moved: Leaf = { ...leaf, order: to, peak: { ...leaf.peak, u, v, address } };
+    const member = (row: number) => (row === rank ? moved : leaves[row]!);
+    const changed = new Set<number>();
+    for (const terminal of [from, to]) {
+      for (let i = terminal; i >= 0 && !changed.has(i); i = regions[i]!.parent) {
+        changed.add(i);
+      }
+    }
+
+    // Descending preorder puts both edits before their common ancestor.
+    // Do not reparent any live reduction node until publication succeeds.
+    const links: [Reduction, Reduction][] = [];
+    const next = new Map<number, SummaryRegion>();
+    const branches = new Map<number, Reduction>();
+    const nextGrids = new Map<number, SummaryGrid>();
+    const commits: (() => void)[] = [];
+    let visited = 0;
+    for (const i of [...changed].sort((a, b) => b - a)) {
+      const current = regions[i]!;
+      const { children, end, fragment } = current;
+      const removed = i <= from && from < end ? leaf : undefined;
+      const added = i <= to && to < end ? moved : undefined;
+      const part = parts[i]!;
+      let rows = current.rows;
+      if (!children.length) {
+        const sorted = rows.filter((entry) => entry !== rank);
+        if (added) {
+          sorted.push(rank);
+          sorted.sort((a, b) => {
+            const x = member(a).peak;
+            const y = member(b).peak;
+            return x.v - y.v || x.u - y.u;
+          });
+        }
+        rows = sorted;
+      }
+      const members = children.length
+        ? children.map((index) => branches.get(index) ?? parts[index]!.branch)
+        : rows.map(member);
+      const branch = reduce<Reduction>(members, (group) => join(group, defaultBetterPeak, links));
+      branch.regionIndex = i;
+      branches.set(i, branch);
+      const { count, peak, occupiedArea } = branch;
+      let { bounds, extent } = current;
+      if (current.kind === 'direct') {
+        const maxHeightZ = children.length
+          ? Math.max(
+              ...children.map((index) => (next.get(index) ?? regions[index]!).bounds.maxHeightZ),
+            )
+          : rows.reduce((z, entry) => {
+              const row = member(entry);
+              return Math.max(z, row.maxPortZ ?? row.peak.heightEnvelope);
+            }, 0);
+        bounds = { ...bounds, maxHeightZ };
+        extent = count ? SLOT_PITCH : 0;
+      }
+
+      const old = grids[i]!;
+      const wasFar = 'field' in old;
+      const only = children.length === 1 ? children[0] : undefined;
+      let grid: SummaryGrid;
+      if (only !== undefined && grids[only] === old) {
+        grid = nextGrids.get(only)!;
+      } else if (gridFor(fragment, part.bounds, count, part.exact).far !== wasFar) {
+        // Only a direct section at 256 <-> 257 can cross the threshold.
+        // Its physical rectangle fits the near grid. Ignore empty subtrees.
+        const items: Leaf[] = [];
+        for (let j = i; j < end;) {
+          const section = j === i ? current : (next.get(j) ?? regions[j]!);
+          for (const row of section.rows) {
+            items.push(member(row));
+          }
+          j = section.count ? j + 1 : section.end;
+        }
+        visited += items.length;
+        grid = drain(
+          buildGridSteps(fragment, part.bounds, items, 0, items.length, peak, part.exact, {
+            field: { first: i, limit: end },
+          }),
+        );
+      } else if (wasFar) {
+        const edit = editFieldGrid(old, fragment, removed, added, current.peak, peak);
+        grid = edit.grid;
+        commits.push(edit.commit);
+        visited += edit.visited;
+      } else {
+        check('groups' in old, 'Expected editable summary cells');
+        grid = moveNearGrid(old, fragment, removed, added, current.peak, peak);
+      }
+      nextGrids.set(i, grid);
+      const heightSum = regionHeightSum(grid, branch.heightSum);
+      const area = (part.bounds.maxU - part.bounds.minU) * (part.bounds.maxV - part.bounds.minV);
+      next.set(i, {
+        ...current,
+        bounds,
+        extent,
+        rows,
+        peak,
+        count,
+        occupiedArea,
+        density: occupiedArea / area,
+        heightSum,
+        meanHeight: count ? heightSum / count : 0,
+        cells: grid.cells,
+      });
+    }
+    return {
+      region: to,
+      regions: next,
+      visited: visited + links.length,
+      commit() {
+        for (const commit of commits) {
+          commit();
+        }
+        for (const [child, parent] of links) {
+          child.parent = parent;
+        }
+        for (const [index, region] of next) {
+          Object.assign(regions[index]!, region);
+          parts[index]!.branch = branches.get(index)!;
+          grids[index] = nextGrids.get(index)!;
+        }
+        leaves[rank] = moved;
+        byId.set(moved.peak.id, moved);
+        regionByRank[rank] = to;
+        // Other ranks can shift within a repacked chunk. Their geometry and
+        // election are unchanged, so update the shared leaf address in place.
+        for (const [row, location] of addresses) {
+          Object.assign(leaves[row]!.peak, { address: location });
+        }
+      },
+    };
   };
 }
 

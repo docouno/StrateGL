@@ -61,7 +61,7 @@ class Totals {
 
 /** If the regional peak touches this cell, it wins here too. Keep the
  * reduction with that member omitted so even sub-ULP neighbors survive. */
-class Aggregate {
+export class Aggregate {
   readonly all: Totals = new Totals();
   readonly rest: Totals = new Totals();
   winner: SummaryItem | null = null;
@@ -148,9 +148,9 @@ export interface FarBucket extends Box {
   levels: Aggregate[][];
 }
 
-function measured(
+export function measured(
   fragment: PackedFragment,
-  bucket: FarBucket,
+  bucket: Box & Pick<FarBucket, 'maxHeightZ' | 'occupiedArea'>,
   aggregate: Aggregate,
   peak: SummaryItem,
 ): SummaryCell {
