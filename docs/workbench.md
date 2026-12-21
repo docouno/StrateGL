@@ -24,7 +24,7 @@ Open `/?scene=routed-plan&mode=plan&drawer=controls`. At 1280 × 720, follow **R
 
 Under **Go to step**, choose **Apply** with the pointer or keyboard. **Switch to B** widens the selected step to fit “Apply the reviewed changes” and moves the neighboring branch. Selection and focus stay on the same ID. The path clears. Switch back to A, choose **Skip**, then switch to B again. Its replacement, **Hold for review**, starts unselected. The [source strategy](../apps/workbench/src/routed-plan.ts) computes this geometry from the two input versions.
 
-Drag to pan and scroll to zoom. Below 48 CSS pixels per unit, choose **Overview · Zoom in to read** or **Read plan** to restore reading size. On a small screen the camera centers the focused or selected step, or the first step if necessary. Use the step buttons to visit the rest. The drawer closes if it would obscure the destination.
+Drag to pan and scroll to zoom. Below 48 CSS pixels per unit, choose **Overview · Zoom in to read** or **Read plan** to restore reading size. On a small screen the camera centers the focused or selected step, or the first step if necessary. Use the step buttons to visit the rest. These reading commands collapse the metrics panel. The drawer closes if it would obscure the destination.
 
 This preset always uses plan. Map names and edge routing controls apply again when you return to their maps. Running and cancelling the benchmark restores the current diagram revision with no path selected. Reloading or visiting the preset again starts at A. See the [diagram API](plan-diagrams.md) for admission limits and editing behavior.
 

@@ -299,6 +299,38 @@ test('keeps focus distinct from a monochrome path and a full title @snapshot', a
   await expect(page).toHaveScreenshot('routed-plan-focus.png', { clip: crop });
 });
 
+test('keeps overview and the chosen step clear of expanded metrics', async ({ page }) => {
+  await page.setViewportSize({ width: 600, height: 280 });
+  await openApp(page, 'scene=routed-plan');
+  await press(page, 'Performance and state');
+  await page.getByRole('application').focus();
+  await page.keyboard.press('-');
+  const overview = button(page, 'Overview · Zoom in to read');
+  await expect(overview).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(overview).toBeFocused();
+  expect(
+    await overview.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return document.elementFromPoint(rect.x + rect.width / 2, rect.bottom - 1) === node;
+    }),
+  ).toBe(true);
+  await page.setViewportSize({ width: 360, height: 420 });
+  await press(page, 'Controls');
+  await press(page, 'Switch to B');
+  await press(page, 'Apply the reviewed changes');
+  expect(
+    await page.evaluate(
+      () =>
+        document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest('.perf-hud') === null,
+    ),
+  ).toBe(true);
+  await expect(page.getByRole('treeitem')).toHaveAttribute(
+    'aria-label',
+    'Apply the reviewed changes',
+  );
+});
+
 test('uses the reading scale around each step in a narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 420 });
   await openApp(page, 'scene=routed-plan');

@@ -65,6 +65,7 @@ export function Workbench({
       : null,
   );
   const [hud] = useState(() => new PerfMonitor());
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
@@ -247,6 +248,7 @@ export function Workbench({
   }
 
   function focusPlan(widthCss: number) {
+    setMetricsOpen(false);
     // Close only if the drawer would obscure the centered sheet or step.
     if (
       settings.drawer !== 'closed' &&
@@ -486,7 +488,12 @@ export function Workbench({
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} graph={running ? null : graph} />
+      <PerfHud
+        monitor={hud}
+        graph={running ? null : graph}
+        expanded={metricsOpen}
+        onExpandedChange={setMetricsOpen}
+      />
       {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
