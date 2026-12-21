@@ -20,7 +20,7 @@ const reasonText: Record<PlacementReason, string> = {
   same: 'Choose a different slot.',
   stale: 'This move does not match the saved layout.',
   invalid: 'Invalid move.',
-  unavailable: 'Zoom in or choose a visible slot.',
+  unavailable: 'Adjust the view to show the node and the destination.',
   cancelled: 'Move cancelled.',
 };
 

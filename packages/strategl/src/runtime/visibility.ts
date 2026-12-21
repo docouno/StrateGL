@@ -7,7 +7,7 @@ import type { SummaryCell, SummaryRegion } from '../layout/summary.js';
 import { RUN_STRIDE } from '../layout/summary-grid.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
-import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
+import { intersectsFrustum, ISO_HEIGHT, upper, type ScreenPoint } from '../viewport/geometry.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { ObjectEntry } from './instances.js';
 import type { PyramidView } from './pyramid-view.js';
@@ -310,14 +310,76 @@ function localDelta(base: number, offset: number, center: number): number {
   return end - center + error;
 }
 
-/** A placement source must enter the viewport. An envelope can extend
- * above the current stage or include empty space between its parts. */
+/** Find an exposed point inside the clipped projection of a solid box.
+ * The top and bottom of an isometric box have slopes of ±1/2. Restrict
+ * the horizontal range to columns that actually enter the viewport. */
+function exposedBox(
+  camera: CameraView,
+  u0: number,
+  v0: number,
+  z0: number,
+  u1: number,
+  v1: number,
+  z1: number,
+  exposed: (x: number, y: number) => boolean,
+  preferred: ScreenPoint | undefined,
+): boolean {
+  const { mode, zoom, widthCss, heightCss } = camera;
+  const iso = mode === 'isometric';
+  const k = iso ? zoom / 2 : zoom;
+  const top = heightCss / 2 + k * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * z1 : v0);
+  const bottom = heightCss / 2 + k * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * z0 : v1);
+  const topX = widthCss / 2 + k * (u0 - v0);
+  const bottomX = widthCss / 2 + k * (u1 - v1);
+  let left = Math.max(0, widthCss / 2 + k * (iso ? u0 - v1 : u0));
+  let right = Math.min(widthCss, widthCss / 2 + k * (iso ? u1 - v0 : u1));
+  if (iso) {
+    left = Math.max(left, topX - 2 * (heightCss - top), bottomX - 2 * bottom);
+    right = Math.min(right, topX + 2 * (heightCss - top), bottomX + 2 * bottom);
+  }
+  if (left >= right) {
+    return false;
+  }
+  // Picking includes a boundary. Only probe inside the clipped shape,
+  // even when we have an actual press in a narrow opening.
+  function column(x: number, y?: number): boolean {
+    if (x <= left || x >= right) {
+      return false;
+    }
+    const lo = Math.max(0, iso ? top + Math.abs(x - topX) / 2 : top);
+    const hi = Math.min(heightCss, iso ? bottom - Math.abs(x - bottomX) / 2 : bottom);
+    if (y !== undefined) {
+      return y > lo && y < hi && exposed(x, y);
+    }
+    return (
+      lo < hi &&
+      (exposed(x, (lo + hi) / 2) || (hi - lo > 1 && (exposed(x, lo + 0.5) || exposed(x, hi - 0.5))))
+    );
+  }
+
+  // Probe the center and both ends of each span. On non-square roofs
+  // the top and bottom corners can lie between these columns.
+  const middle = (left + right) / 2;
+  return (
+    (!!preferred && column(preferred.x, preferred.y)) ||
+    column(middle) ||
+    (right - left > 1 && (column(left + 0.5) || column(right - 0.5))) ||
+    (iso &&
+      ((topX !== middle && column(topX, top + 0.5)) ||
+        (bottomX !== middle && column(bottomX, bottom - 0.5))))
+  );
+}
+
+/** Only the current stage counts. An envelope can extend above it or
+ * include empty space between its parts. */
 export function visibleNode(
   camera: CameraView,
   chunk: Chunk,
   row: number,
   entry: ObjectEntry,
   detail: AssemblyDetail,
+  exposed: (x: number, y: number) => boolean,
+  preferred: ScreenPoint | undefined,
 ): boolean {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
@@ -335,7 +397,9 @@ export function visibleNode(
     return false;
   }
   if (camera.mode === 'plan') {
-    return true;
+    const u = originU + entry.u - camera.centerU;
+    const v = originV + entry.v - camera.centerV;
+    return exposedBox(camera, u, v, 0, u + 1, v + 1, 0, exposed, preferred);
   }
   const { page, offset, capacity } = entry.addresses[detail === 'full' ? 0 : 1];
   const { geometry } = page;
@@ -348,17 +412,14 @@ export function visibleNode(
     const u = geometry[i]!;
     const v = geometry[i + 1]!;
     const z = geometry[i + 2]!;
+    const u0 = localDelta(originU, u, camera.centerU);
+    const v0 = localDelta(originV, v, camera.centerV);
+    const u1 = localDelta(originU, u + spanU, camera.centerU);
+    const v1 = localDelta(originV, v + geometry[i + 4]!, camera.centerV);
+    const z1 = z + geometry[i + 5]!;
     if (
-      intersectsLocal(
-        camera,
-        margin,
-        localDelta(originU, u, camera.centerU),
-        localDelta(originV, v, camera.centerV),
-        z,
-        localDelta(originU, u + spanU, camera.centerU),
-        localDelta(originV, v + geometry[i + 4]!, camera.centerV),
-        z + geometry[i + 5]!,
-      )
+      intersectsLocal(camera, margin, u0, v0, z, u1, v1, z1) &&
+      exposedBox(camera, u0, v0, z, u1, v1, z1, exposed, preferred)
     ) {
       return true;
     }

@@ -2722,6 +2722,7 @@ export function installEngine(
             scene: explicitScene,
             regions: () => regions,
             directDetail: () => directDetail,
+            previewsReady: () => !previewsDirty,
             allow: placement.allow,
             move: placement.move,
             invalidate,

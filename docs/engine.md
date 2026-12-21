@@ -202,7 +202,7 @@ A refusal returns `{ ok: false, reason }` from a command or the reason itself fr
 | `denied` | Host permission failed |
 | `outside`, `occupied`, `same` | Outside the owner's grid slots, blocked by another object, or already there |
 | `stale`, `invalid` | Replaced editor or outdated transaction, malformed data or exhausted revision range |
-| `unavailable` | Another action is pending, the view is unavailable or the gesture cannot show a valid target |
+| `unavailable` | Another action is pending, the view is unavailable or the gesture cannot show both the source and a valid target |
 | `cancelled` | The gesture ended without a move |
 
 See [saving an arrangement](spatial-snapshots.md#save-an-arrangement) for base identity and validation. If a write fails, keep the accepted pair for retry and show an unsaved state. Exceptions from notifications cannot reverse a committed change. The host owns storage and the last transaction. The engine keeps no history stack.

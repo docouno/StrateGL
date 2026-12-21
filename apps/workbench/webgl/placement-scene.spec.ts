@@ -251,6 +251,80 @@ for (const adaptive of [false, true]) {
     }
   });
 
+  test(`requires an exposed source behind another prism, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { mode: 'isometric', adaptive, count: 4 });
+    const result = await page.evaluate((adaptive) => {
+      const { engine, layout, step } = window.runtimeLab;
+      const graph = layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [1.65, 4].map((heightEnvelope, i) => ({
+            id: 'n' + i,
+            containerId: 'root',
+            heightEnvelope,
+            attributes: { metric: 1 },
+          })),
+          edges: [],
+          landmarks: [],
+        },
+        { minFreeSlots: 62, reserveRatio: 0 },
+      );
+      const placements = graph.scene.placements.map((row) => {
+        const corner = row.entityId === 'n0' ? 11 : 13;
+        return { ...row, u: corner, v: corner };
+      });
+      engine.setScene(layout.packScene({ ...graph, scene: { ...graph.scene, placements } }), {
+        placement: window.placementLab.options,
+        ...(adaptive && { lod: { maxInstances: 18_000 } }),
+      });
+      engine.flyTo({ centerU: 8.75, centerV: 8.75, zoom: 256 }, 0);
+      step();
+      const editor = engine.placement!;
+      function probe(id: string) {
+        const begin = editor.begin(id);
+        editor.cancel();
+        return begin;
+      }
+      // Only the roof can enter the viewport. The taller neighbor masks it.
+      const hidden = probe('n0');
+      const move = editor.move('n1', { explicitContainerId: 'root', localU: 1, localV: 13 });
+      if (!move.ok) {
+        throw new Error(move.reason);
+      }
+      step();
+      const exposed = probe('n0');
+      editor.undo(move.transaction);
+      step();
+      const restored = probe('n0');
+      // The leading corner of the taller prism projects to (327.68, 151).
+      // The center column at x=320 is hidden even with three pixels of roof exposed.
+      engine.flyTo({ centerU: 8.61, centerV: 8.61, zoom: 512 }, 0);
+      function cover(y: number) {
+        engine.setPreviews([
+          {
+            key: 'panel',
+            specimenId: engine.specimens[0]!.id,
+            mode: 'plan',
+            rectCss: { x: 0, y, width: 640, height: 420 - y },
+          },
+        ]);
+        step();
+        return probe('n1');
+      }
+      const tip = [cover(151), cover(154)];
+      return { hidden, exposed, restored, tip, revision: editor.revision };
+    }, adaptive);
+    expect(result).toEqual({
+      hidden: 'unavailable',
+      exposed: null,
+      restored: 'unavailable',
+      tip: ['unavailable', null],
+      revision: 2,
+    });
+  });
+
   test(`publishes a new hover proposal only when a move changes the hit, adaptive=${adaptive}`, async ({
     page,
   }) => {

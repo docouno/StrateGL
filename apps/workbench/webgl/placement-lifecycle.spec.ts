@@ -410,7 +410,7 @@ for (const effect of ['release capture', 'request frame'] as const) {
             replace();
           };
         } else {
-          const request = window.requestAnimationFrame;
+          const request = window.requestAnimationFrame.bind(window);
           window.requestAnimationFrame = (callback) => {
             window.requestAnimationFrame = request;
             const id = request(callback);

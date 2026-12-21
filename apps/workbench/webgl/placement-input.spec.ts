@@ -322,22 +322,20 @@ test('rejects occupied, unchanged and uncovered lane destinations without click 
   expect(await point(page, 1.5, 1.5)).toEqual(start);
 });
 
-test('rejects a control covering the destination before release or during canMove', async ({
-  page,
-}) => {
+test('rejects a control covering either end before release or during canMove', async ({ page }) => {
   await placementPage(page);
   const start = await point(page, 1.5, 1.5);
   const end = await point(page, 1.5, 19.5);
   const control = page.locator('#sentinel');
-  await page.evaluate(({ x, y }) => {
+  await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
     const { scene, options, previews } = window.placementLab;
     const button = document.getElementById('sentinel')!;
     Object.assign(button.style, {
       position: 'fixed',
       zIndex: '1',
-      top: y - 4 + 'px',
-      left: x - 4 + 'px',
+      width: '48px',
+      height: '48px',
     });
     engine.setScene(scene, {
       placement: {
@@ -351,9 +349,17 @@ test('rejects a control covering the destination before release or during canMov
       },
     });
     step();
-  }, end);
-  for (const stage of ['before', 'during']) {
-    await control.evaluate((button) => button.setAttribute('hidden', ''));
+  });
+  for (const [stage, covered] of [
+    ['before', end],
+    ['during', end],
+    ['before', start],
+    ['during', start],
+  ] as const) {
+    await control.evaluate((button, { x, y }) => {
+      button.setAttribute('hidden', '');
+      Object.assign(button.style, { top: y - 24 + 'px', left: x - 24 + 'px' });
+    }, covered);
     await drag(page, start, end);
     await step(page);
     expect((await state(page)).preview).toMatchObject({ target: moved.slot, reason: null });
@@ -363,7 +369,7 @@ test('rejects a control covering the destination before release or during canMov
     }
     await page.mouse.up();
     await step(page);
-    expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id, end)).toBe(
+    expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id, covered)).toBe(
       'sentinel',
     );
     expect(await state(page), stage).toMatchObject({
@@ -379,6 +385,163 @@ test('rejects a control covering the destination before release or during canMov
   await page.mouse.up();
   await step(page);
   expect(await state(page)).toMatchObject({ place: moved, proposals: 0, changes: ['move'] });
+});
+
+test('requires a visible source before and after specimen changes', async ({ page }) => {
+  await placementPage(page, { count: 4 });
+  const result = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { x, y } = engine.project(1.5, 1.5, 0, { x: 0, y: 0 });
+    const editor = engine.placement!;
+    const cover = (width: number) => {
+      engine.setPreviews([
+        {
+          key: 'window',
+          specimenId: engine.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: { x: x - 40, y: y - 40, width, height: 80 },
+        },
+      ]);
+      step();
+    };
+    cover(80);
+    const hidden = editor.begin('n0');
+    editor.cancel();
+    // Cover the center and leave the right side available.
+    cover(48);
+    const partial = editor.begin('n0');
+    cover(80);
+    return { hidden, partial, active: editor.cancel() };
+  });
+  expect(result).toEqual({ hidden: 'unavailable', partial: null, active: false });
+  expect(await state(page)).toMatchObject({
+    ...original,
+    last: { reason: 'cancelled' },
+    preview: null,
+  });
+});
+
+test('requires an exposed edge even when a specimen leaves the destination clickable', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const move = engine.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 3,
+      localV: 3,
+    });
+    if (!move.ok) {
+      throw new Error(move.reason);
+    }
+    step();
+    // The target extends offscreen on three sides. A card covers its right edge at x=100.
+    engine.flyTo({ centerU: 2 + 220 / 450, centerV: 3.5, zoom: 450 }, 0);
+    engine.setPreviews([
+      {
+        key: 'strip',
+        specimenId: engine.specimens[0]!.id,
+        mode: 'plan',
+        rectCss: { x: 72, y: 0, width: 56, height: 420 },
+      },
+    ]);
+    step();
+  });
+  for (const blocked of [true, false]) {
+    if (!blocked) {
+      await page.evaluate(() => window.runtimeLab.engine.setPreviews([]));
+      await step(page);
+    }
+    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+    await page.mouse.move(40, 210);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({
+      target: slot(1, 3),
+      reason: blocked ? 'unavailable' : null,
+    });
+    await page.mouse.click(40, 210);
+    await step(page);
+    expect(await state(page)).toMatchObject({ revision: blocked ? 1 : 2, preview: null });
+  }
+});
+
+test('keeps a visible roof draggable but refuses a destination filling the viewport', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, mode: 'isometric', adaptive: true });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.placement!.move('n0', { explicitContainerId: 'root', localU: 3, localV: 3 });
+    step();
+  });
+  for (const zoom of [4096, 1024]) {
+    await page.evaluate(
+      (zoom) => window.runtimeLab.engine.flyTo({ centerU: 1.23, centerV: 1.23, zoom }, 0),
+      zoom,
+    );
+    await step(page);
+    await drag(page, { x: 320, y: 315 }, { x: 321, y: 130 });
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({
+      target: slot(1, 1),
+      reason: zoom === 4096 ? 'unavailable' : null,
+    });
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({ revision: zoom === 4096 ? 1 : 2, preview: null });
+  }
+});
+
+test('waits for pending specimen masks and checks a new mask from canMove', async ({ page }) => {
+  await placementPage(page, { count: 4 });
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 3.5);
+  for (const timing of ['before', 'during', 'clear']) {
+    await page.evaluate(
+      ({ timing, start }) => {
+        const { engine, step } = window.runtimeLab;
+        const { scene, options, previews } = window.placementLab;
+        const cover = () =>
+          engine.setPreviews([
+            {
+              key: 'window',
+              specimenId: engine.specimens[0]!.id,
+              mode: 'plan',
+              rectCss: { x: start.x - 40, y: start.y - 40, width: 80, height: 80 },
+            },
+          ]);
+        engine.setScene(scene, {
+          placement: {
+            ...options,
+            canMove() {
+              if (timing === 'during' && previews.at(-1)?.reason === null) {
+                cover();
+              }
+              return true;
+            },
+          },
+        });
+        engine.setPreviews([]);
+        step();
+        if (timing === 'before') {
+          window.addEventListener('pointerup', cover, { capture: true, once: true });
+        }
+      },
+      { timing, start },
+    );
+    await drag(page, start, end);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({ reason: null });
+    await page.mouse.up();
+    await step(page);
+    expect(await step(page)).toMatchObject({ idle: true });
+    expect(await state(page)).toMatchObject({
+      revision: timing === 'clear' ? 1 : 0,
+      preview: null,
+      proposals: 0,
+    });
+  }
 });
 
 test('rejects a resize during canMove even when the target stays centered', async ({ page }) => {

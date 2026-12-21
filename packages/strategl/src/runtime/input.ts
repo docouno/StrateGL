@@ -222,12 +222,13 @@ export function attachRuntimeInput(
     // Navigation drops a replaced scene's contact. A shape edit alone
     // still permits panning but leaves no reliable tap target.
     const owner = generation;
-    const hit = resolve('displayed', local.x, local.y);
+    const { x, y } = local;
+    const hit = resolve('displayed', x, y);
     if (!hit || owner !== generation || !options.canResolve()) {
       return null;
     }
     const id = targetId(hit);
-    const action = placement.press(event, hit);
+    const action = placement.press(event, hit, x, y);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
     return {
@@ -328,6 +329,18 @@ export function attachRuntimeInput(
     view: options.view,
     canPick: options.canPick,
     shapeRevision: options.shapeRevision,
+    exposed(camera, x, y, candidate) {
+      const { widthCss, heightCss } = camera;
+      if (x < 0 || y < 0 || x >= widthCss || y >= heightCss || options.blocked(x, y, candidate)) {
+        return false;
+      }
+      const { left, top, width, height } = surface.getBoundingClientRect();
+      return (
+        width > 0 &&
+        height > 0 &&
+        surfaceOwnsPoint(left + (x * width) / widthCss, top + (y * height) / heightCss)
+      );
+    },
     sample(clientX, clientY) {
       if (!allowsPoint(clientX, clientY, surface.getBoundingClientRect())) {
         return null;

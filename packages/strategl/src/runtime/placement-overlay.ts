@@ -78,6 +78,77 @@ export function markerCost(target: boolean, blocked: boolean): number {
   return 4 + (target ? (blocked ? 6 : 4) : 0);
 }
 
+function tile() {
+  return { left: 0, top: 0, right: 0, bottom: 0 };
+}
+
+function projectTile(camera: CameraView, point: Point, box: ReturnType<typeof tile>, pad = 0) {
+  const { centerU, centerV, widthCss, heightCss, mode, zoom } = camera;
+  const iso = mode === 'isometric';
+  const u = point.u - centerU + 0.5;
+  const v = point.v - centerV + 0.5;
+  const x = widthCss / 2 + (iso ? (u - v) / 2 : u) * zoom;
+  const y = heightCss / 2 + (iso ? (u + v) / 4 : v) * zoom;
+  const dx = zoom / 2 + pad;
+  const dy = (iso ? zoom / 4 : zoom / 2) + pad;
+  box.left = x - dx;
+  box.right = x + dx;
+  box.top = y - dy;
+  box.bottom = y + dy;
+  return box;
+}
+
+const projected = tile();
+
+/** Clip each side before probing it. A pointer can reach the ground even
+ * when the entire perimeter lies offscreen or behind specimen windows. */
+export function visibleMarker(
+  camera: CameraView,
+  point: Point,
+  exposed: (x: number, y: number) => boolean,
+): boolean {
+  const { left, right, top, bottom } = projectTile(camera, point, projected);
+  const { widthCss, heightCss, zoom } = camera;
+
+  function edge(x: number, y: number, dx: number, dy: number): boolean {
+    // Enumerate sides from left to right, or from top to bottom if vertical.
+    const lo = Math.max(0, dx ? -x / dx : 0, dy ? (dy < 0 ? heightCss - y : -y) / dy : 0);
+    const hi = Math.min(
+      1,
+      dx ? (widthCss - x) / dx : 1,
+      dy ? (dy < 0 ? -y : heightCss - y) / dy : 1,
+    );
+    if (lo >= hi) {
+      return false;
+    }
+    const middle = (lo + hi) / 2;
+    const inset = 0.5 / Math.max(dx, Math.abs(dy));
+    return (
+      exposed(x + middle * dx, y + middle * dy) ||
+      (lo + inset < middle &&
+        (exposed(x + (lo + inset) * dx, y + (lo + inset) * dy) ||
+          exposed(x + (hi - inset) * dx, y + (hi - inset) * dy)))
+    );
+  }
+
+  if (camera.mode === 'plan') {
+    return (
+      edge(left, top, zoom, 0) ||
+      edge(left, bottom, zoom, 0) ||
+      edge(left, top, 0, zoom) ||
+      edge(right, top, 0, zoom)
+    );
+  }
+  const dx = zoom / 2;
+  const dy = zoom / 4;
+  return (
+    edge(left, top + dy, dx, -dy) ||
+    edge(left + dx, top, dx, dy) ||
+    edge(left, top + dy, dx, dy) ||
+    edge(left + dx, bottom, dx, -dy)
+  );
+}
+
 export function createPlacementOverlay(): (
   renderer: MarkerBackend,
   camera?: CameraView,
@@ -89,27 +160,11 @@ export function createPlacementOverlay(): (
   const targetId = 'placement:target';
   const source = markerPage(sourceId);
   const target = markerPage(targetId);
-  const masks = [
-    { left: 0, top: 0, right: 0, bottom: 0 },
-    { left: 0, top: 0, right: 0, bottom: 0 },
-  ];
+  const masks = [tile(), tile()];
   // Reserve the projected tile and its antialiased stroke for text only.
   // The destination still participates in normal surface hit testing.
   function reserve(index: number, camera: CameraView, point: Point): void {
-    const box = masks[index]!;
-    const { centerU, centerV, widthCss, heightCss, mode, zoom } = camera;
-    const iso = mode === 'isometric';
-    const u = point.u - centerU + 0.5;
-    const v = point.v - centerV + 0.5;
-    const x = widthCss / 2 + (iso ? (u - v) / 2 : u) * zoom;
-    const y = heightCss / 2 + (iso ? (u + v) / 4 : v) * zoom;
-    const pad = WIDTH_CSS / 2 + 1;
-    const dx = zoom / 2 + pad;
-    const dy = (iso ? zoom / 4 : zoom / 2) + pad;
-    box.left = x - dx;
-    box.right = x + dx;
-    box.top = y - dy;
-    box.bottom = y + dy;
+    projectTile(camera, point, masks[index]!, WIDTH_CSS / 2 + 1);
   }
   const hint = {
     cost: 0,

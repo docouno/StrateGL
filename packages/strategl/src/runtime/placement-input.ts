@@ -1,4 +1,4 @@
-import type { PickResult } from '../interaction/pick.js';
+import { pickScene, type PickResult } from '../interaction/pick.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { Point } from '../layout/model.js';
 import {
@@ -10,12 +10,14 @@ import {
 } from '../layout/placement.js';
 import { placementRegion } from '../layout/summary.js';
 import { unprojectView, type CameraView } from '../viewport/camera.js';
+import type { ScreenPoint } from '../viewport/geometry.js';
 import type { PointerAction } from '../viewport/navigation.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { PlacementCommands, PlacementPreview } from './placement.js';
 import {
   createPlacementOverlay,
   markerCost,
+  visibleMarker,
   type MarkerBackend,
   type PlacementOverlay,
 } from './placement-overlay.js';
@@ -29,6 +31,7 @@ export interface PlacementHost extends PlacementCommands {
   scene(): ExplicitSceneBinding | undefined;
   regions(): RegionView | undefined;
   directDetail(): AssemblyDetail;
+  previewsReady(): boolean;
   invalidate(): void;
 }
 
@@ -42,6 +45,7 @@ interface SurfaceInput {
   view(): CameraView | null;
   canPick(): boolean;
   shapeRevision(): number;
+  exposed(camera: CameraView, x: number, y: number, candidate: boolean): boolean;
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
@@ -58,7 +62,7 @@ interface PlacementInput {
   readonly active: boolean;
   readonly revision: number;
   begin(nodeId: string): PlacementReason | null;
-  press(event: MousePress, hit: PickResult): PointerAction | undefined;
+  press(event: MousePress, hit: PickResult, x: number, y: number): PointerAction | undefined;
   cancel(this: void): boolean;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
@@ -89,6 +93,8 @@ interface Gesture {
   readonly origin: Point;
   readonly rank: number;
   readonly fragment: number;
+  readonly different: (id: string | null) => boolean;
+  readonly pressPoint: ScreenPoint | undefined;
   phase: 'pressed' | 'drag' | 'armed' | 'choice' | 'released';
   pointer: number | undefined;
   x?: number;
@@ -123,10 +129,12 @@ function concrete(view: RegionView, rank: number): boolean {
 }
 
 function sourceVisible(
+  input: SurfaceInput,
   s: Gesture,
   camera: CameraView,
   view: RegionView | undefined,
   directDetail: AssemblyDetail,
+  candidate = false,
 ): boolean {
   if (!sameCamera(s.camera, camera)) {
     return false;
@@ -134,6 +142,17 @@ function sourceVisible(
   if (view && (view.targets.unsupported || !concrete(view, s.rank))) {
     return false;
   }
+  const detail = view?.detailAt(s.rank) ?? directDetail;
+  const exposed = (x: number, y: number): boolean => {
+    if (!input.exposed(camera, x, y, candidate)) {
+      return false;
+    }
+    // Plan footprints cannot overlap on this grid. In isometric mode
+    // materialize a hit only if a different silhouette wins.
+    return (
+      camera.mode === 'plan' || pickScene(s.scene, camera, x, y, detail, s.different, view) === null
+    );
+  };
   const { snapshot, targets } = s.scene;
   const chunk = snapshot.chunks[targets.entityChunks[s.rank]!]!;
   return visibleNode(
@@ -141,7 +160,9 @@ function sourceVisible(
     chunk,
     targets.entityRows[s.rank]!,
     s.scene.objectById(s.nodeId)!,
-    view?.detailAt(s.rank) ?? directDetail,
+    detail,
+    exposed,
+    s.pressPoint,
   );
 }
 
@@ -180,6 +201,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let preparedIntent: PlacementPreview | undefined;
   let invalid: Gesture | undefined;
   const point = { u: 0, v: 0, z: 0 };
+
+  function targetVisible(s: Gesture, target: NodeSlot, candidate = false): boolean {
+    return visibleMarker(s.camera, s.model.world(target), (x, y) =>
+      input.exposed(s.camera, x, y, candidate),
+    );
+  }
 
   function current(s: Gesture): boolean {
     return (
@@ -236,7 +263,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     ) {
       return UNAVAILABLE;
     }
-    return { target, reason: model.check(nodeId, target) };
+    const reason = model.check(nodeId, target);
+    return { target, reason: reason ?? (targetVisible(s, target) ? null : 'unavailable') };
   }
 
   function covers(intent: PlacementPreview, budget: number): boolean {
@@ -341,7 +369,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return true;
   }
 
-  function start(nodeId: string, press?: MousePress): Gesture | PlacementReason {
+  function start(
+    nodeId: string,
+    press?: MousePress,
+    pressPoint?: ScreenPoint,
+  ): Gesture | PlacementReason {
     const scene = host.scene();
     const model = scene?.placement;
     if (gesture || !scene || !model) {
@@ -367,11 +399,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       origin: model.world(from.slot),
       rank: slots.get(nodeId)! - containerCount,
       fragment: primaryFragments[slots.get(from.slot.explicitContainerId)!]!,
+      different: (id) => id !== nodeId,
+      pressPoint,
       phase: press ? 'pressed' : 'armed',
       pointer: press?.pointerId,
       shown: undefined,
     };
-    if (!sourceVisible(s, camera, host.regions(), host.directDetail())) {
+    if (!sourceVisible(input, s, camera, host.regions(), host.directDetail())) {
       return 'unavailable';
     }
     if (press) {
@@ -407,7 +441,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
 
   function accept(s: Gesture): void {
     const intent = s.intent!;
-    if (s.shown !== intent || s.phase !== 'released' || !intent.target) {
+    const target = intent.target;
+    if (s.shown !== intent || s.phase !== 'released' || !target || !host.previewsReady()) {
       return;
     }
     if (!covers(intent, available)) {
@@ -422,12 +457,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     try {
-      const result = host.move(s.nodeId, intent.target, {
-        // canMove can synchronously cover or move the surface. Recheck
-        // the DOM after authorization without a second silhouette query.
+      const result = host.move(s.nodeId, target, {
+        // A policy callback can cover either end of the move.
         current: (final) =>
           gesture === s &&
-          (!final || input.owns(s.x!, s.y!, release)) &&
+          (!final ||
+            (input.owns(s.x!, s.y!, release) &&
+              sourceVisible(input, s, s.camera, host.regions(), host.directDetail()) &&
+              targetVisible(s, target) &&
+              host.previewsReady())) &&
           current(s) &&
           s.shown === intent,
         accepted: () => detach(),
@@ -452,7 +490,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         !current(s) ||
         original?.hit.kind !== 'node' ||
         original.hit.id !== s.nodeId ||
-        !sourceVisible(s, s.camera, host.regions(), host.directDetail())
+        !sourceVisible(input, s, s.camera, host.regions(), host.directDetail())
       ) {
         finish(s, 'cancelled');
         return;
@@ -480,7 +518,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     show(s, next);
   }
 
-  function press(event: MousePress, hit: PickResult): PointerAction | undefined {
+  function press(
+    event: MousePress,
+    hit: PickResult,
+    x: number,
+    y: number,
+  ): PointerAction | undefined {
     if (event.pointerType !== 'mouse' || !event.isPrimary || event.shiftKey) {
       cancel();
       return;
@@ -508,7 +551,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (hit.kind !== 'node' || !host.scene()?.placement) {
         return;
       }
-      const started = start(hit.id, event);
+      const started = start(hit.id, event, { x, y });
       if (typeof started === 'string') {
         return;
       }
@@ -578,9 +621,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       prepared = undefined;
       preparedIntent = undefined;
-      if (s && current(s) && sourceVisible(s, camera, view, detail)) {
+      if (s && current(s) && sourceVisible(input, s, camera, view, detail, true)) {
         const intent = s.intent;
-        if (!intent?.target || intent.reason || openSlot(s, intent.target, view)) {
+        if (
+          !intent?.target ||
+          intent.reason ||
+          (openSlot(s, intent.target, view) && targetVisible(s, intent.target, true))
+        ) {
           prepared = s;
           preparedIntent = intent;
           if (intent && covers(intent, budget)) {

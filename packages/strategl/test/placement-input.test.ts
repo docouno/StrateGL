@@ -92,6 +92,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       scene: () => scene,
       regions: () => regions,
       directDetail: () => 'full',
+      previewsReady: () => true,
       allow: runtime.allow,
       move: runtime.move,
       invalidate,
@@ -100,6 +101,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       view: () => camera,
       canPick: () => true,
       shapeRevision: () => 1,
+      exposed: (view, x, y) => x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss,
       sample: (x, y) => (host.visible ? sample(x, y) : null),
       owns: () => host.visible,
       remember() {},
@@ -151,6 +153,8 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
         clientY: y,
       },
       sample(x, y).hit,
+      x,
+      y,
     );
   }
   frame();
@@ -196,6 +200,22 @@ it('requires a frame of the final drop target and leaves no stale overlay', () =
   expect(input.active).toBe(false);
   expect(frame()).toBe(0);
   expect(chunks.size).toBe(0);
+});
+
+it('distinguishes a tangent hit from an exposed part of the node for both gestures', () => {
+  const { editor, camera, frame, press } = mountInput();
+  camera.flyTo({ centerU: 7, centerV: 3, zoom: 60 }, 0);
+  frame();
+  // Picking includes a boundary, but a node ending at x=0 is not visible.
+  expect(editor.begin('n0')).toBe('unavailable');
+  expect(press(0, 210)).toBeUndefined();
+  camera.panBy(1, 0);
+  frame();
+  expect(editor.begin('n0')).toBeNull();
+  editor.cancel();
+  press(0, 210)!.release(91, 330, true);
+  frame();
+  expect(editor.get('n0')?.slot).toEqual(second);
 });
 
 it('gives both indicators their full price or refuses the whole hint', () => {

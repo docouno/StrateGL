@@ -48,9 +48,11 @@ The [engine](engine.md#move-and-restore-a-node) owns input on its surface. Enabl
 
 The dashed outline marks the original footprint. Aim inside a unit slot of the same container. The pointer projects onto the ground at `z = 0` in both views. The lane between slots does not snap to either neighbor. A solid outline marks a free target and a cross marks a blocked slot. A visible object, including the moving node's own roof, blocks the ground beneath it. If necessary, switch to plan view and start again. DOM controls, preview windows and closed regions cannot receive a drop.
 
+Keep the source and at least part of the destination outline visible. A roof or side can be enough even when the source's footprint is offscreen. The engine checks the original hit and samples the clipped shape and target edges. If it cannot confirm an exposed point, it refuses the gesture. Move the panel, pan, or zoom out if a single slot fills the viewport. Let opaque panels receive pointer events so the browser can detect them during capture.
+
 Use `onPreview` to show the proposed slot and any reason for refusal. While waiting for the first destination, `begin` reports `target: null` and `reason: 'outside'` if the origin outline fits. The engine submits both outlines together within the active view's instance limit. If they do not fit, the target is unavailable. A release before the preview frame waits for that exact slot to appear and checks it again before accepting. Only `onChange` reports a committed operation.
 
-Press Escape or call `engine.placement.cancel()` to stop a move, including a release waiting for a frame. Interruptions such as losing focus or pointer capture, a second contact, a camera or surface size change, and context loss also cancel. A cancelled gesture leaves placement and selection intact. Repeated samples in the same slot and a stationary preview need no animation loop.
+Press Escape or call `engine.placement.cancel()` to stop a move, including a release waiting for a frame. Clicking a specimen window, losing focus or pointer capture, a second contact, a camera or surface size change, and context loss also cancel the move. A cancelled gesture leaves placement and selection intact. Repeated samples in the same slot and a stationary preview need no animation loop.
 
 ## Project, query and fit
 
