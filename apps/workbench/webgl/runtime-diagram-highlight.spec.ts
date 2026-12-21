@@ -682,7 +682,31 @@ test('uploads the shared path only where the camera visits it', async ({ page })
     const changed = inspect(8000, 'b-c');
     const tip = inspect(end);
     const back = inspect(8000);
-    return { hidden, middle, changed, tip, back };
+    const before = engine.getStats().frameId;
+    let interrupted = false;
+    window.runtimeLab.afterUpload = ({ label, method }) => {
+      if (!label && method === 'bufferData') {
+        delete window.runtimeLab.afterUpload;
+        interrupted = true;
+        engine.flyTo({ centerU: 8000, centerV: 2.5, zoom: 48 }, 0);
+      }
+    };
+    engine.flyTo({ centerU: 4, centerV: 2.5, zoom: 48 }, 0);
+    engine.setDiagramHighlight(['a-c']);
+    const aborted = step().frameId;
+    const retry = step();
+    return {
+      hidden,
+      middle,
+      changed,
+      tip,
+      back,
+      interrupted,
+      before,
+      aborted,
+      retry,
+      line: pixel(320, 288),
+    };
   }, end);
   expect(proof.hidden.writes).toBe(0);
   for (const view of [proof.middle, proof.changed, proof.back]) {
@@ -692,6 +716,36 @@ test('uploads the shared path only where the camera visits it', async ({ page })
   expect(proof.tip.wing).toEqual(accent);
   expect(proof.tip.writes).toBeLessThanOrEqual(2);
   expect(proof.back.writes).toBe(0);
+  expect(proof.interrupted).toBe(true);
+  expect(proof.aborted).toBe(proof.before);
+  expect(proof.retry).toMatchObject({ idle: true, submittedInstances: 6 });
+  expect(proof.line).toEqual(accent);
+});
+
+test('keeps a wide step visible without drawing remote strokes from its cell', async ({ page }) => {
+  const plan = fork();
+  const wide = { ...step('wide', 1.5, 12), footprint: [10000, 1] as const };
+  await openDiagram(page, draw({ ...plan, steps: [...plan.steps, wide] }), 5000, 12.5);
+  const proof = await page.evaluate((path) => {
+    const { engine, step, trace, resetTrace, pixel } = window.runtimeLab;
+    const base = step();
+    resetTrace();
+    engine.setDiagramHighlight(path);
+    const remote = step().submittedInstances;
+    const writes = trace.writes.filter((w) => !w.label).length;
+    engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+    step();
+    const line = pixel(224, 180);
+    engine.flyTo({ centerU: 5000, centerV: 12.5, zoom: 48 }, 0);
+    const back = step().submittedInstances;
+    return { base, remote, writes, line, back };
+  }, paths[0]);
+  // Three ground cells, six four-sided outlines in the owner cell and four glyphs.
+  expect(proof.base).toMatchObject({ visibleInstances: 1, submittedInstances: 31 });
+  expect(proof.writes).toBe(0);
+  expect(proof.remote).toBe(proof.base.submittedInstances);
+  expect(proof.line).toEqual(accent);
+  expect(proof.back).toBe(proof.base.submittedInstances);
 });
 
 test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {

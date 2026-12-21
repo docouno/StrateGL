@@ -1458,7 +1458,10 @@ export function installEngine(
       const edge = mapEdge(route);
       let edgeStatus: EdgeHighlight['status'] | undefined =
         typeof prepared === 'string' ? prepared : undefined;
-      if (route !== residentRoute || (sheet && route && changed)) {
+      // An interrupted upload can leave the new path cached for a camera
+      // that was never presented. Check for missing pages even on a retry
+      // at the last presented camera.
+      if (route !== residentRoute || (sheet && route)) {
         renderer.batchSceneChunks(() => {
           if (route !== residentRoute) {
             const previous = residentRoute;
@@ -1474,7 +1477,7 @@ export function installEngine(
               : requested === route);
           if (route && isCurrent()) {
             residentRoute = route;
-            route.install(renderer, isCurrent, chunks, camera.zoom);
+            route.install(renderer, isCurrent, chunks, camera);
             if (residentRoute === route && !isCurrent()) {
               residentRoute = undefined;
               route.release(renderer);
@@ -1512,7 +1515,7 @@ export function installEngine(
         }
         drawIds.length = draws;
         if (route && 'appendVisible' in route) {
-          route.appendVisible(chunks, camera.zoom, drawIds);
+          route.appendVisible(chunks, camera, drawIds);
         } else if (edge) {
           edgeStatus = edge.admit(camera, Infinity);
           if (edgeStatus === 'shown') {

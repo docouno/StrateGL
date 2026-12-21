@@ -15,6 +15,7 @@ import { packScene } from '../layout/pack.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderChunk, RenderView, PolylineBatch } from '../render/backend.js';
 import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-batch.js';
+import type { CameraView } from '../viewport/camera.js';
 import type { DirectPages } from './scene.js';
 import { appendPaths } from './ground.js';
 import { createRouteOverlay, type RouteBackend } from './routing.js';
@@ -219,9 +220,7 @@ export function prepareDiagramPages(
   }
 
   const diagramPages: DiagramPages = {
-    marginCss(scale) {
-      return 6 + (tipsVisible(scale) ? arrowLength * scale : 0);
-    },
+    marginCss,
     prepareText(view, chunks) {
       const { camera } = view;
       if (!tipsVisible(camera.zoom)) {
@@ -281,14 +280,20 @@ export function prepareDiagramPages(
       }
       return count;
     },
-    append(chunks, { zoom }, _detail, out) {
+    append(chunks, camera, _detail, out) {
+      const { zoom } = camera;
       let count = 0;
       for (const index of chunks) {
         const page = pages[index]!;
         out[count++] = page.prefix;
-        if (page.lineId && linksVisible(gap, zoom)) {
-          out[count++] = page.lineId;
+        if (
+          !page.lineId ||
+          !linksVisible(gap, zoom) ||
+          !strokeCellVisible(snapshot.chunks[index]!, camera)
+        ) {
+          continue;
         }
+        out[count++] = page.lineId;
         if (page.arrowId && tipsVisible(zoom)) {
           out[count++] = page.arrowId;
         }
@@ -296,6 +301,27 @@ export function prepareDiagramPages(
       return count;
     },
   };
+}
+
+function marginCss(zoom: number): number {
+  return 6 + (tipsVisible(zoom) ? arrowLength * zoom : 0);
+}
+
+// A step can extend far beyond its owner cell and enlarge the chunk's
+// bounds. Only the cell itself carries strokes, plus the tips and ink.
+function strokeCellVisible({ origin, ground }: Chunk, camera: CameraView): boolean {
+  const { zoom } = camera;
+  const margin = marginCss(zoom);
+  const x = origin[0]! - camera.centerU,
+    y = origin[1]! - camera.centerV;
+  const dx = (camera.widthCss / 2 + margin) / zoom,
+    dy = (camera.heightCss / 2 + margin) / zoom;
+  return (
+    x + ground.minU[0]! <= dx &&
+    x + ground.maxU[0]! >= -dx &&
+    y + ground.minV[0]! <= dy &&
+    y + ground.maxV[0]! >= -dy
+  );
 }
 
 function linksVisible(gap: number, zoom: number): boolean {
@@ -311,11 +337,11 @@ export interface DiagramHighlight {
     backend: RouteBackend,
     isCurrent: () => boolean,
     chunks: readonly number[],
-    zoom: number,
+    camera: CameraView,
   ): void;
   release(backend: RouteBackend): void;
   readonly ids: ReadonlySet<string>;
-  appendVisible(chunks: readonly number[], zoom: number, out: string[]): void;
+  appendVisible(chunks: readonly number[], camera: CameraView, out: string[]): void;
 }
 
 export function prepareDiagramHighlight(
@@ -358,7 +384,8 @@ export function prepareDiagramHighlight(
   const locations = new Map<number, { line: string; tip?: string | null } | null>();
   return {
     ids,
-    install(backend, isCurrent, chunks, zoom) {
+    install(backend, isCurrent, chunks, camera) {
+      const { zoom } = camera;
       if (!linksVisible(gap, zoom)) {
         return;
       }
@@ -366,7 +393,11 @@ export function prepareDiagramHighlight(
       for (const index of chunks) {
         const chunk = snapshot.chunks[index]!;
         let location = locations.get(index);
-        if (!chunk.corridors.pathIndex.length || location === null) {
+        if (
+          !chunk.corridors.pathIndex.length ||
+          location === null ||
+          !strokeCellVisible(chunk, camera)
+        ) {
           continue;
         }
         const originU = chunk.origin[0]!,
@@ -401,13 +432,14 @@ export function prepareDiagramHighlight(
       }
     },
     release: overlay.release,
-    appendVisible(chunks, zoom, out) {
+    appendVisible(chunks, camera, out) {
+      const { zoom } = camera;
       if (!linksVisible(gap, zoom)) {
         return;
       }
       for (const index of chunks) {
         const location = locations.get(index);
-        if (location) {
+        if (location && strokeCellVisible(snapshot.chunks[index]!, camera)) {
           out.push(location.line);
           if (location.tip && tipsVisible(zoom)) {
             out.push(location.tip);
