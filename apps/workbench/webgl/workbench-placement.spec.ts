@@ -179,3 +179,40 @@ for (const mode of ['plan', 'isometric'] as const) {
     });
   });
 }
+
+test('returns from Assets to a placed graph while map parts are still loading', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  const held = await page.evaluateHandle(() => {
+    history.pushState(null, '', location.href);
+    const read = window.fetch.bind(window);
+    const pending: AbortSignal[] = [];
+    window.fetch = (url, init) => {
+      if (typeof url === 'string' && /\/precomputed\/[1-9]\d*\.bin$/.test(url)) {
+        const signal = init!.signal!;
+        pending.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      return read(url, init);
+    };
+    return pending;
+  });
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  await button(page, 'Assets').click();
+  await page.waitForFunction(() => window.appTrace.previews.length > 0);
+  await expect.poll(() => held.evaluate((reads) => reads.length)).toBeGreaterThan(0);
+
+  await page.goBack();
+  await expect(button(page, 'Docked')).toHaveAttribute('aria-pressed', 'true');
+  expect(await held.evaluate((reads) => reads.every((signal) => signal.aborted))).toBe(true);
+  expect(await page.evaluate(() => window.appTrace.previews.length)).toBe(0);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toMatchObject({
+    edgeId: 'Cross',
+    status: 'shown',
+  });
+});
