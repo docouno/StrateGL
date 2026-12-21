@@ -1,0 +1,288 @@
+import { expect } from 'vitest';
+import type { Edge, EdgeEnd, GraphLayout, LayoutGraph, Point, Port } from '../src/layout.js';
+
+interface Box extends Point {
+  spanU: number;
+  spanV: number;
+}
+
+const right = (box: Box) => box.u + box.spanU;
+const bottom = (box: Box) => box.v + box.spanV;
+
+function surrounds(box: Box, child: Box) {
+  return (
+    child.u > box.u && child.v > box.v && right(child) < right(box) && bottom(child) < bottom(box)
+  );
+}
+
+function crossesInterior(box: Box, a: Point, b: Point) {
+  return (
+    Math.min(a.u, b.u) < right(box) &&
+    Math.max(a.u, b.u) > box.u &&
+    Math.min(a.v, b.v) < bottom(box) &&
+    Math.max(a.v, b.v) > box.v
+  );
+}
+
+function touches(a: Point, b: Point, c: Point, d: Point) {
+  return (
+    Math.max(a.u, b.u) >= Math.min(c.u, d.u) &&
+    Math.max(c.u, d.u) >= Math.min(a.u, b.u) &&
+    Math.max(a.v, b.v) >= Math.min(c.v, d.v) &&
+    Math.max(c.v, d.v) >= Math.min(a.v, b.v)
+  );
+}
+
+function equal(a: Point, b: Point) {
+  return a.u === b.u && a.v === b.v;
+}
+
+// Reconstruct the physical tree, including coincident wrappers and direct
+// blocks, without consulting the index, links or supplied contacts.
+function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: LayoutGraph) {
+  const objects = [...input.nodes, ...input.landmarks].map((n) => {
+    const [spanU, spanV] = n.footprint ?? [1, 1];
+    const placement = scene.placements.find((p) => p.entityId === n.id)!;
+    return { ...placement, spanU, spanV, ports: n.ports };
+  });
+  const primary = new Map(scene.fragments.map((f) => [f.logicalContainerId, f]));
+  function endpoint({ entityId, portId }: EdgeEnd) {
+    const box = objects.find((o) => o.entityId === entityId) ?? primary.get(entityId)!;
+    const port =
+      portId === undefined
+        ? { side: 'vMin' as const, u: box.spanU / 2, v: 0 }
+        : box.ports!.find((p) => p.id === portId)!;
+    return { box, side: port.side, point: { u: box.u + port.u, v: box.v + port.v } };
+  }
+  const source = endpoint(edge.source);
+  const target = endpoint(edge.target);
+  const obstacles: Box[] = [...objects];
+  for (const { grid } of leaves) {
+    if (!grid) continue;
+    for (let i = grid.occupied; i < grid.rows * grid.columns; i++) {
+      const row = Math.floor(i / grid.columns);
+      const col = i % grid.columns;
+      obstacles.push({
+        u: grid.u + 2 * (row % 2 ? grid.columns - 1 - col : col),
+        v: grid.v + 2 * row,
+        spanU: 1,
+        spanV: 1,
+      });
+    }
+  }
+  const walls: { axis: 'u' | 'v'; at: number; start: number; end: number; closed: boolean }[] = [];
+  const ancestors: Box[] = [];
+  for (const branch of branches) {
+    const owner = scene.fragments.find((f) => f.fragmentId === branch.parentId)!;
+    const children: Box[] = input.containers
+      .filter((c) => c.parentId === owner.logicalContainerId)
+      .map((c) => primary.get(c.id)!);
+    const block = leaves.find((f) => f.id === 'b:' + owner.logicalContainerId);
+    if (block) children.push(block);
+    for (const a of children) {
+      if (surrounds(a, source.box) && surrounds(a, target.box)) ancestors.push(a);
+      else if (
+        branch.mode === 'separated' &&
+        !surrounds(a, source.box) &&
+        !surrounds(a, target.box)
+      )
+        obstacles.push(a);
+      if (branch.mode === 'separated') continue;
+      for (const b of children) {
+        const closed = branch.mode === 'docked';
+        if (right(a) === b.u && Math.max(a.v, b.v) < Math.min(bottom(a), bottom(b)))
+          walls.push({
+            axis: 'u',
+            at: b.u,
+            start: Math.max(a.v, b.v),
+            end: Math.min(bottom(a), bottom(b)),
+            closed,
+          });
+        if (bottom(a) === b.v && Math.max(a.u, b.u) < Math.min(right(a), right(b)))
+          walls.push({
+            axis: 'v',
+            at: b.v,
+            start: Math.max(a.u, b.u),
+            end: Math.min(right(a), right(b)),
+            closed,
+          });
+      }
+    }
+  }
+  if (primary.has(edge.source.entityId)) obstacles.push(source.box);
+  if (primary.has(edge.target.entityId)) obstacles.push(target.box);
+  ancestors.push(primary.get(input.containers.find((c) => c.parentId === null)!.id)!);
+  const lca = ancestors.sort((a, b) => a.spanU - b.spanU)[0]!;
+  function legal(a: Point, b: Point) {
+    if (
+      Math.min(a.u, b.u) < lca.u ||
+      Math.min(a.v, b.v) < lca.v ||
+      Math.max(a.u, b.u) > right(lca) ||
+      Math.max(a.v, b.v) > bottom(lca)
+    )
+      return 'left common ancestor';
+    for (const box of obstacles) if (crossesInterior(box, a, b)) return 'crosses obstacle';
+    for (const { axis, at, start, end, closed } of walls) {
+      const other = axis === 'u' ? 'v' : 'u';
+      if (
+        Math.min(a[axis], b[axis]) > at ||
+        Math.max(a[axis], b[axis]) < at ||
+        Math.min(a[other], b[other]) > end ||
+        Math.max(a[other], b[other]) < start
+      )
+        continue;
+      const along = a[other];
+      if (
+        a[axis] === b[axis] ||
+        along <= start ||
+        along >= end ||
+        (closed && along !== start + (end - start) / 2) ||
+        (a[axis] === at && !equal(a, source.point)) ||
+        (b[axis] === at && !equal(b, target.point))
+      )
+        return 'boundary crossing';
+    }
+    return '';
+  }
+  return { source, target, legal, lca };
+}
+
+function direction(a: Point, b: Point): Port['side'] {
+  return b.u < a.u ? 'uMin' : b.u > a.u ? 'uMax' : b.v < a.v ? 'vMin' : 'vMax';
+}
+
+// Check both orders independently of the production chunk range and cutter.
+function checkCuts(start: number, end: number, origin: number) {
+  const packed = (v: number) => Math.fround(v) + Math.fround(v - Math.fround(v));
+  for (const [a, b] of [
+    [start, end],
+    [end, start],
+  ] as const) {
+    let last = 0;
+    const low = Math.min(a, b),
+      high = Math.max(a, b);
+    for (let i = Math.floor((low - origin) / 16) + 1; origin + 16 * i < high; i++) {
+      const seam = origin + 16 * i;
+      const ratio = (seam - a) / (b - a);
+      if (
+        !(ratio > 0 && ratio < 1 && ratio !== last) ||
+        packed(low - (seam - 16)) === 16 ||
+        packed(high - seam) === 0
+      )
+        throw new Error('lost chunk cut');
+      last = ratio;
+    }
+  }
+}
+
+export function checkGeometry(
+  layout: GraphLayout,
+  edge: Edge,
+  points: readonly Point[],
+  input: LayoutGraph = layout.scene,
+) {
+  const { source, target, legal } = space(layout, edge, input);
+  expect(points.length).toBeGreaterThan(1);
+  expect(points[0]).toEqual(source.point);
+  expect(points.at(-1)).toEqual(target.point);
+  expect(direction(points[0]!, points[1]!), 'port normal').toBe(source.side);
+  expect(direction(points.at(-1)!, points.at(-2)!), 'port normal').toBe(target.side);
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!,
+      b = points[i]!;
+    if (!Number.isFinite(b.u) || !Number.isFinite(b.v) || (a.u === b.u) === (a.v === b.v))
+      throw new Error('invalid span');
+    const reason = legal(a, b);
+    if (reason) throw new Error(edge.id + ' ' + reason + ' ' + JSON.stringify([a, b]));
+    if (i > 1 && (points[i - 2]!.u === a.u) === (a.u === b.u)) throw new Error('repeated axis');
+    const axis = a.u === b.u ? 'v' : 'u';
+    checkCuts(a[axis], b[axis], layout.scene.origin[axis]);
+    for (let j = 1; j < i - 1; j++) {
+      if (
+        j === 1 &&
+        i === points.length - 1 &&
+        edge.source.entityId === edge.target.entityId &&
+        equal(source.point, target.point) &&
+        source.side !== target.side
+      )
+        continue;
+      if (touches(points[j - 1]!, points[j]!, a, b))
+        throw new Error('self contact ' + JSON.stringify(points));
+    }
+  }
+}
+
+export function metrics(points: readonly Point[]) {
+  let length = 0;
+  for (let i = 1; i < points.length; i++)
+    length += Math.abs(points[i]!.u - points[i - 1]!.u) + Math.abs(points[i]!.v - points[i - 1]!.v);
+  return [length, points.length - 2] as const;
+}
+
+// A finite reference network for small maps. Every half-cell center and
+// every port projection is a possible turn. An arc can span many doors.
+export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
+  const { source, target, lca, legal } = space(layout, edge, layout.scene);
+  const axes = (start: number, size: number, key: 'u' | 'v') => [
+    ...new Set([
+      source.point[key],
+      target.point[key],
+      ...Array.from({ length: size }, (_, i) => start + i + 0.5),
+    ]),
+  ];
+  const us = axes(lca.u, lca.spanU, 'u');
+  const vs = axes(lca.v, lca.spanV, 'v');
+  type Step = {
+    point: Point;
+    horizontal: boolean;
+    length: number;
+    bends: number;
+    seen: Set<string>;
+  };
+  const open: Step[] = [
+    {
+      point: source.point,
+      horizontal: source.side.startsWith('v'),
+      length: 0,
+      bends: -1,
+      seen: new Set(),
+    },
+  ];
+  const best = new Map<string, number>();
+  let score = Infinity;
+  while (open.length) {
+    if (!exhaustive) open.sort((a, b) => b.length + b.bends - a.length - a.bends);
+    const { point: p, horizontal, length, bends, seen } = open.pop()!;
+    const key = [p.u, p.v, horizontal].join('/');
+    if (
+      length + bends >= score ||
+      seen.has(key) ||
+      (!exhaustive && (best.get(key) ?? Infinity) <= length + bends)
+    )
+      continue;
+    if (equal(p, target.point)) {
+      score = length + bends;
+      continue;
+    }
+    best.set(key, length + bends);
+    const next = new Set(seen).add(key);
+    for (const value of horizontal ? vs : us) {
+      const q = horizontal ? { u: p.u, v: value } : { u: value, v: p.v };
+      if (
+        equal(p, q) ||
+        (bends < 0 && direction(p, q) !== source.side) ||
+        (equal(q, target.point) && direction(q, p) !== target.side) ||
+        legal(p, q)
+      )
+        continue;
+      open.push({
+        point: q,
+        horizontal: !horizontal,
+        length: length + Math.abs(p.u - q.u) + Math.abs(p.v - q.v),
+        bends: bends + 1,
+        seen: next,
+      });
+    }
+  }
+  return score;
+}
