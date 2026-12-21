@@ -164,6 +164,8 @@ export const placeFork: LayoutStrategy<Fork> = (
   };
 };
 
+export type RoutedPlan = ReturnType<typeof routedPlan>;
+
 export function routedPlan(revision: Revision, geometryRevision: number) {
   const input = fork(revision);
   const diagram = layoutDiagram(input, placeFork, { geometryRevision });
@@ -172,5 +174,5 @@ export function routedPlan(revision: Revision, geometryRevision: number) {
     edge(step, input.join),
     edge(input.join, input.end),
   ]);
-  return { kind: 'diagram' as const, revision, diagram, paths };
+  return { kind: 'diagram' as const, revision, diagram, branches: input.branches, paths };
 }

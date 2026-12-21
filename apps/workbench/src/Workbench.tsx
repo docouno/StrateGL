@@ -57,6 +57,7 @@ export function Workbench({
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
+  const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
@@ -80,6 +81,9 @@ export function Workbench({
       }
       try {
         const initial = latest.current;
+        if (initial.scene === 'routed-plan') {
+          writeLocation(initial);
+        }
         owned = openSession(
           host.current,
           initial,
@@ -136,7 +140,16 @@ export function Workbench({
       if (measurement.current) {
         return;
       }
-      const next = { ...latest.current, ...patch };
+      const previous = latest.current;
+      const next = { ...previous, ...patch };
+      if (next.scene === 'routed-plan') {
+        next.mode = 'plan';
+      } else {
+        if (previous.scene === 'routed-plan' && !patch.mode) {
+          next.mode = mapMode.current;
+        }
+        mapMode.current = next.mode;
+      }
       latest.current = next;
       setSettings(next);
       writeLocation(next);
@@ -154,6 +167,11 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
+      if (next.scene === 'routed-plan') {
+        writeLocation(next);
+      } else {
+        mapMode.current = next.mode;
+      }
       latest.current = next;
       setSettings(next);
       if (!measurement.current) {
@@ -227,6 +245,18 @@ export function Workbench({
     }
   }
 
+  function focusPlan(widthCss: number) {
+    // Close only if the drawer would obscure the centered sheet or step.
+    if (
+      settings.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
+    ) {
+      change({ drawer: 'closed' });
+    }
+    returnFocus();
+  }
+
   async function benchmark() {
     if (!session || measurement.current) {
       return;
@@ -294,7 +324,10 @@ export function Workbench({
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const available =
+    settings.scene === 'routed-plan'
+      ? source?.kind === 'diagram'
+      : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -308,6 +341,18 @@ export function Workbench({
         </span>
         StrateGL<span className="brand-product">Workbench</span>
       </h1>
+      {!running && !failed && source?.kind === 'diagram' && source.overview && (
+        <button
+          className="plan-overview"
+          onClick={() => {
+            if (session) {
+              focusPlan(session.readPlan());
+            }
+          }}
+        >
+          Overview · Zoom in to read
+        </button>
+      )}
       {running ? (
         <div className="run-state">
           <span role="status">Benchmark running</span>
@@ -348,7 +393,7 @@ export function Workbench({
           </nav>
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' ? (
+            (settings.scene === 'precomputed' || settings.scene === 'routed-plan' ? (
               available ? (
                 <Assets
                   engine={session.engine}
@@ -361,9 +406,11 @@ export function Workbench({
               ) : (
                 <div className="controls-scroll">
                   <p className="assets-wait">
-                    {mapLoading
-                      ? 'Specimens will appear when the precomputed overview is ready.'
-                      : 'Precomputed overview is unavailable.'}
+                    {settings.scene === 'routed-plan'
+                      ? 'Diagram unavailable.'
+                      : mapLoading
+                        ? 'Specimens will appear when the precomputed overview is ready.'
+                        : 'Precomputed overview is unavailable.'}
                   </p>
                 </div>
               )
@@ -424,6 +471,7 @@ export function Workbench({
                   )
                 }
                 source={source}
+                onPlanFocused={focusPlan}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}

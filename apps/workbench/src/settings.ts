@@ -9,6 +9,7 @@ export const sceneLabels = {
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
   'shared-corridors': 'Shared corridors',
+  'routed-plan': 'Routed plan · Decision and merge',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Load regions',
@@ -20,7 +21,10 @@ export const sceneLabels = {
   'far-coords': 'Far coordinates · ±1e6',
 };
 export type ScenePreset = keyof typeof sceneLabels;
-export type PlacedPreset = Exclude<ScenePreset, 'precomputed' | `progressive-${string}`>;
+export type PlacedPreset = Exclude<
+  ScenePreset,
+  'routed-plan' | 'precomputed' | `progressive-${string}`
+>;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
 
@@ -86,9 +90,13 @@ export function parseSettings(search: string): Settings {
     const value = single(key);
     return value === '1' ? true : value === '0' ? false : defaultSettings[key];
   }
+  const scene = choice('scene', scenes, defaultSettings.scene);
   return {
-    scene: choice('scene', scenes, defaultSettings.scene),
-    mode: choice('mode', ['isometric', 'plan'], defaultSettings.mode),
+    scene,
+    mode:
+      scene === 'routed-plan'
+        ? 'plan'
+        : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
     night: flag('night'),
@@ -121,7 +129,9 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
-    const value = encode(settings[key]);
+    const value = encode(
+      key === 'mode' && settings.scene === 'routed-plan' ? 'plan' : settings[key],
+    );
     if (value !== encode(defaultSettings[key])) {
       params.set(key, value);
     }
