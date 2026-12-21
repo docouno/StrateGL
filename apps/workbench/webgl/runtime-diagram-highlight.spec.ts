@@ -695,6 +695,28 @@ test('uploads the shared path only where the camera visits it', async ({ page })
     engine.setDiagramHighlight(['a-c']);
     const aborted = step().frameId;
     const retry = step();
+    const line = pixel(320, 288);
+
+    // All three cells must be prepared from the same camera, even if it
+    // moves away and back between uploads within a single frame.
+    const center = { centerU: 56, centerV: 2.5, zoom: 24 };
+    engine.flyTo(center, 0);
+    const full = step().submittedInstances;
+    let writes = 0;
+    window.runtimeLab.afterUpload = ({ label, method }) => {
+      if (!label && method === 'bufferData') {
+        writes++;
+        if (writes === 1) {
+          engine.flyTo({ ...center, centerU: 88 }, 0);
+        } else if (writes === 2) {
+          delete window.runtimeLab.afterUpload;
+          engine.flyTo(center, 0);
+        }
+      }
+    };
+    engine.setDiagramHighlight(['b-c']);
+    const first = step().submittedInstances;
+    const middlePixel = pixel(320, 288);
     return {
       hidden,
       middle,
@@ -705,7 +727,11 @@ test('uploads the shared path only where the camera visits it', async ({ page })
       before,
       aborted,
       retry,
-      line: pixel(320, 288),
+      line,
+      full,
+      first,
+      writes,
+      middlePixel,
     };
   }, end);
   expect(proof.hidden.writes).toBe(0);
@@ -720,6 +746,38 @@ test('uploads the shared path only where the camera visits it', async ({ page })
   expect(proof.aborted).toBe(proof.before);
   expect(proof.retry).toMatchObject({ idle: true, submittedInstances: 6 });
   expect(proof.line).toEqual(accent);
+  expect(proof.writes).toBe(2);
+  expect(proof.first).toBe(proof.full);
+  expect(proof.middlePixel).toEqual(accent);
+});
+
+test('keeps the focus dashes visible far along a diamond side', async ({ page }) => {
+  const shape = draw({
+    containerId: 'sheet',
+    steps: [{ ...step('a', 1.5, 0), shape: 'diamond', footprint: [65536, 2] }],
+    segments: [],
+    connections: [],
+  });
+  await openDiagram(page, shape);
+  const proof = await page.evaluate(() => {
+    const { engine, step, pixel } = window.runtimeLab;
+    const look = (dx: number) => {
+      engine.flyTo(
+        { centerU: 57344 + dx / 4096, centerV: 0.75 + dx / 4096 / 32768, zoom: 4096 },
+        0,
+      );
+      step();
+      return Array.from({ length: 60 }, (_, i) => pixel(290 + i, 288)[0]);
+    };
+    const base = look(0);
+    engine.interaction.setFocus('a');
+    return [look(0), look(6)].map((row) => row.map((r, i) => r !== base[i]));
+  });
+  expect(proof[1]).toEqual(proof[0]);
+  for (const mask of proof) {
+    expect(mask.filter(Boolean)).toHaveLength(40);
+    expect(mask.slice(6)).toEqual(mask.slice(0, -6));
+  }
 });
 
 test('keeps a wide step visible without drawing remote strokes from its cell', async ({ page }) => {
@@ -738,7 +796,12 @@ test('keeps a wide step visible without drawing remote strokes from its cell', a
     const line = pixel(224, 180);
     engine.flyTo({ centerU: 5000, centerV: 12.5, zoom: 48 }, 0);
     const back = step().submittedInstances;
-    return { base, remote, writes, line, back };
+    engine.flyTo({ centerU: 5000, centerV: 1, zoom: 48 }, 0);
+    const blank = step();
+    resetTrace();
+    engine.interaction.setHover('sheet');
+    const hovered = step().submittedInstances;
+    return { base, remote, writes, line, back, blank, hovered, hoverWrites: trace.writes.length };
   }, paths[0]);
   // Three ground cells, six four-sided outlines in the owner cell and four glyphs.
   expect(proof.base).toMatchObject({ visibleInstances: 1, submittedInstances: 31 });
@@ -746,6 +809,9 @@ test('keeps a wide step visible without drawing remote strokes from its cell', a
   expect(proof.remote).toBe(proof.base.submittedInstances);
   expect(proof.line).toEqual(accent);
   expect(proof.back).toBe(proof.base.submittedInstances);
+  expect(proof.blank).toMatchObject({ visibleInstances: 0, submittedInstances: 2 });
+  expect(proof.hovered).toBe(6);
+  expect(proof.hoverWrites).toBe(2);
 });
 
 test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {

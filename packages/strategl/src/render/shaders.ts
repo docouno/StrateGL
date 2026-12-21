@@ -465,9 +465,9 @@ vec2 productError(vec2 a, float b, vec2 product) {
   return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
 }
 
-vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last) {
+vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float t) {
   vec2 projected = last - first;
-  float t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
+  t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
   t = clamp(t, 0.0, 1.0);
   vec2 delta = b.high - a.high;
   vec2 lowDelta = sumError(b.high, -a.high, delta)
@@ -498,12 +498,23 @@ void main() {
   vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
   bool axial = (flags & 4) != 0;
+  float anchorT = 0.0;
   if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(sectionStart) > length(u_css)) {
-    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd);
+    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorT);
   }
   if (u_dashPeriod > 0.0) {
     v_reference.z = prefixPhase(a_path.x) + sign(a_path.y) * prefixPhase(abs(a_path.y));
-    if (!axial) v_reference.z += dot(v_reference.xy - v_runStart, v_direction);
+    if (!u_iso && anchorT > 0.0) {
+      // A distant anchor can be millions of dash periods from the start.
+      // Reduce its distance in world units, retaining the subpixel part
+      // of the same product used to position the anchor during a pan.
+      float span = length(last.high - first.high);
+      float steps = span * anchorT;
+      float low = productError(vec2(span), anchorT, vec2(steps)).x;
+      v_reference.z += prefixPhase(steps) + low * u_zoom;
+    } else if (!axial) {
+      v_reference.z += dot(v_reference.xy - v_runStart, v_direction);
+    }
   }
   if (axial) {
     // All pieces shift from the true start by whole path steps before projection.

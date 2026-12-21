@@ -1294,6 +1294,7 @@ export function installEngine(
       submission.heightPx = heightPx;
       submission.views = previews!.collect(camera.widthCss, camera.heightCss, theme, monochrome);
       captureFrameView();
+      let cells: readonly number[] = chunks;
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
@@ -1368,6 +1369,9 @@ export function installEngine(
         frustum.marginCss =
           binding.diagram?.marginCss(camera.zoom) ?? strokeMarginCss(paint, camera);
         queryFrustumChunks(binding.index, camera, frustum);
+        if (binding.diagram) {
+          cells = binding.diagram.prepareCells(camera, chunks);
+        }
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         if (!frameReady()) {
           continuous = false;
@@ -1428,7 +1432,7 @@ export function installEngine(
             overlay!.apply(updates);
           }
           if (sheet) {
-            overlay!.prepareSheet(chunks);
+            overlay!.prepareSheet(cells);
           }
         });
         if (!frameReady() || !frameViewIntact()) {
@@ -1477,7 +1481,7 @@ export function installEngine(
               : requested === route);
           if (route && isCurrent()) {
             residentRoute = route;
-            route.install(renderer, isCurrent, chunks, camera);
+            route.install(renderer, isCurrent, cells, camera.zoom);
             if (residentRoute === route && !isCurrent()) {
               residentRoute = undefined;
               route.release(renderer);
@@ -1515,7 +1519,7 @@ export function installEngine(
         }
         drawIds.length = draws;
         if (route && 'appendVisible' in route) {
-          route.appendVisible(chunks, camera, drawIds);
+          route.appendVisible(cells, camera.zoom, drawIds);
         } else if (edge) {
           edgeStatus = edge.admit(camera, Infinity);
           if (edgeStatus === 'shown') {
