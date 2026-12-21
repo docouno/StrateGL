@@ -122,7 +122,7 @@ For an intentional visual change, run `make update-workbench-snapshots`, inspect
 
 Use [M1 verification](m1.md) for combined navigation, displayed startup and transition-enabled frame timing. The Controls benchmark below uses the original direct scene.
 
-**Run benchmark** in Controls starts three fresh 10k warm initializations and five 120-command camera trajectories on the current context. The app closes the drawer and clears interaction highlights for the run, then restores the selected preset and controls with the camera fitted. **Download report** saves the measurements, environment and completion status. A cancelled run retains its completed measurements.
+**Run benchmark** in Controls starts three fresh 10k warm initializations and five 120-command camera trajectories on the current context. The app closes the drawer and clears interaction highlights for the run, then restores the selected preset and controls with the camera fitted. If Workbench cannot reinstall a local scene, it clears the temporary one. Choose **Restore scene** to retry or select another preset. **Download report** saves the measurements, environment and completion status. A cancelled run retains its completed measurements.
 
 A warm initialization spans main-thread graph construction, snapshot packing, scene installation with buffer upload, camera fit and submission of the first frame. Each trajectory reports p50, p95 and maximum intervals between successive successful draw submissions. It also reports CPU frame preparation, runtime frame-start intervals, upload counts and detail level. Submission timing includes main-thread work and scheduling. GPU completion is asynchronous.
 

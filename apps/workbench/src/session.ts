@@ -24,6 +24,7 @@ export type SourceState =
   | { kind: 'graph'; state: GraphState | null }
   | { kind: 'precomputed'; state: PyramidState['state'] }
   | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
+  | { kind: 'unavailable' }
   | null;
 
 export type SettingsAction = 'change' | 'navigate' | 'restore' | 'reopen';
@@ -189,50 +190,55 @@ export function openSession(
     if (!next) {
       return;
     }
-    // Only a new placement keeps the same actions. Withdraw other commands
-    // synchronously before cancellation or replacement can expose stale IDs.
-    const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
-    const sameGraph = localChange && applied.scene === settings.scene;
-    if (!sameGraph && next.kind !== 'precomputed') {
-      publish(null);
-    }
-    if (next.kind === 'placed') {
-      const edgeId = sameGraph ? engine.highlightedEdgeId : null;
-      engine.setScene(next.snapshot, sceneOptions(next, settings));
-      if (!active || engine.getStats().state === 'failed') {
-        return;
-      }
-      if (localChange) {
-        // setScene cancels gestures and retains known IDs across placements.
-        if (!sameGraph) {
-          engine.interaction.clearSelection();
-          engine.interaction.setFocus(null);
-        }
-        engine.interaction.setHover(null);
-        if (edgeId !== null) {
-          engine.setEdgeHighlight(edgeId);
-        }
-      }
-      if (prepared?.kind === 'precomputed') {
-        hud.clearFrame();
-      }
+    if (next.kind === 'precomputed') {
       prepared = next;
       sceneFrameId = engine.getStats().frameId;
-      publishInstalled();
-      observeScene(settings, prepared);
+      engine.setScene(next.scene, next.options);
       return;
     }
-    if (next.kind === 'graph') {
-      engine.setGraph(next.graph, next.options);
-      if (active && engine.getStats().state !== 'failed') {
-        prepared = next;
-        hud.clearFrame();
-        publishInstalled();
-      }
+    const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
+    const sameGraph = localChange && applied.scene === settings.scene;
+    const leavingMap = source?.kind === 'precomputed';
+    // The map owns a page, a selection and pending reads. Its abort handler
+    // withdraws them before the supplier sees cancellation. A rejected
+    // replacement must leave them mounted on the current map.
+    if (!sameGraph && !leavingMap) {
+      publish(null);
+    }
+    const edgeId = sameGraph ? engine.highlightedEdgeId : null;
+    if (next.kind === 'placed') {
+      engine.setScene(next.snapshot, sceneOptions(next, settings));
     } else {
-      prepared = next;
+      engine.setGraph(next.graph, next.options);
+    }
+    if (!active || engine.getStats().state === 'failed') {
+      return;
+    }
+    if (leavingMap && source?.kind === 'precomputed') {
+      // A map without pending reads has no abort callback.
+      publish(null);
+    }
+    if (localChange) {
+      // setScene cancels gestures and retains known IDs across placements.
+      if (!sameGraph) {
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+      }
+      engine.interaction.setHover(null);
+      if (edgeId !== null) {
+        engine.setEdgeHighlight(edgeId);
+      }
+    }
+    if (leavingMap || next.kind === 'graph') {
+      hud.clearFrame();
+    }
+    prepared = next;
+    if (next.kind === 'placed') {
       sceneFrameId = engine.getStats().frameId;
-      engine.setScene(prepared.scene, prepared.options);
+    }
+    publishInstalled();
+    if (next.kind === 'placed') {
+      observeScene(settings, next);
     }
   }
 
@@ -241,7 +247,7 @@ export function openSession(
     if (!active || engine.getStats().state === 'failed') {
       return;
     }
-    const restoreScene = action === 'restore';
+    const restoreScene = action === 'restore' || source?.kind === 'unavailable';
     const changed = applied.scene !== settings.scene;
     const replace =
       changed ||
@@ -259,7 +265,13 @@ export function openSession(
           return;
         }
         if (settings.scene !== 'precomputed') {
-          if (source !== previous) {
+          if (restoreScene) {
+            // The benchmark replaced the live source. Keep its saved
+            // settings for a retry, but expose no commands for that scene.
+            publish({ kind: 'unavailable' });
+            engine.setScene(null);
+            hud.clearFrame();
+          } else if (source !== previous) {
             publish(previous);
           }
           throw error;

@@ -178,6 +178,31 @@ it('restores ready graph actions when a placed snapshot is rejected', () => {
   session.dispose();
 });
 
+it('withdraws temporary benchmark data until it can restore a rejected scene', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=placement-modes&placement=docked&mode=plan');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+  const reject = () => {
+    throw new Error('Rejected scene');
+  };
+  engine.setScene.mockImplementationOnce(reject);
+  expect(() => session.apply(settings, 'restore')).toThrow('Rejected scene');
+  expect(engine.setScene).toHaveBeenLastCalledWith(null);
+  expect(onSource).toHaveBeenLastCalledWith({ kind: 'unavailable' });
+  const light = { ...settings, night: false };
+  engine.setScene.mockImplementationOnce(reject);
+  expect(() => session.apply(light)).toThrow('Rejected scene');
+  expect(onSource).toHaveBeenLastCalledWith({ kind: 'unavailable' });
+  session.apply(light);
+  expect(engine.setScene.mock.lastCall?.[0]).toHaveProperty('branches.0.mode', 'docked');
+  expect(engine.setViewMode).toHaveBeenLastCalledWith('plan');
+  expect(engine.setTheme).toHaveBeenLastCalledWith('light', false);
+  expect(onSource).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'placed' }));
+  session.dispose();
+});
+
 it('prepares the nested preset once and reuses the same scene on projection changes', () => {
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));
@@ -341,6 +366,18 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     expect(initial).not.toHaveProperty('labels');
     expect(initial).not.toHaveProperty('routing');
 
+    initial.onPyramidStateChange!({ state: 'ready' } as runtime.PyramidState);
+    const before = onSource.mock.calls.length;
+    engine.setScene.mockImplementationOnce(() => {
+      throw new Error('Replacement rejected');
+    });
+    expect(() => session.apply({ ...settings, scene: 'placement-modes' })).toThrow(
+      'Replacement rejected',
+    );
+    // Withdrawing even briefly would discard the selection and abort live lookups.
+    expect(onSource).toHaveBeenCalledTimes(before);
+    expect(onSource).toHaveBeenLastCalledWith({ kind: 'precomputed', state: 'ready' });
+    engine.setScene.mockClear();
     session.apply({ ...settings, scene: 'shared-corridors' });
     const placed = onSource.mock.lastCall?.[0];
     expect(placed?.kind === 'placed' && placed.routes?.map((edge) => edge.id)).toEqual([

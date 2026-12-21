@@ -19,8 +19,8 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function visibleDrawer({ drawer }: Settings, failed: boolean) {
-  return failed && drawer === 'assets' ? 'closed' : drawer;
+function visibleDrawer({ drawer }: Settings, controlsOnly: boolean) {
+  return controlsOnly && drawer === 'assets' ? 'closed' : drawer;
 }
 
 function writeLocation(settings: Settings) {
@@ -58,6 +58,8 @@ export function Workbench({
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [source, setSource] = useState<SourceState>(null);
+  const unavailable = source?.kind === 'unavailable';
+  const controlsOnly = failed || unavailable;
   const graph = source?.kind === 'graph' ? source.state : null;
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
@@ -98,8 +100,8 @@ export function Workbench({
         } catch (failure) {
           let message = errorMessage(failure);
           if (action === 'restore' && next !== latest.current) {
-            // The benchmark has replaced the scene. The rejected navigation
-            // left its temporary scene installed.
+            // The benchmark replaced the live scene. Try the accepted
+            // settings if the deferred navigation was rejected.
             try {
               target.apply(latest.current, 'restore');
             } catch (restoreFailure) {
@@ -186,7 +188,8 @@ export function Workbench({
       if (next.scene !== 'placement-modes') {
         next.placement = defaultSettings.placement;
       }
-      if (failed) {
+      // Keep the panel usable while a failed restore is awaiting a retry.
+      if (failed || (unavailable && action === 'change' && patch.drawer !== undefined)) {
         latest.current = next;
         setSettings(next);
         if (action === 'change') {
@@ -199,13 +202,13 @@ export function Workbench({
         applyPending(session);
       }
     },
-    [applyPending, failed, session],
+    [applyPending, failed, session, unavailable],
   );
 
   const returnFocus = useCallback(() => {
-    const target = failed ? controlsButton.current : session?.surface;
+    const target = controlsOnly ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
-  }, [failed, session]);
+  }, [controlsOnly, session]);
 
   useEffect(() => {
     function restoreLocation() {
@@ -227,12 +230,12 @@ export function Workbench({
       ) {
         return;
       }
-      const drawer = visibleDrawer(latest.current, failed);
+      const drawer = visibleDrawer(latest.current, controlsOnly);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
       }
       event.preventDefault();
-      change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
+      change({ drawer: drawer === 'closed' ? (controlsOnly ? 'controls' : 'assets') : 'closed' });
       if (drawer !== 'closed') {
         returnFocus();
       }
@@ -253,7 +256,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus]);
+  }, [change, controlsOnly, returnFocus]);
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -343,14 +346,26 @@ export function Workbench({
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const available = !unavailable && (settings.scene !== 'precomputed' || mapState === 'ready');
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
-  const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  const drawer = running ? 'closed' : visibleDrawer(settings, controlsOnly);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
+  const inPanel = drawer === 'controls' && !failed;
+  const notice = message && (
+    <div className="workbench-error" role="alert">
+      <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
+      <span>{message}</span>
+      {unavailable && !failed && (
+        <button type="button" className="primary" onClick={() => change({}, 'reopen')}>
+          Restore scene
+        </button>
+      )}
+    </div>
+  );
   return (
     <main aria-label="StrateGL Workbench">
-      <div className="graph-host" ref={host} inert={running || failed} />
+      <div className="graph-host" ref={host} inert={running || controlsOnly} />
       <h1 className="brand">
         <span className="brand-symbol" aria-hidden="true">
           ◇
@@ -375,7 +390,7 @@ export function Workbench({
               <button
                 key={tab}
                 ref={tab === 'controls' ? controlsButton : undefined}
-                disabled={failed && tab === 'assets'}
+                disabled={controlsOnly && tab === 'assets'}
                 aria-expanded={drawer === tab}
                 onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
               >
@@ -395,6 +410,7 @@ export function Workbench({
               </button>
             )}
           </nav>
+          {inPanel && notice}
           {drawer === 'assets' &&
             session &&
             (settings.scene === 'precomputed' ? (
@@ -486,13 +502,8 @@ export function Workbench({
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} graph={running ? null : graph} />
-      {message && (
-        <div className="workbench-error" role="alert">
-          <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
-          <span>{message}</span>
-        </div>
-      )}
+      <PerfHud monitor={hud} source={running ? null : source} />
+      {!inPanel && notice}
     </main>
   );
 }

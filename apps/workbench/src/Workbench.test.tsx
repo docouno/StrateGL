@@ -88,23 +88,71 @@ describe('loading the benchmark', () => {
     expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }), 'change');
   });
 
+  async function startRun({ resolve, pending }: Awaited<ReturnType<typeof startLoading>>) {
+    const runBenchmark = vi.fn<typeof Benchmark.runBenchmark>(
+      ({ signal }) =>
+        new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(new Error('Cancelled'))),
+        ),
+    );
+    await act(async () => {
+      resolve({ runBenchmark });
+      await pending;
+    });
+    expect(runBenchmark).toHaveBeenCalledOnce();
+  }
+
+  it('lets the user restore a rejected scene without exposing stale commands', async () => {
+    const loading = await startLoading();
+    const { apply, cancel } = loading;
+    const [, , hud, , onSource] = openSessionMock.mock.calls[0]!;
+    await startRun(loading);
+    apply.mockImplementationOnce(() => {
+      onSource({ kind: 'unavailable' });
+      hud.state('ready');
+      throw new Error('Rejected scene');
+    });
+    fireEvent.click(cancel);
+    await screen.findByRole('button', { name: 'Restore scene' });
+    expect(screen.getByRole('alert').textContent).toContain('Rejected scene');
+    const status = screen.getByRole('button', { name: 'Performance and state' });
+    expect(status.textContent).toBe('MAP UNAVAILABLE');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Run benchmark' }).disabled).toBe(
+      true,
+    );
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Assets' }).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Revoke access' })).toBeNull();
+    const controls = screen.getByRole('button', { name: 'Controls' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(controls.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(controls);
+    fireEvent.keyDown(window, { key: 'd' });
+    expect(controls.getAttribute('aria-expanded')).toBe('true');
+    expect(apply).toHaveBeenCalledOnce();
+    apply.mockImplementationOnce(() => {
+      onSource({ kind: 'graph', state: { stage: 'ready', execution: 'main' } as GraphState });
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Restore scene' }));
+    expect(apply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scene: 'progressive-100k' }),
+      'reopen',
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(status.textContent).not.toBe('MAP UNAVAILABLE');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Run benchmark' }).disabled).toBe(
+      false,
+    );
+    expect(screen.getByRole('button', { name: 'Revoke access' })).toBeTruthy();
+  });
+
   it.each([false, true])(
     'rolls back a rejected history entry during a benchmark (started=%s)',
     async (started) => {
-      const { apply, resolve, pending } = await startLoading();
+      const loading = await startLoading();
+      const { apply } = loading;
       const previous = location.search;
       if (started) {
-        const runBenchmark = vi.fn<typeof Benchmark.runBenchmark>(
-          ({ signal }) =>
-            new Promise((_, reject) =>
-              signal.addEventListener('abort', () => reject(new Error('Cancelled'))),
-            ),
-        );
-        await act(async () => {
-          resolve({ runBenchmark });
-          await pending;
-        });
-        expect(runBenchmark).toHaveBeenCalledOnce();
+        await startRun(loading);
       }
       apply.mockImplementationOnce(() => {
         throw new Error('Replacement rejected');
