@@ -126,12 +126,7 @@ export function prepareBoundaries(
     return { owner: model!.regions[primary]!.parent, primary };
   }
 
-  // Uncut endpoints determine both clipping and the gap. A long wall
-  // can have several distinct sections that each fill an entire chunk.
-  const shapes = new Map<string, { closed: PolylineBatch; open: PolylineBatch }>();
-  function stroke(rows: number[]): PolylineBatch {
-    return { segments: new Float64Array(rows), color: 'outline', width, widthUnit: 'css' };
-  }
+  const shapes = new Map<string, PolylineBatch>();
 
   function line(id: string, chunk: Chunk, batch: PolylineBatch) {
     register(id, {
@@ -157,10 +152,32 @@ export function prepareBoundaries(
     const last = Math.ceil((offset + end) / CHUNK_SIZE);
     const before = model && side(contact.beforeId, parentIndex);
     const after = model && side(contact.afterId, parentIndex);
+    const gapStart = center - radius;
+    const gapEnd = center + radius;
     function opening(rows: number[], anchor: number) {
-      section(rows, vertical, at, anchor, start, center - radius);
-      section(rows, vertical, at, anchor, center + radius, end);
+      section(rows, vertical, at, anchor, start, gapStart);
+      section(rows, vertical, at, anchor, gapEnd, end);
       return rows;
+    }
+    function stroke(anchor: number, open: boolean): PolylineBatch {
+      // Only segments reaching this chunk determine its mesh. Keep their
+      // uncut endpoints: two full-width clips can have different parameters.
+      const from = open && gapStart <= anchor ? gapEnd : start;
+      const to = open && gapEnd >= anchor + CHUNK_SIZE ? gapStart : end;
+      const split = open && from === start && to === end;
+      const key = axis + at + ':' + (from - anchor) + ':' + (to - anchor) + (split ? ':gap' : '');
+      let batch = shapes.get(key);
+      if (!batch) {
+        const rows: number[] = [];
+        if (split) {
+          opening(rows, anchor);
+        } else {
+          section(rows, vertical, at, anchor, from, to);
+        }
+        batch = { segments: new Float64Array(rows), color: 'outline', width, widthUnit: 'css' };
+        shapes.set(key, batch);
+      }
+      return batch;
     }
     for (let i = first; i < last; i++) {
       const chunk = chunks[vertical ? cell * rowsPerColumn + i : i * rowsPerColumn + cell]!;
@@ -169,20 +186,10 @@ export function prepareBoundaries(
         fixed.set(chunk, opening(fixed.get(chunk) ?? [], anchor));
         continue;
       }
-      const from = start - anchor;
-      const to = end - anchor;
-      const key = axis + at + ':' + from + ':' + to;
-      let shape = shapes.get(key);
-      if (!shape) {
-        const solid: number[] = [];
-        section(solid, vertical, at, anchor, start, end);
-        shape = { closed: stroke(solid), open: stroke(opening([], anchor)) };
-        shapes.set(key, shape);
-      }
       const closed = namespace + ':wall:' + serial++;
       const open = closed + ':open';
-      line(closed, chunk, shape.closed);
-      line(open, chunk, shape.open);
+      line(closed, chunk, stroke(anchor, false));
+      line(open, chunk, stroke(anchor, true));
       const lo = parent[along] + Math.max(start, anchor);
       const hi = parent[along] + Math.min(end, anchor + CHUNK_SIZE);
       const edge = parent[axis] + contact.at;

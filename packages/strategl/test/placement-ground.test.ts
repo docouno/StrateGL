@@ -47,6 +47,7 @@ function direct(snapshot: SceneSnapshot) {
 
 it.each([
   [14, 48, 8],
+  [29, 56, 48],
   [46, 96, 16],
 ])(
   'shares matching wall meshes across chunk anchors for %i-unit objects',
@@ -60,8 +61,8 @@ it.each([
       }
     }
     const batches = [...ids].map((id) => pages.get(id)!.polylines![0]!);
-    // Each of the 12 walls has two states and crosses two or four chunks.
-    // The long wall has two different full-length cuts between its ends.
+    // At 29 the same open segment occurs on walls with different closed
+    // cuts. At 46 two full-length clips need different endpoints.
     expect(ids.size).toBe(count);
     expect(new Set(batches.map((batch) => batch.segments.join(','))).size).toBe(shapes);
     expect(new Set(batches).size).toBe(shapes);
