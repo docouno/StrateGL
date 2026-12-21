@@ -199,7 +199,8 @@ export function Workbench({
       }
       event.preventDefault();
       change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
-      if (drawer !== 'closed') {
+      // A narrow drawer hides the overview shortcut. Keep keyboard focus on the surface.
+      if (drawer !== 'closed' || (field instanceof Element && field.matches('.plan-overview'))) {
         returnFocus();
       }
     }

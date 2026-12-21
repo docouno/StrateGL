@@ -330,7 +330,23 @@ test('uses the reading scale around each step in a narrow viewport', async ({ pa
     await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
     await point(u, v);
   }
+  await press(page, 'Controls');
+  await press(page, 'Yes');
+  await press(page, 'Close panel');
   await zoomTo(page, 8);
+  const overview = button(page, 'Overview · Zoom in to read');
+  await expect(overview).toBeVisible();
+  await press(page, 'Controls');
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Shift+Tab');
+  await expect(overview).toBeHidden();
+  await expect(page.getByRole('application')).toBeFocused();
+  await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
+  await press(page, 'Close panel');
+  await overview.press('d');
+  await expect(overview).toBeHidden();
+  await expect(page.getByRole('application')).toBeFocused();
+  await page.keyboard.press('Escape');
   await press(page, 'Overview · Zoom in to read');
   await point(0, 9);
 });

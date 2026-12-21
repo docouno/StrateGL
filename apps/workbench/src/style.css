@@ -339,6 +339,9 @@ a:focus-visible {
   .run-state {
     right: 8px;
   }
+  .plan-overview:has(+ .panel.open) {
+    display: none;
+  }
   .panel.open {
     width: min(350px, calc(100vw - 16px));
     bottom: 8px;
