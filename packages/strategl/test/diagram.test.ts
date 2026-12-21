@@ -308,6 +308,26 @@ it('checks physical port precision after packing at large positive and negative 
   expect(() => shifted(2 ** 50, 0, 1.375)).toThrow(/Packed port/);
 });
 
+it('preserves both outer margins after splitting the field at large origins', () => {
+  function field(u: number, v: number, width: number) {
+    return draw({
+      steps: [{ ...step('a', u, v), footprint: [width, 1] }],
+      segments: [],
+      connections: [],
+    });
+  }
+  for (const sign of [-1, 1]) {
+    const near = sign * 1e6;
+    const valid = packDiagram(checkDiagram(field(near, -near, 19.375)));
+    const last = valid.chunks.find((chunk) => chunk.cellU === 1)!;
+    expect(near - valid.origin.u).toBe(0.5);
+    expect(last.origin[0]! - near + last.ground.maxU[0]! - 19.375).toBe(0.5);
+    // Rounding the far edge can put the ground inside an unconnected step.
+    expect(() => field(sign * (2 ** 52 + 25), 0, 3.4)).toThrow(/field margin on u/);
+    expect(() => field(0, sign * (2 ** 52 + 24), 3)).toThrow(/field margin on v/);
+  }
+});
+
 it('bounds all potential rows before expanding a huge field', () => {
   function field(width: number, text = 'a') {
     return draw({

@@ -13,6 +13,9 @@ export const diagramEm = 16;
 export const diagramRowLimit = 32_000;
 const padding = 6 / diagramReadingZoom;
 const clearance = 8 / diagramReadingZoom;
+const fieldMargin = 0.5;
+// One sixteenth of a CSS pixel at the maximum plan zoom.
+const packingTolerance = 2 ** -16;
 export const arrowLength: number = 8 / diagramReadingZoom;
 export const arrowRadius: number = 4 / diagramReadingZoom;
 
@@ -205,8 +208,29 @@ function checkEndpoint(
       axis === 'u' ? (atStart ? path.startU : path.endU) : atStart ? path.startV : path.endV;
     const actual = stroke - anchor + packedLineCoordinate(end - stroke);
     const expected = local(owner[axis], anchor) + port[axis];
-    check(Math.abs(actual - expected) <= 2 ** -16, `Packed port mismatch on ${axis} of ${id}`);
+    check(
+      Math.abs(actual - expected) <= packingTolerance,
+      `Packed port mismatch on ${axis} of ${id}`,
+    );
   }
+}
+
+// Check the field actually drawn by the first and last ground cells.
+// At large origins, adding a margin in world coordinates may absorb it.
+function fieldAxis(base: number, min: number, max: number, axis: 'u' | 'v') {
+  const start = base + (min - fieldMargin);
+  const span = max - min + 2 * fieldMargin;
+  const end = positiveEnd(start, span, 'diagram field');
+  check(fitsWorldOrigin(start) && fitsWorldOrigin(end), 'Diagram field exceeds world range');
+  const range = groundAxisRange(start, start, end);
+  const last = boundary(start, range.last);
+  const low = min - (start - base);
+  const high = last - base + local(end, last) - max;
+  check(
+    Math.min(low, high) >= fieldMargin - packingTolerance,
+    `Lost diagram field margin on ${axis}`,
+  );
+  return { start, span, count: range.last - range.first + 1 };
 }
 
 // Count sections arithmetically before any cell or glyph is expanded.
@@ -216,17 +240,9 @@ function checkPacking(
   topology: DiagramTopology,
   labels: readonly BaseMetrics[],
   origin: Point,
-  spanU: number,
-  spanV: number,
+  cols: number,
+  rows: number,
 ): void {
-  function cells(start: number, span: number) {
-    const end = positiveEnd(start, span, 'diagram field');
-    check(fitsWorldOrigin(start) && fitsWorldOrigin(end), 'Diagram field exceeds world range');
-    const range = groundAxisRange(start, start, end);
-    return range.last - range.first + 1;
-  }
-  const cols = cells(origin.u, spanU);
-  const rows = cells(origin.v, spanV);
   // The root highlight follows the perimeter, split at every cell boundary.
   let cost = cols * rows + 2 * (cols + rows) + layout.steps.length * 8 + topology.arrows.size * 4;
   for (const label of labels) {
@@ -286,10 +302,12 @@ export function checkDiagramGeometry(
     include(field, bounds);
     exits.push({ id, index: topology.paths.get(id)![0]!, bounds, center: box(x, y) });
   }
-  const origin = { u: base.u + (field.left - 0.5), v: base.v + (field.top - 0.5) };
-  const spanU = field.right - field.left + 1,
-    spanV = field.bottom - field.top + 1;
-  checkPacking(layout, topology, labels, origin, spanU, spanV);
+  const horizontal = fieldAxis(base.u, field.left, field.right, 'u');
+  const vertical = fieldAxis(base.v, field.top, field.bottom, 'v');
+  const origin = { u: horizontal.start, v: vertical.start };
+  const spanU = horizontal.span,
+    spanV = vertical.span;
+  checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
   let gap = checkSpacing(layout, topology, lines, blocks, markers);
   checkExits(exits, lines, blocks, markers);
 
