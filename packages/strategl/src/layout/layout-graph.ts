@@ -428,7 +428,18 @@ export function planLayout(
       continue;
     }
     const { id, parentId } = group.container;
-    const mode = placementMode ? placementMode(Object.freeze({ id, parentId })) : 'separated';
+    const mode: unknown = placementMode
+      ? placementMode(Object.freeze({ id, parentId }))
+      : 'separated';
+    if (mode !== null && typeof mode === 'object') {
+      // An async selector is invalid. Observe its rejection even across realms
+      // without awaiting the result or invoking a host's thenable.
+      try {
+        void Promise.prototype.then.call(mode).catch(() => {});
+      } catch {
+        // Other objects take the same synchronous error below.
+      }
+    }
     checkMode(mode, id);
     group.mode = mode;
   }

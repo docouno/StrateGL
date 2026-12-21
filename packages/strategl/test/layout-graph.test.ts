@@ -331,7 +331,19 @@ it('captures only real branch decisions, in source sibling order, after validati
   for (const bad of [null, 'docked', 1]) {
     expect(() => layoutGraph(flat(), { placementMode: bad as never })).toThrow(/placementMode/);
   }
-  for (const bad of [null, undefined, 'gapless', Promise.resolve('continuous')]) {
+  const thenable = {
+    get then() {
+      throw new Error('Unexpected thenable access');
+    },
+  };
+  for (const bad of [
+    null,
+    undefined,
+    'gapless',
+    thenable,
+    Promise.resolve('continuous'),
+    Promise.reject(new Error('async failure')),
+  ]) {
     expect(() =>
       layoutGraph(graph, { placementMode: (p) => (p.id === 'inner' ? (bad as never) : 'docked') }),
     ).toThrow(/inner/);
