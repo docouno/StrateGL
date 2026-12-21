@@ -86,17 +86,18 @@ function localOrigin({ steps, segments, connections }: DiagramLayout): Point {
 const zero = box(0, 0);
 
 // Subtract anchors before applying the widths and arrow offsets. Rounding
-// a distant step's far edge first can change an exact clearance decision.
+// a distant step's far edge or summing its size with a wing offset first
+// can change the decision at exactly eight pixels.
 function distanceSquared(a: Box, b: Box, da = zero, db = zero): number {
   const x = Math.max(
     0,
-    a.left - b.right - (db.right - da.left),
-    b.left - a.right - (da.right - db.left),
+    a.left - b.right - db.right + da.left,
+    b.left - a.right - da.right + db.left,
   );
   const y = Math.max(
     0,
-    a.top - b.bottom - (db.bottom - da.top),
-    b.top - a.bottom - (da.bottom - db.top),
+    a.top - b.bottom - db.bottom + da.top,
+    b.top - a.bottom - da.bottom + db.top,
   );
   return x * x + y * y;
 }
@@ -272,10 +273,7 @@ function checkSpacing(
     const a = parts[i]!;
     for (let j = i + 1; j < parts.length; j++) {
       const b = parts[j]!;
-      if (
-        b.anchor[lo] - a.anchor[hi] - (a.offset[hi] + reach) >=
-        (lines.length ? gap : clearance)
-      ) {
+      if (b.anchor[lo] - a.anchor[hi] - a.offset[hi] - reach >= (lines.length ? gap : clearance)) {
         break;
       }
       const d = Math.sqrt(distanceSquared(a.anchor, b.anchor, a.offset, b.offset));

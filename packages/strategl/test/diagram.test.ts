@@ -314,7 +314,6 @@ it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong o
   for (const turn of [
     line('turn', 0, 4, 4, 4),
     line('turn', 4, 4, 4, 4),
-    line('turn', 4, 4, 0, 4.1),
     line('turn', 4, 4, 0.1, 4),
     line('turn', 4, 4, 0, 4.01),
   ]) {
@@ -322,11 +321,20 @@ it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong o
       RangeError,
     );
   }
+  expect(() => draw({ segments: [...segments, line('diagonal', 1, 2, 2, 3)] })).toThrow(
+    /nonzero axial/,
+  );
   expect(() => draw({ segments: [...segments, line('reverse', 0, 5, 0, 4)] })).toThrow(
     /Overlapping/,
   );
   expect(() => draw({ steps: [...steps, step('block', -1.5, 2)] })).toThrow(/clearance/);
   expect(() => draw({ steps: [...steps, step('close', 1.55, 0)] })).toThrow(/clearance/);
+  expect(() =>
+    draw({ steps: [step('a', -1.5, 0, port('vMax', 1.500001, 1)), ...steps.slice(1)] }),
+  ).toThrow(/Wrong endpoint/);
+  expect(() => draw({ segments: [...segments, line('side', 0, 1, 1, 1)] })).toThrow(
+    /Ambiguous endpoint/,
+  );
   const alias = port('vMax', 1.5, 1, 'alias');
   expect(() =>
     draw({
@@ -449,6 +457,25 @@ it('preserves step clearance when a distant step moves the sheet origin', () => 
   }
 });
 
+it('keeps eight pixels between an arrow wing and either side of a step', () => {
+  function approach(above: boolean, height: number) {
+    return draw({
+      steps: [
+        { ...step('a', 0, 0, port('uMax', 1, 1)), footprint: [1, 2] },
+        { ...step('b', 5, above ? 1 : 0, port('uMin', 0, above ? 0 : 1)), footprint: [1, 1] },
+        { ...step('c', 4.75, above ? 0 : 1.25), footprint: [1, height] },
+      ],
+      segments: [line('p', 1, 1, 5, 1)],
+      connections: [link('p', 'a', 'b', 'p')],
+    });
+  }
+  for (const above of [false, true]) {
+    expect(approach(above, 0.75).steps).toHaveLength(3);
+  }
+  expect(approach(true, 0.75 - 2 ** -53).steps).toHaveLength(3);
+  expect(() => approach(true, 0.75 + 2 ** -53)).toThrow(/clearance/);
+});
+
 it('rejects a step that clears the axis and target but obstructs the arrow', () => {
   function approach(directed: boolean) {
     return draw({
@@ -469,13 +496,16 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
   const {
     steps: [a, b, c],
   } = sheet();
-  function parallel(u: number, v = 3, other: DiagramStep[] = []) {
+  function parallel(u: number, v = 3, other: DiagramStep[] = [], second?: number) {
     return draw({
       steps: [a!, b!, c!, { ...c!, id: 'd', u: 2.5 }, ...other],
       segments: [line('x', 0, 1, 0, 5), line('y', 4, 1, 4, 5)],
       connections: [
         { ...link('x', 'a', 'c', 'x'), exit: { u, v, text: 'Yes' } },
-        link('y', 'b', 'd', 'y'),
+        {
+          ...link('y', 'b', 'd', 'y'),
+          ...(second === undefined ? {} : { exit: { u: second, v, text: 'Yes' } }),
+        },
       ],
     });
   }
@@ -485,8 +515,35 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
   }
   expect(() => parallel(-2.5, -0.5)).toThrow(/Exit outside first segment/);
   expect(() => parallel(0.5, 5)).toThrow(/Exit outside first segment/);
-  expect(() => parallel(0.5, 4.8)).toThrow(RangeError);
+  expect(parallel(1.25, 3, [], 2.75).connections).toHaveLength(2);
+  expect(() => parallel(1.95, 3, [], 2.05)).toThrow(/Obstructed exit/);
+  expect(() => parallel(0.38)).toThrow(/Exit intersects line/);
+  expect(() => parallel(-0.9, 1.3)).toThrow(/Obstructed exit/);
   expect(() => parallel(1.9, 3, [{ ...step('x', 0.25, 2.5), footprint: [1, 1] }])).toThrow(/exit/);
+});
+
+it('protects the exit from the arrow at a corner port independently of its target', () => {
+  const corner = (directed: boolean) =>
+    draw({
+      steps: [step('a', -1.5, 0, port('vMax', 1.5, 1)), step('c', 0, 5, port('vMin', 0, 0))],
+      segments: [line('x', 0, 1, 0, 5)],
+      connections: [
+        { ...link('x', 'a', 'c', 'x'), directed, exit: { text: 'Yes', u: -0.46, v: 4.8 } },
+      ],
+    });
+  expect(corner(false).connections).toHaveLength(1);
+  expect(() => corner(true)).toThrow(/Obstructed exit/);
+});
+
+it('reserves the horizontal padding of step text', () => {
+  const narrow = (width: number) =>
+    draw({
+      steps: [{ ...step('a', 0, 0), text: 'W', footprint: [width, 1] }],
+      segments: [],
+      connections: [],
+    });
+  expect(narrow(0.75).steps).toHaveLength(1);
+  expect(() => narrow(0.45)).toThrow(/Text does not fit/);
 });
 
 it('checks physical port precision after packing at large positive and negative origins', () => {
@@ -538,6 +595,24 @@ it('bounds all potential rows before expanding a huge field', () => {
   expect(field(width).steps).toHaveLength(1);
   expect(() => field(width, 'ab')).toThrow(/budget/);
   expect(() => field(2 ** 32 - 1)).toThrow(RangeError);
+});
+
+it('counts every section and its highlight plus one pair of arrow wings per layer', () => {
+  // 6,395 cells, 12,792 perimeter sections, 16 step strokes, 12,790 route
+  // strokes and 4 arrow strokes leave room for exactly three glyphs.
+  const end = 6395 * 16 - 4;
+  const wide = (text: string, directed: boolean) =>
+    draw({
+      steps: [
+        step('A', 0, 0, port('uMax', 3, 0.5)),
+        { ...step('B', end, 0, port('uMin', 0, 0.5)), text },
+      ],
+      segments: [line('x', 3, 0.5, end, 0.5)],
+      connections: [{ ...link('x', 'A', 'B', 'x'), directed }],
+    });
+  expect(wide('BB', true).segments).toHaveLength(1);
+  expect(() => wide('BBB', true)).toThrow(/row budget exceeded at segment x/);
+  expect(wide('BBB', false).segments).toHaveLength(1);
 });
 
 it('packs each stroke once and preserves the exact port and section coordinates in either direction', () => {
