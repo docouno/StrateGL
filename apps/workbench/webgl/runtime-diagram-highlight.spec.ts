@@ -147,6 +147,32 @@ test('honors a nested clear while reading a path, even from an empty state', asy
   expect(proof.after).toEqual(proof.base);
 });
 
+test('keeps a path request across a pack change but cancels it on reinstallation', async ({
+  page,
+}) => {
+  const diagram = draw(fork());
+  await openDiagram(page, diagram);
+  const rows = await page.evaluate((diagram) => {
+    const { engine, api, step } = window.runtimeLab;
+    function request(id: string, change: () => void) {
+      engine.setDiagramHighlight(
+        new Proxy([id], {
+          getOwnPropertyDescriptor(array, key) {
+            change();
+            return Reflect.getOwnPropertyDescriptor(array, key);
+          },
+        }),
+      );
+      return step().submittedInstances;
+    }
+    return [
+      request('check-one', () => engine.setWorldPack(api.Prisms)),
+      request('check-two', () => engine.setScene(diagram)),
+    ];
+  }, diagram);
+  expect(rows).toEqual([62, 59]);
+});
+
 test('coordinates a path change during upload, replacement and cancellation', async ({ page }) => {
   const diagram = draw(fork());
   await openDiagram(page, diagram);

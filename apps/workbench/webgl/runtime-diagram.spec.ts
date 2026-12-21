@@ -152,17 +152,26 @@ for (const dpr of [1, 2]) {
       await openDiagram(page, sheet);
       // Pan by a subpixel under a stationary pointer. Native mouse
       // coordinates can be quantized to whole pixels by the browser.
-      await page.mouse.move(186, 79);
-      const near = await page.evaluate(() => {
-        const { engine, step } = window.runtimeLab;
-        step();
-        return [0, -0.001, 0, 0.001].map((delta) => {
-          engine.flyTo({ centerU: 2, centerV: 4.75 + delta / 48, zoom: 48 }, 0);
-          step();
-          return engine.interaction.hoveredId;
-        });
-      });
-      expect(near).toEqual(['check', 'sheet', 'check', 'check']);
+      for (const [x, y, centerU, centerV, zoom] of [
+        [186, 79, 2, 4.75, 48],
+        [18, 4, 25, 23.75, 12],
+        [298, 288, -1.5 + 22 / 48, 0.75, 48],
+      ] as const) {
+        await page.mouse.move(x, y);
+        const near = await page.evaluate(
+          ({ centerU, centerV, zoom }) => {
+            const { engine, step } = window.runtimeLab;
+            step();
+            return [0, -0.001, 0, 0.001].map((delta) => {
+              engine.flyTo({ centerU: centerU + delta / zoom, centerV, zoom }, 0);
+              step();
+              return engine.interaction.hoveredId;
+            });
+          },
+          { centerU, centerV, zoom },
+        );
+        expect(near).toEqual(['check', 'sheet', 'check', 'check']);
+      }
     });
 
     test('draws the actual outline and text, and picks the diamond through its label', async ({
@@ -497,13 +506,38 @@ test('names steps from the installed sheet unless the host supplies a name', asy
     engine.setScene(next);
     const replaced = name();
     engine.dispose();
-    const custom = mount({ scene: diagram, accessibility: { describeTarget: () => 'Question' } });
+    let fail = false;
+    const custom = mount({
+      scene: diagram,
+      accessibility: {
+        describeTarget() {
+          if (fail) {
+            throw new Error('Description failed');
+          }
+          return 'Question';
+        },
+      },
+    });
     custom.interaction.setFocus('check');
     const override = name();
+    fail = true;
+    let failure;
+    try {
+      custom.setScene(next);
+    } catch (error) {
+      failure = (error as Error).message;
+    }
+    const fallback = name();
     custom.dispose();
-    return { initial, replaced, override };
+    return { initial, replaced, override, failure, fallback };
   }, diagram);
-  expect(names).toEqual({ initial: 'AV Йё', replaced: 'Ready', override: 'Question' });
+  expect(names).toEqual({
+    initial: 'AV Йё',
+    replaced: 'Ready',
+    override: 'Question',
+    failure: 'Description failed',
+    fallback: 'Ready',
+  });
 });
 
 test('loads a plan asynchronously through the public start entry point', async ({ page }) => {

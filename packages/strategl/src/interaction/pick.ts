@@ -246,6 +246,7 @@ function createScratch() {
     centerV: 0,
     rayU: 0,
     rayV: 0,
+    diagramError: 0,
     rayULo: 0,
     rayUHi: 0,
     rayVLo: 0,
@@ -732,15 +733,17 @@ function setRay(
   dx: number,
   dy: number,
   iso: boolean,
+  diagramError: number,
 ): void {
+  scratch.diagramError = diagramError;
   scratch.centerU = centerU;
   scratch.centerV = centerV;
   scratch.rayU = finite(iso ? dy + dx * 0.5 : dx, 'ray u');
   scratch.rayV = finite(iso ? dy - dx * 0.5 : dy, 'ray v');
-  scratch.rayULo = lower(scratch.rayU);
-  scratch.rayUHi = upper(scratch.rayU);
-  scratch.rayVLo = lower(scratch.rayV);
-  scratch.rayVHi = upper(scratch.rayV);
+  scratch.rayULo = lower(scratch.rayU) - diagramError;
+  scratch.rayUHi = upper(scratch.rayU) + diagramError;
+  scratch.rayVLo = lower(scratch.rayV) - diagramError;
+  scratch.rayVHi = upper(scratch.rayV) + diagramError;
   scratch.centerULo = lower(centerU);
   scratch.centerUHi = upper(centerU);
   scratch.centerVLo = lower(centerV);
@@ -891,10 +894,10 @@ function scanChunk(
   assertIndexAttached(tree);
   setLocalAxis(scratch.localRay, 0, scratch.centerU, scratch.chunkOriginU, scratch.rayU);
   setLocalAxis(scratch.localRay, 2, scratch.centerV, scratch.chunkOriginV, scratch.rayV);
-  const uLo = lower(scratch.localRay[0]!);
-  const uHi = upper(scratch.localRay[0]!);
-  const vLo = lower(scratch.localRay[2]!);
-  const vHi = upper(scratch.localRay[2]!);
+  const uLo = lower(scratch.localRay[0]!) - scratch.diagramError;
+  const uHi = upper(scratch.localRay[0]!) + scratch.diagramError;
+  const vLo = lower(scratch.localRay[2]!) - scratch.diagramError;
+  const vHi = upper(scratch.localRay[2]!) + scratch.diagramError;
   const levelOffset = tree.chunkEntityLevelOffsets[ci]!;
   const nodeOffset = tree.chunkEntityNodeOffsets[ci]!;
   const { entityTreeLevels: levels, entityTreeBoxes: boxes, entityTreeIndices: indices } = tree;
@@ -1061,17 +1064,17 @@ function resolveObject(
   const localRay = scratch.localRay;
   if (!iso) {
     scratch.hitFace = undefined;
-    if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
-      return MISS;
-    }
-    if (scratch.steps?.[rank]?.shape === 'diamond') {
+    const step = scratch.steps?.[rank];
+    if (step) {
       const dx = edgeMinusRay(u, spanU / 2, localRay[0]!, localRay[1]!);
       const dy = edgeMinusRay(v, spanV / 2, localRay[2]!, localRay[3]!);
-      // Projection and the two normalized distances can round a point
-      // on the closed edge just above one.
-      if (Math.abs((2 * dx) / spanU) + Math.abs((2 * dy) / spanV) > 1 + 8 * Number.EPSILON) {
+      const x = (2 * Math.max(0, Math.abs(dx) - scratch.diagramError)) / spanU;
+      const y = (2 * Math.max(0, Math.abs(dy) - scratch.diagramError)) / spanV;
+      if ((step.shape === 'diamond' ? x + y : Math.max(x, y)) > 1 + 8 * Number.EPSILON) {
         return MISS;
       }
+    } else if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
+      return MISS;
     }
     scratch.hitPlanRank = rank;
     scratch.hitLandmarkKind = landmark !== undefined ? landmark.kind : undefined;
@@ -1438,7 +1441,12 @@ function pickSnapshot(
     scratch.nodes = nodes ?? EMPTY_NODES;
     scratch.steps = steps;
     scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
-    setRay(scratch, centerU, centerV, dx, dy, iso);
+    // Screen projection and division by zoom round before local subtraction.
+    // Carry this error through both index levels and the closed step edges.
+    const diagramError = steps
+      ? (2 * Number.EPSILON * Math.max(widthCss, heightCss)) / planZoom
+      : 0;
+    setRay(scratch, centerU, centerV, dx, dy, iso, diagramError);
 
     if (tree) {
       const fastResolve = getFastSilhouetteResolver(world);
@@ -1568,7 +1576,7 @@ function pickPyramid(
   const iso = mode === 'isometric';
   const scratch = acquireScratch();
   try {
-    setRay(scratch, centerU, centerV, dx, dy, iso);
+    setRay(scratch, centerU, centerV, dx, dy, iso, 0);
     scanOverview(view, iso, scratch, presented);
     while (scratch.pendingParts.length) {
       scanOverview(view, iso, scratch, presented, scratch.pendingParts.pop());

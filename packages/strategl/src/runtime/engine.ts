@@ -2969,18 +2969,19 @@ export function installEngine(
         !graphHost.active && scene?.kind === 'explicit' && scene.drawing !== undefined,
         'Expected an installed diagram',
       );
-      const current = scene;
+      const drawing = scene.drawing;
       const command = diagramCommand;
       const prior = requested;
       const next = prepareDiagramHighlight(
-        scene.drawing,
+        drawing,
         scene.snapshot,
         connectionIds,
         prior && 'ids' in prior ? prior : undefined,
       );
       // Reading the input can reenter this command. Even a nested clear
       // that leaves the same set wins, but an invalid request never does.
-      if (scene !== current || diagramCommand !== command) {
+      // A pack change replaces the page bindings but keeps this drawing.
+      if (scene?.kind !== 'explicit' || scene.drawing !== drawing || diagramCommand !== command) {
         return;
       }
       diagramCommand++;

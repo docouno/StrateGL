@@ -431,14 +431,11 @@ export function attachRuntimeAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
+  const fallbackName = (target: FocusTargetInfo) =>
+    (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target);
   const displayName = (target: FocusTargetInfo): string => {
     const name = describeTarget && Reflect.apply(describeTarget, receiver, [target]);
-    if (name?.trim()) {
-      return name;
-    }
-    return (
-      (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target)
-    );
+    return name?.trim() ? name : fallbackName(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
   const hostLabelledBy = surface.getAttribute('aria-labelledby');
@@ -892,7 +889,7 @@ export function attachRuntimeAccessibility(
         return;
       }
       try {
-        name = fallback ? defaultDescription(target) : displayName(target);
+        name = fallback ? fallbackName(target) : displayName(target);
       } catch (error) {
         descriptionFailure = { error };
       }
@@ -907,7 +904,7 @@ export function attachRuntimeAccessibility(
       return;
     }
     if (target && descriptionFailure) {
-      name = defaultDescription(target);
+      name = fallbackName(target);
     }
     renderActive(target, focusUpdated, name);
     activeViewDirty = false;
