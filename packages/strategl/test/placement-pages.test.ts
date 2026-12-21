@@ -20,6 +20,7 @@ import {
 } from '../src/runtime/scene.js';
 import { createViewportCamera, type CameraView } from '../src/viewport/camera.js';
 import { queryFrustumChunks } from '../src/viewport/frustum.js';
+import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { drawPrepared } from './lod-draws.js';
@@ -363,6 +364,91 @@ it('drops split decorations, including the last port on a chunk boundary', () =>
   apply(scene.placement!.undo(moved));
   deepStrictEqual(overlays, before);
 });
+
+it.each([false, true])(
+  'retains separate volume and decoration pages across shifted rows, adaptive=%s',
+  (adaptive) => {
+    const graph = fixture();
+    const nodes = graph.scene.nodes.map((node, i) => {
+      if (i !== 1 && i !== 2) {
+        return node;
+      }
+      const ports = Array.from({ length: i * instances.PORTS_PER_PAGE + 1 }, (_, j) => ({
+        ...node.ports![0]!,
+        id: 'exit' + j,
+      }));
+      return { ...node, ports };
+    });
+    // The source also has a separate, ordinary multi-row page after n1.
+    const placements = graph.scene.placements.map((row) =>
+      row.entityId === 'n3' ? { ...row, u: origin.u + 7, v: origin.v + 1 } : row,
+    );
+    const scene = sceneOf({ ...graph, scene: { ...graph.scene, nodes, placements } }, adaptive);
+    const { apply, pages, overlays, uploaded, backend } = display(scene);
+    const model = scene.placement!;
+    const before = new Map(overlays);
+    before.delete('map:' + scene.targets.entityChunks[0]! + ':decor:0');
+    let reads = 0;
+    for (const index of [1, 2]) {
+      const node = scene.snapshot.nodes[index]!;
+      Object.defineProperty(node, 'ports', {
+        value: new Proxy(node.ports, {
+          get(target, key, receiver): unknown {
+            if (typeof key === 'string' && /^\d+$/.test(key)) {
+              reads++;
+            }
+            return Reflect.get(target, key, receiver);
+          },
+        }),
+      });
+    }
+    function checkPages() {
+      expect(reads).toBe(0);
+      const local = uploaded.filter((id) => !id.includes(':region:'));
+      expect(local).toHaveLength(4);
+      uploaded.length = 0;
+      expect(overlays.size).toBe(before.size + 1);
+      expect([...before].every(([id, overlay]) => overlays.get(id) === overlay)).toBe(true);
+      labelAt(scene, 'n1', slot(5, 1));
+      labelAt(scene, 'n2', slot(33, 35));
+      labelAt(scene, 'n3', slot(7, 1));
+      labelAt(scene, 'marker', slot(1, 3));
+      if (!adaptive) {
+        // See n1's raised port but not its footprint, even after its row shifts.
+        const camera: CameraView = {
+          mode: 'isometric',
+          centerU: origin.u + 6 - ISO_HEIGHT,
+          centerV: origin.v + 1.5 - ISO_HEIGHT,
+          widthCss: 4,
+          heightCss: 4,
+          zoom: 128,
+        };
+        const chunks = queryFrustumChunks(scene.index, camera);
+        const ids: string[] = [];
+        scene.countVisible(camera, chunks, 0);
+        ids.length = scene.append(chunks, camera.mode, 'full', ids);
+        expect(ids.filter((id) => overlays.has(id))).toHaveLength(2);
+      }
+    }
+    for (const destination of [slot(15, 1), target]) {
+      const step = apply(model.move('n0', destination));
+      checkPages();
+      const patch = vi.spyOn(backend, 'patchInstances');
+      for (const id of ['n1', 'n2', 'n3']) {
+        const { rank, addresses } = scene.objectById(id)!;
+        const { page } = addresses[0];
+        const result = scene.patch(backend, id, 'lit', destination !== target);
+        expect(result.patch!.row).toBe(scene.targets.base!.entityRows[rank]);
+        expect(patch.mock.calls.some(([key]) => key === page.id)).toBe(true);
+        expect(pages.get(page.id)!.volumes![0]!.attributes).toBe(page.attributes);
+      }
+      patch.mockRestore();
+      apply(model.undo(step));
+      checkPages();
+      expectRows(scene, prepareScene(scene.source, world, 'map', settings(adaptive)));
+    }
+  },
+);
 
 it('checks the original attribute address after moving to private columns', () => {
   const base = packScene(fixture());

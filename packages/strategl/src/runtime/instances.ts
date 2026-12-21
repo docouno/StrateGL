@@ -252,17 +252,24 @@ export function groupRegionRows(
   }
 }
 
+interface InstancePacking {
+  readonly editable: boolean;
+  readonly regionFor: ((rank: number) => number) | undefined;
+  readonly order: Uint32Array | undefined;
+  readonly ordered: PlanRun[];
+  readonly put: (entry: ObjectEntry) => void;
+  readonly register: (id: string, descriptor: RenderChunk) => void;
+  readonly retain:
+    ((first: number, end: number, region: number) => InstancePage | undefined) | undefined;
+}
+
 export function prepareInstances(
   rows: PreparedRow[],
   origin: Float64Array,
   chunkBounds: Bounds,
   fallback: string,
   prefix: string,
-  put: (entry: ObjectEntry) => void,
-  register: (id: string, descriptor: RenderChunk) => void,
-  regionFor: ((rank: number) => number) | undefined,
-  order: Uint32Array | undefined,
-  ordered: PlanRun[],
+  { editable, put, register, regionFor, order, ordered, retain }: InstancePacking,
 ): InstancePage[] {
   const u0 = origin[0];
   const v0 = origin[1];
@@ -270,6 +277,7 @@ export function prepareInstances(
   const originU = u0;
   const originV = v0;
   const pages: InstancePage[] = [];
+  const grid = editable || !!regionFor;
 
   function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
@@ -312,21 +320,29 @@ export function prepareInstances(
       }
       portCount += count;
       fullRows += capacity;
-      if (regionFor) {
+      if (grid) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
       end++;
     }
+    const previous = retain?.(start, end, region);
+    if (previous) {
+      pages.push({ ...previous, first: start, end, visible: 0 });
+      start = end;
+      continue;
+    }
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
-    const bounds = regionFor ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
-    const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
-    const coarsePage = makePage(prefix + ':coarse:' + start, end - start, fallback);
+    const bounds = grid ? { ...chunkBounds, minZ: 0, maxHeightZ } : chunkBounds;
+    // Inserting an earlier rank must not claim an unchanged page's IDs.
+    const key = editable ? rows[start]!.rank : start;
+    const fullPage = makePage(prefix + ':full:' + key, fullRows, fallback);
+    const coarsePage = makePage(prefix + ':coarse:' + key, end - start, fallback);
     let plan: string | PlanRun[] = order ? [] : '';
     let offset = 0;
     for (let first = start; first < end;) {
       const next = runEnd(first, end);
-      const planPage = makePage(prefix + ':plan:' + first, next - first, fallback);
+      const planPage = makePage(prefix + ':plan:' + (order ? first : key), next - first, fallback);
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
         const { request, u, v, z, recipe } = entry;
@@ -366,7 +382,7 @@ export function prepareInstances(
     install(fullPage, false, bounds);
     install(coarsePage, false, bounds);
     // Separate uploads still share one culling decision and one LOD price.
-    const decor = prefix + ':decor:' + pages.length;
+    const decor = prefix + ':decor:' + (editable ? key : pages.length);
     pages.push({
       first: start,
       end,

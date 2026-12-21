@@ -70,6 +70,7 @@ import {
   SCENE_BOX,
   volumeFor,
   type ChunkInstances,
+  type InstancePage,
   type ObjectEntry,
   type PlanRun,
   type Representation,
@@ -802,6 +803,37 @@ export function prepareExplicit(
   );
 }
 
+interface Repack {
+  readonly moved: number;
+  readonly objects: readonly ObjectEntry[];
+  readonly previous: DrawChunk;
+  readonly removed: Set<string>;
+}
+
+// Coarse pages contain exactly one instance per object, in the same order as
+// the other representations and their decorations, even with split port rings.
+function reusablePages({ previous, moved, objects }: Repack, rows: ReturnType<typeof prepareRows>) {
+  const replaced = new Map(previous.pages.map((page) => [page.coarse, page]));
+  const retained = new Map<number, InstancePage>();
+  function retain(first: number, end: number, region: number) {
+    const page = replaced.get(objects[rows[first]!.rank]!.addresses[1].page.id);
+    if (!page || page.region !== region || page.end - page.first !== end - first) {
+      return;
+    }
+    for (let i = first; i < end; i++) {
+      const { rank } = rows[i]!;
+      const address = objects[rank]!.addresses[1];
+      if (rank === moved || address.page.id !== page.coarse || address.offset !== i - first) {
+        return;
+      }
+    }
+    replaced.delete(page.coarse);
+    retained.set(first, page);
+    return page;
+  }
+  return { replaced, retained, retain };
+}
+
 // Keep decoration interning local to a single batch. A long-lived editor
 // must not retain every arrangement of the same few footprints.
 function instanceBuilder(
@@ -810,6 +842,7 @@ function instanceBuilder(
   put: (object: ObjectEntry) => void,
   register: ReturnType<typeof prepareResources>['register'],
   regionFor: ((rank: number) => number) | undefined,
+  editable: boolean,
   ordered: PlanRun[] = [],
 ) {
   const prepareDecorations = createDecorationBuilder(world);
@@ -819,23 +852,39 @@ function instanceBuilder(
     ground: DrawChunk['ground'],
     resolved: ReturnType<typeof prepareRows>,
     keys?: Uint32Array,
+    edit?: Repack,
   ): DrawChunk => {
     const ordinals = groupRegionRows(resolved, regionFor, keys);
+    const rows = ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved;
+    const reuse = edit && reusablePages(edit, rows);
     const pages = prepareInstances(
-      ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
+      rows,
       chunk.origin,
       chunk.bounds,
       world.atlas.materials[0]!.id,
       prefix,
-      put,
-      register,
-      regionFor,
-      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
-      ordered,
+      {
+        put,
+        register,
+        regionFor,
+        order: ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
+        ordered,
+        editable,
+        retain: reuse?.retain,
+      },
     );
     const portTops = new Float64Array(resolved.length);
     for (const page of pages) {
       const { decor, first, end } = page;
+      const prior = reuse?.retained.get(first);
+      if (edit && prior) {
+        const old = edit.previous;
+        for (let i = first; i < end; i++) {
+          const j = prior.first + i - first;
+          portTops[ordinals?.[i] ?? i] = old.portTops[old.ordinals?.[j] ?? j]!;
+        }
+        continue;
+      }
       const parts = typeof decor === 'string' ? 1 : decor.length;
       for (let i = 0; i < parts; i++) {
         const offset = i * PORTS_PER_PAGE;
@@ -848,6 +897,19 @@ function instanceBuilder(
           },
           prepareDecorations(snapshot, chunk, first, end, portTops, ordinals, offset),
         );
+      }
+    }
+    if (edit && reuse) {
+      for (const { plan, full, coarse, decor } of reuse.replaced.values()) {
+        check(typeof plan === 'string', 'Expected a disjoint grid page');
+        edit.removed.add(plan).add(full).add(coarse);
+        if (typeof decor === 'string') {
+          edit.removed.add(decor);
+        } else {
+          for (const id of decor) {
+            edit.removed.add(id);
+          }
+        }
       }
     }
     return { ground, pages, portTops, ordinals };
@@ -938,6 +1000,7 @@ export function preparePages(
     },
     register,
     regionFor,
+    !!placement,
     ordered,
   );
   const lodPages = model && createLodPages(budget!, register);
@@ -1026,21 +1089,15 @@ export function preparePages(
         (object) => nextObjects.set(object.rank, object),
         stage,
         move && ((row) => (row === rank ? move.region : regionFor!(row))),
+        true,
       );
       for (const [ci, chunk] of geometry.chunks) {
         const old = draw[ci]!;
-        for (const { plan, full, coarse, decor } of old.pages) {
-          check(typeof plan === 'string', 'Expected a disjoint grid page');
-          removed.add(plan).add(full).add(coarse);
-          if (typeof decor === 'string') {
-            removed.add(decor);
-          } else {
-            for (const id of decor) {
-              removed.add(id);
-            }
-          }
-        }
-        nextDraw.set(ci, prepare(chunk, namespace + ':' + ci, old.ground, resolveRows(chunk)));
+        const edit = { moved: rank, objects, previous: old, removed };
+        nextDraw.set(
+          ci,
+          prepare(chunk, namespace + ':' + ci, old.ground, resolveRows(chunk), undefined, edit),
+        );
       }
       const details = lodPages?.prepareDetails(geometry.chunks, draw, nextDraw);
       const overview = move && summary!.prepareMove(move, stage, (id) => removed.add(id));
@@ -1060,8 +1117,8 @@ export function preparePages(
             objects[row] = object;
           }
           labels?.();
-          // A repacked chunk may have fewer pages or decorations. Drop
-          // all old registrations, including overlays sharing a page ID.
+          // A replacement may have fewer pages or decorations. Drop
+          // obsolete registrations, including overlays sharing a page ID.
           for (const id of removed) {
             registrations.delete(id);
             backend.setChunk(id, null);
