@@ -126,13 +126,9 @@ export function prepareBoundaries(
     return { owner: model!.regions[primary]!.parent, primary };
   }
 
-  // Keep the most recent pair for each integral cut in a chunk. The
-  // original endpoints also have to match: they determine the clipping
-  // parameters and the gap. Mesh identity can then span many anchors.
-  const shapes = new Map<
-    string,
-    { from: number; to: number; closed: PolylineBatch; open: PolylineBatch }
-  >();
+  // Uncut endpoints determine both clipping and the gap. A long wall
+  // can have several distinct sections that each fill an entire chunk.
+  const shapes = new Map<string, { closed: PolylineBatch; open: PolylineBatch }>();
   function stroke(rows: number[]): PolylineBatch {
     return { segments: new Float64Array(rows), color: 'outline', width, widthUnit: 'css' };
   }
@@ -175,12 +171,12 @@ export function prepareBoundaries(
       }
       const from = start - anchor;
       const to = end - anchor;
-      const key = axis + at + ':' + Math.max(0, from) + ':' + Math.min(CHUNK_SIZE, to);
+      const key = axis + at + ':' + from + ':' + to;
       let shape = shapes.get(key);
-      if (!shape || shape.from !== from || shape.to !== to) {
+      if (!shape) {
         const solid: number[] = [];
         section(solid, vertical, at, anchor, start, end);
-        shape = { from, to, closed: stroke(solid), open: stroke(opening([], anchor)) };
+        shape = { closed: stroke(solid), open: stroke(opening([], anchor)) };
         shapes.set(key, shape);
       }
       const closed = namespace + ':wall:' + serial++;

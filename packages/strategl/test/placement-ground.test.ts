@@ -17,11 +17,11 @@ import { drawProbe } from './lod-draws.js';
 
 const root = { id: 'r', parentId: null };
 
-function grid(placement: PlacementMode, origin = 0) {
+function grid(placement: PlacementMode, origin = 0, size = 14) {
   const children = Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
   const graph: LayoutGraph = {
     containers: [root, ...children],
-    nodes: children.map(({ id }) => ({ id: 'n' + id, containerId: id, footprint: [14, 14] })),
+    nodes: children.map(({ id }) => ({ id: 'n' + id, containerId: id, footprint: [size, size] })),
     landmarks: [],
     edges: [],
   };
@@ -45,22 +45,28 @@ function direct(snapshot: SceneSnapshot) {
   return chunks;
 }
 
-it('shares identical open and closed wall meshes across chunk anchors', () => {
-  const { binding, pages } = drawProbe(grid('docked'));
-  const ids = new Set<string>();
-  for (const walls of binding.lod!.walls!.values()) {
-    for (const { open, closed } of walls) {
-      ids.add(open);
-      ids.add(closed);
+it.each([
+  [14, 48, 8],
+  [46, 96, 16],
+])(
+  'shares matching wall meshes across chunk anchors for %i-unit objects',
+  (size, count, shapes) => {
+    const { binding, pages } = drawProbe(grid('docked', 0, size));
+    const ids = new Set<string>();
+    for (const walls of binding.lod!.walls!.values()) {
+      for (const { open, closed } of walls) {
+        ids.add(open);
+        ids.add(closed);
+      }
     }
-  }
-  const batches = [...ids].map((id) => pages.get(id)!.polylines![0]!);
-  // 12 contacts, two chunks and two states. A local shape depends
-  // only on the axis, the half of the span and the opening.
-  expect(ids.size).toBe(48);
-  expect(new Set(batches.map((batch) => batch.segments.join(','))).size).toBe(8);
-  expect(new Set(batches).size).toBe(8);
-});
+    const batches = [...ids].map((id) => pages.get(id)!.polylines![0]!);
+    // Each of the 12 walls has two states and crosses two or four chunks.
+    // The long wall has two different full-length cuts between its ends.
+    expect(ids.size).toBe(count);
+    expect(new Set(batches.map((batch) => batch.segments.join(','))).size).toBe(shapes);
+    expect(new Set(batches).size).toBe(shapes);
+  },
+);
 
 // Inspect submitted segments, including the clip parameters. An opaque
 // overdraw would hide duplicates in the framebuffer.
