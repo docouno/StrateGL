@@ -118,7 +118,9 @@ export function openSession(
         // During the benchmark the engine presents its own maps.
         if (source?.kind === 'diagram' && !frameListener) {
           const start = engine.project(0, 0, 0, ruler).x;
-          const overview = engine.project(1, 0, 0, ruler).x - start < diagramReadingZoom;
+          const pitch = engine.project(1, 0, 0, ruler).x - start;
+          // Subtracting two projected positions can lose a fraction of a CSS pixel on pan.
+          const overview = pitch + 1e-9 < diagramReadingZoom;
           if (overview !== source.overview) {
             publish({ ...source, overview });
           }

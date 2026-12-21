@@ -273,6 +273,24 @@ test('hits only the diamond, follows a real pan and never repaints an idle sheet
   expect(await sample()).toEqual(first);
 });
 
+test('keeps the reading indicator stable after many small pan deltas', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan');
+  const start = await frame(page);
+  await page.mouse.move(650, 420);
+  await page.mouse.down();
+  await page.mouse.move(602, 420);
+  await page.mouse.move(592, 420, { steps: 10 });
+  await page.mouse.up();
+  await waitIdle(page);
+  const moved = await frame(page);
+  expect(moved.origin.x).toBeCloseTo(start.origin.x - 58, 8);
+  expect(projection(moved).pitch).toBeCloseTo(48, 8);
+  const overview = button(page, 'Overview · Zoom in to read');
+  await expect(overview).toHaveCount(0);
+  await zoomTo(page, 47.9);
+  await expect(overview).toBeVisible();
+});
+
 test('keeps focus distinct from a monochrome path and a full title @snapshot', async ({ page }) => {
   await openApp(page, 'scene=routed-plan&mono=1&drawer=controls');
   await press(page, 'Apply');
