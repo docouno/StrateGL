@@ -1,0 +1,490 @@
+import { expect, test } from '@playwright/test';
+import type { PlacementResult } from 'strategl';
+import type { PlacementState } from 'strategl/layout';
+import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
+import { pyramidPage, ready } from './pyramid-fixture.js';
+import { startFrames } from './runtime-fixture.js';
+
+// Chromium's headless shell keeps background tabs focused.
+test.use({ channel: 'chromium' });
+test.afterEach(checkErrors);
+
+const destination = slot(1, 19);
+const stale = { ok: false, reason: 'stale' };
+const unavailable = { ok: false, reason: 'unavailable' };
+const pinned = { slot: destination, pinned: true };
+
+test('validates replacement data before revoking the current editor, even on the same input', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const proof = await page.evaluate((target) => {
+    const { engine, step, layout } = window.runtimeLab;
+    const { scene, options, graph } = window.placementLab;
+    const original = engine.placement!;
+    const moved = original.move('n0', target);
+    if (!moved.ok) {
+      throw new Error(moved.reason);
+    }
+    const initial = original.save();
+    step();
+    function rejected(run: () => void) {
+      try {
+        run();
+        return false;
+      } catch (error) {
+        return error instanceof RangeError && engine.placement === original;
+      }
+    }
+    const invalid = [
+      rejected(() =>
+        engine.setScene(scene, { placement: { ...options, baseKey: 'other', initial } }),
+      ),
+      rejected(() =>
+        engine.setScene(scene, {
+          placement: {
+            ...options,
+            initial: {
+              ...initial,
+              patch: { nodePins: [...initial.patch.nodePins, ...initial.patch.nodePins] },
+            },
+          },
+        }),
+      ),
+      rejected(() => engine.setScene(layout.packScene(graph.scene), { placement: options })),
+    ];
+    const retained = original.save();
+    let checks = 0;
+    const policy = {
+      ...options,
+      initial,
+      canMove() {
+        if (++checks === 1) {
+          return false;
+        }
+        throw new Error('Permission lookup failed');
+      },
+    };
+    engine.setScene(scene, { placement: policy });
+    const locked = engine.placement!;
+    const beforeFrame = locked.undo(moved.transaction);
+    step();
+    const readOnly = locked.get('n0');
+    const restoreChecks = checks;
+    const denied = locked.undo(moved.transaction);
+    const failed = locked.undo(moved.transaction);
+    const preserved = locked.save();
+    const old = {
+      move: original.move('n0', target),
+      begin: original.begin('n0'),
+      get: original.get('n0'),
+      undo: original.undo(moved.transaction),
+      cancel: original.cancel(),
+    };
+    let errors = 0;
+    for (const read of [() => original.save(), () => original.revision]) {
+      try {
+        read();
+      } catch (error) {
+        errors += Number(error instanceof RangeError);
+      }
+    }
+    engine.setScene(scene);
+    step();
+    const plain = { editor: engine.placement, target: engine.interaction.getTarget('n0') };
+    engine.setScene(scene, { placement: { ...options, initial } });
+    step();
+    const fresh = engine.placement!;
+    const undo = fresh.undo(moved.transaction);
+    step();
+    const after = fresh.get('n0');
+    engine.setScene(null);
+    const cleared = { editor: engine.placement, prior: fresh.move('n0', target) };
+    engine.setScene(scene, { placement: options });
+    step();
+    const last = engine.placement!;
+    engine.dispose();
+    return {
+      invalid,
+      initial,
+      retained,
+      readOnly,
+      beforeFrame,
+      restoreChecks,
+      checks,
+      denied,
+      failed,
+      preserved,
+      old,
+      errors,
+      plain,
+      undo,
+      after,
+      cleared,
+      disposed: last.move('n0', target),
+    };
+  }, destination);
+  expect(proof.invalid).toEqual([true, true, true]);
+  expect(proof.retained).toEqual(proof.initial);
+  expect(proof.old).toEqual({ move: stale, begin: 'stale', get: null, undo: stale, cancel: false });
+  expect(proof.errors).toBe(2);
+  expect(proof.beforeFrame).toEqual(unavailable);
+  expect(proof.readOnly).toEqual(pinned);
+  expect(proof.restoreChecks).toBe(0);
+  expect(proof.checks).toBe(2);
+  expect(proof.denied).toEqual({ ok: false, reason: 'denied' });
+  expect(proof.failed).toEqual(proof.denied);
+  expect(proof.preserved).toEqual(proof.initial);
+  expect(proof.plain).toMatchObject({ editor: null, target: { bounds: { minU: 1, minV: 1 } } });
+  expect(proof.undo).toMatchObject({ ok: true, kind: 'undo' });
+  expect(proof.after).toEqual({ slot: slot(1, 1), pinned: false });
+  expect(proof.cleared).toEqual({ editor: null, prior: stale });
+  expect(proof.disposed).toEqual(stale);
+});
+
+test('rejects placement on progressive and precomputed sources before changing installation', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { scene } = window.pyramidLab;
+    const prior = engine.pyramid;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [],
+      landmarks: [],
+      edges: [],
+    };
+    const graph = { input, version: scene.source.root.version };
+    const options = {
+      lod: { maxInstances: 32_000 },
+      placement: { baseKey: 'grid', canMove: () => true },
+    };
+    const failures = [];
+    for (const replace of [
+      // @ts-expect-error A JavaScript caller can still try partial inputs.
+      () => engine.setGraph(graph, options),
+      // @ts-expect-error A published map has no mutable resident grid.
+      () => engine.setScene(scene, options),
+    ]) {
+      try {
+        replace();
+      } catch (error) {
+        failures.push(error instanceof RangeError && engine.pyramid === prior);
+      }
+    }
+    return { failures, editor: engine.placement };
+  });
+  expect(result).toEqual({ failures: [true, true], editor: null });
+});
+
+test('uses the post-policy route and attributes and publishes once if the host callback throws', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const proof = await page.evaluate((target) => {
+    const { engine, step, trace, pixel } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let calls = 0;
+    let nested: PlacementResult | undefined;
+    let saved: PlacementState | undefined;
+    engine.setScene(scene, {
+      routing: true,
+      placement: {
+        ...options,
+        canMove() {
+          nested = engine.placement!.move('n1', target);
+          engine.setEdgeHighlight('in');
+          engine.patchAttribute('n1', 'lit', true);
+          engine.setLabels([{ kind: 'node', id: 'n0', text: 'A', priority: 1 }]);
+          return true;
+        },
+        onChange() {
+          calls++;
+          saved = engine.placement!.save();
+          throw new Error('Storage unavailable');
+        },
+      },
+    });
+    engine.setEdgeHighlight('out');
+    step();
+    const neighbor = engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+    const before = pixel(neighbor.x, neighbor.y);
+    try {
+      engine.placement!.move('n0', target);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'Storage unavailable')) {
+        throw error;
+      }
+    }
+    const first = step();
+    const next = step();
+    return {
+      calls,
+      nested,
+      saved,
+      current: engine.placement!.save(),
+      first,
+      next,
+      labels: trace.labelDraws.length,
+      lit: scene.nodes[1]!.attributes.lit,
+      before,
+      after: pixel(neighbor.x, neighbor.y),
+    };
+  }, destination);
+  expect(proof.nested).toEqual(unavailable);
+  expect(proof.saved).toEqual(proof.current);
+  expect(proof.saved).toMatchObject({
+    revision: 1,
+    patch: { nodePins: [{ nodeId: 'n0', ...destination }] },
+  });
+  expect(proof.calls).toBe(1);
+  expect(proof.lit).toBe(true);
+  expect(proof.after).not.toEqual(proof.before);
+  expect(proof.labels).toBeGreaterThan(0);
+  expect(proof.first).toMatchObject({ edgeHighlight: { edgeId: 'in', status: 'shown' } });
+  expect(proof.next).toMatchObject({ frameId: proof.first.frameId, idle: true });
+});
+
+test('does not resume stale commands or preview callbacks after reentrant replacement', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const first = await page.evaluate((target) => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const replace = () => engine.setScene(scene, { placement: options });
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          replace();
+          return true;
+        },
+      },
+    });
+    step();
+    const stale = engine.placement!.move('n0', target);
+    step();
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onPreview(preview) {
+          if (preview?.reason === null) {
+            window.placementLab.previews.push(preview);
+            replace();
+          }
+        },
+      },
+    });
+    step();
+    return stale;
+  }, destination);
+  expect(first).toEqual(stale);
+  await drag(page, await point(page, 1.5, 1.5), await point(page, 1.5, 19.5));
+  await page.mouse.up();
+  await step(page);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { previews, changes, selections } = window.placementLab;
+    return { preview: previews, changes, selections, revision: engine.placement!.revision };
+  });
+  expect(result).toMatchObject({
+    preview: [{ nodeId: 'n0', target: destination, reason: null }],
+    changes: [],
+    selections: [],
+    revision: 0,
+  });
+});
+
+test('preserves a newer camera request from the cancellation callback during pan', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate(async () => {
+    const { engine, host, step, ticks } = window.runtimeLab;
+    const { scene, options, changes } = window.placementLab;
+    // At 420px high there is no room for this target. The request must survive
+    // the outer pan until a taller surface is confirmed.
+    const fit = () => engine.flyToEntity('n1', { paddingCss: 210, durationMs: 0 });
+    const center = () => engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+    let requests = 0;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onPreview(value) {
+          if (value?.reason === 'cancelled' && fit()) {
+            requests++;
+          }
+        },
+      },
+    });
+    step();
+    const started = engine.placement!.begin('n0');
+    engine.panBy(7, 0);
+    const pending = center();
+    host.style.height = '520px';
+    await ticks(2);
+    step();
+    const actual = center();
+    fit();
+    return { started, requests, changes, pending, actual, reference: center() };
+  });
+  expect(result).toMatchObject({
+    started: null,
+    requests: 1,
+    changes: [],
+    reference: { x: 320, y: 260 },
+  });
+  expect(result.pending).not.toEqual(result.reference);
+  expect(result.actual).toEqual(result.reference);
+});
+
+test('cancels a pending release when another tab takes focus', async ({ page, context }) => {
+  await placementPage(page);
+  const session = await context.newCDPSession(page);
+  const other = await context.newPage();
+  const focused = () => page.evaluate(() => document.hasFocus());
+  try {
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    await page.bringToFront();
+    await expect.poll(focused).toBe(true);
+    await drag(page, await point(page, 1.5, 1.5), await point(page, 1.5, 19.5));
+    await page.mouse.up();
+    expect(await page.evaluate(() => window.placementLab.previews.at(-1))).toMatchObject({
+      target: destination,
+      reason: null,
+    });
+    await other.bringToFront();
+    await expect.poll(focused).toBe(false);
+    await page.bringToFront();
+    await expect.poll(focused).toBe(true);
+    await step(page);
+    const result = await page.evaluate(() => {
+      const { changes, previews } = window.placementLab;
+      return {
+        changes,
+        tail: previews.slice(-2),
+        revision: window.runtimeLab.engine.placement!.revision,
+      };
+    });
+    expect(result).toMatchObject({
+      changes: [],
+      tail: [{ reason: 'cancelled' }, null],
+      revision: 0,
+    });
+  } finally {
+    await other.close();
+    await session.detach();
+  }
+});
+
+test('cancels the pending drop on context loss and replays only the last accepted move', async ({
+  page,
+}) => {
+  await placementPage(page, { adaptive: true });
+  await page.evaluate((target) => {
+    const { engine, step } = window.runtimeLab;
+    engine.placement!.move('n0', target);
+    step();
+  }, destination);
+  const destinationPoint = await point(page, 1.5, 19.5);
+  await drag(page, destinationPoint, await point(page, 3.5, 19.5));
+  await page.mouse.up();
+  expect(await page.evaluate(() => window.placementLab.previews.at(-1))).toMatchObject({
+    target: slot(3, 19),
+    reason: null,
+  });
+  const loss = await page.evaluate(async () => {
+    const { engine, gl, canvas, ticks } = window.runtimeLab;
+    const { changes, previews } = window.placementLab;
+    const frame = engine.getStats().frameId;
+    const lost = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    ext.loseContext();
+    await lost;
+    const undo = engine.placement!.undo(changes[0]!.transaction);
+    await ticks(2);
+    ext.restoreContext();
+    return { frame, undo, changes: changes.length, preview: previews.at(-1) };
+  });
+  expect(loss).toMatchObject({ undo: unavailable, changes: 1, preview: null });
+  await startFrames(page, loss.frame);
+  await page.mouse.move(destinationPoint.x, destinationPoint.y);
+  const shown = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { changes } = window.placementLab;
+    return {
+      hover: engine.interaction.hoveredId,
+      place: engine.placement!.get('n0'),
+      count: changes.length,
+      undo: engine.placement!.undo(changes[0]!.transaction),
+    };
+  });
+  expect(shown).toMatchObject({ hover: 'n0', place: pinned, count: 1, undo: { ok: true } });
+  expect(await step(page)).toMatchObject({ state: 'ready', idle: true });
+});
+
+test('suppresses clicks until the first frame with the accepted geometry', async ({ page }) => {
+  await placementPage(page);
+  const before = await point(page, 1.5, 1.5);
+  const after = await point(page, 1.5, 19.5);
+  await page.evaluate((to) => window.runtimeLab.engine.placement!.move('n0', to), destination);
+  await page.mouse.click(before.x, before.y);
+  await page.mouse.click(after.x, after.y);
+  await step(page);
+  expect(await page.evaluate(() => window.placementLab.selections.length)).toBe(0);
+  await page.mouse.click(after.x, after.y);
+  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.selection)).toEqual(['n0']);
+});
+
+test('drops queued releases across a change of view, pack or installation', async ({ page }) => {
+  await placementPage(page);
+  for (const change of ['projection', 'pan', 'size', 'pack', 'scene']) {
+    const start = await point(page, 1.5, 1.5);
+    const end = await point(page, 1.5, 19.5);
+    await drag(page, start, end);
+    await page.mouse.up();
+    expect(await page.evaluate(() => window.placementLab.previews.at(-1)?.target)).toEqual(
+      destination,
+    );
+    const check = await page.evaluate(async (change) => {
+      const { engine, host, step, api, ticks } = window.runtimeLab;
+      const { scene, options, changes } = window.placementLab;
+      switch (change) {
+        case 'projection':
+          engine.setViewMode('isometric');
+          engine.setViewMode('plan');
+          break;
+        case 'pan':
+          engine.panBy(1, 0);
+          engine.panBy(-1, 0);
+          break;
+        case 'size':
+          host.style.width = '620px';
+          await ticks(2);
+          host.style.width = '640px';
+          await ticks(2);
+          break;
+        case 'pack':
+          engine.setWorldPack(api.Prisms);
+          break;
+        case 'scene':
+          engine.setScene(scene, { placement: options });
+          break;
+      }
+      step();
+      step();
+      return {
+        changes: changes.length,
+        active: engine.placement!.cancel(),
+        revision: engine.placement!.revision,
+      };
+    }, change);
+    expect(check, change).toEqual({ changes: 0, active: false, revision: 0 });
+  }
+});

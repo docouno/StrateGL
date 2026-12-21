@@ -62,14 +62,22 @@ backend.dispose();
 createWebGL2Backend(document.createElement('div'));
 
 declare const scene: SceneSnapshot;
+const placement = { baseKey: 'fixture', canMove: (id: string) => id !== 'locked' };
 const engine = mount(document.createElement('div'), {
   scene,
+  placement,
   labelsVisible: false,
   containerAccents: new Map([['root', '#123456']]),
   lod: { maxInstances: 48_000 },
   routing: true,
   onFrame: (frame: number) => void frame,
 });
+// @ts-expect-error The current editor belongs to the engine.
+engine.placement = null;
+// @ts-expect-error Placement requires an explicit authorization policy.
+engine.setScene(scene, { placement: { baseKey: 'fixture' } });
+// @ts-expect-error A host must check permissions synchronously.
+engine.setScene(scene, { placement: { baseKey: 'fixture', canMove: () => Promise.resolve(true) } });
 const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
 engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
 engine.setLabels(labels);
@@ -208,6 +216,18 @@ const layoutWorldPack: WorldPack = Prisms;
 const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
 const named = { lod, labels };
 const routed = { lod, routing: true };
+const editing = { lod, placement };
+await mountAsync(host, { scene, ...editing });
+// @ts-expect-error Progressive delivery cannot expose or edit a partial grid.
+live.setGraph(graph, editing);
+// @ts-expect-error Graph mounting must also reject the editor through a variable.
+mount(host, { graph, ...editing });
+// @ts-expect-error Placement belongs to a resident snapshot.
+mount(host, { scene: map, ...editing });
+// @ts-expect-error Asynchronous startup uses the same source restrictions.
+await mountAsync(host, { scene: map, ...editing });
+// @ts-expect-error Precomputed maps cannot install the editor.
+live.setScene(map, editing);
 // @ts-expect-error Graph sources do not accept snapshot labels, even through a variable.
 live.setGraph(graph, named);
 // @ts-expect-error Only a placed snapshot accepts map labels.

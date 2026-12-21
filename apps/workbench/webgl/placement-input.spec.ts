@@ -1,0 +1,540 @@
+import { expect, test, type Page } from '@playwright/test';
+import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
+
+test.afterEach(checkErrors);
+
+async function state(page: Page) {
+  return page.evaluate(() => {
+    const { interaction, placement } = window.runtimeLab.engine;
+    const { previews, changes, selections } = window.placementLab;
+    return {
+      place: placement?.get('n0'),
+      revision: placement?.revision,
+      hover: interaction.hoveredId,
+      selection: interaction.selection,
+      proposals: selections.length,
+      changes: changes.map((item) => item.kind),
+      preview: previews.at(-1),
+      last: previews.at(-2),
+      count: previews.length,
+    };
+  });
+}
+
+const automatic = { slot: slot(1, 1), pinned: false };
+const original = { place: automatic, revision: 0, changes: [], proposals: 0 };
+const moved = { slot: slot(1, 19), pinned: true };
+
+for (const mode of ['plan', 'isometric'] as const) {
+  for (const adaptive of [false, true]) {
+    test(`moves directly and by pointing in ${mode} with adaptive=${adaptive}`, async ({
+      page,
+    }) => {
+      await placementPage(page, { mode, adaptive });
+      const start = await point(page, 1.5, 1.5, 1.64175);
+      const end = await point(page, 1.5, 19.5);
+      const next = await point(page, 3.5, 19.5);
+      await page.mouse.click(start.x, start.y);
+      await step(page);
+      const selected = { selection: ['n0'], proposals: 1 };
+      expect(await state(page)).toMatchObject({ ...original, ...selected });
+      const capture = () =>
+        page.evaluate(() => {
+          const { engine, area } = window.runtimeLab;
+          const { x, y } = engine.project(1.5, 19.5, 0, { x: 0, y: 0 });
+          return area(x - 16, y - 16, 32, 32);
+        });
+      const empty = await capture();
+      await drag(page, start, end);
+      const preview = await step(page);
+      expect(await capture()).not.toEqual(empty);
+      const held = await state(page);
+      expect(held).toMatchObject({
+        ...original,
+        ...selected,
+        preview: { nodeId: 'n0', from: automatic, target: moved.slot, reason: null },
+      });
+      // Repeated samples on the same slot must not schedule an animation.
+      await page.mouse.move(end.x + 1, end.y);
+      expect(await step(page)).toMatchObject({ idle: true, frameId: preview.frameId });
+      expect((await state(page)).count).toBe(held.count);
+      await page.mouse.up();
+      await step(page);
+      expect(await state(page)).toMatchObject({
+        ...selected,
+        changes: ['move'],
+        place: moved,
+        revision: 1,
+        preview: null,
+      });
+      expect(await point(page, 1.5, 1.5, 1.64175)).toEqual(start);
+
+      // Simulate the host's destination button, then point at another cell.
+      await page.locator('#sentinel').focus();
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+      await expect(page.getByRole('application')).toBeFocused();
+      await page.mouse.move(next.x, next.y);
+      await step(page);
+      expect((await state(page)).preview).toEqual({
+        nodeId: 'n0',
+        from: moved,
+        target: slot(3, 19),
+        reason: null,
+      });
+      await page.mouse.click(next.x, next.y);
+      await step(page);
+      expect(await state(page)).toMatchObject({
+        ...selected,
+        place: { slot: slot(3, 19), pinned: true },
+        revision: 2,
+        changes: ['move', 'move'],
+      });
+      const undone = await page.evaluate(() => {
+        const { changes } = window.placementLab;
+        return window.runtimeLab.engine.placement!.undo(changes[1]!.transaction);
+      });
+      expect(undone).toMatchObject({ ok: true, kind: 'undo', transaction: { revision: 3 } });
+      await step(page);
+      expect(await state(page)).toMatchObject({
+        ...selected,
+        place: moved,
+        changes: ['move', 'move', 'undo'],
+      });
+    });
+  }
+}
+
+test('waits for the last visible destination and consumes Escape on both sides of release', async ({
+  page,
+}) => {
+  await placementPage(page, { controlled: true });
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 19.5);
+  const other = await point(page, 3.5, 19.5);
+  for (const cancel of ['held', 'released', 'api']) {
+    await drag(page, start, other);
+    await step(page);
+    await page.mouse.move(end.x, end.y);
+    if (cancel !== 'held') {
+      await page.mouse.up();
+    }
+    if (cancel === 'api') {
+      expect(
+        await page.evaluate(() => {
+          const editor = window.runtimeLab.engine.placement!;
+          return [editor.cancel(), editor.cancel()];
+        }),
+      ).toEqual([true, false]);
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    if (cancel === 'held') {
+      await page.mouse.up();
+    }
+    await step(page);
+    expect(await state(page)).toMatchObject({
+      ...original,
+      selection: ['n1'],
+      last: { reason: 'cancelled' },
+      preview: null,
+    });
+  }
+  await drag(page, start, other);
+  await step(page);
+  await page.mouse.move(end.x, end.y);
+  await page.mouse.up();
+  expect(await state(page)).toMatchObject({
+    ...original,
+    selection: ['n1'],
+    preview: { target: moved.slot },
+  });
+  const preview = await step(page);
+  const accepted = await step(page);
+  expect(accepted.frameId).toBe(preview.frameId + 1);
+  expect(await state(page)).toMatchObject({
+    revision: 1,
+    changes: ['move'],
+    place: moved,
+    selection: ['n1'],
+    proposals: 0,
+    preview: null,
+  });
+  expect(await point(page, 1.5, 1.5)).toEqual(start);
+});
+
+test('rejects occupied, unchanged and uncovered lane destinations without click or pan', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 19.5);
+  const marks = () =>
+    page.evaluate(() => {
+      const { engine, area, pixel } = window.runtimeLab;
+      const source = engine.project(1.5, 1, 0, { x: 0, y: 0 });
+      const occupied = engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+      return {
+        edge: area(source.x - 8, source.y - 2, 16, 4),
+        center: pixel(occupied.x, occupied.y),
+      };
+    });
+  const clear = await marks();
+  await drag(page, start, end);
+  for (const [u, v, reason, target] of [
+    [3.5, 1.5, 'occupied', slot(3, 1)],
+    [2.5, 19.5, 'outside', null],
+    [1.5, 1.5, 'same', slot(1, 1)],
+  ] as const) {
+    const cursor = await point(page, u, v);
+    await page.mouse.move(cursor.x, cursor.y);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({ reason, target });
+    if (reason === 'occupied') {
+      // The origin gets an outline. A cross reaches inside the blocked target.
+      const blocked = await marks();
+      expect(blocked.edge).not.toEqual(clear.edge);
+      expect(blocked.center).not.toEqual(clear.center);
+    }
+  }
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({ ...original, preview: null, last: { reason: 'same' } });
+  await drag(page, start, { x: 800, y: 440 });
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({ ...original, preview: null });
+  expect(await marks()).toEqual(clear);
+  expect(await point(page, 1.5, 1.5)).toEqual(start);
+});
+
+test('rejects a control covering the destination before release or during canMove', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 19.5);
+  const control = page.locator('#sentinel');
+  await page.evaluate(({ x, y }) => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options, previews } = window.placementLab;
+    const button = document.getElementById('sentinel')!;
+    Object.assign(button.style, {
+      position: 'fixed',
+      zIndex: '1',
+      top: y - 4 + 'px',
+      left: x - 4 + 'px',
+    });
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (previews.at(-1)?.reason === null) {
+            button.hidden = false;
+          }
+          return true;
+        },
+      },
+    });
+    step();
+  }, end);
+  for (const stage of ['before', 'during']) {
+    await control.evaluate((button) => button.setAttribute('hidden', ''));
+    await drag(page, start, end);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({ target: moved.slot, reason: null });
+    await expect(control).toBeHidden();
+    if (stage === 'before') {
+      await control.evaluate((button) => button.removeAttribute('hidden'));
+    }
+    await page.mouse.up();
+    await step(page);
+    expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.id, end)).toBe(
+      'sentinel',
+    );
+    expect(await state(page), stage).toMatchObject({
+      ...original,
+      last: { reason: 'unavailable' },
+      preview: null,
+    });
+    expect(await point(page, 1.5, 1.5)).toEqual(start);
+  }
+  await control.evaluate((button) => button.remove());
+  await drag(page, start, end);
+  await step(page);
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({ place: moved, proposals: 0, changes: ['move'] });
+});
+
+test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
+  await placementPage(page, { mode: 'isometric', count: 4 });
+  const from = await point(page, 1.5, 1.5, 1.64175);
+  const to = await point(page, 3.5, 3.5);
+  await drag(page, from, to);
+  await step(page);
+  await page.mouse.up();
+  await step(page);
+  const pinned = { slot: slot(3, 3), pinned: true };
+  expect((await state(page)).place).toEqual(pinned);
+
+  // The roof projects onto approximately (1.49, 1.49) on the ground.
+  const roof = await point(page, 3.5, 3.5, 1.64175);
+  const under = await point(page, 1.5, 1.5);
+  expect(Math.hypot(roof.x - under.x, roof.y - under.y)).toBeLessThan(1);
+  for (const direct of [true, false]) {
+    if (direct) {
+      await drag(page, roof, to);
+    } else {
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+    }
+    await page.mouse.move(roof.x, roof.y);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({ reason: 'same' });
+    if (!direct) {
+      await page.mouse.down();
+    }
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({
+      revision: 1,
+      place: pinned,
+      proposals: 0,
+      preview: null,
+      last: { reason: 'same' },
+    });
+  }
+  await page.mouse.click(roof.x, roof.y);
+  expect((await state(page)).selection).toEqual(['n0']);
+});
+
+test.describe('scaled editing surface', () => {
+  test.use({ deviceScaleFactor: 2 });
+  test('keeps four CSS pixels a tap and retains the candidate after leaving a narrow face', async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4 });
+    await page.evaluate(() => {
+      Object.assign(window.runtimeLab.host.style, {
+        transform: 'scale(2, 1.5)',
+        transformOrigin: '0 0',
+      });
+    });
+    const center = await point(page, 1.5, 1.5);
+    await drag(page, center, { x: center.x + 8, y: center.y });
+    await page.mouse.up();
+    expect((await state(page)).selection).toEqual(['n0']);
+    await page.keyboard.down('Shift');
+    await page.mouse.click(center.x, center.y);
+    await page.keyboard.up('Shift');
+    expect((await state(page)).selection).toEqual([]);
+    const edge = await point(page, 1.98, 1.5);
+    const target = await point(page, 1.5, 3.5);
+    await drag(page, edge, { x: edge.x + 6, y: edge.y });
+    await page.mouse.move(target.x, target.y);
+    await step(page);
+    await page.mouse.up();
+    expect(await step(page)).toMatchObject({ dpr: 2 });
+    expect(await state(page)).toMatchObject({
+      changes: ['move'],
+      place: { slot: slot(1, 3), pinned: true },
+      proposals: 2,
+      selection: [],
+    });
+    expect(await point(page, 1.5, 1.5)).toEqual(center);
+  });
+});
+
+for (const enabled of [false, true]) {
+  test(`drags pan the camera on ${enabled ? 'a locked node' : 'a read-only map'}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { enabled, count: 4 });
+    const u = enabled ? 5.5 : 1.5;
+    const start = await point(page, u, 1.5);
+    await page.mouse.move(start.x, start.y);
+    expect((await state(page)).hover).toBe(enabled ? 'n2' : 'n0');
+    await drag(page, start, { x: start.x + 24, y: start.y });
+    await page.mouse.up();
+    expect((await point(page, u, 1.5)).x).toBeCloseTo(start.x + 24);
+    expect(await state(page)).toMatchObject({ changes: [], count: 0, proposals: 0 });
+  });
+}
+
+test('never accepts a target whose entire cue cannot fit in the active budget', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, adaptive: true });
+  const result = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 6 }, 0);
+    const mandatory = step().submittedInstances;
+    // Leave room for one footprint, but never both.
+    const maxInstances = mandatory + 5;
+    engine.setScene(scene, { lod: { maxInstances }, placement: options });
+    const frame = step();
+    return { maxInstances, detail: frame.detail, cost: frame.submittedInstances };
+  });
+  expect(result.detail).toBe('coarse');
+  const start = await point(page, 1.5, 1.5);
+  const target = await point(page, 1.5, 3.5);
+  await drag(page, start, target);
+  expect((await step(page)).submittedInstances).toBeLessThanOrEqual(result.maxInstances);
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    ...original,
+    last: { reason: 'unavailable' },
+    preview: null,
+  });
+  expect(await point(page, 1.5, 1.5)).toEqual(start);
+});
+
+test('rejects a revoked permission on release and leaves the next gesture usable', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 19.5);
+  await drag(page, start, end);
+  await step(page);
+  const conflicts = await page.evaluate((target) => {
+    const editor = window.runtimeLab.engine.placement!;
+    window.placementLab.allowed = false;
+    return [editor.begin('n1'), editor.move('n1', target)];
+  }, moved.slot);
+  expect(conflicts).toEqual(['unavailable', { ok: false, reason: 'unavailable' }]);
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    ...original,
+    last: { reason: 'denied' },
+    preview: null,
+  });
+  await page.evaluate(() => {
+    window.placementLab.allowed = true;
+  });
+  await drag(page, start, end);
+  await page.mouse.up();
+  expect(await state(page)).toMatchObject(original);
+  await step(page);
+  await step(page);
+  expect(await state(page)).toMatchObject({ place: moved, proposals: 0, changes: ['move'] });
+});
+
+test('interrupts a captured drag on focus loss, pointer cancellation or a second contact', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 19.5);
+  for (const reason of ['focus', 'capture', 'pointercancel', 'second']) {
+    await drag(page, start, end);
+    await step(page);
+    expect((await state(page)).preview).toMatchObject({ target: moved.slot, reason: null });
+    if (reason === 'focus') {
+      await page.locator('#sentinel').focus();
+    } else if (reason === 'second') {
+      const neighbor = await point(page, 3.5, 1.5);
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send('Emulation.setTouchEmulationEnabled', {
+          enabled: true,
+          maxTouchPoints: 2,
+        });
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [{ ...neighbor, id: 2 }],
+        });
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      } finally {
+        await session.detach();
+      }
+    } else {
+      await page.evaluate((reason) => {
+        const surface = window.runtimeLab.canvas.parentElement!;
+        if (!surface.hasPointerCapture(1)) {
+          throw new Error('Expected the native mouse capture');
+        }
+        if (reason === 'capture') {
+          surface.releasePointerCapture(1);
+        } else {
+          surface.dispatchEvent(
+            new PointerEvent('pointercancel', { pointerId: 1, pointerType: 'mouse' }),
+          );
+        }
+      }, reason);
+    }
+    await page.mouse.move(end.x + 10, end.y);
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page), reason).toMatchObject({
+      ...original,
+      last: { reason: 'cancelled' },
+      preview: null,
+    });
+    expect(await point(page, 1.5, 1.5)).toEqual(start);
+  }
+});
+
+test('does not turn a rejected destination click into a ground selection', async ({ page }) => {
+  await placementPage(page);
+  const target = await point(page, 1.5, 19.5);
+  for (const reason of ['denied', 'travel']) {
+    await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      window.placementLab.allowed = true;
+      if (engine.placement!.begin('n0') !== null) {
+        throw new Error('Destination input did not start');
+      }
+    });
+    await page.mouse.move(target.x, target.y);
+    await step(page);
+    if (reason === 'denied') {
+      await page.evaluate(() => {
+        window.placementLab.allowed = false;
+      });
+    }
+    await page.mouse.down();
+    if (reason === 'travel') {
+      await page.mouse.move(target.x + 5, target.y);
+    }
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({
+      ...original,
+      selection: [],
+      last: { reason: reason === 'denied' ? 'denied' : 'cancelled' },
+      preview: null,
+    });
+    expect(await point(page, 1.5, 19.5)).toEqual(target);
+  }
+});
+
+test('classifies a subpixel strip at the edge of a remote slot before world rounding', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  const offset = 2 ** 47;
+  await page.evaluate((offset) => {
+    const { engine, layout, step } = window.runtimeLab;
+    const { graph, options } = window.placementLab;
+    const shifted = layout.layoutGraph(graph.scene, { origin: { u: offset, v: -offset } });
+    engine.setScene(layout.packScene(shifted), { placement: options });
+    engine.flyTo({ centerU: offset + 2.5, centerV: 2.5 - offset, zoom: 80 }, 0);
+    step();
+  }, offset);
+  const start = await point(page, offset + 1.5, 1.5 - offset);
+  const edge = await point(page, offset + 2, 3.5 - offset);
+  await drag(page, start, edge);
+  expect((await state(page)).preview).toMatchObject({ reason: 'outside' });
+  // This world delta is smaller than one ULP at the map origin.
+  await page.mouse.move(edge.x - 0.25, edge.y);
+  await step(page);
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    place: { slot: slot(1, 3), pinned: true },
+    revision: 1,
+  });
+});

@@ -1,0 +1,256 @@
+import { expect, test } from '@playwright/test';
+import { checkErrors, placementPage, point, slot, step } from './placement-fixture.js';
+
+test.afterEach(checkErrors);
+
+for (const mode of ['plan', 'isometric'] as const) {
+  for (const adaptive of [false, true]) {
+    test(`relocates the rendered prism and its named port in ${mode} with adaptive=${adaptive}`, async ({
+      page,
+    }) => {
+      await placementPage(page, { mode, adaptive });
+      const result = await page.evaluate(
+        ({ adaptive, target }) => {
+          const { engine, step, pixel, layout } = window.runtimeLab;
+          const { graph, options } = window.placementLab;
+          const editor = engine.placement!;
+          const color = (u: number, v: number, z = 0) => {
+            const { x, y } = engine.project(u, v, z, { x: 0, y: 0 });
+            return pixel(x, y);
+          };
+          // Compare the first committed image against the same view without the line.
+          // The named exit is offset from the default midpoint on the first half-unit leg.
+          const ports = () => [color(1.25, 0.8), color(1.25, 18.8), color(3.5, 0.8)];
+          function read() {
+            const stats = step();
+            const on = ports();
+            const roofs = [color(1.5, 1.5, 1.64175), color(1.5, 19.5, 1.64175)];
+            engine.setEdgeHighlight(null);
+            step();
+            const off = ports();
+            engine.setEdgeHighlight('out');
+            step();
+            return {
+              line: stats.edgeHighlight,
+              ports: on.map((sample, i) => sample.some((c, j) => c !== off[i]![j])),
+              roofs,
+              visible: stats.visibleInstances,
+            };
+          }
+          engine.setEdgeHighlight('out');
+          const before = read();
+          const move = editor.move('n0', target);
+          if (!move.ok) {
+            throw new Error(move.reason);
+          }
+          const relocated = read();
+          engine.setEdgeHighlight('in');
+          const reverse = read();
+          const undo = editor.undo(move.transaction);
+          const returned = read();
+          // Rebuild outside the operation. Neither source geometry nor the input is pinned.
+          const fresh = layout.packScene({
+            ...graph,
+            scene: {
+              ...graph.scene,
+              placements: graph.scene.placements.map((row) =>
+                row.entityId === 'n0' ? { ...row, v: 19 } : row,
+              ),
+            },
+          });
+          engine.setScene(fresh, {
+            placement: options,
+            routing: true,
+            ...(adaptive && { lod: { maxInstances: 48_000 } }),
+          });
+          engine.setEdgeHighlight('out');
+          const reference = read();
+          return { before, relocated, reverse, undo, returned, reference };
+        },
+        { adaptive, target: slot(1, 19) },
+      );
+      expect(result.before).toMatchObject({
+        line: { edgeId: 'out', status: 'shown' },
+        ports: [true, false, true],
+        visible: 100,
+      });
+      expect(result.relocated).toMatchObject({
+        line: { edgeId: 'out', status: 'shown' },
+        ports: [false, true, true],
+      });
+      expect(result.relocated.roofs[0]).not.toEqual(result.before.roofs[0]);
+      expect(result.relocated.roofs[1]).not.toEqual(result.before.roofs[1]);
+      expect(result.relocated).toEqual(result.reference);
+      expect(result.reverse).toEqual({
+        ...result.relocated,
+        line: { edgeId: 'in', status: 'shown' },
+      });
+      expect(result.undo).toMatchObject({ ok: true, kind: 'undo' });
+      expect(result.returned).toEqual(result.before);
+    });
+  }
+}
+
+for (const adaptive of [false, true]) {
+  test(`keeps borrowed addresses while hits, labels and hover follow the working rows, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive });
+    const origin = await point(page, 1.5, 1.5);
+    const destination = await point(page, 1.5, 19.5);
+    const neighbor = await point(page, 3.5, 1.5);
+    await page.mouse.move(origin.x, origin.y);
+    const moved = await page.evaluate(
+      (target) => {
+        const { engine, step, trace } = window.runtimeLab;
+        const { interaction, placement } = engine;
+        const prior = interaction.getTarget('n0');
+        const other = interaction.getTarget('n1');
+        engine.setLabels([{ id: 'n0', kind: 'node', text: 'A', priority: 1 }]);
+        step();
+        const label = () => trace.labelDraws.at(-1)!.rows[1]!;
+        const firstLabel = label();
+        const move = placement!.move('n0', target);
+        const current = interaction.getTarget('n0');
+        const blocked = placement!.move('n1', { ...target, localV: 1 });
+        step();
+        return {
+          hover: interaction.hoveredId,
+          prior,
+          current,
+          other,
+          neighbor: interaction.getTarget('n1'),
+          move,
+          blocked,
+          shift: label() - firstLabel,
+        };
+      },
+      slot(1, 19),
+    );
+    const address = { kind: 'nodes', chunk: 0, row: 0 };
+    expect(moved).toMatchObject({
+      hover: 'root',
+      prior: { id: 'n0', bounds: { minU: 1, minV: 1 }, address },
+      current: { id: 'n0', bounds: { minU: 1, minV: 19 }, address },
+      move: { ok: true, kind: 'move' },
+      blocked: { ok: false, reason: 'unavailable' },
+    });
+    expect(moved.shift).toBeGreaterThan(240);
+    expect(moved.neighbor).toEqual(moved.other);
+    await page.mouse.move(neighbor.x, neighbor.y);
+    expect(await page.evaluate(() => window.placementLab.hovers.at(-1)?.hit)).toMatchObject({
+      id: 'n1',
+      geometryRevision: 17,
+      address: { ...address, row: 1 },
+    });
+    await page.mouse.click(destination.x, destination.y);
+    expect(await page.evaluate(() => window.placementLab.selections.at(-1)?.hit)).toMatchObject({
+      id: 'n0',
+      geometryRevision: 17,
+      address,
+      worldPoint: { u: 1.5, v: 19.5 },
+    });
+    await page.mouse.move(origin.x, origin.y);
+    const restored = await page.evaluate(() => {
+      const { engine, step, api } = window.runtimeLab;
+      const { scene, changes } = window.placementLab;
+      const editor = engine.placement!;
+      const patch = engine.patchAttribute('n0', 'metric', 0);
+      engine.setTheme('light');
+      engine.setWorldPack(api.Prisms);
+      step();
+      const retained = editor.get('n0');
+      const undo = editor.undo(changes[0]!.transaction);
+      step();
+      const { nodes, origin } = scene.chunks[patch!.chunk]!;
+      const rank = nodes.entityIndex[patch!.row]!;
+      return {
+        patch,
+        retained,
+        undo,
+        hover: engine.interaction.hoveredId,
+        selection: engine.interaction.selection,
+        owner: [
+          scene.nodes[rank]!.id,
+          nodes.v[patch!.row]! + origin[1]!,
+          scene.nodes[rank]!.attributes.metric,
+        ],
+        current: editor.get('n0'),
+      };
+    });
+    expect(restored).toMatchObject({
+      patch: { ...address, key: 'metric', geometryRevision: 17, attributeRevision: 1 },
+      retained: { slot: slot(1, 19), pinned: true },
+      undo: { ok: true, kind: 'undo' },
+      hover: 'n0',
+      selection: ['n0'],
+      owner: ['n0', 1, 0],
+      current: { slot: slot(1, 1), pinned: false },
+    });
+  });
+}
+
+test('reopens the moved peak after a summary cut and cancels a stale detail transition', async ({
+  page,
+}) => {
+  await placementPage(page, { adaptive: true });
+  const result = await page.evaluate(
+    (slot) => {
+      const { engine, step } = window.runtimeLab;
+      const editor = engine.placement!;
+      engine.setEdgeHighlight('out');
+      engine.interaction.select('n0');
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 0.5 }, 0);
+      const overview = step();
+      const hidden = editor.begin('n0');
+      const move = editor.move('n0', slot);
+      if (!move.ok) {
+        throw new Error(move.reason);
+      }
+      const moved = step();
+      const peak = engine.interaction.getTarget('n0');
+      engine.setReducedMotion(false);
+      engine.flyTo({ centerU: 1.5, centerV: 19.5, zoom: 12 }, 0);
+      step();
+      const blending = step(85);
+      const undo = editor.undo(move.transaction);
+      const shown = step();
+      return {
+        overview,
+        hidden,
+        moved,
+        peak,
+        blending,
+        undo,
+        shown,
+        selection: engine.interaction.selection,
+      };
+    },
+    slot(1, 19),
+  );
+  expect(result.hidden).toBe('unavailable');
+  for (const frame of [result.overview, result.moved]) {
+    expect(frame).toMatchObject({
+      detail: 'summary',
+      edgeHighlight: { edgeId: 'out', status: 'hidden' },
+    });
+  }
+  expect(result.peak).toMatchObject({ id: 'n0', bounds: { minV: 19 } });
+  expect(result.blending.detailTransition).not.toBeNull();
+  expect(result.undo).toMatchObject({ ok: true });
+  expect(result.shown).toMatchObject({ detailTransition: null });
+  expect(result.selection).toEqual(['n0']);
+  await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.setReducedMotion(true);
+    engine.setViewMode('isometric');
+    engine.flyTo({ centerU: 11.5, centerV: 10.5, zoom: 28 }, 0);
+  });
+  expect(await step(page)).toMatchObject({
+    edgeHighlight: { edgeId: 'out', status: 'shown' },
+    viewMode: 'isometric',
+  });
+  const roof = await point(page, 1.5, 1.5, 1.64175);
+  await page.mouse.move(roof.x, roof.y);
+  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n0');
+});

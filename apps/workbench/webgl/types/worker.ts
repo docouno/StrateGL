@@ -4,6 +4,10 @@ import { type CompleteDelivery, type OverviewDelivery, type WorkerRun } from 'st
 import type { CompiledWorldPack, createWorkerTransport } from 'strategl/worker';
 export type RejectedCompiled = CompiledWorldPack;
 
+declare const run: WorkerRun;
+// @ts-expect-error Editing is local to the installed resident snapshot.
+void run.placement;
+
 // Compile this file alone. Other imports can make otherwise hidden types nameable.
 export function overviewParts(value: OverviewDelivery) {
   return [value.root, value.peak, value.root.peak, value.root.cells, value.overviewIndex] as const;

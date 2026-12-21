@@ -39,6 +39,12 @@ import {
   type MapLabel,
   type PickFace,
   type PickResult,
+  type PlacementChange,
+  type PlacementEditor,
+  type PlacementOptions,
+  type PlacementPreview,
+  type PlacementReason,
+  type PlacementResult,
   type PyramidEdgeEnd,
   type PyramidEdgeRequest,
   type PyramidEdgeResult,
@@ -91,6 +97,13 @@ import {
   packScene,
   type EdgeRouteResult as LayoutEdgeRouteResult,
   type EdgeRouter as LayoutEdgeRouter,
+  type LayoutPatch,
+  type LayoutTransaction,
+  type NodePin,
+  type NodePlace,
+  type NodeSlot,
+  type PlacementState,
+  type PlacementStep,
   type SceneSnapshot,
   type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
@@ -182,6 +195,38 @@ getTransferList(snapshot);
 getTransferList(index);
 
 declare const runtime: Engine;
+const destination: NodeSlot = { explicitContainerId: 'root', localU: 1, localV: 19 };
+const placement: PlacementOptions = {
+  baseKey: 'fixed-grid',
+  canMove: (id) => id !== 'locked',
+  onPreview: (value: PlacementPreview | null) => void value?.target,
+  onChange: (value: PlacementChange) => void value.transaction.inverse,
+};
+runtime.setScene(snapshot, { placement });
+const editor: PlacementEditor | null = runtime.placement;
+if (editor) {
+  const place: NodePlace | null = editor.get('node');
+  const reason: PlacementReason | null = editor.begin('node');
+  const cancelled: boolean = editor.cancel();
+  const result: PlacementResult = editor.move('node', destination);
+  if (result.ok) {
+    const tx: LayoutTransaction = result.transaction;
+    const inverse: PlacementStep = tx.inverse;
+    const initial: PlacementState = editor.save();
+    const patch: LayoutPatch = initial.patch;
+    const pins: readonly NodePin[] = patch.nodePins;
+    // @ts-expect-error Saved changes and transaction slots are immutable.
+    inverse.to.slot.localV = 0;
+    // @ts-expect-error The saved list is readonly.
+    initial.patch.nodePins[0] = pins[0]!;
+    runtime.setScene(snapshot, { placement: { ...placement, initial } });
+    runtime.placement?.undo(tx);
+  } else {
+    const rejection: PlacementReason = result.reason;
+    void rejection;
+  }
+  void [place, reason, cancelled];
+}
 const frameId: number = runtime.getStats().frameId;
 const edgeHighlight: EdgeHighlight | null = runtime.getStats().edgeHighlight;
 const frameDetail: FrameDetail = runtime.getStats().detail;
