@@ -286,6 +286,7 @@ it('validates required glyphs, real shape padding, ports and direction', () => {
   expect(first({ text: 'Ready?' }).steps[0]!.footprint).toEqual([3, 1]);
   expect(() => first({ shape: 'diamond', text: 'Ready?' })).toThrow(/fit/);
   expect(() => first({ shape: 'diamond', ports: [port('vMax', 1, 1)] })).toThrow(/vertex/);
+  expect(() => first({ shape: 'diamond', ports: [port('uMax', 3, 0.625)] })).toThrow(/vertex/);
   expect(() => first({ u: 0, ports: [port('uMin', 0, 1)] })).toThrow(/side/);
   expect(() => first({ v: 0.125 })).toThrow(/endpoint/);
   expect(() =>
@@ -441,6 +442,13 @@ it('reserves both arrow wings without using them to set the overview threshold',
 });
 
 it('preserves step clearance when a distant step moves the sheet origin', () => {
+  expect(() =>
+    draw({
+      steps: [step('a', 0, 0), step('far', 100, 0), step('b', 0.5, 0)],
+      segments: [],
+      connections: [],
+    }),
+  ).toThrow(/clearance/);
   for (const x of [16, 1024]) {
     for (const extra of [[], [step('c', 0, 0)]]) {
       const pair = (width: number) =>
@@ -453,6 +461,34 @@ it('preserves step clearance when a distant step moves the sheet origin', () => 
       expect(() => pair(1.8333333333333335)).toThrow(/clearance/);
     }
   }
+});
+
+it('uses the same clearance on an axis and beyond its corner', () => {
+  function pair(x: number, width: number, u: number, y: number) {
+    return draw({
+      steps: [{ ...step('a', x, -1), footprint: [width, 1], text: 'I' }, step('b', u, y)],
+      segments: [],
+      connections: [],
+    });
+  }
+  for (const y of [0, 2 ** -30, 2 ** -29]) {
+    expect(pair(-1.5, 1.5, 8 / diagramReadingZoom, y).steps).toHaveLength(2);
+  }
+  // The actual gap is 12 * 2^-60 short even though subtraction rounds up.
+  expect(() => pair(0.02, 0.55, 0.7366666666666667, 0)).toThrow(/clearance/);
+});
+
+it('compares packed corners before rounding their shared chunk origin back in', () => {
+  function pair(a: number, b: number, w: number, h: number) {
+    return draw({
+      steps: [{ ...step('a', a, a), footprint: [w, h] }, step('b', b, b)],
+      segments: [],
+      connections: [],
+    });
+  }
+  // The packed anchors in both cases are (0.5, 0.5) and (1.5, 1.5).
+  expect(pair(0.001, 1.0010000000000001, 0.85, 0.9273516842743221).steps).toHaveLength(2);
+  expect(() => pair(0.1, 1.1, 0.99668, 0.8333664038143035)).toThrow(/clearance/);
 });
 
 it('distinguishes diagonal corner gaps on either side of eight pixels', () => {
@@ -475,7 +511,7 @@ it('distinguishes diagonal corner gaps on either side of eight pixels', () => {
         });
       const dx = units(u) - units(origin) - units(width);
       const dy = units(v) - units(origin) - units(h);
-      if (36n * (dx * dx + dy * dy) < units(1) ** 2n) {
+      if (dx * dx + dy * dy < units(8 / diagramReadingZoom) ** 2n) {
         expect(plan).toThrow(/clearance/);
       } else {
         expect(plan().steps).toHaveLength(2);
@@ -650,17 +686,25 @@ it('counts every section and its highlight plus one pair of arrow wings per laye
   // 6,395 cells, 12,792 perimeter sections, 16 step strokes, 12,790 route
   // strokes and 4 arrow strokes leave room for exactly three glyphs.
   const end = 6395 * 16 - 4;
-  const wide = (text: string, directed: boolean) =>
+  const wide = (text: string, directed: boolean, exit?: string) =>
     draw({
       steps: [
         step('A', 0, 0, port('uMax', 3, 0.5)),
         { ...step('B', end, 0, port('uMin', 0, 0.5)), text },
       ],
       segments: [line('x', 3, 0.5, end, 0.5)],
-      connections: [{ ...link('x', 'A', 'B', 'x'), directed }],
+      connections: [
+        {
+          ...link('x', 'A', 'B', 'x'),
+          directed,
+          ...(exit ? { exit: { text: exit, u: 6, v: 1.75 } } : {}),
+        },
+      ],
     });
   expect(wide('BB', true).segments).toHaveLength(1);
   expect(() => wide('BBB', true)).toThrow(/row budget exceeded at segment x/);
+  expect(wide('B', true, 'I').segments).toHaveLength(1);
+  expect(() => wide('B', true, 'II')).toThrow(/row budget exceeded at segment x/);
   expect(wide('BBB', false).segments).toHaveLength(1);
 });
 

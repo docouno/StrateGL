@@ -5,7 +5,7 @@ import { fitsWorldOrigin } from '../render/limits.js';
 import { packedLineCoordinate } from '../segment.js';
 import type { DiagramLayout, DiagramStep } from './diagram-model.js';
 import type { DiagramTopology } from './diagram-paths.js';
-import { boundary, cellAt, groundAxisRange, local, positiveEnd } from './grid.js';
+import { boundary, cellAt, CHUNK_SIZE, groundAxisRange, local, positiveEnd } from './grid.js';
 import type { Footprint, Point } from './model.js';
 import { preparePath, representablePath, type PathSegment } from './path.js';
 import { isDistinctSpan } from './validation.js';
@@ -15,9 +15,11 @@ export const diagramReadingZoom = 48;
 export const diagramEm = 16;
 export const diagramRowLimit = 32_000;
 const padding = 6 / diagramReadingZoom;
-const clearanceCss = 8;
-const clearance = clearanceCss / diagramReadingZoom;
-const cornerUncertainty = 4 * Number.EPSILON * clearance;
+const clearance = 8 / diagramReadingZoom;
+// The field budget bounds the span in either direction. Cover rounding when
+// rebasing both packed anchors and computing their distance. This band only
+// selects the exact comparison, never relaxes the minimum.
+const uncertainty = 8 * Number.EPSILON * diagramRowLimit * CHUNK_SIZE;
 const fieldMargin = 0.5;
 // One sixteenth of a CSS pixel at the maximum plan zoom.
 const packingTolerance = 2 ** -16;
@@ -107,35 +109,45 @@ function distanceSquared(a: Box, b: Box): number {
   return x * x + y * y;
 }
 
-// Only ambiguous corner distances need an exact comparison. Every finite
-// binary64 coordinate is an integer multiple of 2^-1074. Scale fractional
-// values in exact powers of two before converting, without overflowing.
-function clearsCorner(a: Part, b: Part): boolean {
-  function units(value: number): bigint {
-    let shift = 1074;
-    while (!Number.isInteger(value)) {
-      value *= 2 ** 512;
-      shift -= 512;
-    }
-    return BigInt(value) << BigInt(shift);
+interface PackedGrid {
+  origin: Point;
+  base: Point;
+}
+
+// Every finite binary64 coordinate is an integer multiple of 2^-1074.
+// Scale fractions in exact powers of two before converting, without overflow.
+function units(value: number): bigint {
+  let shift = 1074;
+  while (!Number.isInteger(value)) {
+    value *= 2 ** 512;
+    shift -= 512;
   }
+  return BigInt(value) << BigInt(shift);
+}
+
+function clearsMinimum(
+  a: Part,
+  b: Part,
+  steps: readonly DiagramStep[],
+  grid?: PackedGrid,
+): boolean {
   function edge(part: Part, side: keyof Box): bigint {
-    const zoom = BigInt(diagramReadingZoom);
-    const offset = part.offset[side];
-    // Arrow dimensions are specified in whole CSS pixels.
-    const delta =
-      part.kind === 'marker' ? units(offset * diagramReadingZoom) : units(offset) * zoom;
-    return units(part.anchor[side]) * zoom + delta;
+    const offset = units(part.offset[side]);
+    if (grid && part.kind === 'step') {
+      // Keep the chunk origin separate until the opposing edges cancel.
+      const axis = side === 'top' || side === 'bottom' ? 'v' : 'u';
+      const world = steps[part.index]![axis];
+      const start = grid.origin[axis];
+      const anchor = boundary(start, cellAt(world, start));
+      return units(anchor) - units(grid.base[axis]) + units(local(world, anchor)) + offset;
+    }
+    return units(part.anchor[side]) + offset;
   }
-  const x =
-    a.anchor.left > b.anchor.left
-      ? edge(a, 'left') - edge(b, 'right')
-      : edge(b, 'left') - edge(a, 'right');
-  const y =
-    a.anchor.top > b.anchor.top
-      ? edge(a, 'top') - edge(b, 'bottom')
-      : edge(b, 'top') - edge(a, 'bottom');
-  return x * x + y * y >= units(clearanceCss) ** 2n;
+  function squaredGap(lo: keyof Box, hi: keyof Box): bigint {
+    const gap = a.anchor[lo] > b.anchor[lo] ? edge(a, lo) - edge(b, hi) : edge(b, lo) - edge(a, hi);
+    return gap > 0n ? gap * gap : 0n;
+  }
+  return squaredGap('left', 'right') + squaredGap('top', 'bottom') >= units(clearance) ** 2n;
 }
 
 function spacing(first: Part, second: Part): number {
@@ -151,15 +163,7 @@ function spacing(first: Part, second: Part): number {
     separation(a.top, b.bottom, da.top, db.bottom),
     separation(b.top, a.bottom, db.top, da.bottom),
   );
-  if (x === 0 || y === 0) {
-    return x + y;
-  }
-  const d = Math.sqrt(x * x + y * y);
-  // Rounding in both gaps, the squares, sum and root can straddle the threshold.
-  if (Math.abs(d - clearance) <= cornerUncertainty) {
-    return clearsCorner(first, second) ? Math.max(d, clearance) : 0;
-  }
-  return d;
+  return x === 0 || y === 0 ? x + y : Math.sqrt(x * x + y * y);
 }
 
 function include(a: Box, b: Box): void {
@@ -278,6 +282,7 @@ function checkSpacing(
   blocks: Box[],
   markers: Map<number, Marker>,
   wide: boolean,
+  grid?: PackedGrid,
 ): number {
   const { links } = topology;
   const { steps, segments } = layout;
@@ -335,11 +340,14 @@ function checkSpacing(
       const b = parts[j]!;
       if (
         separation(b.anchor[lo], a.anchor[hi], -reach, a.offset[hi]) >
-        Math.max(lines.length ? gap : clearance, clearance + cornerUncertainty)
+        Math.max(lines.length ? gap : clearance, clearance + uncertainty)
       ) {
         break;
       }
-      const d = spacing(a, b);
+      let d = spacing(a, b);
+      if (Math.abs(d - clearance) <= uncertainty) {
+        d = clearsMinimum(a, b, steps, grid) ? Math.max(d, clearance) : 0;
+      }
       if (d >= gap || attached(a, b)) {
         continue;
       }
@@ -501,13 +509,21 @@ export function checkDiagramGeometry(
     );
     const x = ou - base.u + localU,
       y = ov - base.v + localV;
-    if (x !== blocks[i]!.left || y !== blocks[i]!.top) {
+    if (
+      u - ou !== localU ||
+      v - ov !== localV ||
+      fast2SumErr(u, -ou, localU) !== 0 ||
+      fast2SumErr(v, -ov, localV) !== 0
+    ) {
       blocks[i] = box(x, y, x + w, y + h);
       shifted = true;
     }
   }
   if (shifted) {
-    gap = Math.min(gap, checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV));
+    gap = Math.min(
+      gap,
+      checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV, { origin, base }),
+    );
     checkExits(exits, lines, blocks, markers);
   }
   return { origin, spanU, spanV, gap };
