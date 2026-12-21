@@ -31,9 +31,13 @@ function grid(count: number) {
       nodes: Array.from({ length: count }, (_, rank) => ({
         id: 'n' + rank,
         containerId: 'root',
-        ...(rank === 0
-          ? { ports: [{ id: 'port', side: 'uMin' as const, u: 0, v: 0.5, z: 0.5 }] }
-          : {}),
+        ports: Array.from({ length: rank < 2 ? rank + 1 : 0 }, (_, i) => ({
+          id: 'port' + i,
+          side: 'uMin' as const,
+          u: 0,
+          v: 0.5,
+          z: 0.5,
+        })),
       })),
       landmarks: [],
       edges: [],
@@ -455,7 +459,7 @@ function draw(snapshot: SceneSnapshot, targets: readonly HighlightTarget[], lod:
     }
     return result.sort();
   }
-  return { highlights, strokes, chunks, writes };
+  return { highlights, strokes, chunks, writes, overlays };
 }
 
 test.each([
@@ -488,6 +492,13 @@ test.each([
     const current = draw(snapshot, controller.getHighlights(), lod);
     const baseline = current.strokes();
     expect(baseline.length).toBeGreaterThan(0);
+    // n1 has two ports. Its markers must survive both a shared chunk and a
+    // shift in the packed row when n0 (one port) leaves that chunk.
+    const neighbor = [...current.overlays].filter(([, overlay]) => {
+      const line = overlay.polylines[0]!;
+      return line.color === 'contact' && line.segments.length > 2 * SEGMENT_STRIDE;
+    });
+    expect(neighbor).toHaveLength(2);
 
     function accept(step: ReturnType<typeof placement.move>) {
       if (typeof step === 'string') {
@@ -532,11 +543,13 @@ test.each([
       const moved = current.strokes();
       expect(moved).not.toEqual(baseline);
       expect(moved).toEqual(oracle.strokes());
+      expect(neighbor.every(([id, page]) => current.overlays.get(id) === page)).toBe(true);
       expect(new Set(current.writes).size).toBe(current.writes.length);
       oracle.highlights.dispose();
       current.writes.length = 0;
       accept(placement.undo(transaction));
       expect(current.strokes()).toEqual(baseline);
+      expect(neighbor.every(([id, page]) => current.overlays.get(id) === page)).toBe(true);
       expect(new Set(current.writes).size).toBe(current.writes.length);
     }
     current.highlights.dispose();

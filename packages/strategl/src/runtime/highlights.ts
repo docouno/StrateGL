@@ -177,14 +177,13 @@ function dominantRole(target: HighlightTarget): HighlightRole {
       : 'hovered';
 }
 
-function changedRow(a: HighlightTarget, b: HighlightTarget): boolean {
+function moved(a: HighlightTarget, b: HighlightTarget): boolean {
   return (
     a.storage === 'snapshot' &&
     b.storage === 'snapshot' &&
     a.kind !== 'container' &&
     b.kind !== 'container' &&
     (a.address?.chunk !== b.address?.chunk ||
-      a.address?.row !== b.address?.row ||
       a.bounds.minU !== b.bounds.minU ||
       a.bounds.minV !== b.bounds.minV)
   );
@@ -309,7 +308,10 @@ export function createHighlights(
     const siblings = retained ? undefined : pageGroup(chunk, group);
     // A single LOD target can leave a chunk or become its only promoted object.
     // Keep its contour addressable without repacking adjacent selections on pan.
-    const key = kind + (lod ? row : Math.floor(row / PAGE_SIZE));
+    // Port counts are unbounded. Editing another object must never copy
+    // an entire neighbor's diagnostic crosses into the replacement page.
+    const separate = lod || (editable && layer === 'debugContact');
+    const key = kind + (separate ? row : Math.floor(row / PAGE_SIZE));
     let page = siblings?.get(key);
     if (!page) {
       page = {
@@ -481,7 +483,9 @@ export function createHighlights(
       chunk: address?.chunk ?? -1,
       anchor: owner?.origin ?? [bounds.minU, bounds.minV],
       kind,
-      row,
+      // Repacking can shift the column row of a stationary neighbor. Use
+      // its stable index for the page slot and its current row for reads.
+      row: editable ? entityIndex : row,
       u: columns?.u[row] ?? 0,
       v: columns?.v[row] ?? 0,
       z: columns?.baseZ[row] ?? 0,
@@ -771,9 +775,7 @@ export function createHighlights(
 
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
-    if (entry && editable && changedRow(entry.target, target)) {
-      // Repacking can shift a neighbor into this row. Vacate all old slots
-      // in apply's first pass, before writing any of the new contours.
+    if (entry && editable && moved(entry.target, target)) {
       remove(entry.decorations);
       entry.debugRows = undefined;
       forgetEstimate(target.id);
@@ -909,7 +911,6 @@ export function createHighlights(
             byChunk.set(to, (ids = new Set()));
           }
           ids.add(id);
-          // Pack a moved object with its shifted neighbors in one upload.
           // A destination without pages waits until it enters the frustum.
           active = chunkPages.has(to);
           if (entry && !active) {
