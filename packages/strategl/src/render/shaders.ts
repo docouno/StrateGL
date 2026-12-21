@@ -465,13 +465,14 @@ vec2 productError(vec2 a, float b, vec2 product) {
   return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
 }
 
-vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float t) {
+vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float t, out float span) {
   vec2 projected = last - first;
   t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
   t = clamp(t, 0.0, 1.0);
   vec2 delta = b.high - a.high;
   vec2 lowDelta = sumError(b.high, -a.high, delta)
     + (b.low - a.low);
+  span = length(delta + lowDelta);
   vec2 shift = t * delta;
   vec2 local = a.high + shift;
   vec2 low = sumError(a.high, shift, local) + a.low
@@ -499,8 +500,11 @@ void main() {
   v_reference = vec3(sectionStart, 0.0);
   bool axial = (flags & 4) != 0;
   float anchorT = 0.0;
-  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(sectionStart) > length(u_css)) {
-    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorT);
+  float span = 0.0;
+  // Both sides of a cut must use the same reference for plan dashes.
+  vec2 reference = !u_iso && u_dashPeriod > 0.0 ? v_runStart : sectionStart;
+  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(reference) > length(u_css)) {
+    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorT, span);
   }
   if (u_dashPeriod > 0.0) {
     v_reference.z = prefixPhase(a_path.x) + sign(a_path.y) * prefixPhase(abs(a_path.y));
@@ -508,7 +512,6 @@ void main() {
       // A distant anchor can be millions of dash periods from the start.
       // Reduce its distance in world units, retaining the subpixel part
       // of the same product used to position the anchor during a pan.
-      float span = length(last.high - first.high);
       float steps = span * anchorT;
       float low = productError(vec2(span), anchorT, vec2(steps)).x;
       v_reference.z += prefixPhase(steps) + low * u_zoom;
