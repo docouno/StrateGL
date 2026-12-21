@@ -365,7 +365,7 @@ it('omits the promoted support in isometric view and reuses the index after a pe
   expect(hit(19.5, 3.5)).toMatchObject({ id: 'high' });
 });
 
-it('breaks exact ties by the submission order of each view, including promoted rows', () => {
+it('breaks object ties by submission order and ground ties by fragment order', () => {
   const snapshot = packScene({
     origin: { u: 0, v: 0 },
     containers: [
@@ -414,11 +414,11 @@ it('breaks exact ties by the submission order of each view, including promoted r
       expect(pickScene(scene, camera, 300, 200, 'full', undefined, view)).toMatchObject({
         id: mode === 'plan' ? 'right' : 'left',
       });
-      // The last ground in spatial order wins despite reversed fragment indices.
+      // The later fragment wins, even when its region is submitted first.
       const { x, y } = camera.project(8, 3.5, 0, { x: 0, y: 0 });
       expect(pickScene(scene, camera, x, y, 'full', undefined, view)).toMatchObject({
         kind: 'container',
-        id: 'R',
+        id: 'L',
       });
     }
   }

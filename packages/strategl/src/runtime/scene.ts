@@ -45,7 +45,9 @@ import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
+import { prepareBoundaries } from './boundaries.js';
 import {
+  appendFragmentPerimeter,
   createDecorationBuilder,
   createGroundBuilder,
   groundBounds,
@@ -802,7 +804,6 @@ export function preparePages(
     world,
     budget !== undefined,
   );
-  const prepareGround = createGroundBuilder(world);
   const entity = (rank: number) => {
     const nodes = snapshot.nodes.length;
     return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
@@ -826,7 +827,15 @@ export function preparePages(
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareDecorations = createDecorationBuilder(world);
-  const lodPages = model && createLodPages(budget!, register);
+  const boundaries = prepareBoundaries(
+    snapshot,
+    model,
+    namespace,
+    world.fieldStyle({ mode: 'isometric', cellPitchCss: Number.MAX_VALUE }).outline.widthCss,
+    register,
+  );
+  const prepareGround = createGroundBuilder(world, boundaries);
+  const lodPages = model && createLodPages(budget!, register, undefined, boundaries?.walls);
   const draw: DrawChunk[] = [];
   for (let chunkIndex = 0; chunkIndex < snapshot.chunks.length; chunkIndex++) {
     const chunk = snapshot.chunks[chunkIndex]!;
@@ -837,12 +846,19 @@ export function preparePages(
       const page = prepareGround({ snapshot, chunk, rows: groundRows });
       if (lodPages) {
         const fragment = model.regions[region]!.fragment;
+        // A selected primary always has its entire perimeter, even on an open field.
+        let contour: number[] | undefined;
+        if (boundaries?.outlines.has(model.regions[region]!.fragmentIndex)) {
+          contour = [];
+          appendFragmentPerimeter(contour, snapshot.origin, chunk, fragment);
+        }
         lodPages.addGround(
           region,
           id,
           chunk.origin,
           groundBounds(snapshot.origin, chunk, fragment),
           page,
+          contour,
         );
       } else {
         register(id, page);

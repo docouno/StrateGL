@@ -1,0 +1,279 @@
+import { expect, it } from 'vitest';
+import { compileWorldPack, createViewportCamera, Prisms } from '../src/index.js';
+import {
+  layoutGraph,
+  packScene,
+  type LayoutGraph,
+  type PlacementMode,
+  type SceneSnapshot,
+} from '../src/layout.js';
+import { OPEN, SUMMARY } from '../src/layout/detail.js';
+import type { RenderChunk } from '../src/render/backend.js';
+import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { prepareScene } from '../src/runtime/scene.js';
+import { createSelector } from '../src/runtime/selector.js';
+import { createWallSelection } from '../src/runtime/wall-selection.js';
+import { drawProbe } from './lod-draws.js';
+
+const root = { id: 'r', parentId: null };
+
+function grid(placement: PlacementMode, origin = 0) {
+  const children = Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
+  const graph: LayoutGraph = {
+    containers: [root, ...children],
+    nodes: children.map(({ id }) => ({ id: 'n' + id, containerId: id, footprint: [14, 14] })),
+    landmarks: [],
+    edges: [],
+  };
+  return packScene(
+    layoutGraph(graph, {
+      placementMode: () => placement,
+      origin: { u: origin, v: -origin },
+      reserveRatio: 0,
+      minFreeSlots: 0,
+    }),
+  );
+}
+
+function direct(snapshot: SceneSnapshot) {
+  const chunks: RenderChunk[] = [];
+  prepareScene(snapshot, compileWorldPack(Prisms), 'draw').install({
+    installSceneChunk(_id, chunk) {
+      chunks.push(chunk.source);
+    },
+  });
+  return chunks;
+}
+
+// Inspect submitted segments, including the clip parameters. An opaque
+// overdraw would hide duplicates in the framebuffer.
+function intervals(
+  chunks: readonly RenderChunk[],
+  axis: 'u' | 'v',
+  at: number,
+  from: number,
+  to: number,
+  origin = 0,
+  color = 'outline',
+) {
+  const result: number[][] = [];
+  for (const { originU, originV, polylines } of chunks) {
+    const offsets = [originU - origin, originV + origin];
+    const normal = axis === 'u' ? 0 : 1;
+    const along = 1 - normal;
+    for (const batch of polylines ?? []) {
+      if (batch.color !== color) {
+        continue;
+      }
+      const s = batch.segments;
+      for (let i = 0; i < s.length; i += SEGMENT_STRIDE) {
+        if (s[i + normal]! + offsets[normal]! !== at || s[i + normal] !== s[i + 3 + normal]) {
+          continue;
+        }
+        const a = offsets[along]! + s[i + along]!;
+        const d = s[i + 3 + along]! - s[i + along]!;
+        const x = a + d * s[i + 13]!;
+        const y = a + d * s[i + 14]!;
+        const lo = Math.max(from, Math.min(x, y));
+        const hi = Math.min(to, Math.max(x, y));
+        if (hi > lo) {
+          result.push([lo, hi]);
+        }
+      }
+    }
+  }
+  return result.sort((a, b) => a[0]! - b[0]!);
+}
+
+const open = [
+  [2, 9.5],
+  [10.5, 16],
+  [16, 18],
+];
+const closed = [
+  [2, 16],
+  [16, 18],
+];
+const seam = (chunks: readonly RenderChunk[], origin = 0) =>
+  intervals(chunks, 'u', 34, 2, 18, origin);
+
+it.each([0, 2 ** 40, -(2 ** 40)])(
+  'cuts a single wall in both directions at origin %i',
+  (origin) => {
+    const pages = direct(grid('docked', origin));
+    expect(seam(pages, origin)).toEqual(open);
+    expect(intervals(pages, 'v', 34, 2, 18, origin)).toEqual(open);
+    expect(intervals(pages, 'u', 34, 2, 18, origin, 'hairline')).toEqual([]);
+    expect(seam(direct(grid('continuous', origin)), origin)).toEqual([]);
+  },
+);
+
+it('preserves the unshared part of a stepped wall and suppresses coincident wrappers', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      root,
+      { id: 'a', parentId: 'r' },
+      { id: 'b', parentId: 'r' },
+      { id: 'c', parentId: 'b' },
+      { id: 'd', parentId: 'c' },
+    ],
+    nodes: [{ id: 'long', containerId: 'a', footprint: [6, 1] }],
+    landmarks: [],
+    edges: [],
+  };
+  for (const mode of ['docked', 'continuous'] as const) {
+    const layout = layoutGraph(graph, {
+      placementMode: () => mode,
+      minFreeSlots: 0,
+      reserveRatio: 0,
+    });
+    const { axis, at, start, end } = layout.branches[0]!.contacts[0]!;
+    expect([axis, at, start, end]).toEqual(['v', 5, 2, 5]);
+    const pages = direct(packScene(layout));
+    expect(intervals(pages, 'v', 5, 2, 10)).toEqual(
+      mode === 'docked'
+        ? [
+            [2, 3],
+            [4, 5],
+            [5, 10],
+          ]
+        : [],
+    );
+    expect(intervals(pages, 'v', 8, 2, 5)).toEqual(mode === 'docked' ? [[2, 5]] : []);
+  }
+});
+
+const pose = {
+  mode: 'plan',
+  centerU: 34,
+  centerV: 10,
+  zoom: 32,
+  widthCss: 640,
+  heightCss: 480,
+} as const;
+
+it.each([29, 34])('charges the wall exactly once from either side at u=%i', (centerU) => {
+  const probe = drawProbe(grid('docked'));
+  const camera = createViewportCamera({ ...pose, centerU });
+  const sample = (budget: number) => {
+    const frame = probe.replay(camera, 1, budget)();
+    const chunks = frame.ids.map((id) => probe.pages.get(id)!);
+    return {
+      wall: seam(chunks),
+      count: frame.count,
+      cost: frame.choice.cost,
+      targets: ['c1', 'c2'].map((id) => frame.view.targets.visible(id)),
+    };
+  };
+  expect(sample(8)).toEqual({ wall: [], count: 8, cost: 8, targets: [false, false] });
+  expect(sample(23)).toEqual({
+    wall: closed,
+    count: centerU === 29 ? 22 : 18,
+    cost: centerU === 29 ? 22 : 18,
+    targets: [centerU === 29, centerU !== 29],
+  });
+  // 23 visible instances and one instance of admission headroom.
+  expect(sample(24)).toEqual({ wall: open, count: 23, cost: 23, targets: [true, true] });
+  camera.flyTo({ centerU: 34, centerV: 9, zoom: 27 }, 0);
+  expect(sample(29).wall).toEqual(closed);
+  const expanded = probe.replay(camera, 2, 30)();
+  expect(expanded.choice).toMatchObject({ cost: 23, bandCost: 30 });
+  expect(seam(expanded.ids.map((id) => probe.pages.get(id)!))).toEqual(open);
+});
+
+it('retries a rejected neighbor when a growing frame makes shared walls cheaper', () => {
+  const { binding, index, pages } = drawProbe(grid('docked'));
+  const camera = createViewportCamera({
+    ...pose,
+    centerU: 29,
+    centerV: 17.65,
+    zoom: 20,
+    widthCss: 380,
+    heightCss: 640,
+  });
+  const model = binding.overview!.model;
+  const selector = createSelector(index, model);
+  const walls = createWallSelection(
+    binding.lod!.walls!,
+    model.regions,
+    camera,
+    (id) => pages.get(id)!.polylines![0]!.segments.length / SEGMENT_STRIDE,
+  );
+  const [left, right] = model.regions[model.root]!.children;
+  walls.begin(1, 0, 0);
+  // Isolate sharing. Opening left first would cost 5 + 7, above the
+  // reserved limit of 11. Opening right grows the frame from 5 to 6,
+  // but now left only costs 5, so it must return to the queue.
+  const choice = selector.select(
+    camera,
+    12,
+    { id: null, revision: 0 },
+    {
+      walls,
+      cost: (i, detail) => (i === right && detail === SUMMARY ? 5 : 0),
+    },
+  );
+  expect(choice.openOrder[right!]!).toBeLessThan(choice.openOrder[left!]!);
+  expect(choice.level[left!]).toBe(OPEN);
+  expect(choice.level[right!]).toBe(OPEN);
+  expect(choice.deferredExpansions).toBe(0);
+  expect(choice.cost).toBe(11);
+  expect(walls.visit(choice)).toBe(choice.cost);
+});
+
+it.each(['continuous', 'docked'] as const)(
+  'prices a full selection perimeter in %s',
+  (placement) => {
+    const probe = drawProbe(grid(placement));
+    const camera = createViewportCamera(pose);
+    const normal = probe.replay(camera, 1)();
+    const selected = probe.replay(camera, 1, 80, {
+      interaction: {
+        intent: { id: null, revision: 0 },
+        focusOrigin: null,
+        focusAncestors: [],
+        reveal: null,
+        selectionRevision: 1,
+        selected: new Set(['c1']),
+      },
+    })();
+    // Each of the four sides of c1 is split over two chunks.
+    expect(selected.count).toBe(normal.count! + 8);
+    expect(selected.choice.cost).toBe(normal.choice.cost + 8);
+    expect(seam(selected.ids.map((id) => probe.pages.get(id)!))).toEqual(
+      placement === 'continuous' ? [] : open,
+    );
+  },
+);
+
+it('prices each transition cut including when it reverses before settling', () => {
+  const probe = drawProbe(grid('docked'));
+  const camera = createViewportCamera({ ...pose, zoom: 0.1 });
+  const draw = probe.replay(camera, 1, 160);
+  const wall = (ids: readonly string[]) => seam(ids.map((id) => probe.pages.get(id)!));
+  expect(wall(draw(0).ids)).toEqual([]);
+  camera.flyTo(pose, 0);
+  draw(20);
+  for (const [time, side] of [
+    [90, 'a'],
+    [145, 'b'],
+  ] as const) {
+    const frame = draw(time);
+    expect(frame.blend!.active).toBe(side);
+    expect(wall(frame.ids)).toEqual([]);
+    expect(wall(frame.blend!.chunksB)).toEqual(open);
+    expect(frame.count).toBe(8 + 31);
+  }
+  expect(wall(draw(240).ids)).toEqual(open);
+  camera.flyTo({ ...pose, zoom: 0.1 }, 0);
+  draw(250);
+  const closing = draw(320);
+  expect(wall(closing.ids)).toEqual(open);
+  expect(wall(closing.blend!.chunksB)).toEqual([]);
+  camera.flyTo(pose, 0);
+  draw(340);
+  const settled = draw(500);
+  expect(settled.blend).toBeUndefined();
+  expect(settled.count).toBe(31);
+  expect(wall(settled.ids)).toEqual(open);
+});
