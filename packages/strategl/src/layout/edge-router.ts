@@ -3,6 +3,7 @@ import { check } from '../guards.js';
 import { axisRange, boundary, cellAt, type AxisRange } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, Port } from './model.js';
 import { pathParameter } from './path.js';
+import { approach, leaveFreeSide, midpoint } from './route-contacts.js';
 import {
   prepareRouteIndex,
   type Endpoint,
@@ -29,6 +30,7 @@ interface TracedEdge {
 interface Branch {
   region: Region;
   onBoundary: boolean;
+  readonly destination?: Region;
   readonly points: Point[];
   readonly side: Port['side'];
   readonly unit: boolean;
@@ -65,6 +67,18 @@ function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branc
   }
   const start = { u: x + u, v: y + v };
   const points = [start];
+  if (container && region.contacts) {
+    const portExit = region.contacts.ports.get(port);
+    if (!portExit) {
+      return;
+    }
+    const branch = { region, points, side, onBoundary: true, unit: false, left: x };
+    if ('neighbor' in portExit) {
+      // Only a direct edge to the interior of this neighbor may use the port.
+      return { ...branch, destination: portExit.neighbor };
+    }
+    return leaveFreeSide(region, side, portExit.turn, points) ? branch : undefined;
+  }
   const top = y - 0.5;
   if (Number.isInteger(top)) {
     return;
@@ -102,7 +116,12 @@ function ascend(branch: Branch): boolean {
   if (branch.onBoundary) {
     // All coincident wrappers are crossed at the named container port.
     branch.onBoundary = false;
-    return true;
+    return !branch.destination;
+  }
+  if (region.contacts) {
+    const { top } = region.contacts;
+    const u = region.u + top;
+    return u - region.u === top && approach(region, points, 'vMin', { u, v: region.v });
   }
   const u = region.u + 0.5;
   const v = region.v - 0.5;
@@ -146,27 +165,8 @@ function outward(side: Port['side'], a: Point, b: Point): boolean {
   }
 }
 
-function join(a: Branch, b: Branch): Point[] | undefined {
-  const grid = a.region === b.region && a.unit && b.unit;
-  while (a.region !== b.region) {
-    if (!ascend(a.region.depth >= b.region.depth ? a : b)) {
-      return;
-    }
-  }
-  // An endpoint encloses the other. Leaving it would leave the LCA.
-  if (a.onBoundary || b.onBoundary) {
-    return;
-  }
+function finish(a: Branch, b: Branch): Point[] | undefined {
   const points = a.points;
-  const from = points[points.length - 1]!.v;
-  const to = b.points[b.points.length - 1]!.v;
-  if (from !== to) {
-    const u = grid ? Math.min(a.left, b.left) - 0.5 : a.region.u + 0.5;
-    if (Number.isInteger(u)) {
-      return;
-    }
-    points.push({ u, v: from }, { u, v: to });
-  }
   for (let i = b.points.length - 1; i >= 0; i--) {
     points.push(b.points[i]!);
   }
@@ -179,6 +179,86 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   ) {
     return points;
   }
+}
+
+/** A folded path must still pass through the chosen point on the normal.
+ * A named container may start or end there, never occupy the other side. */
+function crosses(
+  points: readonly Point[],
+  crossing: Point,
+  side: Port['side'],
+  fromBoundary: boolean,
+  toBoundary: boolean,
+): boolean {
+  const axis = side === 'uMin' || side === 'uMax' ? 'u' : 'v';
+  const along = axis === 'u' ? 'v' : 'u';
+  const sign = side === 'uMax' || side === 'vMax' ? 1 : -1;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    if (
+      a[along] === crossing[along] &&
+      b[along] === crossing[along] &&
+      (fromBoundary ? i === 1 : sign * (crossing[axis] - a[axis]) > 0) &&
+      (toBoundary ? i === points.length - 1 : sign * (b[axis] - crossing[axis]) > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function join(a: Branch, b: Branch): Point[] | undefined {
+  const grid = a.region === b.region && a.unit && b.unit;
+  while (a.region !== b.region) {
+    // Test the pair before taking either exit to the parent. A port on a
+    // free side still uses its own outward lane, even for adjacent regions.
+    const equal = a.region.depth === b.region.depth;
+    const face = equal && a.region.contacts?.neighbors.get(b.region);
+    if (face && ((!a.onBoundary && !b.onBoundary) || a.destination || b.destination)) {
+      if (
+        (a.onBoundary && b.onBoundary) ||
+        (a.onBoundary && a.destination !== b.region) ||
+        (b.onBoundary && b.destination !== a.region)
+      ) {
+        return;
+      }
+      const crossing = a.onBoundary
+        ? a.points[0]
+        : b.onBoundary
+          ? b.points[0]
+          : midpoint(a.region, face);
+      if (
+        !crossing ||
+        (!a.onBoundary && !approach(a.region, a.points, face.side, crossing)) ||
+        (!b.onBoundary &&
+          !approach(b.region, b.points, b.region.contacts!.neighbors.get(a.region)!.side, crossing))
+      ) {
+        return;
+      }
+      const points = finish(a, b);
+      return points && crosses(points, crossing, face.side, a.onBoundary, b.onBoundary)
+        ? points
+        : undefined;
+    }
+    if (!ascend(a.region.depth >= b.region.depth ? a : b)) {
+      return;
+    }
+  }
+  // An endpoint encloses the other. Leaving it would leave the LCA.
+  if (a.onBoundary || b.onBoundary) {
+    return;
+  }
+  const from = a.points[a.points.length - 1]!.v;
+  const to = b.points[b.points.length - 1]!.v;
+  if (from !== to) {
+    const u = grid ? Math.min(a.left, b.left) - 0.5 : a.region.u + 0.5;
+    if (Number.isInteger(u)) {
+      return;
+    }
+    a.points.push({ u, v: from }, { u, v: to });
+  }
+  return finish(a, b);
 }
 
 function cuts(

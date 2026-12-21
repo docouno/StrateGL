@@ -17,6 +17,7 @@ import type {
   PortalLink,
   SpatialFragment,
 } from './model.js';
+import { prepareRouteContacts, type RegionContacts } from './route-contacts.js';
 import { drain } from './steps.js';
 import { SLOT_PITCH } from './shelves.js';
 import {
@@ -34,6 +35,7 @@ import {
 /** Physical ancestry only. Coincident wrappers retain their identity and have no run. */
 export interface Region extends Point {
   readonly box: Box;
+  contacts?: RegionContacts;
   readonly depth: number;
   readonly parent: Region | undefined;
 }
@@ -332,6 +334,10 @@ export function buildRouteEnds(
 ): Map<string, Endpoint> | void {
   const { u, v } = origin;
   const ends = collectEnds ? new Map<string, Endpoint>() : undefined;
+  const regions =
+    ends && branches.some((branch) => branch.mode !== 'separated')
+      ? new Map<string, Region>()
+      : undefined;
   const blocks = new Map<string, LayoutLeaf>();
   const children = new Map<string, string[]>();
   const items = new Map<string, Box[]>();
@@ -387,7 +393,12 @@ export function buildRouteEnds(
         container: true,
         ports: primary.portMap,
       });
-      if (leaf) leafRegions!.set(id, childIds ? region(leaf, current) : current);
+      regions?.set(primary.fragmentId, current);
+      if (leaf) {
+        const owner = childIds ? region(leaf, current) : current;
+        if (childIds) regions?.set(leaf.id, owner);
+        leafRegions!.set(id, owner);
+      }
     }
     if (!childIds) {
       check(
@@ -439,6 +450,8 @@ export function buildRouteEnds(
   check(visited === parents.size, 'Cycle in routing containers');
   check(branchIndex === branches.length, 'Unexpected branch');
   if (links) check(links.size === 0, 'Unexpected portal link');
+
+  if (regions) prepareRouteContacts(branches, regions, ends!);
 
   visitObjects((id, containerId, objU, objV, spanU, spanV, baseZ, ports) => {
     let box: Box;

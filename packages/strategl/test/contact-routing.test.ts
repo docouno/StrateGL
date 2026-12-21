@@ -1,0 +1,274 @@
+import { expect, it } from 'vitest';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import {
+  createEdgeRouter,
+  layoutGraph,
+  packScene,
+  type Edge,
+  type LayoutGraph,
+  type PlacementMode,
+  type Point,
+  type Port,
+} from '../src/layout.js';
+import { routeEdgePath } from '../src/layout/edge-router.js';
+import { prepareRouteIndex, type Region } from '../src/layout/route-index.js';
+import { prepareScene } from '../src/runtime/scene.js';
+
+const root = { id: 'r', parentId: null };
+const tight = { minFreeSlots: 0, reserveRatio: 0 };
+const world = compileWorldPack(Prisms);
+
+function edge(id: string, from: string, to: string, portId?: string): Edge {
+  return {
+    id,
+    source: portId ? { entityId: from, portId } : { entityId: from },
+    target: { entityId: to },
+    directed: true,
+    weight: 2,
+    metadata: { label: id },
+  };
+}
+
+function checkPaths(
+  graph: LayoutGraph,
+  mode: PlacementMode,
+  blocked: readonly string[],
+  options: { origin?: Point; padding?: number } = {},
+) {
+  const edges = graph.edges.flatMap((e) => [
+    e,
+    { ...e, id: e.id + '-reverse', source: e.target, target: e.source },
+  ]);
+  const layout = layoutGraph(
+    { ...graph, edges },
+    { ...tight, ...options, placementMode: () => mode },
+  );
+  const router = createEdgeRouter(layout);
+  const scene = prepareScene(packScene(layout), world, 'pair', { routing: true });
+  const results = new Map<string, readonly Point[]>();
+  for (const edge of graph.edges) {
+    for (const id of [edge.id, edge.id + '-reverse']) {
+      const result = router.route(id);
+      const installed = routeEdgePath(scene.routing!, id);
+      expect(result.edge).toEqual(edges.find((e) => e.id === id));
+      if (blocked.includes(edge.id)) {
+        expect(result.status, id).toBe('blocked');
+        expect(result).not.toHaveProperty('route');
+        expect(installed).not.toHaveProperty('route');
+      } else {
+        if (result.status !== 'routed') throw new Error('Unexpected block for ' + id);
+        expect(installed.route).toEqual(result.route);
+        if (id === edge.id) {
+          results.set(id, result.route.points);
+        } else {
+          expect(result.route.points).toEqual(results.get(edge.id)!.toReversed());
+        }
+      }
+    }
+  }
+  return results;
+}
+
+it.each(['continuous', 'docked'] as const)(
+  'distinguishes entry into a %s neighbor from addressing its coincident wrapper',
+  (mode) => {
+    const ports: Port[] = [{ id: 'down', u: 1.5, v: 3, z: 1, side: 'vMax' }];
+    const graph = {
+      containers: [
+        root,
+        { id: 'first', parentId: 'r' },
+        { id: 'second', parentId: 'r' },
+        { id: 'a', parentId: 'first', ports },
+        { id: 'b', parentId: 'second', ports },
+      ],
+      nodes: [{ id: 'n', containerId: 'b' }],
+      landmarks: [],
+      edges: [
+        edge('into', 'a', 'n', 'down'),
+        edge('outer', 'a', 'second', 'down'),
+        { ...edge('inner', 'a', 'b', 'down'), target: { entityId: 'b', portId: 'down' } },
+        edge('ancestor', 'second', 'n'),
+      ],
+    };
+    expect(checkPaths(graph, mode, ['outer', 'inner', 'ancestor']).get('into')).toEqual([
+      { u: 3.5, v: 5 },
+      { u: 3.5, v: 6 },
+    ]);
+  },
+);
+
+function verticalWall(): LayoutGraph {
+  return {
+    containers: [
+      root,
+      {
+        id: 'a',
+        parentId: 'r',
+        ports: [
+          { id: 'center', side: 'uMax', u: 3, v: 2.5, z: 1 },
+          { id: 'near', side: 'uMax', u: 3, v: 0.25, z: 1 },
+          { id: 'corner', side: 'uMax', u: 3, v: 0, z: 1 },
+          { id: 'free', side: 'vMax', u: 1, v: 5, z: 1 },
+        ],
+      },
+      { id: 'b', parentId: 'r' },
+    ],
+    nodes: [
+      { id: 'one', containerId: 'a', footprint: [1, 3] },
+      { id: 'two', containerId: 'b', footprint: [1, 3] },
+    ],
+    landmarks: [],
+    edges: [
+      edge('inside', 'one', 'two'),
+      edge('portal', 'a', 'two', 'center'),
+      edge('quarter', 'a', 'two', 'near'),
+      edge('corner', 'a', 'two', 'corner'),
+      edge('free', 'a', 'two', 'free'),
+    ],
+  };
+}
+
+it('keeps a fractional normal near an open corner and blocks the same port on a wall', () => {
+  const graph = verticalWall();
+  const open = checkPaths(graph, 'continuous', ['corner']);
+  const docked = checkPaths(graph, 'docked', ['corner', 'quarter']);
+  expect(open.get('quarter')).toEqual([
+    { u: 5, v: 2.25 },
+    { u: 5.5, v: 2.25 },
+    { u: 5.5, v: 2.5 },
+    { u: 6.5, v: 2.5 },
+    { u: 6.5, v: 3 },
+  ]);
+  expect(docked.get('portal')).toEqual(open.get('portal'));
+  expect(docked.get('inside')).toEqual([
+    { u: 3.5, v: 3 },
+    { u: 3.5, v: 2.5 },
+    { u: 4.5, v: 2.5 },
+    { u: 4.5, v: 4.5 },
+    { u: 5.5, v: 4.5 },
+    { u: 5.5, v: 2.5 },
+    { u: 6.5, v: 2.5 },
+    { u: 6.5, v: 3 },
+  ]);
+  expect(docked.get('free')!.slice(0, 2)).toEqual([
+    { u: 3, v: 7 },
+    { u: 3, v: 7.5 },
+  ]);
+});
+
+it('preserves a normal on the chunk cut and rejects a rounded quarter before a promotion', () => {
+  const graph = verticalWall();
+  const origin = { u: -1_000_000, v: 1_000_000 };
+  const path = checkPaths(graph, 'continuous', ['corner'], { padding: 13, origin });
+  expect(path.get('quarter')![0]).toEqual({ u: origin.u + 16, v: origin.v + 13.25 });
+  checkPaths(graph, 'continuous', ['corner', 'quarter'], {
+    origin: { u: 0, v: 2 ** 51 },
+  });
+});
+
+it.each(['continuous', 'docked'] as const)(
+  'uses the matching half of a %s T junction and never passes through a third region',
+  (mode) => {
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        {
+          id: 'above',
+          parentId: 'r',
+          ports: [
+            { id: 'left', side: 'vMax', u: 1.5, v: 3, z: 0 },
+            { id: 'joint', side: 'vMax', u: 3, v: 3, z: 0 },
+            { id: 'right', side: 'vMax', u: 4.5, v: 3, z: 0 },
+          ],
+        },
+        { id: 'a', parentId: 'r' },
+        { id: 'b', parentId: 'r' },
+      ],
+      nodes: [
+        { id: 'left', containerId: 'a' },
+        { id: 'right', containerId: 'b' },
+      ],
+      landmarks: [{ id: 'wide', containerId: 'above', kind: 'fixture', footprint: [4, 1] }],
+      edges: [
+        edge('first', 'above', 'left', 'left'),
+        edge('second', 'above', 'right', 'right'),
+        edge('wrong', 'above', 'right', 'left'),
+        edge('ambiguous', 'above', 'left', 'joint'),
+        edge('across', 'wide', 'right'),
+      ],
+    };
+    const paths = checkPaths(graph, mode, ['wrong', 'ambiguous']);
+    expect(paths.get('first')![0]).toEqual({ u: 3.5, v: 5 });
+    expect(paths.get('second')![0]).toEqual({ u: 6.5, v: 5 });
+    expect(paths.get('across')!.at(-2)).toEqual({ u: 6.5, v: 4.5 });
+  },
+);
+
+it('stays tangent to the shared row when rising from a nonadjacent leaf', () => {
+  const containers = Array.from({ length: 6 }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
+  const paths = checkPaths(
+    {
+      containers: [root, ...containers],
+      nodes: containers.map(({ id }, i) => ({ id: 'n' + i, containerId: id })),
+      landmarks: [],
+      edges: [edge('distant', 'n0', 'n4')],
+    },
+    'docked',
+    [],
+  );
+  expect(paths.get('distant')).toEqual([
+    { u: 3.5, v: 3 },
+    { u: 3.5, v: 2.5 },
+    { u: 2.5, v: 2.5 },
+    { u: 2.5, v: 2 },
+    { u: 0.5, v: 2 },
+    { u: 0.5, v: 8 },
+    { u: 3.5, v: 8 },
+    { u: 3.5, v: 9 },
+  ]);
+});
+
+it('looks up only the two branches, independent of unrelated walls', () => {
+  function count(width: number, depth: number) {
+    const children = Array.from({ length: width }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
+    const containers = [root, ...children];
+    const nodes = children.map(({ id }, i) => {
+      let parentId = id;
+      for (let d = 0; i < 2 && d < depth; d++) {
+        const child = { id: id + '-' + d, parentId };
+        containers.push(child);
+        parentId = child.id;
+      }
+      return { id: 'n' + i, containerId: parentId, footprint: [1, 3] as const };
+    });
+    const index = prepareRouteIndex(
+      layoutGraph(
+        { containers, nodes, landmarks: [], edges: [edge('link', 'n0', 'n1')] },
+        { ...tight, placementMode: () => 'docked' },
+      ),
+    );
+    let visits = 0;
+    for (const id of ['n0', 'n1']) {
+      let region: Region | undefined = index.ends.get(id)!.region;
+      while (region) {
+        const parent: Region | undefined = region.parent;
+        if (!parent) break;
+        Object.defineProperty(region, 'parent', {
+          get() {
+            visits++;
+            return parent;
+          },
+        });
+        region = parent;
+      }
+    }
+    const result = routeEdgePath(index, 'link');
+    expect(result.route).toBeDefined();
+    return { visits, points: result.route!.points };
+  }
+  for (const depth of [0, 4, 16]) {
+    const baseline = count(2, depth);
+    expect(baseline.visits).toBe(depth * 2);
+    expect(count(1024, depth)).toEqual(baseline);
+  }
+});

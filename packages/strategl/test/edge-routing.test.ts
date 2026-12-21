@@ -7,6 +7,7 @@ import {
   type EdgeRouter,
   type GraphLayout,
   type LayoutGraph,
+  type PlacementMode,
   type Point,
   type Port,
 } from '../src/layout.js';
@@ -36,7 +37,36 @@ function crossesInterior(box: Box, a: Point, b: Point) {
   );
 }
 
-function checkGeometry({ scene, leaves }: GraphLayout, edge: Edge, points: readonly Point[]) {
+// Derive the crossing from rectangles alone. A corner has no positive overlap.
+// A remote path may follow a wall tangentially after leaving through the top.
+function crossing(box: Box, otherEnd: Box, regions: Box[]) {
+  let u = box.u + 0.5;
+  for (const other of regions) {
+    const left = Math.max(box.u, other.u);
+    const right = Math.min(box.u + box.spanU, other.u + other.spanU);
+    const top = Math.max(box.v, other.v);
+    const bottom = Math.min(box.v + box.spanV, other.v + other.spanV);
+    if (left === right && top < bottom && surrounds(other, otherEnd)) {
+      return { point: { u: left, v: (top + bottom) / 2 }, neighbor: other };
+    }
+    if (top === bottom && left < right) {
+      if (surrounds(other, otherEnd)) {
+        return { point: { u: (left + right) / 2, v: top }, neighbor: other };
+      }
+      if (top === box.v && left === box.u) {
+        u = (left + right) / 2;
+      }
+    }
+  }
+  return { point: { u, v: box.v }, neighbor: null };
+}
+
+function checkGeometry(
+  { scene, leaves }: GraphLayout,
+  edge: Edge,
+  points: readonly Point[],
+  input: LayoutGraph = scene,
+) {
   expect(points.length).toBeGreaterThan(1);
   let horizontal: boolean | undefined;
   for (const [i, p] of points.entries()) {
@@ -53,7 +83,7 @@ function checkGeometry({ scene, leaves }: GraphLayout, edge: Edge, points: reado
     }
   }
 
-  const objects = [...scene.nodes, ...scene.landmarks].map((n) => {
+  const objects = [...input.nodes, ...input.landmarks].map((n) => {
     const [spanU, spanV] = n.footprint ?? [1, 1];
     const placement = scene.placements.find((p) => p.entityId === n.id)!;
     return { ...placement, spanU, spanV, ports: n.ports };
@@ -74,7 +104,22 @@ function checkGeometry({ scene, leaves }: GraphLayout, edge: Edge, points: reado
   const source = checkEnd(edge.source, points[0]!, points[1]!);
   const target = checkEnd(edge.target, points.at(-1)!, points.at(-2)!);
 
-  for (const box of [...objects, ...scene.fragments, ...leaves]) {
+  const regions = [...scene.fragments, ...leaves];
+  const obstacles: Box[] = [...objects, ...regions];
+  for (const { grid } of leaves) {
+    if (!grid) continue;
+    for (let i = grid.occupied; i < grid.rows * grid.columns; i++) {
+      const row = Math.floor(i / grid.columns);
+      const col = i % grid.columns;
+      obstacles.push({
+        u: grid.u + 2 * (row % 2 ? grid.columns - 1 - col : col),
+        v: grid.v + 2 * row,
+        spanU: 1,
+        spanV: 1,
+      });
+    }
+  }
+  for (const box of obstacles) {
     const from = surrounds(box, source);
     const to = surrounds(box, target);
     const path = to && !from ? points.toReversed() : points;
@@ -89,8 +134,15 @@ function checkGeometry({ scene, leaves }: GraphLayout, edge: Edge, points: reado
       expect(exit).toBeGreaterThan(0);
       const a = path[exit - 1]!;
       const b = path[exit]!;
-      expect([a.u, b.u]).toEqual([box.u + 0.5, box.u + 0.5]);
-      expect(b.v).toBeLessThanOrEqual(box.v);
+      const { point, neighbor } = crossing(box, from ? target : source, regions);
+      const hit = {
+        u: Math.max(box.u, Math.min(box.u + box.spanU, b.u)),
+        v: Math.max(box.v, Math.min(box.v + box.spanV, b.v)),
+      };
+      expect(hit, edge.id + ' boundary crossing').toEqual(point);
+      if (neighbor) {
+        expect(crossesInterior(neighbor, a, b), edge.id + ' must cross directly').toBe(true);
+      }
       start = exit + 1;
     }
     for (let i = start; i < path.length; i++) {
@@ -129,9 +181,9 @@ function routed(router: EdgeRouter, e: Edge) {
   return result.route.points;
 }
 
-function checkBothWays(layout: GraphLayout, router: EdgeRouter, e: Edge) {
+function checkBothWays(layout: GraphLayout, router: EdgeRouter, e: Edge, input?: LayoutGraph) {
   const points = routed(router, e);
-  checkGeometry(layout, e, points);
+  checkGeometry(layout, e, points, input);
   expect(routed(router, reverse(e))).toEqual(points.toReversed());
   return points;
 }
@@ -592,4 +644,93 @@ it('blocks distinct high words whose low words restore the same endpoint', () =>
     [edge('distinct', 'a', 'a', 'a', 'c')],
     [edge('tie', 'a', 'a', 'a', 'b')],
   );
+});
+
+it.each([0, 1, 2, 3, 4, 5])(
+  'routes every object pair through the correct faces in both directions on map %i',
+  (seed) => {
+    // Start with a square grid, including diagonal corner contacts. Then vary shelf
+    // lengths, direct blocks, depth and reserve while retaining an exact wrapper.
+    const containers = [
+      { id: 'leaf', parentId: 'c0' },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        id: 'c' + i,
+        parentId: !seed || i < 6 ? 'r' : i < 8 ? 'c1' : 'c6',
+      })),
+      root,
+    ];
+    const owners = containers.filter(({ id }) => id !== 'c0' && id !== (seed ? 'c2' : 'r'));
+    const objects = owners.map(({ id }, i) => {
+      const width = seed && i % 2 === 0 ? 1 + ((i + seed) % 4) : 1;
+      const height = seed && i % 3 !== 2 ? 1 + ((i * 3 + seed) % 5) : 1;
+      return {
+        id: 'n' + i,
+        containerId: id,
+        footprint: [width, height] as const,
+        ports: faces(width, height),
+      };
+    });
+    const pairs = objects.flatMap((source, i) =>
+      objects
+        .slice(i + 1)
+        .map((target, j) =>
+          edge(
+            source.id + '-' + target.id,
+            source.id,
+            target.id,
+            source.ports[(seed + j) % source.ports.length]!.id,
+            target.ports[(seed + i) % target.ports.length]!.id,
+          ),
+        ),
+    );
+    const graph = {
+      containers,
+      nodes: objects.slice(1),
+      landmarks: [{ ...objects[0]!, kind: 'fixture' }],
+      edges: [...pairs, ...pairs.map(reverse)],
+    };
+    const modes: PlacementMode[] = ['separated', 'continuous', 'docked'];
+    const parents = ['r', 'c1', 'c6'];
+    for (const mode of [...modes, 'mixed'] as const) {
+      const layout = layoutGraph(graph, {
+        ...tight,
+        minFreeSlots: seed % 3,
+        origin: { u: 16 - seed, v: -32 + seed },
+        placementMode: ({ id }) =>
+          mode === 'mixed' ? modes[(seed + parents.indexOf(id)) % modes.length]! : mode,
+      });
+      const router = createEdgeRouter(layout);
+      for (const e of pairs) {
+        checkBothWays(layout, router, e, graph);
+      }
+    }
+  },
+);
+
+it('rejects a straight shortcut through a closed wall even with matching port normals', () => {
+  const e = edge('wall', 'x', 'y', 'out', 'in');
+  const layout = layoutGraph(
+    {
+      containers: [root, { id: 'a', parentId: 'r' }, { id: 'b', parentId: 'r' }],
+      nodes: [
+        {
+          id: 'x',
+          containerId: 'a',
+          footprint: [1, 3],
+          ports: [{ id: 'out', side: 'uMax', u: 1, v: 1, z: 0 }],
+        },
+        {
+          id: 'y',
+          containerId: 'b',
+          footprint: [1, 3],
+          ports: [{ id: 'in', side: 'uMin', u: 0, v: 1, z: 0 }],
+        },
+      ],
+      landmarks: [],
+      edges: [e, reverse(e)],
+    },
+    { ...tight, placementMode: () => 'docked' },
+  );
+  const points = checkBothWays(layout, createEdgeRouter(layout), e);
+  expect(() => checkGeometry(layout, e, [points[0]!, points.at(-1)!])).toThrow('boundary crossing');
 });
