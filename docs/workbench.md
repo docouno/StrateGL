@@ -28,7 +28,9 @@ Open `/?scene=placement&mode=plan&drawer=controls` or choose **Move a node** in 
 
 The action buttons remain available with the drawer closed. Turn off **Edit placement** to pan from any node while viewing the same arrangement. Use `&lod=0` for direct rendering without adaptive detail. The other presets always use their own navigation controls.
 
-Workbench saves the [accepted placement](engine.md#move-and-restore-a-node) and latest move together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. A failed write leaves a visible **Unsaved changes** warning. You can lose those changes when you leave the example. An unreadable record or a different layout key opens the original layout with editing disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
+Workbench saves the [accepted placement](engine.md#move-and-restore-a-node) and latest move together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. An unreadable record, a different layout key or a pin on Gate or Pier opens the original layout with editing disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
+
+Use one tab for editing. Before saving or resetting, Workbench checks the record it last read or wrote. If the record has changed, Workbench leaves it intact. Reload to use the latest layout. Simultaneous writes can still race. A failed save shows **Unsaved changes** until a save or reset succeeds. Leaving or reloading the example discards unsaved changes.
 
 ## Progressive opening
 

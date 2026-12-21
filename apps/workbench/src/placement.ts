@@ -32,14 +32,13 @@ export function movable(id: string) {
   return id !== 'Gate' && id !== 'Pier';
 }
 
-function readPair(): SavedPlacement | null {
-  const text = window.localStorage.getItem(placementKey);
+function readPair(text: string | null): SavedPlacement | null {
   if (text === null) {
     return null;
   }
   const value: unknown = JSON.parse(text);
-  // Only the envelope belongs to the host. The engine validates the state
-  // on installation and the transaction independently when undo is requested.
+  // The host owns the envelope and Harbor's fixed reference points. The engine
+  // validates the state on installation and the transaction separately on undo.
   if (
     !value ||
     typeof value !== 'object' ||
@@ -48,7 +47,11 @@ function readPair(): SavedPlacement | null {
   ) {
     throw new RangeError('Missing stored placement');
   }
-  return value as SavedPlacement;
+  const pair = value as SavedPlacement;
+  if (pair.state.patch.nodePins.some(({ nodeId }) => !movable(nodeId))) {
+    throw new RangeError('A fixed reference cannot be pinned');
+  }
+  return pair;
 }
 
 export function createPlacementDemo(
@@ -56,14 +59,17 @@ export function createPlacementDemo(
   editor: () => PlacementEditor,
   refresh: () => void,
 ) {
-  let saved: SavedPlacement | null = null;
+  let current: SavedPlacement | null = null;
+  let stored: string | null | undefined;
+  let unsaved = false;
   let active = false;
   let message = '';
   let error = '';
   let blocked = false;
   try {
-    saved = readPair();
-    if (saved) {
+    stored = window.localStorage.getItem(placementKey);
+    current = readPair(stored);
+    if (current) {
       message = 'Restored saved layout.';
     }
   } catch {
@@ -71,10 +77,35 @@ export function createPlacementDemo(
     error = 'Cannot read saved placement. Showing the original layout.';
   }
 
+  function persist(pair: SavedPlacement | null) {
+    try {
+      const text = pair === null ? null : JSON.stringify(pair);
+      const storage = window.localStorage;
+      // Only an explicit reset after a failed initial read has no baseline.
+      if (stored !== undefined && storage.getItem(placementKey) !== stored) {
+        error = 'Saved placement changed. Reload to use the latest layout.';
+        return false;
+      }
+      if (text === null) {
+        storage.removeItem(placementKey);
+      } else {
+        storage.setItem(placementKey, text);
+      }
+      stored = text;
+      unsaved = false;
+      error = '';
+      return true;
+    } catch {
+      error =
+        pair === null ? 'Cannot clear saved placement.' : 'Browser storage could not be updated.';
+      return false;
+    }
+  }
+
   function options(): PlacementOptions {
     return {
       baseKey,
-      ...(saved && { initial: saved.state }),
+      ...(current && { initial: current.state }),
       canMove: (id) => editing && movable(id),
       onPreview(preview) {
         active = !!preview;
@@ -86,19 +117,15 @@ export function createPlacementDemo(
         refresh();
       },
       onChange({ kind, transaction }) {
-        saved = {
+        current = {
           state: editor().save(),
           transaction: kind === 'move' ? transaction : null,
         };
         const { nodeId, to } = transaction.forward;
         const verb = kind === 'move' ? 'Moved' : 'Restored';
         message = `${verb} ${nodeId} to ${describeSlot(to.slot)}.`;
-        try {
-          window.localStorage.setItem(placementKey, JSON.stringify(saved));
-          error = '';
-        } catch {
-          error = 'Unsaved changes. Browser storage could not be updated.';
-        }
+        unsaved = true;
+        persist(current);
         refresh();
       },
     };
@@ -110,7 +137,7 @@ export function createPlacementDemo(
         try {
           return open({ placement: options() });
         } catch (failure) {
-          if (!saved || !(failure instanceof RangeError)) {
+          if (!current || !(failure instanceof RangeError)) {
             throw failure;
           }
           blocked = true;
@@ -130,10 +157,10 @@ export function createPlacementDemo(
       return {
         active,
         message,
-        error,
+        error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
-        hasChanges: !!saved || blocked,
-        canUndo: saved !== null && saved.transaction !== null,
+        hasChanges: !!current || blocked,
+        canUndo: current !== null && current.transaction !== null,
         begin(id: string) {
           const reason = editor().begin(id);
           message = reason ? reasonText[reason] : id + ' · Click an open slot.';
@@ -144,24 +171,21 @@ export function createPlacementDemo(
           editor().cancel();
         },
         undo() {
-          if (!saved || saved.transaction === null) {
+          if (!current || current.transaction === null) {
             return;
           }
-          const result = editor().undo(saved.transaction);
+          const result = editor().undo(current.transaction);
           if (!result.ok) {
             message = reasonText[result.reason];
             refresh();
           }
         },
         reset() {
-          try {
-            window.localStorage.removeItem(placementKey);
-            return true;
-          } catch {
-            error = 'Cannot clear saved placement.';
+          const cleared = persist(null);
+          if (!cleared) {
             refresh();
-            return false;
           }
+          return cleared;
         },
       };
     },

@@ -367,6 +367,47 @@ test('cancels the preview or pending release before giving Escape to Controls', 
   await moveAcross(page);
 });
 
+test('preserves a newer layout from another tab across local undo, move and reset', async ({
+  page,
+  context,
+}) => {
+  await openApp(page, plan);
+  await moveAcross(page);
+  await tab(context, async (other) => {
+    await openApp(other, plan);
+    const { floor } = points(await frame(other));
+    await drag(other, floor(3, 1), floor(1, 1));
+    await other.mouse.up();
+    await expect(status(other)).toContainText('Moved B to (1, 1).');
+    await waitIdle(other);
+  });
+  await page.bringToFront();
+  const latest = await raw(page);
+  const warning = actions(page).getByRole('alert');
+  await named(page, 'Undo').click();
+  await position(page, 1, 1, false);
+  await expect(warning).toContainText('Unsaved changes.');
+  await expect(warning).toContainText('Reload');
+  expect(await raw(page)).toBe(latest);
+
+  const { floor } = points(await frame(page));
+  await drag(page, floor(1, 1), floor(5, 15));
+  await page.mouse.up();
+  await expect(status(page)).toContainText('Moved A to (5, 15).');
+  await position(page, 5, 15, true);
+  await named(page, 'Reset placement').click();
+  await expect(warning).toContainText('Unsaved changes.');
+  expect(await raw(page)).toBe(latest);
+
+  await page.reload();
+  await waitIdle(page);
+  await expect(warning).toHaveCount(0);
+  await select(page, points(await frame(page)).floor(1, 1), 'B');
+  await named(page, 'Undo').click();
+  await position(page, 5, 17, true);
+  expect((await saved(page)).state.revision).toBe(3);
+});
+
 test('rejects a stale undo independently and preserves the record until an explicit reset', async ({
   page,
 }) => {
@@ -383,7 +424,17 @@ test('rejects a stale undo independently and preserves the record until an expli
   await position(page, 5, 17, true);
 
   const wrongBase = JSON.stringify({ ...pair, state: { ...pair.state, baseKey: 'other' } });
-  for (const text of [wrongBase, '{invalid']) {
+  const fixed = ['Gate', 'Pier'].map((nodeId) =>
+    JSON.stringify({
+      state: {
+        ...pair.state,
+        undoOf: null,
+        patch: { nodePins: [{ ...pair.state.patch.nodePins[0], nodeId }] },
+      },
+      transaction: null,
+    }),
+  );
+  for (const text of [wrongBase, '{invalid', ...fixed]) {
     await page.evaluate(
       ({ key, text }) => {
         localStorage.setItem(key, text);
@@ -405,30 +456,35 @@ test('rejects a stale undo independently and preserves the record until an expli
   }
 });
 
-test('reports an unsaved move and still allows undo in the live session', async ({ page }) => {
+test('retains the unsaved warning through a failed reset until undo saves successfully', async ({
+  page,
+}) => {
   await openApp(page, plan);
-  const restore = await page.evaluateHandle((name) => {
-    const write: unknown = Reflect.get(Storage.prototype, 'setItem');
-    if (typeof write !== 'function') {
-      throw new Error('Storage write method missing');
-    }
-    Storage.prototype.setItem = function (key, value) {
-      if (key === name) {
-        throw new DOMException('Write denied', 'QuotaExceededError');
-      }
-      Reflect.apply(write, this, [key, value]);
+  const restore = await page.evaluateHandle(() => {
+    const proto = Storage.prototype;
+    const setItem = Object.getOwnPropertyDescriptor(proto, 'setItem')!;
+    const removeItem = Object.getOwnPropertyDescriptor(proto, 'removeItem')!;
+    const deny = () => {
+      throw new DOMException('Write denied', 'QuotaExceededError');
     };
+    proto.setItem = deny;
+    proto.removeItem = deny;
     return () => {
-      Object.defineProperty(Storage.prototype, 'setItem', { value: write });
+      Object.defineProperties(proto, { setItem, removeItem });
     };
-  }, key);
+  });
   await moveAcross(page);
-  await expect(actions(page).getByRole('alert')).toContainText('Unsaved changes.');
+  const warning = actions(page).getByRole('alert');
+  await expect(warning).toContainText('Unsaved changes.');
+  await named(page, 'Reset placement').click();
+  await expect(warning).toContainText('Cannot clear saved placement.');
+  await expect(warning).toContainText('Unsaved changes.');
+  await position(page, 5, 17, true);
   expect(await raw(page)).toBeNull();
   await restore.evaluate((enable) => enable());
   await named(page, 'Undo').click();
   await position(page, 1, 1, false);
-  await expect(actions(page).getByRole('alert')).toHaveCount(0);
+  await expect(warning).toHaveCount(0);
   expect((await saved(page)).state.revision).toEqual(2);
 });
 
