@@ -1,0 +1,320 @@
+import { expect, it, vi } from 'vitest';
+import {
+  diagramReadingZoom,
+  layoutDiagram,
+  type DiagramConnection,
+  type DiagramLayout,
+  type DiagramSegment,
+  type DiagramStep,
+  type LayoutStrategy,
+  type PlanDiagram,
+  type Port,
+} from '../src/layout.js';
+import { checkDiagram } from '../src/layout/diagram.js';
+import { measureLabel } from '../src/labels/font.js';
+
+function port(side: Port['side'], u: number, v: number, id = 'p'): Port {
+  return { id, u, v, z: 0, side };
+}
+
+function step(id: string, u: number, v: number, ...ports: Port[]): DiagramStep {
+  return { id, shape: 'rectangle', u, v, footprint: [3, 1], ports, text: id };
+}
+
+function line(id: string, x: number, y: number, u: number, v: number): DiagramSegment {
+  return { id, from: { u: x, v: y }, to: { u, v } };
+}
+
+function link(
+  id: string,
+  source: string,
+  target: string,
+  ...segments: string[]
+): DiagramConnection {
+  return {
+    id,
+    source: { entityId: source, portId: 'p' },
+    target: { entityId: target, portId: 'p' },
+    segments,
+    directed: true,
+  };
+}
+
+function sheet(): DiagramLayout {
+  return {
+    containerId: 'root',
+    steps: [
+      step('a', -1.5, 0, port('vMax', 1.5, 1)),
+      step('b', 2.5, 0, port('vMax', 1.5, 1)),
+      step('c', -1.5, 5, port('vMin', 1.5, 0)),
+    ],
+    segments: [
+      line('a', 0, 1, 0, 4),
+      line('b', 4, 1, 4, 4),
+      line('turn', 4, 4, 0, 4),
+      line('tail', 0, 4, 0, 5),
+    ],
+    connections: [
+      link('left', 'a', 'c', 'a', 'tail'),
+      link('right', 'b', 'c', 'b', 'turn', 'tail'),
+    ],
+  };
+}
+
+function draw(change: Partial<DiagramLayout> = {}) {
+  return layoutDiagram({ ...sheet(), ...change }, (value) => value);
+}
+
+it('calls a synchronous strategy once and owns only the diagram data', () => {
+  const input = { title: 'AV Йё' };
+  const data = sheet();
+  const strategy = vi.fn<LayoutStrategy<typeof input>>((arg, { measure }) => {
+    expect(arg).toBe(input);
+    for (const text of ['AV', 'Йё', ' a  ', arg.title, 'Внесите changes в конфигурацию']) {
+      const m = measureLabel(text)!;
+      expect(measure(text)).toEqual([(m.right - m.left) / 3, (m.bottom - m.top) / 3]);
+    }
+    expect(measure(' AV ')[0]).toBeGreaterThan(measure('AV')[0]);
+    return { ...data, unrelated: () => false };
+  });
+  const diagram = layoutDiagram(input, strategy, { geometryRevision: 23 });
+  expect(strategy).toHaveBeenCalledTimes(1);
+  expect(diagramReadingZoom).toBe(48);
+  expect(diagram).toEqual({ kind: 'diagram', geometryRevision: 23, ...data });
+  const copy = structuredClone(diagram);
+  Object.assign(data.steps[0]!.ports[0]!, { v: 99 });
+  Object.assign(data.segments[0]!.from, { v: 99 });
+  Object.assign(data.connections[1]!.segments, { 0: 'other' });
+  expect(diagram).toEqual(copy);
+  expect(checkDiagram(copy).arrows).toEqual(new Set([3]));
+  expect(checkDiagram(copy).paths.get('right')).toEqual([1, 2, 3]);
+  Object.assign(copy.steps[0]!, { text: '😃' });
+  expect(() => checkDiagram(copy)).toThrow(RangeError);
+  const error = new Error('strategy failed');
+  expect(() =>
+    layoutDiagram(input, () => {
+      throw error;
+    }),
+  ).toThrow(error);
+});
+
+it('permits a different layout of the same input without inferring route membership', () => {
+  const straight = draw();
+  const alternate = layoutDiagram(sheet(), (data) => ({
+    ...data,
+    steps: [{ ...data.steps[0]!, u: -2.5 }, ...data.steps.slice(1)],
+    segments: [
+      line('a', -1, 1, -1, 3),
+      line('offset', -1, 3, 0, 3),
+      line('down', 0, 3, 0, 4),
+      ...data.segments.slice(1),
+    ],
+    connections: [link('left', 'a', 'c', 'a', 'offset', 'down', 'tail'), data.connections[1]!],
+  }));
+  expect(alternate.steps[0]!.u).not.toEqual(straight.steps[0]!.u);
+  expect(alternate.connections[0]!.segments).toEqual(['a', 'offset', 'down', 'tail']);
+  expect(draw()).toEqual(straight);
+});
+
+it('rejects invalid data fields and sparse tables without invoking getters', () => {
+  for (const geometryRevision of [-1, 0.5, 2 ** 53, NaN]) {
+    expect(() => layoutDiagram(sheet(), (v) => v, { geometryRevision })).toThrow(
+      /geometryRevision/,
+    );
+  }
+  const get = vi.fn(() => 0);
+  const original = draw();
+  const { steps, segments, connections } = original;
+  const a = steps[0]!;
+  for (const invalid of [
+    { steps: [] },
+    { steps: [a, a] },
+    { containerId: 'a' },
+    { steps: Array<DiagramStep>(2) },
+    { steps: [Object.defineProperty({ ...a }, 'u', { get }), ...steps.slice(1)] },
+    { steps: [{ ...a, u: NaN }] },
+    { steps: [{ ...a, id: '' }] },
+    { steps: [{ ...a, shape: 'circle' }] },
+    { steps: [{ ...a, footprint: [1, Infinity] }] },
+    { steps: [{ ...a, ports: [...a.ports, ...a.ports] }] },
+    { steps: [{ ...a, ports: [{ ...a.ports[0]!, z: 1 }] }] },
+    { segments: [...segments, segments[0]] },
+    { segments: [...segments, line('free', 7, 8, 7, 9)] },
+    { connections: [...connections, connections[0]] },
+    { connections: [{ ...connections[0], directed: 1 }] },
+    { connections: [{ ...connections[0], segments: ['a'].concat(Array<string>(1), 'tail') }] },
+    { connections: [{ ...connections[0], segments: Array<string>(32001) }] },
+    { connections: [{ ...connections[0], exit: { u: 0, v: 2, text: 'x\ny' } }] },
+    { connections: [{ ...connections[0], target: { entityId: 'c' } }] },
+    { connections: [{ ...connections[0], source: { entityId: 'a', portId: '?' } }] },
+    { geometryRevision: undefined },
+  ]) {
+    expect(() => checkDiagram({ ...original, ...invalid } as PlanDiagram)).toThrow(RangeError);
+  }
+  expect(get).not.toHaveBeenCalled();
+});
+
+it('validates required glyphs, real shape padding, ports and direction', () => {
+  const { steps, connections } = sheet();
+  const a = steps[0]!;
+  function first(changes: Partial<DiagramStep>) {
+    return draw({ steps: [{ ...a, ...changes }, ...steps.slice(1)] });
+  }
+  for (const text of [
+    '',
+    '   ',
+    'line\nbreak',
+    '\t',
+    '\ud800',
+    '🙂',
+    '字',
+    'A very long line in a small step',
+  ]) {
+    expect(() => first({ text })).toThrow(RangeError);
+  }
+  expect(first({ text: 'Ready?' }).steps[0]!.footprint).toEqual([3, 1]);
+  expect(() => first({ shape: 'diamond', text: 'Ready?' })).toThrow(/fit/);
+  expect(() => first({ shape: 'diamond', ports: [port('vMax', 1, 1)] })).toThrow(/vertex/);
+  expect(() => first({ u: 0, ports: [port('uMin', 0, 1)] })).toThrow(/side/);
+  expect(() => first({ v: 0.125 })).toThrow(/endpoint/);
+  expect(() =>
+    draw({ connections: [connections[0]!, { ...connections[1]!, directed: false }] }),
+  ).toThrow(/marker/);
+  expect(
+    checkDiagram(draw({ connections: connections.map((c) => ({ ...c, directed: false })) })).arrows
+      .size,
+  ).toBe(0);
+});
+
+it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong order', () => {
+  const { segments, connections, steps } = sheet();
+  const right = connections[1]!;
+  for (const path of [
+    [],
+    ['b', '?'],
+    ['turn', 'b', 'tail'],
+    ['b', 'tail'],
+    ['b', 'turn', 'tail', 'tail'],
+  ]) {
+    expect(() => draw({ connections: [connections[0]!, { ...right, segments: path }] })).toThrow(
+      RangeError,
+    );
+  }
+  for (const turn of [
+    line('turn', 0, 4, 4, 4),
+    line('turn', 4, 4, 4, 4),
+    line('turn', 4, 4, 0, 4.1),
+    line('turn', 4, 4, 0.1, 4),
+    line('turn', 4, 4, 0, 4.01),
+  ])
+    {expect(() => draw({ segments: [segments[0]!, segments[1]!, turn, segments[3]!] })).toThrow(
+      RangeError,
+    );}
+  expect(() => draw({ segments: [...segments, line('reverse', 0, 5, 0, 4)] })).toThrow(
+    /Overlapping/,
+  );
+  expect(() => draw({ steps: [...steps, step('block', -1.5, 2)] })).toThrow(/clearance/);
+  expect(() => draw({ steps: [...steps, step('close', 1.55, 0)] })).toThrow(/clearance/);
+  const extra = [
+    line('east', 0, 4, -1, 4),
+    line('north', -1, 4, -1, 3),
+    line('west', -1, 3, 0, 3),
+    line('south', 0, 3, 0, 4),
+  ];
+  expect(() =>
+    draw({
+      segments: [...segments, ...extra],
+      connections: [link('loop', 'a', 'c', 'a', ...extra.map((s) => s.id), 'tail'), right],
+    }),
+  ).toThrow(RangeError);
+});
+
+it('requires a connected set of declared turns at a junction, including split crossings', () => {
+  const steps = [
+    step('n', -1.5, 0, port('vMax', 1.5, 1)),
+    step('s', -1.5, 7, port('vMin', 1.5, 0)),
+    step('w', -6, 3.5, port('uMax', 3, 0.5)),
+    step('e', 3, 3.5, port('uMin', 0, 0.5)),
+  ];
+  const ns = [line('n', 0, 1, 0, 4), line('s', 0, 4, 0, 7)];
+  const we = [line('w', -3, 4, 0, 4), line('e', 0, 4, 3, 4)];
+  for (const vertical of [ns, [line('ns', 0, 1, 0, 7)]]) {
+    for (const horizontal of [we, [line('we', -3, 4, 3, 4)]]) {
+      const connections = [
+        link('v', 'n', 's', ...vertical.map((s) => s.id)),
+        link('h', 'w', 'e', ...horizontal.map((s) => s.id)),
+      ];
+      expect(() => draw({ steps, connections, segments: [...vertical, ...horizontal] })).toThrow(
+        RangeError,
+      );
+    }
+  }
+  const connections = [
+    link('v', 'n', 's', 'n', 's'),
+    link('h', 'w', 'e', 'w', 'e'),
+    link('turn', 'n', 'e', 'n', 'e'),
+  ];
+  expect(draw({ steps, connections, segments: [...ns, ...we] }).connections).toHaveLength(3);
+  expect(() =>
+    draw({
+      steps,
+      connections: [
+        { ...connections[0]!, exit: { text: 'Yes', u: -0.75, v: 2 } },
+        ...connections.slice(1),
+      ],
+      segments: [...ns, ...we],
+    }),
+  ).toThrow(/Shared/);
+});
+
+it('associates each exit with one unambiguous, unobstructed first stroke', () => {
+  const {
+    steps: [a, b, c],
+  } = sheet();
+  function parallel(u: number, v = 3, other: DiagramStep[] = []) {
+    return draw({
+      steps: [a!, b!, c!, { ...c!, id: 'd', u: 2.5 }, ...other],
+      segments: [line('x', 0, 1, 0, 5), line('y', 4, 1, 4, 5)],
+      connections: [
+        { ...link('x', 'a', 'c', 'x'), exit: { u, v, text: 'Yes' } },
+        link('y', 'b', 'd', 'y'),
+      ],
+    });
+  }
+  expect(parallel(0.5).connections[0]!.exit?.text).toBe('Yes');
+  for (const u of [0, 2, 4.5]) {expect(() => parallel(u)).toThrow(RangeError);}
+  expect(() => parallel(0.5, 5)).toThrow(RangeError);
+  expect(() => parallel(0.5, 4.8)).toThrow(RangeError);
+  expect(() => parallel(1.9, 3, [{ ...step('x', 0.25, 2.5), footprint: [1, 1] }])).toThrow(/exit/);
+});
+
+it('checks physical port precision after packing at large positive and negative origins', () => {
+  function shifted(u: number, v: number, width = 1.5) {
+    return draw({
+      steps: [
+        { ...step('a', u, v, port('vMax', width, 1.375)), footprint: [3, 1.375] },
+        step('b', u, v + 3, port('vMin', width, 0)),
+      ],
+      segments: [line('s', u + width, v + 1.375, u + width, v + 3)],
+      connections: [link('edge', 'a', 'b', 's')],
+    });
+  }
+  expect(shifted(-1e6, 1e6).steps[1]!.v).toBe(1e6 + 3);
+  expect(() => shifted(0, 2 ** 50)).toThrow(/Packed port/);
+  expect(() => shifted(2 ** 50, 0, 1.375)).toThrow(/Packed port/);
+});
+
+it('bounds all potential rows before expanding a huge field', () => {
+  function field(width: number, text = 'a') {
+    return draw({
+      steps: [{ ...step('a', 0, 0), text, footprint: [width, 1] }],
+      segments: [],
+      connections: [],
+    });
+  }
+  // One row of cells, two long edges, two short edges, two outlines, one glyph.
+  const width = ((32000 - 2 - 8 - 1) / 3) * 16 - 1;
+  expect(field(width).steps).toHaveLength(1);
+  expect(() => field(width, 'ab')).toThrow(/budget/);
+  expect(() => field(2 ** 32 - 1)).toThrow(RangeError);
+});

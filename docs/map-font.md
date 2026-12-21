@@ -6,7 +6,7 @@ Labels consisting entirely of U+0020–007E, U+0400–045F and U+0490–0491 use
 
 A space advances the pen without a quad. The line includes both the advance and the full glyph fields, with normalized UVs from the top left. Its nominal height is 31/24 em. Tall accents such as those in U+0400 extend the bounds symmetrically while the baseline stays 0.25 em below center. The engine retains measured bounds and a glyph count per name. Only accepted names expand into glyphs, reusing storage sized for the longest visible line.
 
-The root module includes the encoded data even when a mounted scene has no labels. The generated TypeScript file occupies 497,096 bytes (183,011 bytes with GNU `gzip -9 -n`). Its 336 × 336 atlas is stored as base64 RGB. The first draw that needs it decodes a shared 451,584-byte RGBA array using a temporary 338,688-byte binary string. Each renderer uploads its own linear RGBA8 copy with no mipmaps. Measurement initializes 81,446 bytes of shared tables (193 × 9 float32 values and 193 × 193 signed 16-bit adjustments). A 15,328-byte temporary array stores the 1,916 nonzero pairs as 32-bit indices and deltas. These counts exclude per-label geometry and runtime overhead.
+The root module includes the encoded data even when a mounted scene has no labels. Only the measurement tables enter `strategl/layout`. The two generated files occupy 497,167 bytes (183,159 bytes with GNU `gzip -9 -n`). Its 336 × 336 atlas is stored as base64 RGB. The first draw that needs it decodes a shared 451,584-byte RGBA array using a temporary 338,688-byte binary string. Each renderer uploads its own linear RGBA8 copy with no mipmaps. Measurement initializes 81,446 bytes of shared tables (193 × 9 float32 values and 193 × 193 signed 16-bit adjustments). A 15,328-byte temporary array stores the 1,916 nonzero pairs as 32-bit indices and deltas. These counts exclude per-label geometry and runtime overhead.
 
 ## Host fonts and text shaping
 
@@ -31,7 +31,7 @@ The 8 MiB CPU limit counts the shared decoded base once per engine, both dynamic
 
 ## Reproducing the asset
 
-Only font maintainers need these tools. Normal builds and clients use the checked-in module offline. The reference build used Linux x86-64, GCC 13.3, CMake 3.31.6, FreeType 2.13.3 and [msdf-atlas-gen 1.4](https://github.com/Chlumsky/msdf-atlas-gen/tree/v1.4) with its pinned msdfgen 1.13 submodule. Use Python 3.12 with `uharfbuzz==0.52.0` for the offline pair extraction. Start at the repository root with FreeType development headers installed.
+Only font maintainers need these tools. Normal builds and clients use the checked-in modules offline. The reference build used Linux x86-64, GCC 13.3, CMake 3.31.6, FreeType 2.13.3 and [msdf-atlas-gen 1.4](https://github.com/Chlumsky/msdf-atlas-gen/tree/v1.4) with its pinned msdfgen 1.13 submodule. Use Python 3.12 with `uharfbuzz==0.52.0` for the offline pair extraction. Start at the repository root with FreeType development headers installed.
 
 ```sh
 root=$PWD
@@ -44,9 +44,10 @@ cmake -S msdf-atlas-gen -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j2
 curl -fLsS 'https://raw.githubusercontent.com/google/fonts/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/notosans/NotoSans%5Bwdth,wght%5D.ttf' -o NotoSans.ttf
 PATH="$PWD/build/bin:$PATH" python3 "$root/packages/strategl/tools/map-font.py"
-sha256sum NotoSans.ttf atlas.rgb font-data.ts
-gzip -9 -n -c font-data.ts | wc -c
+sha256sum NotoSans.ttf atlas.rgb font-data.ts font-metrics.ts
+gzip -9 -n -c font-data.ts font-metrics.ts | wc -c
 cmp font-data.ts "$root/packages/strategl/src/labels/font-data.ts"
+cmp font-metrics.ts "$root/packages/strategl/src/labels/font-metrics.ts"
 ```
 
 [The generator](../packages/strategl/tools/map-font.py) uses a tight square pack at 24 texels per em with a six-texel distance range, zero inner and one texel of outer padding, vertical pixel alignment, seed zero and one thread. A change to the input, metrics or packing warrants a new visual inspection.
@@ -57,4 +58,5 @@ The generator checks nominal glyph IDs, advances, coverage and ink inside each f
 | --- | --- |
 | `NotoSans.ttf` | `bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d` |
 | `atlas.rgb` | `5f3fb02d8e35bee4296891999049d6ce749a5049c19335e137e4bf19ca004d05` |
-| `font-data.ts` | `e3fb2f6c725c02f6a28c0bb101ce8cab38c1626e6c50926dba9eda49bee347d5` |
+| `font-data.ts` | `535d753ecb2ef66d29cf709a70fab1d542089831a07fffc98616097efcf7b5ea` |
+| `font-metrics.ts` | `a662df818b742e28994d4099b3839188b5189a1fdcbe797407454a674b0974a8` |

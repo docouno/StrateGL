@@ -1,8 +1,8 @@
-import { isDistinctLineSpan, packedLineCoordinate, pointAt } from '../segment.js';
+import { packedLineCoordinate } from '../segment.js';
 import { check } from '../guards.js';
-import { axisRange, boundary, cellAt, type AxisRange } from './grid.js';
+import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, Port } from './model.js';
-import { pathParameter } from './path.js';
+import { representablePath } from './path.js';
 import {
   prepareRouteIndex,
   type Endpoint,
@@ -181,38 +181,6 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   }
 }
 
-function cuts(
-  start: number,
-  end: number,
-  from: number,
-  to: number,
-  first: number,
-  last: number,
-): boolean {
-  const a = pathParameter(start, end, first);
-  const b = pathParameter(start, end, last);
-  if (!(a > 0 && b < 1 && (first === last || a < b))) {
-    return false;
-  }
-  const left = pointAt(start - from, end - from, a);
-  const right = pointAt(start - to, end - to, b);
-  return start < end
-    ? isDistinctLineSpan(start - from, left) && isDistinctLineSpan(right, end - to)
-    : isDistinctLineSpan(left, start - from) && isDistinctLineSpan(end - to, right);
-}
-
-/** At most Uint32 cells. Full interior slices are 16 units apart, so
- * only the two partial ends can collapse. Check both path orientations. */
-function representable({ origin, min, max, first, last }: AxisRange): boolean {
-  const lo = boundary(origin, first);
-  if (first === last) {
-    return isDistinctLineSpan(min - lo, max - lo);
-  }
-  const next = boundary(origin, first + 1);
-  const hi = boundary(origin, last);
-  return cuts(min, max, lo, hi, next, hi) && cuts(max, min, hi, lo, hi, next);
-}
-
 function drawable(points: Point[], origin: Point): boolean {
   let count = 0;
   for (let i = 1; i < points.length; i++) {
@@ -221,7 +189,7 @@ function drawable(points: Point[], origin: Point): boolean {
     const axis = a.u === b.u ? 'v' : 'u';
     const range = axisRange(origin[axis], Math.min(a[axis], b[axis]), Math.max(a[axis], b[axis]));
     count += range.last - range.first + 1;
-    if (count > 0xffff_ffff || !representable(range)) {
+    if (count > 0xffff_ffff || !representablePath(range)) {
       return false;
     }
   }

@@ -1,16 +1,8 @@
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { GLYPH_COUNT, glyphIndex, glyphTable, kernPairs } from '../src/labels/font-data.js';
-import {
-  FONT_HEIGHT,
-  FONT_RANGE,
-  FONT_WIDTH,
-  fontPixels,
-  isBaseText,
-  measureLabel,
-  writeGlyphs,
-  type Glyph,
-} from '../src/labels/font.js';
+import { GLYPH_COUNT, glyphIndex, glyphTable, kernPairs } from '../src/labels/font-metrics.js';
+import { FONT_HEIGHT, FONT_RANGE, FONT_WIDTH, fontPixels } from '../src/labels/font-pixels.js';
+import { isBaseText, measureLabel, writeGlyphs, type Glyph } from '../src/labels/font.js';
 
 it('decodes the linear MSDF once and only when requested', () => {
   const decode = vi.spyOn(globalThis, 'atob');

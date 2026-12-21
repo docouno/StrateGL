@@ -4,15 +4,8 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { AssemblyDetail } from '../world/types.js';
-import {
-  FONT_HEIGHT,
-  FONT_RANGE,
-  FONT_WIDTH,
-  fontPixels,
-  measureLabel,
-  writeGlyphs,
-  type Glyph,
-} from './font.js';
+import { FONT_HEIGHT, FONT_RANGE, FONT_WIDTH, fontPixels } from './font-pixels.js';
+import { measureLabel, writeGlyphs, type Glyph } from './font.js';
 import type { DynamicText } from './dynamic-text.js';
 import type { LabelMetrics } from './raster.js';
 import type { Measurement } from './text-cache.js';
