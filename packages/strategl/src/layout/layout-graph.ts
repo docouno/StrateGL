@@ -52,10 +52,7 @@ function readOptions(options: LocalLayoutOptions) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Invalid layout options');
   }
-  const { origin, gap, padding, minFreeSlots = 1, reserveRatio = 0.1, placementMode } = options;
-  if (placementMode !== undefined && typeof placementMode !== 'function') {
-    throw new Error('Expected a placementMode function');
-  }
+  const origin = options.origin;
   if (origin === null) {
     throw new Error('Invalid origin');
   }
@@ -63,6 +60,10 @@ function readOptions(options: LocalLayoutOptions) {
   const v = origin === undefined ? 0 : origin.v;
   safeInteger(u, 'origin.u');
   safeInteger(v, 'origin.v');
+  const { gap, padding, minFreeSlots = 1, reserveRatio = 0.1, placementMode } = options;
+  if (placementMode !== undefined && typeof placementMode !== 'function') {
+    throw new Error('Expected a placementMode function');
+  }
   if (gap !== undefined) {
     safeInteger(gap, 'gap', 1);
   }

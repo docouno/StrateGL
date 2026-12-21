@@ -207,6 +207,25 @@ it('uses the checked layout values throughout the tree', () => {
   expect([uReads, reserveReads]).toEqual([1, 1]);
 });
 
+it('captures both origin coordinates before the next option reuses the point', () => {
+  function options(u: number) {
+    const point = { u, v: -2 };
+    return {
+      get origin() {
+        return point;
+      },
+      get placementMode() {
+        point.u = 0;
+        point.v = 0;
+        return () => 'docked' as const;
+      },
+    };
+  }
+  const expected = layoutGraph(nested, { origin: { u: 7, v: -2 }, placementMode: () => 'docked' });
+  expect.soft(layoutGraph(nested, options(7))).toEqual(expected);
+  expect(() => layoutGraph(nested, options(0.5))).toThrow('origin.u');
+});
+
 it('keeps 10,000 wrappers coincident and leaves the first branching profile unchanged', () => {
   const wrappers = Array.from({ length: 10000 }, (_, i) => ({
     id: 'w' + i,
