@@ -6,6 +6,7 @@ import {
   arrowRadius,
   diagramReadingZoom,
   diagramEm,
+  textSize,
 } from '../layout/diagram-geometry.js';
 import type { CheckedDiagram } from '../layout/diagram.js';
 import type { PlanDiagram } from '../layout/diagram-model.js';
@@ -20,17 +21,14 @@ import { routeOverlay, type RouteOverlay } from './routing.js';
 import { addPolyline, stepPath } from './lines.js';
 
 export function isDiagram(scene: unknown): scene is PlanDiagram {
-  if (typeof scene !== 'object' || !scene || !('kind' in scene)) {
+  if (typeof scene !== 'object' || scene === null) {
     return false;
   }
   const kind = Object.getOwnPropertyDescriptor(scene, 'kind');
-  check(
-    kind !== undefined &&
-      Object.hasOwn(kind, 'value') &&
-      kind.value === 'diagram' &&
-      !('schemaVersion' in scene || 'source' in scene),
-    'Invalid or mixed diagram source',
-  );
+  if (!kind || !Object.hasOwn(kind, 'value') || kind.value !== 'diagram') {
+    return false;
+  }
+  check(!('schemaVersion' in scene || 'source' in scene), 'Mixed diagram source');
   return true;
 }
 
@@ -77,16 +75,19 @@ export function packDiagram({ diagram, origin, spanU, spanV }: CheckedDiagram): 
 }
 
 interface Run {
+  readonly originU: number;
+  readonly originV: number;
+  visited: number;
   readonly u: number;
   readonly v: number;
   readonly metrics: BaseMetrics;
   readonly glyphs: Glyph[];
 }
 
-function run(u: number, v: number, metrics: BaseMetrics): Run {
+function run(originU: number, originV: number, u: number, v: number, metrics: BaseMetrics): Run {
   const glyphs: Glyph[] = [];
   writeGlyphs(metrics, glyphs);
-  return { u, v, metrics, glyphs };
+  return { originU, originV, u, v, metrics, glyphs, visited: 0 };
 }
 
 function stroke(rows: number[]): PolylineBatch {
@@ -136,7 +137,7 @@ export function prepareDiagramPages(
   const batches = createBatches();
   batches.msdf = true;
   batches.screen = new Float32Array(labels.reduce((count, m) => count + m.count, 0) * LABEL_STRIDE);
-  let overhang = 0;
+  let pass = 0;
   const cells = new Map<string, number>();
   const pages = snapshot.chunks.map((chunk, index) => {
     const { ground, nodes, origin, geometryRevision } = chunk;
@@ -153,7 +154,7 @@ export function prepareDiagramPages(
         h = nodes.spanV[i]!;
       const rank = nodes.entityIndex[i]!;
       addPolyline(outlines, stepPath(u, v, w, h, diagram.steps[rank]!.shape === 'diamond'), true);
-      runs.push(run(u + w / 2, v + h / 2, labels[rank]!));
+      runs.push(run(originU, originV, u + w / 2, v + h / 2, labels[rank]!));
     }
     const x = ground.minU[0]!,
       y = ground.minV[0]!;
@@ -175,23 +176,35 @@ export function prepareDiagramPages(
       register(arrowId, { ...head, polylines: [stroke(arrows)] });
     }
     cells.set(chunk.cellU + ',' + chunk.cellV, index);
-    return { prefix, originU, originV, runs, lineId, arrowId };
+    return { prefix, runs, lineId, arrowId };
   });
   let next = diagram.steps.length;
   for (const { exit } of diagram.connections) {
     if (!exit) {
       continue;
     }
-    const key = cellAt(exit.u, snapshot.origin.u) + ',' + cellAt(exit.v, snapshot.origin.v);
-    const page = pages[cells.get(key)!]!;
+    // The reading box is the largest world extent of this label at any
+    // zoom. Share its run across touched cells so a visible tail doesn't
+    // enlarge the frustum for unrelated strokes, highlights or ground.
     const metrics = labels[next++]!;
-    overhang = Math.max(overhang, metrics.right, metrics.bottom);
-    page.runs.push(run(exit.u - page.originU, exit.v - page.originV, metrics));
+    const label = run(exit.u, exit.v, 0, 0, metrics);
+    const [width, height] = textSize(metrics);
+    const { u, v } = snapshot.origin;
+    const right = cellAt(exit.u + width / 2, u);
+    const bottom = cellAt(exit.v + height / 2, v);
+    for (let y = cellAt(exit.v - height / 2, v); y <= bottom; y++) {
+      for (let x = cellAt(exit.u - width / 2, u); x <= right; x++) {
+        const cell = cells.get(x + ',' + y);
+        if (cell !== undefined) {
+          pages[cell]!.runs.push(label);
+        }
+      }
+    }
   }
 
   const diagramPages: DiagramPages = {
     marginCss(scale) {
-      return 6 + Math.max(arrowLength * scale, overhang * diagramEm);
+      return 6 + (tipsVisible(scale) ? arrowLength * scale : 0);
     },
     prepareText(view, chunks) {
       const { camera } = view;
@@ -201,9 +214,14 @@ export function prepareDiagramPages(
       const em = diagramEm * Math.min(1, camera.zoom / diagramReadingZoom);
       const { widthCss, heightCss } = camera;
       let count = 0;
+      pass++;
       for (const index of chunks) {
-        const { originU, originV, runs } = pages[index]!;
-        for (const { u, v, glyphs, metrics } of runs) {
+        for (const label of pages[index]!.runs) {
+          if (label.visited === pass) {
+            continue;
+          }
+          label.visited = pass;
+          const { originU, originV, u, v, glyphs, metrics } = label;
           const x = widthCss / 2 + (originU - camera.centerU + u) * camera.zoom;
           const y = heightCss / 2 + (originV - camera.centerV + v) * camera.zoom;
           if (

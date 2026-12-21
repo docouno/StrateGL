@@ -6,7 +6,7 @@ import {
   type SceneSnapshot,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import { describePlanTarget, installedRevision, readPlan, type PlanState } from './plan-view.js';
+import { installedRevision, readPlan, type PlanState } from './plan-view.js';
 import { routedPlan, type RoutedPlan } from './routed-plan.js';
 import { observeFrame, observePlan, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
@@ -94,11 +94,6 @@ export function openSession(
         };
   const engine = mount(host, {
     ...initialSource,
-    accessibility: {
-      describeTarget(target) {
-        return prepared?.kind === 'diagram' ? describePlanTarget(engine, target) : '';
-      },
-    },
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {

@@ -1067,7 +1067,9 @@ function resolveObject(
     if (scratch.steps?.[rank]?.shape === 'diamond') {
       const dx = edgeMinusRay(u, spanU / 2, localRay[0]!, localRay[1]!);
       const dy = edgeMinusRay(v, spanV / 2, localRay[2]!, localRay[3]!);
-      if (Math.abs((2 * dx) / spanU) + Math.abs((2 * dy) / spanV) > 1) {
+      // Projection and the two normalized distances can round a point
+      // on the closed edge just above one.
+      if (Math.abs((2 * dx) / spanU) + Math.abs((2 * dy) / spanV) > 1 + 8 * Number.EPSILON) {
         return MISS;
       }
     }

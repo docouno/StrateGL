@@ -1,6 +1,6 @@
-import type { Engine, FocusTargetInfo } from 'strategl';
+import type { Engine } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import { fork, type Revision, type RoutedPlan } from './routed-plan.js';
+import type { Revision, RoutedPlan } from './routed-plan.js';
 
 export interface PlanState {
   kind: 'diagram';
@@ -24,19 +24,6 @@ export function installedRevision(engine: Engine): Revision | null {
   return null;
 }
 
-const names = { A: fork('A').titles, B: fork('B').titles };
-
-export function describePlanTarget(engine: Engine, target: FocusTargetInfo): string {
-  if (target.kind === 'container' && target.id === 'review') {
-    return 'Routed plan';
-  }
-  if (target.kind !== 'node' || target.containerId !== 'review') {
-    return '';
-  }
-  const revision = installedRevision(engine);
-  return revision ? (names[revision][target.id] ?? '') : '';
-}
-
 export function readPlan(engine: Engine, host: HTMLElement, { diagram }: RoutedPlan, id?: string) {
   const { interaction } = engine;
   const root = interaction.getTarget(diagram.containerId)!.bounds;
@@ -45,7 +32,8 @@ export function readPlan(engine: Engine, host: HTMLElement, { diagram }: RoutedP
   if (
     id ||
     (root.maxU - root.minU) * zoom > host.clientWidth ||
-    (root.maxV - root.minV) * zoom > host.clientHeight
+    // Keep the centered sheet clear of the top bar and bottom HUD.
+    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56
   ) {
     const focus = interaction.focusedId;
     const step =

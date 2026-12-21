@@ -409,6 +409,7 @@ export function attachRuntimeAccessibility(
   keys?: SurfaceKeys,
   explicitReceiver?: object,
   onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+  nodeName?: (id: string) => string | undefined,
 ): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
     validateOptions(options, explicitReceiver);
@@ -432,7 +433,12 @@ export function attachRuntimeAccessibility(
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
   const displayName = (target: FocusTargetInfo): string => {
     const name = describeTarget && Reflect.apply(describeTarget, receiver, [target]);
-    return name?.trim() ? name : defaultDescription(target);
+    if (name?.trim()) {
+      return name;
+    }
+    return (
+      (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target)
+    );
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
   const hostLabelledBy = surface.getAttribute('aria-labelledby');

@@ -1,12 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import {
-  mount,
-  type Engine,
-  type FocusTargetInfo,
-  type PlanDiagram,
-  type RenderBackendState,
-} from 'strategl';
+import { mount, type Engine, type PlanDiagram, type RenderBackendState } from 'strategl';
 import { layoutDiagram } from 'strategl/layout';
 import { Workbench } from './Workbench';
 
@@ -27,20 +21,12 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
   const flyTo = vi.fn();
   const descriptions: string[] = [];
   vi.mocked(mount).mockImplementation((host, options) => {
+    // A global description callback would also require map hierarchy
+    // positions on every pointer selection.
+    expect(options.accessibility?.describeTarget).toBeUndefined();
     host.append(document.createElement('canvas'));
     let state: RenderBackendState = 'ready';
     let current = options.scene as PlanDiagram | null;
-    const target: FocusTargetInfo = {
-      kind: 'node',
-      id: 'apply',
-      containerId: 'review',
-      fragmentId: 'review',
-      selected: true,
-      level: 2,
-      posInSet: 2,
-      setSize: 5,
-      childCount: 0,
-    };
     const interaction = {
       getTarget(id: string) {
         return current &&
@@ -65,7 +51,7 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
           }));
         }
         current = next;
-        descriptions.push(options.accessibility!.describeTarget!(target));
+        descriptions.push(current.steps.find((s) => s.id === 'apply')!.text);
         if (failure === 'failed') {
           state = 'failed';
           options.onStateChange!(state);
@@ -97,7 +83,7 @@ it('keeps the previous sheet and its requested path on rejected geometry', async
   expect(highlight).toHaveBeenLastCalledWith(['check-skip', 'skip-join', 'join-end']);
 });
 
-it('uses the installed names during a failed notification and then traces the new path', async () => {
+it('publishes the installed steps and traces the new path after a failed notification', async () => {
   const { highlight, descriptions, control, flyTo } = await session('after');
   expect(screen.getByRole('alert').textContent).toMatch(/Notification failed.*test observer/);
   expect(descriptions).toEqual(['Apply the reviewed changes']);

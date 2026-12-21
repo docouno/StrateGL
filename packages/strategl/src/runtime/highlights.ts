@@ -97,6 +97,7 @@ interface Entry {
   readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
   readonly contours: Piece[];
+  sheetChunks?: Set<number>;
   ground?: Map<GroundContour, RetainedContour>;
   readonly decorations: Piece[];
   debugRows: number | undefined;
@@ -116,6 +117,7 @@ export interface RuntimeHighlights {
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
+  prepareSheet(chunks: readonly number[]): void;
   append(
     chunk: number,
     mode: ViewMode,
@@ -202,8 +204,9 @@ export function createHighlights(
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
+  const sheet = steps && direct ? direct.fragments[0] : undefined;
   const fragmentRows =
-    direct && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
+    direct && !sheet && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
   if (direct && fragmentRows) {
     for (let ci = 0; ci < direct.chunks.length; ci++) {
       const fragments = direct.chunks[ci]!.ground.fragmentIndex;
@@ -616,6 +619,7 @@ export function createHighlights(
     }
     if (entry) {
       remove(entry.contours);
+      entry.sheetChunks?.clear();
       entry.isoShapes.clear();
       releaseGround(entry);
       entry.target = target;
@@ -1050,6 +1054,31 @@ export function createHighlights(
         prepareDebug(entry);
       }
       flush();
+    },
+    prepareSheet(chunks) {
+      // A diagram has one fragment. Build its outline on first sight
+      // of each cell while the sheet has an interaction role.
+      const entry = sheet && entries.get(sheet.logicalContainerId);
+      if (!entry || !direct) {
+        return;
+      }
+      const seen = (entry.sheetChunks ??= new Set());
+      const role = dominantRole(entry.target);
+      for (const index of chunks) {
+        if (seen.has(index)) {
+          continue;
+        }
+        seen.add(index);
+        const chunk = direct.chunks[index]!;
+        const segments: number[] = [];
+        appendFragmentPerimeter(segments, direct.origin, chunk, sheet);
+        if (segments.length) {
+          entry.contours.push(write(index, 'ground', 0, 'container', role, segments, chunk.origin));
+        }
+      }
+      if (dirty.size) {
+        flush();
+      }
     },
     append(chunk, mode, detail, out, offset) {
       if (disposed) {

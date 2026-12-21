@@ -22,12 +22,7 @@ import { drawPlan } from './plan-diagram.mjs';
 
 export function showPlan(host) {
   const first = drawPlan('Check', 1);
-  const engine = mount(host, {
-    scene: first,
-    accessibility: {
-      describeTarget: ({ id }) => first.steps.find((step) => step.id === id)?.text ?? 'Review',
-    },
-  });
+  const engine = mount(host, { scene: first });
   const bounds = engine.interaction.getTarget(first.containerId).bounds;
   engine.flyTo({
     centerU: (bounds.minU + bounds.maxU) / 2,
@@ -41,7 +36,7 @@ export function showPlan(host) {
 }
 ```
 
-Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. For changing data, provide names from the **installed** revision as described under [replacing a sheet](#replace-a-sheet).
+Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
 
 ## Write a strategy
 
@@ -84,4 +79,4 @@ Calling the command outside a diagram, passing a sparse array or including any i
 
 Run the strategy again after an edit and call `engine.setScene(next)`. The engine validates and copies the sheet again before installation. It never keeps the application input or calls the strategy on pan, zoom or highlight. A strategy exception propagates. Invalid geometry or text throws `RangeError` before replacing a live sheet. Keep the previous UI and path on rejection.
 
-Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) can distinguish its documents by checking the live targets for `skip` and `hold`. It also resolves accessible names during publication. If the renderer has failed or the installed document cannot be identified, disable document actions.
+Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) can distinguish its documents by checking the live targets for `skip` and `hold`. If the renderer has failed or the installed document cannot be identified, disable document actions.

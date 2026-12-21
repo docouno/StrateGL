@@ -421,7 +421,7 @@ export function installEngine(
   }
   const drawing = hasDiagram ? checkDiagram(initial) : undefined;
   const source = hasDiagram ? packDiagram(drawing!) : initial;
-  const isPyramid = !!source && isSource(source);
+  const isPyramid = source != null && isSource(source);
   const snapshot = source && !isPyramid ? source : null;
   check(
     snapshot !== null || options.routing === undefined,
@@ -661,6 +661,7 @@ export function installEngine(
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedRoute | undefined;
+  let diagramCommand = 0;
   let residentRoute: RequestedRoute | undefined;
   let patchGeneration = 0;
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
@@ -1417,9 +1418,19 @@ export function installEngine(
         }
         return;
       }
-      if (updates) {
-        stagedHighlights = overlay;
-        batchHighlights(() => overlay!.apply(updates));
+      const sheet = binding.kind === 'explicit' && binding.diagram;
+      if (updates || sheet) {
+        if (updates) {
+          stagedHighlights = overlay;
+        }
+        batchHighlights(() => {
+          if (updates) {
+            overlay!.apply(updates);
+          }
+          if (sheet) {
+            overlay!.prepareSheet(chunks);
+          }
+        });
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
           if (frameReady()) {
@@ -2588,6 +2599,17 @@ export function installEngine(
       keys,
       accessibilityOptions?.receiver,
       attachInput,
+      (id) => {
+        if (scene?.kind !== 'explicit' || !scene.drawing) {
+          return undefined;
+        }
+        // The installed sheet owns the text, even during setScene callbacks.
+        const { slots, containerCount } = scene.targets;
+        const slot = slots.get(id);
+        return slot === undefined
+          ? undefined
+          : scene.drawing.diagram.steps[slot - containerCount]?.text;
+      },
     );
 
     function attachInput(handle: RuntimeAccessibilityHandle) {
@@ -2948,6 +2970,7 @@ export function installEngine(
         'Expected an installed diagram',
       );
       const current = scene;
+      const command = diagramCommand;
       const prior = requested;
       const next = prepareDiagramHighlight(
         scene.drawing,
@@ -2955,7 +2978,13 @@ export function installEngine(
         connectionIds,
         prior && 'ids' in prior ? prior : undefined,
       );
-      if (scene !== current || requested !== prior || next === prior) {
+      // Reading the input can reenter this command. Even a nested clear
+      // that leaves the same set wins, but an invalid request never does.
+      if (scene !== current || diagramCommand !== command) {
+        return;
+      }
+      diagramCommand++;
+      if (next === prior) {
         return;
       }
       requested = next;
