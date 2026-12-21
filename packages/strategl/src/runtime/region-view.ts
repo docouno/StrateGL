@@ -179,6 +179,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       for (const part of active) {
         const region = regions[part]!;
         view.detailChanged ||= previous?.level[part] !== selection.level[part];
+        // Empty technical sections keep their place in the cut but draw
+        // nothing. An empty primary still contributes ground and a target.
+        if (region.kind !== 'primary' && region.count === 0) {
+          continue;
+        }
         const owner = index.slots.get(region.id)!;
         if (region.kind === 'primary') {
           const parentId = snapshot.containers[owner]!.parentId;

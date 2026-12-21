@@ -101,9 +101,9 @@ function setup(side: number, slots: readonly Slot[], metric = 1, portHeight = 0)
     shown = views.prepare(camera, { level, active, requiredInstances: null }, shown);
     return shown;
   }
-  function hit([u, v]: Slot, z = 0) {
+  function hit([u, v]: Slot, z = 0, view = shown) {
     const { x, y } = camera.project(origin.u + u + 0.5, origin.v + v + 0.5, z, { x: 0, y: 0 });
-    return pickScene(binding, camera, x, y, 'full', undefined, shown);
+    return pickScene(binding, camera, x, y, 'full', undefined, view);
   }
   function publish(draft: PlacementDraft | PlacementReason) {
     if (typeof draft === 'string') {
@@ -181,6 +181,43 @@ function verifyDraws(actual: ReturnType<typeof setup>, rebuilt: ReturnType<typeo
     }
   }
 }
+
+it.each([
+  [17, 'plan', 11, 'full'],
+  [32, 'isometric', 6, 'coarse'],
+] as const)(
+  'ignores empty sections when reporting detail in a %i-column field',
+  (side, mode, zoom, detail) => {
+    const start: Slot = [2 * side - 1, 1];
+    const probe = setup(side, [start, [1, 1]]);
+    const { camera, binding, model } = probe;
+    const terminal = model.regionByRank[0]!;
+    const section = side === 17 ? terminal : model.regions[terminal]!.parent;
+    camera.setViewMode(mode);
+    camera.flyTo({ centerU: camera.centerU, centerV: camera.centerV, zoom }, 0);
+    const frame = () => drawPrepared(binding).replay(camera, 1)();
+    const before = frame();
+    const transaction = probe.move([3, 1]);
+    const moved = frame();
+    expect(model.regions[section]).toMatchObject({ kind: 'direct', count: 0 });
+    expect(model.regions[section]!.children).toHaveLength(side === 17 ? 0 : 2);
+    expect(moved.view.level[section]).toBe(SUMMARY);
+    expect(moved.view.detail).toBe(detail);
+    expect(moved.view.visibleInstances).toBe(2);
+    expect(moved.count).toBe(before.count);
+    expect(moved.view.targets.visible('n0')).toBe(true);
+    expect(probe.hit(start, 0, moved.view)).toMatchObject({ kind: 'container', id: 'field' });
+    probe.undo(transaction);
+    expect(frame().view.detail).toBe(detail);
+    expect(before.view.detail).toBe(detail);
+  },
+);
+
+it('keeps an empty primary in the summary and target set', () => {
+  const view = setup(8, []).show('leaves');
+  expect(view.detail).toBe('summary');
+  expect(view.targets.visible('field')).toBe(true);
+});
 
 it('splits a shared population, follows a moving peak and re-elects it after a height patch', () => {
   const start: Slot = [1, 1];
