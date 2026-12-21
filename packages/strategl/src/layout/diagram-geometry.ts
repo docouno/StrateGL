@@ -15,7 +15,9 @@ export const diagramReadingZoom = 48;
 export const diagramEm = 16;
 export const diagramRowLimit = 32_000;
 const padding = 6 / diagramReadingZoom;
-const clearance = 8 / diagramReadingZoom;
+const clearanceCss = 8;
+const clearance = clearanceCss / diagramReadingZoom;
+const cornerUncertainty = 4 * Number.EPSILON * clearance;
 const fieldMargin = 0.5;
 // One sixteenth of a CSS pixel at the maximum plan zoom.
 const packingTolerance = 2 ** -16;
@@ -99,7 +101,46 @@ function separation(start: number, end: number, left: number, right: number): nu
   return gap + (error + fast2SumErr(span, -extent, gap));
 }
 
-function distanceSquared(a: Box, b: Box, da = zero, db = zero): number {
+function distanceSquared(a: Box, b: Box): number {
+  const x = Math.max(0, a.left - b.right, b.left - a.right);
+  const y = Math.max(0, a.top - b.bottom, b.top - a.bottom);
+  return x * x + y * y;
+}
+
+// Only ambiguous corner distances need an exact comparison. Every finite
+// binary64 coordinate is an integer multiple of 2^-1074. Scale fractional
+// values in exact powers of two before converting, without overflowing.
+function clearsCorner(a: Part, b: Part): boolean {
+  function units(value: number): bigint {
+    let shift = 1074;
+    while (!Number.isInteger(value)) {
+      value *= 2 ** 512;
+      shift -= 512;
+    }
+    return BigInt(value) << BigInt(shift);
+  }
+  function edge(part: Part, side: keyof Box): bigint {
+    const zoom = BigInt(diagramReadingZoom);
+    const offset = part.offset[side];
+    // Arrow dimensions are specified in whole CSS pixels.
+    const delta =
+      part.kind === 'marker' ? units(offset * diagramReadingZoom) : units(offset) * zoom;
+    return units(part.anchor[side]) * zoom + delta;
+  }
+  const x =
+    a.anchor.left > b.anchor.left
+      ? edge(a, 'left') - edge(b, 'right')
+      : edge(b, 'left') - edge(a, 'right');
+  const y =
+    a.anchor.top > b.anchor.top
+      ? edge(a, 'top') - edge(b, 'bottom')
+      : edge(b, 'top') - edge(a, 'bottom');
+  return x * x + y * y >= units(clearanceCss) ** 2n;
+}
+
+function spacing(first: Part, second: Part): number {
+  const { anchor: a, offset: da } = first;
+  const { anchor: b, offset: db } = second;
   const x = Math.max(
     0,
     separation(a.left, b.right, da.left, db.right),
@@ -110,7 +151,15 @@ function distanceSquared(a: Box, b: Box, da = zero, db = zero): number {
     separation(a.top, b.bottom, da.top, db.bottom),
     separation(b.top, a.bottom, db.top, da.bottom),
   );
-  return x * x + y * y;
+  if (x === 0 || y === 0) {
+    return x + y;
+  }
+  const d = Math.sqrt(x * x + y * y);
+  // Rounding in both gaps, the squares, sum and root can straddle the threshold.
+  if (Math.abs(d - clearance) <= cornerUncertainty) {
+    return clearsCorner(first, second) ? Math.max(d, clearance) : 0;
+  }
+  return d;
 }
 
 function include(a: Box, b: Box): void {
@@ -285,12 +334,12 @@ function checkSpacing(
     for (let j = i + 1; j < parts.length; j++) {
       const b = parts[j]!;
       if (
-        separation(b.anchor[lo], a.anchor[hi], -reach, a.offset[hi]) >=
-        (lines.length ? gap : clearance)
+        separation(b.anchor[lo], a.anchor[hi], -reach, a.offset[hi]) >
+        Math.max(lines.length ? gap : clearance, clearance + cornerUncertainty)
       ) {
         break;
       }
-      const d = Math.sqrt(distanceSquared(a.anchor, b.anchor, a.offset, b.offset));
+      const d = spacing(a, b);
       if (d >= gap || attached(a, b)) {
         continue;
       }

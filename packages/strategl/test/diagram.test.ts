@@ -455,6 +455,35 @@ it('preserves step clearance when a distant step moves the sheet origin', () => 
   }
 });
 
+it('distinguishes diagonal corner gaps on either side of eight pixels', () => {
+  // Compare integer squared distances on the exact grid of these inputs.
+  const scale = 2 ** 75;
+  const units = (n: number) => BigInt(n * scale);
+  for (const [origin, u, v, width, height] of [
+    [-1, 0.00127, 0.00118, 0.9386804, 0.8467121400756203],
+    [0, 1, 1, 0.99668, 0.8333664038143035],
+  ] as const) {
+    for (const h of [height - 2 ** -53, height, height + 2 ** -53]) {
+      const plan = () =>
+        draw({
+          steps: [
+            { ...step('a', origin, origin), footprint: [width, h] },
+            { ...step('b', u, v), footprint: [1, 1] },
+          ],
+          segments: [],
+          connections: [],
+        });
+      const dx = units(u) - units(origin) - units(width);
+      const dy = units(v) - units(origin) - units(h);
+      if (36n * (dx * dx + dy * dy) < units(1) ** 2n) {
+        expect(plan).toThrow(/clearance/);
+      } else {
+        expect(plan().steps).toHaveLength(2);
+      }
+    }
+  }
+});
+
 it('keeps eight pixels between an arrow wing and either side of a step', () => {
   function approach(above: boolean, height: number) {
     return draw({
