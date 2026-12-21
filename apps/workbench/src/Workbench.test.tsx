@@ -85,8 +85,52 @@ describe('loading the benchmark', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
-    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }));
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }), 'change');
   });
+
+  it.each([false, true])(
+    'rolls back a rejected history entry during a benchmark (started=%s)',
+    async (started) => {
+      const { apply, resolve, pending } = await startLoading();
+      const previous = location.search;
+      if (started) {
+        const runBenchmark = vi.fn<typeof Benchmark.runBenchmark>(
+          ({ signal }) =>
+            new Promise((_, reject) =>
+              signal.addEventListener('abort', () => reject(new Error('Cancelled'))),
+            ),
+        );
+        await act(async () => {
+          resolve({ runBenchmark });
+          await pending;
+        });
+        expect(runBenchmark).toHaveBeenCalledOnce();
+      }
+      apply.mockImplementationOnce(() => {
+        throw new Error('Replacement rejected');
+      });
+      history.replaceState(null, '', '?scene=placement-modes&placement=docked&drawer=controls');
+      fireEvent.popState(window);
+      expect((await screen.findByRole('alert')).textContent).toContain('Replacement rejected');
+      expect(location.search).toBe(previous);
+      expect(screen.getByLabelText<HTMLSelectElement>('Scene preset').value).toBe(
+        'progressive-100k',
+      );
+      if (started) {
+        expect(apply).toHaveBeenLastCalledWith(
+          expect.objectContaining({ scene: 'progressive-100k' }),
+          'restore',
+        );
+      } else {
+        expect(apply).toHaveBeenCalledOnce();
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+      expect(apply).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scene: 'progressive-100k' }),
+        'change',
+      );
+    },
+  );
 
   it('applies deferred history navigation once and ignores a late import failure', async () => {
     const { apply, reject } = await startLoading();
@@ -129,13 +173,32 @@ it('keeps the placement control, history and active session in sync across failu
     expect(screen.queryByRole('alert')).toBeNull();
     expect(dock.getAttribute('aria-pressed')).toBe('true');
     expect(location.search).toBe(docked);
-    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ placement: 'docked' }));
+    expect(apply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ placement: 'docked' }),
+      'change',
+    );
 
     apply.mockImplementationOnce(reject);
     history.replaceState(null, '', base);
     fireEvent.popState(window);
     expect(location.search).toBe(docked);
     expect(dock.getAttribute('aria-pressed')).toBe('true');
+    // A source observer can navigate again before the accepted change returns.
+    apply
+      .mockImplementationOnce(() => {
+        history.replaceState(null, '', base);
+        fireEvent.popState(window);
+      })
+      .mockImplementationOnce(reject);
+    fireEvent.click(screen.getByRole('button', { name: 'Continuous' }));
+    expect(screen.getByRole('alert').textContent).toContain('Placement failed');
+    expect(location.search).toBe('?scene=placement-modes&placement=continuous&drawer=controls');
+    expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+    expect(apply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ placement: 'continuous' }),
+      'change',
+    );
     history.replaceState(null, '', base + '&placement=continuous&mode=plan');
     fireEvent.popState(window);
     expect(apply).toHaveBeenLastCalledWith(

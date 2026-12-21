@@ -7,7 +7,12 @@ import { MapActions } from './MapActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type SourceState, type WorkbenchSession } from './session.js';
+import {
+  openSession,
+  type SettingsAction,
+  type SourceState,
+  type WorkbenchSession,
+} from './session.js';
 import { defaultSettings, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
@@ -69,6 +74,49 @@ export function Workbench({
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
+  const pending = useRef<{ settings: Settings; action: SettingsAction } | null>(null);
+  const applying = useRef(false);
+
+  // Root reads and cancellations can synchronously navigate again. Compare
+  // each request against the last installed scene, including on failure.
+  const applyPending = useCallback((target: WorkbenchSession) => {
+    if (applying.current || !pending.current) {
+      return;
+    }
+    applying.current = true;
+    try {
+      while (pending.current) {
+        const { settings: next, action } = pending.current;
+        pending.current = null;
+        try {
+          target.apply(next, action);
+          latest.current = next;
+          if (!pending.current && action === 'change') {
+            writeLocation(next);
+          }
+          setError(null);
+        } catch (failure) {
+          let message = errorMessage(failure);
+          if (action === 'restore' && next !== latest.current) {
+            // The benchmark has replaced the scene. The rejected navigation
+            // left its temporary scene installed.
+            try {
+              target.apply(latest.current, 'restore');
+            } catch (restoreFailure) {
+              message = errorMessage(restoreFailure);
+            }
+          }
+          if (!pending.current && (action === 'navigate' || action === 'restore')) {
+            writeLocation(latest.current);
+          }
+          setError(message);
+        }
+      }
+    } finally {
+      applying.current = false;
+      setSettings(latest.current);
+    }
+  }, []);
 
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
@@ -105,9 +153,7 @@ export function Workbench({
         // Bind the history listener before applying that navigation, since
         // cancelling the old read can itself change the location.
         flushSync(() => setSession(owned));
-        if (initial !== latest.current) {
-          owned.apply(latest.current, 'navigate');
-        }
+        applyPending(owned);
       } catch (failure) {
         hud.state('failed');
         setBackend('failed');
@@ -120,7 +166,7 @@ export function Workbench({
       measurement.current = null;
       owned?.dispose();
     };
-  }, [hud]);
+  }, [applyPending, hud]);
 
   useEffect(
     () => () => {
@@ -132,42 +178,28 @@ export function Workbench({
   );
 
   const change = useCallback(
-    (patch: Partial<Settings>, action: 'change' | 'navigate' = 'change') => {
-      if (measurement.current && action === 'change') {
+    (patch: Partial<Settings>, action: SettingsAction = 'change') => {
+      if (measurement.current && action !== 'navigate') {
         return;
       }
-      const previous = latest.current;
-      const next = { ...previous, ...patch };
+      const next = { ...latest.current, ...patch };
       if (next.scene !== 'placement-modes') {
         next.placement = defaultSettings.placement;
       }
-      latest.current = next;
-      try {
-        if (action === 'change') {
-          session?.apply(next);
-        } else if (!measurement.current) {
-          session?.apply(next, 'navigate');
-        }
-      } catch (failure) {
-        latest.current = previous;
-        if (action === 'navigate') {
-          writeLocation(previous);
-        }
-        setError(errorMessage(failure));
-        return;
-      }
-      // The session can synchronously navigate again while replacing a source.
-      if (latest.current === next) {
+      if (failed) {
+        latest.current = next;
         setSettings(next);
         if (action === 'change') {
           writeLocation(next);
         }
-        if (!failed) {
-          setError(null);
-        }
+        return;
+      }
+      pending.current = { settings: next, action };
+      if (session && !measurement.current) {
+        applyPending(session);
       }
     },
-    [failed, session],
+    [applyPending, failed, session],
   );
 
   const returnFocus = useCallback(() => {
@@ -252,7 +284,6 @@ export function Workbench({
       return;
     }
     const controller = new AbortController();
-    const initial = latest.current;
     let started = false;
     let nextReport: typeof report = null;
     measurement.current = controller;
@@ -290,15 +321,13 @@ export function Workbench({
     } finally {
       if (measurement.current === controller) {
         measurement.current = null;
-        try {
-          if (started) {
-            session.apply(latest.current, 'restore');
-          } else if (latest.current !== initial) {
-            session.apply(latest.current, 'navigate');
-          }
-        } catch (failure) {
-          setError(errorMessage(failure));
+        if (started) {
+          pending.current = {
+            settings: pending.current?.settings ?? latest.current,
+            action: 'restore',
+          };
         }
+        applyPending(session);
         if (started) {
           hud.setQuiet(false);
         }
@@ -430,7 +459,7 @@ export function Workbench({
                       sceneFrameId={session.sceneFrameId}
                       disabled={backend === 'failed' || backend === 'disposed'}
                       partial={partial}
-                      onReopen={() => session.apply(latest.current, 'reopen')}
+                      onReopen={() => change({}, 'reopen')}
                       onFocused={() => {
                         if (
                           panel.current &&
@@ -445,7 +474,7 @@ export function Workbench({
                 }
                 source={source}
                 onRevoke={() => session?.revoke()}
-                onReopen={() => session?.apply(latest.current, 'reopen')}
+                onReopen={() => change({}, 'reopen')}
                 onChange={change}
                 onRun={() => {
                   benchmark().catch((failure: unknown) => setError(errorMessage(failure)));

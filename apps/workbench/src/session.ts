@@ -26,7 +26,7 @@ export type SourceState =
   | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
   | null;
 
-type Action = 'change' | 'navigate' | 'restore' | 'reopen';
+export type SettingsAction = 'change' | 'navigate' | 'restore' | 'reopen';
 
 export function openSession(
   host: HTMLElement,
@@ -180,7 +180,6 @@ export function openSession(
   resetView(initial);
   let applied = initial;
   let sceneFrameId = engine.getStats().frameId;
-  let pending: { settings: Settings; action: Action } | null = null;
 
   function installSource(settings: Settings, replace: boolean) {
     if (settings.scene === 'precomputed') {
@@ -237,7 +236,7 @@ export function openSession(
     }
   }
 
-  function applySettings(settings: Settings, action: Action) {
+  function apply(settings: Settings, action: SettingsAction = 'change') {
     // History and benchmark cleanup can bypass the disabled controls.
     if (!active || engine.getStats().state === 'failed') {
       return;
@@ -333,24 +332,7 @@ export function openSession(
         engine.revokeGraph();
       }
     },
-    apply(settings: Settings, action: Action = 'change') {
-      // A root read or cancellation can synchronously navigate again.
-      // Finish the installation before comparing the latest settings.
-      const nested = pending !== null;
-      pending = { settings, action };
-      if (nested) {
-        return;
-      }
-      try {
-        let current;
-        do {
-          current = pending;
-          applySettings(current.settings, current.action);
-        } while (pending !== current);
-      } finally {
-        pending = null;
-      }
-    },
+    apply,
     subscribeFrame(listener: (time: number) => void) {
       frameListener = listener;
       return () => {
