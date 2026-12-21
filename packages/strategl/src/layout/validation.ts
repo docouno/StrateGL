@@ -282,11 +282,11 @@ export function parentOrder(parents: ReadonlyMap<string, string | null>): string
   return ordered;
 }
 
-export type PortOwners = ReadonlyMap<string, ReadonlyMap<string, Port>>;
+type EdgeOwners = Pick<SceneIndex, 'primary' | 'placements' | 'ports'>;
 
 function checkEdgeEnd(
   end: EdgeEnd,
-  owners: PortOwners,
+  owners: EdgeOwners,
   edgeId: string,
   field: 'source' | 'target',
 ): EdgeEnd {
@@ -294,8 +294,10 @@ function checkEdgeEnd(
     throw new RangeError(`Invalid edge endpoint ${field} of ${edgeId}`);
   }
   const { entityId, portId } = end;
-  const ports = owners.get(entityId);
-  if (!ports || (portId !== undefined && !ports.has(portId))) {
+  if (
+    (!owners.placements.has(entityId) && !owners.primary.has(entityId)) ||
+    (portId !== undefined && !owners.ports.get(entityId)?.has(portId))
+  ) {
     throw new RangeError(`Unknown edge endpoint ${field} of ${edgeId}`);
   }
   return portId === undefined ? { entityId } : { entityId, portId };
@@ -344,7 +346,7 @@ export function readFootprint(
 
 function indexEdges(
   edges: readonly Edge[],
-  owners: PortOwners,
+  owners: EdgeOwners,
   visit: (edge: Edge) => void,
 ): Map<string, number> {
   const edgeIndices = new Map<string, number>();
@@ -396,6 +398,7 @@ export interface SceneIndex {
     string,
     Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'> & {
       readonly containerId: string;
+      claimed: boolean;
       spanU: number;
       spanV: number;
     }
@@ -420,15 +423,7 @@ function hasLazySize(node: Node): boolean {
 export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>): SceneIndex {
   const containers: Container[] = [];
   const parents = new Map<string, string | null>();
-  const owners = new Map<string, Map<string, Port>>();
   const ports = new Map<string, Map<string, Port>>();
-  const emptyNames = new Map<string, Port>();
-  function addOwner(id: string, names: Map<string, Port>): void {
-    unique(owners, id, names, 'entity ID');
-    if (names.size) {
-      ports.set(id, names);
-    }
-  }
   forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
     if (parentId !== null) {
       checkId(parentId, 'container.parentId');
@@ -456,10 +451,9 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
     finite(spanV, 'ground depth');
     const source = f.ports;
     const rows = source === undefined ? [] : drain(readPortSteps(source, logicalContainerId));
-    addOwner(
-      logicalContainerId,
-      rows.length ? drain(indexPortSteps(rows, spanU, spanV, logicalContainerId)) : emptyNames,
-    );
+    if (rows.length) {
+      ports.set(logicalContainerId, drain(indexPortSteps(rows, spanU, spanV, logicalContainerId)));
+    }
     fragments.push({
       fragmentId,
       logicalContainerId,
@@ -489,7 +483,16 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
     if (containerId === undefined) {
       throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
     }
-    const placement = { containerId, u, v, baseZ, heightEnvelope, spanU: 1, spanV: 1 };
+    const placement = {
+      containerId,
+      u,
+      v,
+      baseZ,
+      heightEnvelope,
+      claimed: false,
+      spanU: 1,
+      spanV: 1,
+    };
     unique(placements, entityId, placement, 'placement');
   });
 
@@ -524,9 +527,15 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
       if (!placement || placement.containerId !== containerId) {
         throw new RangeError(`Invalid placement of ${id}`);
       }
+      if (placement.claimed || primary.has(id)) {
+        throw new RangeError(`Duplicate entity ID: ${id}`);
+      }
+      placement.claimed = true;
       const source = node.ports;
       const rows = source === undefined ? [] : drain(readPortSteps(source, id));
-      addOwner(id, rows.length ? drain(portNameSteps(rows, id)) : emptyNames);
+      if (rows.length) {
+        ports.set(id, drain(portNameSteps(rows, id)));
+      }
       sources.set(node, id);
       if (deferred) {
         pending.set(id, node);
@@ -547,12 +556,16 @@ export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>
       }
     }
   }
+  // Each object claimed a distinct placement. Equal counts also rule out
+  // stale placements before the table is used to resolve edge endpoints.
   if (placements.size !== sources.size) {
     throw new RangeError('Unexpected placement');
   }
 
   const edges: Edge[] = [];
-  const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
+  const edgeIndices = indexEdges(scene.edges, { primary, placements, ports }, (edge) =>
+    edges.push(edge),
+  );
   return {
     containers,
     parents,

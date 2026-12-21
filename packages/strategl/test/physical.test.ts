@@ -91,6 +91,37 @@ function transfer(input: PlacedScene) {
   return { ...data, world };
 }
 
+it('matches placements to distinct owners across both object tables', () => {
+  const input = { ...scene(), edges: [], routes: [] };
+  const left = input.nodes[0]!;
+  const marker = { ...left, kind: 'fixture' };
+  const placement = input.placements[0]!;
+  // The totals still agree when two objects claim the same placement.
+  expect(() => packScene({ ...input, nodes: [left], landmarks: [marker] })).toThrow(
+    'Duplicate entity ID: left',
+  );
+  expect(() => packScene({ ...input, nodes: [left] })).toThrow('Unexpected placement');
+  expect(() =>
+    packScene({
+      ...input,
+      nodes: [{ ...left, id: 'root' }],
+      placements: [{ ...placement, entityId: 'root' }],
+    }),
+  ).toThrow('Duplicate entity ID: root');
+});
+
+it('resolves edges to owners with no ports and rejects nonexistent ports and owners', () => {
+  const input = scene();
+  const edge = input.edges[0]!;
+  const pack = (source: typeof edge.source) =>
+    packScene({ ...input, edges: [{ ...edge, source }], routes: [] });
+  for (const entityId of ['root', 'right']) {
+    expect(pack({ entityId }).edges[0]!.source).toEqual({ entityId });
+    expect(() => pack({ entityId, portId: 'end' })).toThrow('Unknown edge endpoint');
+  }
+  expect(() => pack({ entityId: 'floor' })).toThrow('Unknown edge endpoint');
+});
+
 it('requires the current scene schema independently of the spatial index schema', () => {
   const data = transfer(scene());
   expect(data.snapshot.schemaVersion).toBe(5);

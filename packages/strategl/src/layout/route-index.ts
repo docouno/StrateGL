@@ -30,7 +30,6 @@ import {
   tableSize,
   unique,
   verticalExtent,
-  type PortOwners,
 } from './validation.js';
 
 /** Physical ancestry only. Coincident wrappers retain their identity and have no run. */
@@ -54,6 +53,8 @@ export interface RouteEdgeEntry {
   readonly targetPort: string | undefined;
   readonly edge: Edge | undefined;
 }
+
+type PortOwners = ReadonlyMap<string, ReadonlyMap<string, Port>>;
 
 function readEnd(
   raw: unknown,
