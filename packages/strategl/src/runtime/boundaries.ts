@@ -2,7 +2,7 @@ import { CHUNK_SIZE } from '../layout/grid.js';
 import type { LayoutContact } from '../layout/model.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { SummaryTree } from '../layout/summary.js';
-import type { RenderChunk } from '../render/backend.js';
+import type { PolylineBatch, RenderChunk } from '../render/backend.js';
 
 interface Interval {
   readonly start: number;
@@ -126,12 +126,23 @@ export function prepareBoundaries(
     return { owner: model!.regions[primary]!.parent, primary };
   }
 
-  function line(id: string, chunk: Chunk, rows: number[]) {
+  // Keep the most recent pair for each integral cut in a chunk. The
+  // original endpoints also have to match: they determine the clipping
+  // parameters and the gap. Mesh identity can then span many anchors.
+  const shapes = new Map<
+    string,
+    { from: number; to: number; closed: PolylineBatch; open: PolylineBatch }
+  >();
+  function stroke(rows: number[]): PolylineBatch {
+    return { segments: new Float64Array(rows), color: 'outline', width, widthUnit: 'css' };
+  }
+
+  function line(id: string, chunk: Chunk, batch: PolylineBatch) {
     register(id, {
       originU: chunk.origin[0]!,
       originV: chunk.origin[1]!,
       geometryRevision: chunk.geometryRevision,
-      polylines: [{ segments: new Float64Array(rows), color: 'outline', width, widthUnit: 'css' }],
+      polylines: [batch],
     });
   }
 
@@ -150,22 +161,32 @@ export function prepareBoundaries(
     const last = Math.ceil((offset + end) / CHUNK_SIZE);
     const before = model && side(contact.beforeId, parentIndex);
     const after = model && side(contact.afterId, parentIndex);
+    function opening(rows: number[], anchor: number) {
+      section(rows, vertical, at, anchor, start, center - radius);
+      section(rows, vertical, at, anchor, center + radius, end);
+      return rows;
+    }
     for (let i = first; i < last; i++) {
       const chunk = chunks[vertical ? cell * rowsPerColumn + i : i * rowsPerColumn + cell]!;
       const anchor = i * CHUNK_SIZE - offset;
-      const rows = fixed.get(chunk) ?? [];
-      section(rows, vertical, at, anchor, start, center - radius);
-      section(rows, vertical, at, anchor, center + radius, end);
       if (!before || !after) {
-        fixed.set(chunk, rows);
+        fixed.set(chunk, opening(fixed.get(chunk) ?? [], anchor));
         continue;
+      }
+      const from = start - anchor;
+      const to = end - anchor;
+      const key = axis + at + ':' + Math.max(0, from) + ':' + Math.min(CHUNK_SIZE, to);
+      let shape = shapes.get(key);
+      if (!shape || shape.from !== from || shape.to !== to) {
+        const solid: number[] = [];
+        section(solid, vertical, at, anchor, start, end);
+        shape = { from, to, closed: stroke(solid), open: stroke(opening([], anchor)) };
+        shapes.set(key, shape);
       }
       const closed = namespace + ':wall:' + serial++;
       const open = closed + ':open';
-      const solid: number[] = [];
-      section(solid, vertical, at, anchor, start, end);
-      line(closed, chunk, solid);
-      line(open, chunk, rows);
+      line(closed, chunk, shape.closed);
+      line(open, chunk, shape.open);
       const lo = parent[along] + Math.max(start, anchor);
       const hi = parent[along] + Math.min(end, anchor + CHUNK_SIZE);
       const edge = parent[axis] + contact.at;

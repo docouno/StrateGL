@@ -45,6 +45,23 @@ function direct(snapshot: SceneSnapshot) {
   return chunks;
 }
 
+it('shares identical open and closed wall meshes across chunk anchors', () => {
+  const { binding, pages } = drawProbe(grid('docked'));
+  const ids = new Set<string>();
+  for (const walls of binding.lod!.walls!.values()) {
+    for (const { open, closed } of walls) {
+      ids.add(open);
+      ids.add(closed);
+    }
+  }
+  const batches = [...ids].map((id) => pages.get(id)!.polylines![0]!);
+  // 12 contacts, two chunks and two states. A local shape depends
+  // only on the axis, the half of the span and the opening.
+  expect(ids.size).toBe(48);
+  expect(new Set(batches.map((batch) => batch.segments.join(','))).size).toBe(8);
+  expect(new Set(batches).size).toBe(8);
+});
+
 // Inspect submitted segments, including the clip parameters. An opaque
 // overdraw would hide duplicates in the framebuffer.
 function intervals(
