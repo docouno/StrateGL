@@ -327,7 +327,9 @@ export function* assignSlots(
         continue;
       }
       let score = placed ? 0 : degree[i]!;
-      for (let j = 0; j < placed; j++) {
+      // An isolated member always ties at zero, even late in a full cell.
+      const neighbors = degree[i] === 0 ? 0 : placed;
+      for (let j = 0; j < neighbors; j++) {
         const otherPos = visit[j]!;
         const distance =
           Math.abs(slotU - slots[2 * otherPos]!) + Math.abs(slotV - slots[2 * otherPos + 1]!);

@@ -25,7 +25,7 @@ import type {
 } from './model.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
 import { drain } from './steps.js';
-import { farStepFor, NEAR_GRID_STEP } from './summary-grid.js';
+import { farStepFor } from './summary-grid.js';
 import { checkPort, ReadBudget, uint32 } from './validation.js';
 import {
   assignSlots,
@@ -85,62 +85,29 @@ export interface PlacementPlan extends LayoutPlanCore {
   readonly portalLinks: PortalLink[];
 }
 
-function rootOverviewStep(root: Box, totalEntities: number): number {
-  return farStepFor(0, 0, root.spanU, root.spanV, totalEntities).step;
-}
+// Membership is a property of the physical leaf. Neither the root's
+// overview resolution nor a change in ancestor spacing may reorder a leaf.
+const LOCAL_CELL = 8;
 
-function subCellAxis(delta: number, farStep: number, subCols: number): number {
-  const far = Math.floor(delta / farStep);
-  return far * subCols + Math.floor((delta - far * farStep) / NEAR_GRID_STEP);
-}
-
-function bucketUnitsDense(
-  start: number,
-  end: number,
-  total: number,
-  columns: number,
-  gridU: number,
-  gridV: number,
-  rootU: number,
-  rootV: number,
-  farStep: number,
-  subCols: number,
-  minCX: number,
-  minCY: number,
-  leafCols: number,
-  indexTable: Int32Array,
-  buckets: number[][],
-): void {
-  for (let i = start; i < end; i++) {
-    const row = Math.floor(i / columns);
-    const column = i - row * columns;
-    const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
-    const u = gridU + SLOT_PITCH * (column + inset);
-    const v = gridV + SLOT_PITCH * row;
-    const cx = subCellAxis(u - rootU, farStep, subCols) - minCX;
-    const cy = subCellAxis(v - rootV, farStep, subCols) - minCY;
-    const key = cy * leafCols + cx;
-    let idx = indexTable[key]!;
-    if (idx === 0) {
-      idx = buckets.push([]);
-      indexTable[key] = idx;
+function crossesOverview(slots: Float64Array, root: Box, step: number): boolean {
+  const x = Math.floor((slots[0]! - root.u) / step);
+  const y = Math.floor((slots[1]! - root.v) / step);
+  for (let i = 2; i < slots.length; i += 2) {
+    if (
+      Math.floor((slots[i]! - root.u) / step) !== x ||
+      Math.floor((slots[i + 1]! - root.v) / step) !== y
+    ) {
+      return true;
     }
-    buckets[idx - 1]!.push(u, v);
   }
+  return false;
 }
 
-/**
- * Enumerate occupied slots only. A cell can straddle leaves, so partition
- * each leaf separately, anchored at the published root rather than the leaf.
- * Sub-bucketing within each root overview cell keeps every SlotGroup inside
- * a single overview cell (near or far) while bounding assignSlots group size.
- */
 function* groupUnits(
   fragmentId: string,
   fragmentIndex: number,
-  columns: number,
-  gridU: number,
-  gridV: number,
+  leaf: Box,
+  grid: NonNullable<LayoutLeaf['grid']>,
   units: number[],
   root: Box,
   farStep: number,
@@ -150,6 +117,9 @@ function* groupUnits(
   scratch: AssignScratch,
   budget: ReadBudget,
 ): Generator<void> {
+  const { columns } = grid;
+  const gridU = leaf.u + grid.u;
+  const gridV = leaf.v + grid.v;
   const total = units.length;
   if (total === 1) {
     if (budget.spent()) {
@@ -165,72 +135,29 @@ function* groupUnits(
     });
     return;
   }
-  const rootU = root.u;
-  const rootV = root.v;
-  const subCols = Math.ceil(farStep / NEAR_GRID_STEP);
-  const minCX = subCellAxis(gridU - rootU, farStep, subCols);
-  const maxCX = subCellAxis(gridU + SLOT_PITCH * (columns - 1) - rootU, farStep, subCols);
-  const lastRow = Math.floor((total - 1) / columns);
-  const minCY = subCellAxis(gridV - rootV, farStep, subCols);
-  const maxCY = subCellAxis(gridV + SLOT_PITCH * lastRow - rootV, farStep, subCols);
-  const leafCols = maxCX - minCX + 1;
-  const leafRows = maxCY - minCY + 1;
-  let cellList: Iterable<number[]>;
-  if (leafCols * leafRows <= 262_144) {
-    const indexTable = new Int32Array(leafCols * leafRows);
-    const buckets: number[][] = [];
-    for (let start = 0; start < total;) {
-      const end = Math.min(total, start + budget.remaining);
-      bucketUnitsDense(
-        start,
-        end,
-        total,
-        columns,
-        gridU,
-        gridV,
-        rootU,
-        rootV,
-        farStep,
-        subCols,
-        minCX,
-        minCY,
-        leafCols,
-        indexTable,
-        buckets,
-      );
-      if (budget.spent(end - start)) {
-        yield;
-      }
-      start = end;
+  // The grid starts one unit from the left. Only the occupied columns
+  // need storage, even if a large reserve leaves most of the grid empty.
+  const stride = Math.ceil((Math.min(total, columns) * SLOT_PITCH) / LOCAL_CELL);
+  const firstBand = Math.floor(grid.v / LOCAL_CELL);
+  const cells: number[][] = [];
+  for (let i = 0; i < total; i++) {
+    if (budget.spent()) {
+      yield;
     }
-    cellList = buckets;
-  } else {
-    const stride = subCellAxis(root.spanU, farStep, subCols) + 1;
-    const cells = new Map<number, number[]>();
-    for (let i = 0; i < total; i++) {
-      if (budget.spent()) {
-        yield;
-      }
-      const row = Math.floor(i / columns);
-      const column = i - row * columns;
-      const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
-      const u = gridU + SLOT_PITCH * (column + inset);
-      const v = gridV + SLOT_PITCH * row;
-      const key =
-        subCellAxis(v - rootV, farStep, subCols) * stride +
-        subCellAxis(u - rootU, farStep, subCols);
-      let coords = cells.get(key);
-      if (!coords) {
-        coords = [];
-        cells.set(key, coords);
-      }
-      coords.push(u, v);
-    }
-    cellList = cells.values();
+    const row = Math.floor(i / columns);
+    // A partial odd row occupies the rightmost slots, in geometric order.
+    const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
+    const u = grid.u + SLOT_PITCH * (i - row * columns + inset);
+    const v = grid.v + SLOT_PITCH * row;
+    const key = (Math.floor(v / LOCAL_CELL) - firstBand) * stride + Math.floor(u / LOCAL_CELL);
+    (cells[key] ??= []).push(leaf.u + u, leaf.v + v);
   }
   const packed = new Float64Array(total * 2);
   let first = 0;
-  for (const coords of cellList) {
+  for (const coords of cells) {
+    if (!coords) {
+      continue;
+    }
     const count = coords.length >>> 1;
     if (budget.spent(count)) {
       yield;
@@ -243,8 +170,13 @@ function* groupUnits(
     const members = units.slice(first, first + count);
     first += count;
     const group: SlotGroup = { fragmentId, fragmentIndex, members, slots, spanU: 1, spanV: 1 };
-    if (count > 1 && members.includes(peakRank)) {
-      // Only scheduling depends on which object wins promotion.
+    // A deferred group contributes all its heights to one overview cell.
+    // Split only after assigning the entire local group, never before.
+    if (
+      count > 1 &&
+      peakRank >= 0 &&
+      (members.includes(peakRank) || crossesOverview(slots, root, farStep))
+    ) {
       const assigned = yield* assignSlots(group, links, scratch);
       for (let i = 0; i < assigned.length; i++) {
         groups.push({
@@ -338,7 +270,7 @@ function* planPrepared(
   const vs = groundAxisRange(root.v, root.v, endV);
   uint32((us.last + 1) * (vs.last + 1), 'ground chunk count');
 
-  const farStep = rootOverviewStep(root, owners.length);
+  const farStep = farStepFor(0, 0, root.spanU, root.spanV, owners.length).step;
   const fragments: SpatialFragment[] = [];
   const fragmentOwners = new Uint32Array(order.length);
   const groups: SlotGroup[] = [];
@@ -406,9 +338,8 @@ function* planPrepared(
         yield* groupUnits(
           fragmentId,
           fragmentIndex,
-          grid.columns,
-          lu + grid.u,
-          lv + grid.v,
+          leaf,
+          grid,
           units,
           root,
           farStep,

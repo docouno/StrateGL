@@ -328,7 +328,7 @@ it('reuses the primary ID in promoted, pending and multi-slot groups', () => {
   expect(scene.placements.every((p) => p.fragmentId === fragmentId)).toBe(true);
 });
 
-it('fixes sites and solves just the winning group without changing the final layout', () => {
+it('fixes sites and solves the winning and crossing groups without changing the final layout', () => {
   const tree = flat(128);
   const input: LayoutGraph = {
     ...tree,
@@ -377,41 +377,68 @@ it('supports an empty root and no pending assignment', () => {
   expect(finishLayout(plan)).toEqual(layoutGraph(input));
 });
 
-it('sub-buckets far-grid unit groups to 8-unit sub-cells when farStep > 8 is not a multiple of 8', () => {
-  // 5000 unit nodes produce a ~153x155 root whose farStep = ceil(155/16) = 10 (> 8, 10 % 8 !== 0).
-  const input = flat(5000);
+it('keeps leaf-local places when the root grid moves across them', () => {
+  const input = {
+    containers: [
+      { id: 'r', parentId: null },
+      { id: 'a', parentId: 'r' },
+      { id: 'b', parentId: 'r' },
+    ],
+    nodes: Array.from({ length: 18 }, (_, i) => ({
+      id: String(i),
+      containerId: i < 9 ? 'a' : 'b',
+    })),
+    landmarks: [],
+    edges: [],
+  };
   const graph = { ...input, edges: encodeEdges(input) };
-  const expected = layoutGraph(input);
-  const plan = planLayout(graph, {}, 0);
-  const root = plan.fragments[0]!;
-  const farStep = Math.max(8, Math.ceil(Math.max(root.spanU, root.spanV) / 16));
-  expect(farStep).toBeGreaterThan(8);
-  expect(farStep % 8).not.toBe(0);
-  for (const group of plan.groups) {
-    if (group.members.length > 1) {
-      expect(group.members.length).toBeLessThanOrEqual(16);
-      const pairs = slotPairs(group.slots);
-      // Every slot in a group must share one far cell AND one 8-unit sub-cell inside that far cell.
-      const farKeys = new Set(
-        pairs.map(
-          ([su, sv]) =>
-            Math.floor((su - root.u) / farStep) + ':' + Math.floor((sv - root.v) / farStep),
-        ),
-      );
-      expect(farKeys.size).toBe(1);
-      const subKeys = new Set(
-        pairs.map(([su, sv]) => {
-          const fu = Math.floor((su - root.u) / farStep);
-          const fv = Math.floor((sv - root.v) / farStep);
-          return (
-            Math.floor((su - root.u - fu * farStep) / 8) +
-            ':' +
-            Math.floor((sv - root.v - fv * farStep) / 8)
-          );
-        }),
-      );
-      expect(subKeys.size).toBe(1);
+  for (const padding of [1, 2, 8, 19, 71]) {
+    const plan = planLayout(graph, { padding }, 0);
+    const result = finishLayout(plan);
+    expect(result).toEqual(layoutGraph(input, { padding }));
+    for (const [rank, placement] of result.scene.placements.entries()) {
+      const leaf = result.leaves[rank < 9 ? 0 : 1]!;
+      const column = [0, 1, 2, 3, 3, 2, 1, 0, 0][rank % 9]!;
+      expect([placement.u - leaf.u, placement.v - leaf.v]).toEqual([
+        1 + 2 * column,
+        1 + 2 * Math.floor((rank % 9) / 4),
+      ]);
     }
   }
-  expect(finishLayout(plan)).toEqual(expected);
+});
+
+it('solves a whole local group when it crosses a far cell and defers the others', () => {
+  const input = flat(5000);
+  const graph = { ...input, edges: encodeEdges(input) };
+  const local = planLayout(graph);
+  const plan = planLayout(graph, {}, 0);
+  const root = plan.fragments[0]!;
+  const step = Math.ceil(Math.max(root.spanU, root.spanV) / 16);
+  expect(step).toBeGreaterThan(8);
+  expect(step % 8).not.toBe(0);
+  const scheduled = new Map<number, SlotGroup>();
+  for (const group of plan.groups) {
+    for (const rank of group.members) {
+      scheduled.set(rank, group);
+    }
+  }
+  let crossing = 0;
+  let deferred = 0;
+  for (const group of local.groups) {
+    const pairs = slotPairs(group.slots);
+    const cells = (width: number) =>
+      new Set(pairs.map(([u, v]) => Math.floor(u / width) + ':' + Math.floor(v / width)));
+    expect(cells(8).size).toBe(1);
+    expect(group.members.length).toBeLessThanOrEqual(16);
+    if (cells(step).size > 1 || group.members.includes(0)) {
+      if (!group.members.includes(0)) crossing++;
+      for (const rank of group.members) expect(scheduled.get(rank)!.members).toEqual([rank]);
+    } else {
+      if (group.members.length > 1) deferred++;
+      expect(scheduled.get(group.members[0]!)).toEqual(group);
+    }
+  }
+  expect(crossing).toBeGreaterThan(0);
+  expect(deferred).toBeGreaterThan(0);
+  expect(finishLayout(plan)).toEqual(finishLayout(local));
 });
