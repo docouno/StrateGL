@@ -38,9 +38,9 @@ A chunk stores a `Float64Array` origin in `[u, v, z]` order, with z origin 0. It
 
 ## Reading the snapshot
 
-`SceneSnapshot` uses schema version 5 for structured cloning within one package version. Readers reject a different schema or missing tables. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform. Both `leaves` and `branches` are required. A layout with a single leaf or only unary wrappers has no branch records. The columnar progressive producer leaves both arrays empty.
+`SceneSnapshot` uses schema version 5 for structured cloning within one package version. Readers reject other versions and require both `leaves` and `branches` arrays. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform. A layout with a single leaf or only unary wrappers has no branch records. The columnar progressive producer leaves both arrays empty.
 
-The records are plain cloneable data and add no transferable buffers. Packing checks the supplied parent links and the complete ordered set of contacts against the physical rectangles. The snapshot keeps the contacts and can reconstruct the parent links. Opening, indexing or installing a snapshot validates the topology even when routing is disabled, since the renderer uses the same contacts.
+The records are plain cloneable data and add no transferable buffers. Packing checks the supplied parent links and the complete ordered set of contacts against the physical rectangles. The snapshot keeps the contacts and can reconstruct the parent links. Opening, indexing or installing a snapshot validates the topology even when routing is disabled, since the renderer uses the same contacts. Use `openSnapshot` or `buildSpatialIndex` to validate a received snapshot. Picking with an existing index and collecting a transfer list check only the data they need.
 
 | Chunk table | One row represents | Columns |
 | --- | --- | --- |

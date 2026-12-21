@@ -487,6 +487,7 @@ export function packScene(
     : undefined;
   const bounds = emptyBounds();
   const size = { spanU: 1, spanV: 1 };
+  const indirectIds = new Map<object, string>();
   for (let row = 0; row < index.sources.length; row++) {
     const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
     const entityIndex = kind === 'nodes' ? row : row - index.nodes.length;
@@ -499,11 +500,19 @@ export function packScene(
       heightEnvelope: height,
     } = index.placements.get(id)!;
     const source = index.sources[row]!;
-    // A table may recycle a mutable row between slots. Check a stored
-    // identity without evaluating the original ID getter a second time.
+    // A row can reuse its last footprint for different IDs. Check stored
+    // IDs directly and remember indirect ones even if a getter caches its value.
+    const previous = indirectIds.get(source);
+    if (previous !== undefined) {
+      throw new RangeError(`Changed source identity for ${previous}`);
+    }
     const identity = Object.getOwnPropertyDescriptor(source, 'id');
-    if (identity && Object.hasOwn(identity, 'value') && identity.value !== id) {
-      throw new RangeError(`Changed source identity for ${id}`);
+    if (identity && Object.hasOwn(identity, 'value')) {
+      if (identity.value !== id) {
+        throw new RangeError(`Changed source identity for ${id}`);
+      }
+    } else {
+      indirectIds.set(source, id);
     }
     readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;

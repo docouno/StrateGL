@@ -295,20 +295,43 @@ it.each(['nodes', 'landmarks'] as const)(
   'rejects a reused %s record with different dimensions',
   (kind) => {
     const input = scene();
-    const shared = {};
-    const records = input.nodes.map((node, i) => ({
-      ...node,
-      kind: 'fixture',
-      footprint: i ? [1.5, 0.75] : [0.5, 1],
-    }));
-    const rows = records.slice();
-    records.forEach((record, i) => {
-      Object.defineProperty(rows, i, { get: () => Object.assign(shared, record) });
-    });
-    const source = { ...input, nodes: [], landmarks: [] };
-    Object.defineProperty(source, kind, { value: rows });
-    // Reusing the final width would incorrectly accept the first port.
-    expect(() => packScene(source)).toThrow('Changed source identity for left');
+    for (const identity of ['stored', 'getter', 'cached']) {
+      const rows = input.nodes.slice();
+      let active = 0;
+      const id = () => input.nodes[active]!.id;
+      const shared = {
+        kind: 'fixture',
+        containerId: 'root',
+        get ports() {
+          return input.nodes[active]!.ports;
+        },
+        get footprint() {
+          // A lazy row can cache its ID when it materializes its dimensions.
+          if (identity === 'cached') {
+            Object.defineProperty(this, 'id', { value: id() });
+          }
+          return active ? [1.5, 0.75] : [0.5, 1];
+        },
+      };
+      if (identity !== 'stored') {
+        Object.defineProperty(shared, 'id', { configurable: true, get: id });
+      }
+      for (let i = 0; i < rows.length; i++) {
+        Object.defineProperty(rows, i, {
+          get() {
+            active = i;
+            if (identity === 'stored') {
+              Object.assign(shared, { id: id() });
+            }
+            return shared;
+          },
+        });
+      }
+      const source = { ...input, nodes: [], landmarks: [] };
+      Object.defineProperty(source, kind, { value: rows });
+      // Reusing the final width would incorrectly accept the first port.
+      expect(() => packScene(source)).toThrow('Changed source identity for left');
+    }
   },
 );
 
