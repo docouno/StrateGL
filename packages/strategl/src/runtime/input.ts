@@ -337,7 +337,10 @@ export function attachRuntimeInput(
       return hit && { x, y, hit };
     },
     owns(x, y, sample) {
+      // A centered resize can leave the local point unchanged. The layout
+      // size must still match the frame that supplied the hit.
       return (
+        options.canPick() &&
         allowsPoint(x, y, surface.getBoundingClientRect()) &&
         local.x === sample.x &&
         local.y === sample.y

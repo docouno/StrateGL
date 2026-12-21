@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
+import { startFrames } from './runtime-fixture.js';
 
 test.afterEach(checkErrors);
 
@@ -103,6 +104,81 @@ for (const mode of ['plan', 'isometric'] as const) {
     });
   }
 }
+
+test('distinguishes a destination in a closed shadow root from an outside click', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { host, engine, mount } = window.runtimeLab;
+    const { scene, options, selections } = window.placementLab;
+    engine.dispose();
+    const shell = document.createElement('div');
+    shell.style.width = '640px';
+    document.body.append(shell);
+    const root = shell.attachShadow({ mode: 'closed' });
+    Object.assign(host.style, { width: '640px', height: '420px' });
+    const sibling = host.querySelector('#sentinel')!;
+    sibling.setAttribute(
+      'style',
+      'position:fixed; inset:0 auto auto 0; width:40px; height:40px; z-index:2',
+    );
+    root.append(host, sibling);
+    // Outside clicks must interrupt even when the map retains focus.
+    document.body.addEventListener('pointerdown', (event) => event.preventDefault());
+    const fresh = mount({
+      scene,
+      placement: options,
+      viewMode: 'plan',
+      interaction: { onSelectionChange: (event) => selections.push(event) },
+    });
+    fresh.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 48 }, 0);
+  });
+  await startFrames(page);
+  const start = await point(page, 1.5, 1.5);
+  const end = await point(page, 1.5, 3.5);
+  const begin = () => page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'));
+  await page.mouse.click(start.x, start.y);
+  await step(page);
+  // A control outside the tree overlaps the destination. The button at
+  // (16, 16) is a sibling inside the same closed tree.
+  await page.evaluate(({ x, y }) => {
+    const cover = document.createElement('button');
+    cover.id = 'cover';
+    Object.assign(cover.style, {
+      position: 'fixed',
+      left: x - 10 + 'px',
+      top: y - 10 + 'px',
+      width: '20px',
+      height: '20px',
+      zIndex: '2',
+    });
+    document.body.append(cover);
+  }, end);
+  for (const { x, y } of [end, { x: 16, y: 16 }]) {
+    expect(await begin()).toBeNull();
+    await page.mouse.click(x, y);
+    expect(await state(page)).toMatchObject({
+      revision: 0,
+      last: { reason: 'cancelled' },
+      preview: null,
+    });
+  }
+  await page.locator('#cover').evaluate((button) => button.remove());
+  expect(await begin()).toBeNull();
+  await page.mouse.move(end.x, end.y);
+  await step(page);
+  expect((await state(page)).preview).toMatchObject({ reason: null, target: slot(1, 3) });
+  await page.mouse.click(end.x, end.y);
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    revision: 1,
+    place: { slot: slot(1, 3), pinned: true },
+    selection: ['n0'],
+    proposals: 1,
+    changes: ['move'],
+  });
+});
 
 test('waits for the last visible destination and consumes Escape on both sides of release', async ({
   page,
@@ -266,6 +342,41 @@ test('rejects a control covering the destination before release or during canMov
   expect(await state(page)).toMatchObject({ place: moved, proposals: 0, changes: ['move'] });
 });
 
+test('rejects a resize during canMove even when the target stays centered', async ({ page }) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { host, engine, step } = window.runtimeLab;
+    const { scene, options, previews } = window.placementLab;
+    host.style.margin = '0 auto';
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (previews.at(-1)?.reason === null) {
+            host.style.width = '320px';
+          }
+          return true;
+        },
+      },
+    });
+    engine.flyTo({ centerU: 1.5, centerV: 3.5, zoom: 48 }, 0);
+    step();
+  });
+  const end = await point(page, 1.5, 3.5);
+  await drag(page, await point(page, 1.5, 1.5), end);
+  await step(page);
+  expect((await state(page)).preview).toMatchObject({ target: slot(1, 3), reason: null });
+  await page.mouse.up();
+  expect(
+    await page.evaluate(() => {
+      const { left, width } = window.runtimeLab.canvas.getBoundingClientRect();
+      return { width, center: left + width / 2 };
+    }),
+  ).toEqual({ width: 320, center: end.x });
+  await step(page);
+  expect(await state(page)).toMatchObject({ ...original, preview: null });
+});
+
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });
   const from = await point(page, 1.5, 1.5, 1.64175);
@@ -421,6 +532,52 @@ test('rejects a revoked permission on release and leaves the next gesture usable
   await step(page);
   expect(await state(page)).toMatchObject({ place: moved, proposals: 0, changes: ['move'] });
 });
+
+for (const action of ['releases', 'takes']) {
+  test(`stops placement when a parent ${action} pending pointer capture`, async ({ page }) => {
+    await placementPage(page);
+    const start = await point(page, 1.5, 1.5);
+    const end = await point(page, 1.5, 19.5);
+    const intercept = () =>
+      page.evaluate((action) => {
+        const { host, canvas } = window.runtimeLab;
+        host.addEventListener(
+          'pointerdown',
+          (event) => {
+            event.stopPropagation();
+            if (action === 'takes') {
+              host.setPointerCapture(event.pointerId);
+            } else {
+              canvas.parentElement!.releasePointerCapture(event.pointerId);
+            }
+          },
+          { once: true },
+        );
+      }, action);
+    await intercept();
+    await drag(page, start, end);
+    await step(page);
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject(original);
+    expect(await point(page, 1.5, 1.5)).toEqual(start);
+
+    // The first event after the press may be the release itself.
+    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+    await page.mouse.move(end.x, end.y);
+    await step(page);
+    await intercept();
+    await page.mouse.down();
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({
+      ...original,
+      last: { reason: 'cancelled' },
+      preview: null,
+    });
+    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.cancel())).toBe(false);
+  });
+}
 
 test('interrupts a captured drag on focus loss, pointer cancellation or a second contact', async ({
   page,

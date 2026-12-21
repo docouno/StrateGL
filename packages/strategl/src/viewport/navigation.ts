@@ -13,6 +13,7 @@ interface Contact {
   y: number;
   valid: boolean;
   readonly action: PointerAction | undefined;
+  readonly pendingCapture: AbortController | undefined;
 }
 
 /** A surface action may claim the whole contact or just its drag.
@@ -155,6 +156,23 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     return containsPoint(x, y, rect) && (pointer?.allowsPoint(x, y, rect) ?? true);
   }
 
+  function targetsSurface(event: PointerEvent): boolean {
+    const path = event.composedPath();
+    if (path.includes(surface)) {
+      return !pathHasControl(path, view);
+    }
+    // At window capture, a closed shadow ancestor hides the surface and
+    // its siblings alike. Check the actual hit from inside the tree.
+    let node = surface.getRootNode();
+    while (node instanceof view.ShadowRoot) {
+      if (node.mode === 'closed' && path.includes(node.host)) {
+        return allowsPoint(event.clientX, event.clientY, surface.getBoundingClientRect());
+      }
+      node = node.host.getRootNode();
+    }
+    return false;
+  }
+
   function updateScale(rect: DOMRectReadOnly): void {
     if (pointer) {
       const scale = pointer.scale();
@@ -229,6 +247,27 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  // A parent can release or take the pending capture later in pointerdown.
+  // Then no lostpointercapture fires and the next event may bypass this surface.
+  function watchPendingCapture(id: number): AbortController {
+    const pending = new view.AbortController();
+    const watch = { signal: pending.signal, capture: true, passive: true };
+    function verify(event: PointerEvent): void {
+      if (event.pointerId !== id) {
+        return;
+      }
+      if (!surface.hasPointerCapture(id)) {
+        cancel(event);
+      } else if (event.isTrusted) {
+        pending.abort();
+      }
+    }
+    view.addEventListener('pointermove', verify, watch);
+    view.addEventListener('pointerup', verify, watch);
+    view.addEventListener('pointercancel', verify, watch);
+    return pending;
+  }
+
   function down(event: PointerEvent): void {
     if (contactIndex(event.pointerId) >= 0) {
       return;
@@ -276,7 +315,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       throw error;
     }
-    const contact = { id: event.pointerId, x, y, valid: true, action: tap?.action };
+    const contact = {
+      id: event.pointerId,
+      x,
+      y,
+      valid: true,
+      action: tap?.action,
+      pendingCapture:
+        tap?.action && event.isTrusted ? watchPendingCapture(event.pointerId) : undefined,
+    };
     contacts.push(contact);
     dragging = contacts.length > 1;
     press = contact.action?.blocksTap ? null : tap;
@@ -453,13 +500,15 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     camera.panBy(dx / 2, dy / 2);
   }
 
-  function release(id: number): void {
+  function release({ id, pendingCapture }: Contact): void {
+    pendingCapture?.abort();
     if (surface.hasPointerCapture(id)) {
       surface.releasePointerCapture(id);
     }
   }
 
-  function end(index: number, id: number): void {
+  function end(index: number): void {
+    const contact = contacts[index]!;
     contacts.splice(index, 1);
     press = null;
     dragging = contacts.length > 0;
@@ -470,7 +519,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (index < 2) {
       pinch = null;
     }
-    release(id);
+    release(contact);
   }
 
   function up(event: PointerEvent): void {
@@ -518,7 +567,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
     const travel = dragging || crossed;
-    end(index, event.pointerId);
+    end(index);
     if (contact.action) {
       if (
         !accepted ||
@@ -548,7 +597,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
       const action = contacts[index]!.action;
-      end(index, event.pointerId);
+      end(index);
       if (action) {
         pointer!.interrupt();
       }
@@ -563,7 +612,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     press = null;
     dragging = false;
     while (contacts.length) {
-      release(contacts.pop()!.id);
+      release(contacts.pop()!);
     }
     pointer?.interrupt();
   }
@@ -687,7 +736,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           if (contacts.length || startingId !== undefined) {
             (secondaryDown ??= new WeakSet()).add(event);
             pointer.interrupt();
-          } else if (event.pointerType !== 'mouse' || !event.composedPath().includes(surface)) {
+          } else if (event.pointerType !== 'mouse' || !targetsSurface(event)) {
             pointer.interrupt();
           }
         }
@@ -720,7 +769,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       const index = contactIndex(id);
       if (index >= 0) {
-        end(index, id);
+        end(index);
       }
     },
     recheck() {
