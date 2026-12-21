@@ -1,3 +1,4 @@
+import { fast2SumErr } from '../finite.js';
 import { check } from '../guards.js';
 import type { BaseMetrics } from '../labels/font.js';
 import { fitsWorldOrigin } from '../render/limits.js';
@@ -85,19 +86,29 @@ function localOrigin({ steps, segments, connections }: DiagramLayout): Point {
 
 const zero = box(0, 0);
 
-// Subtract anchors before applying the widths and arrow offsets. Rounding
-// a distant step's far edge or summing its size with a wing offset first
-// can change the decision at exactly eight pixels.
+// Opposing corners are anchor + offset. Either subtraction can round
+// before cancellation, even on a small sheet with fractional step sizes.
+function separation(start: number, end: number, left: number, right: number): number {
+  const span = start - end;
+  if (span <= 0 || (left === 0 && right === 0)) {
+    return span;
+  }
+  const extent = right - left;
+  const gap = span - extent;
+  const error = fast2SumErr(start, -end, span) - fast2SumErr(right, -left, extent);
+  return gap + (error + fast2SumErr(span, -extent, gap));
+}
+
 function distanceSquared(a: Box, b: Box, da = zero, db = zero): number {
   const x = Math.max(
     0,
-    a.left - b.right - db.right + da.left,
-    b.left - a.right - da.right + db.left,
+    separation(a.left, b.right, da.left, db.right),
+    separation(b.left, a.right, db.left, da.right),
   );
   const y = Math.max(
     0,
-    a.top - b.bottom - db.bottom + da.top,
-    b.top - a.bottom - da.bottom + db.top,
+    separation(a.top, b.bottom, da.top, db.bottom),
+    separation(b.top, a.bottom, db.top, da.bottom),
   );
   return x * x + y * y;
 }
@@ -273,7 +284,10 @@ function checkSpacing(
     const a = parts[i]!;
     for (let j = i + 1; j < parts.length; j++) {
       const b = parts[j]!;
-      if (b.anchor[lo] - a.anchor[hi] - a.offset[hi] - reach >= (lines.length ? gap : clearance)) {
+      if (
+        separation(b.anchor[lo], a.anchor[hi], -reach, a.offset[hi]) >=
+        (lines.length ? gap : clearance)
+      ) {
         break;
       }
       const d = Math.sqrt(distanceSquared(a.anchor, b.anchor, a.offset, b.offset));

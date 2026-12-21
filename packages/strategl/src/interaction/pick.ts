@@ -1,3 +1,4 @@
+import { fast2SumErr } from '../finite.js';
 import {
   check,
   isAttachedArrayBuffer,
@@ -570,14 +571,6 @@ function collectCandidates(
       candidates.push(index, zExit);
     }
   }
-}
-
-/** Overflow-free Fast2Sum rounding error of a + b when sum is finite. */
-function fast2SumErr(a: number, b: number, sum: number): number {
-  if (!Number.isFinite(sum)) {
-    return 0;
-  }
-  return Math.abs(a) >= Math.abs(b) ? b - (sum - a) : a - (sum - b);
 }
 
 /** Writes (hi + lo) + delta as a normalized 106-bit pair at out[offset..offset+1]. */

@@ -300,17 +300,15 @@ it('validates required glyphs, real shape padding, ports and direction', () => {
 it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong order', () => {
   const { segments, connections, steps } = sheet();
   const right = connections[1]!;
-  for (const path of [
-    [],
-    ['b', '?'],
-    ['turn', 'b', 'tail'],
-    ['b', 'tail'],
-    ['b', 'turn', 'tail', 'tail'],
-  ]) {
+  for (const path of [[], ['b', '?'], ['turn', 'b', 'tail'], ['b', 'turn', 'tail', 'tail']]) {
     expect(() => draw({ connections: [connections[0]!, { ...right, segments: path }] })).toThrow(
       RangeError,
     );
   }
+  // Keep the original paths so every segment still has an owner.
+  expect(() =>
+    draw({ connections: [...connections, link('omitted', 'b', 'c', 'b', 'tail')] }),
+  ).toThrow(/Discontinuity at tail/);
   for (const turn of [
     line('turn', 0, 4, 4, 4),
     line('turn', 4, 4, 4, 4),
@@ -474,6 +472,28 @@ it('keeps eight pixels between an arrow wing and either side of a step', () => {
   }
   expect(approach(true, 0.75 - 2 ** -53).steps).toHaveLength(3);
   expect(() => approach(true, 0.75 + 2 ** -53)).toThrow(/clearance/);
+});
+
+it('preserves the wing clearance when the anchor difference rounds in either direction', () => {
+  for (const top of [0.13, 0.14, -0.89, -0.9]) {
+    const bottom = top > 0 ? 1 : 0;
+    const axis = bottom + 0.25;
+    const start = top > 0 ? 0 : -2.5;
+    const plan = (height: number) =>
+      draw({
+        steps: [
+          { ...step('a', 0, start, port('uMax', 1, axis - start)), footprint: [1, 3] },
+          { ...step('b', 5, axis, port('uMin', 0, 0)), footprint: [1, 1] },
+          { ...step('c', 4.75, top), footprint: [1, height] },
+        ],
+        segments: [line('p', 1, axis, 5, axis)],
+        connections: [link('p', 'a', 'b', 'p')],
+      });
+    const exact = bottom - top;
+    expect(plan(exact - 2 ** -53).steps).toHaveLength(3);
+    expect(plan(exact).steps).toHaveLength(3);
+    expect(() => plan(exact + 2 ** -53)).toThrow(/clearance/);
+  }
 });
 
 it('rejects a step that clears the axis and target but obstructs the arrow', () => {
