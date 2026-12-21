@@ -94,6 +94,10 @@ interface Exit {
   bounds: Box;
 }
 
+function touches(a: Box, b: Box): boolean {
+  return a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom;
+}
+
 function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<number, Box>): void {
   for (const exit of exits) {
     const { id, index, center, bounds } = exit;
@@ -109,11 +113,17 @@ function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<num
     const leader = alongU ? box(x, y, x, axis.top) : box(x, y, axis.left, y);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
-      check(distance(bounds, line) > 0, `Exit intersects line at ${id}`);
-      check(i === index || gap < distance(center, line), `Ambiguous exit of ${id}`);
+      if (touches(bounds, line)) {
+        throw new RangeError(`Exit intersects line at ${id}`);
+      }
+      if (i !== index && gap >= distance(center, line)) {
+        throw new RangeError(`Ambiguous exit of ${id}`);
+      }
     }
     function clear(other: Box) {
-      check(distance(bounds, other) > 0 && distance(leader, other) > 0, `Obstructed exit of ${id}`);
+      if (touches(bounds, other) || touches(leader, other)) {
+        throw new RangeError(`Obstructed exit of ${id}`);
+      }
     }
     for (const block of blocks) {
       clear(block);
@@ -129,56 +139,83 @@ function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<num
   }
 }
 
+interface Part {
+  kind: 'step' | 'line' | 'marker';
+  index: number;
+  bounds: Box;
+}
+
 function checkSpacing(
   layout: DiagramLayout,
   topology: DiagramTopology,
   lines: Box[],
   blocks: Box[],
   markers: Map<number, Box>,
+  wide: boolean,
 ): number {
   const { links } = topology;
   const { steps, segments } = layout;
+  const parts: Part[] = blocks.map((bounds, index) => ({ kind: 'step', index, bounds }));
   let gap = Infinity;
-  for (let i = 0; i < blocks.length; i++) {
-    for (let j = 0; j < i; j++) {
-      if (distance(blocks[i]!, blocks[j]!) < clearance) {
-        throw new RangeError(
-          `Insufficient clearance between steps ${steps[i]!.id} and ${steps[j]!.id}`,
-        );
-      }
-    }
-  }
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const { from, to } = links[i]!;
-    const { id } = segments[i]!;
     const arrow = markers.get(i);
     const length = line.right - line.left + (line.bottom - line.top);
-    check(length >= (arrow ? 12 / diagramReadingZoom : clearance), `Short segment ${id}`);
+    check(
+      length >= (arrow ? 12 / diagramReadingZoom : clearance),
+      `Short segment ${segments[i]!.id}`,
+    );
     gap = Math.min(gap, length);
-    for (let j = 0; j < blocks.length; j++) {
-      const block = blocks[j]!;
-      if (from.owner !== steps[j] && to.owner !== steps[j]) {
-        gap = Math.min(gap, distance(block, line));
-      }
-      if (arrow && to.owner !== steps[j] && distance(block, arrow) < clearance) {
-        throw new RangeError(`Marker near step at ${id}`);
-      }
+    parts.push({ kind: 'line', index: i, bounds: line });
+    if (arrow) {
+      parts.push({ kind: 'marker', index: i, bounds: arrow });
     }
-    for (let j = 0; j < i; j++) {
-      const other = links[j]!;
-      if (from !== other.from && from !== other.to && to !== other.from && to !== other.to) {
-        gap = Math.min(gap, distance(line, lines[j]!));
+  }
+
+  function attached(a: Part, b: Part): boolean {
+    if (a.kind === 'step') {
+      if (b.kind === 'step') {
+        return false;
       }
+      const step = steps[a.index]!;
+      const link = links[b.index]!;
+      return link.to.owner === step || (b.kind === 'line' && link.from.owner === step);
     }
-    check(gap >= clearance, `Crossing or insufficient clearance at segment ${id}`);
-    for (const [j, other] of markers) {
-      if (
-        i !== j &&
-        (distance(line, other) < clearance ||
-          (arrow && j < i && distance(arrow, other) < clearance))
-      ) {
-        throw new RangeError(`Obstructed marker at segment ${id}`);
+    if (b.kind === 'step') {
+      return attached(b, a);
+    }
+    if (a.kind === 'marker' || b.kind === 'marker') {
+      return a.index === b.index;
+    }
+    const { from, to } = links[a.index]!;
+    const other = links[b.index]!;
+    return from === other.from || from === other.to || to === other.from || to === other.to;
+  }
+
+  // Along the longer axis the next start bounds every remaining distance
+  // from below. Once that bound reaches the current gap, no later pair can
+  // violate clearance or change the visibility threshold.
+  const lo = wide ? 'left' : 'top';
+  const hi = wide ? 'right' : 'bottom';
+  parts.sort((a, b) => a.bounds[lo] - b.bounds[lo]);
+  for (let i = 0; i < parts.length; i++) {
+    const a = parts[i]!;
+    for (let j = i + 1; j < parts.length; j++) {
+      const b = parts[j]!;
+      if (b.bounds[lo] - a.bounds[hi] >= (lines.length ? gap : clearance)) {
+        break;
+      }
+      const d = distance(a.bounds, b.bounds);
+      if (d >= gap || attached(a, b)) {
+        continue;
+      }
+      if (d < clearance) {
+        throw new RangeError(
+          `Insufficient clearance between ${a.kind}[${a.index}] and ${b.kind}[${b.index}]`,
+        );
+      }
+      if ((a.kind === 'line' || b.kind === 'line') && a.kind !== 'marker' && b.kind !== 'marker') {
+        gap = d;
       }
     }
   }
@@ -308,7 +345,7 @@ export function checkDiagramGeometry(
   const spanU = horizontal.span,
     spanV = vertical.span;
   checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
-  let gap = checkSpacing(layout, topology, lines, blocks, markers);
+  let gap = checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV);
   checkExits(exits, lines, blocks, markers);
 
   // Steps alone store a Float32 lower corner. Recheck tight clearances
@@ -330,7 +367,7 @@ export function checkDiagramGeometry(
     }
   }
   if (shifted) {
-    gap = Math.min(gap, checkSpacing(layout, topology, lines, blocks, markers));
+    gap = Math.min(gap, checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV));
     checkExits(exits, lines, blocks, markers);
   }
   return { origin, spanU, spanV, gap };

@@ -269,6 +269,48 @@ it('requires a connected set of declared turns at a junction, including split cr
   ).toThrow(/Shared/);
 });
 
+it('reserves both arrow wings without using them to set the overview threshold', () => {
+  function parallel(gap: number, first: boolean, second: boolean) {
+    const offsets = [0.25, 0.25 + gap];
+    const ports = (left: boolean) =>
+      offsets.map((v, i) => port(left ? 'uMax' : 'uMin', left ? 3 : 0, v, String(i)));
+    return checkDiagram(
+      draw({
+        steps: [step('a', -3, 0, ...ports(true)), step('b', 5, 0, ...ports(false))],
+        segments: offsets.map((v, i) => line(String(i), 0, v, 5, v)),
+        connections: [first, second].map((directed, i) => ({
+          id: String(i),
+          source: { entityId: 'a', portId: String(i) },
+          target: { entityId: 'b', portId: String(i) },
+          directed,
+          segments: [String(i)],
+        })),
+      }),
+    ).gap;
+  }
+  expect(parallel(0.1875, false, false)).toBe(0.1875);
+  expect(() => parallel(0.1875, true, false)).toThrow(/clearance/);
+  expect(parallel(0.3125, false, true)).toBe(0.3125);
+  expect(() => parallel(0.3125, true, true)).toThrow(/clearance/);
+  expect(parallel(0.5, true, true)).toBe(0.5);
+});
+
+it('rejects a step that clears the axis and target but obstructs the arrow', () => {
+  function approach(directed: boolean) {
+    return draw({
+      steps: [
+        step('a', -1.5, 0, port('vMax', 1.5, 1)),
+        step('b', -1.5, 5, port('vMin', 1.5, 0)),
+        step('c', 0.1875, 3.8125),
+      ],
+      segments: [line('axis', 0, 1, 0, 5)],
+      connections: [{ ...link('ab', 'a', 'b', 'axis'), directed }],
+    });
+  }
+  expect(checkDiagram(approach(false)).gap).toBe(0.1875);
+  expect(() => approach(true)).toThrow(/clearance/);
+});
+
 it('associates each exit with one unambiguous, unobstructed first stroke', () => {
   const {
     steps: [a, b, c],
