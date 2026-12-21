@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   compileWorldPack,
   createInteractionController,
@@ -20,7 +20,13 @@ import {
   type SceneSnapshot,
 } from '../src/layout.js';
 import { routeEdgePath } from '../src/layout/edge-router.js';
-import { prepareExplicit, prepareScene, readSceneOptions } from '../src/runtime/scene.js';
+import * as validation from '../src/layout/validate-snapshot.js';
+import {
+  assertSnapshotUnchanged,
+  prepareExplicit,
+  prepareScene,
+  readSceneOptions,
+} from '../src/runtime/scene.js';
 
 const world = compileWorldPack(Prisms);
 
@@ -202,6 +208,50 @@ function readOnce<T extends object>(row: T, key: keyof T) {
     },
   });
 }
+
+it('edits the original records after discarding temporary validation geometry', () => {
+  const snapshot = packScene(junction());
+  const { nodes, landmarks, chunks } = snapshot;
+  for (const key of ['nodes', 'landmarks', 'chunks'] as const) {
+    readOnce(snapshot, key);
+  }
+  const validate = vi.spyOn(validation, 'validateSceneSnapshot');
+  const editor = openSnapshot(snapshot);
+  expect(validate).toHaveBeenCalledTimes(1);
+  const checked: unknown = validate.mock.results[0]!.value;
+  expect(checked).not.toHaveProperty('captured');
+  const node = editor.patchAttribute('right', 'value', 2)!;
+  const marker = editor.patchAttribute('wide', 'value', 3)!;
+  expect(chunks[node.chunk]!.nodes.entityIndex[node.row]).toBe(1);
+  expect(chunks[marker.chunk]!.landmarks.entityIndex[marker.row]).toBe(0);
+  expect(chunks[marker.chunk]!.attributeRevision).toBe(marker.attributeRevision);
+  expect(nodes[1]!.attributes.value).toBe(2);
+  expect(landmarks[0]!.attributes.value).toBe(3);
+  expect(() => editor.patchAttribute('root', 'value', 4)).toThrow(/Unknown patch target/);
+});
+
+it.each(['nodes', 'landmarks'] as const)(
+  'rejects container IDs reused by %s in an editor',
+  (kind) => {
+    const snapshot = packScene(junction());
+    Object.assign(snapshot[kind][0]!, { id: 'root' });
+    expect(() => openSnapshot(snapshot)).toThrow(/Duplicate snapshot ID/);
+  },
+);
+
+it('keeps installed chunk revisions current when reusing geometry for detail changes', () => {
+  const snapshot = packScene(junction());
+  const direct = prepareScene(snapshot, world, 'direct');
+  const backend = { patchInstances() {} };
+  direct.patch(backend, 'wide', 'value', 1);
+  assertSnapshotUnchanged(direct);
+  const options = readSceneOptions({ routing: true, lod: { maxInstances: 200 } });
+  const detail = prepareExplicit(snapshot, world, 'detail', options, direct);
+  expect(detail.snapshot).toBe(direct.snapshot);
+  const { patch } = detail.patch(backend, 'right', 'value', 2);
+  expect(detail.snapshot.chunks[patch!.chunk]!.attributeRevision).toBe(patch!.attributeRevision);
+  assertSnapshotUnchanged(detail);
+});
 
 it('captures a single value for each object ID during packing', () => {
   const layout = junction();

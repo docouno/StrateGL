@@ -199,7 +199,7 @@ export function buildTargetIndex(
     view: undefined,
     ...(validated
       ? { snapshot, ...validated }
-      : validateSceneSnapshot(snapshot, { targetsOnly: true })),
+      : validateSceneSnapshot(snapshot, { targetsOnly: 'interaction' })),
   };
 }
 

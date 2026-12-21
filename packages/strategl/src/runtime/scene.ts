@@ -801,7 +801,7 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, { targets, sourceChunks, captured: snapshot });
+  const handle = createSnapshotEditor({ targets, sourceChunks, captured: snapshot });
   // The target catalog already owns the ID-to-rank mapping. Index draw
   // entries by the same rank used for picking and attribute edits.
   const objects = new Array<ObjectEntry>(targets.entityRows.length);
@@ -994,6 +994,9 @@ export function preparePages(
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const { patch } = result;
+      Object.defineProperty(snapshot.chunks[patch.chunk]!, 'attributeRevision', {
+        value: patch.attributeRevision,
+      });
       (target.request as { attributes: typeof attributes }).attributes = result.attributes;
       if (previous) {
         press!.attributes.set(id, previous);
