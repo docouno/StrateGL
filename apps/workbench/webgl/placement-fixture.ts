@@ -39,11 +39,20 @@ export async function placementPage(
     adaptive?: boolean;
     count?: number;
     controlled?: boolean;
+    controlledHover?: boolean;
     enabled?: boolean;
   } = {},
 ): Promise<void> {
   await runtimePage(page, { manual: true });
-  await page.evaluate(({ mode = 'plan', adaptive, count = 100, controlled, enabled = true }) => {
+  await page.evaluate((params) => {
+    const {
+      mode = 'plan',
+      adaptive,
+      count = 100,
+      controlled,
+      controlledHover,
+      enabled = true,
+    } = params;
     const { layout, mount } = window.runtimeLab;
     const source = { entityId: 'n0', portId: 'exit' };
     const target = { entityId: 'n1' };
@@ -87,6 +96,7 @@ export async function placementPage(
       ...(adaptive && { lod: { maxInstances: 48_000 } }),
       interaction: {
         ...(controlled && { selection: ['n1'] }),
+        ...(controlledHover && { hover: null }),
         onSelectionChange: (event) => window.placementLab.selections.push(event),
         onHoverChange: (event) => window.placementLab.hovers.push(event),
       },

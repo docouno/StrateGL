@@ -54,6 +54,7 @@ interface RuntimeInput {
   recordHover(id: string | null | undefined): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commit(): void;
+  commitMove(notify: () => void): void;
   flush(refresh?: boolean): void;
   reset(clearPointer?: boolean): void;
   dispose(): void;
@@ -321,7 +322,6 @@ export function attachRuntimeInput(
     generation++;
     hover.revision++;
     taps.length = 0;
-    proposed = undefined;
   }
 
   const placement = createPlacementInput(options.placement, {
@@ -351,7 +351,6 @@ export function attachRuntimeInput(
     },
     focus: () => navigation.focus(),
     abandon: (id) => navigation.abandon(id),
-    clearPress,
   });
 
   const navigation = attachNavigation<Press>(surface, camera, view, {
@@ -455,6 +454,20 @@ export function attachRuntimeInput(
         taps.length = kept;
       }
     },
+    commitMove(notify) {
+      // The next hit decides whether to repeat a hover proposal. Retire
+      // obsolete taps now, but let the host save before releasing capture.
+      const interrupt = !placement.active;
+      clearPress();
+      const owner = generation;
+      try {
+        notify();
+      } finally {
+        if (interrupt && owner === generation) {
+          navigation.reset();
+        }
+      }
+    },
     flush(refresh = false): void {
       try {
         placement.flush();
@@ -467,6 +480,7 @@ export function attachRuntimeInput(
     },
     reset(clearPointer = false) {
       clearPress();
+      proposed = undefined;
       if (clearPointer) {
         pointerKnown = false;
         hover.pending = false;

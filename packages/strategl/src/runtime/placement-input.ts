@@ -47,7 +47,6 @@ interface SurfaceInput {
   remember(x: number, y: number): void;
   focus(): boolean;
   abandon(pointer: number): void;
-  clearPress(): void;
 }
 
 type MousePress = Pick<
@@ -431,10 +430,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           (!final || input.owns(s.x!, s.y!, release)) &&
           current(s) &&
           s.shown === intent,
-        accepted() {
-          input.clearPress();
-          return detach();
-        },
+        accepted: () => detach(),
       });
       if (!result.ok) {
         finish(s, result.reason);

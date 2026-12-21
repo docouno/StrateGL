@@ -251,6 +251,42 @@ for (const adaptive of [false, true]) {
     }
   });
 
+  test(`publishes a new hover proposal only when a move changes the hit, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive, controlledHover: true });
+    const over = await point(page, 1.5, 1.5);
+    await page.mouse.move(over.x, over.y);
+    const result = await page.evaluate(
+      (target) => {
+        const { engine, step } = window.runtimeLab;
+        const { interaction, placement } = engine;
+        const { hovers } = window.placementLab;
+        function move(id: string) {
+          const result = placement!.move(id, target);
+          if (!result.ok) {
+            throw new Error(result.reason);
+          }
+          step();
+          return result.transaction;
+        }
+        // The host ignores the first proposal. An unrelated move must not repeat it.
+        interaction.sync({ hover: null });
+        placement!.undo(move('n75'));
+        step();
+        const count = hovers.length;
+        interaction.sync({ hover: 'n0' });
+        const local = move('n0');
+        interaction.sync({ hover: 'root' });
+        placement!.undo(local);
+        step();
+        return { count, ids: hovers.map((event) => event.next?.id), revision: placement!.revision };
+      },
+      slot(1, 19),
+    );
+    expect(result).toEqual({ count: 1, ids: ['n0', 'root', 'n0'], revision: 4 });
+  });
+
   test(`keeps borrowed addresses while hits, labels and hover follow the working rows, adaptive=${adaptive}`, async ({
     page,
   }) => {

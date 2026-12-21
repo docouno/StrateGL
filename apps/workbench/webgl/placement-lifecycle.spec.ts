@@ -366,6 +366,79 @@ test('saves a committed command even if the subsequent upload fails', async ({ p
   });
 });
 
+for (const effect of ['release capture', 'request frame'] as const) {
+  test(`saves the command before a host observer can replace the editor during ${effect}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      const { scene, options, changes } = window.placementLab;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          onChange(change) {
+            if (editor.save().revision === change.transaction.revision && !engine.getStats().idle) {
+              changes.push(change);
+            }
+          },
+        },
+      });
+      const editor = engine.placement!;
+      step();
+    });
+    if (effect === 'release capture') {
+      const locked = await point(page, 5.5, 1.5);
+      await drag(page, locked, { x: locked.x + 1, y: locked.y });
+    }
+    const result = await page.evaluate(
+      ({ effect, target }) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        const { scene, options, changes } = window.placementLab;
+        const editor = engine.placement!;
+        step();
+        const first = effect === 'request frame' ? editor.move('n0', target) : null;
+        step();
+        const replace = () =>
+          engine.setScene(scene, { placement: { ...options, baseKey: 'replacement' } });
+        if (effect === 'release capture') {
+          const surface = canvas.parentElement!;
+          const release = surface.releasePointerCapture.bind(surface);
+          surface.releasePointerCapture = (id) => {
+            surface.releasePointerCapture = release;
+            release(id);
+            replace();
+          };
+        } else {
+          const request = window.requestAnimationFrame;
+          window.requestAnimationFrame = (callback) => {
+            window.requestAnimationFrame = request;
+            const id = request(callback);
+            replace();
+            return id;
+          };
+        }
+        const command = first?.ok ? editor.undo(first.transaction) : editor.move('n0', target);
+        step();
+        return {
+          command,
+          saved: changes.map((change) => change.kind),
+          current: engine.placement!.save(),
+        };
+      },
+      { effect, target: destination },
+    );
+    if (effect === 'release capture') {
+      await page.mouse.up();
+    }
+    expect(result).toMatchObject({
+      command: { ok: true },
+      saved: effect === 'release capture' ? ['move'] : ['move', 'undo'],
+      current: { baseKey: 'replacement', revision: 0 },
+    });
+  });
+}
+
 test('preserves a newer camera request from the cancellation callback during pan', async ({
   page,
 }) => {

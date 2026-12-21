@@ -693,11 +693,16 @@ export function installEngine(
         } else if (changes.length) {
           highlights!.apply(changes);
         }
-        invalidate();
-        if (!input!.placement.active) {
-          input!.reset();
+        // The frame is pending during onChange. Scheduling it may hand
+        // control back to the host, just like capture release or a GL call.
+        frameQueued = true;
+        try {
+          input!.commitMove(accepted);
+        } finally {
+          if (scene === binding) {
+            invalidate();
+          }
         }
-        accepted();
       });
     },
   });

@@ -105,7 +105,6 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       remember() {},
       focus: () => host.focus(),
       abandon,
-      clearPress() {},
     },
   );
   runtime.install();
