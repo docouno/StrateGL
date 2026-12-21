@@ -1458,11 +1458,13 @@ export function installEngine(
       const edge = mapEdge(route);
       let edgeStatus: EdgeHighlight['status'] | undefined =
         typeof prepared === 'string' ? prepared : undefined;
-      if (route !== residentRoute) {
+      if (route !== residentRoute || (sheet && route && changed)) {
         renderer.batchSceneChunks(() => {
-          const previous = residentRoute;
-          residentRoute = undefined;
-          previous?.release(renderer);
+          if (route !== residentRoute) {
+            const previous = residentRoute;
+            residentRoute = undefined;
+            previous?.release(renderer);
+          }
           // A pack change replaces the local binding but preserves the
           // requested path. Text-only changes keep the same map detail cut.
           const isCurrent = () =>
@@ -1472,7 +1474,7 @@ export function installEngine(
               : requested === route);
           if (route && isCurrent()) {
             residentRoute = route;
-            route.install(renderer, isCurrent);
+            route.install(renderer, isCurrent, chunks, camera.zoom);
             if (residentRoute === route && !isCurrent()) {
               residentRoute = undefined;
               route.release(renderer);

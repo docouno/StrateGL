@@ -20,12 +20,9 @@ export interface EdgeHighlight {
   readonly status: 'shown' | 'portal' | 'hidden' | 'budget' | 'blocked';
 }
 
-export interface RouteOverlay {
-  install(this: void, backend: RouteBackend, isCurrent: () => boolean): void;
+export interface RequestedEdge {
+  install(backend: RouteBackend, isCurrent: () => boolean): void;
   release(backend: RouteBackend): void;
-}
-
-export interface RequestedEdge extends RouteOverlay {
   readonly edgeId: string;
   readonly cost: number;
   anchors: RouteAnchors | undefined;
@@ -151,46 +148,52 @@ function routePages(
   admit: RequestedEdge['admit'],
   anchors?: RequestedEdge['anchors'],
 ): RequestedEdge {
-  const pages: string[] = [];
-  const overlay = routeOverlay(sliced?.cells, pages);
+  let pending = sliced?.cells;
+  const overlay = createRouteOverlay();
   return {
     edgeId,
     cost: sliced?.cost ?? 0,
     admit,
     anchors,
-    install: overlay.install,
+    install(backend, isCurrent) {
+      if (!pending) {
+        return;
+      }
+      for (const [key, cell] of pending) {
+        if (!isCurrent()) {
+          return;
+        }
+        overlay.add(backend, isCurrent, key, cell);
+      }
+      pending = undefined;
+    },
     release(backend) {
+      pending = undefined;
       this.anchors = undefined;
       overlay.release(backend);
     },
     append(out) {
-      for (let i = 0; i < pages.length; i++) {
-        out.push(pages[i]!);
+      for (let i = 0; i < overlay.pages.length; i++) {
+        out.push(overlay.pages[i]!);
       }
     },
   };
 }
 
 /** Keep only installed page IDs once the backend owns the line data. */
-export function routeOverlay(
-  pending: Map<string, RouteCell> | undefined,
-  pages: string[],
-): RouteOverlay {
+export function createRouteOverlay(): {
+  readonly pages: readonly string[];
+  add(backend: RouteBackend, isCurrent: () => boolean, key: string, cell: RouteCell): string;
+  release(backend: RouteBackend): void;
+} {
+  const pages: string[] = [];
   return {
-    install(backend, isCurrent) {
-      if (!pending) {
-        return;
-      }
-      for (const [key, { originU, originV, rows }] of pending) {
-        if (!isCurrent()) {
-          return;
-        }
-        const id = 'route:' + key;
-        pages.push(id);
-        backend.setChunk(id, { originU, originV, geometryRevision: 0 });
-        if (!isCurrent()) {
-          return;
-        }
+    pages,
+    add(backend, isCurrent, key, { originU, originV, rows }) {
+      const id = 'route:' + key;
+      pages.push(id);
+      backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+      if (isCurrent()) {
         backend.setOverlay(id, {
           revision: 0,
           polylines: [
@@ -198,10 +201,9 @@ export function routeOverlay(
           ],
         });
       }
-      pending = undefined;
+      return id;
     },
     release(backend) {
-      pending = undefined;
       while (pages.length) {
         backend.setChunk(pages.pop()!, null);
       }

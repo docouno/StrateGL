@@ -638,6 +638,60 @@ test('culls distant cells without clipping the end of a long exit label', async 
   expect(proof).toMatchObject({ visible: true, glyphs: 44 });
 });
 
+test('uploads the shared path only where the camera visits it', async ({ page }) => {
+  const end = 15995;
+  const source = (id: string, v: number) =>
+    step(id, 1.5, v, [{ id: 'down', u: 3, v: 0.5, side: 'uMax', z: 0 }]);
+  const diagram = draw({
+    containerId: 'sheet',
+    steps: [
+      source('a', 0),
+      source('b', 4),
+      step('c', end + 1.5, 2, [{ id: 'in', u: 0, v: 0.5, side: 'uMin', z: 0 }]),
+    ],
+    segments: [
+      segment('a', 3, 0.5, 4, 0.5),
+      segment('down', 4, 0.5, 4, 2.5),
+      segment('b', 3, 4.5, 4, 4.5),
+      segment('up', 4, 4.5, 4, 2.5),
+      segment('tail', 4, 2.5, end, 2.5),
+    ],
+    connections: [
+      connection('a', 'c', 'a', 'down', 'tail'),
+      connection('b', 'c', 'b', 'up', 'tail'),
+    ],
+  });
+  await openDiagram(page, diagram, -100, 2.5);
+  const proof = await page.evaluate((end) => {
+    const { engine, step, pixel, trace, resetTrace } = window.runtimeLab;
+    function inspect(centerU: number, id?: string) {
+      resetTrace();
+      if (id) engine.setDiagramHighlight([id]);
+      engine.flyTo({ centerU, centerV: 2.5, zoom: 48 }, 0);
+      step();
+      return {
+        writes: trace.writes.filter((w) => !w.label).length,
+        line: pixel(320, 288),
+        wing: pixel(314, 291),
+      };
+    }
+    const hidden = inspect(-100, 'a-c');
+    const middle = inspect(8000);
+    const changed = inspect(8000, 'b-c');
+    const tip = inspect(end);
+    const back = inspect(8000);
+    return { hidden, middle, changed, tip, back };
+  }, end);
+  expect(proof.hidden.writes).toBe(0);
+  for (const view of [proof.middle, proof.changed, proof.back]) {
+    expect(view.line).toEqual(accent);
+    expect(view.writes).toBeLessThanOrEqual(2);
+  }
+  expect(proof.tip.wing).toEqual(accent);
+  expect(proof.tip.writes).toBeLessThanOrEqual(2);
+  expect(proof.back.writes).toBe(0);
+});
+
 test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {
   await openDiagram(
     page,

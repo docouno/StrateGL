@@ -16,8 +16,8 @@ import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderChunk, RenderView, PolylineBatch } from '../render/backend.js';
 import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-batch.js';
 import type { DirectPages } from './scene.js';
-import { appendPaths, type RouteCell } from './ground.js';
-import { routeOverlay, type RouteOverlay } from './routing.js';
+import { appendPaths } from './ground.js';
+import { createRouteOverlay, type RouteBackend } from './routing.js';
 import { addPolyline, stepPath } from './lines.js';
 
 export function isDiagram(scene: unknown): scene is PlanDiagram {
@@ -306,7 +306,14 @@ function tipsVisible(zoom: number): boolean {
   return zoom >= diagramReadingZoom / 2;
 }
 
-export interface DiagramHighlight extends RouteOverlay {
+export interface DiagramHighlight {
+  install(
+    backend: RouteBackend,
+    isCurrent: () => boolean,
+    chunks: readonly number[],
+    zoom: number,
+  ): void;
+  release(backend: RouteBackend): void;
   readonly ids: ReadonlySet<string>;
   appendVisible(chunks: readonly number[], zoom: number, out: string[]): void;
 }
@@ -341,57 +348,70 @@ export function prepareDiagramHighlight(
       selected.add(segment);
     }
   }
-  return diagramOverlay(drawing, snapshot, ids, selected);
-}
 
-// A path is an explicit union. Preserve the full encoded span and each
-// chunk's cut parameters, even when both endpoint steps are offscreen.
-function diagramOverlay(
-  drawing: CheckedDiagram,
-  snapshot: SceneSnapshot,
-  ids: Set<string>,
-  selected: Set<number>,
-): DiagramHighlight {
+  // Retain a selected section from its first visible frame until the next
+  // request. The snapshot already holds the full span and each cell's cuts.
   const { gap } = drawing;
-  const cells = new Map<string, RouteCell>();
-  const locations = new Map<number, { line: number; tip: number }>();
-  for (let i = 0; i < snapshot.chunks.length; i++) {
-    const chunk = snapshot.chunks[i]!;
-    if (!chunk.corridors.pathIndex.length) {
-      continue;
-    }
-    const originU = chunk.origin[0]!,
-      originV = chunk.origin[1]!;
-    const rows: number[] = [];
-    appendPaths(rows, originU, originV, chunk.corridors, snapshot.corridorSpans, selected);
-    if (!rows.length) {
-      continue;
-    }
-    const line = cells.size;
-    cells.set('lines:' + i, { originU, originV, rows });
-    const arrows = arrowsForChunk(drawing, chunk, selected);
-    const tip = arrows.length ? cells.size : -1;
-    if (arrows.length) {
-      cells.set('arrows:' + i, { originU, originV, rows: arrows });
-    }
-    locations.set(i, { line, tip });
-  }
-  const pages: string[] = [];
+  const overlay = createRouteOverlay();
+  // A null page has no selected geometry. Leave tips unexamined below
+  // the reading threshold so they can be filled on a later zoom.
+  const locations = new Map<number, { line: string; tip?: string | null } | null>();
   return {
     ids,
-    ...routeOverlay(cells, pages),
+    install(backend, isCurrent, chunks, zoom) {
+      if (!linksVisible(gap, zoom)) {
+        return;
+      }
+      const tips = tipsVisible(zoom);
+      for (const index of chunks) {
+        const chunk = snapshot.chunks[index]!;
+        let location = locations.get(index);
+        if (!chunk.corridors.pathIndex.length || location === null) {
+          continue;
+        }
+        const originU = chunk.origin[0]!,
+          originV = chunk.origin[1]!;
+        if (!location) {
+          const rows: number[] = [];
+          appendPaths(rows, originU, originV, chunk.corridors, snapshot.corridorSpans, selected);
+          if (!rows.length) {
+            locations.set(index, null);
+            continue;
+          }
+          const line = overlay.add(backend, isCurrent, 'lines:' + index, {
+            originU,
+            originV,
+            rows,
+          });
+          if (!isCurrent()) {
+            return;
+          }
+          location = { line };
+          locations.set(index, location);
+        }
+        if (tips && location.tip === undefined) {
+          const rows = arrowsForChunk(drawing, chunk, selected);
+          location.tip = rows.length
+            ? overlay.add(backend, isCurrent, 'arrows:' + index, { originU, originV, rows })
+            : null;
+          if (!isCurrent()) {
+            return;
+          }
+        }
+      }
+    },
+    release: overlay.release,
     appendVisible(chunks, zoom, out) {
       if (!linksVisible(gap, zoom)) {
         return;
       }
       for (const index of chunks) {
         const location = locations.get(index);
-        if (!location) {
-          continue;
-        }
-        out.push(pages[location.line]!);
-        if (location.tip >= 0 && tipsVisible(zoom)) {
-          out.push(pages[location.tip]!);
+        if (location) {
+          out.push(location.line);
+          if (location.tip && tipsVisible(zoom)) {
+            out.push(location.tip);
+          }
         }
       }
     },
