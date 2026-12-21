@@ -2,6 +2,7 @@ import { compileWorldPack, Prisms } from 'strategl';
 import { createEdgeRouter } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
+import { placements } from './settings';
 
 it('keeps both street maps aligned across a chunk boundary with the same route and tower', () => {
   const sparse = preparePreset('labels-sparse');
@@ -90,6 +91,60 @@ it('enables local detail over the entire nested grid and keeps all 36 rows resid
     ['n12', 3],
   ]);
   expect([...specimenTargets(placed).values()]).toEqual(['n0', 'n1']);
+});
+
+it.each(placements)('routes both levels of the placement graph in %s', (placement) => {
+  const { placed, snapshot, options } = preparePreset('placement-modes', placement);
+  expect(options).toEqual({ routing: true, lod: { maxInstances: 512 } });
+  expect([...specimenTargets(placed).values()]).toEqual([
+    'tower',
+    'inner-0',
+    'gate',
+    'bar',
+    'marker',
+  ]);
+  const { input } = buildPreset('placement-modes', placement);
+  if (!('scene' in input)) {
+    throw new Error('Expected the complete layout');
+  }
+  const router = createEdgeRouter(input);
+  expect(router.route('Cross').status).toBe('routed');
+  expect(router.route('Inner').status).toBe('routed');
+  const west = snapshot.fragments.find((f) => f.logicalContainerId === 'west')!;
+  const east = snapshot.fragments.find((f) => f.logicalContainerId === 'east')!;
+  const wing = snapshot.fragments.find((f) => f.logicalContainerId === 'wing')!;
+  expect(wing.bounds).toEqual(east.bounds);
+  expect(east.u - (west.u + west.spanU)).toBe(placement === 'separated' ? 4 : 0);
+  const [root, mixed] = snapshot.branches;
+  expect(root).toMatchObject({ parentId: 'p:root', mode: placement });
+  expect(mixed).toMatchObject({ parentId: 'p:west', mode: placement });
+  if (placement === 'separated') {
+    expect(root!.contacts).toEqual([]);
+    expect(mixed!.contacts).toEqual([]);
+    return;
+  }
+  expect(root!.contacts).toEqual([
+    {
+      beforeId: 'p:west',
+      afterId: 'p:east',
+      axis: 'u',
+      at: 11,
+      start: 2,
+      end: 17,
+      portal: placement === 'docked' ? { u: 11, v: 9.5 } : null,
+    },
+  ]);
+  expect(mixed!.contacts).toEqual([
+    {
+      beforeId: 'b:west',
+      afterId: 'p:inner',
+      axis: 'v',
+      at: 9,
+      start: 1,
+      end: 8,
+      portal: placement === 'docked' ? { u: 4.5, v: 9 } : null,
+    },
+  ]);
 });
 
 it('retains the routed layout leaves in the snapshot and keeps it free of static paths', () => {

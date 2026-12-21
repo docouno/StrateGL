@@ -28,6 +28,8 @@ export type WorkbenchObservation =
       type: 'scene';
       preset: ScenePreset;
       nested?: PlacedScene;
+      placement?: Settings['placement'];
+      geometryRevision?: number;
       /** Complete host input, including names hidden by the Labels control. */
       labels?: readonly MapLabel[];
       /** Per-view limit. A blended frame submits both views. */
@@ -71,13 +73,14 @@ export function observeFrame(engine: Engine, submittedAtMs: number) {
 }
 
 export function observeScene(
-  { scene: preset, names }: Settings,
-  { placed: scene, options, labels }: ReturnType<typeof preparePreset>,
+  { scene: preset, names, placement }: Settings,
+  { placed: scene, snapshot, options, labels }: ReturnType<typeof preparePreset>,
 ) {
   const first = scene.placements[0]!;
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
+    ...(preset === 'placement-modes' && { placement, geometryRevision: snapshot.geometryRevision }),
     ...(labels || preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
       ? { nested: scene }
       : {}),

@@ -35,10 +35,10 @@ export function openSession(
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
 ) {
-  let grant = 1;
+  let revision = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
-    initial.scene,
-    grant,
+    initial,
+    revision,
     onMapAbort,
   );
   let source: SourceState = null;
@@ -183,41 +183,56 @@ export function openSession(
   let pending: { settings: Settings; action: Action } | null = null;
 
   function installSource(settings: Settings, replace: boolean) {
-    const wasPrecomputed = prepared?.kind === 'precomputed';
-    publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
-    if (replace) {
-      const next = prepareSource(settings.scene, ++grant, onMapAbort);
-      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
-      if (prepared?.kind === 'placed' && next.kind === 'placed') {
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
-      }
-      prepared = next;
+    if (settings.scene === 'precomputed') {
+      publish({ kind: 'precomputed', state: 'loading' });
     }
-    if (!prepared) {
+    const next = replace ? prepareSource(settings, ++revision, onMapAbort) : prepared;
+    if (!next) {
       return;
     }
+    // Keep local controls and interaction intact if the replacement fails.
+    // Live sources need their actions withdrawn before synchronous cancellation.
+    const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
+    if (!localChange && next.kind !== 'precomputed') {
+      publish(null);
+    }
+    if (next.kind === 'placed') {
+      const sameGraph = localChange && applied.scene === settings.scene;
+      const edgeId = sameGraph ? engine.highlightedEdgeId : null;
+      engine.setScene(next.snapshot, sceneOptions(next, settings));
+      if (!active || engine.getStats().state === 'failed') {
+        return;
+      }
+      if (localChange) {
+        // setScene cancels gestures and retains known IDs across placements.
+        if (!sameGraph) {
+          engine.interaction.clearSelection();
+          engine.interaction.setFocus(null);
+        }
+        engine.interaction.setHover(null);
+        if (edgeId !== null) {
+          engine.setEdgeHighlight(edgeId);
+        }
+      }
+      if (prepared?.kind === 'precomputed') {
+        hud.clearFrame();
+      }
+      prepared = next;
+      sceneFrameId = engine.getStats().frameId;
+      publishInstalled();
+      observeScene(settings, prepared);
+      return;
+    }
+    prepared = next;
     if (prepared.kind === 'graph') {
       engine.setGraph(prepared.graph, prepared.options);
       if (active && engine.getStats().state !== 'failed') {
         hud.clearFrame();
         publishInstalled();
       }
-    } else if (prepared.kind === 'precomputed') {
+    } else {
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(prepared.scene, prepared.options);
-    } else {
-      engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
-      if (!prepared) {
-        return;
-      }
-      if (wasPrecomputed) {
-        hud.clearFrame();
-      }
-      sceneFrameId = engine.getStats().frameId;
-      publishInstalled();
-      observeScene(settings, prepared);
     }
   }
 
@@ -228,7 +243,10 @@ export function openSession(
     }
     const restoreScene = action === 'restore';
     const changed = applied.scene !== settings.scene;
-    const replace = changed || action === 'reopen';
+    const replace =
+      changed ||
+      action === 'reopen' ||
+      (settings.scene === 'placement-modes' && applied.placement !== settings.placement);
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;

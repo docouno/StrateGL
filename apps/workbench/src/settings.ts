@@ -1,4 +1,5 @@
 import type { DebugFlags, ViewMode, WorldTheme } from 'strategl';
+import type { PlacementMode } from 'strategl/layout';
 
 export const sceneLabels = {
   'prisms-100': 'Prisms 100',
@@ -8,6 +9,7 @@ export const sceneLabels = {
   'labels-dense': 'Labels · Dense map',
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
+  'placement-modes': 'Placement modes',
   'shared-corridors': 'Shared corridors',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
@@ -19,6 +21,7 @@ export const sceneLabels = {
   'lod-flat-100k': 'LOD · Flat 100k',
   'far-coords': 'Far coordinates · ±1e6',
 };
+export const placements = ['separated', 'continuous', 'docked'] as const;
 export type ScenePreset = keyof typeof sceneLabels;
 export type PlacedPreset = Exclude<ScenePreset, 'precomputed' | `progressive-${string}`>;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
@@ -26,6 +29,7 @@ const debugKeys = ['footprint', 'ports', 'origin'] as const;
 
 export interface Settings {
   readonly scene: ScenePreset;
+  readonly placement: PlacementMode;
   readonly mode: ViewMode;
   readonly pack: 'prisms';
   readonly drawer: 'closed' | 'assets' | 'controls';
@@ -42,6 +46,7 @@ export interface Settings {
 
 export const defaultSettings: Settings = {
   scene: 'prisms-10k',
+  placement: 'separated',
   mode: 'isometric',
   pack: 'prisms',
   drawer: 'closed',
@@ -86,8 +91,13 @@ export function parseSettings(search: string): Settings {
     const value = single(key);
     return value === '1' ? true : value === '0' ? false : defaultSettings[key];
   }
+  const scene = choice('scene', scenes, defaultSettings.scene);
   return {
-    scene: choice('scene', scenes, defaultSettings.scene),
+    scene,
+    placement:
+      scene === 'placement-modes'
+        ? choice('placement', placements, defaultSettings.placement)
+        : defaultSettings.placement,
     mode: choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
@@ -121,6 +131,9 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
+    if (key === 'placement' && settings.scene !== 'placement-modes') {
+      continue;
+    }
     const value = encode(settings[key]);
     if (value !== encode(defaultSettings[key])) {
       params.set(key, value);

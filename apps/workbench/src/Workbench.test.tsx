@@ -102,6 +102,59 @@ describe('loading the benchmark', () => {
   });
 });
 
+it('keeps the placement control, history and active session in sync across failures and presets', async () => {
+  const original = location.href;
+  const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
+  openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+    onState('ready');
+    onSource({ kind: 'placed', routes: null });
+    return { apply, dispose() {} } as unknown as ReturnType<typeof openSession>;
+  });
+  const base = '?scene=placement-modes&drawer=controls';
+  const docked = '?scene=placement-modes&placement=docked&drawer=controls';
+  const reject = () => {
+    throw new Error('Placement failed');
+  };
+  try {
+    history.replaceState(null, '', base);
+    render(<Workbench />);
+    expect(await screen.findByRole('button', { name: 'Separated', pressed: true })).toBeTruthy();
+    const dock = screen.getByRole('button', { name: 'Docked' });
+    apply.mockImplementationOnce(reject);
+    fireEvent.click(dock);
+    expect(location.search).toBe(base);
+    expect(screen.getByRole('alert').textContent).toContain('Placement failed');
+    expect(dock.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(dock);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(dock.getAttribute('aria-pressed')).toBe('true');
+    expect(location.search).toBe(docked);
+    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ placement: 'docked' }));
+
+    apply.mockImplementationOnce(reject);
+    history.replaceState(null, '', base);
+    fireEvent.popState(window);
+    expect(location.search).toBe(docked);
+    expect(dock.getAttribute('aria-pressed')).toBe('true');
+    history.replaceState(null, '', base + '&placement=continuous&mode=plan');
+    fireEvent.popState(window);
+    expect(apply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ placement: 'continuous', mode: 'plan' }),
+      'navigate',
+    );
+    expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
+    const preset = screen.getByLabelText('Scene preset');
+    fireEvent.change(preset, { target: { value: 'nested-graph' } });
+    expect(screen.queryByRole('group', { name: 'Placement' })).toBeNull();
+    expect(location.search).toBe('?scene=nested-graph&mode=plan&drawer=controls');
+    fireEvent.change(preset, { target: { value: 'placement-modes' } });
+    expect(screen.getByRole('button', { name: 'Separated', pressed: true })).toBeTruthy();
+    expect(location.search).toBe('?scene=placement-modes&mode=plan&drawer=controls');
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
 it('keeps startup failures visible and the performance pill out of idle', async () => {
   openSessionMock.mockImplementation(() => {
     throw new Error('WebGL 2 is unavailable');

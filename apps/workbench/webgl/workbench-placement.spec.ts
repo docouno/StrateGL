@@ -1,0 +1,181 @@
+import type { Page } from '@playwright/test';
+import type { PlacementMode } from 'strategl/layout';
+import { expect, frame, openApp, pixelDiff, test, waitIdle, zoomTo } from './app-fixture.js';
+
+const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
+
+function button(page: Page, name: string) {
+  return page.getByRole('button', { name, exact: true });
+}
+
+async function selectMarker(page: Page) {
+  // The direct landmark follows root and west in keyboard traversal.
+  const surface = page.getByRole('application');
+  for (const key of ['Home', ']', ']', 'Enter']) {
+    await surface.press(key);
+  }
+  await expect.poll(async () => (await frame(page)).selection).toEqual(['marker']);
+}
+
+test('preserves selection, focus and a route across placement changes and history', async ({
+  page,
+}) => {
+  await openApp(page, preset);
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  const choices = page.getByRole('group', { name: 'Placement' });
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  let revision = -1;
+  async function installed(placement: PlacementMode, changes: number) {
+    const active = choices.getByRole('button', { name: placement });
+    await expect(active).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(page, 'Cross')).toHaveAttribute('aria-pressed', 'true');
+    await expect(edges.getByRole('status')).toHaveText('Cross · gate.east → bar.west · shown');
+    await waitIdle(page);
+    const params = new URL(page.url()).searchParams;
+    expect(params.get('placement')).toBe(placement === 'separated' ? null : placement);
+    expect(params.has('mode')).toBe(false);
+    const trace = await page.evaluate(() => {
+      const { scene, sceneChanges, selectionChanges, contexts } = window.appTrace;
+      return {
+        placement: scene!.placement,
+        revision: scene!.geometryRevision!,
+        objects: scene!.nested!.placements.length,
+        limit: scene!.maxInstances!,
+        sceneChanges,
+        selectionChanges,
+        contexts: contexts.size,
+      };
+    });
+    expect(trace).toMatchObject({
+      placement,
+      sceneChanges: changes,
+      selectionChanges: 1,
+      contexts: 1,
+    });
+    expect(trace.revision).toBeGreaterThan(revision);
+    revision = trace.revision;
+    const current = await frame(page);
+    expect(current).toMatchObject({
+      selection: ['marker'],
+      focusedId: 'marker',
+      stats: {
+        viewMode: 'isometric',
+        detail: 'full',
+        visibleInstances: trace.objects,
+        edgeHighlight: { edgeId: 'Cross', status: 'shown' },
+      },
+    });
+    expect(current.stats.submittedInstances).toBeLessThanOrEqual(trace.limit);
+    return current.origin;
+  }
+
+  const original = await installed('separated', 1);
+  // Controls replace the current URL. Keep the original as a host history entry.
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Continuous').click();
+  const joined = await installed('continuous', 2);
+  expect(joined).not.toEqual(original);
+  await page.goBack();
+  expect(await installed('separated', 3)).toEqual(original);
+  await page.goForward();
+  expect(await installed('continuous', 4)).toEqual(joined);
+  await button(page, 'Docked').click();
+  expect(await installed('docked', 5)).toEqual(joined);
+});
+
+test('changes view in place and clears shared IDs only when switching graphs', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const image = () => page.screenshot({ clip: { x: 120, y: 120, width: 720, height: 480 } });
+  const dark = await image();
+  await button(page, 'Light').click();
+  await waitIdle(page);
+  expect(await pixelDiff(page, dark, await image())).toBeGreaterThan(1000);
+  await button(page, 'Plan').click();
+  await button(page, 'Assets').click();
+  await expect(
+    page.locator('article[data-stage="stage-6"][data-footprint="1x1"] button'),
+  ).toBeEnabled();
+  await button(page, 'Controls').click();
+  await waitIdle(page);
+  expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(1);
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    focusedId: 'marker',
+    stats: { viewMode: 'plan', edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  const params = new URL(page.url()).searchParams;
+  expect(params.get('placement')).toBe('docked');
+  expect(params.get('mode')).toBe('plan');
+  expect(params.get('night')).toBe('0');
+
+  // Both presets have a marker, but they describe different maps.
+  const chooser = page.getByLabel('Scene preset');
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  await chooser.selectOption('nested-graph');
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  await expect(edges).toHaveCount(0);
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { edgeHighlight: null },
+  });
+  await chooser.selectOption('placement-modes');
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  await expect(edges.getByRole('button', { name: 'Off' })).toHaveAttribute('aria-pressed', 'true');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+});
+
+for (const mode of ['plan', 'isometric'] as const) {
+  test(`keeps a hidden route and limits focus restoration to one placement in ${mode}`, async ({
+    page,
+  }) => {
+    await openApp(page, preset + '&placement=docked&mode=' + mode);
+    await expect(button(page, 'Docked')).toHaveAttribute('aria-pressed', 'true');
+    await selectMarker(page);
+    await button(page, 'Inner').click();
+    const status = page.getByRole('group', { name: 'Highlight edge' }).getByRole('status');
+    const label = 'Inner · marker.south → tower.entry · ';
+    await expect(status).toHaveText(label + 'shown');
+    async function collapse() {
+      expect(await zoomTo(page, 0.25)).toMatchObject({
+        selection: ['marker'],
+        focusedId: 'root',
+        stats: {
+          viewMode: mode,
+          detail: 'summary',
+          edgeHighlight: { edgeId: 'Inner', status: 'hidden' },
+        },
+      });
+      await expect(button(page, 'Inner')).toHaveAttribute('aria-pressed', 'true');
+      await expect(status).toHaveText(label + 'hidden');
+    }
+    await collapse();
+    expect(await zoomTo(page, 12)).toMatchObject({
+      selection: ['marker'],
+      focusedId: 'marker',
+      stats: { detail: 'full', edgeHighlight: { edgeId: 'Inner', status: 'shown' } },
+    });
+    await collapse();
+    await button(page, 'Separated').click();
+    await expect(status).toHaveText(label + 'shown');
+    await waitIdle(page);
+    expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+    expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(2);
+    expect(await frame(page)).toMatchObject({
+      selection: ['marker'],
+      focusedId: 'root',
+      stats: {
+        viewMode: mode,
+        detail: 'full',
+        edgeHighlight: { edgeId: 'Inner', status: 'shown' },
+      },
+    });
+  });
+}

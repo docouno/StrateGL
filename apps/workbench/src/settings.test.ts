@@ -20,6 +20,33 @@ it('opens a clean URL in the 10k overview with side-by-side previews and ports',
   expect(serializeSettings(defaultSettings)).toBe('');
 });
 
+it('scopes placement to one preset independently of the projection', () => {
+  const scene = '?scene=placement-modes';
+  for (const placement of ['continuous', 'docked']) {
+    const query = scene + '&placement=' + placement + '&mode=plan';
+    const settings = parseSettings(query);
+    expect(settings).toMatchObject({ scene: 'placement-modes', placement, mode: 'plan' });
+    expect(serializeSettings(settings)).toBe(query);
+    expect(serializeSettings({ ...settings, scene: 'nested-graph' })).toBe(
+      '?scene=nested-graph&mode=plan',
+    );
+  }
+  for (const suffix of [
+    '',
+    '&placement=separated',
+    '&placement=plan',
+    '&placement=docked&placement=docked',
+  ]) {
+    const settings = parseSettings(scene + suffix);
+    expect(settings.placement).toBe('separated');
+    expect(serializeSettings(settings)).toBe(scene);
+  }
+  expect(parseSettings('?scene=shared-corridors&placement=docked')).toEqual({
+    ...defaultSettings,
+    scene: 'shared-corridors',
+  });
+});
+
 it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed'])(
   'restores the %s map with labels hidden and defaults a malformed flag to visible',
   (scene) => {

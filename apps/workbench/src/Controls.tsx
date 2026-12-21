@@ -2,7 +2,7 @@ import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
-import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
+import { placements, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
@@ -130,6 +130,23 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene === 'placement-modes' && (
+          <fieldset disabled={failed}>
+            <legend>Placement</legend>
+            <div className="choices">
+              {placements.map((placement) => (
+                <button
+                  key={placement}
+                  type="button"
+                  aria-pressed={settings.placement === placement}
+                  onClick={() => onChange({ placement })}
+                >
+                  {placement.charAt(0).toUpperCase() + placement.slice(1)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        )}
         {(settings.scene.startsWith('labels-') || settings.scene === 'precomputed') && (
           <label className="label-toggle">
             <input

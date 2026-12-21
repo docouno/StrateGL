@@ -18,8 +18,9 @@ import {
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
+import { placementGraph } from './placement-graph.js';
 import { precomputedScene } from './precomputed.js';
-import type { PlacedPreset, ScenePreset } from './settings.js';
+import { defaultSettings, type PlacedPreset, type Settings } from './settings.js';
 
 function mixedGraph(): LayoutGraph {
   const ports = [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }] as const;
@@ -62,12 +63,16 @@ function mixedGraph(): LayoutGraph {
 }
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
-export function prepareSource(scene: ScenePreset, access: number, onMapAbort: () => void) {
+export function prepareSource(
+  { scene, placement }: Pick<Settings, 'scene' | 'placement'>,
+  revision: number,
+  onMapAbort: () => void,
+) {
   if (scene === 'precomputed') {
     return precomputedScene(onMapAbort);
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
-    return { kind: 'placed' as const, ...preparePreset(scene) };
+    return { kind: 'placed' as const, ...preparePreset(scene, placement, revision) };
   }
   const large = scene === 'progressive-100k';
   const graph: GraphSource = {
@@ -76,7 +81,7 @@ export function prepareSource(scene: ScenePreset, access: number, onMapAbort: ()
       source: 'workbench',
       view: scene,
       data: '1',
-      access: String(access),
+      access: String(revision),
       layout: 'prisms-grid-1',
     },
     ...(large && {
@@ -178,7 +183,10 @@ function sharedCorridors(): GraphLayout {
   );
 }
 
-export function buildPreset(scene: PlacedPreset): {
+export function buildPreset(
+  scene: PlacedPreset,
+  placement = defaultSettings.placement,
+): {
   readonly input: PlacedScene | GraphLayout;
   readonly placed: PlacedScene;
   readonly options: SceneOptions;
@@ -188,8 +196,11 @@ export function buildPreset(scene: PlacedPreset): {
     const { placed, labels } = streetMap(scene === 'labels-dense');
     return { input: placed, placed, options: {}, labels };
   }
-  if (scene === 'shared-corridors') {
-    const layout = sharedCorridors();
+  if (scene === 'placement-modes' || scene === 'shared-corridors') {
+    const layout =
+      scene === 'placement-modes'
+        ? layoutGraph(placementGraph, { placementMode: () => placement })
+        : sharedCorridors();
     return {
       input: layout,
       placed: layout.scene,
@@ -248,17 +259,21 @@ export function buildPreset(scene: PlacedPreset): {
   return { input: placed, placed, options: {} };
 }
 
-export function preparePreset(scene: PlacedPreset): {
+export function preparePreset(
+  scene: PlacedPreset,
+  placement = defaultSettings.placement,
+  geometryRevision = 0,
+): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
   options: SceneOptions;
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
 } {
-  const { input, ...preset } = buildPreset(scene);
+  const { input, ...preset } = buildPreset(scene, placement);
   const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
-  return { ...preset, snapshot: packScene(input), specimenSource };
+  return { ...preset, snapshot: packScene(input, { geometryRevision }), specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {

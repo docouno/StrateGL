@@ -8,7 +8,7 @@ import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { parseSettings, serializeSettings, type Settings } from './settings.js';
+import { defaultSettings, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -132,17 +132,42 @@ export function Workbench({
   );
 
   const change = useCallback(
-    (patch: Partial<Settings>) => {
-      if (measurement.current) {
+    (patch: Partial<Settings>, action: 'change' | 'navigate' = 'change') => {
+      if (measurement.current && action === 'change') {
         return;
       }
-      const next = { ...latest.current, ...patch };
+      const previous = latest.current;
+      const next = { ...previous, ...patch };
+      if (next.scene !== 'placement-modes') {
+        next.placement = defaultSettings.placement;
+      }
       latest.current = next;
-      setSettings(next);
-      writeLocation(next);
-      session?.apply(next);
+      try {
+        if (action === 'change') {
+          session?.apply(next);
+        } else if (!measurement.current) {
+          session?.apply(next, 'navigate');
+        }
+      } catch (failure) {
+        latest.current = previous;
+        if (action === 'navigate') {
+          writeLocation(previous);
+        }
+        setError(errorMessage(failure));
+        return;
+      }
+      // The session can synchronously navigate again while replacing a source.
+      if (latest.current === next) {
+        setSettings(next);
+        if (action === 'change') {
+          writeLocation(next);
+        }
+        if (!failed) {
+          setError(null);
+        }
+      }
     },
-    [session],
+    [failed, session],
   );
 
   const returnFocus = useCallback(() => {
@@ -153,12 +178,7 @@ export function Workbench({
   useEffect(() => {
     function restoreLocation() {
       measurement.current?.abort();
-      const next = parseSettings(location.search);
-      latest.current = next;
-      setSettings(next);
-      if (!measurement.current) {
-        session?.apply(next, 'navigate');
-      }
+      change(parseSettings(location.search), 'navigate');
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -201,7 +221,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session]);
+  }, [change, failed, returnFocus]);
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -440,7 +460,7 @@ export function Workbench({
       <PerfHud monitor={hud} graph={running ? null : graph} />
       {message && (
         <div className="workbench-error" role="alert">
-          <strong>Workbench unavailable</strong>
+          <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
           <span>{message}</span>
         </div>
       )}

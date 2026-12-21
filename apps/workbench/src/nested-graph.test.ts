@@ -1,6 +1,7 @@
 import * as runtime from 'strategl';
 import { layoutGraph, packScene } from 'strategl/layout';
 import { beforeEach, expect, it, vi } from 'vitest';
+import type { WorkbenchObservation } from './observations';
 import { PerfMonitor } from './perf-monitor';
 import { specimenTargets } from './scenes';
 import { openSession, type SourceState } from './session';
@@ -15,8 +16,10 @@ const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
   fitBounds: vi.fn(),
+  highlightedEdgeId: null as string | null,
+  setEdgeHighlight: vi.fn<(id: string | null) => void>(),
   setViewMode: vi.fn(),
-  setScene: vi.fn(),
+  setScene: vi.fn<(scene: unknown, options?: unknown) => void>(),
   setLabels: vi.fn(),
   setLabelsVisible: vi.fn(),
   flyTo: vi.fn(),
@@ -34,6 +37,108 @@ vi.mock('strategl', async (original) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  engine.highlightedEdgeId = null;
+  engine.setScene.mockImplementation(() => {
+    engine.highlightedEdgeId = null;
+  });
+  engine.setEdgeHighlight.mockImplementation((id: string | null) => {
+    engine.highlightedEdgeId = id;
+  });
+});
+
+it('replaces only the placement, fits each fresh snapshot and reissues the active route by ID', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=placement-modes');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const scenes: Extract<WorkbenchObservation, { type: 'scene' }>[] = [];
+  window.__observeWorkbench = (event) => {
+    if (event.type === 'scene') {
+      scenes.push(event);
+    }
+  };
+  try {
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+    const original = session.specimenSource;
+    const graph = vi.mocked(layoutGraph).mock.calls[0]![0];
+    engine.highlightedEdgeId = 'Cross';
+    const plan = { ...settings, mode: 'plan', night: false, drawer: 'controls' } as const;
+    session.apply(plan);
+    session.apply({ ...plan, drawer: 'assets' });
+    expect(layoutGraph).toHaveBeenCalledOnce();
+    expect(packScene).toHaveBeenCalledOnce();
+    expect(engine.setScene).not.toHaveBeenCalled();
+    session.apply({ ...plan, placement: 'docked' });
+    expect(session.specimenSource).not.toBe(original);
+    session.apply({ ...plan, placement: 'continuous' }, 'navigate');
+    session.apply(settings, 'navigate');
+    expect(runtime.mount).toHaveBeenCalledOnce();
+    expect(layoutGraph).toHaveBeenCalledTimes(4);
+    expect(vi.mocked(layoutGraph).mock.calls.every(([input]) => input === graph)).toBe(true);
+    expect(packScene).toHaveBeenCalledTimes(4);
+    expect(engine.setScene).toHaveBeenCalledTimes(3);
+    expect(engine.fitBounds).toHaveBeenCalledTimes(4);
+    expect(onSource).toHaveBeenCalledTimes(4);
+    expect(scenes.map(({ placement }) => placement)).toEqual([
+      'separated',
+      'docked',
+      'continuous',
+      'separated',
+    ]);
+    expect(new Set(scenes.map(({ geometryRevision }) => geometryRevision)).size).toBe(4);
+    for (const [i, [snapshot, options]] of engine.setScene.mock.calls.entries()) {
+      expect(snapshot).toBe(vi.mocked(packScene).mock.results[i + 1]!.value);
+      expect(snapshot).not.toBe(vi.mocked(packScene).mock.results[i]!.value);
+      expect(options).toEqual({ routing: true, lod: { maxInstances: 512 } });
+      expect(onSource.mock.calls[i + 1]![0]).toMatchObject({
+        kind: 'placed',
+        routes: [{ id: 'Cross' }, { id: 'Inner' }],
+      });
+    }
+    expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
+    expect(engine.interaction.setFocus).not.toHaveBeenCalled();
+    expect(engine.interaction.setHover.mock.calls).toEqual([[null], [null], [null]]);
+    expect(engine.setEdgeHighlight.mock.calls).toEqual([['Cross'], ['Cross'], ['Cross']]);
+    expect(engine.highlightedEdgeId).toBe('Cross');
+    session.apply({ ...settings, scene: 'shared-corridors' });
+    expect(engine.interaction.clearSelection).toHaveBeenCalledOnce();
+    expect(engine.interaction.setFocus).toHaveBeenCalledWith(null);
+    expect(engine.highlightedEdgeId).toBeNull();
+    session.dispose();
+  } finally {
+    delete window.__observeWorkbench;
+  }
+});
+
+it('keeps the active placement and its controls when preparation or installation fails', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=placement-modes');
+  const next = { ...settings, placement: 'docked' } as const;
+  const onSource = vi.fn();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+  const original = session.specimenSource;
+  engine.highlightedEdgeId = 'Inner';
+  vi.mocked(packScene).mockImplementationOnce(() => {
+    throw new Error('Pack failed');
+  });
+  expect(() => session.apply(next)).toThrow('Pack failed');
+  expect(engine.setScene).not.toHaveBeenCalled();
+  engine.setScene.mockImplementationOnce(() => {
+    throw new Error('Installation failed');
+  });
+  expect(() => session.apply(next, 'navigate')).toThrow('Installation failed');
+  expect(session.specimenSource).toBe(original);
+  expect(engine.highlightedEdgeId).toBe('Inner');
+  expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
+  expect(engine.interaction.setFocus).not.toHaveBeenCalled();
+  expect(engine.interaction.setHover).not.toHaveBeenCalled();
+  expect(engine.fitBounds).toHaveBeenCalledOnce();
+  expect(onSource).toHaveBeenCalledOnce();
+  session.apply(next);
+  expect(session.specimenSource).not.toBe(original);
+  expect(engine.setEdgeHighlight).toHaveBeenCalledWith('Inner');
+  session.dispose();
 });
 
 it('prepares the nested preset once and reuses the same scene on projection changes', () => {
