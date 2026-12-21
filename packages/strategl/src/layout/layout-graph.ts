@@ -435,7 +435,10 @@ export function planLayout(
       // An async selector is invalid. Observe its rejection even across realms
       // without awaiting the result or invoking a host's thenable.
       try {
-        void Promise.prototype.then.call(mode).catch(() => {});
+        const ignore = () => undefined;
+        // A subclass controls the result of then through Symbol.species.
+        const observe: () => unknown = Promise.prototype.then.bind(mode, ignore, ignore);
+        observe();
       } catch {
         // Other objects take the same synchronous error below.
       }

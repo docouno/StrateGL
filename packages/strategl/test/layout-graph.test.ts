@@ -350,6 +350,30 @@ it('captures only real branch decisions, in source sibling order, after validati
   }
 });
 
+it('observes invalid promises without forwarding values or reading host methods', async () => {
+  const graph = {
+    ...flat(),
+    containers: [root, { id: 'a', parentId: 'root' }, { id: 'b', parentId: 'root' }],
+  };
+  let reads = 0;
+  function unexpected() {
+    reads++;
+    throw new Error('Unexpected access');
+  }
+  class HostPromise extends Promise<never> {}
+  Reflect.defineProperty(HostPromise.prototype, 'catch', { get: unexpected });
+  const result = {};
+  const fulfilled = Promise.resolve(result);
+  Object.defineProperty(result, 'then', { get: unexpected });
+  for (const value of [result, fulfilled, HostPromise.reject(new Error('Rejected'))]) {
+    expect(() => layoutGraph(graph, { placementMode: () => value as never })).toThrow(
+      'Invalid placementMode for root',
+    );
+  }
+  await Promise.resolve();
+  expect(reads).toBe(0);
+});
+
 it('rejects a fixed container port displaced from its side by a change in placement', () => {
   const containers = [root, { id: 'a', parentId: 'root' }, { id: 'b', parentId: 'root' }];
   const graph = { ...flat(), containers };
