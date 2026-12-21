@@ -80,7 +80,7 @@ export interface GraphHost {
   readonly opening: Opening | undefined;
   readonly pending: PendingGraphDelivery | undefined;
   readonly active: boolean;
-  install(source: GraphSource, options: GraphOptions): GraphInstallation;
+  install(source: GraphSource, options: GraphOptions, deferStart?: boolean): GraphInstallation;
   revoke(): void;
   emitRevoked(installation: GraphInstallation): void;
   takeForExplicitScene(): Opening | undefined;
@@ -230,7 +230,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     get active() {
       return opening !== undefined;
     },
-    install(source, options) {
+    install(source, options, deferStart = false) {
       host.requireBackend();
       let settings: GraphSettings | undefined;
       const rev = host.getRevision();
@@ -308,12 +308,17 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         }
         opening = job;
       }
-      // Allow mount/setGraph to return before invoking host callbacks or workerFactory.
-      queueMicrotask(() => {
+      // The async entry must resolve before invoking host callbacks or workerFactory.
+      const start = () => {
         if (opening === job && !host.isDisposed()) {
           job.start();
         }
-      });
+      };
+      if (deferStart) {
+        setTimeout(start, 0);
+      } else {
+        queueMicrotask(start);
+      }
       host.flushPresentation();
       return job.installation;
     },

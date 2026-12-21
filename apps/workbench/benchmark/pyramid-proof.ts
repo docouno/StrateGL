@@ -5,15 +5,27 @@ import type { PyramidPart } from 'strategl/layout';
 interface Pixel {
   x: number;
   y: number;
+  noPixelCenter?: true;
+}
+
+// For an axis-aligned rectangle the closest pixel center on each axis
+// determines whether any pixel can sample the rectangle at this scale.
+export function coversPixelCenter(center: number, span: number) {
+  return Math.abs(Math.floor(center) + 0.5 - center) <= span / 2;
 }
 
 // Both cameras are affine. The measured projections of the root corners
 // supply the basis, including the actual fit and the selected projection.
-export function blockSamples(part: PyramidPart, corners: Pixel[], expanded: boolean) {
+export function blockSamples(
+  part: PyramidPart,
+  corners: Pixel[],
+  expanded: boolean,
+  planAtDprOne = false,
+) {
   const { minU, minV, maxU, maxV, maxHeightZ } = part.summary.bounds;
   const visible = expanded ? part.children : [part];
   function project(u: number, v: number, z: number): Pixel {
-    function axis(key: keyof Pixel) {
+    function axis(key: 'x' | 'y') {
       const start = corners[0]![key];
       return (
         start +
@@ -38,7 +50,17 @@ export function blockSamples(part: PyramidPart, corners: Pixel[], expanded: bool
         const v = fragment.v + runs[i + 1]! + runs[i + 3]! / 2;
         for (let j = 0; j < runs[i + 5]!; j++, row++) {
           if (row !== peakOffset) {
-            points.push(project(u + j * runs[i + 4]!, v, blockHeight));
+            const point = project(u + j * runs[i + 4]!, v, blockHeight);
+            if (planAtDprOne) {
+              const width =
+                (Math.abs(corners[4]!.x - corners[0]!.x) * runs[i + 2]!) / (maxU - minU);
+              const height =
+                (Math.abs(corners[2]!.y - corners[0]!.y) * runs[i + 3]!) / (maxV - minV);
+              if (!coversPixelCenter(point.x, width) || !coversPixelCenter(point.y, height)) {
+                point.noPixelCenter = true;
+              }
+            }
+            points.push(point);
           }
         }
       }
@@ -47,7 +69,30 @@ export function blockSamples(part: PyramidPart, corners: Pixel[], expanded: bool
   });
 }
 
-export function checkCapture(mode: ViewMode, rgb: number[], blocks: number[][][]) {
+// A small peak can put the exact click pixel on the filtered boundary
+// between the gray signal and the tinted face. The two textures share UVs.
+// Interpolate linear albedo and mask with the same weight before lighting.
+function filteredSignal(mode: ViewMode, rgb: number[]) {
+  const linear = (byte: number) => ((byte / 255 + 0.055) / 1.055) ** 2.4;
+  const tint = (mode === 'plan' ? [81, 204, 195] : [225, 233, 240]).map(linear);
+  const light = mode === 'plan' ? 1 : 0.4 + 1.2 / Math.sqrt(6);
+  for (let i = 0; i <= 255; i++) {
+    const t = i / 255;
+    const base = linear(144) * (1 - t) + t;
+    if (
+      tint.every((channel, k) => {
+        const value = light * base * (1 - t + t * channel);
+        const encoded = 255 * (1.055 * value ** (1 / 2.4) - 0.055);
+        return Math.abs(rgb[k]! - encoded) <= 2;
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function checkCapture(mode: ViewMode, rgb: number[], blocks: number[][][], dpr = 2) {
   // Dark Prisms uses a gray indicator, a turquoise plan tile and a lit
   // isometric roof. Allow filtering around the indicator at small scales.
   // The unlit outline (#e1e9f0), white shell and blue blocks are distinct.
@@ -57,7 +102,10 @@ export function checkCapture(mode: ViewMode, rgb: number[], blocks: number[][][]
   // The roof uses the outline material under the fixed isometric light.
   const face = mode === 'plan' ? [81, 204, 195] : [214, 221, 228];
   assert.ok(
-    rgb.length === 3 && (neutral || face.every((channel, i) => Math.abs(channel - rgb[i]!) <= 5)),
+    rgb.length === 3 &&
+      ((dpr === 1 && filteredSignal(mode, rgb)) ||
+        neutral ||
+        face.every((channel, i) => Math.abs(channel - rgb[i]!) <= 5)),
     'No visible Prisms peak at the click pixel: ' + rgb.join(','),
   );
   assert.ok(blocks.length, 'Missing overview regions');

@@ -41,6 +41,7 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/benchmark,dst=/workspace/apps/workbench/benchmark,readonly" \
+			--mount "type=bind,src=$(CURDIR)/apps/workbench/src/benchmark-report.ts,dst=/workspace/apps/workbench/src/benchmark-report.ts,readonly" \
 			$(snapshot_mount) \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/dist,dst=/workspace/apps/workbench/dist,readonly" \
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/dist,dst=/workspace/packages/strategl/dist,readonly" \
@@ -56,6 +57,7 @@ test-webgl update-workbench-snapshots:
 					node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json; \
 				fi; \
 				if [ -n "$$CI" ]; then exec node webgl/ci.mjs; fi; \
+				$(if $(filter 1,$(verify_all)),exec node webgl/ci.mjs --all;) \
 				exec node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
 
 .PHONY: benchmark-workbench
@@ -145,8 +147,9 @@ test-opening: opening-inputs
 			-w /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
 			sh -ec 'node node_modules/tsdown/dist/run.mjs --config opening/tsdown.config.mjs && node /workspace/apps/workbench/opening/run.mjs'
 
-benchmark-opening: export BENCHMARK_CDP := $(cdp)
-benchmark-opening: opening-inputs
+.PHONY: benchmark-motion
+benchmark-motion benchmark-opening: export BENCHMARK_CDP := $(cdp)
+benchmark-motion benchmark-opening: opening-inputs
 	@$(MAKE) --no-print-directory build package=strategl
 	@set -eu; \
 		results=$$(mktemp -d "$(OPENING_DIR_ABS)/benchmark.XXXXXXXX"); \
@@ -154,7 +157,7 @@ benchmark-opening: opening-inputs
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		set -- --network none; \
 		if test -n "$$BENCHMARK_CDP" || test -n "$(profile)"; then \
-			test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-opening cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }; \
+			test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make $@ cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }; \
 			set -- --network host -v "$(abspath $(profile)):/operator.json:ro"; \
 			if test -t 0; then set -- "$$@" -it; fi; \
 		fi; \
@@ -166,4 +169,22 @@ benchmark-opening: opening-inputs
 			-v "$(CURDIR)/packages/strategl/dist:/workspace/packages/strategl/dist:ro" \
 			-v "$(CURDIR)/packages/strategl/package.json:/workspace/packages/strategl/package.json:ro" \
 			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/results" \
-			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results
+			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results $@
+
+.PHONY: verify-m1
+verify-m1: export PLAYWRIGHT_IMAGE := $(PLAYWRIGHT_IMAGE)
+verify-m1: export M1_CDP := $(cdp)
+verify-m1: export M1_PROFILE := $(profile)
+verify-m1:
+	@bash apps/workbench/benchmark/verify-m1.sh
+
+.PHONY: prepare-m1 measure-m1
+prepare-m1 measure-m1 verify-m1: export M1_PREPARED := $(prepared)
+prepare-m1 measure-m1: export M1_PREPARE_NETWORK := $(or $(prepare_network),host)
+prepare-m1 measure-m1: export PLAYWRIGHT_IMAGE := $(PLAYWRIGHT_IMAGE)
+measure-m1: export M1_CDP := $(cdp)
+measure-m1: export M1_PROFILE := $(profile)
+measure-m1: export M1_CHROME := $(chrome)
+measure-m1: export M1_DPR := $(dpr)
+prepare-m1 measure-m1:
+	@bash apps/workbench/benchmark/measure-m1.sh $(patsubst %-m1,%,$@)

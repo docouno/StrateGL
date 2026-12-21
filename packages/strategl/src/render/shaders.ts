@@ -1,4 +1,3 @@
-import { FONT_RANGE } from '../labels/font.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import { LABEL_ATLAS_SIZE, SDF_RANGE } from './label-batch.js';
 import type { ShaderSource } from './webgl-resources.js';
@@ -18,8 +17,6 @@ export type VolumeUniform =
   | 'u_assemblyRay'
   | 'u_albedo'
   | 'u_masks'
-  | 'u_region'
-  | 'u_instanceRegion'
   | 'u_accentTint'
   | 'u_outlineTint'
   | 'u_monochrome';
@@ -140,8 +137,6 @@ export function createVolumeShaders(
       'u_depthShift',
       'u_albedo',
       'u_masks',
-      'u_region',
-      'u_instanceRegion',
       'u_accentTint',
       'u_outlineTint',
       'u_monochrome',
@@ -166,8 +161,6 @@ uniform vec3 u_outlineTint;
 uniform bool u_monochrome;
 uniform float u_depthScale;
 uniform vec2 u_depthShift;
-uniform vec4 u_region;
-uniform bool u_instanceRegion;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
@@ -253,7 +246,9 @@ void main() {
   // unbounded corners first can round a narrow face down to a line.
   // Keep the original depth plane and move the UVs with the clipped edges.
   float radius = (u_css.x + u_css.y) / u_zoom;
-  if (max(max(a_scale.x, a_scale.y), a_scale.z) > radius) {
+  // Flat templates can share scale data with their isometric view.
+  // Their stored elevation must not change planar clipping or UVs.
+  if (max(max(a_scale.x, a_scale.y), u_iso ? a_scale.z : 1.0) > radius) {
     if (v_faceAxis == 2) {
       vec2 face = vec2(du.x, dv.x);
       vec2 clipped = clamp(face, -radius, radius);
@@ -282,7 +277,7 @@ void main() {
   if (u_monochrome) tint = vec3(dot(tint, vec3(0.2126, 0.7152, 0.0722)));
   v_tintEmissive = vec4(tint, a_tintEmissive.a);
   v_logScale = a_logScale;
-  v_region = u_instanceRegion ? a_region : u_region;
+  v_region = a_region;
 }
 `,
     fragment:
@@ -356,7 +351,10 @@ void main() {
   };
 }
 
-export function createLineShaders(): ShaderSource<LineUniform> {
+export function createLineShaders(solidAxis = false): ShaderSource<LineUniform> {
+  // Whole, solid axis-aligned spans share the full SDF and join math. Make
+  // the unused clipping, oblique projection and dash paths dead at link time.
+  const period = solidAxis ? 'const float u_dashPeriod = 0.0;' : 'uniform float u_dashPeriod;';
   const lineGeometry = `
 vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
 
@@ -367,7 +365,7 @@ vec2 divider(vec2 along, vec2 neighbor) {
 }
 `;
   return {
-    name: 'polyline',
+    name: solidAxis ? 'axis outline' : 'polyline',
     uniforms: [
       ...VIEW_UNIFORMS,
       'u_width',
@@ -398,7 +396,7 @@ layout(location=10) in vec3 a_cutStartLow;
 layout(location=11) in vec3 a_cutEndLow;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
-uniform float u_dashPeriod;
+${period}
 uniform uvec2 u_phasePerStep;
 flat out vec3 v_reference;
 flat out vec2 v_direction;
@@ -495,7 +493,7 @@ void main() {
   LinePoint last = linePoint(a_spanEnd, a_spanEndLow);
   v_runStart = projectPoint(first);
   v_runEnd = projectPoint(last);
-  int flags = int(a_path.z);
+  ${solidAxis ? 'const int flags = 4;' : 'int flags = int(a_path.z);'}
   vec2 sectionStart = (flags & 1) != 0 ? projectPoint(linePoint(a_cutStart, a_cutStartLow)) : v_runStart;
   vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
@@ -544,8 +542,8 @@ uniform vec2 u_viewportOrigin;
 uniform vec2 u_cssOffset;
 uniform vec4 u_color;
 uniform float u_width;
-uniform vec2 u_dash;
-uniform float u_dashPeriod;
+${solidAxis ? 'const vec2 u_dash = vec2(0.0);' : 'uniform vec2 u_dash;'}
+${period}
 flat in vec3 v_reference;
 flat in vec2 v_direction;
 flat in vec2 v_startDivider;
@@ -614,7 +612,7 @@ void main() {
   };
 }
 
-export function createLabelShaders(): ShaderSource<LabelUniform> {
+export function createLabelShaders(range: number): ShaderSource<LabelUniform> {
   return {
     name: 'labels',
     uniforms: [
@@ -688,7 +686,7 @@ void main() {
   // projected em normal as a lower bound when the local gradient collapses.
   float scale = v_kind == 3.0
     ? float(${LABEL_ATLAS_SIZE}) / float(${SDF_RANGE})
-    : float(textureSize(u_msdf, 0).y) / float(${FONT_RANGE});
+    : float(textureSize(u_msdf, 0).y) / float(${range});
   vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * scale;
   vec3 ink = u_lightInk ? vec3(0.90) : vec3(0.009);
   vec3 paper = mix(u_field, u_lightInk ? vec3(0.008) : vec3(1.0), 0.6);

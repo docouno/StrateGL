@@ -4,7 +4,15 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { measureLabel, writeGlyphs, type Glyph } from './font.js';
+import {
+  FONT_HEIGHT,
+  FONT_RANGE,
+  FONT_WIDTH,
+  fontPixels,
+  measureLabel,
+  writeGlyphs,
+  type Glyph,
+} from './font.js';
 import type { DynamicText } from './dynamic-text.js';
 import type { LabelMetrics } from './raster.js';
 import type { Measurement } from './text-cache.js';
@@ -85,6 +93,7 @@ export function createLabelPlacer(): LabelPlacer {
   const grid = createGrid();
   let occlusion: ReturnType<typeof createOcclusion> | undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
+    font: { width: FONT_WIDTH, height: FONT_HEIGHT, range: FONT_RANGE, pixels: fontPixels },
     lightInk: false,
     msdf: false,
     sdf: undefined,

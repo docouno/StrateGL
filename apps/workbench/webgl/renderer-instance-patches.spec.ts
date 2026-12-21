@@ -1,6 +1,74 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
+test('keeps one shared material current when a hidden batch grows to capacity', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend, gl, trace } = lab;
+    await lab.ready;
+    backend.setTemplate('box', lab.box());
+    const atlas = lab.atlas();
+    backend.setMaterialAtlas(atlas);
+    lab.reset();
+    const instances = [-2, -1, 0, 1, 2, 0, -1, -1, 0, 1, 2, 0, 0, -1, 0, 1, 2, 0];
+    backend.setChunk(
+      'page',
+      lab.chunk([
+        {
+          ...lab.volume(
+            [...instances.slice(0, 6), ...new Array<number>(12).fill(0)],
+            [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+          ),
+          bounds: { minU: -2, minV: -1, minZ: 0, maxU: 1, maxV: 1, maxHeightZ: 0 },
+        },
+      ]),
+    );
+    const buffers = trace.writes.filter((w) => w.path === 'bufferData').map((w) => w.bytes);
+    const frame = lab.frame(lab.camera('plan', 16), ['page']);
+    const pixels = () => {
+      backend.draw(frame);
+      return [40, 56, 72].map((x) => lab.pixel(x, 64));
+    };
+    const first = pixels()[0];
+    backend.patchInstances('page', [{ batch: 0, offset: 0, geometry: new Float64Array(6) }]);
+    lab.reset();
+    const materials = atlas.materials.map((m) => (m.id === 'plain' ? { ...m, x: 1 } : m));
+    backend.setMaterialAtlas({ ...atlas, materials });
+    const edits = trace.writes.filter((w) => w.path === 'bufferSubData').map((w) => w.bytes);
+    backend.patchInstances('page', [
+      { batch: 0, offset: 0, geometry: new Float64Array(instances) },
+    ]);
+    const replaced = pixels();
+    backend.setMaterialAtlas(atlas);
+    lab.reset();
+    const restored = pixels();
+    return {
+      buffers,
+      edits,
+      first,
+      replaced,
+      restored,
+      writes: trace.writes,
+      error: gl.getError(),
+    };
+  });
+  // Three instance records (15 geometry + 4 tint floats), one UV rectangle.
+  expect(result.buffers).toEqual([(3 * 19 + 4) * 4]);
+  expect(result.edits).toEqual([16]);
+  expect(result.first).toEqual([255, 0, 0, 255]);
+  expect(result.replaced).toEqual(Array(3).fill([128, 128, 128, 255]));
+  expect(result.restored).toEqual([
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+  ]);
+  expect(result.writes).toEqual([]);
+  expect(result.error).toBe(0);
+});
+
 test('patches ordered instance streams transactionally and replays their latest values', async ({
   page,
 }) => {

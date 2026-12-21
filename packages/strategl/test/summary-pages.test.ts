@@ -223,3 +223,71 @@ it('reserves both end cuts when a new winner splits all sixteen far cells', () =
     }
   }
 });
+
+it('shares immutable far blocks across projections without sharing editable rows', () => {
+  const { scene } = layoutGraph({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 33 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 5,
+      footprint: i === 32 ? [152, 2] : [1, 1],
+    })),
+    edges: [],
+    landmarks: [],
+  });
+  const model = buildSummaries(packScene(scene), () => 3);
+  const root = model.root;
+  expect(model.regions[root]!.cells[0]!.far).toBe(true);
+  for (const mutable of [false, true]) {
+    const { pages, chunks, scan } = blockPages(model, mutable);
+    expect(pages[root]!.length).toBeGreaterThan(0);
+    for (const { plan, isometric } of pages[root]!) {
+      expect(plan).not.toBe(isometric);
+      const flat = chunks.get(plan)!.volumes!;
+      const boxes = chunks.get(isometric)!.volumes!;
+      expect(flat.length).toBe(boxes.length);
+      for (const [i, row] of flat.entries()) {
+        const box = boxes[i]!;
+        expect(row.template).not.toBe(box.template);
+        expect(row.geometry === box.geometry).toBe(!mutable);
+        expect(row.attributes === box.attributes).toBe(!mutable);
+        expect(typeof row.material).toBe('string');
+      }
+    }
+    const heights = (mode: 'plan' | 'isometric') => {
+      const values = new Set<number>();
+      scan(root, mode, (_u, _v, _w, _h, z) => values.add(z));
+      return [...values];
+    };
+    expect(heights('plan')).toEqual([0]);
+    expect(heights('isometric')).toEqual([3]);
+  }
+});
+
+it('keeps a near peak in the immutable plan and omits it from isometric blocks', () => {
+  const { scene } = layoutGraph({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 4 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 4,
+    })),
+    edges: [],
+    landmarks: [],
+  });
+  const model = buildSummaries(packScene(scene), () => 2);
+  const { scan } = blockPages(model, false);
+  const footprints = (mode: 'plan' | 'isometric') => {
+    const values: number[][] = [];
+    scan(model.root, mode, (u, v) => values.push([u, v]));
+    return values;
+  };
+  const top = model.regions[model.root]!.peak!;
+  const plan = footprints('plan');
+  const iso = footprints('isometric');
+  expect(plan).toHaveLength(4);
+  expect(iso).toHaveLength(3);
+  expect(plan).toContainEqual([top.u, top.v]);
+  expect(iso).not.toContainEqual([top.u, top.v]);
+});

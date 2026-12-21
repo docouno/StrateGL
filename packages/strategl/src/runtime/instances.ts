@@ -60,7 +60,7 @@ export interface ObjectEntry {
   readonly mappedAttributes: ReadonlySet<string>;
 }
 
-export function makePage(id: string, rows: number, fallback: string): Page {
+export function makePage(id: string, rows: number, fallback?: string): Page {
   return {
     id,
     geometry: new Float64Array(rows * 6),

@@ -56,7 +56,9 @@ if (mode === 'cell') {
   else if (mode !== 'routes') throw Error('inputs <directory> | routes');
   const manifest = [];
   for (const shape of ['flat', 'balanced', 'zipf', 'deep']) {
-    for (const n of shape === 'deep' ? [100000] : [50000, 100000]) {
+    const sizes = shape === 'deep' ? [100000] : [50000, 100000];
+    if (mode === 'inputs' && shape === 'balanced') sizes.unshift(10000);
+    for (const n of sizes) {
       if (mode === 'inputs') {
         const { info, json } = sample(shape, n);
         writeFileSync(join(arg, info.file), json);

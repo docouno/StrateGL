@@ -37,10 +37,15 @@ export default defineConfig({
           );
         }
         if (id.endsWith('/render/webgl2.ts')) {
+          code = inject(
+            code,
+            'pendingChunkUploads++;',
+            '$& globalThis.opening?.chunkIds?.push(id);',
+          );
           return inject(
             code,
-            'storeChunk(id, { ...data, preview: false });',
-            'globalThis.opening.register(id, data.source); $&',
+            'function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {',
+            '$& if (!chunk.preview) globalThis.opening.register(id, chunk.source);',
           );
         }
         if (id.endsWith('/runtime/engine.ts')) {

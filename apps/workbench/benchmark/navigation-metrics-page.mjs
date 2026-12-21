@@ -24,6 +24,7 @@ export function observeNavigation() {
   let readOrder = 0;
   const attempts = new WeakMap();
   let readStats;
+  let rendererReady = false;
   let submitted;
   let lastFrame;
   const cache = (stats) => {
@@ -182,6 +183,11 @@ export function observeNavigation() {
   tap('vertexAttribPointer', ([location, size, , , , offset]) => {
     if (vao && !meshes.has(vao)) {
       const handle = bound.get(gl.ARRAY_BUFFER);
+      // A prepared surface borrows template vertices before its first
+      // instance stream. This VAO has no scene data or instance draws.
+      if (handle.kind === 'template') {
+        return;
+      }
       handle.kind =
         location === 3 ? 'volume' : size === 4 ? 'ground' : handle.dynamic ? 'outline' : 'line';
       if (handle.kind === 'ground') {
@@ -220,15 +226,21 @@ export function observeNavigation() {
       out.writes.at(-1).anchors = anchors;
       upload = undefined;
     }
-    if (location === 9) {
-      handle.object = true;
-    } // per-instance atlas region
+  });
+  // Both summary blocks and exact objects bind a UV rectangle. Only
+  // objects and promoted peaks advance the region on every instance.
+  tap('vertexAttribDivisor', ([location, divisor]) => {
+    const handle = meshes.get(vao);
+    if (location === 9 && handle?.kind === 'volume') {
+      handle.object = divisor === 1;
+    }
   });
   window.addEventListener(
     'webglcontextlost',
     () => {
       handles = new WeakMap();
       liveBuffers = 0;
+      rendererReady = false;
       bound.clear();
       vao = null;
       views = [];
@@ -237,8 +249,8 @@ export function observeNavigation() {
     true,
   );
 
-  // The renderer clears one color/depth target for each complete view,
-  // composites, then draws a shared outline and scissored specimens.
+  // Target storage can be cleared before or after mount. Only a ready
+  // renderer draws views. Count empty sides of transitions as well.
   const view = () => ({ instances: 0, buffers: [], draws: [] });
   tap('enable', ([cap]) => {
     if (cap === gl.SCISSOR_TEST) {
@@ -251,8 +263,11 @@ export function observeNavigation() {
     }
   });
   tap('clear', () => {
-    if (!scissor) {
-      views.push(view());
+    if (readStats && !scissor) {
+      rendererReady ||= readStats().state === 'ready';
+      if (rendererReady) {
+        views.push(view());
+      }
     }
   });
   tap('blendColor', ([, , , alpha]) => {
@@ -265,7 +280,11 @@ export function observeNavigation() {
     if (!scissor) {
       const side = overlay ?? views.at(-1);
       side.instances += count;
-      side.buffers.push(meshes.get(vao).id);
+      const handle = meshes.get(vao);
+      if (handle.kind === 'volume' && handle.object === undefined) {
+        throw new Error('Missing volume material layout');
+      }
+      side.buffers.push(handle.id);
       side.draws.push(originU, originV, count, indices);
     }
   }
@@ -274,6 +293,7 @@ export function observeNavigation() {
 
   window.__measureNavigation = (event) => {
     if (event.type === 'mount') {
+      rendererReady = false;
       readStats = () => event.engine.getStats();
     } else if (event.type === 'part' && !event.signal.aborted) {
       const id = attempts.get(event.signal);

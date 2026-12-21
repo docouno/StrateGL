@@ -33,6 +33,7 @@ import {
 } from './descriptors.js';
 import { WebGLRenderer, type DetailBlend } from './webgl-renderer.js';
 import { WebGL2Error } from './webgl-resources.js';
+import { canPrepare, openContext, type PendingSurface } from './webgl-surface.js';
 
 export type { DetailBlend };
 
@@ -87,6 +88,9 @@ export interface WebGL2BackendOptions {
 }
 
 interface OwnedBackendOptions extends WebGL2BackendOptions {
+  readonly initialSize?: { width: number; height: number };
+  readonly deferTarget?: boolean;
+  readonly deferReady?: boolean;
   /** Drop obsolete registrations before replaying the scene into a fresh context. */
   readonly beforeSceneUpload?: () => void;
 }
@@ -114,8 +118,9 @@ export function createExperimentalLodBackend(
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
+  pending?: PendingSurface,
 ): OwnedWebGL2Backend {
-  const { backend, scene } = createBackend(canvas, options, true);
+  const { backend, scene } = createBackend(canvas, options, true, false, pending);
   return Object.assign(backend, scene);
 }
 
@@ -151,21 +156,12 @@ function createBackend(
   options: OwnedBackendOptions,
   ownsContext: boolean,
   experimentalLod = false,
+  pending?: PendingSurface,
 ) {
-  let gl: WebGL2RenderingContext | null;
-  try {
-    gl = canvas.getContext('webgl2', {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-    });
-  } catch {
-    gl = null;
-  }
-  if (!gl) {
-    throw new WebGL2Error('WEBGL2_UNAVAILABLE', 'A WebGL 2 canvas context is required');
-  }
-  const context = gl;
+  const size = ownsContext ? options.initialSize : undefined;
+  const sizeKnown = canPrepare(size);
+  const context = pending?.context ?? openContext(canvas, ownsContext, size);
+  pending?.assertLive();
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let gpuRenderer: string | null = null;
@@ -301,7 +297,11 @@ function createBackend(
   // During restoration only the CPU descriptors are live. A host may
   // revoke or replace them synchronously inside an upload. Reconcile
   // just the differences before publishing this renderer generation.
-  function syncRetained(generation: WebGLRenderer, current: () => boolean): boolean {
+  function syncRetained(
+    generation: WebGLRenderer,
+    current: () => boolean,
+    prepareSurface: boolean,
+  ): boolean {
     let uploadedAtlas: AtlasData | null | undefined = null;
     const uploadedTemplates = new Map<ResourceId, TemplateData | null>();
     const uploadedChunks = new Map<ResourceId, RegisteredChunk | null>();
@@ -381,6 +381,10 @@ function createBackend(
       generation.resources.check('Upload retained scene chunks');
       if (stillSyncing()) {
         const name = rendererName(context);
+        if (prepareSurface && stillSyncing()) {
+          prepareSurface = false;
+          generation.prepareSurfaceDraws();
+        }
         if (stillSyncing()) {
           gpuRenderer = name;
           return true;
@@ -390,7 +394,7 @@ function createBackend(
     return false;
   }
 
-  function start(): void {
+  function start(freshOwnedContext: boolean, prepared?: PendingSurface): void {
     if (state !== 'pending') {
       return;
     }
@@ -400,9 +404,12 @@ function createBackend(
     }
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
+    const prepare = freshOwnedContext && sizeKnown;
+    const beforeLink = prepared !== undefined || (prepare && !options.deferTarget);
     try {
-      // Errors from the previous canvas owner must precede our diagnostics.
-      while (context.getError() !== context.NO_ERROR) {
+      // Only a handoff or restoration can leave earlier errors to drain.
+      // On a fresh canvas this query can stall before the first shader command.
+      while (!freshOwnedContext && context.getError() !== context.NO_ERROR) {
         if (context.isContextLost()) {
           return;
         }
@@ -411,7 +418,8 @@ function createBackend(
       if (token !== epoch) {
         return;
       }
-      generation = new WebGLRenderer(context, ownsContext, experimentalLod);
+      generation =
+        prepared?.take() ?? new WebGLRenderer(context, ownsContext, experimentalLod, beforeLink);
       if (token !== epoch) {
         generation.dispose();
         return;
@@ -450,10 +458,10 @@ function createBackend(
         }
         if (!complete) {
           pollTimer = setTimeout(waitForPrograms, pollDelay);
-          pollDelay = Math.min(16, pollDelay * 2);
+          pollDelay = Math.min(prepare ? 4 : 16, pollDelay * 2);
           return;
         }
-        generation.finish();
+        generation.finish(prepare && !beforeLink);
         if (ownsContext && renderer === generation) {
           const viewport: Int32Array = context.getParameter(
             context.MAX_VIEWPORT_DIMS,
@@ -466,7 +474,7 @@ function createBackend(
             options.beforeSceneUpload?.();
           }
         }
-        if (!syncRetained(generation, current)) {
+        if (!syncRetained(generation, current, prepared !== undefined)) {
           return;
         }
       } catch (cause) {
@@ -484,7 +492,12 @@ function createBackend(
       }
     }
 
-    pollTimer = setTimeout(waitForPrograms, 0);
+    // Let an async caller receive its engine before a ready callback.
+    if (beforeLink && !options.deferReady) {
+      queueMicrotask(waitForPrograms);
+    } else {
+      pollTimer = setTimeout(waitForPrograms, 0);
+    }
   }
 
   function onLost(event: Event): void {
@@ -500,7 +513,7 @@ function createBackend(
       try {
         transition('pending');
       } finally {
-        start();
+        start(false);
       }
     }
   }
@@ -592,7 +605,7 @@ function createBackend(
 
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
-  start();
+  start(ownsContext, pending);
 
   function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {

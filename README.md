@@ -2,7 +2,7 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, routes individual edges, packs scenes and builds spatial indexes, and `strategl/worker` runs the [progressive layout worker](docs/worker.md) with automatic main-thread fallback.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. All entry points are safe to import in Node. Use [`strategl/start`](docs/engine.md#load-the-engine-on-demand) to start WebGL while loading the engine. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, routes individual edges, packs scenes and builds spatial indexes, and `strategl/worker` runs the [progressive layout worker](docs/worker.md) with automatic main-thread fallback.
 - [`apps/workbench`](apps/workbench) is a full-screen visual workbench for exploring Prisms scenes, inspecting the specimen catalog, and measuring the public engine.
 
 To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-graph), pass `graph` and an instance budget to `mount`. Try `/?scene=progressive-mixed` or `/?scene=progressive-100k&mode=plan` in Workbench.
@@ -43,7 +43,7 @@ After `make setup`, run `make test-webgl` for the full browser suite. It builds 
 
 Pull requests targeting `main` and pushes to `main` run the workspace commands above in `quality` alongside three independent browser jobs. To reproduce a browser failure, run `make test-webgl group=engine`, `make test-webgl group=workbench` or `make test-webgl group=benchmark`. See the [Workbench guide](docs/workbench.md#verify-the-build) for test selection and snapshot updates. The required `verify` check needs all four jobs to pass. For a transient failure, rerun the failed jobs in GitHub Actions to repeat the affected checks and `verify`.
 
-Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). The hardware timing gate requires a separate target laptop run.
+Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). Run `make verify-m1` for the [full M1 checks](docs/m1.md). After the build, run [`make measure-m1`](docs/m1.md#measure-a-device) in the background on a desktop or laptop. An optional visible run verifies the device. The [RTX 3070 reference comparison](docs/m1.md#reference-workstation) uses a separate verdict.
 
 Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
 

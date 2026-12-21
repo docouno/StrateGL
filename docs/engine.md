@@ -2,6 +2,32 @@
 
 Import `mount` from `strategl`. Supply an in-memory `graph`, a placed `SceneSnapshot`, or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run the TypeScript examples with a bundler such as Vite.
 
+## Load the engine on demand
+
+For a screen that first needs a map when the user opens it, import `mountAsync` from `strategl/start`. This entry starts loading the engine and can prepare a private WebGL surface at the same time. Keep runtime imports from `strategl` out of the initial bundle if you want to defer that code. A type-only import is safe.
+
+```ts
+import { mountAsync } from 'strategl/start';
+import type { EngineOptions } from 'strategl';
+
+export function openMap(host: HTMLElement, options: EngineOptions) {
+  const controller = new AbortController();
+  const engine = mountAsync(host, options, controller.signal);
+  return {
+    engine,
+    async close() {
+      controller.abort();
+      const mounted = await engine.catch(() => undefined);
+      mounted?.dispose();
+    },
+  };
+}
+```
+
+Await `openMap(host, options).engine` to get the engine handle. Use `onFrame` to observe a successful draw. The promise can resolve while scene data or shaders are still loading. A direct `await mountAsync(...)` receives the handle before the initial Worker factory, loading notifications and ready callback. The options and scene must stay valid during startup. The host is reserved until the promise settles. A second mount on the same host fails.
+
+The optional third argument is an `AbortSignal`. Abort while the import is pending to release the private surface and reject startup. After a successful mount the engine owns its resources, so call `engine.dispose()` to close it. A failed import or setup leaves the host available for another mount. If the application has already loaded the engine and needs immediate access to the handle, use the synchronous `mount` entry.
+
 ## Opening an in-memory graph
 
 Choose exactly one source per mount. Use `graph` for [a hierarchy with no positions](graph-layout.md). A graph requires a positive safe integer `lod.maxInstances`. The client supplies immutable records and five nonempty host keys. Each key identifies the state that authorized this particular input.

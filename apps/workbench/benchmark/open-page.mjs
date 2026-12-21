@@ -12,7 +12,10 @@ export async function initialize({ execution, hash, failure }) {
   window.input = JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export function start({ hash, viewMode, maxInstances, peak, recovery, failure }) {
+export async function start({ warm, hash, viewMode, maxInstances, peak, recovery, failure }) {
+  if (window.displayInterrupted !== false) {
+    throw new Error('Display interrupted during graph preparation');
+  }
   const host = document.querySelector('main');
   const version = {
     source: 'fixture',
@@ -40,7 +43,8 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   }
   const lod = { maxInstances };
   const finish = Promise.withResolvers();
-  let measuring = true;
+  let measuring = !warm;
+  const primed = Promise.withResolvers();
   const done = () => {
     measuring = false;
     performance.mark('open/end');
@@ -58,10 +62,16 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   });
   longTasks.observe({ type: 'longtask' });
   for (const type of ['visibilitychange', 'resize', 'blur', 'webglcontextlost']) {
-    window.addEventListener(type, () => errors.push(type), true);
+    window.addEventListener(type, () => errors.push(type), type !== 'blur');
   }
 
   function onGraphState({ installation, ...event }) {
+    if (!measuring) {
+      if (event.stage === 'failed') {
+        primed.reject(new Error('Warmup failed'));
+      }
+      return;
+    }
     const at = performance.now();
     if (!installations.has(installation)) {
       installations.set(installation, installations.size + 1);
@@ -90,6 +100,13 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
   // declines both proposals so the probes never request a highlight frame.
   function onFrame(frameId) {
     if (!measuring) {
+      if (
+        warm &&
+        engine.getStats().state === 'ready' &&
+        engine.interaction.getTarget(peak)?.address
+      ) {
+        primed.resolve();
+      }
       return;
     }
     performance.mark('open/frame/' + frameId);
@@ -121,6 +138,9 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
           corners.push(screen(u, v, 0), screen(u, v, target.bounds.maxHeightZ));
         }
       }
+      // Controlled hover suppresses repeated proposals. Leave the previous
+      // target first so a real pointer on the ground cannot mask this hit.
+      probe({ x: -1, y: -1 });
       ground = probe(screen(root.maxU - 0.25, root.maxV - 0.25, 0));
       const b = target.bounds;
       tower = probe(screen((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, b.maxHeightZ * 0.35));
@@ -142,8 +162,7 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
       tower.hit.id === peak;
     const surface = {
       visible:
-        !document.hidden &&
-        document.hasFocus() &&
+        window.displayInterrupted === false &&
         canvas.checkVisibility({
           visibilityProperty: true,
           opacityProperty: true,
@@ -194,8 +213,26 @@ export function start({ hash, viewMode, maxInstances, peak, recovery, failure })
       },
     },
   };
-  report.t0 = performance.mark('open/start').startTime;
-  const engine = window.api.mount(host, options);
+  let engine;
+  if (warm) {
+    // Use a different installation to warm shaders on this exact surface.
+    // Revoke it before timing so no old target can qualify as the first view.
+    engine = window.api.mount(host, {
+      ...options,
+      graph: { ...graph, version: { ...version, data: 'warmup' } },
+    });
+    await primed.promise;
+    engine.revokeGraph();
+    if (engine.interaction.getTarget(peak)) {
+      throw new Error('Warmup target survived revocation');
+    }
+    measuring = true;
+    report.t0 = performance.mark('open/start').startTime;
+    engine.setGraph(graph, { lod });
+  } else {
+    report.t0 = performance.mark('open/start').startTime;
+    engine = window.api.mount(host, options);
+  }
   report.mountReturn = performance.now();
   window.engine = engine;
   return finish.promise;

@@ -108,7 +108,7 @@ Change all applicable keys. Never reuse the same tuple for different contents. G
 Run this browser module with a bundler or an import map. It assumes a trusted, size-limited static server for the example files. For a streaming provider, see how [Workbench caps decoded responses](../apps/workbench/src/precomputed.ts).
 
 ```js
-import { mount } from 'strategl';
+import { mountAsync } from 'strategl/start';
 
 const root = await (await fetch('./root.json')).json();
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -151,7 +151,7 @@ const source = {
 };
 const host = document.body.appendChild(document.createElement('div'));
 host.style.height = '480px';
-const engine = mount(host, {
+const engine = await mountAsync(host, {
   scene: { source, limits, cache },
   lod: { maxInstances: 32_000 },
   viewMode: 'plan',
@@ -165,7 +165,7 @@ const engine = mount(host, {
 });
 ```
 
-Mount returns immediately. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet and the latest label visibility setting. You can call `engine.setLabelsVisible(false)` immediately, including while `engine.pyramid` is still `null`. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
+The [asynchronous entry](engine.md#load-the-engine-on-demand) resolves with the engine handle. After checking both limits, the engine calls `loadPart` with a copied root ref and an `AbortSignal`. The first interactive frame uses only this packet and the latest label visibility setting. You can call `engine.setLabelsVisible(false)` immediately, including while `engine.pyramid` is still `null`. Subsequent [detail decisions](spatial-summaries.md#loading-visible-regions) may trigger more reads at the same camera pose. A slow or failed request leaves its previous coverage usable while neighboring regions can open.
 
 Forward the signal supplied to each `loadPart`, `locate` or `loadEntityEdges` call to the transport and stop work on abort. A late reply cannot satisfy a new attempt. Cancel unread response bodies, including 404 responses for missing IDs, so slow transfers do not tie up connections needed for retries.
 
@@ -334,4 +334,4 @@ Run [`make benchmark-edges`](precomputed-edge-measurements.md) to check one dire
 
 Try the [Workbench preset](workbench.md#precomputed-map) or run [`make benchmark-navigation`](../apps/workbench/benchmark/README.md#navigating-precomputed-maps) to measure repeated trips in both projections, including cold paths, cache hits and returns after eviction.
 
-Run `make benchmark-pyramid pyramid_cases=balanced:36` for a quick check and `make benchmark-pyramid` for the full production build matrix. The [measurement procedure](../apps/workbench/benchmark/README.md#opening-precomputed-maps) separates host preparation and storage I/O from first presentation, attribute replacement, revocation and memory replays. The hardware target of **under 100 ms** remains unverified until all twelve cold openings on a confirmed integrated laptop GPU qualify. Software WebGL runs are diagnostic.
+Run `make benchmark-pyramid pyramid_cases=balanced:36` for a quick check and `make benchmark-pyramid` for the full production build matrix. The [measurement procedure](../apps/workbench/benchmark/README.md#opening-precomputed-maps) separates host preparation and storage I/O from first presentation, attribute replacement, revocation and memory replays. The hardware target of **under 100 ms** remains unverified until all twelve cold openings on the [verified RTX 3070 workstation](m1.md) qualify. Software WebGL runs are diagnostic.

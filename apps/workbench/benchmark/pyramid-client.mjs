@@ -1,7 +1,6 @@
-import { mount } from 'strategl';
+import { mountAsync } from 'strategl/start';
 
-async function read(path, budget, signal) {
-  const response = await fetch(path, { signal });
+async function read(response, path, budget) {
   const length = Number(response.headers.get('content-length'));
   if (!response.ok || !(length > 0 && length <= budget)) {
     throw new Error('Rejected ' + path);
@@ -17,7 +16,7 @@ function descriptor(buffer) {
   return JSON.parse(new TextDecoder().decode(buffer));
 }
 
-export function start({ limits, maxInstances, mode, cache }) {
+export function start({ limits, maxInstances, mode, cache }, initialRef) {
   const lod = { maxInstances };
   let engine;
   let phase;
@@ -26,13 +25,12 @@ export function start({ limits, maxInstances, mode, cache }) {
   let click;
   let pressed;
   let pressedAt;
-  let interrupted = document.hidden;
-  document.addEventListener('visibilitychange', () => {
-    interrupted ||= document.hidden;
-  });
   document.addEventListener(
     'pointerdown',
     (event) => {
+      if (!engine) {
+        return;
+      }
       pressed = engine.getStats().frameId;
       pressedAt = { x: event.clientX, y: event.clientY };
     },
@@ -44,6 +42,11 @@ export function start({ limits, maxInstances, mode, cache }) {
     lod,
     viewMode: mode,
     reducedMotion: false,
+    onStateChange(state) {
+      if (state === 'ready') {
+        mark('backendReady');
+      }
+    },
     interaction: {
       hover: null,
       onSelectionChange({ source, hit, target }) {
@@ -60,16 +63,20 @@ export function start({ limits, maxInstances, mode, cache }) {
     onFrame(frameId) {
       if (next && engine.getStats().pyramid?.state === 'ready') {
         mark('draw:' + frameId);
-        next.resolve(frameId);
+        if (window.displayInterrupted) {
+          next.reject(new Error('Display interrupted during map submission'));
+        } else {
+          next.resolve(frameId);
+        }
         next = null;
       }
     },
   };
-  async function load(name, openingCache) {
+  async function load(name, openingCache, response) {
     phase = name;
     click = pressed = undefined;
     const path = '/' + phase + '/';
-    const ref = await read(path + 'ref', limits.maxBytes);
+    const ref = await read(response ?? (await fetch(path + 'ref')), path + 'ref', limits.maxBytes);
     const root = descriptor(ref);
     mark('descriptor');
     let reads = 0;
@@ -89,17 +96,31 @@ export function start({ limits, maxInstances, mode, cache }) {
           throw new Error('Unexpected detail read');
         }
         mark('request');
-        const packet = await read(path + request.partId, limits.maxBytes, signal);
+        const url = path + request.partId;
+        const packet = await read(await fetch(url, { signal }), url, limits.maxBytes);
         mark('received');
         return packet;
       },
     };
     const scene = { source, limits, cache: openingCache };
     const ready = (next = Promise.withResolvers());
-    const timeout = setTimeout(() => ready.reject(new Error('No selectable frame')), 30000);
+    const opening = new AbortController();
+    const timeout = setTimeout(() => {
+      const error = new Error('No selectable frame');
+      if (engine) {
+        ready.reject(error);
+      } else {
+        opening.abort(error);
+      }
+    }, 30000);
     try {
       if (!engine) {
-        engine = mount(document.querySelector('main'), { scene, ...options });
+        engine = await mountAsync(
+          document.querySelector('main'),
+          { scene, ...options },
+          opening.signal,
+        );
+        mark('mounted');
       } else {
         engine.setScene(scene, { lod });
       }
@@ -150,7 +171,7 @@ export function start({ limits, maxInstances, mode, cache }) {
         pitch: Math.hypot(a.x - b.x, a.y - b.y),
         target: engine.interaction.getTarget(point.id),
         root: has(overview.id),
-        interrupted,
+        interrupted: window.displayInterrupted,
       };
     },
     click: () => click,
@@ -169,8 +190,15 @@ export function start({ limits, maxInstances, mode, cache }) {
         !document.querySelector('[aria-activedescendant]');
       const gl = window.glStorage?.();
       engine.dispose();
-      return { revokeMs, cleared, interrupted, requests, gl, disposed: window.glStorage?.() };
+      return {
+        revokeMs,
+        cleared,
+        interrupted: window.displayInterrupted,
+        requests,
+        gl,
+        disposed: window.glStorage?.(),
+      };
     },
   };
-  return load('initial', cache);
+  return load('initial', cache, initialRef);
 }

@@ -1,3 +1,4 @@
+import { mountAsync } from 'strategl/start';
 import {
   attachAccessibility,
   attachViewportNavigation,
@@ -31,6 +32,12 @@ import type {
 } from 'strategl/layout';
 
 const camera = createViewportCamera();
+const asyncMount: (
+  element: HTMLElement,
+  options: Parameters<typeof mount>[1],
+  signal?: AbortSignal,
+) => Promise<ReturnType<typeof mount>> = mountAsync;
+void asyncMount;
 const nav: ViewportNavigationHandle = attachViewportNavigation(
   document.createElement('div'),
   camera,

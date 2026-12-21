@@ -1,5 +1,75 @@
 import { expect, test } from '@playwright/test';
-import { rendered, runtimePage } from './runtime-fixture';
+import { rendered, runtimePage, startFrames } from './runtime-fixture';
+
+for (const viewMode of ['plan', 'isometric'] as const) {
+  test(`matches a solid outline joint across whole and split spans in ${viewMode}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const proof = await page.evaluate(async (viewMode) => {
+      const { api, layout, mount, scene, area } = window.runtimeLab;
+      const offset = 2 ** 40;
+      const u = offset + 8;
+      const v = -offset + 8;
+      const capture = async (length: number) => {
+        const snapshot = layout.packScene({
+          ...scene(offset, 0),
+          containers: [],
+          fragments: [],
+          corridors: [
+            {
+              id: 'corner',
+              points: [
+                { u: u - length, v },
+                { u, v },
+                { u, v: v + length },
+              ],
+            },
+          ],
+        });
+        const dashUniforms: boolean[] = [];
+        const engine = await new Promise<ReturnType<typeof mount>>((resolve) => {
+          const current = mount({
+            scene: snapshot,
+            viewMode,
+            worldPack: { ...api.Prisms, field: { ...api.Prisms.field, outlineWidthCss: 6 } },
+            onFrame: () => resolve(current),
+          });
+          const { gl } = window.runtimeLab;
+          const draw = gl.drawArraysInstanced.bind(gl);
+          gl.drawArraysInstanced = (...args) => {
+            const program = gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram;
+            dashUniforms.push(gl.getUniformLocation(program, 'u_dash') !== null);
+            draw(...args);
+          };
+          current.flyTo({ centerU: u, centerV: v, zoom: 64 }, 0);
+        });
+        const { gl } = window.runtimeLab;
+        const sample = area(288, 178, 64, 64);
+        const depth = gl.getContextAttributes()?.depth;
+        engine.dispose();
+        return { sample, depth, dashUniforms };
+      };
+      const whole = await capture(5);
+      // Extend the same corner beyond the chunk. Both visible sections now
+      // have a cut and must use the general line program.
+      const split = await capture(24);
+      const red = whole.sample.filter((_, i) => i % 4 === 0);
+      return {
+        depth: whole.depth,
+        whole: whole.dashUniforms,
+        split: split.dashUniforms,
+        contrast: Math.max(...red) - Math.min(...red),
+        same: whole.sample.every((value, i) => value === split.sample[i]),
+      };
+    }, viewMode);
+    expect(proof.contrast).toBeGreaterThan(100);
+    expect(proof.whole).toContain(false);
+    expect(proof.split).toContain(true);
+    expect(proof.depth).toBe(false);
+    expect(proof.same).toBe(true);
+  });
+}
 
 test('preserves fractional contact rings near the chunk origin limit', async ({ page }) => {
   await runtimePage(page);
@@ -361,3 +431,68 @@ for (const dpr of [1, 2]) {
     });
   });
 }
+
+test('rechecks the line program when a selected object changes height or gains focus', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene, pack } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(scene()),
+      worldPack: pack(),
+      viewMode: 'isometric',
+      reducedMotion: true,
+    });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 64 }, 0);
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, gl, step, area } = window.runtimeLab;
+    const draw = gl.drawArraysInstanced.bind(gl);
+    const programs: boolean[] = [];
+    const buffers = new Set<WebGLBuffer>();
+    gl.drawArraysInstanced = (...args) => {
+      // Only mutable contours reserve cut coordinates in this scene.
+      if (gl.getVertexAttrib(6, gl.VERTEX_ATTRIB_ARRAY_ENABLED)) {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram;
+        programs.push(gl.getUniformLocation(program, 'u_dash') !== null);
+        buffers.add(gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) as WebGLBuffer);
+      }
+      draw(...args);
+    };
+    const read = () => {
+      programs.length = 0;
+      step();
+      return { programs: [...programs], pixels: area(256, 146, 128, 128) };
+    };
+    engine.interaction.select('test-0');
+    const raised = read();
+    engine.patchAttribute('test-0', 'height', 0);
+    const flat = read();
+    engine.patchAttribute('test-0', 'height', 1);
+    const restored = read();
+    const reused = buffers.size;
+    engine.patchAttribute('test-0', 'height', 0);
+    engine.interaction.setFocus('test-0');
+    const focused = read();
+    engine.interaction.setFocus(null);
+    const selected = read();
+    return {
+      reused,
+      programs: [raised, flat, restored, focused, selected].map((frame) => frame.programs),
+      restored: raised.pixels.every((x, i) => x === restored.pixels[i]),
+      selected: flat.pixels.every((x, i) => x === selected.pixels[i]),
+      distinct: flat.pixels.some((x, i) => x !== focused.pixels[i]),
+      error: gl.getError(),
+    };
+  });
+  expect(proof).toEqual({
+    reused: 1,
+    programs: [[true], [false], [true], [true], [false]],
+    restored: true,
+    selected: true,
+    distinct: true,
+    error: 0,
+  });
+});

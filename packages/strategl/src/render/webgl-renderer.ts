@@ -2,7 +2,6 @@ import { pointAt } from '../segment.js';
 import { isTypedArray, typedArrayLength } from '../guards.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
 import { LABEL_STRIDE, type LabelBatches } from './label-batch.js';
-import { FONT_HEIGHT, FONT_WIDTH, fontPixels } from '../labels/font.js';
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
@@ -119,6 +118,7 @@ interface Labels {
 
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
+  solidAxis: boolean;
   retainedData?: Float32Array;
   capacity: number;
 }
@@ -319,6 +319,7 @@ export class WebGLRenderer {
   };
   private readonly ground: GLProgram<GroundUniform>;
   private readonly lines: GLProgram<LineUniform>;
+  private readonly outlines?: GLProgram<LineUniform>;
   private readonly volumes: GLProgram<VolumeUniform>;
   private readonly lod?: LodPass;
   private readonly bayer?: GLProgram<VolumeUniform>;
@@ -350,9 +351,13 @@ export class WebGLRenderer {
     private readonly gl: WebGL2RenderingContext,
     private readonly assemblyDepth: boolean,
     experimentalLod = false,
+    prepareTarget = false,
   ) {
     this.resources = new GLResources(gl);
     try {
+      if (prepareTarget) {
+        this.prepareTarget();
+      }
       this.ground = new GLProgram(this.resources, createGroundShaders());
       this.lines = new GLProgram(this.resources, createLineShaders());
       this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
@@ -361,6 +366,7 @@ export class WebGLRenderer {
         this.bayer = new GLProgram(this.resources, createVolumeShaders(false, true));
       } else if (assemblyDepth) {
         this.blend = new GLProgram(this.resources, createBlendShaders());
+        this.outlines = new GLProgram(this.resources, createLineShaders(true));
       }
       this.resolve = new GLProgram(this.resources, createResolveShaders(experimentalLod));
       this.programs = [
@@ -370,7 +376,11 @@ export class WebGLRenderer {
         this.resolve,
         ...(this.bayer ? [this.bayer] : []),
         ...(this.blend ? [this.blend] : []),
+        ...(this.outlines ? [this.outlines] : []),
       ] as const;
+      if (prepareTarget) {
+        gl.flush();
+      }
     } catch (error) {
       this.resources.dispose();
       throw error;
@@ -385,7 +395,7 @@ export class WebGLRenderer {
     return ready;
   }
 
-  finish(): void {
+  finish(prepareAfterLink: boolean): void {
     const { gl, resources } = this;
     for (const program of this.programs) {
       program.finish(resources);
@@ -401,17 +411,21 @@ export class WebGLRenderer {
     if (gl.drawingBufferColorSpace === 'display-p3') {
       gl.drawingBufferColorSpace = 'srgb';
     }
-    const polygon = gl.getExtension('WEBGL_polygon_mode') as {
-      polygonModeWEBGL(face: number, mode: number): void;
-      FILL_WEBGL: number;
-    } | null;
-    polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.FILL_WEBGL);
-    const clip = gl.getExtension('EXT_clip_control') as {
-      clipControlEXT(origin: number, depth: number): void;
-      LOWER_LEFT_EXT: number;
-      NEGATIVE_ONE_TO_ONE_EXT: number;
-    } | null;
-    clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    // A fresh engine canvas already has the defaults. Enabling optional
+    // state extensions here would synchronize with the driver at startup.
+    if (!this.assemblyDepth) {
+      const polygon = gl.getExtension('WEBGL_polygon_mode') as {
+        polygonModeWEBGL(face: number, mode: number): void;
+        FILL_WEBGL: number;
+      } | null;
+      polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.FILL_WEBGL);
+      const clip = gl.getExtension('EXT_clip_control') as {
+        clipControlEXT(origin: number, depth: number): void;
+        LOWER_LEFT_EXT: number;
+        NEGATIVE_ONE_TO_ONE_EXT: number;
+      } | null;
+      clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    }
     this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
     // The host may have disabled writes to the default framebuffer before handoff.
     // Set its draw destination once for this generation, before the first resolve.
@@ -467,12 +481,73 @@ export class WebGLRenderer {
     );
     gl.useProgram(null);
 
+    if (prepareAfterLink) {
+      this.prepareTarget();
+    }
+    if (!this.main) {
+      this.createTargets();
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+      try {
+        this.validateTarget();
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+    }
+    resources.check('Initialize renderer');
+  }
+
+  /**
+   * Some drivers specialize a linked program only on its first draw.
+   * Queue the field and outline pipelines while waiting for the first RAF.
+   * A zero viewport on the offscreen target produces no pixels.
+   */
+  prepareSurfaceDraws(): void {
+    const { gl, outlines } = this;
+    const template = this.templates.values().next().value;
+    if (!outlines || !this.width || !this.height || !template?.count) {
+      return;
+    }
+    const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
+    try {
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, template.vertices);
+      // Engine templates have at least one quad. Reuse 16 of their floats
+      // for all inputs up to the last endpoint attribute. Constant inputs
+      // can trigger another driver specialization on the first frame.
+      for (let location = 0; location <= 9; location++) {
+        gl.enableVertexAttribArray(location);
+        gl.vertexAttribPointer(location, 4, gl.FLOAT, false, 0, 0);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+      gl.viewport(0, 0, 0, 0);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      gl.useProgram(this.ground.program);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.useProgram(outlines.program);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.resources.deferCheck('Prepare surface draws');
+    } finally {
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindVertexArray(null);
+      this.resources.remove(vao);
+      gl.useProgram(null);
+      gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    }
+    gl.flush();
+  }
+
+  private createTargets(): void {
+    const { gl, resources } = this;
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
     this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     this.main = this.colorTarget();
     this.depth = resources.keep(gl.createRenderbuffer(), (r) => gl.deleteRenderbuffer(r));
-    resources.check('Initialize renderer');
   }
 
   private texture(filter: number): WebGLTexture {
@@ -536,19 +611,20 @@ export class WebGLRenderer {
     try {
       for (const chunk of this.chunks.values()) {
         for (const mesh of chunk.volumes) {
-          if (typeof mesh.material !== 'string') {
-            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
-            const rows = { first: 0, end: mesh.material.length, slots: mesh.slots };
-            if (drawnRows(rows) > 0) {
-              gl.bufferSubData(
-                gl.ARRAY_BUFFER,
-                4 * mesh.regionOffset,
-                this.packRegions(mesh.material, rows),
-              );
-              if (isCurrent && !isCurrent()) {
-                return;
-              }
-            }
+          // A shared region must stay current even when all slots are
+          // hidden. A geometry-only patch can reveal them later.
+          const { material, regionOffset, slots } = mesh;
+          if (!regionOffset || (!mesh.count && typeof material !== 'string')) {
+            continue;
+          }
+          const regions =
+            typeof material === 'string'
+              ? new Float32Array(atlas.uvRegions.get(material)!)
+              : this.packRegions(material, { first: 0, end: material.length, slots });
+          gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 4 * regionOffset, regions);
+          if (isCurrent && !isCurrent()) {
+            return;
           }
         }
       }
@@ -726,6 +802,9 @@ export class WebGLRenderer {
     // Whole spans need only their original endpoints. Dynamic meshes reserve
     // space for clipped endpoints so later updates keep the same VAO layout.
     const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
+    // A dynamic buffer always reserves cut coordinates, even when the
+    // current overlay consists entirely of uncut horizontal or vertical spans.
+    let solidAxis = !source.dash;
     const data = new Float32Array((length / SEGMENT_STRIDE) * stride);
     for (let i = 0, j = 0; i < length; i += SEGMENT_STRIDE, j += stride) {
       const t0 = rows[i + 13]!;
@@ -755,6 +834,7 @@ export class WebGLRenderer {
       data[j + 21] = prefixHi;
       data[j + 22] = prefix - prefixHi;
       const axial = dz === 0 && (du === 0) !== (dv === 0);
+      solidAxis &&= axial && t0 === 0 && t1 === 1;
       data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1) + 4 * Number(axial);
     }
     const count = data.length / stride;
@@ -772,6 +852,7 @@ export class WebGLRenderer {
         previous.count = count;
         previous.retainedData = data;
       }
+      previous.solidAxis = solidAxis;
       previous.source = source;
       previous.linearColor = prepareColor(source.color);
       return previous;
@@ -787,6 +868,7 @@ export class WebGLRenderer {
     const mesh = this.mesh(storage, count, dynamic);
     const line = {
       ...mesh,
+      solidAxis,
       source,
       capacity,
       ...(dynamic ? { retainedData: data } : {}),
@@ -1001,11 +1083,17 @@ export class WebGLRenderer {
         const attributeOffset = capacity * VOLUME_INSTANCE_STRIDE;
         const regionOffset = attributeOffset + capacity * ATTRIBUTE_STRIDE;
         const perInstance = typeof batch.material !== 'string';
-        const words = regionOffset + (perInstance ? capacity * MATERIAL_STRIDE : 0);
+        // A shared UV rectangle covers the entire capacity, even if a
+        // patch reveals hidden rows. Only per-row materials advance on
+        // every instance, including in a batch with a single slot.
+        const regionCount = perInstance ? capacity : Math.min(capacity, 1);
+        const words = regionOffset + regionCount * MATERIAL_STRIDE;
         const data = new Float32Array(words);
         packVolumes(batch.geometry, rows, data);
         this.decodeAttributes(batch.attributes, rows, data.subarray(attributeOffset, regionOffset));
-        if (perInstance) {
+        if (capacity && !perInstance) {
+          data.set(this.atlas!.uvRegions.get(batch.material)!, regionOffset);
+        } else if (capacity && perInstance) {
           this.packRegions(batch.material, rows, data.subarray(regionOffset));
         }
         const mesh = this.mesh(data, drawnRows(rows), true);
@@ -1019,9 +1107,13 @@ export class WebGLRenderer {
         this.attribute(6, 3, VOLUME_INSTANCE_STRIDE, 9, 1);
         this.attribute(7, 3, VOLUME_INSTANCE_STRIDE, 12, 1);
         this.attribute(8, 4, ATTRIBUTE_STRIDE, attributeOffset, 1);
-        if (perInstance) {
-          this.attribute(9, 4, MATERIAL_STRIDE, regionOffset, 1);
-        }
+        this.attribute(
+          9,
+          4,
+          MATERIAL_STRIDE,
+          regionOffset,
+          perInstance ? 1 : Math.max(2, capacity),
+        );
         const template = this.templates.get(batch.template)!;
         this.templateInputs(template);
         volumes.push({
@@ -1130,7 +1222,7 @@ export class WebGLRenderer {
   }
 
   private resizeColor(target: ColorTarget, width: number, height: number): void {
-    const { gl, resources } = this;
+    const { gl } = this;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, target.color);
     gl.texImage2D(
@@ -1147,25 +1239,54 @@ export class WebGLRenderer {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.color, 0);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
+  }
+
+  private validateTarget(): void {
+    const { gl, resources } = this;
     resources.check('Resize render target');
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       throw new WebGL2Error('GPU_RESOURCE_FAILED', 'Linear framebuffer is incomplete');
     }
   }
 
+  private prepareTarget(): void {
+    const { gl } = this;
+    const { drawingBufferWidth: width, drawingBufferHeight: height } = gl;
+    const limit = Math.min(
+      gl.getParameter(gl.MAX_TEXTURE_SIZE) as number,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number,
+    );
+    if (!width || !height || width > limit || height > limit) {
+      return;
+    }
+    this.createTargets();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+    this.resizeMain(width, height);
+    // Fresh contexts have default write masks and no scissor. Initialize
+    // the offscreen storage before the completeness check in finish().
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private resizeMain(width: number, height: number): void {
+    const { gl } = this;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    this.resizeColor(this.main, width, height);
+    this.width = width;
+    this.height = height;
+    // Recheck the second FBO after any change to the shared depth storage,
+    // even if intervening single frames returned to the original dimensions.
+    this.spareReady = false;
+  }
+
   private target(width: number, height: number): void {
     const { gl } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
     if (this.width !== width || this.height !== height) {
-      gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-      this.resizeColor(this.main, width, height);
-      this.width = width;
-      this.height = height;
-      // Recheck the second FBO after any change to the shared depth storage,
-      // even if intervening single frames returned to the original dimensions.
-      this.spareReady = false;
+      this.resizeMain(width, height);
+      this.validateTarget();
     }
   }
 
@@ -1175,6 +1296,7 @@ export class WebGLRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
     if (!this.spareReady) {
       this.resizeColor(target, this.width, this.height);
+      this.validateTarget();
       this.spareReady = true;
     }
     return target.color;
@@ -1322,11 +1444,10 @@ export class WebGLRenderer {
     if (overlay && this.overlays.size === 0) {
       return 0;
     }
-    const { gl, lines } = this;
-    const u = lines.locations;
+    const { gl, lines, outlines } = this;
     let submitted = 0;
     const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
-    let active = false;
+    let active: GLProgram<LineUniform> | undefined;
     for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
       const meshes = (overlay ? this.overlays.get(id)?.lines : this.chunks.get(id)?.lines) ?? EMPTY;
@@ -1341,17 +1462,22 @@ export class WebGLRenderer {
         if (!c) {
           continue;
         }
-        if (!active) {
-          gl.disable(gl.DEPTH_TEST);
-          gl.depthMask(false);
-          gl.enable(gl.BLEND);
-          gl.useProgram(lines.program);
+        const program = outlines && mesh.solidAxis ? outlines : lines;
+        const u = program.locations;
+        if (program !== active) {
+          if (!active) {
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.enable(gl.BLEND);
+          }
+          gl.useProgram(program.program);
           this.view(u, w, h, zoom, iso);
           const target = this.viewTarget;
           gl.uniform2f(u.u_cssPerPixel, target.cssPerPixelX, target.cssPerPixelY);
           gl.uniform2f(u.u_viewportOrigin, target.x, target.y);
           gl.uniform2f(u.u_cssOffset, target.cssOffsetX, target.cssOffsetY);
-          active = true;
+          active = program;
+          originSent = false;
         }
         if (!originSent) {
           this.origin(u, source.originU - centerU, source.originV - centerV);
@@ -1360,18 +1486,20 @@ export class WebGLRenderer {
         const { width, widthUnit, dash } = mesh.source;
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
-        const on = dash?.onCss ?? 0;
-        const off = dash?.offCss ?? 0;
-        const period = on + off;
-        gl.uniform2f(u.u_dash, on, off);
-        gl.uniform1f(u.u_dashPeriod, period);
-        if (dash) {
-          // Use the CSS period before uniform conversion. Quantizing the period
-          // here would accumulate error with every cycle along the original path.
-          const word = 2 ** 32;
-          const cycles = ((pitch % period) / period) * word;
-          const hi = Math.floor(cycles);
-          gl.uniform2ui(u.u_phasePerStep, hi, Math.floor((cycles - hi) * word));
+        if (program === lines) {
+          const on = dash?.onCss ?? 0;
+          const off = dash?.offCss ?? 0;
+          const period = on + off;
+          gl.uniform2f(u.u_dash, on, off);
+          gl.uniform1f(u.u_dashPeriod, period);
+          if (dash) {
+            // Use the CSS period before uniform conversion. Quantizing the period
+            // here would accumulate error with every cycle along the original path.
+            const word = 2 ** 32;
+            const cycles = ((pitch % period) / period) * word;
+            const hi = Math.floor(cycles);
+            gl.uniform2ui(u.u_phasePerStep, hi, Math.floor((cycles - hi) * word));
+          }
         }
         gl.bindVertexArray(mesh.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
@@ -1472,8 +1600,6 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.masks);
 
-    let lastMaterial: ResourceId | null = null;
-    let lastPerInstance: boolean | undefined;
     let submitted = 0;
     for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
@@ -1498,16 +1624,6 @@ export class WebGLRenderer {
         if (mesh.count === 0) {
           continue;
         }
-        const perInstance = typeof mesh.material !== 'string';
-        if (perInstance !== lastPerInstance) {
-          gl.uniform1i(u.u_instanceRegion, Number(perInstance));
-          lastPerInstance = perInstance;
-        }
-        if (typeof mesh.material === 'string' && mesh.material !== lastMaterial) {
-          const region = atlas.uvRegions.get(mesh.material)!;
-          gl.uniform4f(u.u_region, region[0], region[1], region[2], region[3]);
-          lastMaterial = mesh.material;
-        }
         gl.bindVertexArray(mesh.vao);
         gl.drawElementsInstanced(
           gl.TRIANGLES,
@@ -1522,9 +1638,9 @@ export class WebGLRenderer {
     return submitted;
   }
 
-  private createLabels(): Labels {
+  private createLabels(range: number): Labels {
     const { gl, resources } = this;
-    const program = new GLProgram(resources, createLabelShaders());
+    const program = new GLProgram(resources, createLabelShaders(range));
     program.finish(resources);
     gl.useProgram(program.program);
     gl.uniform1i(program.locations.u_msdf, 0);
@@ -1533,7 +1649,11 @@ export class WebGLRenderer {
     return { program };
   }
 
-  private allocateLabelTexture(labels: Labels, key: 'msdf' | 'sdf' | 'runs'): void {
+  private allocateLabelTexture(
+    labels: Labels,
+    key: 'msdf' | 'sdf' | 'runs',
+    batch: LabelBatches,
+  ): void {
     const { gl, resources } = this;
     gl.activeTexture(key === 'msdf' ? gl.TEXTURE0 : key === 'sdf' ? gl.TEXTURE1 : gl.TEXTURE2);
     if (this.drawInterrupted) {
@@ -1549,12 +1669,12 @@ export class WebGLRenderer {
           gl.TEXTURE_2D,
           0,
           gl.RGBA8,
-          FONT_WIDTH,
-          FONT_HEIGHT,
+          batch.font.width,
+          batch.font.height,
           0,
           gl.RGBA,
           gl.UNSIGNED_BYTE,
-          fontPixels(),
+          batch.font.pixels(),
         );
         resources.check('Upload label atlas');
         if (!this.drawInterrupted) {
@@ -1576,19 +1696,19 @@ export class WebGLRenderer {
   private bindLabelTextures(labels: Labels, batch: LabelBatches): void {
     const { gl } = this;
     if (batch.msdf && !labels.msdf) {
-      this.allocateLabelTexture(labels, 'msdf');
+      this.allocateLabelTexture(labels, 'msdf', batch);
       if (this.drawInterrupted) {
         return;
       }
     }
     if (batch.sdf && !labels.sdf) {
-      this.allocateLabelTexture(labels, 'sdf');
+      this.allocateLabelTexture(labels, 'sdf', batch);
       if (this.drawInterrupted) {
         return;
       }
     }
     if (batch.runs && !labels.runs) {
-      this.allocateLabelTexture(labels, 'runs');
+      this.allocateLabelTexture(labels, 'runs', batch);
       if (this.drawInterrupted) {
         return;
       }
@@ -1694,7 +1814,7 @@ export class WebGLRenderer {
     const { gl } = this;
     const count = layer === 'ground' ? batch.groundCount : batch.screenCount;
     try {
-      const labels = (this.labels ??= this.createLabels());
+      const labels = (this.labels ??= this.createLabels(batch.font.range));
       if (this.drawInterrupted) {
         return 0;
       }
@@ -1805,6 +1925,10 @@ export class WebGLRenderer {
   ): number | undefined {
     this.drawInterrupted = false;
     this.enteredResolve = false;
+    this.resources.checkDeferred();
+    if (this.drawInterrupted) {
+      return;
+    }
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;

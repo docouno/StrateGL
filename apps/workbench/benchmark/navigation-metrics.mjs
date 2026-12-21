@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { distribution } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
+import { finishTrace } from './m1-browser.mjs';
 import {
   checkCoverage,
   packetAvailability,
@@ -85,14 +86,11 @@ async function monitor(browser, client, provider) {
     running = false;
     clearInterval(timer);
     await pending;
-    const complete = new Promise((resolve) => trace.once('Tracing.tracingComplete', resolve));
     try {
-      await trace.send('Tracing.end');
-      const { dataLossOccurred } = await complete;
+      const { dataLossOccurred } = await finishTrace(trace);
       assert.ok(!dataLossOccurred, 'Incomplete memory trace');
     } finally {
-      await trace.detach();
-      await client.detach();
+      await Promise.allSettled([trace.detach(), client.detach()]);
     }
   }
 

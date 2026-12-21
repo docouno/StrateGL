@@ -1,6 +1,64 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { GraphInstallation, GraphSnapshot, GraphSource, GraphState } from 'strategl';
-import { runtimePage } from './runtime-fixture.js';
+import { monitorDisplay } from '../benchmark/driver.js';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('prepares the first color target between layout dispatch and backend readiness', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const order = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const events: string[] = [];
+    const prototype = WebGL2RenderingContext.prototype;
+    const extension: (this: WebGL2RenderingContext, name: string) => unknown = Reflect.get(
+      prototype,
+      'getExtension',
+    );
+    Object.defineProperty(prototype, 'getExtension', {
+      configurable: true,
+      value(this: WebGL2RenderingContext, name: string) {
+        if (name === 'EXT_color_buffer_float') {
+          events.push('target');
+        }
+        return extension.call(this, name);
+      },
+    });
+    const check: WebGL2RenderingContext['checkFramebufferStatus'] = Reflect.get(
+      prototype,
+      'checkFramebufferStatus',
+    );
+    prototype.checkFramebufferStatus = function (target) {
+      events.push('validated');
+      return check.call(this, target);
+    };
+    lab.mount({
+      onStateChange(state) {
+        if (state === 'ready') {
+          events.push('ready');
+        }
+      },
+      graph: {
+        version: { source: 'db', view: 'map', data: '1', access: 'a', layout: 'grid' },
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'a', containerId: 'root' }],
+          edges: [],
+          landmarks: [],
+        },
+        workerFactory() {
+          events.push('worker');
+          return new Worker('/layout-worker.mjs', { type: 'module' });
+        },
+      },
+      lod: { maxInstances: 4096 },
+    });
+    events.push('mounted');
+    return events;
+  });
+  await rendered(page);
+  expect(await order.jsonValue()).toEqual(['mounted', 'worker', 'target', 'validated', 'ready']);
+});
 
 async function start(page: Page, controlled = false) {
   await runtimePage(page);
@@ -2081,4 +2139,104 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.clearedInTerminate).toBe(true);
   expect(outcome.previewError).toMatch(/Unknown preview specimen/);
   expect(outcome.events5).toContain('revoked');
+});
+
+async function openingProbes(page: Page, move: boolean) {
+  await runtimePage(page);
+  const url = 'https://runtime.test/benchmark/open-page.mjs';
+  await page.route(url, (route) =>
+    route.fulfill({ path: 'benchmark/open-page.mjs', contentType: 'text/javascript' }),
+  );
+  await page.evaluate(monitorDisplay, false);
+  return page.evaluate(async (move) => {
+    const { api } = window.runtimeLab;
+    const host = document.createElement('main');
+    host.style.cssText = 'position:fixed;inset:0';
+    document.body.append(host);
+    const input = {
+      containers: [{ id: 'c0', parentId: null }],
+      nodes: Array.from({ length: 2000 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'c0',
+        heightEnvelope: i === 0 ? 32 : 1,
+      })),
+      edges: [],
+      landmarks: [],
+    };
+    let engine: ReturnType<typeof api.mount>;
+    const seeds: (string | null)[] = [];
+    function mount(...[container, options]: Parameters<typeof api.mount>) {
+      engine = api.mount(container, {
+        ...options,
+        interaction: {
+          ...options.interaction,
+          onHoverChange(event) {
+            seeds.push(event.next?.id ?? null);
+            options.interaction?.onHoverChange?.(event);
+          },
+        },
+        onFrame(id) {
+          const root = engine.interaction.getTarget('c0')!.bounds;
+          const { x, y } = engine.project(root.maxU - 0.25, root.maxV - 0.25, 0, { x: 0, y: 0 });
+          host.querySelector('canvas')!.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              pointerId: 1,
+              pointerType: 'mouse',
+              clientX: x,
+              clientY: y,
+            }),
+          );
+          const xBefore = window.screenX;
+          if (move) {
+            Object.defineProperty(window, 'screenX', { configurable: true, value: xBefore + 1920 });
+          }
+          options.onFrame!(id);
+          if (move) {
+            Object.defineProperty(window, 'screenX', { configurable: true, value: xBefore });
+          }
+        },
+      });
+      return engine;
+    }
+    const screen = Object.assign(window, {
+      __m1WindowOrigin: [window.screenX, window.screenY],
+      input,
+      api: { mount },
+    });
+    const { start } = await import('../benchmark/open-page.mjs');
+    const report = await start({
+      hash: 'seed',
+      viewMode: 'plan',
+      maxInstances: 200000,
+      peak: 'n0',
+    });
+    engine!.dispose();
+    return {
+      seeds,
+      visible: report.frames.map((f) => f.surface.visible),
+      interrupted: Reflect.get(screen, 'displayInterrupted') === true,
+      errors: report.errors,
+      hits: report.frames.map((f) => [f.ground?.hit?.id, f.tower?.hit?.id]),
+    };
+  }, move);
+}
+
+test('remembers a move during the frame even after returning to the same display', async ({
+  page,
+}) => {
+  const result = await openingProbes(page, true);
+  expect(result.visible[0]).toBe(false);
+  expect(result.interrupted).toBe(true);
+});
+
+test('opening probes resolve both targets after hovering the same ground', async ({ page }) => {
+  const results = await openingProbes(page, false);
+  expect(results.interrupted).toBe(false);
+  expect(results.errors).toEqual([]);
+  expect(results.seeds).toContain('c0');
+  expect(results.hits.length).toBeGreaterThan(0);
+  for (const pair of results.hits) {
+    expect(pair).toEqual(['c0', 'n0']);
+  }
 });

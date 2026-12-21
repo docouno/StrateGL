@@ -1,36 +1,11 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
-import process from 'node:process';
-import { hardwareViewport } from '../src/benchmark-report.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { finishTrace, measurementContext, preparePage } from './m1-browser.mjs';
 import { trackStorage } from './gl-memory.mjs';
 import { memoryWindow, presentation } from './pyramid-trace.ts';
 import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
-
-async function open(page, url, hardware) {
-  await page.goto(url);
-  await page.bringToFront();
-  const client = await page.context().newCDPSession(page);
-  if (hardware) {
-    await client.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    const { windowId } = await client.send('Browser.getWindowForTarget');
-    await client
-      .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
-      .catch(() => {});
-  }
-  await page.waitForFunction(
-    ({ width, height, dpr }) =>
-      !document.hidden &&
-      innerWidth >= width &&
-      innerHeight >= height &&
-      screen.width >= width &&
-      screen.height >= height &&
-      devicePixelRatio === dpr,
-    hardwareViewport,
-    { timeout: process.stdin.isTTY ? 120000 : 5000 },
-  );
-  return client;
-}
 
 // Save only the benchmark's categories and process totals. Never persist
 // command lines, unrelated URLs or allocator dumps from a connected browser.
@@ -43,7 +18,7 @@ async function record(browser, memory) {
     'PipelineReporter',
     'FireAnimationFrame',
   ]);
-  trace.on('Tracing.dataCollected', ({ value }) => {
+  const collect = ({ value }) => {
     for (const event of value) {
       if (
         names.has(event.name) ||
@@ -53,7 +28,8 @@ async function record(browser, memory) {
         events.push(event);
       }
     }
-  });
+  };
+  trace.on('Tracing.dataCollected', collect);
   const categories = '-*,blink.user_timing,benchmark,devtools.timeline';
   await trace.send('Tracing.start', {
     categories: memory ? categories + ',disabled-by-default-memory-infra' : categories,
@@ -61,14 +37,32 @@ async function record(browser, memory) {
   return {
     dump: () => trace.send('Tracing.requestMemoryDump', { levelOfDetail: 'light' }),
     async stop() {
-      const done = new Promise((resolve) => trace.once('Tracing.tracingComplete', resolve));
-      await trace.send('Tracing.end');
-      const { dataLossOccurred } = await done;
-      await trace.detach();
-      assert.ok(!dataLossOccurred, 'Incomplete trace');
-      return events.sort((a, b) => a.ts - b.ts);
+      try {
+        const { dataLossOccurred } = await finishTrace(trace);
+        assert.ok(!dataLossOccurred, 'Incomplete trace');
+        return events.sort((a, b) => a.ts - b.ts);
+      } finally {
+        trace.off('Tracing.dataCollected', collect);
+        await trace.detach().catch(() => {});
+      }
     },
   };
+}
+
+// Chromium can decline an individual dump. Keep the same trace and page,
+// repeat only the snapshot request and retain the original high-water mark.
+export async function dumpMapMemory(trace, page, phase) {
+  const first = await trace.dump();
+  if (first.success === true) {
+    return 1;
+  }
+  assert.equal(first.success, false, 'Missing memory dump status for ' + phase);
+  await delay(50);
+  await page.evaluate((name) => {
+    performance.mark('memory:' + name + ':retry');
+  }, phase);
+  assert.equal((await trace.dump()).success, true, 'Memory dump declined twice for ' + phase);
+  return 2;
 }
 
 // Keep the interval and the phase boundaries on the same Node clock. A slow
@@ -122,7 +116,7 @@ async function measureMemory(page, client, trace, provider, phase, action) {
   }
   await sample();
   const endMs = performance.now();
-  assert.ok((await trace.dump()).success);
+  const dumpAttempts = await dumpMapMemory(trace, page, phase);
   const gl = await page.evaluate((name) => {
     performance.mark('memory:' + name + ':end');
     return window.glStorage();
@@ -142,6 +136,7 @@ async function measureMemory(page, client, trace, provider, phase, action) {
       samples,
       gl,
       providerHighWaterRssKiB,
+      dumpAttempts,
       clientSampledPeakBytes: peak('clientBytes'),
       providerSampledPeakBytes: peak('providerBytes'),
     },
@@ -149,7 +144,15 @@ async function measureMemory(page, client, trace, provider, phase, action) {
 }
 
 async function checkScreenshot(page, png, proof, part) {
-  const blocks = blockSamples(part, proof.corners, proof.pitch >= 6);
+  const blocks = blockSamples(
+    part,
+    proof.corners,
+    proof.pitch >= 6,
+    proof.stats.dpr === 1 && proof.stats.viewMode === 'plan',
+  );
+  proof.unsampledBlocks = blocks.map(
+    (region) => region.filter((point) => point.noPixelCenter).length,
+  );
   // Decode the saved compositor capture after timing. This never touches
   // the map's WebGL buffer or requests more data from the supplier.
   const pixels = await page.evaluate(
@@ -170,7 +173,10 @@ async function checkScreenshot(page, png, proof, part) {
           const offset = 4 * (v * width + u);
           return [...rgba.subarray(offset, offset + 3)];
         }
-        return { peak: rgb(point), blocks: blocks.map((points) => points.map(rgb)) };
+        return {
+          peak: rgb(point),
+          blocks: blocks.map((points) => points.filter((p) => !p.noPixelCenter).map(rgb)),
+        };
       } finally {
         image.close();
         decoder.close();
@@ -179,14 +185,20 @@ async function checkScreenshot(page, png, proof, part) {
     { capture: png.toString('base64'), point: proof.point, blocks, dpr: proof.stats.dpr },
   );
   proof.point.rgb = pixels.peak;
-  proof.blockCoverage = checkCapture(proof.stats.viewMode, pixels.peak, pixels.blocks);
+  proof.blockCoverage = checkCapture(
+    proof.stats.viewMode,
+    pixels.peak,
+    pixels.blocks,
+    proof.stats.dpr,
+  );
 }
 
-async function examine(page, client, proof, data, capture, maxInstances) {
+async function examine(page, client, proof, data, capture, maxInstances, dpr) {
   const { click, root, overview } = data;
   assert.equal(proof.reads, 1);
-  assert.deepEqual(proof.viewport, [1280, 720, 2, 2560, 1440]);
+  assert.deepEqual(proof.viewport, [1280, 720, dpr, 1280 * dpr, 720 * dpr]);
   const { frameId, stats } = proof;
+  assert.equal(stats.dpr, dpr);
   assert.equal(stats.frameId, frameId);
   assert.ok(
     stats.detail !== 'empty' &&
@@ -250,13 +262,9 @@ async function examine(page, client, proof, data, capture, maxInstances) {
   return { ...proof, corners: check.corners, pitch: check.pitch, point: { x, y }, ...result };
 }
 
-export async function trial(browser, provider, host, hardware, mode, memory, path) {
+export async function trial(browser, provider, host, operator, dpr, mode, memory, path) {
   const { limits, maxInstances } = host;
-  const context = await browser.newContext({
-    serviceWorkers: 'block',
-    viewport: hardware ? null : { width: 1280, height: 720 },
-    ...(hardware ? {} : { deviceScaleFactor: 2 }),
-  });
+  const context = await measurementContext(browser, operator, dpr);
   const result = { mode, memory, phases: {} };
   const faults = [];
   await provider.resetRequests();
@@ -268,7 +276,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     if (memory) {
       await page.addInitScript(trackStorage);
     }
-    const client = await open(page, provider.url, hardware);
+    const client = await preparePage(page, provider.url, operator, dpr);
     result.platform = await page.evaluate(async () => {
       const info = await navigator.userAgentData?.getHighEntropyValues([
         'platform',
@@ -302,9 +310,20 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       const proof = await run(phase, () =>
         page.evaluate(
           async ({ phase, options }) => {
-            performance.mark(phase + ':start');
+            const start = performance.mark(phase + ':start');
             if (phase === 'initial') {
-              return (await import('./client.mjs')).start(options);
+              document.head.append(document.querySelector('template').content);
+              const [client, ref] = await Promise.all([
+                import('./client.mjs'),
+                fetch('/initial/ref'),
+              ]);
+              performance.mark('initial:modulesAndRef');
+              const proof = await client.start(options, ref);
+              const resources = performance.getEntriesByType('resource');
+              if (resources.some((entry) => entry.startTime < start.startTime)) {
+                throw new Error('Resource loaded before the opening clock');
+              }
+              return proof;
             }
             return window.trial.replace(options.cache);
           },
@@ -324,7 +343,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
         captures.set(phase, png);
       };
       result.phases[phase] = await run(phase + 'Check', () =>
-        examine(page, client, proof, host[phase], memory ? null : capture, maxInstances),
+        examine(page, client, proof, host[phase], memory ? null : capture, maxInstances, dpr),
       );
     }
     result.revocation = await run('revokeAndDispose', () =>
@@ -332,8 +351,9 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     );
     assert.ok(result.revocation.cleared && !result.revocation.interrupted);
     assert.deepEqual(result.revocation.requests, [host.initial.root, host.replacement.root]);
-    const events = await trace.stop();
+    const currentTrace = trace;
     trace = null;
+    const events = await currentTrace.stop();
     await writeFile(path + '.json.gz', gzipSync(JSON.stringify({ traceEvents: events })));
     result.requests = await provider.getRequests();
     // Offline reference only. Reopen a private copy of the root after the browser
@@ -379,9 +399,16 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     assert.deepEqual(result.requests, expected);
     if (memory) {
       for (const [phase, storage] of Object.entries(result.storage.phases)) {
-        Object.assign(storage, memoryWindow(events, phase));
+        Object.assign(storage, memoryWindow(events, phase, storage.dumpAttempts));
       }
       assert.equal(result.revocation.disposed.bytes, 0);
+    }
+    if (operator) {
+      assert.equal(
+        await page.evaluate(() => window.displayInterrupted),
+        false,
+        'Display interrupted.',
+      );
     }
     assert.deepEqual(faults, []);
     return result;

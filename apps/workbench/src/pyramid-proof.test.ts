@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
 import { buildLayoutPyramid, openPyramidPart } from 'strategl/layout';
-import { blockSamples, checkCapture, clientRecords } from '../benchmark/pyramid-proof.js';
+import {
+  blockSamples,
+  checkCapture,
+  clientRecords,
+  coversPixelCenter,
+} from '../benchmark/pyramid-proof.js';
 import { summaryGraph } from '../webgl/summary-graph.js';
 
 const block = [110, 119, 155];
@@ -9,6 +14,26 @@ const gray = [144, 144, 144];
 const white = [255, 255, 255];
 const outline = [225, 233, 240];
 const field = [21, 30, 42];
+
+it('distinguishes a subpixel gap from a thin rectangle covering a pixel center', () => {
+  const height = 704 / 831;
+  expect(coversPixelCenter(8 + 3.5 * height, height)).toBe(false);
+  expect(coversPixelCenter(10.5, height)).toBe(true);
+  expect(coversPixelCenter(11, 1)).toBe(true);
+  expect(coversPixelCenter(2 * (8 + 3.5 * height), 2 * height)).toBe(true);
+});
+
+it('matches only colors on the filtered Prisms signal at native pixel density', () => {
+  const plan = [151, 195, 191];
+  const iso = [187, 190, 193];
+  expect(checkCapture('plan', plan, [[block]], 1)).toHaveLength(1);
+  expect(checkCapture('isometric', iso, [[block]], 1)).toHaveLength(1);
+  expect(() => checkCapture('plan', plan, [[block]], 2)).toThrow(/peak/);
+  for (const other of [field, block, outline, white, iso, [151, 185, 191]]) {
+    expect(() => checkCapture('plan', other, [[block]], 1)).toThrow(/peak/);
+  }
+  expect(() => checkCapture('isometric', outline, [[block]], 1)).toThrow(/peak/);
+});
 
 it('requires a Prisms peak at the exact click pixel in each mode', () => {
   const regions = [[block]];

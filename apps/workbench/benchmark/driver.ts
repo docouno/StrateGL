@@ -3,6 +3,59 @@ import { createInterface } from 'node:readline/promises';
 import type { Readable, Writable } from 'node:stream';
 import type { Locator, Page } from '@playwright/test';
 
+// Follow the local static imports emitted by the package build, including
+// consecutive minified imports. The graph excludes separate entry points.
+export function engineModules(read: (path: string) => string, entry = 'index.mjs'): Set<string> {
+  const files = new Set([entry]);
+  const imports = /(?:^|;)\s*import\s*(?:[^'"\n;]*\bfrom\s*)?["']\.\/([\w-]+\.mjs)["']/gm;
+  for (const file of files) {
+    for (const [, dependency] of read(file).matchAll(imports)) {
+      files.add(dependency!);
+    }
+  }
+  return files;
+}
+
+// Install before the timed import. A visible window on a second monitor
+// can lose and regain focus without ever becoming hidden.
+export function monitorDisplay(waitForActivation = false) {
+  const focused = () => !document.hidden && document.hasFocus();
+  let active = focused();
+  let interrupted = !waitForActivation && !active;
+  // Focus can arrive and leave again before bringToFront resolves. Arm
+  // from the native event, independently of the controller's next poll.
+  function activate() {
+    active ||= focused();
+  }
+  function interrupt() {
+    interrupted ||= active;
+  }
+  window.addEventListener('focus', activate);
+  window.addEventListener('blur', interrupt);
+  document.addEventListener('visibilitychange', () => {
+    if (active) {
+      interrupt();
+    } else {
+      activate();
+    }
+  });
+  Object.defineProperty(window, 'displayInterrupted', {
+    get() {
+      activate();
+      if (!active && !interrupted) {
+        return null;
+      }
+      const origin = (window as Window & { __m1WindowOrigin?: [number, number] }).__m1WindowOrigin;
+      if (origin && (window.screenX !== origin[0] || window.screenY !== origin[1])) {
+        interrupt();
+      }
+      interrupted ||= !focused();
+      return interrupted;
+    },
+  });
+  return active;
+}
+
 export function buildDigest(files: ReadonlyMap<string, string>): string {
   const hash = createHash('sha256');
   for (const name of [...files.keys()].sort()) {

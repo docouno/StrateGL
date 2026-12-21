@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import type { AssemblyPoint, WorldPack } from 'strategl';
+import { engineModules } from '../benchmark/driver.js';
 import { mountRenderer } from './renderer-fixture.js';
 
 function luminance(pixel: number[]): number {
@@ -377,16 +378,9 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
 test('draws Prisms palettes, structural strokes, contacts and lit/off stability across extreme accents with no asset requests', async ({
   page,
 }, testInfo) => {
-  const files = new Set(['index.mjs']);
-  for (const file of files) {
-    const source = readFileSync('../../packages/strategl/dist/' + file, 'utf8');
-    // Admit the same-origin JS modules referenced by the emitted entry, including shared chunks.
-    for (const [, dependency] of source.matchAll(
-      /^import (?:[^'"\n]+ from )?["']\.\/([\w-]+\.mjs)["']/gm,
-    )) {
-      files.add(dependency!);
-    }
-  }
+  const files = engineModules((file) =>
+    readFileSync('../../packages/strategl/dist/' + file, 'utf8'),
+  );
   const allowed = new Set([
     'https://renderer.test/',
     ...Array.from(files, (file) => 'https://renderer.test/' + file),

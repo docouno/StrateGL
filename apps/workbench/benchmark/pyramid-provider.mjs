@@ -6,11 +6,11 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { buildDigest } from './driver.ts';
+import { buildDigest, engineModules } from './driver.ts';
 
 const shell =
   '<!doctype html><meta charset=utf-8><title>Precomputed map</title>' +
-  '<script type="importmap">{"imports":{"strategl":"/index.mjs"}}</script>' +
+  '<script type="importmap">{"imports":{"strategl/start":"/start.mjs"}}</script>' +
   '<link rel="icon" href="data:,"><body style="margin:0"><main style="width:1280px;height:720px"></main>';
 
 // Preload a bounded pair of responses for each edition. Disk I/O never runs
@@ -18,7 +18,6 @@ const shell =
 async function startServer(dir, host) {
   const { maxBytes, maxRecords } = host.limits;
   const files = new Map([
-    ['/', Buffer.from(shell)],
     ['/client.mjs', await readFile(new URL('pyramid-client.mjs', import.meta.url))],
   ]);
   const dist = new URL('.', import.meta.resolve('strategl'));
@@ -27,11 +26,23 @@ async function startServer(dir, host) {
       files.set('/' + name, await readFile(new URL(name, dist)));
     }
   }
-  const buildSha = buildDigest(
-    new Map(
-      [...files].map(([path, body]) => [path, createHash('sha256').update(body).digest('hex')]),
-    ),
+  // Template contents are inert until the measured opening starts.
+  const read = (name) => files.get('/' + name).toString('utf8');
+  const modules = engineModules(read, 'start.mjs');
+  for (const name of engineModules(read)) {
+    if (name !== 'index.mjs') {
+      modules.add(name);
+    }
+  }
+  const links = Array.from(modules, (name) => '<link rel="modulepreload" href="/' + name + '">');
+  files.set('/', Buffer.from(shell + '<template>' + links.join('') + '</template>'));
+  const hashes = new Map(
+    [...files].map(([path, body]) => [path, createHash('sha256').update(body).digest('hex')]),
   );
+  const buildSha = buildDigest(hashes);
+  hashes.delete('/');
+  hashes.delete('/client.mjs');
+  const modulesSha = buildDigest(hashes);
   const io = {};
   let originals = 0;
   for (const phase of ['initial', 'replacement']) {
@@ -81,6 +92,7 @@ async function startServer(dir, host) {
   return {
     url: 'http://127.0.0.1:' + server.address().port,
     buildSha,
+    modulesSha,
     io,
     originals,
     requests,
@@ -123,6 +135,7 @@ export function registerProvider(server, properties) {
     type: 'ready',
     url: server.url,
     buildSha: server.buildSha,
+    modulesSha: server.modulesSha,
     ...properties,
   });
 }
