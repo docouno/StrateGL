@@ -1,5 +1,6 @@
 import type { EdgeEnd, Footprint, Point, Port } from './model.js';
 
+/** The point is the minimum corner of the bounding box. Port offsets start there. */
 export interface DiagramStep extends Point {
   readonly id: string;
   readonly shape: 'rectangle' | 'diamond';
@@ -8,6 +9,7 @@ export interface DiagramStep extends Point {
   readonly text: string;
 }
 
+/** A nonzero horizontal or vertical stroke in world coordinates. */
 export interface DiagramSegment {
   readonly id: string;
   readonly from: Point;
@@ -20,6 +22,7 @@ export interface DiagramConnection {
   readonly id: string;
   readonly source: DiagramEnd;
   readonly target: DiagramEnd;
+  /** Add a target arrowhead. Segment order always runs from source to target. */
   readonly directed: boolean;
   /** Ordered, oriented segment IDs. Reuse an ID to share the whole stroke. */
   readonly segments: readonly string[];
@@ -27,6 +30,7 @@ export interface DiagramConnection {
   readonly exit?: Point & { readonly text: string };
 }
 
+/** One sheet in plan view. Supply the steps in reading order. */
 export interface DiagramLayout {
   readonly containerId: string;
   readonly steps: readonly DiagramStep[];

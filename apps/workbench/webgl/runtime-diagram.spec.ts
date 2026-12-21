@@ -50,6 +50,7 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
       () => engine.setLabels([]),
       () => engine.patchAttribute('one', 'value', 7),
       () => engine.setEdgeHighlight('one-join'),
+      () => engine.setEdgeHighlight(null),
       () => engine.setViewMode('isometric'),
     ].map((fn) => {
       try {
@@ -74,7 +75,7 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
     return { before, color, rejected, unchanged, state, map, back };
   }, diagram);
   expect(result.before.viewMode).toBe('plan');
-  expect(result.rejected).toEqual(Array(7).fill(true));
+  expect(result.rejected).toEqual(Array(8).fill(true));
   expect(result.unchanged.frameId).toBe(result.before.frameId);
   expect(result.state).toEqual({
     selection: ['one'],
@@ -390,6 +391,38 @@ test('loads a plan asynchronously through the public start entry point', async (
     return { view, id: target?.id };
   }, draw(fork()));
   expect(result).toEqual({ view: 'plan', id: 'join' });
+});
+
+test('remembers map name visibility independently of diagram text', async ({ page }) => {
+  const diagram = draw(fork());
+  await openDiagram(page, diagram);
+  const proof = await page.evaluate((diagram) => {
+    const { engine, trace, step, layout, scene } = window.runtimeLab;
+    function frame() {
+      const start = trace.labelDraws.length;
+      step();
+      return trace.labelDraws.slice(start).map((draw) => draw.instances);
+    }
+    function map() {
+      engine.setScene(layout.packScene(scene(0, 1)), {
+        labels: [{ kind: 'node', id: 'test-0', text: 'Map', priority: 1 }],
+      });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 64 }, 0);
+      return frame();
+    }
+    // openDiagram mounted the sheet with map names hidden.
+    const before = engine.getStats().frameId;
+    engine.setLabelsVisible(true);
+    const extra = step().frameId - before;
+    const visible = map();
+    engine.setScene(diagram);
+    engine.setLabelsVisible(false);
+    engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+    const required = frame();
+    return { extra, visible, required, hidden: map() };
+  }, diagram);
+  // The three map glyphs also have a plaque and pointer. The sheet uses glyphs alone.
+  expect(proof).toEqual({ extra: 0, visible: [3 + 2], required: [22], hidden: [] });
 });
 
 test('measures the same protected text boxes in Node and in a browser', async ({ page }) => {

@@ -8,6 +8,7 @@ import { boundary, cellAt, groundAxisRange, local, positiveEnd } from './grid.js
 import type { Footprint, Point } from './model.js';
 import { preparePath, representablePath, type PathSegment } from './path.js';
 
+/** CSS pixels per world unit at the recommended reading scale in plan view. */
 export const diagramReadingZoom = 48;
 export const diagramEm = 16;
 export const diagramRowLimit = 32_000;

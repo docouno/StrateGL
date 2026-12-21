@@ -199,7 +199,7 @@ export type EngineOptions = (
   readonly viewMode?: ViewMode;
   readonly theme?: WorldTheme;
   readonly monochrome?: boolean;
-  /** Show the current scene's labels from the first frame. Defaults to true. */
+  /** Show map names from the first frame. Defaults to true. Diagram text follows zoom. */
   readonly labelsVisible?: boolean;
   readonly reducedMotion?: ReducedMotion;
   readonly interaction?: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
@@ -209,7 +209,7 @@ export type EngineOptions = (
 };
 
 export interface EngineInteraction {
-  /** The active graph or pyramid installation. An explicit snapshot has no token. */
+  /** The active graph or pyramid installation. Snapshots and diagrams have no token. */
   readonly installation: GraphInstallation | PyramidNavigation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
@@ -267,13 +267,14 @@ export interface Engine {
   readonly specimens: readonly AssemblySpecimen[];
   setGraph(source: GraphSource, options: GraphOptions): GraphInstallation;
   revokeGraph(): void;
+  /** Validate and copy the sheet, enter plan view and clear the highlighted path. */
   setScene(scene: PlanDiagram): void;
   setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   setScene(scene: null): void;
   /** Replace the names on a placed snapshot without changing geometry or interaction. */
   setLabels(labels: readonly MapLabel[]): void;
-  /** Change visibility without replacing names, including while a map loads. */
+  /** Change map name visibility, including during loading. Diagram text is independent. */
   setLabelsVisible(visible: boolean): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
@@ -3000,7 +3001,7 @@ export function installEngine(
         !graphHost.active && scene?.kind === 'explicit' && !scene.drawing,
         scene?.storage === 'pyramid'
           ? 'Pyramid scenes are immutable'
-          : 'patchAttribute is only supported on explicit scenes mounted via scene/setScene, not progressive graphs',
+          : 'patchAttribute requires a placed SceneSnapshot',
       );
       const current = scene;
       let applied: AttributePatch | null = null;
