@@ -421,7 +421,7 @@ export function installEngine(
   }
   const drawing = hasDiagram ? checkDiagram(initial) : undefined;
   const source = hasDiagram ? packDiagram(drawing!) : initial;
-  const isPyramid = source != null && isSource(source);
+  const isPyramid = source !== undefined && source !== null && isSource(source);
   const snapshot = source && !isPyramid ? source : null;
   check(
     snapshot !== null || options.routing === undefined,
