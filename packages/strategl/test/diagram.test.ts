@@ -327,18 +327,37 @@ it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong o
   );
   expect(() => draw({ steps: [...steps, step('block', -1.5, 2)] })).toThrow(/clearance/);
   expect(() => draw({ steps: [...steps, step('close', 1.55, 0)] })).toThrow(/clearance/);
-  const extra = [
-    line('east', 0, 4, -1, 4),
-    line('north', -1, 4, -1, 3),
-    line('west', -1, 3, 0, 3),
-    line('south', 0, 3, 0, 4),
+  const alias = port('vMax', 1.5, 1, 'alias');
+  expect(() =>
+    draw({
+      steps: [{ ...steps[0]!, ports: [...steps[0]!.ports, alias] }, ...steps.slice(1)],
+      connections: [
+        ...connections,
+        { ...connections[0]!, id: 'alias', source: { entityId: 'a', portId: alias.id } },
+      ],
+    }),
+  ).toThrow(/Ambiguous endpoint/);
+});
+
+it('rejects a return to a visited junction even when every turn is connected', () => {
+  const segments = [
+    line('in', 0, 1, 0, 4),
+    line('east', 0, 4, 2, 4),
+    line('south', 2, 4, 2, 6),
+    line('west', 2, 6, 0, 6),
+    line('back', 0, 6, 0, 4),
+    line('out', 0, 4, -3, 4),
   ];
   expect(() =>
     draw({
-      segments: [...segments, ...extra],
-      connections: [link('loop', 'a', 'c', 'a', ...extra.map((s) => s.id), 'tail'), right],
+      steps: [step('a', -1.5, 0, port('vMax', 1.5, 1)), step('b', -6, 3.5, port('uMax', 3, 0.5))],
+      segments,
+      connections: [
+        link('direct', 'a', 'b', 'in', 'out'),
+        link('loop', 'a', 'b', ...segments.map((s) => s.id)),
+      ],
     }),
-  ).toThrow(RangeError);
+  ).toThrow(/Loop at back/);
 });
 
 it('requires a connected set of declared turns at a junction, including split crossings', () => {
@@ -380,14 +399,18 @@ it('requires a connected set of declared turns at a junction, including split cr
 });
 
 it('reserves both arrow wings without using them to set the overview threshold', () => {
-  function parallel(gap: number, first: boolean, second: boolean) {
-    const offsets = [0.25, 0.25 + gap];
+  function parallel(gap: number, first: boolean, second: boolean, start = 0.25, base = 0) {
+    const offsets = [start, start + gap];
     const ports = (left: boolean) =>
       offsets.map((v, i) => port(left ? 'uMax' : 'uMin', left ? 3 : 0, v, String(i)));
     return checkDiagram(
       draw({
-        steps: [step('a', -3, 0, ...ports(true)), step('b', 5, 0, ...ports(false))],
-        segments: offsets.map((v, i) => line(String(i), 0, v, 5, v)),
+        steps: [
+          step('a', -3, base, ...ports(true)),
+          step('b', 5, base, ...ports(false)),
+          step('c', 10, Math.max(0, base - 32)),
+        ],
+        segments: offsets.map((v, i) => line(String(i), 0, base + v, 5, base + v)),
         connections: [first, second].map((directed, i) => ({
           id: String(i),
           source: { entityId: 'a', portId: String(i) },
@@ -403,6 +426,27 @@ it('reserves both arrow wings without using them to set the overview threshold',
   expect(parallel(0.3125, false, true)).toBe(0.3125);
   expect(() => parallel(0.3125, true, true)).toThrow(/clearance/);
   expect(parallel(0.5, true, true)).toBe(0.5);
+  for (const base of [0, 32, 1e6]) {
+    expect(parallel(0.25, true, false, 0.5, base)).toBe(0.25);
+    expect(parallel(0.25, false, true, 0.5, base)).toBe(0.25);
+  }
+  const tiny = Number.EPSILON / 8;
+  expect(() => parallel(0.25 - tiny, false, true, tiny)).toThrow(/clearance/);
+});
+
+it('preserves step clearance when a distant step moves the sheet origin', () => {
+  for (const x of [16, 1024]) {
+    for (const extra of [[], [step('c', 0, 0)]]) {
+      const pair = (width: number) =>
+        draw({
+          steps: [{ ...step('a', x, 0), footprint: [width, 1] }, step('b', x + 2, 0), ...extra],
+          segments: [],
+          connections: [],
+        });
+      expect(pair(1.83333333333333).steps).toHaveLength(2 + extra.length);
+      expect(() => pair(1.8333333333333335)).toThrow(/clearance/);
+    }
+  }
 });
 
 it('rejects a step that clears the axis and target but obstructs the arrow', () => {
@@ -439,7 +483,8 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
   for (const u of [0, 2, 4.5]) {
     expect(() => parallel(u)).toThrow(RangeError);
   }
-  expect(() => parallel(0.5, 5)).toThrow(RangeError);
+  expect(() => parallel(-2.5, -0.5)).toThrow(/Exit outside first segment/);
+  expect(() => parallel(0.5, 5)).toThrow(/Exit outside first segment/);
   expect(() => parallel(0.5, 4.8)).toThrow(RangeError);
   expect(() => parallel(1.9, 3, [{ ...step('x', 0.25, 2.5), footprint: [1, 1] }])).toThrow(/exit/);
 });

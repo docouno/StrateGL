@@ -83,9 +83,21 @@ function localOrigin({ steps, segments, connections }: DiagramLayout): Point {
   return { u: offset(left, right), v: offset(top, bottom) };
 }
 
-function distanceSquared(a: Box, b: Box): number {
-  const x = Math.max(0, a.left - b.right, b.left - a.right);
-  const y = Math.max(0, a.top - b.bottom, b.top - a.bottom);
+const zero = box(0, 0);
+
+// Subtract anchors before applying the widths and arrow offsets. Rounding
+// a distant step's far edge first can change an exact clearance decision.
+function distanceSquared(a: Box, b: Box, da = zero, db = zero): number {
+  const x = Math.max(
+    0,
+    a.left - b.right - (db.right - da.left),
+    b.left - a.right - (da.right - db.left),
+  );
+  const y = Math.max(
+    0,
+    a.top - b.bottom - (db.bottom - da.top),
+    b.top - a.bottom - (da.bottom - db.top),
+  );
   return x * x + y * y;
 }
 
@@ -112,13 +124,24 @@ function stepBounds(step: DiagramStep, label: BaseMetrics, base: Point): Box {
   return box(u - base.u, v - base.v, u - base.u + w, v - base.v + h);
 }
 
-function marker(tip: Point, start: Point, base: Point): Box {
+interface Marker {
+  anchor: Box;
+  offset: Box;
+  bounds: Box;
+}
+
+function marker(tip: Point, start: Point, base: Point): Marker {
   const x = tip.u - base.u,
     y = tip.v - base.v;
-  if (tip.u === start.u) {
-    return box(x - arrowRadius, y, x + arrowRadius, y - Math.sign(tip.v - start.v) * arrowLength);
-  }
-  return box(x, y - arrowRadius, x - Math.sign(tip.u - start.u) * arrowLength, y + arrowRadius);
+  const offset =
+    tip.u === start.u
+      ? box(-arrowRadius, 0, arrowRadius, -Math.sign(tip.v - start.v) * arrowLength)
+      : box(0, -arrowRadius, -Math.sign(tip.u - start.u) * arrowLength, arrowRadius);
+  return {
+    anchor: box(x, y),
+    offset,
+    bounds: box(x + offset.left, y + offset.top, x + offset.right, y + offset.bottom),
+  };
 }
 
 interface Exit {
@@ -132,7 +155,12 @@ function touches(a: Box, b: Box): boolean {
   return a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom;
 }
 
-function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<number, Box>): void {
+function checkExits(
+  exits: Exit[],
+  lines: Box[],
+  blocks: Box[],
+  markers: Map<number, Marker>,
+): void {
   for (const exit of exits) {
     const { id, index, center, bounds } = exit;
     const axis = lines[index]!;
@@ -165,7 +193,7 @@ function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<num
       clear(block);
     }
     for (const arrow of markers.values()) {
-      clear(arrow);
+      clear(arrow.bounds);
     }
     for (const other of exits) {
       if (other !== exit) {
@@ -178,7 +206,8 @@ function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<num
 interface Part {
   kind: 'step' | 'line' | 'marker';
   index: number;
-  bounds: Box;
+  anchor: Box;
+  offset: Box;
 }
 
 function checkSpacing(
@@ -186,12 +215,17 @@ function checkSpacing(
   topology: DiagramTopology,
   lines: Box[],
   blocks: Box[],
-  markers: Map<number, Box>,
+  markers: Map<number, Marker>,
   wide: boolean,
 ): number {
   const { links } = topology;
   const { steps, segments } = layout;
-  const parts: Part[] = blocks.map((bounds, index) => ({ kind: 'step', index, bounds }));
+  const parts: Part[] = blocks.map(({ left, top }, index) => ({
+    kind: 'step',
+    index,
+    anchor: box(left, top),
+    offset: box(0, 0, ...steps[index]!.footprint),
+  }));
   let gap = Infinity;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -202,9 +236,9 @@ function checkSpacing(
       `Short segment ${segments[i]!.id}`,
     );
     gap = Math.min(gap, length);
-    parts.push({ kind: 'line', index: i, bounds: line });
+    parts.push({ kind: 'line', index: i, anchor: line, offset: zero });
     if (arrow) {
-      parts.push({ kind: 'marker', index: i, bounds: arrow });
+      parts.push({ kind: 'marker', index: i, anchor: arrow.anchor, offset: arrow.offset });
     }
   }
 
@@ -228,20 +262,23 @@ function checkSpacing(
     return from === other.from || from === other.to || to === other.from || to === other.to;
   }
 
-  // Along the longer axis the next start bounds every remaining distance
-  // from below. Once that bound reaches the current gap, no later pair can
-  // violate clearance or change the visibility threshold.
+  // Only arrows can extend before their anchor. Account for the longest
+  // such reach when bounding all remaining pairs along the longer axis.
+  const reach = markers.size ? arrowLength : 0;
   const lo = wide ? 'left' : 'top';
   const hi = wide ? 'right' : 'bottom';
-  parts.sort((a, b) => a.bounds[lo] - b.bounds[lo]);
+  parts.sort((a, b) => a.anchor[lo] - b.anchor[lo]);
   for (let i = 0; i < parts.length; i++) {
     const a = parts[i]!;
     for (let j = i + 1; j < parts.length; j++) {
       const b = parts[j]!;
-      if (b.bounds[lo] - a.bounds[hi] >= (lines.length ? gap : clearance)) {
+      if (
+        b.anchor[lo] - a.anchor[hi] - (a.offset[hi] + reach) >=
+        (lines.length ? gap : clearance)
+      ) {
         break;
       }
-      const d = Math.sqrt(distanceSquared(a.bounds, b.bounds));
+      const d = Math.sqrt(distanceSquared(a.anchor, b.anchor, a.offset, b.offset));
       if (d >= gap || attached(a, b)) {
         continue;
       }
@@ -347,14 +384,14 @@ export function checkDiagramGeometry(
   for (const block of blocks) {
     include(field, block);
   }
-  const markers = new Map<number, Box>();
+  const markers = new Map<number, Marker>();
   const lines = segments.map(({ from, to }, i) => {
     const line = box(from.u - base.u, from.v - base.v, to.u - base.u, to.v - base.v);
     include(field, line);
     if (topology.arrows.has(i)) {
       const arrow = marker(to, from, base);
       markers.set(i, arrow);
-      include(field, arrow);
+      include(field, arrow.bounds);
     }
     return line;
   });
