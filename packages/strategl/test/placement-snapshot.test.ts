@@ -13,8 +13,10 @@ import {
   layoutGraph,
   openSnapshot,
   packScene,
+  type GraphLayout,
   type LayoutBranch,
   type PlacementMode,
+  type Point,
   type SceneSnapshot,
 } from '../src/layout.js';
 import { routeEdgePath } from '../src/layout/edge-router.js';
@@ -210,8 +212,8 @@ it('captures a single value for each object ID during packing', () => {
   expect(snapshot.landmarks[0]!.id).toBe('wide');
 });
 
-it.each(['nodes', 'landmarks'] as const)(
-  'captures dimensions in %s before the next row reuses storage',
+it.each(['nodes', 'landmarks', 'mixed tables'] as const)(
+  'captures dimensions in %s before advancing to the next record',
   (kind) => {
     const source = [
       { id: 'x', containerId: 'a', kind: 'fixture', footprint: [3, 2] },
@@ -223,9 +225,8 @@ it.each(['nodes', 'landmarks'] as const)(
         { id: 'a', parentId: 'root' },
         { id: 'b', parentId: 'root' },
       ],
-      nodes: [],
-      landmarks: [],
-      [kind]: source,
+      nodes: kind === 'nodes' ? source : kind === 'mixed tables' ? [source[0]] : [],
+      landmarks: kind === 'landmarks' ? source : kind === 'mixed tables' ? [source[1]] : [],
       edges: [{ id: 'e', source: { entityId: 'x' }, target: { entityId: 'y' }, directed: true }],
     };
     const layout = layoutGraph(graph, {
@@ -235,20 +236,27 @@ it.each(['nodes', 'landmarks'] as const)(
     });
     const pair = [0, 0];
     const records = source.map((row) => Object.freeze({ ...row, footprint: pair }));
-    const rows = layout.scene[kind];
-    for (const [i, row] of source.entries()) {
-      Object.defineProperty(rows, i, {
-        get() {
-          pair[0] = row.footprint[0];
-          pair[1] = row.footprint[1];
-          return records[i];
-        },
-      });
+    function current(i: number) {
+      pair[0] = source[i]!.footprint[0];
+      pair[1] = source[i]!.footprint[1];
+      return records[i]!;
+    }
+    if (kind === 'mixed tables') {
+      Object.defineProperty(layout.scene, 'nodes', { get: () => [current(0)] });
+      Object.defineProperty(layout.scene, 'landmarks', { get: () => [current(1)] });
+    } else {
+      for (const i of source.keys()) {
+        Object.defineProperty(layout.scene[kind], i, { get: () => current(i) });
+      }
+    }
+    function widths(snapshot: SceneSnapshot) {
+      const { nodes, landmarks } = snapshot.chunks[0]!;
+      return [...nodes.spanU, ...landmarks.spanU];
     }
     const route = createEdgeRouter(layout).route('e');
     const snapshot = packScene(layout);
-    expect([...snapshot.chunks[0]![kind].spanU]).toEqual([3, 2]);
-    expect([...packScene(layout.scene).chunks[0]![kind].spanU]).toEqual([3, 2]);
+    expect(widths(snapshot)).toEqual([3, 2]);
+    expect(widths(packScene(layout.scene))).toEqual([3, 2]);
     const scene = prepareScene(snapshot, world, 'view', {
       routing: true,
       lod: { maxInstances: 200 },
@@ -323,6 +331,81 @@ it('captures physical topology before building pages and reuses it when routing 
   Object.assign(candidate.branches[0]!.contacts[0]!, { end: 7 });
   expect(() => prepareExplicit(candidate, world, 'bad', options, second)).toThrow(RangeError);
   expect(second.snapshot.branches).toEqual(expected.branches);
+});
+
+it('captures the source before the target advances a shared edge cursor', () => {
+  const layout = junction();
+  const original = layout.scene.edges[0]!;
+  let current = original.source;
+  const endpoint = () =>
+    Object.freeze({
+      get entityId() {
+        return current.entityId;
+      },
+    });
+  const source = endpoint();
+  const target = endpoint();
+  const edge = {
+    ...original,
+    get source() {
+      current = original.source;
+      return source;
+    },
+    get target() {
+      current = original.target;
+      return target;
+    },
+  };
+  const scene = { ...layout.scene, edges: [edge] };
+  const view = { ...layout, scene };
+  expect(layoutGraph(scene).scene.edges).toEqual([original]);
+  expect(packScene(view).edges).toEqual([original]);
+  const actual = createEdgeRouter(view).route(original.id);
+  expect(actual.status).toBe('routed');
+  expect(actual).toEqual({ ...createEdgeRouter(layout).route(original.id), edge });
+});
+
+function temporaryPoints(layout: GraphLayout): GraphLayout {
+  const buffer: Point[] = [];
+  const portalLinks = layout.portalLinks.map(({ childId, parentId, points }) => ({
+    childId,
+    parentId,
+    get points() {
+      buffer.splice(0, buffer.length, ...points);
+      return buffer;
+    },
+  }));
+  return { ...layout, portalLinks };
+}
+
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'checks each %s exit before the next link reuses the point buffer',
+  (mode) => {
+    const layout = junction(mode);
+    const view = temporaryPoints(layout);
+    expect(packScene(view)).toEqual(packScene(layout));
+    expect(createEdgeRouter(view).route('across')).toEqual(
+      createEdgeRouter(layout).route('across'),
+    );
+  },
+);
+
+it('rejects a shifted exit even if the next link restores the original point', () => {
+  const layout = layoutGraph({
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'a', parentId: 'root' },
+      { id: 'b', parentId: 'a' },
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  expect(layout.portalLinks[0]!.points).toEqual(layout.portalLinks[1]!.points);
+  Object.assign(layout.portalLinks[0]!.points[0]!, { u: 1 });
+  const view = temporaryPoints(layout);
+  expect(() => packScene(view)).toThrow(/portal/);
+  expect(() => createEdgeRouter(view)).toThrow(/portal/);
 });
 
 it('rejects a shifted shelf and a forged contact exit before a route is requested', () => {

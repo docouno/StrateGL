@@ -8,7 +8,6 @@ import {
   sectionColumnPool,
 } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
-import { captureBranches } from './contacts.js';
 import {
   boundary,
   cellAt,
@@ -23,8 +22,6 @@ import type { LayoutPlanCore } from './layout-graph.js';
 import type {
   EdgeEnd,
   GraphLayout,
-  LayoutBranch,
-  LayoutLeaf,
   Node,
   PlacedScene,
   Point,
@@ -32,7 +29,7 @@ import type {
   SpatialFragment,
 } from './model.js';
 import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
-import { buildRouteEnds, captureLeaves, readPortalLinks } from './route-index.js';
+import { buildRouteEnds, readLayout } from './route-index.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import { stableSort } from './summary-sort.js';
 import {
@@ -379,10 +376,6 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
-function isEmptyArray(value: unknown): boolean {
-  return Array.isArray(value) && value.length === 0;
-}
-
 export function packScene(
   input: PlacedScene | GraphLayout,
   options: PackOptions = {},
@@ -404,21 +397,9 @@ export function packScene(
       hasScene === 'portalLinks' in input,
     'Expected a placed scene or graph layout',
   );
-  const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);
-  check(isPlainObject(scene), 'Expected a placed scene');
-  const rawCorridors = scene.corridors;
-  const rawRoutes = scene.routes;
-  let leaves: readonly LayoutLeaf[] = [];
-  let branches: readonly LayoutBranch[] = [];
-  if (hasScene) {
-    leaves = captureLeaves(input.leaves);
-    branches = captureBranches(input.branches);
-    check(leaves.length > 0, 'Expected a layout with routing leaves');
-    check(
-      isEmptyArray(rawRoutes) && isEmptyArray(rawCorridors),
-      'Expected a layout without static paths',
-    );
-  }
+  const { scene, leaves, branches } = hasScene
+    ? readLayout(input as GraphLayout)
+    : { scene: input as PlacedScene, leaves: [], branches: [] };
   const rawOrigin = scene.origin;
   check(isPlainObject(rawOrigin), 'Invalid scene origin');
   const origin = { u: rawOrigin.u, v: rawOrigin.v };
@@ -455,7 +436,7 @@ export function packScene(
   const corridorPaths: PathSegment[][] = [];
   const edgePaths = new Array<readonly PathSegment[]>(edges.length);
   if (!hasScene) {
-    forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
+    forEachRow(scene.corridors, 'corridors', ({ id, points }, pathIndex) => {
       checkId(id, 'corridor.id');
       if (corridorIds.has(id)) {
         throw new RangeError(`Duplicate corridor: ${id}`);
@@ -465,7 +446,7 @@ export function packScene(
       corridorPaths.push(segments);
       paths.push({ kind: 'corridors', pathIndex, segments });
     });
-    forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
+    forEachRow(scene.routes, 'routes', ({ edgeId, points }) => {
       checkId(edgeId, 'route.edgeId');
       const pathIndex = index.edgeIndices.get(edgeId);
       if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
@@ -544,7 +525,7 @@ export function packScene(
     buildRouteEnds(
       {
         origin,
-        links: readPortalLinks((input as GraphLayout).portalLinks),
+        linkSource: input as GraphLayout,
         parents: index.parents,
         getPrimary(id) {
           const primaryIndex = index.primary.get(id);

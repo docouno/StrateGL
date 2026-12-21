@@ -349,7 +349,8 @@ function indexEdges(
   const edgeIndices = new Map<string, number>();
   const count = tableSize(edges, 'edges');
   for (let index = 0; index < count; index++) {
-    const { id, source, target, directed, weight, metadata } = readRow(edges, index, 'edges');
+    const edge = readRow(edges, index, 'edges');
+    const { id, directed, weight } = edge;
     unique(edgeIndices, id, index, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new RangeError(`Invalid directed flag: ${id}`);
@@ -357,10 +358,13 @@ function indexEdges(
     if (weight !== undefined) {
       finite(weight, 'edge.weight');
     }
+    const source = checkEdgeEnd(edge.source, owners, id, 'source');
+    const target = checkEdgeEnd(edge.target, owners, id, 'target');
+    const metadata = edge.metadata;
     visit({
       id,
-      source: checkEdgeEnd(source, owners, id, 'source'),
-      target: checkEdgeEnd(target, owners, id, 'target'),
+      source,
+      target,
       directed,
       ...(weight === undefined ? {} : { weight }),
       ...(metadata === undefined ? {} : { metadata: drain(copyAttributeSteps(metadata, true)) }),

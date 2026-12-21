@@ -165,7 +165,7 @@ export function encodeEdges(graph: LayoutGraph): GraphEdges {
   const seen = new Ranks(ids);
   for (let i = 0; i < size; i++) {
     const edge = readRow(edges, i, 'edges');
-    const { id, directed, source, target, weight, metadata } = edge;
+    const { id, directed, weight } = edge;
     seen.add(id, i, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new Error('Invalid directed flag: ' + id);
@@ -179,8 +179,9 @@ export function encodeEdges(graph: LayoutGraph): GraphEdges {
       }
     }
 
-    const sourcePortId = endpoint(source, id, 'source', from, i);
-    const targetPortId = endpoint(target, id, 'target', to, i);
+    const sourcePortId = endpoint(edge.source, id, 'source', from, i);
+    const targetPortId = endpoint(edge.target, id, 'target', to, i);
+    const metadata = edge.metadata;
     weights[i] = weight ?? 1;
     flags[i] = (directed ? DIRECTED : 0) | (weight === undefined ? 0 : WEIGHTED);
     if (sourcePortId !== undefined || targetPortId !== undefined || metadata !== undefined) {

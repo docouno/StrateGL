@@ -1274,7 +1274,7 @@ export function validateSceneSnapshot(
   if (hasLayout) {
     const topology: RouteTopologyInput = {
       origin: gridOrigin,
-      links: null,
+      linkSource: null,
       parents: routeParents!,
       getPrimary: (id) => routePrimaryBoxes!.get(id),
       leaves,
