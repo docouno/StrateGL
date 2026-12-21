@@ -1,0 +1,266 @@
+import { expect, it } from 'vitest';
+import { compileWorldPack, createInteractionController, Prisms } from '../src/index.js';
+import {
+  buildSpatialIndex,
+  createEdgeRouter,
+  getTransferList,
+  layoutGraph,
+  openSnapshot,
+  packScene,
+  type LayoutBranch,
+  type PlacementMode,
+  type SceneSnapshot,
+} from '../src/layout.js';
+import { prepareExplicit, prepareScene, readSceneOptions } from '../src/runtime/scene.js';
+
+const world = compileWorldPack(Prisms);
+
+// One wide direct block above two narrower primaries. The first is a unary wrapper.
+function junction(mode: PlacementMode = 'docked') {
+  return layoutGraph(
+    {
+      containers: [
+        { id: 'a', parentId: 'wrapper' },
+        { id: 'wrapper', parentId: 'root' },
+        { id: 'b', parentId: 'root' },
+        { id: 'root', parentId: null },
+      ],
+      nodes: [
+        { id: 'left', containerId: 'a' },
+        { id: 'right', containerId: 'b' },
+      ],
+      landmarks: [{ id: 'wide', kind: 'fixture', containerId: 'root', footprint: [4, 1] }],
+      edges: [
+        {
+          id: 'across',
+          source: { entityId: 'left' },
+          target: { entityId: 'right' },
+          directed: true,
+        },
+      ],
+    },
+    { placementMode: () => mode, minFreeSlots: 0, reserveRatio: 0 },
+  );
+}
+
+function rejectSnapshot(snapshot: SceneSnapshot) {
+  expect(() => openSnapshot(snapshot)).toThrow(RangeError);
+  expect(() => buildSpatialIndex(snapshot)).toThrow(RangeError);
+  expect(() => createInteractionController({ snapshot })).toThrow(RangeError);
+  for (const options of [{}, { routing: true }, { lod: { maxInstances: 200 } }]) {
+    expect(() => prepareScene(snapshot, world, 'invalid', options)).toThrow(RangeError);
+  }
+}
+
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'transfers %s placement through the full snapshot only',
+  (mode) => {
+    const layout = junction(mode);
+    const snapshot = packScene(layout);
+    const manual = packScene(layout.scene);
+    expect(manual.branches).toEqual([]);
+    expect(manual.leaves).toEqual([]);
+    expect(prepareScene(manual, world, 'manual').routing).toBeUndefined();
+    expect(snapshot.branches).toEqual(layout.branches);
+    expect(snapshot.branches).not.toBe(layout.branches);
+    const buffers = getTransferList(snapshot);
+    expect(buffers).toHaveLength(getTransferList(manual).length);
+    const copy = structuredClone(snapshot, { transfer: buffers });
+    expect(buffers.every((b) => b.byteLength === 0)).toBe(true);
+    expect(copy.branches).toEqual(layout.branches);
+    expect(copy.leaves).toEqual(layout.leaves);
+    expect(openSnapshot(copy).patchAttribute('right', 'metric', 1)?.attributeRevision).toBe(1);
+    expect(buildSpatialIndex(copy).fragmentCount).toBe(4);
+    expect(prepareScene(copy, world, 'copy', { routing: true }).routing?.edges.has('across')).toBe(
+      true,
+    );
+  },
+);
+
+it('checks every shared interval and portal before accepting geometry', () => {
+  const layout = junction();
+  const snapshot = packScene(layout);
+  const branch = layout.branches[0]!;
+  const [upright, left, right] = branch.contacts;
+  expect(branch.contacts).toEqual([
+    {
+      beforeId: 'p:wrapper',
+      afterId: 'p:b',
+      axis: 'u',
+      at: 5,
+      start: 5,
+      end: 8,
+      portal: { u: 5, v: 6.5 },
+    },
+    {
+      beforeId: 'b:root',
+      afterId: 'p:wrapper',
+      axis: 'v',
+      at: 5,
+      start: 2,
+      end: 5,
+      portal: { u: 3.5, v: 5 },
+    },
+    {
+      beforeId: 'b:root',
+      afterId: 'p:b',
+      axis: 'v',
+      at: 5,
+      start: 5,
+      end: 8,
+      portal: { u: 6.5, v: 5 },
+    },
+  ]);
+  const invalid: LayoutBranch[][] = [
+    [],
+    [branch, branch],
+    [{ ...branch, mode: 'continuous' }],
+    [{ ...branch, mode: 'separated', contacts: [] }],
+    [{ ...branch, parentId: 'root' }],
+    [{ ...branch, contacts: [] }],
+    [{ ...branch, contacts: [upright!, left!] }],
+    [{ ...branch, contacts: [upright!, right!, left!] }],
+  ];
+  for (const patch of [
+    { beforeId: 'p:a' },
+    { afterId: 'b' },
+    { axis: 'v' as const },
+    { at: 6 },
+    { start: 6 },
+    { end: 9 },
+    { portal: null },
+    { portal: { u: 5, v: 6 } },
+  ]) {
+    invalid.push([{ ...branch, contacts: [{ ...upright!, ...patch }, left!, right!] }]);
+  }
+  for (const branches of invalid) {
+    const candidate = { ...layout, branches };
+    expect(() => createEdgeRouter(candidate)).toThrow(RangeError);
+    expect(() => packScene(candidate)).toThrow(RangeError);
+    rejectSnapshot({ ...snapshot, branches });
+  }
+  rejectSnapshot({ ...snapshot, leaves: [] });
+  const alteredLeaf = structuredClone(snapshot);
+  Object.assign(alteredLeaf.leaves[0]!, { u: 1 });
+  rejectSnapshot(alteredLeaf);
+  const moved = structuredClone(snapshot);
+  moved.chunks[0]!.nodes.u[0]! += 1;
+  rejectSnapshot(moved);
+});
+
+it('requires the complete snapshot schema even for an empty tree', () => {
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(layout);
+  expect(snapshot.branches).toEqual([]);
+  expect(prepareScene(snapshot, world, 'leaf', { routing: true }).routing).toBeDefined();
+  for (const patch of [{ branches: undefined }, { schemaVersion: 4 }]) {
+    const invalid = { ...snapshot, ...patch } as unknown as SceneSnapshot;
+    rejectSnapshot(invalid);
+    expect(() => getTransferList(invalid)).toThrow(RangeError);
+  }
+  const missing = { ...layout, branches: undefined } as unknown as typeof layout;
+  expect(() => packScene(missing)).toThrow(RangeError);
+  expect(() => createEdgeRouter(missing)).toThrow(RangeError);
+});
+
+function readOnce<T extends object>(row: T, key: keyof T) {
+  const value = row[key];
+  let read = false;
+  Object.defineProperty(row, key, {
+    get() {
+      if (read) throw new Error('Second read of ' + String(key));
+      read = true;
+      return value;
+    },
+  });
+}
+
+it('captures physical topology before building pages and reuses it when routing is enabled', () => {
+  const expected = junction();
+  const layout = junction();
+  const contact = layout.branches[0]!.contacts[0]!;
+  readOnce(contact.portal!, 'v');
+  readOnce(contact, 'at');
+  readOnce(layout.branches[0]!, 'contacts');
+  readOnce(layout, 'branches');
+  const snapshot = packScene(layout);
+  Object.assign(contact, { start: 0 });
+  expect(snapshot.branches).toEqual(expected.branches);
+  const hostContact = snapshot.branches[0]!.contacts[0]!;
+  const hostLeaf = snapshot.leaves[0]!;
+  readOnce(hostContact.portal!, 'u');
+  readOnce(hostContact, 'axis');
+  readOnce(snapshot.branches[0]!, 'mode');
+  readOnce(snapshot, 'branches');
+  readOnce(hostLeaf, 'u');
+  readOnce(snapshot, 'leaves');
+  const first = prepareScene(snapshot, world, 'current');
+  expect(first.routing).toBeUndefined();
+  Object.assign(hostContact, { start: 0 });
+  Object.assign(hostLeaf, { v: 0 });
+  const options = readSceneOptions({ routing: true, lod: { maxInstances: 200 } });
+  const second = prepareExplicit(snapshot, world, 'next', options, first);
+  expect(second.snapshot.branches).toEqual(expected.branches);
+  expect(second.snapshot.leaves).toEqual(expected.leaves);
+  expect(second.routing?.edges.has('across')).toBe(true);
+  const candidate = packScene(expected);
+  Object.assign(candidate.branches[0]!.contacts[0]!, { end: 7 });
+  expect(() => prepareExplicit(candidate, world, 'bad', options, second)).toThrow(RangeError);
+  expect(second.snapshot.branches).toEqual(expected.branches);
+});
+
+it('rejects a shifted shelf and a forged contact exit before a route is requested', () => {
+  for (const shift of [-1, 1]) {
+    const layout = junction();
+    const child = layout.scene.fragments.find((f) => f.fragmentId === 'p:b')!;
+    const leaf = layout.leaves.find((l) => l.id === 'p:b')!;
+    const item = layout.scene.placements.find((p) => p.entityId === 'right')!;
+    for (const box of [child, leaf, leaf.grid!, item]) {
+      Object.assign(box, { u: box.u + shift });
+    }
+    expect(() => packScene(layout)).toThrow(/contact shelf/);
+    expect(() => createEdgeRouter(layout)).toThrow(/contact shelf/);
+  }
+  const layout = junction();
+  const exit = layout.portalLinks.find((link) => link.childId === 'p:b')!;
+  expect(exit.points[0]).toEqual({ u: 6.5, v: 5 });
+  Object.assign(exit.points[0]!, { u: 5.5 });
+  expect(() => packScene(layout)).toThrow(/portal/);
+  expect(() => createEdgeRouter(layout)).toThrow(/portal/);
+});
+
+it('checks branch preorder from the source table even if parents follow their children', () => {
+  const layout = layoutGraph(
+    {
+      containers: [
+        { id: 'inner-b', parentId: 'b' },
+        { id: 'a', parentId: 'r' },
+        { id: 'b', parentId: 'r' },
+        { id: 'inner-a', parentId: 'a' },
+        { id: 'r', parentId: null },
+      ],
+      nodes: [
+        { id: 'one', containerId: 'a' },
+        { id: 'two', containerId: 'b' },
+      ],
+      edges: [],
+      landmarks: [],
+    },
+    {
+      placementMode: ({ id }) => (id === 'r' ? 'separated' : id === 'a' ? 'docked' : 'continuous'),
+    },
+  );
+  const snapshot = packScene(layout);
+  expect(snapshot.branches.map((b) => b.parentId)).toEqual(['p:r', 'p:a', 'p:b']);
+  expect(prepareScene(snapshot, world, 'mixed').snapshot.branches).toEqual(layout.branches);
+  const [root, a, b] = snapshot.branches;
+  const branches = [root!, b!, a!];
+  expect(() => packScene({ ...layout, branches })).toThrow(RangeError);
+  expect(() => createEdgeRouter({ ...layout, branches })).toThrow(RangeError);
+  rejectSnapshot({ ...snapshot, branches });
+});

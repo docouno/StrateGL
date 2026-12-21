@@ -8,6 +8,8 @@ import {
 } from '../src/index.js';
 import {
   buildSpatialIndex,
+  createEdgeRouter,
+  type Container,
   layoutGraph,
   packScene,
   type LayoutGraph,
@@ -257,4 +259,94 @@ it('rejects unsafe dimensions and chunk counts before allocating any cells', () 
   }
   expect(() => layoutGraph(flat(0, [[2 ** 30, 2 ** 30]]))).toThrow('chunk count');
   expect(layoutGraph(flat(0, [[0xffff_ffff, 1]])).leaves[0]!.spanU).toBe(0x1_0000_0001);
+});
+
+it('retains the nested example and its exact separated route by default', () => {
+  const layout = layoutGraph(nested);
+  expect(layout).toEqual(layoutGraph(nested, { placementMode: () => 'separated' }));
+  expect(layout.branches).toEqual([{ parentId: 'p:root', mode: 'separated', contacts: [] }]);
+  const result = createEdgeRouter(layout).route('cross');
+  expect(result).toEqual({
+    status: 'routed',
+    edge: nested.edges[0],
+    route: {
+      edgeId: 'cross',
+      points: [
+        [3.5, 6],
+        [3.5, 5.5],
+        [2.5, 5.5],
+        [2.5, 1.5],
+        [0.5, 1.5],
+        [0.5, 20.5],
+        [2.5, 20.5],
+        [2.5, 21.5],
+        [3.5, 21.5],
+        [3.5, 22],
+      ].map(([u, v]) => ({ u, v })),
+    },
+  });
+});
+
+it('captures only real branch decisions, in source sibling order, after validating the tree', () => {
+  const graph = {
+    ...nested,
+    containers: [
+      { id: 'empty', parentId: 'other' },
+      { id: 'other', parentId: 'root', ports: [port] },
+      { id: 'inner', parentId: 'wrap' },
+      { id: 'wrap', parentId: 'root' },
+      { id: 'bottom', parentId: 'inner' },
+      root,
+    ],
+  };
+  let reads = 0;
+  const calls: string[] = [];
+  const layout = layoutGraph(graph, {
+    get placementMode() {
+      reads++;
+      return (parent: Container) => {
+        expect(Object.isFrozen(parent)).toBe(true);
+        expect(Object.keys(parent).sort()).toEqual(['id', 'parentId']);
+        calls.push(parent.id);
+        return parent.id === 'root' ? ('docked' as const) : ('continuous' as const);
+      };
+    },
+  });
+  expect(layout.branches.map((b) => [b.parentId, b.mode])).toEqual([
+    ['p:root', 'docked'],
+    ['p:other', 'continuous'],
+    ['p:inner', 'continuous'],
+  ]);
+  packScene(layout);
+  createEdgeRouter(layout).route('cross');
+  expect(reads).toBe(1);
+  expect(calls).toEqual(['root', 'other', 'inner']);
+  const reject = () => {
+    throw new Error('selector failed');
+  };
+  expect(() =>
+    layoutGraph({ ...graph, containers: graph.containers.slice(0, -1) }, { placementMode: reject }),
+  ).toThrow(/parent|root/i);
+  expect(() => layoutGraph(graph, { placementMode: reject })).toThrow('selector failed');
+  for (const bad of [null, 'docked', 1]) {
+    expect(() => layoutGraph(flat(), { placementMode: bad as never })).toThrow(/placementMode/);
+  }
+  for (const bad of [null, undefined, 'gapless', Promise.resolve('continuous')]) {
+    expect(() =>
+      layoutGraph(graph, { placementMode: (p) => (p.id === 'inner' ? (bad as never) : 'docked') }),
+    ).toThrow(/inner/);
+  }
+});
+
+it('rejects a fixed container port displaced from its side by a change in placement', () => {
+  const containers = [root, { id: 'a', parentId: 'root' }, { id: 'b', parentId: 'root' }];
+  const graph = { ...flat(), containers };
+  const { spanV } = layoutGraph(graph).scene.fragments[0]!;
+  const ports = [{ ...port, side: 'vMax' as const, v: spanV }];
+  const source = { ...graph, containers: [{ ...root, ports }, ...containers.slice(1)] };
+  expect(layoutGraph(source).scene.fragments[0]!.ports).toEqual(ports);
+  for (const mode of ['docked', 'continuous'] as const) {
+    expect(() => layoutGraph(source, { placementMode: () => mode })).toThrow(/port/i);
+    expect(() => layoutGraph(graph, { placementMode: () => mode, gap: 0 })).toThrow(/gap/);
+  }
 });

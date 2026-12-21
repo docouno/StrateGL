@@ -1,6 +1,6 @@
 import { check, errorMessage, isAttachedArrayBuffer } from './guards.js';
-import { captureLayout } from './layout/layout-graph.js';
-import type { LayoutGraph, LayoutOptions } from './layout/model.js';
+import { captureLayout, type SeparatedLayoutOptions } from './layout/layout-graph.js';
+import type { LayoutGraph } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
 import { listenForAbort, stopWork, validateAbortSignal } from './progressive/abort.js';
 import { attachSource } from './progressive/delivery.js';
@@ -35,7 +35,7 @@ import type { WorldPack } from './world/types.js';
 export interface WorkerRun {
   readonly input: LayoutGraph;
   readonly version: GraphVersion;
-  readonly layout?: LayoutOptions;
+  readonly layout?: SeparatedLayoutOptions;
   readonly worldPack?: WorldPack;
   readonly signal?: AbortSignalLike;
   onStart(execution: 'worker' | 'main', reason?: string): void;
@@ -186,7 +186,7 @@ export function runTransport(
   const { signal } = controller;
   let targets: ValidatedTargetData | undefined;
   let rawInput: LayoutGraph;
-  let layout: LayoutOptions;
+  let layout: SeparatedLayoutOptions;
   let version: GraphVersion;
   const attempt = ++sequence;
   let worker: ReturnType<typeof bindWorker> | undefined;

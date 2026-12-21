@@ -1,6 +1,6 @@
 import { copyAttributeSteps } from './attributes.js';
 import { encodeEdges, type GraphEdges } from './edges.js';
-import type { Container, LayoutGraph, LayoutLeaf, Port } from './model.js';
+import type { Container, LayoutGraph, LayoutLeaf, PlacementMode, Port } from './model.js';
 import { drain } from './steps.js';
 import {
   checkId,
@@ -113,6 +113,7 @@ export interface Group extends Box {
   readonly fragmentId: string;
   index: number;
   nested: boolean;
+  mode?: PlacementMode;
   leaf?: Box & { grid: LayoutLeaf['grid']; sites: Site[]; units: number[] };
   items?: PlacedItem[];
 }

@@ -1,6 +1,7 @@
 import { check } from '../guards.js';
 import type { GraphInstallation } from '../interaction/controller.js';
-import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
+import type { SeparatedLayoutOptions } from '../layout/layout-graph.js';
+import type { LayoutGraph } from '../layout/model.js';
 
 export type { GraphInstallation } from '../interaction/controller.js';
 
@@ -51,7 +52,7 @@ export type GraphState =
       readonly reason?: string;
     });
 
-export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.1';
+export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.2';
 
 declare const snapshotBrand: unique symbol;
 
@@ -94,7 +95,7 @@ export interface AbortSignalLike {
 export interface GraphSource {
   readonly input: LayoutGraph;
   readonly version: GraphVersion;
-  readonly layout?: LayoutOptions;
+  readonly layout?: SeparatedLayoutOptions;
   readonly initialSnapshot?: GraphSnapshot;
   readonly onSnapshot?: (snapshot: GraphSnapshot) => void;
   readonly workerFactory?: () => WorkerLike;

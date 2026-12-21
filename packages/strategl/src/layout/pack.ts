@@ -8,6 +8,7 @@ import {
   sectionColumnPool,
 } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
+import { captureBranches } from './contacts.js';
 import {
   boundary,
   cellAt,
@@ -22,6 +23,7 @@ import type { LayoutPlanCore } from './layout-graph.js';
 import type {
   EdgeEnd,
   GraphLayout,
+  LayoutBranch,
   LayoutLeaf,
   PlacedScene,
   Point,
@@ -395,19 +397,21 @@ export function packScene(
   );
   check(isPlainObject(input), 'Expected a placed scene or graph layout');
   const hasScene = 'scene' in input;
-  const hasLeaves = 'leaves' in input;
   check(
-    hasScene === hasLeaves && hasScene === 'portalLinks' in input,
+    hasScene === 'leaves' in input &&
+      hasScene === 'branches' in input &&
+      hasScene === 'portalLinks' in input,
     'Expected a placed scene or graph layout',
   );
   const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);
-  const rawLeaves = hasScene ? (input as GraphLayout).leaves : undefined;
   check(isPlainObject(scene), 'Expected a placed scene');
   const rawCorridors = scene.corridors;
   const rawRoutes = scene.routes;
   let leaves: readonly LayoutLeaf[] = [];
+  let branches: readonly LayoutBranch[] = [];
   if (hasScene) {
-    leaves = captureLeaves(rawLeaves);
+    leaves = captureLeaves(input.leaves);
+    branches = captureBranches(input.branches);
     check(leaves.length > 0, 'Expected a layout with routing leaves');
     check(
       isEmptyArray(rawRoutes) && isEmptyArray(rawCorridors),
@@ -544,7 +548,6 @@ export function packScene(
     buildRouteEnds(
       {
         origin,
-        parentFirst: index.parentFirst,
         links: readPortalLinks((input as GraphLayout).portalLinks),
         parents: index.parents,
         getPrimary(id) {
@@ -552,6 +555,7 @@ export function packScene(
           return primaryIndex === undefined ? undefined : fragments[primaryIndex];
         },
         leaves,
+        branches,
         visitObjects(visit) {
           const nodeCount = index.nodes.length;
           for (let i = 0; i < nodeCount; i++) {
@@ -653,6 +657,7 @@ export function packScene(
     chunks,
     fragments,
     leaves,
+    branches,
     nodes: index.nodes,
     landmarks: index.landmarks,
     edges,
@@ -805,6 +810,7 @@ export function* packGraphColumns(
       schemaVersion: SNAPSHOT_VERSION,
       geometryRevision: 0,
       leaves: [],
+      branches: [],
       origin,
       chunks,
       fragments,

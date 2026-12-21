@@ -1,3 +1,4 @@
+import { contactShelves, checkMode, type PhysicalChild } from './contacts.js';
 import { decodeEdges, type GraphEdges } from './edges.js';
 import {
   prepareGraph,
@@ -14,9 +15,11 @@ import type {
   Container,
   GraphLayout,
   Landmark,
+  LayoutBranch,
   LayoutGraph,
   LayoutLeaf,
   LayoutOptions,
+  LocalLayoutOptions,
   Node,
   Placement,
   Point,
@@ -37,12 +40,28 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 
-/** Validate and normalize layout options with canonical defaults. */
-export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { origin: Point } {
+export interface SeparatedLayoutOptions extends LayoutOptions {
+  readonly placementMode?: never;
+}
+
+export function captureLayout(
+  options: LayoutOptions = {},
+): SeparatedLayoutOptions & { origin: Point } {
+  const { placementMode, ...layout } = readOptions(options);
+  if (placementMode !== undefined) {
+    throw new Error('placementMode is only supported by layoutGraph');
+  }
+  return layout;
+}
+
+function readOptions(options: LocalLayoutOptions) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Invalid layout options');
   }
-  const { origin, gap, padding, minFreeSlots = 1, reserveRatio = 0.1 } = options;
+  const { origin, gap, padding, minFreeSlots = 1, reserveRatio = 0.1, placementMode } = options;
+  if (placementMode !== undefined && typeof placementMode !== 'function') {
+    throw new Error('Expected a placementMode function');
+  }
   if (origin === null) {
     throw new Error('Invalid origin');
   }
@@ -61,6 +80,7 @@ export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { or
     throw new Error('Invalid reserveRatio');
   }
   return {
+    placementMode,
     origin: { u, v },
     minFreeSlots,
     reserveRatio,
@@ -82,6 +102,7 @@ export interface LayoutPlanCore {
 export interface PlacementPlan extends LayoutPlanCore {
   readonly graph: GraphInput;
   readonly leaves: LayoutLeaf[];
+  readonly branches: LayoutBranch[];
   readonly portalLinks: PortalLink[];
 }
 
@@ -228,8 +249,21 @@ export function leafOf(group: Group): LayoutLeaf | null {
 }
 
 /** A lane above the shelf and the parent's left inset are always free. */
-export function portalLink(childId: string, parentId: string, u: number, v: number): PortalLink {
+export function portalLink(
+  childId: string,
+  parentId: string,
+  u: number,
+  v: number,
+  exits?: ReadonlyMap<string, number>,
+): PortalLink {
   const top = { u: 0.5, v: 0 };
+  if (exits) {
+    return {
+      childId,
+      parentId,
+      points: [{ u: exits.get(childId) ?? u + 0.5, v }, { u: 0.5, v }, top],
+    };
+  }
   return {
     childId,
     parentId,
@@ -240,12 +274,42 @@ export function portalLink(childId: string, parentId: string, u: number, v: numb
   };
 }
 
+type LayoutMetadata = Pick<PlacementPlan, 'leaves' | 'portalLinks' | 'branches'>;
+
+function recordBranch(group: Group, meta: LayoutMetadata): ReadonlyMap<string, number> | undefined {
+  const { mode, fragmentId: parentId, children, leaf } = group;
+  if (!mode) return;
+  if (mode === 'separated') {
+    meta.branches.push({ parentId, mode, contacts: [] });
+    return;
+  }
+  // Child offsets are still parent-local here, before the preorder translation.
+  const boxes: PhysicalChild[] = children.map(({ fragmentId: id, u, v, spanU, spanV }) => ({
+    id,
+    u,
+    v,
+    spanU,
+    spanV,
+  }));
+  if (leaf)
+    boxes.push({
+      id: 'b:' + group.container.id,
+      u: leaf.u,
+      v: leaf.v,
+      spanU: leaf.spanU,
+      spanV: leaf.spanV,
+    });
+  const { contacts, exits } = contactShelves(group, boxes, mode);
+  meta.branches.push({ parentId, mode, contacts });
+  return exits;
+}
+
 function* planPrepared(
   prepared: PreparedGraph,
   edges: Pick<GraphEdges, 'from' | 'to' | 'weights'>,
   layout: LayoutOptions & { origin: Point },
   peakRank: number,
-  meta?: Pick<PlacementPlan, 'leaves' | 'portalLinks'>,
+  meta?: LayoutMetadata,
 ): Generator<void, LayoutPlanCore> {
   const { origin } = layout;
   const { order, owners, containers } = prepared;
@@ -290,11 +354,12 @@ function* planPrepared(
       checkPort(port, spanU, spanV, id);
     }
     fragments.push(primaryOf(group));
+    const exits = meta && recordBranch(group, meta);
     for (const child of children) {
       if (budget.spent()) {
         yield;
       }
-      meta?.portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v));
+      meta?.portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v, exits));
       child.u += u;
       child.v += v;
     }
@@ -310,7 +375,7 @@ function* planPrepared(
         const entry = leafOf(group)!;
         meta.leaves.push(entry);
         if (children.length) {
-          meta.portalLinks.push(portalLink(entry.id, fragmentId, relU, relV));
+          meta.portalLinks.push(portalLink(entry.id, fragmentId, relU, relV, exits));
         }
       }
       if (sites.length) {
@@ -358,12 +423,19 @@ function* planPrepared(
 /** At this boundary only singleton groups identify the occupant of a slot. */
 export function planLayout(
   graph: GraphInput,
-  options: LayoutOptions = {},
+  options: LocalLayoutOptions = {},
   peakRank = -1,
 ): PlacementPlan {
-  const layout = captureLayout(options);
+  const { placementMode, ...layout } = readOptions(options);
   const prepared = prepareGraph(graph);
-  const meta: Pick<PlacementPlan, 'leaves' | 'portalLinks'> = { leaves: [], portalLinks: [] };
+  for (const group of prepared.order) {
+    if (group.children.length + Number(group.members.length > 0) < 2) continue;
+    const { id, parentId } = group.container;
+    const mode = placementMode ? placementMode(Object.freeze({ id, parentId })) : 'separated';
+    checkMode(mode, id);
+    group.mode = mode;
+  }
+  const meta: LayoutMetadata = { leaves: [], branches: [], portalLinks: [] };
   const core = drain(planPrepared(prepared, graph.edges, layout, peakRank, meta));
   return { graph, ...core, ...meta };
 }
@@ -392,8 +464,8 @@ export function placeGraph(
   readonly landmarks: readonly LayoutGraph['landmarks'][number][];
   readonly origin: Point;
 } {
-  const graph = readGraph(input);
   const layout = captureLayout(options);
+  const graph = readGraph(input);
   const prepared = prepareGraph(graph);
   const core = drain(planPrepared(prepared, graph.edges, layout, -1));
   const { order } = prepared;
@@ -434,7 +506,8 @@ export function placeGraph(
 }
 
 export function finishLayout(plan: PlacementPlan): GraphLayout {
-  const { graph, origin, containers, fragments, leaves, portalLinks, groups, links } = plan;
+  const { graph, origin, containers, fragments, leaves, branches, portalLinks, groups, links } =
+    plan;
   const n = graph.nodes.length;
   const nodes = new Array<Node>(n);
   const landmarks = new Array<Landmark>(graph.landmarks.length);
@@ -478,11 +551,12 @@ export function finishLayout(plan: PlacementPlan): GraphLayout {
       routes: [],
     },
     leaves,
+    branches,
     portalLinks,
   };
 }
 
 /** Exhaust the same two stages used for progressive opening. */
-export function layoutGraph(input: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
+export function layoutGraph(input: LayoutGraph, options: LocalLayoutOptions = {}): GraphLayout {
   return finishLayout(planLayout(readGraph(input), options));
 }

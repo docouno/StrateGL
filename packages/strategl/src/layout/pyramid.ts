@@ -1,13 +1,6 @@
 import type { WorldPack } from '../world/types.js';
-import type {
-  Attributes,
-  EdgeEnd,
-  LayoutLeaf,
-  LayoutOptions,
-  Point,
-  PortalLink,
-  Port,
-} from './model.js';
+import type { SeparatedLayoutOptions } from './layout-graph.js';
+import type { Attributes, EdgeEnd, LayoutLeaf, Point, PortalLink, Port } from './model.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 
 export interface PyramidVersion {
@@ -40,7 +33,7 @@ export interface PyramidLabel {
 export interface PyramidOptions {
   readonly version: PyramidVersion;
   readonly limits: PyramidLimits;
-  readonly layout?: LayoutOptions;
+  readonly layout?: SeparatedLayoutOptions;
   readonly worldPack?: WorldPack;
   /** Supply authorized text once per physical container or exact object. */
   readonly labelFor?: (

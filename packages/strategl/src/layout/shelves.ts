@@ -175,7 +175,7 @@ export function* measure(
       ? boxes[0]!
       : yield* packChildren(
           boxes,
-          options.gap ?? (group.nested ? 2 : 4),
+          group.mode && group.mode !== 'separated' ? 0 : (options.gap ?? (group.nested ? 2 : 4)),
           options.padding ?? (group.nested ? 1 : 2),
           budget,
         );

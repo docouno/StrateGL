@@ -3,6 +3,7 @@ import type {
   Attributes,
   Container,
   Edge,
+  LayoutBranch,
   LayoutLeaf,
   Point,
   Port,
@@ -55,15 +56,16 @@ export interface PackedFragment extends SpatialFragment {
   readonly bounds: Bounds;
 }
 
-export const SNAPSHOT_VERSION = 4;
+export const SNAPSHOT_VERSION = 5;
 
 export interface SceneSnapshot {
-  readonly schemaVersion: 4;
+  readonly schemaVersion: typeof SNAPSHOT_VERSION;
   readonly origin: Point;
   readonly geometryRevision: number;
   readonly containers: readonly Container[];
   readonly fragments: readonly PackedFragment[];
   readonly leaves: readonly LayoutLeaf[];
+  readonly branches: readonly LayoutBranch[];
   readonly nodes: readonly PackedNode[];
   readonly landmarks: readonly PackedLandmark[];
   readonly edges: readonly PackedEdge[];

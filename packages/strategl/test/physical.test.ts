@@ -93,7 +93,7 @@ function transfer(input: PlacedScene) {
 
 it('requires the current scene schema independently of the spatial index schema', () => {
   const data = transfer(scene());
-  expect(data.snapshot.schemaVersion).toBe(4);
+  expect(data.snapshot.schemaVersion).toBe(5);
   expect(data.index.schemaVersion).toBe(1);
   const snapshot = { ...data.snapshot, schemaVersion: 0 } as unknown as SceneSnapshot;
   expect(() => getTransferList(snapshot)).toThrow(RangeError);

@@ -30,7 +30,7 @@ import {
 } from './source.js';
 import { runSteps } from './steps.js';
 import type { CellTable } from './wire-cells.js';
-import { toWireCompleteSteps, type WireChunks, type WireComplete } from './wire.js';
+import { readWireHeader, toWireCompleteSteps, type WireChunks, type WireComplete } from './wire.js';
 
 const UNKNOWN_FORMAT = 'Unknown graph snapshot format';
 const STALE_VERSION = 'Stale graph snapshot version';
@@ -943,7 +943,7 @@ function* cloneWireMetadata(
   rawModel: WireComplete['model'],
   cloned: ClonedWireBuffers,
 ): Generator<void, WireComplete> {
-  const { schemaVersion, geometryRevision, origin: rawOrigin } = rawSnapshot;
+  const { schemaVersion, geometryRevision, origin: rawOrigin } = readWireHeader(rawSnapshot);
   check(isPlainObject(rawOrigin), 'Invalid snapshot origin');
   const { u: originU, v: originV } = rawOrigin;
   const fragmentCount = cloned.fragmentOwners.length;

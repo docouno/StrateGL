@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   buildLayoutPyramid,
   layoutGraph,
@@ -22,6 +22,29 @@ import { broad, summaryGraph } from './summary-fixture.js';
 const root = { id: 'R', parentId: null };
 const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
 const version = { source: 'host', view: 'prisms', data: 'v1', layout: 'grid', access: 'all' };
+
+it('rejects a defined placementMode before reading a graph or emitting a pyramid', () => {
+  const select = vi.fn(() => 'separated');
+  const read = vi.fn(() => [root]);
+  const emit = vi.fn();
+  const graph = {
+    get containers() {
+      return read();
+    },
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  };
+  for (const value of [select, 'continuous', null]) {
+    const layout = Object.defineProperty({ gap: 2 }, 'placementMode', { value });
+    expect(() => buildLayoutPyramid(graph, { limits, version, layout }, emit)).toThrow(
+      /placementMode/,
+    );
+  }
+  expect(read).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(emit).not.toHaveBeenCalled();
+});
 
 it('links physical portals through inset lanes, independent of logical names and translation', () => {
   const base = broad(9);
