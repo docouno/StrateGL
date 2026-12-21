@@ -223,14 +223,15 @@ export function openSession(
       observeScene(settings, prepared);
       return;
     }
-    prepared = next;
-    if (prepared.kind === 'graph') {
-      engine.setGraph(prepared.graph, prepared.options);
+    if (next.kind === 'graph') {
+      engine.setGraph(next.graph, next.options);
       if (active && engine.getStats().state !== 'failed') {
+        prepared = next;
         hud.clearFrame();
         publishInstalled();
       }
     } else {
+      prepared = next;
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(prepared.scene, prepared.options);
     }
@@ -251,6 +252,7 @@ export function openSession(
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;
     if (replace || (restoreScene && prepared)) {
+      const previous = source;
       try {
         installSource(settings, replace);
       } catch (error) {
@@ -258,8 +260,8 @@ export function openSession(
           return;
         }
         if (settings.scene !== 'precomputed') {
-          if (!source && prepared?.kind === 'placed') {
-            publishInstalled();
+          if (source !== previous) {
+            publish(previous);
           }
           throw error;
         }

@@ -18,7 +18,7 @@ Open `/?scene=placement-modes&placement=docked&mode=plan&drawer=controls`. Under
 
 Select an object, then change **Placement**. **Separated** leaves space for corridors. **Continuous** joins the ground across siblings. **Docked** marks their shared walls and openings. Each choice [lays out the same graph](graph-layout.md#placement-modes), fits it to the viewport and keeps the selected IDs and requested edge. Switch to **Isometric** to inspect the same layout in another projection. Zoom out to see the summary and back in to recover the detailed route.
 
-The URL records the placement for this preset only. Back and Forward restore earlier choices. Switching to another preset resets placement to **Separated**.
+Changing placement updates the current URL in place for this preset only. Back and Forward apply the placement stored in each visited URL. Switching to another preset resets placement to **Separated**.
 
 ## Shared corridors
 

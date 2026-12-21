@@ -144,9 +144,37 @@ it('keeps the active placement and its controls when preparation or installation
   );
   expect(onSource.mock.lastCall).toEqual(onSource.mock.calls[0]);
   expect(session.specimenSource).toBe(original);
+  engine.setGraph.mockImplementationOnce(() => {
+    expect(onSource).toHaveBeenLastCalledWith(null);
+    throw new Error('Rejected graph');
+  });
+  expect(() => session.apply({ ...settings, scene: 'progressive-mixed' })).toThrow(
+    'Rejected graph',
+  );
+  expect(onSource.mock.lastCall?.[0]).toBe(onSource.mock.calls[0]![0]);
+  expect(session.specimenSource).toBe(original);
   session.apply(next);
   expect(session.specimenSource).not.toBe(original);
   expect(engine.setEdgeHighlight).toHaveBeenCalledWith('Inner');
+  session.dispose();
+});
+
+it('restores ready graph actions when a placed snapshot is rejected', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=progressive-mixed');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+  const original = session.specimenSource;
+  const ready = { stage: 'ready', execution: 'main' } as runtime.GraphState;
+  vi.mocked(runtime.mount).mock.calls[0]![1].onGraphState!(ready);
+  engine.setScene.mockImplementationOnce(() => {
+    expect(onSource).toHaveBeenLastCalledWith(null);
+    throw new Error('Rejected scene');
+  });
+  expect(() => session.apply({ ...settings, scene: 'placement-modes' })).toThrow('Rejected scene');
+  expect(onSource).toHaveBeenLastCalledWith({ kind: 'graph', state: ready });
+  expect(session.specimenSource).toBe(original);
   session.dispose();
 });
 
