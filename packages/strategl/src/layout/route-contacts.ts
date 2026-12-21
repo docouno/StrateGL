@@ -177,22 +177,24 @@ export function leaveFreeSide(
  * Near a corner a fractional port extends the chosen lane past the turn. */
 export function approach(region: Region, points: Point[], side: Side, crossing: Point): boolean {
   const { u, v, spanU, spanV } = region.box;
-  const left = u + 0.5;
-  if (Number.isInteger(left)) {
-    return false;
-  }
   const from = points[points.length - 1]!.v;
-  points.push({ u: left, v: from });
-  if (side === 'uMin') {
-    points.push({ u: left, v: crossing.v });
-  } else {
-    const viaTop = side === 'vMin' || (side === 'uMax' && from - v + (crossing.v - v) <= spanV);
-    const lane = viaTop ? v + 0.5 : v + spanV - 0.5;
+  const viaTop = side === 'vMin' || (side === 'uMax' && from - v + (crossing.v - v) <= spanV);
+  const lane = side === 'uMin' ? crossing.v : viaTop ? v + 0.5 : v + spanV - 0.5;
+  // A horizontal run already on its lane never uses the left inset.
+  // For a left exit the inset itself is the required normal.
+  if (side === 'uMin' || from !== lane) {
+    const left = u + 0.5;
+    if (Number.isInteger(left)) {
+      return false;
+    }
+    points.push({ u: left, v: from }, { u: left, v: lane });
+  }
+  if (side !== 'uMin') {
     const to = side === 'uMax' ? u + spanU - 0.5 : crossing.u;
     if (Number.isInteger(lane) || (side === 'uMax' && Number.isInteger(to))) {
       return false;
     }
-    points.push({ u: left, v: lane }, { u: to, v: lane });
+    points.push({ u: to, v: lane });
     if (side === 'uMax') {
       points.push({ u: to, v: crossing.v });
     }

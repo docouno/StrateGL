@@ -99,6 +99,32 @@ it.each(['continuous', 'docked'] as const)(
   },
 );
 
+it.each(['continuous', 'docked'] as const)(
+  'crosses a %s row directly when only the unused left inset loses precision',
+  (mode) => {
+    for (const [u, width] of [
+      [-(2 ** 52) - 3, 1],
+      [2 ** 52, 2],
+    ] as const) {
+      const port: Port = { id: 'down', u: 1 + width / 2, v: 3, z: 0, side: 'vMax' };
+      const graph: LayoutGraph = {
+        containers: [root, { id: 'a', parentId: 'r', ports: [port] }, { id: 'b', parentId: 'r' }],
+        nodes: [
+          { id: 'm', containerId: 'a', footprint: [width, 1] },
+          { id: 'n', containerId: 'b', footprint: [width, 1] },
+        ],
+        landmarks: [],
+        edges: [edge('into', 'a', 'n', 'down')],
+      };
+      const x = u + 2 + port.u;
+      expect(checkPaths(graph, mode, [], { origin: { u, v: 0 } }).get('into')).toEqual([
+        { u: x, v: 5 },
+        { u: x, v: 6 },
+      ]);
+    }
+  },
+);
+
 function verticalWall(): LayoutGraph {
   return {
     containers: [
