@@ -2,7 +2,7 @@ import { check, isBufferAttached, isBufferList, typedArrayLength } from '../guar
 import { objectColumnPool, type ObjectColumns } from './columns.js';
 import { cellAt, local } from './grid.js';
 import type { RowAddress } from './handle.js';
-import type { Point } from './model.js';
+import type { Point, Port } from './model.js';
 import type { PlacementModel } from './placement.js';
 import type { Chunk } from './snapshot.js';
 import {
@@ -119,6 +119,26 @@ function workingTables(captured: CapturedSnapshot, base: ValidatedTargetData) {
 
 type VisitMoves = (visit: (rank: number, point: Point) => void) => void;
 
+// A row stores only Float32 height. Keep the original Float64 chunk top for
+// every possible owner, including ties. Under a taller neighbor the exact
+// height is lost, so cover the midpoint to the next Float32 (also subnormals).
+// Validation bounds port Z by both the chunk top and the same rounding interval.
+function rowTop(height: number, ceiling: number, ports: readonly Port[]): number {
+  if (Math.fround(ceiling) === height) {
+    return ceiling;
+  }
+  if (height === 0) {
+    // Positive envelopes cannot collapse to zero, but a tiny port can round to it.
+    let top = 0;
+    for (const port of ports) {
+      top = Math.max(top, port.z);
+    }
+    return top;
+  }
+  const exponent = Math.max(-126, Math.floor(Math.log2(height)));
+  return height + 2 ** (exponent - 24);
+}
+
 /** Input positions have already passed placement policy and occupancy checks.
  * No writable row or index section is shared with the host. */
 export function createPlacementGeometry(
@@ -129,6 +149,7 @@ export function createPlacementGeometry(
   check(!!captured && !!base && !!routing, 'Expected a validated placement grid');
   const { chunks, targets } = workingTables(captured, base);
   const snapshot = { ...captured, chunks };
+  const original = captured.chunks;
   const { entityChunks, entityRows, chunkNodeCounts, chunkNodes, chunkNodeBuffers } = targets;
 
   // The checked routing root covers a complete rectangle in (cellU, cellV) order.
@@ -138,12 +159,31 @@ export function createPlacementGeometry(
   }
 
   // Every fragment port belongs to the first ground cell, even on a remote face.
-  const groundTops = new Float64Array(chunks.length);
+  const fixedTops = new Float64Array(chunks.length);
   for (const fragment of snapshot.fragments) {
     if (fragment.ports?.length) {
       const ci = chunkAt(fragment);
       for (const port of fragment.ports) {
-        groundTops[ci] = Math.max(groundTops[ci]!, port.z);
+        fixedTops[ci] = Math.max(fixedTops[ci]!, port.z);
+      }
+    }
+  }
+  const nodeTops = new Float64Array(targets.nodeCount);
+  for (const [ci, chunk] of chunks.entries()) {
+    for (const kind of ['nodes', 'landmarks'] as const) {
+      const { entityIndex, heightEnvelope } = chunk[kind];
+      for (let row = 0, count = typedArrayLength(entityIndex); row < count; row++) {
+        const rank = entityIndex[row]!;
+        const top = rowTop(
+          heightEnvelope[row]!,
+          chunk.bounds.maxHeightZ,
+          snapshot[kind][rank]!.ports,
+        );
+        if (kind === 'nodes') {
+          nodeTops[rank] = top;
+        } else {
+          fixedTops[ci] = Math.max(fixedTops[ci]!, top);
+        }
       }
     }
   }
@@ -178,15 +218,15 @@ export function createPlacementGeometry(
           ranks.push(rank);
         }
       }
-      let membershipChanged = false;
       for (const [rank, point] of moves) {
-        membershipChanged ||= !point || entityChunks[rank] !== ci;
         if (point) {
           ranks.push(rank);
         }
       }
       ranks.sort((a, b) => a - b);
       const nodes = objectColumnPool(ranks.length).full;
+      let originalMembers = ranks.length === targets.base.chunkNodeCounts[ci];
+      let maxHeightZ = fixedTops[ci]!;
       for (const [row, rank] of ranks.entries()) {
         const columns = chunkNodes[entityChunks[rank]!]!;
         const source = entityRows[rank]!;
@@ -199,25 +239,14 @@ export function createPlacementGeometry(
         nodes.spanU[row] = columns.spanU[source]!;
         nodes.spanV[row] = columns.spanV[source]!;
         nodes.heightEnvelope[row] = columns.heightEnvelope[source]!;
+        originalMembers &&= targets.base.entityChunks[rank] === ci;
+        maxHeightZ = Math.max(maxHeightZ, nodeTops[rank]!);
       }
 
       // Integer 1x1 footprints fit inside their ground cell in both axes.
-      // Only the vertical extent can change. Port heights retain Float64 precision.
-      if (!membershipChanged) {
-        updated.set(ci, { ...old, nodes });
-        continue;
-      }
-      let maxHeightZ = groundTops[ci]!;
-      for (const kind of ['nodes', 'landmarks'] as const) {
-        const table = kind === 'nodes' ? nodes : old.landmarks;
-        for (let row = 0, count = typedArrayLength(table.entityIndex); row < count; row++) {
-          maxHeightZ = Math.max(maxHeightZ, table.heightEnvelope[row]!);
-          for (const port of snapshot[kind][table.entityIndex[row]!]!.ports) {
-            maxHeightZ = Math.max(maxHeightZ, port.z);
-          }
-        }
-      }
-      updated.set(ci, { ...old, nodes, bounds: { ...old.bounds, maxHeightZ } });
+      // Reuse even a deliberately padded source bound when its members return.
+      const bounds = originalMembers ? original[ci]!.bounds : { ...old.bounds, maxHeightZ };
+      updated.set(ci, { ...old, nodes, bounds });
     }
     return updated;
   }

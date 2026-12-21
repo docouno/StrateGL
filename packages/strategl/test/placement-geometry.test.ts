@@ -9,6 +9,7 @@ import {
   createPlacementGeometry,
   type PlacementGeometry,
 } from '../src/layout/placement-geometry.js';
+import { MAX_FLOAT32 } from '../src/layout/round-bounds.js';
 import type { SceneSnapshot } from '../src/layout/snapshot.js';
 import * as spatial from '../src/layout/spatial-index.js';
 import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
@@ -36,8 +37,18 @@ function arrange(layout: GraphLayout, positions: readonly Point[]): GraphLayout 
   return { ...layout, scene: { ...scene, placements } };
 }
 
-function compare(geometry: PlacementGeometry, layout: GraphLayout): void {
-  const rebuilt = packScene(layout);
+function compare(geometry: PlacementGeometry, layout: GraphLayout, maskedUnitChunk?: number): void {
+  const packed = packScene(layout);
+  const chunks = packed.chunks.slice();
+  if (maskedUnitChunk !== undefined) {
+    // In the grid fixture a height of 3 hid the exact ceiling of the remaining
+    // unit rows. Their packed values cannot distinguish 1 from 1 + 2^-24.
+    const chunk = chunks[maskedUnitChunk]!;
+    expect(chunk.bounds.maxHeightZ).toBe(1);
+    const maxHeightZ = chunk.bounds.maxHeightZ + 2 ** -24;
+    chunks[maskedUnitChunk] = { ...chunk, bounds: { ...chunk.bounds, maxHeightZ } };
+  }
+  const rebuilt = { ...packed, chunks };
   const oracle = spatial.decodeSpatialIndex(spatial.buildSpatialIndex(rebuilt));
   const live = spatial.decodeSpatialIndex(geometry.index);
   expect(live.chunkTreeBoxes).toEqual(oracle.chunkTreeBoxes);
@@ -162,6 +173,157 @@ function grid(count: number, minFreeSlots = 1): GraphLayout {
   );
 }
 
+function elevated(...heights: number[]) {
+  return layoutGraph(
+    {
+      containers: [root],
+      nodes: heights.map((heightEnvelope, i) => ({
+        id: String(i),
+        containerId: 'root',
+        heightEnvelope,
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 256 - heights.length, reserveRatio: 0 },
+  );
+}
+
+it('preserves the Float64 ceiling seen by a tangent isometric camera through move and undo', () => {
+  const top = 1.65;
+  const layout = elevated(top);
+  const source = packScene(layout);
+  const { geometry } = open(source);
+  // Place the bottom of the view between the packed and authored heights.
+  const center = -1 - (Math.sqrt(1.5) * (top + Math.fround(top))) / 2;
+  const camera = {
+    mode: 'isometric' as const,
+    centerU: center,
+    centerV: center,
+    widthCss: 64,
+    heightCss: 64,
+    zoom: 64,
+  };
+  const query = () => queryFrustumChunks(geometry.index, camera);
+  expect(query()).toEqual([0]);
+  const next = geometry.prepare(0, 31, 31);
+  next.commit();
+  const moved = geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ;
+  expect(query()).toEqual([]);
+  geometry.prepare(0, 1, 1).commit();
+  const restored = geometry.snapshot.chunks[0]!.bounds.maxHeightZ;
+  expect({ moved, restored, visible: query() }).toEqual({
+    moved: top,
+    restored: top,
+    visible: [0],
+  });
+  compare(geometry, layout);
+});
+
+it.each([
+  [1.65 - 2 ** -29, 1.65, 1.65],
+  [1.65, 3, Math.fround(1.65) + 2 ** -24],
+  [1, 2, 1 + 2 ** -24],
+  [0, 2, 0],
+  [2 ** -149, 2, 2 ** -149 + 2 ** -150],
+  [MAX_FLOAT32, MAX_FLOAT32 + 2 ** 102, MAX_FLOAT32 + 2 ** 102],
+])('bounds a %d row masked by %d across moves and reload', (height, neighbor, expected) => {
+  const layout = elevated(height, neighbor);
+  const source = packScene(layout);
+  const { geometry } = open(source);
+  const next = geometry.prepare(0, 31, 31);
+  next.commit();
+  const ci = next.address.chunk;
+  expect(geometry.snapshot.chunks[ci]!.bounds.maxHeightZ).toBe(expected);
+  const { geometry: restored } = open(source, {
+    baseKey: 'grid',
+    revision: 1,
+    undoOf: null,
+    patch: { nodePins: [{ nodeId: '0', explicitContainerId: 'root', localU: 31, localV: 31 }] },
+  });
+  expect(restored.snapshot.chunks[ci]!.bounds.maxHeightZ).toBe(expected);
+  restored.prepare(0, 1, 1).commit();
+  compare(restored, layout);
+});
+
+it('restores a padded source bound only when the original members return', () => {
+  const layout = arrange(elevated(1, 2), [
+    { u: 1, v: 1 },
+    { u: 31, v: 31 },
+  ]);
+  const source = packScene(layout);
+  const chunks = source.chunks.slice();
+  const first = chunks[0]!;
+  chunks[0] = { ...first, bounds: { ...first.bounds, maxHeightZ: 9 } };
+  const { geometry } = open(
+    { ...source, chunks },
+    {
+      baseKey: 'grid',
+      revision: 3,
+      undoOf: null,
+      patch: {
+        nodePins: [
+          { nodeId: '0', explicitContainerId: 'root', localU: 31, localV: 31 },
+          { nodeId: '1', explicitContainerId: 'root', localU: 1, localV: 1 },
+        ],
+      },
+    },
+  );
+  expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(2);
+  geometry.prepare(1, 29, 31).commit();
+  geometry.prepare(0, 1, 1).commit();
+  expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(9);
+});
+
+it('retains a positive Float64 port that rounds to zero under a taller neighbor', () => {
+  const source = packScene(elevated(0, 1));
+  const nodes = source.nodes.slice();
+  const port = { id: 'out', side: 'uMin' as const, u: 0, v: 0.5, z: 2 ** -151 };
+  nodes[0] = { ...nodes[0]!, ports: [port] };
+  const { geometry } = open({ ...source, nodes });
+  const next = geometry.prepare(0, 31, 31);
+  next.commit();
+  expect(geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ).toBe(port.z);
+});
+
+it('never revisits object ports to refit a changed chunk', () => {
+  const top = 1 + 2 ** -25;
+  const ports = Array.from({ length: 1024 }, (_, i) => ({
+    id: String(i),
+    side: 'uMin' as const,
+    u: 0,
+    v: i / 1024,
+    z: top,
+  }));
+  const owner = { containerId: 'root', heightEnvelope: top, ports };
+  const layout = layoutGraph(
+    {
+      containers: [root],
+      nodes: [
+        { id: 'moving', ...owner },
+        { id: 'stationary', ...owner },
+      ],
+      landmarks: [{ id: 'fixed', kind: 'marker', ...owner }],
+      edges: [],
+    },
+    { minFreeSlots: 253, reserveRatio: 0 },
+  );
+  const { geometry } = open(packScene(layout));
+  const { nodes, landmarks } = geometry.snapshot;
+  let reads = 0;
+  for (const object of [...nodes, ...landmarks]) {
+    watch(object.ports, () => reads++);
+  }
+  const next = geometry.prepare(0, 31, 31);
+  next.commit();
+  expect(geometry.snapshot.chunks[0]!.bounds.maxHeightZ).toBe(top);
+  expect(geometry.snapshot.chunks[next.address.chunk]!.bounds.maxHeightZ).toBe(top);
+  geometry.prepare(0, 1, 1).commit();
+  expect(reads).toBe(0);
+  expect(nodes[0]!.ports[0]!.z).toBe(top);
+  expect(reads).toBe(1);
+});
+
 it('keeps a pin on its base slot without duplicating the borrowed table', () => {
   const layout = grid(100);
   const source = packScene(layout);
@@ -196,12 +358,13 @@ it('recovers unsorted dependent pins in one pass and rewrites all shifted addres
       ],
     },
   });
-  compare(geometry, arrange(layout, [end, from]));
+  const masked = geometry.targets.base!.entityChunks[0]!;
+  compare(geometry, arrange(layout, [end, from]), masked);
   const within = { u: 21, v: 19 };
   const local = geometry.prepare(0, within.u, within.v);
   expect(local.chunks.size).toBe(1);
   local.commit();
-  compare(geometry, arrange(layout, [within, from]));
+  compare(geometry, arrange(layout, [within, from]), masked);
   const cross = geometry.prepare(0, second.u, second.v);
   expect(cross.chunks.size).toBe(2);
   cross.commit();
@@ -214,7 +377,7 @@ it('recovers unsorted dependent pins in one pass and rewrites all shifted addres
   }
   compare(geometry, arrange(layout, [second, from]));
   geometry.prepare(0, within.u, within.v).commit();
-  compare(geometry, arrange(layout, [within, from]));
+  compare(geometry, arrange(layout, [within, from]), masked);
   expect(source).toEqual(packScene(layout));
 });
 
@@ -270,7 +433,7 @@ it('uses bounded private pools when each chunk has independently transferable ta
   }
   structuredClone(chunks[0]!.origin, { transfer: [chunks[0]!.origin.buffer] });
   geometry.prepare(0, 19, 19).commit();
-  compare(geometry, arrange(layout, [{ u: 19, v: 19 }]));
+  compare(geometry, arrange(layout, [{ u: 19, v: 19 }]), geometry.targets.base!.entityChunks[0]);
 });
 
 function watch<T>(items: readonly T[], read: (i: number) => void): void {

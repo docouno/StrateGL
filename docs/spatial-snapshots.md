@@ -40,6 +40,8 @@ To reopen, pass the saved state as `placement.initial`. Installation vacates all
 
 The mounted editor owns its working positions. Base geometry, its revision, and separate spatial and routing indices built from that snapshot keep describing the input. Public snapshot addresses in interaction events, `getTarget` and `AttributePatch` identify the original record and chunk, even when a node crosses a chunk boundary. Read current positions from the editor and current world bounds from `getTarget`. Patches still advance the original chunk's attribute revision. Undo changes only placement and preserves later attribute edits.
 
+A move updates the working bounds of the source and destination chunks. Each row stores a Float32 height. If a taller object determined the original chunk maximum, the exact height of a shorter row may be unknown. The editor allows up to half a Float32 step above that row's stored height for culling. When the original members return, the editor reuses the original bounds.
+
 ## Chunk ownership and precision
 
 The grid has a side of 16 world units. On either axis the boundary at index `i` is `scene.origin[axis] + i * 16`. A point on a boundary belongs to the cell on its positive side. Each node or landmark lives entirely in the chunk containing its lower corner. Its footprint and ports can extend beyond that cell. Ground rectangles and path spans split at interior grid boundaries. A piece belongs to the cell containing its lower endpoint on each varying axis. The source span index and increasing subinterval preserve traversal order even for a span that runs toward lower world coordinates.
