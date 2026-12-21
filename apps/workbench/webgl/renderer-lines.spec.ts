@@ -1000,11 +1000,28 @@ test('keeps plan dash phase across distant origins, pans and section cuts', asyn
       }
       return count;
     });
-    return { near, far, panned, errors };
+    // Neighbouring anchors round the same fractional length in opposite
+    // directions if dash phase retains only the high word of the length.
+    const a = -16384.000563392674,
+      b = 16384.001389732384;
+    const cut = -a / (b - a);
+    add('left', -16, a + 16, 16, b + 16, 17, 0, cut);
+    add('right', 0, a, 0, b, 1, cut, 1);
+    add('span', 0, a, 0, b, 1);
+    const mid = lab.camera('plan', 4096, (a + b) / 2, 0.5);
+    const phase = (4096 * Math.hypot(b - a, 1)) / 2;
+    const expected = Array.from({ length: 96 }, (_, x) => (x - 47.5 + phase) % 16 < 8);
+    const samples = [['span'], ['left', 'right']].map((ids) => {
+      lab.backend.draw(lab.frame(mid, ids));
+      const pixels = lab.image();
+      return Array.from({ length: 96 }, (_, x) => pixels[4 * (96 * 47 + x)]! > 127);
+    });
+    return { near, far, panned, errors, expected, samples };
   });
   expect(proof.near).toContain(true);
   expect(proof.near).toContain(false);
   expect(proof.far).toEqual(proof.near);
   expect(proof.panned.slice(0, -5)).toEqual(proof.near.slice(5));
   expect(proof.errors).toEqual([0, 0]);
+  expect(proof.samples).toEqual([proof.expected, proof.expected]);
 });

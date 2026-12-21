@@ -649,6 +649,42 @@ test('culls distant cells without clipping the end of a long exit label', async 
   expect(proof).toMatchObject({ visible: true, glyphs: 44 });
 });
 
+test('keeps visible exit glyphs across a distant cell boundary', async ({ page }) => {
+  await openDiagram(page);
+  const sheets = [1e6, 2 ** 52 + 64, -(2 ** 52) - 64].map((x) => ({
+    x,
+    diagram: draw({
+      containerId: 'sheet',
+      steps: [
+        {
+          ...step('a', 0, 0, [{ id: 'down', side: 'uMax', u: 1, v: 0.5, z: 0 }]),
+          u: x - 15,
+          footprint: [1, 1],
+        },
+        {
+          ...step('b', 0, 0, [{ id: 'in', side: 'uMin', u: 0, v: 0.5, z: 0 }]),
+          u: x + 5,
+          footprint: [2.5, 1],
+        },
+      ],
+      segments: [segment('go', x - 14, 0.5, x + 5, 0.5)],
+      connections: [{ ...connection('a', 'b', 'go'), exit: { u: x, v: 2, text: 'if true' } }],
+    }),
+  }));
+  const counts = await page.evaluate((sheets) => {
+    const { engine, step, area } = window.runtimeLab;
+    return sheets.map(({ x, diagram }) => {
+      engine.setScene(diagram);
+      engine.flyTo({ centerU: x - 7, centerV: 2, zoom: 48 }, 0);
+      step();
+      const colors = area(628, 272, 12, 32);
+      return colors.filter((v, i) => i % 4 === 0 && Math.abs(v - colors[0]!) > 12).length;
+    });
+  }, sheets);
+  expect(counts[0]).toBeGreaterThan(0);
+  expect(counts).toEqual([counts[0], counts[0], counts[0]]);
+});
+
 function sharedTail(end: number) {
   const source = (id: string, v: number) =>
     step(id, 1.5, v, [{ id: 'down', u: 3, v: 0.5, side: 'uMax', z: 0 }]);
@@ -863,12 +899,18 @@ test('keeps the focus dashes visible far along a diamond side', async ({ page })
     };
     const base = look(0);
     engine.interaction.setFocus('a');
-    return [look(0), look(6)].map((row) => row.map((r, i) => r !== base[i]));
+    return { base, focused: [look(0), look(6)] };
   });
-  expect(proof[1]).toEqual(proof[0]);
-  for (const mask of proof) {
+  // This view is three quarters along the side. The fractional part of
+  // its length puts a faint antialiased edge in the preceding pixel.
+  const phase = Math.hypot(32768, 1) * 4096 * 0.75;
+  const expected = proof.base.map((_, i) => (phase + i - 29.5) % 6 < 4);
+  for (const row of proof.focused) {
+    const mask = row.map((r, i) => Math.abs(r - accent[0]!) < Math.abs(r - proof.base[i]!));
+    expect(mask).toEqual(expected);
     expect(mask.filter(Boolean)).toHaveLength(40);
     expect(mask.slice(6)).toEqual(mask.slice(0, -6));
+    expect(row[5]).not.toBe(proof.base[5]);
   }
 });
 

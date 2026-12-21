@@ -10,7 +10,7 @@ import {
 } from '../layout/diagram-geometry.js';
 import type { CheckedDiagram } from '../layout/diagram.js';
 import type { PlanDiagram } from '../layout/diagram-model.js';
-import { cellAt } from '../layout/grid.js';
+import { boundary, cellAt } from '../layout/grid.js';
 import { packScene } from '../layout/pack.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderChunk, RenderView, PolylineBatch } from '../render/backend.js';
@@ -208,10 +208,12 @@ export function prepareDiagramPages(
     const label = run(exit.u, exit.v, 0, 0, metrics);
     const [width, height] = textSize(metrics);
     const { u, v } = snapshot.origin;
+    const left = firstLabelCell(exit.u, width / 2, u);
+    const top = firstLabelCell(exit.v, height / 2, v);
     const right = cellAt(exit.u + width / 2, u);
     const bottom = cellAt(exit.v + height / 2, v);
-    for (let y = cellAt(exit.v - height / 2, v); y <= bottom; y++) {
-      for (let x = cellAt(exit.u - width / 2, u); x <= right; x++) {
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
         const cell = cells.get(x + ',' + y);
         if (cell !== undefined) {
           pages[cell]!.runs.push(label);
@@ -312,6 +314,13 @@ export function prepareDiagramPages(
       return count;
     },
   };
+}
+
+// At a large origin the lower edge can round up to a cell boundary.
+// Check the reach in local coordinates before skipping the preceding cell.
+function firstLabelCell(center: number, radius: number, origin: number): number {
+  const cell = cellAt(center - radius, origin);
+  return center - boundary(origin, cell) < radius ? cell - 1 : cell;
 }
 
 function marginCss(zoom: number): number {

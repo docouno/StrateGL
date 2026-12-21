@@ -465,14 +465,33 @@ vec2 productError(vec2 a, float b, vec2 product) {
   return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
 }
 
-vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float t, out float span) {
+// Even a half-ulp error in the length of a long diagonal can move the
+// pattern by several pixels. Recover the low word from the difference
+// between the squared displacement and the squared rounded length.
+float planPhase(vec2 delta, vec2 tail, float t) {
+  vec2 d = delta + tail;
+  float span = length(d);
+  if (span == 0.0) return 0.0;
+  vec3 v = vec3(d, span);
+  vec3 hi = uintBitsToFloat(floatBitsToUint(v) & uvec3(0xfffff000u));
+  vec3 lo = v - hi;
+  vec3 q = v * v;
+  vec3 error = ((hi * hi - q) + 2.0 * hi * lo) + lo * lo;
+  float diff = (max(q.x, q.y) - q.z) + min(q.x, q.y);
+  diff += (error.x + error.y - error.z) + 2.0 * dot(d, sumError(delta, tail, d));
+  float steps = span * t;
+  float low = productError(vec2(span), t, vec2(steps)).x + t * (diff / (2.0 * span));
+  return prefixPhase(steps) + sign(low) * prefixPhase(abs(low));
+}
+
+vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float phase) {
   vec2 projected = last - first;
-  t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
+  float t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
   t = clamp(t, 0.0, 1.0);
   vec2 delta = b.high - a.high;
   vec2 lowDelta = sumError(b.high, -a.high, delta)
     + (b.low - a.low);
-  span = length(delta + lowDelta);
+  phase = !u_iso && u_dashPeriod > 0.0 ? planPhase(delta, lowDelta, t) : 0.0;
   vec2 shift = t * delta;
   vec2 local = a.high + shift;
   vec2 low = sumError(a.high, shift, local) + a.low
@@ -499,24 +518,16 @@ void main() {
   vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
   bool axial = (flags & 4) != 0;
-  float anchorT = 0.0;
-  float span = 0.0;
   // Both sides of a cut must use the same reference for plan dashes.
-  vec2 reference = !u_iso && u_dashPeriod > 0.0 ? v_runStart : sectionStart;
-  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(reference) > length(u_css)) {
-    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorT, span);
+  if (!axial && !u_iso && u_dashPeriod > 0.0) v_reference.xy = v_runStart;
+  float anchorPhase = 0.0;
+  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(v_reference.xy) > length(u_css)) {
+    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorPhase);
   }
   if (u_dashPeriod > 0.0) {
     v_reference.z = prefixPhase(a_path.x) + sign(a_path.y) * prefixPhase(abs(a_path.y));
-    if (!u_iso && anchorT > 0.0) {
-      // A distant anchor can be millions of dash periods from the start.
-      // Reduce its distance in world units, retaining the subpixel part
-      // of the same product used to position the anchor during a pan.
-      float steps = span * anchorT;
-      float low = productError(vec2(span), anchorT, vec2(steps)).x;
-      v_reference.z += prefixPhase(steps) + low * u_zoom;
-    } else if (!axial) {
-      v_reference.z += dot(v_reference.xy - v_runStart, v_direction);
+    if (!axial) {
+      v_reference.z += u_iso ? dot(v_reference.xy - v_runStart, v_direction) : anchorPhase;
     }
   }
   if (axial) {
