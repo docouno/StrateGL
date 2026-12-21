@@ -30,7 +30,8 @@ interface TracedEdge {
 interface Branch {
   region: Region;
   onBoundary: boolean;
-  readonly destination?: Region;
+  readonly neighbor?: Region;
+  readonly turn?: number;
   readonly points: Point[];
   readonly side: Port['side'];
   readonly unit: boolean;
@@ -72,12 +73,17 @@ function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branc
     if (!portExit) {
       return;
     }
-    const branch = { region, points, side, onBoundary: true, unit: false, left: x };
-    if ('neighbor' in portExit) {
-      // Only a direct edge to the interior of this neighbor may use the port.
-      return { ...branch, destination: portExit.neighbor };
-    }
-    return leaveFreeSide(region, side, portExit.turn, points) ? branch : undefined;
+    // A neighbor exit can only enter that neighbor directly. A free
+    // exit turns once we know which row the other branch reaches.
+    return {
+      region,
+      points,
+      side,
+      onBoundary: true,
+      unit: false,
+      left: x,
+      ...portExit,
+    };
   }
   const top = y - 0.5;
   if (Number.isInteger(top)) {
@@ -106,9 +112,8 @@ function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branc
   };
 }
 
-function ascend(branch: Branch): boolean {
+function ascend(branch: Branch, parent = branch.region.parent!, sameRow = false): boolean {
   const { region, points } = branch;
-  const parent = region.parent!;
   branch.region = parent;
   if (region.u === parent.u && region.v === parent.v) {
     return true;
@@ -116,7 +121,11 @@ function ascend(branch: Branch): boolean {
   if (branch.onBoundary) {
     // All coincident wrappers are crossed at the named container port.
     branch.onBoundary = false;
-    return !branch.destination;
+    return (
+      !branch.neighbor &&
+      (branch.turn === undefined ||
+        leaveFreeSide(region, branch.side, branch.turn, sameRow, points))
+    );
   }
   if (region.contacts) {
     const { top } = region.contacts;
@@ -223,13 +232,18 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   while (a.region !== b.region) {
     // Test the pair before taking either exit to the parent. A port on a
     // free side still uses its own outward lane, even for adjacent regions.
-    const equal = a.region.depth === b.region.depth;
-    const face = equal && a.region.contacts?.neighbors.get(b.region);
-    if (face && ((!a.onBoundary && !b.onBoundary) || a.destination || b.destination)) {
+    if (a.region.depth !== b.region.depth) {
+      if (!ascend(a.region.depth > b.region.depth ? a : b)) {
+        return;
+      }
+      continue;
+    }
+    const face = a.region.contacts?.neighbors.get(b.region);
+    if (face && ((!a.onBoundary && !b.onBoundary) || a.neighbor || b.neighbor)) {
       if (
         (a.onBoundary && b.onBoundary) ||
-        (a.onBoundary && a.destination !== b.region) ||
-        (b.onBoundary && b.destination !== a.region)
+        (a.onBoundary && a.neighbor !== b.region) ||
+        (b.onBoundary && b.neighbor !== a.region)
       ) {
         return;
       }
@@ -251,7 +265,10 @@ function join(a: Branch, b: Branch): Point[] | undefined {
         ? points
         : undefined;
     }
-    if (!ascend(a.region.depth >= b.region.depth ? a : b)) {
+    const parentA = a.region.parent!;
+    const parentB = b.region.parent!;
+    const sameRow = parentA === parentB && a.region.v === b.region.v;
+    if (!ascend(a, parentA, sameRow) || !ascend(b, parentB, sameRow)) {
       return;
     }
   }
@@ -262,7 +279,16 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   const from = a.points[a.points.length - 1]!.v;
   const to = b.points[b.points.length - 1]!.v;
   if (from !== to) {
-    const u = grid ? Math.min(a.left, b.left) - 0.5 : a.region.u + 0.5;
+    // At a bottom-left corner the next row can start on the port's
+    // normal. Joining on the left would retrace it through the port.
+    const right =
+      (a.side === 'uMin' && a.points[0]!.v === to) ||
+      (b.side === 'uMin' && b.points[0]!.v === from);
+    const u = grid
+      ? Math.min(a.left, b.left) - 0.5
+      : right
+        ? a.region.u + a.region.box.spanU - 0.5
+        : a.region.u + 0.5;
     if (Number.isInteger(u)) {
       return;
     }

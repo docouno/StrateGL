@@ -147,6 +147,106 @@ it('blocks two container exits at the same exposed corner', () => {
   );
 });
 
+it.each(['continuous', 'docked'] as const)(
+  'keeps the normal of an exposed upper corner on either end of a %s row',
+  (mode) => {
+    const graph = verticalWall();
+    const paths = checkPaths(
+      {
+        ...graph,
+        containers: [
+          root,
+          { id: 'wrapper', parentId: 'r' },
+          { id: 'a', parentId: 'wrapper', ports: [{ id: 'out', side: 'uMin', u: 0, v: 0, z: 0 }] },
+          { id: 'b', parentId: 'r', ports: [{ id: 'out', side: 'uMax', u: 3, v: 0, z: 0 }] },
+        ],
+        edges: [
+          edge('left', 'a', 'two', 'out'),
+          edge('right', 'b', 'one', 'out'),
+          { ...edge('both', 'a', 'b', 'out'), target: { entityId: 'b', portId: 'out' } },
+        ],
+      },
+      mode,
+      [],
+    );
+    expect(paths.get('left')!.slice(0, 2)).toEqual([
+      { u: 2, v: 2 },
+      { u: 1.5, v: 2 },
+    ]);
+    expect(paths.get('right')!.slice(0, 2)).toEqual([
+      { u: 8, v: 2 },
+      { u: 8.5, v: 2 },
+    ]);
+    // Neither addressed container can be used as a shortcut.
+    for (const [id, points] of paths) {
+      if (id !== 'right') {
+        expectClear(points, 2, 2, 7);
+      }
+      if (id !== 'left') {
+        expectClear(points, 5, 2, 7);
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'keeps a bottom corner exit when its strip coincides with the left inset in %s',
+  (mode) => {
+    const paths = checkPaths(
+      {
+        containers: [
+          root,
+          {
+            id: 'a',
+            parentId: 'r',
+            ports: [
+              { id: 'out', side: 'uMin', u: 0, v: 3, z: 0 },
+              { id: 'top', side: 'uMin', u: 0, v: 0, z: 0 },
+            ],
+          },
+          { id: 'b', parentId: 'r' },
+        ],
+        nodes: [{ id: 'n', containerId: 'b' }],
+        landmarks: [],
+        edges: [edge('next', 'a', 'n', 'out'), edge('direct', 'a', 'n', 'top')],
+      },
+      mode,
+      [],
+      { padding: 1 },
+    );
+    const path = paths.get('next')!;
+    expect(path.slice(0, 2)).toEqual([
+      { u: 1, v: 4 },
+      { u: 0.5, v: 4 },
+    ]);
+    expect(path.slice(-2)).toEqual([
+      { u: 2.5, v: 4 },
+      { u: 2.5, v: 5 },
+    ]);
+    expectClear(path, 1, 1, 4);
+    expect(paths.get('direct')).toEqual([
+      { u: 1, v: 1 },
+      { u: 0.5, v: 1 },
+      { u: 0.5, v: 4 },
+      { u: 2.5, v: 4 },
+      { u: 2.5, v: 5 },
+    ]);
+  },
+);
+
+function expectClear(points: readonly Point[], left: number, top: number, bottom: number) {
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    expect(
+      Math.max(a.u, b.u) <= left ||
+        Math.min(a.u, b.u) >= left + 3 ||
+        Math.max(a.v, b.v) <= top ||
+        Math.min(a.v, b.v) >= bottom,
+    ).toBe(true);
+  }
+}
+
 it('keeps a fractional normal near an open corner and blocks the same port on a wall', () => {
   const graph = verticalWall();
   const open = checkPaths(graph, 'continuous', ['corner']);

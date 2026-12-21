@@ -84,7 +84,8 @@ function indexPort(region: Region, sides: Sides, port: Port | undefined): void {
     return;
   }
   const start = lo ? faces[lo - 1]!.end : 0;
-  const turn = horizontal && at === start ? (face?.start ?? region.box.spanU) : start;
+  const length = horizontal ? region.box.spanU : region.box.spanV;
+  const turn = at === start ? (face?.start ?? length) : start;
   ports.set(port, { turn });
 }
 
@@ -128,7 +129,13 @@ export function prepareRouteContacts(
 
 /** A free half-unit strip reaches the end of the opening. From there the
  * exact edges of the rectangle are safe tangents all the way to the row top. */
-export function leaveFreeSide(region: Region, side: Side, turn: number, points: Point[]): boolean {
+export function leaveFreeSide(
+  region: Region,
+  side: Side,
+  turn: number,
+  sameRow: boolean,
+  points: Point[],
+): boolean {
   const { u, v } = points[0]!;
   if (side === 'vMin' || side === 'vMax') {
     const outside = side === 'vMin' ? v - 0.5 : v + 0.5;
@@ -146,10 +153,20 @@ export function leaveFreeSide(region: Region, side: Side, turn: number, points: 
     if (Number.isInteger(outside)) {
       return false;
     }
+    if (side === 'uMin' && v === region.v && !sameRow) {
+      // The parent inset continues this normal. A trip around the
+      // rectangle would return through the source corner.
+      points.push({ u: outside, v });
+      return true;
+    }
     const lane = region.v + turn;
     points.push({ u: outside, v }, { u: outside, v: lane });
     if (turn > 0) {
-      points.push({ u, v: lane }, { u, v: region.v });
+      // A free upper corner faces out of the entire row. Follow the
+      // bottom and opposite edge to avoid reversing through the port.
+      const opposite = side === 'uMin' ? region.u + region.box.spanU : region.u;
+      const edge = turn === region.box.spanV ? opposite : u;
+      points.push({ u: edge, v: lane }, { u: edge, v: region.v });
     }
   }
   return true;
