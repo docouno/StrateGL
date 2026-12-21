@@ -326,7 +326,7 @@ function sameStyle(
   style: ReturnType<typeof readSceneOptions>,
 ): boolean {
   if (
-    style.enabled !== !!scene.routing ||
+    style.enabled !== scene.routingEnabled ||
     style.budget !== scene.lod?.budget ||
     style.accents.size !== scene.accents.size
   ) {
@@ -2843,7 +2843,10 @@ export function installEngine(
       }
       let next: RequestedEdge | undefined;
       if (edgeId !== null) {
-        check(scene?.kind === 'explicit' && !!scene.routing, 'Scene has no routing layout');
+        check(
+          scene?.kind === 'explicit' && scene.routingEnabled && !!scene.routing,
+          'Scene has no routing layout',
+        );
         next = prepareHighlight(
           scene.routing,
           scene.targets,

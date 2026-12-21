@@ -239,6 +239,11 @@ test('clears routing across progressive installation and restores it only on opt
     const cleared = sample().edgeHighlight;
     engine.setScene(scene, { ...options, routing: true });
     engine.setEdgeHighlight('objects');
+    engine.setScene(scene, options);
+    const disabledAgain =
+      engine.highlightedEdgeId === null && rejects(() => engine.setEdgeHighlight('objects'));
+    engine.setScene(scene, { ...options, routing: true });
+    engine.setEdgeHighlight('objects');
     pose(4);
     return {
       shown,
@@ -249,6 +254,7 @@ test('clears routing across progressive installation and restores it only on opt
       during,
       unavailable,
       disabled,
+      disabledAgain,
       cleared,
       restored: sample().edgeHighlight,
     };
@@ -263,6 +269,7 @@ test('clears routing across progressive installation and restores it only on opt
     during: null,
     unavailable: true,
     disabled: true,
+    disabledAgain: true,
     cleared: null,
     restored: shown,
   });

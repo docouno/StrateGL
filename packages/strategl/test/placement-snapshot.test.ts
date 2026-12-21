@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest';
-import { compileWorldPack, createInteractionController, Prisms } from '../src/index.js';
+import {
+  compileWorldPack,
+  createInteractionController,
+  createViewportCamera,
+  pick,
+  Prisms,
+} from '../src/index.js';
 import {
   buildSpatialIndex,
   createEdgeRouter,
@@ -158,10 +164,22 @@ it('requires the complete snapshot schema even for an empty tree', () => {
   const snapshot = packScene(layout);
   expect(snapshot.branches).toEqual([]);
   expect(prepareScene(snapshot, world, 'leaf', { routing: true }).routing).toBeDefined();
-  for (const patch of [{ branches: undefined }, { schemaVersion: 4 }]) {
+  const index = buildSpatialIndex(snapshot);
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 1,
+    centerV: 1,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  for (const patch of [{ branches: undefined }, { leaves: undefined }, { schemaVersion: 4 }]) {
     const invalid = { ...snapshot, ...patch } as unknown as SceneSnapshot;
     rejectSnapshot(invalid);
     expect(() => getTransferList(invalid)).toThrow(RangeError);
+    expect(() => pick({ snapshot: invalid, index, world, camera, xCss: 50, yCss: 50 })).toThrow(
+      RangeError,
+    );
   }
   const missing = { ...layout, branches: undefined } as unknown as typeof layout;
   expect(() => packScene(missing)).toThrow(RangeError);
@@ -181,6 +199,47 @@ function readOnce<T extends object>(row: T, key: keyof T) {
     },
   });
 }
+
+it('captures a single value for each object ID during packing', () => {
+  const layout = junction();
+  readOnce(layout.scene.nodes[0]!, 'id');
+  readOnce(layout.scene.landmarks[0]!, 'id');
+  const snapshot = packScene(layout);
+  expect(snapshot.nodes[0]!.id).toBe('left');
+  expect(snapshot.landmarks[0]!.id).toBe('wide');
+});
+
+it('rejects a primary bound that would fail on a later switch to adaptive detail', () => {
+  for (const change of [{ maxU: 2 }, { minZ: 1 }, { maxHeightZ: 0 }]) {
+    const snapshot = packScene(junction());
+    const wrapper = snapshot.fragments.find((f) => f.logicalContainerId === 'wrapper')!;
+    Object.assign(wrapper.bounds, change);
+    rejectSnapshot(snapshot);
+  }
+  const leaf = packScene(junction());
+  Object.assign(leaf.fragments.find((f) => f.logicalContainerId === 'b')!.bounds, {
+    maxHeightZ: 0,
+  });
+  rejectSnapshot(leaf);
+});
+
+it('reuses the checked endpoints when routing is disabled and re-enabled', () => {
+  const snapshot = packScene(junction());
+  const e = snapshot.edges[0]!;
+  for (const key of ['id', 'source', 'target', 'directed'] as const) {
+    readOnce(e, key);
+  }
+  const enabled = readSceneOptions({ routing: true });
+  const first = prepareScene(snapshot, world, 'off');
+  const second = prepareExplicit(snapshot, world, 'on', enabled, first);
+  const third = prepareExplicit(snapshot, world, 'off-again', readSceneOptions(), second);
+  const last = prepareExplicit(snapshot, world, 'on-again', enabled, third);
+  expect(first.routing).toBeUndefined();
+  expect(second.routing?.edges.has('across')).toBe(true);
+  expect(third.routingEnabled).toBe(false);
+  expect(last.routingEnabled).toBe(true);
+  expect(last.routing).toBe(second.routing);
+});
 
 it('captures physical topology before building pages and reuses it when routing is enabled', () => {
   const expected = junction();

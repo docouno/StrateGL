@@ -499,7 +499,10 @@ export function packScene(
       heightEnvelope: height,
     } = index.placements.get(id)!;
     const source = index.sources[row]!;
-    if (source.id !== id) {
+    // A table may recycle a mutable row between slots. Check a stored
+    // identity without evaluating the original ID getter a second time.
+    const identity = Object.getOwnPropertyDescriptor(source, 'id');
+    if (identity && Object.hasOwn(identity, 'value') && identity.value !== id) {
       throw new RangeError(`Changed source identity for ${id}`);
     }
     readFootprint(source.footprint, id, size);

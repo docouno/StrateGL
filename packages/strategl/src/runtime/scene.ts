@@ -185,7 +185,9 @@ interface ExplicitGeometry {
   readonly sourceChunks: readonly Chunk[];
   readonly sourceTables: SourceTables;
   readonly targets: ValidatedTargetData;
+  /** Prepared on first enable and owned by this geometry until replacement. */
   readonly routing: RouteIndex | undefined;
+  readonly routingEnabled: boolean;
   readonly index: SpatialIndex;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
@@ -735,10 +737,17 @@ export function prepareExplicit(
   // Options on a borrowed snapshot change the presentation, not its target identity.
   if (current?.source === source) {
     validateContainerAccents(accents, current.snapshot.containers, current.targets);
-    const routing = enabled
-      ? (current.routing ?? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing)
-      : undefined;
-    return preparePages({ ...current, accents, routing }, world, namespace, budget);
+    const routing =
+      current.routing ??
+      (enabled
+        ? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing
+        : undefined);
+    return preparePages(
+      { ...current, accents, routing, routingEnabled: enabled },
+      world,
+      namespace,
+      budget,
+    );
   }
   const validated = validateSceneSnapshot(source, { collectTargets: true, buildRouting: enabled });
   const targets = validated.targets!;
@@ -751,6 +760,7 @@ export function prepareExplicit(
       snapshot,
       targets,
       routing: validated.routing,
+      routingEnabled: enabled,
       bounds,
       accents,
       index: drain(buildSpatialIndexFromStructure(validated)),
@@ -770,6 +780,7 @@ export function preparePages(
     snapshot,
     targets,
     routing,
+    routingEnabled,
     bounds,
     accents,
     index,
@@ -932,6 +943,7 @@ export function preparePages(
     labels: undefined,
     targets,
     routing,
+    routingEnabled,
     world,
     index,
     lod: summary && lodPages!.finish(summary),

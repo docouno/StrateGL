@@ -25,6 +25,7 @@ import {
   type SummaryShape,
 } from '../layout/summary.js';
 import {
+  hasLayoutTables,
   SNAPSHOT_VERSION,
   type Chunk,
   type PackedLandmark,
@@ -1355,6 +1356,7 @@ function pickSnapshot(
     const { schemaVersion, geometryRevision } = snapshot!;
     check(
       schemaVersion === SNAPSHOT_VERSION &&
+        hasLayoutTables(snapshot!) &&
         geometryRevision === tree.geometryRevision &&
         Array.isArray(chunks) &&
         chunks.length === tree.chunkCount &&

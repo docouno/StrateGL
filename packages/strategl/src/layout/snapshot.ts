@@ -58,6 +58,13 @@ export interface PackedFragment extends SpatialFragment {
 
 export const SNAPSHOT_VERSION = 5;
 
+/** Constant-time shape check for readers that already have a geometry index. */
+export function hasLayoutTables({ leaves, branches }: SceneSnapshot): boolean {
+  return (
+    Array.isArray(leaves) && Array.isArray(branches) && (leaves.length > 0 || branches.length === 0)
+  );
+}
+
 export interface SceneSnapshot {
   readonly schemaVersion: typeof SNAPSHOT_VERSION;
   readonly origin: Point;

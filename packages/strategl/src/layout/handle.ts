@@ -13,7 +13,13 @@ import {
 import { checkAttribute, readAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import { SNAPSHOT_VERSION, type Chunk, type PackedNode, type SceneSnapshot } from './snapshot.js';
+import {
+  hasLayoutTables,
+  SNAPSHOT_VERSION,
+  type Chunk,
+  type PackedNode,
+  type SceneSnapshot,
+} from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
 import {
   hasValidOrigin,
@@ -29,13 +35,9 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
     const tree = decodeSpatialIndex(value as unknown as SpatialIndex);
     return [tree.chunkTreeBoxes.buffer as ArrayBuffer];
   }
-  const { chunks, leaves, branches } = value;
+  const { chunks } = value;
   check(
-    value.schemaVersion === SNAPSHOT_VERSION &&
-      Array.isArray(chunks) &&
-      Array.isArray(leaves) &&
-      Array.isArray(branches) &&
-      (leaves.length > 0 || branches.length === 0),
+    value.schemaVersion === SNAPSHOT_VERSION && Array.isArray(chunks) && hasLayoutTables(value),
     'Expected a SceneSnapshot or SpatialIndex',
   );
   const buffers = new Set<ArrayBuffer>();

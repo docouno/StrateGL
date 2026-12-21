@@ -21,6 +21,7 @@ import {
   type SectionColumns,
 } from './columns.js';
 import { captureBranches } from './contacts.js';
+import type { Box } from './graph.js';
 import {
   axisRange,
   boundary,
@@ -165,6 +166,17 @@ export function readValidBounds(bounds: unknown, out: MutableBounds, message: st
   out.maxHeightZ = maxHeightZ;
 }
 
+export function checkPrimaryBounds(bounds: Bounds, { u, v, spanU, spanV }: Box): void {
+  check(
+    bounds.minU <= u &&
+      bounds.minV <= v &&
+      bounds.minZ === 0 &&
+      bounds.maxU >= u + spanU &&
+      bounds.maxV >= v + spanV,
+    'Summary bounds exclude the primary fragment',
+  );
+}
+
 function readId(value: unknown): string {
   check(typeof value === 'string' && value.length > 0, 'Expected a nonempty snapshot ID');
   return value;
@@ -242,6 +254,7 @@ function validateColumnRows(
   entityContainerSlots: readonly number[],
   entityPorts: ReadonlyMap<number, SnapshotPorts>,
   fragmentLogicalSlots: Int32Array,
+  ground: readonly GroundCoverage[],
   marked: Uint8Array,
   ou: number,
   ov: number,
@@ -291,6 +304,7 @@ function validateColumnRows(
     const maxU = minU + spanU;
     const maxV = minV + spanV;
     const maxZ = z + height;
+    const ceiling = Math.min(boundMaxZ, ground[fragIndex]!.ceiling);
     check(
       Number.isFinite(maxZ) &&
         isDistinctSpan(ou, u, spanU) &&
@@ -312,7 +326,7 @@ function validateColumnRows(
       for (let p = 0; p < authored.ports.length; p++) {
         const port = authored.ports[p]!;
         check(
-          Math.fround(port.z) <= height && z + port.z <= boundMaxZ,
+          Math.fround(port.z) <= height && z + port.z <= ceiling,
           'Invalid snapshot port height',
         );
       }
@@ -329,7 +343,7 @@ function validateColumnRows(
         maxV <= boundMaxV &&
         groupedMaxV <= boundMaxV &&
         boundMinZ <= z &&
-        localMaxZ <= boundMaxZ,
+        localMaxZ <= ceiling,
       'Invalid snapshot object bounds',
     );
     marked[entityIndex] = 1;
@@ -359,6 +373,7 @@ interface GroundCoverage {
   readonly maxPortU: number;
   readonly maxPortV: number;
   readonly maxPortZ: number;
+  readonly ceiling: number;
   nextU: number;
   nextV: number;
 }
@@ -677,8 +692,6 @@ export function validateSceneSnapshot(
       routeOwners = new Map<string, ReadonlyMap<string, Port>>();
     }
   }
-  parentIds.length = 0;
-
   const fragmentIds = new Set<string>();
   const primaryFragments = new Uint32Array(containerCount);
   primaryFragments.fill(UNSET);
@@ -752,21 +765,28 @@ export function validateSceneSnapshot(
         portMap,
       });
     }
-    if (collectTargets) {
+    let ceiling = Infinity;
+    if (collectTargets || hasLayout) {
       const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
       readValidBounds(raw.bounds, bounds, 'Invalid snapshot fragment bounds');
-      fragments.push({
-        fragmentId: id,
-        logicalContainerId,
-        spatialHostId,
-        role,
-        u,
-        v,
-        spanU,
-        spanV,
-        bounds,
-        ...(rawPorts !== undefined && { ports: portMap ? [...portMap.values()] : [] }),
-      });
+      if (hasLayout) {
+        checkPrimaryBounds(bounds, { u, v, spanU, spanV });
+        ceiling = bounds.maxHeightZ;
+      }
+      if (collectTargets) {
+        fragments.push({
+          fragmentId: id,
+          logicalContainerId,
+          spatialHostId,
+          role,
+          u,
+          v,
+          spanU,
+          spanV,
+          bounds,
+          ...(rawPorts !== undefined && { ports: portMap ? [...portMap.values()] : [] }),
+        });
+      }
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
@@ -780,12 +800,14 @@ export function validateSceneSnapshot(
         maxPortZ = Math.max(maxPortZ, port.z);
       }
     }
+    check(maxPortZ <= ceiling, 'Summary bounds exclude a port');
     groundCoverage.push({
       u: rangeU,
       v: rangeV,
       maxPortU,
       maxPortV,
       maxPortZ,
+      ceiling,
       nextU: rangeU.first,
       nextV: rangeV.first,
     });
@@ -805,6 +827,23 @@ export function validateSceneSnapshot(
   });
   check(containerCount === matchedPrimary, 'Missing primary fragment');
   fragmentIds.clear();
+
+  // A later detail change reuses this geometry. Verify direct child
+  // coverage now, even when the first presentation has no summaries.
+  if (hasLayout) {
+    for (let slot = 0; slot < containerCount; slot++) {
+      const parent = parentIds[slot]!;
+      if (parent !== null) {
+        const child = primaryFragments[slot]!;
+        const owner = primaryFragments[containerSlots.get(parent)!]!;
+        check(
+          groundCoverage[child]!.ceiling <= groundCoverage[owner]!.ceiling,
+          'Summary bounds exclude a descendant',
+        );
+      }
+    }
+  }
+  parentIds.length = 0;
 
   if (hostSlotsByContainer) {
     validateDepths(
@@ -1157,6 +1196,7 @@ export function validateSceneSnapshot(
         nodeContainerSlots,
         nodePorts,
         fragmentLogicalSlots,
+        groundCoverage,
         seenNodes,
         ou,
         ov,
@@ -1176,6 +1216,7 @@ export function validateSceneSnapshot(
         landmarkContainerSlots,
         landmarkPorts,
         fragmentLogicalSlots,
+        groundCoverage,
         seenLandmarks,
         ou,
         ov,
