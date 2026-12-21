@@ -184,7 +184,7 @@ function routePages(
 export function createRouteOverlay(): {
   readonly pages: readonly string[];
   add(backend: RouteBackend, isCurrent: () => boolean, key: string, cell: RouteCell): string;
-  release(backend: RouteBackend): void;
+  release(this: void, backend: RouteBackend): void;
 } {
   const pages: string[] = [];
   return {
