@@ -5,8 +5,11 @@ import { COARSE, SUMMARY } from '../layout/detail.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { SummaryCell, SummaryRegion } from '../layout/summary.js';
 import { RUN_STRIDE } from '../layout/summary-grid.js';
+import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
+import type { AssemblyDetail } from '../world/types.js';
+import type { ObjectEntry } from './instances.js';
 import type { PyramidView } from './pyramid-view.js';
 import type { Selection } from './selector.js';
 
@@ -99,11 +102,11 @@ function visiblePyramidObject(
         intersectsLocal(
           camera,
           margin,
-          portDelta(row.u, min[0], centerU),
-          portDelta(row.v, min[1], centerV),
+          localDelta(row.u, min[0], centerU),
+          localDelta(row.v, min[1], centerV),
           min[2],
-          portDelta(row.u, max[0], centerU),
-          portDelta(row.v, max[1], centerV),
+          localDelta(row.u, max[0], centerU),
+          localDelta(row.v, max[1], centerV),
           max[2],
         )
       ) {
@@ -299,12 +302,68 @@ export function rowVisible(
   );
 }
 
-// Preserve the low bits of a fractional port at a large grid origin.
-function portDelta(base: number, offset: number, center: number): number {
+// Preserve the low bits of fractional offsets at a large grid origin.
+function localDelta(base: number, offset: number, center: number): number {
   const end = base + offset;
   const added = end - base;
   const error = base - (end - added) + (offset - added);
   return end - center + error;
+}
+
+/** A placement source must enter the viewport. An envelope can extend
+ * above the current stage or include empty space between its parts. */
+export function visibleNode(
+  camera: CameraView,
+  chunk: Chunk,
+  row: number,
+  entry: ObjectEntry,
+  detail: AssemblyDetail,
+): boolean {
+  const originU = chunk.origin[0]!;
+  const originV = chunk.origin[1]!;
+  // Exclude edge-only contacts despite the frustum's conservative widening.
+  // When a tall roof touches the viewport, the local camera deltas involved
+  // in the projection can be much larger than the viewport itself.
+  const extent = Math.max(
+    1,
+    Math.abs(originU + entry.u - camera.centerU),
+    Math.abs(originV + entry.v - camera.centerV),
+  );
+  const margin =
+    -32 * Number.EPSILON * Math.max(camera.widthCss, camera.heightCss, camera.zoom * extent);
+  if (!rowVisible(camera, chunk, chunk.nodes, row, margin)) {
+    return false;
+  }
+  if (camera.mode === 'plan') {
+    return true;
+  }
+  const { page, offset, capacity } = entry.addresses[detail === 'full' ? 0 : 1];
+  const { geometry } = page;
+  const end = (offset + capacity) * INSTANCE_STRIDE;
+  for (let i = offset * INSTANCE_STRIDE; i < end; i += INSTANCE_STRIDE) {
+    const spanU = geometry[i + 3]!;
+    if (spanU === 0) {
+      break; // The remaining slots are reserved for larger stages.
+    }
+    const u = geometry[i]!;
+    const v = geometry[i + 1]!;
+    const z = geometry[i + 2]!;
+    if (
+      intersectsLocal(
+        camera,
+        margin,
+        localDelta(originU, u, camera.centerU),
+        localDelta(originV, v, camera.centerV),
+        z,
+        localDelta(originU, u + spanU, camera.centerU),
+        localDelta(originV, v + geometry[i + 4]!, camera.centerV),
+        z + geometry[i + 5]!,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function visibleRank(
@@ -375,8 +434,8 @@ export function visibleContent(
           baseZ !== undefined,
         'Invalid or detached snapshot chunk',
       );
-      const u = portDelta(originU + localU, portU, camera.centerU);
-      const v = portDelta(originV + localV, portV, camera.centerV);
+      const u = localDelta(originU + localU, portU, camera.centerU);
+      const v = localDelta(originV + localV, portV, camera.centerV);
       const z = baseZ + portZ;
       if (intersectsLocal(camera, margin, u, v, z, u, v, z)) {
         return true;

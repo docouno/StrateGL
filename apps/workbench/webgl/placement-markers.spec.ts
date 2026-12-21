@@ -1,0 +1,121 @@
+import { expect, test } from '@playwright/test';
+import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
+
+test.afterEach(checkErrors);
+
+test('retires both markers when replacing a scene during the first upload', async ({ page }) => {
+  await placementPage(page);
+  const start = await point(page, 1.5, 1.5);
+  const prior = await point(page, 1.5, 19.5);
+  const next = await point(page, 9.5, 19.5);
+  await drag(page, start, prior);
+  const replaced = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let called = false;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      called = true;
+      lab.engine.setScene(scene, { placement: options });
+    };
+    lab.step();
+    return called;
+  });
+  expect(replaced).toBe(true);
+  await page.mouse.up();
+  const pixels = () =>
+    page.evaluate(() => {
+      const { engine, area, step } = window.runtimeLab;
+      step();
+      return [1.5, 9.5].map((u) => {
+        const { x, y } = engine.project(u, 19.5, 0, { x: 0, y: 0 });
+        return area(x - 16, y - 16, 32, 32);
+      });
+    });
+  const base = await pixels();
+  await drag(page, start, next);
+  const shown = await pixels();
+  expect(shown[0]).toEqual(base[0]);
+  expect(shown[1]).not.toEqual(base[1]);
+  await page.mouse.up();
+  await step(page);
+  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.get('n0'))).toEqual({
+    slot: slot(9, 19),
+    pinned: true,
+  });
+});
+
+for (const adaptive of [false, true]) {
+  test(`keeps screen labels away from a clickable marker, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4 });
+    await page.evaluate((adaptive) => {
+      const { engine, layout, step } = window.runtimeLab;
+      const graph = layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ['a', 'b'].map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { reserveRatio: 0, minFreeSlots: 98 },
+      );
+      const placements = graph.scene.placements.map((row) =>
+        row.entityId === 'b' ? { ...row, u: 9, v: 11 } : row,
+      );
+      const scene = layout.packScene({ ...graph, scene: { ...graph.scene, placements } });
+      engine.setScene(scene, {
+        placement: window.placementLab.options,
+        ...(adaptive && { lod: { maxInstances: 18_000 } }),
+        labels: [{ kind: 'node', id: 'b', text: 'Pier', priority: 1 }],
+      });
+      engine.setTheme('light');
+      engine.flyTo({ centerU: 9.5, centerV: 9.5, zoom: 10 }, 0);
+      step();
+    }, adaptive);
+    const target = await point(page, 9.5, 9.5);
+    await page.mouse.move(target.x, target.y);
+    const before = await page.evaluate(() => {
+      const { engine, area, step, trace } = window.runtimeLab;
+      step();
+      const labels = trace.labelDraws.length;
+      const pixels = area(311, 201, 18, 18);
+      const begin = engine.placement!.begin('a');
+      step();
+      return { begin, labels, pixels };
+    });
+    expect(before.begin).toBeNull();
+    expect(before.labels).toBeGreaterThan(0);
+    await page.mouse.move(target.x + 1, target.y);
+    const proof = await page.evaluate((prior) => {
+      const { engine, area, step } = window.runtimeLab;
+      step();
+      const drawn = area(311, 201, 18, 18);
+      engine.setLabelsVisible(false);
+      step();
+      const reference = area(311, 201, 18, 18);
+      engine.setLabelsVisible(true);
+      step();
+      return {
+        covered: drawn.some((value, i) => value !== reference[i]),
+        visible: drawn.some((value, i) => Math.abs(value - prior[i]!) > 20),
+        preview: window.placementLab.previews.at(-1),
+      };
+    }, before.pixels);
+    expect(proof).toMatchObject({
+      covered: false,
+      visible: true,
+      preview: { reason: null, target: slot(9, 9) },
+    });
+    await page.mouse.click(target.x, target.y);
+    const result = await page.evaluate(() => {
+      const { engine, resetTrace, step, trace } = window.runtimeLab;
+      resetTrace();
+      step();
+      return { place: engine.placement!.get('a'), labels: trace.labelDraws.length };
+    });
+    expect(result.place).toEqual({ slot: slot(9, 9), pinned: true });
+    expect(result.labels).toBeGreaterThan(0);
+  });
+}

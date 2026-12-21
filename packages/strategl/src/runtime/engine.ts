@@ -1546,17 +1546,19 @@ export function installEngine(
       }
       let hint: PlacementOverlay | undefined;
       if (binding.kind === 'explicit' && binding.placement) {
-        batchHighlights(() => {
+        // A scene replacement during upload must retire both markers together.
+        renderer.commitSceneChunks(() => {
           hint = input!.placement.prepare(
             renderer,
             camera,
             candidate,
             preparedLod?.mandatoryRemaining ?? Infinity,
+            detail,
           );
           if (!candidate && canSubmit()) {
             overlay!.prepareDirect(chunks, camera, frustum.marginCss);
           }
-        });
+        }, true);
         if (!canSubmit()) {
           continuous = false;
           if (frameReady()) {
@@ -1620,6 +1622,7 @@ export function installEngine(
             preparedLod?.remaining ?? Infinity,
             dynamic,
             canSubmit,
+            hint,
           )
         : undefined;
       // Font and canvas callbacks can invalidate this attempt, even if a
@@ -2713,6 +2716,7 @@ export function installEngine(
           placement: {
             scene: explicitScene,
             regions: () => regions,
+            directDetail: () => directDetail,
             allow: placement.allow,
             move: placement.move,
             invalidate,

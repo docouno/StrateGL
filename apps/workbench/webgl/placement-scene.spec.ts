@@ -92,6 +92,165 @@ for (const mode of ['plan', 'isometric'] as const) {
 }
 
 for (const adaptive of [false, true]) {
+  test(`requires a visible source for pointing but allows offscreen commands, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { mode: 'isometric', adaptive });
+    const begin = await page.evaluate(
+      (target) => {
+        const { engine, step } = window.runtimeLab;
+        const editor = engine.placement!;
+        editor.move('n0', target);
+        step();
+        // The top of n3's envelope projects to y=397. Its entire stage is below y=434.
+        engine.flyTo({ centerU: 0.375, centerV: -2.625, zoom: 96 }, 0);
+        step();
+        return editor.begin('n3');
+      },
+      slot(1, 19),
+    );
+    const hole = await point(page, 1.5, 1.5);
+    await page.mouse.click(hole.x, hole.y);
+    await step(page);
+    expect(begin).toBe('unavailable');
+    const result = await page.evaluate(
+      (target) => {
+        const { engine, step } = window.runtimeLab;
+        const editor = engine.placement!;
+        const before = editor.revision;
+        const move = editor.move('n3', target);
+        if (!move.ok) {
+          throw new Error(move.reason);
+        }
+        step();
+        const visible = editor.begin('n3');
+        editor.cancel();
+        const undo = editor.undo(move.transaction);
+        step();
+        return { before, visible, undone: undo.ok, hidden: editor.begin('n3') };
+      },
+      slot(1, 1),
+    );
+    expect(result).toEqual({ before: 1, visible: null, undone: true, hidden: 'unavailable' });
+  });
+
+  test(`clips the actual stage and detail at the viewport edge, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { mode: 'isometric', adaptive, count: 4 });
+    await page.evaluate((adaptive) => {
+      const { engine, layout, step } = window.runtimeLab;
+      const graph = layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n0', containerId: 'root', heightEnvelope: 8, attributes: { metric: 0 } }],
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 63, reserveRatio: 0 },
+      );
+      const scene = layout.packScene({
+        ...graph,
+        scene: {
+          ...graph.scene,
+          placements: graph.scene.placements.map((row) => ({ ...row, u: 11, v: 11 })),
+        },
+      });
+      engine.setScene(scene, {
+        placement: window.placementLab.options,
+        ...(adaptive && { lod: { maxInstances: 18_000 } }),
+      });
+      engine.flyTo({ centerU: 3.5, centerV: 3.5, zoom: 256 }, 0);
+      step();
+    }, adaptive);
+    await page.mouse.move(320, 210);
+    const result = await page.evaluate((adaptive) => {
+      const { engine, step } = window.runtimeLab;
+      const editor = engine.placement!;
+      function probe() {
+        const detail = step().detail;
+        const hit = engine.interaction.hoveredId;
+        const begin = editor.begin('n0');
+        editor.cancel();
+        return { detail, hit, begin };
+      }
+      const low = probe();
+      engine.patchAttribute('n0', 'metric', 1);
+      const high = probe();
+      // Assembly coordinates are quantized before placement.
+      const roofU = 11 + Math.fround(0.27);
+      const roofV = 11 + Math.fround(0.24);
+      const top = 8 * Math.fround(0.995);
+      function align(zoom: number, u: number, v: number, x: number, y: number) {
+        engine.flyTo({ centerU: 11.5, centerV: 11.5, zoom }, 0);
+        const p = engine.project(u, v, top, { x: 0, y: 0 });
+        engine.panBy(x - p.x, y - p.y);
+      }
+      align(256, roofU, roofV, 320, 420);
+      const roofTangent = probe();
+      const edges = [6, 48].map((scale) => {
+        engine.setViewMode('plan');
+        align(scale, 11, 11, 640, 210);
+        const tangent = probe();
+        align(scale, 11, 11, 639, 210);
+        const plan = probe();
+        engine.setViewMode('isometric');
+        // The coarse shell reaches the cell corner. The full roof is inset.
+        align(2 * scale, 11, 11, 320, 419);
+        const shell = probe();
+        align(2 * scale, roofU, roofV, 320, 419);
+        const roof = probe();
+        // The projected bounding rectangle enters at bottom left, the box does not.
+        const full = scale === 48;
+        align(2 * scale, full ? roofU : 11, full ? roofV : 11, -scale / 4, 420 - scale / 20);
+        return { tangent, plan, shell, roof, corner: probe() };
+      });
+      if (!adaptive) {
+        return { low, high, roofTangent, edges };
+      }
+      // Hold the gesture while the active cut switches under a stationary camera.
+      align(24, 11, 11, 320, 419);
+      engine.zoomAt(320, 210, 0.5);
+      step();
+      engine.setReducedMotion(false);
+      engine.zoomAt(320, 210, 2);
+      step();
+      const begin = editor.begin('n0');
+      const before = step(90).detail;
+      const after = step(1).detail;
+      const tail = window.placementLab.previews.slice(-2);
+      return {
+        low,
+        high,
+        roofTangent,
+        edges,
+        cut: { begin, before, after, tail, active: editor.cancel() },
+      };
+    }, adaptive);
+    expect(result.low).toMatchObject({ hit: 'root', begin: 'unavailable' });
+    expect(result.high).toMatchObject({ hit: 'n0', begin: null });
+    expect(result.roofTangent).toMatchObject({ detail: 'full', begin: 'unavailable' });
+    for (const [i, edge] of result.edges.entries()) {
+      const detail = i === 0 ? 'coarse' : 'full';
+      expect(edge).toMatchObject({
+        tangent: { begin: 'unavailable' },
+        plan: { detail, begin: null },
+        shell: { detail, begin: i === 0 ? null : 'unavailable' },
+        roof: { detail, begin: null },
+        corner: { begin: 'unavailable' },
+      });
+    }
+    if (adaptive) {
+      expect(result.cut).toMatchObject({
+        begin: null,
+        before: 'coarse',
+        after: 'full',
+        tail: [{ reason: 'cancelled' }, null],
+        active: false,
+      });
+    }
+  });
+
   test(`keeps borrowed addresses while hits, labels and hover follow the working rows, adaptive=${adaptive}`, async ({
     page,
   }) => {

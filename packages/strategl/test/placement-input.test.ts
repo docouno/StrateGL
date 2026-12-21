@@ -91,6 +91,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
     {
       scene: () => scene,
       regions: () => regions,
+      directDetail: () => 'full',
       allow: runtime.allow,
       move: runtime.move,
       invalidate,
@@ -128,9 +129,10 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
         requiredInstances: null,
       });
     }
-    const overlay = input.prepare(renderer, camera, regions, budget);
+    const overlay = input.prepare(renderer, camera, regions, budget, 'full');
     const ids: string[] = [];
     overlay?.append(ids);
+    expect(overlay?.maskCount ?? 0).toBe(ids.length);
     const lines = ids.flatMap((id) => overlays.get(id)!.polylines);
     const count = lines.reduce((price, p) => price + p.segments.length / SEGMENT_STRIDE, 0);
     expect(overlay?.cost ?? 0).toBe(count);
@@ -350,4 +352,18 @@ it('preserves local fractions at a large origin and does not snap across a lane'
   );
   input.hover(240, 330, true);
   expect(events.at(-1)).toMatchObject({ target: null, reason: 'outside' });
+});
+
+it('reserves both projected footprints for labels at a distant isometric origin', () => {
+  const { editor, input, camera, renderer } = mountInput(2 ** 52);
+  camera.setViewMode('isometric');
+  expect(editor.begin('n0')).toBeNull();
+  input.hover(180, 270, true);
+  const hint = input.prepare(renderer, camera, undefined, Infinity, 'full')!;
+  // One tile covers 120 by 60 CSS pixels at this zoom, plus the stroke on each side.
+  expect(hint.maskCount).toBe(2);
+  expect(hint.masks).toEqual([
+    { left: 237.5, top: 177.5, right: 362.5, bottom: 242.5 },
+    { left: 117.5, top: 237.5, right: 242.5, bottom: 302.5 },
+  ]);
 });

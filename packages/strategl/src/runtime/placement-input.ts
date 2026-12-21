@@ -11,6 +11,7 @@ import {
 import { placementRegion } from '../layout/summary.js';
 import { unprojectView, type CameraView } from '../viewport/camera.js';
 import type { PointerAction } from '../viewport/navigation.js';
+import type { AssemblyDetail } from '../world/types.js';
 import type { PlacementCommands, PlacementPreview } from './placement.js';
 import {
   createPlacementOverlay,
@@ -20,13 +21,14 @@ import {
 } from './placement-overlay.js';
 import type { RegionView } from './region-view.js';
 import type { ExplicitSceneBinding } from './scene.js';
-import { rowVisible } from './visibility.js';
+import { visibleNode } from './visibility.js';
 
 type Notice = (() => void) | undefined;
 
 export interface PlacementHost extends PlacementCommands {
   scene(): ExplicitSceneBinding | undefined;
   regions(): RegionView | undefined;
+  directDetail(): AssemblyDetail;
   invalidate(): void;
 }
 
@@ -67,6 +69,7 @@ interface PlacementInput {
     camera: CameraView,
     view: RegionView | undefined,
     budget: number,
+    detail: AssemblyDetail,
   ): PlacementOverlay | undefined;
   commit(): void;
   flush(): void;
@@ -120,16 +123,27 @@ function concrete(view: RegionView, rank: number): boolean {
   return part >= 0 && (view.level[part] === COARSE || view.level[part] === FULL);
 }
 
-function sourceVisible(s: Gesture, camera: CameraView, view?: RegionView): boolean {
+function sourceVisible(
+  s: Gesture,
+  camera: CameraView,
+  view: RegionView | undefined,
+  directDetail: AssemblyDetail,
+): boolean {
   if (!sameCamera(s.camera, camera)) {
     return false;
   }
-  if (view) {
-    return !view.targets.unsupported && concrete(view, s.rank);
+  if (view && (view.targets.unsupported || !concrete(view, s.rank))) {
+    return false;
   }
   const { snapshot, targets } = s.scene;
   const chunk = snapshot.chunks[targets.entityChunks[s.rank]!]!;
-  return rowVisible(camera, chunk, chunk.nodes, targets.entityRows[s.rank]!);
+  return visibleNode(
+    camera,
+    chunk,
+    targets.entityRows[s.rank]!,
+    s.scene.objectById(s.nodeId)!,
+    view?.detailAt(s.rank) ?? directDetail,
+  );
 }
 
 /** Empty terminals need no object page, but the field must be open all the
@@ -358,7 +372,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       pointer: press?.pointerId,
       shown: undefined,
     };
-    if (!sourceVisible(s, camera, host.regions())) {
+    if (!sourceVisible(s, camera, host.regions(), host.directDetail())) {
       return 'unavailable';
     }
     if (press) {
@@ -442,7 +456,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         !current(s) ||
         original?.hit.kind !== 'node' ||
         original.hit.id !== s.nodeId ||
-        !sourceVisible(s, s.camera, host.regions())
+        !sourceVisible(s, s.camera, host.regions(), host.directDetail())
       ) {
         finish(s, 'cancelled');
         return;
@@ -562,12 +576,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       camera: CameraView,
       view: RegionView | undefined,
       budget: number,
+      detail: AssemblyDetail,
     ): PlacementOverlay | undefined {
       preparedBudget = budget;
       const s = gesture;
       prepared = undefined;
       preparedIntent = undefined;
-      if (s && current(s) && sourceVisible(s, camera, view)) {
+      if (s && current(s) && sourceVisible(s, camera, view, detail)) {
         const intent = s.intent;
         if (!intent?.target || intent.reason || openSlot(s, intent.target, view)) {
           prepared = s;
@@ -575,7 +590,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           if (intent && covers(intent, budget)) {
             const to = intent.target ? s.model.world(intent.target) : undefined;
             overlay ??= createPlacementOverlay();
-            return overlay(renderer, s.origin, to, !!intent.reason);
+            return overlay(renderer, camera, s.origin, to, !!intent.reason);
           }
         }
       }
