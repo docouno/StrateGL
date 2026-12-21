@@ -57,7 +57,7 @@ function appendSection(
   );
 }
 
-function appendPaths(
+export function appendPaths(
   out: number[],
   originU: number,
   originV: number,

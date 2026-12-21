@@ -289,7 +289,7 @@ async function runSimulatedFrames(
       setHover: vi.fn(),
     },
     setScene(scene) {
-      if (!scene || 'source' in scene) {
+      if (!scene || !('schemaVersion' in scene)) {
         throw new Error('The benchmark requires a local scene');
       }
       count = scene.nodes.length + scene.landmarks.length;

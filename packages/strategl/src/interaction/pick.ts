@@ -12,6 +12,7 @@ import {
   type MutableObjectColumns,
 } from '../layout/columns.js';
 import { COARSE, OPEN, SUMMARY } from '../layout/detail.js';
+import type { DiagramStep, PlanDiagram } from '../layout/diagram-model.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
@@ -262,6 +263,7 @@ function createScratch() {
     chunks: EMPTY_CHUNKS,
     fragments: EMPTY_FRAGMENTS,
     nodes: EMPTY_NODES,
+    steps: undefined as readonly DiagramStep[] | undefined,
     landmarks: EMPTY_LANDMARKS,
     nodeCols: createObjectColumns(),
     landmarkCols: createObjectColumns(),
@@ -1062,6 +1064,13 @@ function resolveObject(
     if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
       return MISS;
     }
+    if (scratch.steps?.[rank]?.shape === 'diamond') {
+      const dx = edgeMinusRay(u, spanU / 2, localRay[0]!, localRay[1]!);
+      const dy = edgeMinusRay(v, spanV / 2, localRay[2]!, localRay[3]!);
+      if (Math.abs((2 * dx) / spanU) + Math.abs((2 * dy) / spanV) > 1) {
+        return MISS;
+      }
+    }
     scratch.hitPlanRank = rank;
     scratch.hitLandmarkKind = landmark !== undefined ? landmark.kind : undefined;
     return 0;
@@ -1299,6 +1308,7 @@ export function pick(query: PickQuery): PickResult {
 }
 
 type SnapshotSource = {
+  readonly drawing?: { readonly diagram: PlanDiagram };
   readonly snapshot: SceneSnapshot | undefined;
   readonly index: SpatialIndex | undefined;
   readonly world: CompiledWorldPack;
@@ -1315,7 +1325,17 @@ export function pickScene(
   press?: PressGeometry,
 ): PickResult | null {
   if ('index' in scene) {
-    return pickSnapshot(scene, camera, xCss, yCss, detail, needsHit, overview, press);
+    return pickSnapshot(
+      scene,
+      camera,
+      xCss,
+      yCss,
+      detail,
+      needsHit,
+      overview,
+      press,
+      scene.drawing?.diagram.steps,
+    );
   }
   check(
     overview?.model === scene.snapshot.model && overview.index === scene.snapshot.part.index,
@@ -1333,6 +1353,7 @@ function pickSnapshot(
   needsHit?: (id: string | null) => boolean,
   overview?: PickOverview,
   press?: PressGeometry,
+  steps?: readonly DiagramStep[],
 ): PickResult | null {
   const { index, snapshot } = scene;
   const world = press?.world ?? scene.world;
@@ -1413,6 +1434,7 @@ function pickSnapshot(
     scratch.chunks = chunks ?? EMPTY_CHUNKS;
     scratch.fragments = fragments ?? EMPTY_FRAGMENTS;
     scratch.nodes = nodes ?? EMPTY_NODES;
+    scratch.steps = steps;
     scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
     setRay(scratch, centerU, centerV, dx, dy, iso);
 
@@ -1494,6 +1516,7 @@ function releaseScratch(scratch: Scratch): void {
     scratch.chunks = EMPTY_CHUNKS;
     scratch.fragments = EMPTY_FRAGMENTS;
     scratch.nodes = EMPTY_NODES;
+    scratch.steps = undefined;
     scratch.landmarks = EMPTY_LANDMARKS;
     clearObjectColumns(scratch.nodeCols);
     clearObjectColumns(scratch.landmarkCols);

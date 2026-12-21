@@ -30,9 +30,11 @@ import {
   addPolyline,
   appendObjectDecor,
   footprintPath,
+  stepPath,
   gridDebugRows,
   type DebugFlags,
 } from './lines.js';
+import type { DiagramStep } from '../layout/diagram-model.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
@@ -134,7 +136,11 @@ export interface RuntimeHighlights {
   dispose(): void;
 }
 
-function stroke(field: WorldFieldStyle, layer: Layer): Omit<PolylineBatch, 'segments'> {
+function stroke(
+  field: WorldFieldStyle,
+  layer: Layer,
+  diagram = false,
+): Omit<PolylineBatch, 'segments'> {
   if (layer === 'debugContact') {
     return { color: 'contact', widthUnit: 'css', width: field.contact.widthCss };
   }
@@ -142,9 +148,9 @@ function stroke(field: WorldFieldStyle, layer: Layer): Omit<PolylineBatch, 'segm
     return { color: 'outline', widthUnit: 'css', width: field.outline.widthCss };
   }
   return {
-    color: 'outline',
+    color: diagram ? 'accent' : 'outline',
     widthUnit: 'css',
-    width: layer === 'hovered' ? 1.5 : 3,
+    width: !diagram && layer === 'hovered' ? 1.5 : 3,
     ...(layer === 'focused' ? { dash: { onCss: 4, offCss: 2 } } : {}),
   };
 }
@@ -174,6 +180,7 @@ export function createHighlights(
   initialDebug: DebugFlags,
   lod = false,
   previous?: PyramidContours,
+  steps?: readonly DiagramStep[],
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
@@ -349,7 +356,7 @@ export function createHighlights(
           backend.setOverlay(page.id, {
             revision: page.revision++,
             dynamic: true,
-            polylines: [{ ...stroke(field, page.layer), segments }],
+            polylines: [{ ...stroke(field, page.layer, !!steps), segments }],
           });
         } catch (error) {
           if (!failed) {
@@ -415,6 +422,7 @@ export function createHighlights(
         : { type: 'landmark', kind: target.landmarkKind, footprint, heightEnvelope };
     return {
       source,
+      diamond: steps?.[entityIndex]?.shape === 'diamond',
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
@@ -478,11 +486,14 @@ export function createHighlights(
       const segments: number[] = [];
       addPolyline(
         segments,
-        footprintPath(u, v, 0, footprint[0], footprint[1]),
+        stepPath(u, v, footprint[0], footprint[1], object.diamond),
         true,
         role === 'focused' ? 'plan' : undefined,
       );
       entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
+    }
+    if (steps) {
+      return;
     }
     for (const detail of ['full', 'coarse'] as const) {
       if (disposed) {
@@ -659,7 +670,9 @@ export function createHighlights(
   }
 
   function build(entry: Entry, target: HighlightTarget): void {
-    prepareDebug(entry);
+    if (!steps) {
+      prepareDebug(entry);
+    }
     if (!liveEntry(target.id, entry, target)) {
       return;
     }
@@ -1017,7 +1030,7 @@ export function createHighlights(
       }
     },
     setDebug(flags: DebugFlags): void {
-      if (disposed) {
+      if (disposed || steps) {
         return;
       }
       debug = flags;

@@ -150,7 +150,7 @@ function prepare(scene: PlacedScene, lod = false) {
       expect(lod.append(view, ids)).toBeLessThanOrEqual(budget);
     } else {
       visible = binding.countVisible(camera, chunks, 0);
-      ids.length = binding.append(chunks, camera.mode, 'full', ids);
+      ids.length = binding.append(chunks, camera, 'full', ids);
     }
     expect(new Set(ids).size).toBe(ids.length);
     const decor = ids.flatMap((id) => overlays.get(id)?.polylines ?? []);

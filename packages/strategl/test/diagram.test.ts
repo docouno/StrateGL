@@ -206,10 +206,11 @@ it('distinguishes authored joins from overlap, contact, gaps, cycles and wrong o
     line('turn', 4, 4, 0, 4.1),
     line('turn', 4, 4, 0.1, 4),
     line('turn', 4, 4, 0, 4.01),
-  ])
-    {expect(() => draw({ segments: [segments[0]!, segments[1]!, turn, segments[3]!] })).toThrow(
+  ]) {
+    expect(() => draw({ segments: [segments[0]!, segments[1]!, turn, segments[3]!] })).toThrow(
       RangeError,
-    );}
+    );
+  }
   expect(() => draw({ segments: [...segments, line('reverse', 0, 5, 0, 4)] })).toThrow(
     /Overlapping/,
   );
@@ -282,7 +283,9 @@ it('associates each exit with one unambiguous, unobstructed first stroke', () =>
     });
   }
   expect(parallel(0.5).connections[0]!.exit?.text).toBe('Yes');
-  for (const u of [0, 2, 4.5]) {expect(() => parallel(u)).toThrow(RangeError);}
+  for (const u of [0, 2, 4.5]) {
+    expect(() => parallel(u)).toThrow(RangeError);
+  }
   expect(() => parallel(0.5, 5)).toThrow(RangeError);
   expect(() => parallel(0.5, 4.8)).toThrow(RangeError);
   expect(() => parallel(1.9, 3, [{ ...step('x', 0.25, 2.5), footprint: [1, 1] }])).toThrow(/exit/);

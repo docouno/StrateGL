@@ -118,6 +118,23 @@ export function footprintPath(
   ];
 }
 
+export function stepPath(
+  u: number,
+  v: number,
+  w: number,
+  h: number,
+  diamond: boolean,
+): AssemblyPoint[] {
+  return diamond
+    ? [
+        [u + w / 2, v, 0],
+        [u + w, v + h / 2, 0],
+        [u + w / 2, v + h, 0],
+        [u, v + h / 2, 0],
+      ]
+    : footprintPath(u, v, 0, w, h);
+}
+
 function addCross(out: SegmentOutput, u: number, v: number, z: number, extent: number): void {
   addPolyline(out, [
     [u - extent, v, z],

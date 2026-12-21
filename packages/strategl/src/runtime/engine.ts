@@ -5,7 +5,7 @@ import {
   type EdgeHighlight,
   type RequestedEdge,
 } from './routing.js';
-import { check, isPlainObject } from '../guards.js';
+import { check, hasPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
   type RuntimeAccessibilityHandle,
@@ -37,6 +37,9 @@ import {
 } from '../labels/owners.js';
 import { DynamicText } from '../labels/dynamic-text.js';
 import { createLabelPlacer, type LabelPlacer } from '../labels/placement.js';
+import type { PlanDiagram } from '../layout/diagram-model.js';
+import { checkDiagram } from '../layout/diagram.js';
+import { isDiagram, packDiagram } from './diagram.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -170,6 +173,15 @@ export interface PyramidSceneOptions {
 type CameraMap = Pick<PyramidVersion, 'source' | 'view'>;
 
 export type EngineOptions = (
+  | {
+      readonly scene: PlanDiagram;
+      readonly graph?: never;
+      readonly viewMode?: 'plan';
+      readonly labels?: never;
+      readonly lod?: never;
+      readonly routing?: never;
+      readonly containerAccents?: never;
+    }
   | (SceneOptions & { readonly scene: SceneSnapshot; readonly graph?: never })
   | (PyramidSceneOptions & { readonly scene: PyramidScene; readonly graph?: never })
   | (GraphOptions & { readonly graph: GraphSource; readonly scene?: never })
@@ -248,6 +260,7 @@ export interface Engine {
   readonly specimens: readonly AssemblySpecimen[];
   setGraph(source: GraphSource, options: GraphOptions): GraphInstallation;
   revokeGraph(): void;
+  setScene(scene: PlanDiagram): void;
   setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   setScene(scene: null): void;
@@ -371,13 +384,32 @@ export function installEngine(
 ): Engine {
   let view: (Window & typeof globalThis) | null = mountView(container, startup);
   const asynchronous = startup !== undefined;
-  check(isPlainObject(options), 'Expected engine options');
+  check(hasPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
   const hasScene = initial !== undefined && initial !== null;
   const hasGraph = graph !== undefined && graph !== null;
   check(hasScene !== hasGraph, 'Expected exactly one scene or graph');
-  const isPyramid = hasScene && isSource(initial);
-  const snapshot = hasScene && !isPyramid ? initial : null;
+  if (hasGraph) {
+    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
+  }
+  const hasDiagram = isDiagram(initial);
+  if (hasDiagram) {
+    check(
+      options.viewMode === undefined || options.viewMode === 'plan',
+      'Diagrams require plan view',
+    );
+    check(
+      options.routing === undefined &&
+        options.containerAccents === undefined &&
+        options.lod === undefined &&
+        options.labels === undefined,
+      'Diagrams do not accept map options',
+    );
+  }
+  const drawing = hasDiagram ? checkDiagram(initial) : undefined;
+  const source = hasDiagram ? packDiagram(drawing!) : initial;
+  const isPyramid = !!source && isSource(source);
+  const snapshot = source && !isPyramid ? source : null;
   check(
     snapshot !== null || options.routing === undefined,
     'Routing requires a packed layout snapshot',
@@ -393,9 +425,6 @@ export function installEngine(
     'Invalid onPyramidStateChange callback',
   );
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
-  if (hasGraph) {
-    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
-  }
   const initialBudget = isPyramid ? sourceBudget(options) : undefined;
   const interactionSettings = prepareInteractionSettings(options.interaction, isPyramid);
   const initialInteraction = interactionSettings.initial;
@@ -495,7 +524,7 @@ export function installEngine(
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
-  const mode = options.viewMode;
+  const mode = hasDiagram ? 'plan' : options.viewMode;
   // The pose belongs to the last displayed map, even while a replacement
   // is pending. Never keep that map's data or access version alive here.
   let cameraMap: CameraMap | undefined;
@@ -591,9 +620,9 @@ export function installEngine(
   }
   let world = compileWorldPack(options.worldPack ?? Prisms);
   let worldPack = getWorldPackSnapshot(world);
-  const initialLabels = snapshot ? sceneLabels(options) : [];
+  const initialLabels = snapshot && !drawing ? sceneLabels(options) : [];
   let scene: SceneBinding | null = snapshot
-    ? prepareScene(snapshot, world, 'scene:0', options)
+    ? prepareScene(snapshot, world, 'scene:0', drawing ? {} : options, drawing)
     : null;
   if (snapshot && scene?.kind === 'explicit') {
     scene.labels = bindLabels(scene, initialLabels);
@@ -1321,14 +1350,16 @@ export function installEngine(
       } else {
         check(binding.kind === 'explicit', 'Missing resident index');
         const pitch = camera.cellPitchCss(1);
-        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera);
+        const paint = preparePaint(pitch);
+        frustum.marginCss =
+          binding.diagram?.marginCss(camera.zoom) ?? strokeMarginCss(paint, camera);
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         if (!frameReady()) {
           continuous = false;
           return;
         }
-        detail = chooseDetail(directDetail, visible, pitch);
+        detail = binding.diagram ? 'full' : chooseDetail(directDetail, visible, pitch);
       }
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
@@ -1448,7 +1479,7 @@ export function installEngine(
         expected = rows;
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
-        let draws = binding.append(chunks, camera.mode, detail, drawIds);
+        let draws = binding.append(chunks, camera, detail, drawIds);
         for (const index of chunks) {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
         }
@@ -1486,7 +1517,9 @@ export function installEngine(
             dynamic,
             canSubmit,
           )
-        : undefined;
+        : binding.kind === 'explicit'
+          ? binding.diagram?.prepareText(submission, chunks)
+          : undefined;
       // Font and canvas callbacks can invalidate this attempt, even if a
       // toggle restores the original value before measurement returns.
       if (!canSubmit() || dynamic?.cancelled) {
@@ -1554,7 +1587,7 @@ export function installEngine(
       }
       lodFrame = preparedLod;
       lodFrame?.commit();
-      if (text) {
+      if (text && labels) {
         placer!.commit();
       } else {
         placer?.clearShown();
@@ -2094,6 +2127,8 @@ export function installEngine(
       'highlight:' + revision,
       debug,
       !!next.lod,
+      undefined,
+      next.drawing?.diagram.steps,
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2119,6 +2154,11 @@ export function installEngine(
       }
       previous?.labels?.cache.clear();
       scene = next;
+      if (next.drawing && replacingSnapshot) {
+        camera.setViewMode('plan');
+        resizeAnchor = null;
+        sample.edgeHighlight = null;
+      }
       if (replacingSnapshot) {
         if (hadShownLabels) {
           attachment!.canvas.style.visibility = 'hidden';
@@ -2315,6 +2355,10 @@ export function installEngine(
     mutate(() => {
       try {
         scene = binding;
+        if (binding.kind === 'explicit' && binding.drawing) {
+          camera.setViewMode('plan');
+          resizeAnchor = null;
+        }
         bindController(
           binding.snapshot,
           resetInteraction,
@@ -2586,6 +2630,8 @@ export function installEngine(
       'highlight:' + generation,
       debug,
       !!binding.lod,
+      undefined,
+      binding.kind === 'explicit' ? binding.drawing?.diagram.steps : undefined,
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
@@ -2688,15 +2734,16 @@ export function installEngine(
     }
   }
 
+  function setScene(scene: PlanDiagram): void;
   function setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   function setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   function setScene(scene: null): void;
   function setScene(
-    next: SceneSnapshot | PyramidScene | null,
+    inputScene: SceneSnapshot | PyramidScene | PlanDiagram | null,
     sceneOptions?: SceneOptions | PyramidSceneOptions,
   ): void {
     alive();
-    if (next === null) {
+    if (inputScene === null) {
       revoke(undefined, true);
       return;
     }
@@ -2705,6 +2752,15 @@ export function installEngine(
     const rev = generation;
     const currentWorld = world;
     const labelRev = labelRevision;
+    let next: SceneSnapshot | PyramidScene;
+    let drawing;
+    if (isDiagram(inputScene)) {
+      check(sceneOptions === undefined, 'Diagrams do not accept map options');
+      drawing = checkDiagram(inputScene);
+      next = packDiagram(drawing);
+    } else {
+      next = inputScene;
+    }
     if (isSource(next)) {
       const current = scene;
       const options = sceneOptions as PyramidSceneOptions | undefined;
@@ -2746,7 +2802,14 @@ export function installEngine(
       return;
     }
     const expectedPatch = patchGeneration;
-    const prepared = prepareExplicit(next, world, 'scene:' + (generation + 1), settings, previous);
+    const prepared = prepareExplicit(
+      next,
+      world,
+      'scene:' + (generation + 1),
+      settings,
+      previous,
+      drawing,
+    );
     prepared.labels = bindLabels(prepared, names, previous);
     // Reject a bad candidate before withdrawing a live source. Publication
     // checks again after teardown and highlight preparation.
@@ -2837,6 +2900,10 @@ export function installEngine(
         pyramid?.state !== 'loading' && pyramid?.state !== 'ready' && scene?.storage !== 'pyramid',
         'Use the map handle to highlight a pyramid edge',
       );
+      check(
+        scene?.kind !== 'explicit' || !scene.drawing,
+        'Diagrams do not accept map edge requests',
+      );
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
       if ((requested?.edgeId ?? null) === edgeId) {
         return;
@@ -2868,7 +2935,7 @@ export function installEngine(
     setLabels(input) {
       installationBackend();
       check(
-        !graphHost.active && scene?.kind === 'explicit',
+        !graphHost.active && scene?.kind === 'explicit' && !scene.drawing,
         'setLabels requires a scene snapshot. For precomputed maps, supply labelFor at build time.',
       );
       const rev = labelRevision;
@@ -2881,6 +2948,9 @@ export function installEngine(
         return;
       }
       labelsVisible = visible;
+      if (scene?.kind === 'explicit' && scene.drawing) {
+        return;
+      }
       if (hadShownLabels || labelSource(scene) || labelSource(staging)) {
         textChanged();
       }
@@ -2888,7 +2958,7 @@ export function installEngine(
     patchAttribute(id, key, value) {
       const { backend: renderer } = active();
       check(
-        !graphHost.active && scene?.kind === 'explicit',
+        !graphHost.active && scene?.kind === 'explicit' && !scene.drawing,
         scene?.storage === 'pyramid'
           ? 'Pyramid scenes are immutable'
           : 'patchAttribute is only supported on explicit scenes mounted via scene/setScene, not progressive graphs',
@@ -2977,6 +3047,10 @@ export function installEngine(
     },
     setViewMode(mode) {
       alive();
+      check(
+        mode === 'plan' || scene?.kind !== 'explicit' || !scene.drawing,
+        'Diagrams require plan view',
+      );
       // Automatic fits drop excessive height in fitTargetBounds once the surface has room.
       if (mode === 'isometric' && fit?.bounds && !fit.automatic) {
         validateIsometricFitBounds(fit.bounds);
@@ -3181,7 +3255,7 @@ export function installEngine(
         asynchronous,
       );
     } else if (isPyramid) {
-      openSource(initial, initialBudget!, undefined, true);
+      openSource(source, initialBudget!, undefined, true);
     }
     // User-supplied options and DOM hooks can cancel or move the host
     // during installation. Roll back before exposing any live callbacks.
