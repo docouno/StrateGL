@@ -87,9 +87,84 @@ test('mounts a validated plan, keeps the old frame on rejection and returns to a
   expect(result.back).toBe('isometric');
 });
 
+test('renders the mixed-script title and both Cyrillic exits @snapshot', async ({ page }) => {
+  await openDiagram(page);
+  await expect(page).toHaveScreenshot('routed-plan-cyrillic.png', {
+    clip: { x: 148, y: 48, width: 240, height: 148 },
+  });
+});
+
 for (const dpr of [1, 2]) {
   test.describe('plan at DPR ' + dpr, () => {
     test.use({ deviceScaleFactor: dpr });
+    test('follows all four slopes on hover, selection and dashed focus', async ({ page }) => {
+      await openDiagram(page);
+      const contours = await page.evaluate(() => {
+        const { engine, step, pixel } = window.runtimeLab;
+        function sample() {
+          const slopes = [];
+          const corners = [];
+          for (const sx of [-1, 1]) {
+            for (const sy of [-1, 1]) {
+              const line = [];
+              for (let x = 16; x < 56; x++) {
+                line.push(pixel(224 + sx * x, 96 + sy * (36 - x / 2)));
+              }
+              slopes.push(line);
+              corners.push(pixel(224 + sx * 71, 96 + sy * 24), pixel(224 + sx * 48, 96 + sy * 35));
+            }
+          }
+          return { slopes, corners };
+        }
+        const base = sample();
+        engine.interaction.setHover('check');
+        step();
+        const hover = sample();
+        engine.interaction.setHover(null);
+        engine.interaction.select('check');
+        step();
+        const selection = sample();
+        engine.interaction.setFocus('check');
+        step();
+        return { base, hover, selection, focus: sample() };
+      });
+      const { base, hover, selection, focus } = contours;
+      for (const contour of [hover, selection, focus]) {
+        expect(contour.corners).toEqual(base.corners);
+        for (const [i, slope] of contour.slopes.entries()) {
+          const changed = slope.filter((p, x) => p[0] !== base.slopes[i]![x]![0]).length;
+          expect(changed).toBeGreaterThan(15);
+          if (contour === focus) {
+            expect(slope).not.toEqual(selection.slopes[i]);
+          }
+        }
+      }
+    });
+    test('includes the exact diamond edge and resolves subpixel offsets', async ({ page }) => {
+      // Use an exactly representable chunk anchor. Exit labels on the
+      // full fork shift its anchor and hence the packed lower corner.
+      const sheet = draw({
+        containerId: 'sheet',
+        steps: [{ ...step('check', 0, 0), shape: 'diamond', footprint: [3, 1.5], text: 'I' }],
+        segments: [],
+        connections: [],
+      });
+      await openDiagram(page, sheet);
+      // Pan by a subpixel under a stationary pointer. Native mouse
+      // coordinates can be quantized to whole pixels by the browser.
+      await page.mouse.move(186, 79);
+      const near = await page.evaluate(() => {
+        const { engine, step } = window.runtimeLab;
+        step();
+        return [0, -0.001, 0, 0.001].map((delta) => {
+          engine.flyTo({ centerU: 2, centerV: 4.75 + delta / 48, zoom: 48 }, 0);
+          step();
+          return engine.interaction.hoveredId;
+        });
+      });
+      expect(near).toEqual(['check', 'sheet', 'check', 'check']);
+    });
+
     test('draws the actual outline and text, and picks the diamond through its label', async ({
       page,
     }) => {
@@ -143,6 +218,7 @@ for (const dpr of [1, 2]) {
       expect(sample.uploads).toBe(1);
       for (const [x, y, hit] of [
         [224, 96, true],
+
         [162, 66, false],
         [286, 66, false],
         [162, 126, false],
@@ -379,6 +455,56 @@ for (const control of ['selection', 'hover', 'both'] as const) {
     },
   );
 }
+
+test('validates every supplied scene and allows unrelated map metadata', async ({ page }) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(async (diagram) => {
+    const { mountAsync } = await import('strategl/start');
+    const { api, host, layout, scene } = window.runtimeLab;
+    const map = { ...layout.packScene(scene()), kind: 'map' };
+    const rejected = [];
+    for (const create of [api.mount, mountAsync]) {
+      for (const value of [false, 0, NaN, '', { ...diagram, schemaVersion: 1 }]) {
+        try {
+          (await create(host, { scene: value as PlanDiagram })).dispose();
+          rejected.push(false);
+        } catch (error) {
+          rejected.push(error instanceof RangeError && !host.querySelector('canvas'));
+        }
+      }
+      const engine = await create(host, { scene: map });
+      engine.setScene(diagram);
+      engine.setScene(map);
+      engine.dispose();
+    }
+    return rejected;
+  }, draw(fork()));
+  expect(proof).toEqual(Array(10).fill(true));
+});
+
+test('names steps from the installed sheet unless the host supplies a name', async ({ page }) => {
+  const diagram = draw(fork());
+  await runtimePage(page, { manual: true });
+  const names = await page.evaluate((diagram) => {
+    const { mount, host } = window.runtimeLab;
+    const name = () =>
+      host.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label');
+    const engine = mount({ scene: diagram });
+    engine.interaction.setFocus('check');
+    const initial = name();
+    const next = structuredClone(diagram);
+    Object.assign(next.steps[0]!, { text: 'Ready' });
+    engine.setScene(next);
+    const replaced = name();
+    engine.dispose();
+    const custom = mount({ scene: diagram, accessibility: { describeTarget: () => 'Question' } });
+    custom.interaction.setFocus('check');
+    const override = name();
+    custom.dispose();
+    return { initial, replaced, override };
+  }, diagram);
+  expect(names).toEqual({ initial: 'AV Йё', replaced: 'Ready', override: 'Question' });
+});
 
 test('loads a plan asynchronously through the public start entry point', async ({ page }) => {
   await runtimePage(page);

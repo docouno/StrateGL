@@ -68,6 +68,8 @@ test('lights the requested union once, including shared tips and disjoint connec
       },
     );
     const retained = inspect();
+    engine.setDebug({ footprint: true, ports: false, origin: false });
+    const redrawn = inspect();
     engine.setDiagramHighlight([]);
     engine.setDiagramHighlight(right);
     const b = inspect();
@@ -84,6 +86,7 @@ test('lights the requested union once, including shared tips and disjoint connec
       base,
       a,
       retained,
+      redrawn,
       errors,
       b,
       both,
@@ -97,6 +100,7 @@ test('lights the requested union once, including shared tips and disjoint connec
   const { base, a, retained, errors, b, both, separate, reset } = proof;
   expect(errors).toEqual([true, true, true, true, true]);
   expect(retained).toEqual(a);
+  expect(proof.redrawn).toEqual({ ...a, id: a.id + 1 });
   expect([base, a, b, both, separate, reset].map((f) => f.rows)).toEqual([59, 69, 71, 75, 65, 59]);
   for (const frame of [base, a, b, both, separate, reset]) {
     expect(frame.edge).toBeNull();
@@ -118,8 +122,29 @@ test('lights the requested union once, including shared tips and disjoint connec
   expect(separate.left[1]).toEqual(base.left[1]);
   expect(separate.common.slice(0, 3)).toEqual(base.common.slice(0, 3));
   expect(separate.common.slice(3)).toEqual(a.common.slice(3));
-  expect(reset).toEqual({ ...base, id: base.id + 5 });
+  expect(reset).toEqual({ ...base, id: base.id + 6 });
   expect(proof).toMatchObject({ writes: [], labels: 1, leaks: 0 });
+});
+
+test('honors a nested clear while reading a path, even from an empty state', async ({ page }) => {
+  await openDiagram(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step, pixel } = window.runtimeLab;
+    const base = pixel(224, 180);
+    engine.setDiagramHighlight(
+      new Proxy(['check-one'], {
+        getOwnPropertyDescriptor(array, key) {
+          engine.setDiagramHighlight(['check-two']);
+          engine.setDiagramHighlight([]);
+          return Reflect.getOwnPropertyDescriptor(array, key);
+        },
+      }),
+    );
+    const rows = step().submittedInstances;
+    return { base, rows, after: pixel(224, 180) };
+  });
+  expect(proof.rows).toBe(59);
+  expect(proof.after).toEqual(proof.base);
 });
 
 test('coordinates a path change during upload, replacement and cancellation', async ({ page }) => {
@@ -154,6 +179,9 @@ test('coordinates a path change during upload, replacement and cancellation', as
         rejected = error instanceof RangeError;
       }
       const failed = step();
+      engine.setDebug({ footprint: false, ports: true, origin: false });
+      const redrawn = step();
+      const afterFailure = pixel(416, 180);
       engine.setScene(diagram);
       const clear = step();
       const cleared = pixel(416, 180);
@@ -171,6 +199,8 @@ test('coordinates a path change during upload, replacement and cancellation', as
         retry,
         pack,
         failed,
+        redrawn,
+        afterFailure,
         clear,
         right,
         preserved,
@@ -195,6 +225,9 @@ test('coordinates a path change during upload, replacement and cancellation', as
   expect(proof.retry.submittedInstances).toBe(71);
   expect(proof.pack.submittedInstances).toBe(71);
   expect(proof.failed.frameId).toBe(proof.pack.frameId);
+  expect(proof.redrawn.frameId).toBe(proof.pack.frameId + 1);
+  expect(proof.redrawn.submittedInstances).toBe(71);
+  expect(proof.afterFailure).toEqual(accent);
   expect(proof.clear.submittedInstances).toBe(59);
   expect(proof.cleared).not.toEqual(accent);
 });
@@ -473,6 +506,7 @@ test('keeps graph, pending source and map routing lifetimes separate from a shee
       let cancelled = false;
       engine.setScene(
         {
+          ...{ kind: 'pyramid' },
           limits,
           cache,
           source: {
@@ -536,6 +570,88 @@ test('keeps graph, pending source and map routing lifetimes separate from a shee
     pyramid: null,
     leaks: 0,
   });
+});
+
+test('culls distant cells without clipping the end of a long exit label', async ({ page }) => {
+  const shape = (text: string) =>
+    draw({
+      containerId: 'sheet',
+      steps: [
+        step('a', 1.5, 0, [{ id: 'down', u: 3, v: 0.5, side: 'uMax', z: 0 }]),
+        step('b', 477.5, 0, [{ id: 'in', u: 0, v: 0.5, side: 'uMin', z: 0 }]),
+        step('c', 477.5, 478),
+      ],
+      segments: [segment('s', 3, 0.5, 476, 0.5)],
+      connections: [{ ...connection('a', 'b', 's'), exit: { text, u: 239, v: 2 } }],
+    });
+  await openDiagram(page, shape('W'), 239, 239);
+  const proof = await page.evaluate(
+    (long) => {
+      const { engine, step, trace, resetTrace, area, pixel } = window.runtimeLab;
+      function rows() {
+        engine.setDiagramHighlight(['a-b']);
+        return [16, 24, 48].map((zoom) => {
+          engine.flyTo({ centerU: 239, centerV: 239, zoom }, 0);
+          return step().submittedInstances;
+        });
+      }
+      const short = rows();
+      engine.setScene(long);
+      const wide = rows();
+      resetTrace();
+      engine.flyTo({ centerU: 125, centerV: 2, zoom: 48 }, 0);
+      step();
+      const field = pixel(320, 258);
+      const visible = area(0, 278, 640, 20).some((v, i) => v !== field[i % 4]);
+      return { short, wide, visible, glyphs: trace.labelDraws.at(-1)?.instances };
+    },
+    shape('W'.repeat(800)),
+  );
+  expect(proof.wide).toEqual(proof.short);
+  expect(proof).toMatchObject({ visible: true, glyphs: 800 });
+});
+
+test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {
+  await openDiagram(
+    page,
+    draw({
+      containerId: 'sheet',
+      steps: [step('a', 1.5, 0), step('b', 15996.5, 0)],
+      segments: [],
+      connections: [],
+    }),
+    7999.5,
+    0.5,
+  );
+  const proof = await page.evaluate(() => {
+    const { engine, step, trace, pixel, resetTrace } = window.runtimeLab;
+    const { interaction } = engine;
+    function inspect() {
+      const stats = step();
+      const writes = trace.writes.length;
+      resetTrace();
+      return { rows: stats.submittedInstances, writes, top: pixel(320, 240) };
+    }
+    const base = inspect();
+    interaction.setHover('sheet');
+    const on = inspect();
+    engine.flyTo({ centerU: 8031.5, centerV: 0.5, zoom: 48 }, 0);
+    const moved = inspect();
+    interaction.setHover(null);
+    const off = inspect();
+    interaction.setHover('sheet');
+    const again = inspect();
+    return { base, on, moved, off, again };
+  });
+  const { base, on, moved, off, again } = proof;
+  expect(base.rows).toBe(2);
+  for (const view of [on, moved, again]) {
+    expect(view.rows).toBe(6);
+    expect(view.top).toEqual(accent);
+    expect(view.writes).toBeLessThanOrEqual(2);
+  }
+  expect(off.top).toEqual(base.top);
+  expect(off.rows).toBe(base.rows);
 });
 
 test('draws the full row allowance with every contour selected and map debug enabled', async ({

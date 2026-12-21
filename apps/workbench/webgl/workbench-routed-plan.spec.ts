@@ -368,3 +368,23 @@ test('uncovers the complete sheet when the drawer obscures just one branch', asy
   await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
   expect(projection(await frame(page)).pitch).toBe(48);
 });
+
+test('reads the focused step clear of the HUD when only the bare sheet fits', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 516 });
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await press(page, 'Done');
+  await press(page, 'Controls');
+  await press(page, 'Read plan');
+  const end = projection(await frame(page)).project(0, 9);
+  expect(end.y).toBeCloseTo(258);
+  const hud = await page.locator('.perf-hud').boundingBox();
+  expect(end.y + 24).toBeLessThan(hud!.y);
+});
+
+test('does not send diagram readers to an absent Map ID field', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan&drawer=assets');
+  const cards = page.locator('.specimen-card');
+  await expect(cards.first()).toBeDisabled();
+  await expect(cards.first()).toHaveAccessibleDescription('No matching instance in this scene');
+  await expect(page.getByText('Use Map ID in Controls')).toHaveCount(0);
+});
