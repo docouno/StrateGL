@@ -249,6 +249,7 @@ export function captureTableBuffers(
 interface SnapshotPorts {
   readonly id: string;
   readonly ports: readonly Port[];
+  readonly byName: ReadonlyMap<string, Port> | undefined;
 }
 
 function validateColumnRows(
@@ -266,7 +267,6 @@ function validateColumnRows(
   chunkIndex: number,
   entityOffset: number,
   targets: TargetBuffers | null,
-  portsNamed: boolean,
 ): void {
   const {
     entityIndex: entityIds,
@@ -319,7 +319,7 @@ function validateColumnRows(
     );
     const authored = entityPorts.get(entityIndex);
     if (authored) {
-      if (portsNamed) {
+      if (authored.byName) {
         for (let p = 0; p < authored.ports.length; p++) {
           checkPort(authored.ports[p]!, spanU, spanV, authored.id);
         }
@@ -892,20 +892,11 @@ export function validateSceneSnapshot(
     }
   }
 
-  const routeNodeIds: string[] | null = hasLayout ? [] : null;
-  const routeLandmarkIds: string[] | null = hasLayout ? [] : null;
-  const routeNodePorts: (ReadonlyMap<string, Port> | undefined)[] | null = buildRouting ? [] : null;
-  const routeLandmarkPorts: (ReadonlyMap<string, Port> | undefined)[] | null = buildRouting
-    ? []
-    : null;
-
   function validateEntity(
     raw: unknown,
     landmark: boolean,
     outSlots: number[],
     outPorts: Map<number, SnapshotPorts>,
-    outRouteIds: string[] | null,
-    outRoutePorts: (ReadonlyMap<string, Port> | undefined)[] | null,
   ): void {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(snapshotField(raw, 'id'));
@@ -932,10 +923,10 @@ export function validateSceneSnapshot(
         });
         values = captured;
       }
-      outPorts.set(outSlots.length, { id, ports: values });
       if (buildRouting) {
         portMap = drain(portNameSteps(values, id));
       }
+      outPorts.set(outSlots.length, { id, ports: values, byName: portMap });
     }
     if (slots !== null) {
       const prevSize = slots.size;
@@ -962,8 +953,6 @@ export function validateSceneSnapshot(
     );
     outSlots.push(containerSlot);
     routeOwners?.set(id, portMap ?? EMPTY_PORT_MAP);
-    outRouteIds?.push(id);
-    outRoutePorts?.push(portMap);
     const kind = landmark ? readId(raw.kind) : undefined;
     if (edits) {
       (landmark ? edits.landmarks : edits.nodes).push(raw as unknown as PackedNode);
@@ -985,20 +974,13 @@ export function validateSceneSnapshot(
   const nodePorts = new Map<number, SnapshotPorts>();
   const rawNodes = snapshot.nodes;
   forEachDense(rawNodes, 'snapshot nodes', (raw) => {
-    validateEntity(raw, false, nodeContainerSlots, nodePorts, routeNodeIds, routeNodePorts);
+    validateEntity(raw, false, nodeContainerSlots, nodePorts);
   });
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
   const rawLandmarks = snapshot.landmarks;
   forEachDense(rawLandmarks, 'snapshot landmarks', (raw) => {
-    validateEntity(
-      raw,
-      true,
-      landmarkContainerSlots,
-      landmarkPorts,
-      routeLandmarkIds,
-      routeLandmarkPorts,
-    );
+    validateEntity(raw, true, landmarkContainerSlots, landmarkPorts);
   });
   if (containerSlots !== slots) {
     containerSlots.clear();
@@ -1232,7 +1214,6 @@ export function validateSceneSnapshot(
         i,
         0,
         targets,
-        buildRouting,
       );
     }
     const landmarkCols = chunkLandmarks[i]!;
@@ -1252,7 +1233,6 @@ export function validateSceneSnapshot(
         i,
         totalNodes,
         targets,
-        buildRouting,
       );
     }
   }
@@ -1276,6 +1256,9 @@ export function validateSceneSnapshot(
     : undefined;
   let routing: RouteIndex | undefined;
   if (hasLayout) {
+    // Only routing needs object IDs. A later enable already receives the
+    // captured snapshot, so neither path revisits the host's records.
+    const routeSource = buildRouting ? (captured ?? snapshot) : undefined;
     const topology: RouteTopologyInput = {
       origin: gridOrigin,
       linkSource: null,
@@ -1289,9 +1272,9 @@ export function validateSceneSnapshot(
           count: number,
           ou: number,
           ov: number,
-          entityIds: readonly string[],
+          entities: readonly PackedNode[] | undefined,
           entityContainers: readonly number[],
-          entityPortMaps: readonly (ReadonlyMap<string, Port> | undefined)[] | null,
+          ports: ReadonlyMap<number, SnapshotPorts>,
         ): void {
           for (let row = 0; row < count; row++) {
             const entity = cols.entityIndex[row]!;
@@ -1309,14 +1292,14 @@ export function validateSceneSnapshot(
               'Routing origin loses local precision',
             );
             visit(
-              entityIds[entity]!,
+              entities?.[entity]?.id,
               containerIds[entityContainers[entity]!]!,
               worldU,
               worldV,
               cols.spanU[row]!,
               cols.spanV[row]!,
               cols.baseZ[row]!,
-              entityPortMaps?.[entity],
+              entities && ports.size ? ports.get(entity)?.byName : undefined,
             );
           }
         }
@@ -1331,9 +1314,9 @@ export function validateSceneSnapshot(
               chunkNodeCounts[i]!,
               ou,
               ov,
-              routeNodeIds!,
+              routeSource?.nodes,
               nodeContainerSlots,
-              routeNodePorts,
+              nodePorts,
             );
           }
           const landmarkCols = chunkLandmarks[i]!;
@@ -1343,9 +1326,9 @@ export function validateSceneSnapshot(
               chunkLandmarkCounts[i]!,
               ou,
               ov,
-              routeLandmarkIds!,
+              routeSource?.landmarks,
               landmarkContainerSlots,
-              routeLandmarkPorts,
+              landmarkPorts,
             );
           }
         }

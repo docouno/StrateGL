@@ -160,7 +160,7 @@ export interface RouteTopologyInput {
   readonly leaves: readonly LayoutLeaf[];
   readonly visitObjects: (
     visit: (
-      id: string,
+      id: string | undefined,
       containerId: string,
       u: number,
       v: number,
@@ -459,7 +459,7 @@ export function buildRouteEnds(
     let box: Box;
     if (ends) {
       const group = leafRegions!.get(containerId);
-      check(!!group && baseZ === 0, 'Expected a grounded object in a leaf');
+      check(id !== undefined && !!group && baseZ === 0, 'Expected a grounded object in a leaf');
       const item: Endpoint = {
         u: objU,
         v: objV,
