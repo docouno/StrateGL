@@ -895,7 +895,7 @@ test('keeps the focus dashes visible far along a diamond side', async ({ page })
         0,
       );
       step();
-      return Array.from({ length: 60 }, (_, i) => pixel(290 + i, 288)[0]);
+      return Array.from({ length: 60 }, (_, i) => pixel(290 + i, 288)[0]!);
     };
     const base = look(0);
     engine.interaction.setFocus('a');
