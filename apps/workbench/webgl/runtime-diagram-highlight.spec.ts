@@ -1,0 +1,568 @@
+import { expect, test } from '@playwright/test';
+import {
+  connection,
+  down,
+  draw,
+  fork,
+  openDiagram,
+  segment,
+  step,
+  top,
+} from './diagram-fixture.js';
+import { delivery, limits, version } from './pyramid-fixture.js';
+import { runtimePage, startFrames } from './runtime-fixture.js';
+
+const accent = [81, 204, 195, 255];
+const paths = [
+  ['check-one', 'one-join', 'join-end'],
+  ['check-two', 'two-join', 'join-end'],
+] as const;
+
+test('lights the requested union once, including shared tips and disjoint connections', async ({
+  page,
+}) => {
+  await openDiagram(page);
+  const proof = await page.evaluate(([left, right]) => {
+    const { engine, step, pixel, trace, submissions } = window.runtimeLab;
+    const baseBuffers = new Set(trace.writes.filter((w) => !w.label).map((w) => w.buffer));
+    const firstWrite = trace.writes.length;
+    function inspect() {
+      const stats = step();
+      const colors = (...pairs: [number, number][]) => pairs.map(([x, y]) => pixel(x, y));
+      return {
+        id: stats.frameId,
+        rows: stats.submittedInstances,
+        actual: submissions.at(-1)!.instances,
+        edge: stats.edgeHighlight,
+        highlighted: engine.highlightedEdgeId,
+        left: colors([224, 180], [224, 300], [221, 222], [227, 222]),
+        right: colors(
+          [350, 96],
+          [410, 96],
+          [416, 103],
+          [416, 186],
+          [416, 300],
+          [409, 324],
+          [310, 324],
+          [413, 222],
+          [419, 222],
+        ),
+        common: colors([224, 348], [221, 366], [227, 366], [224, 444], [221, 462], [227, 462]),
+        blank: colors([320, 180], [240, 348], [232, 288]),
+      };
+    }
+    const base = inspect();
+    const ids: string[] = [...left];
+    engine.setDiagramHighlight(ids);
+    ids[0] = 'stale';
+    const a = inspect();
+    engine.setDiagramHighlight([...left, ...left].reverse());
+    const errors = [['check-one', 'missing'], [null], null, Array<string>(1), 'check-one'].map(
+      (value) => {
+        try {
+          engine.setDiagramHighlight(value as string[]);
+          return false;
+        } catch (error) {
+          return error instanceof RangeError;
+        }
+      },
+    );
+    const retained = inspect();
+    engine.setDiagramHighlight([]);
+    engine.setDiagramHighlight(right);
+    const b = inspect();
+    engine.setDiagramHighlight([...left, ...right]);
+    const both = inspect();
+    engine.setDiagramHighlight(['check-one', 'join-end']);
+    const separate = inspect();
+    engine.setDiagramHighlight([]);
+    const reset = inspect();
+    const writes = trace.writes.slice(firstWrite).filter((w) => baseBuffers.has(w.buffer));
+    const labels = trace.labelUploads;
+    engine.dispose();
+    return {
+      base,
+      a,
+      retained,
+      errors,
+      b,
+      both,
+      separate,
+      reset,
+      writes,
+      labels,
+      leaks: trace.createdBuffers - trace.deletedBuffers,
+    };
+  }, paths);
+  const { base, a, retained, errors, b, both, separate, reset } = proof;
+  expect(errors).toEqual([true, true, true, true, true]);
+  expect(retained).toEqual(a);
+  expect([base, a, b, both, separate, reset].map((f) => f.rows)).toEqual([59, 69, 71, 75, 65, 59]);
+  for (const frame of [base, a, b, both, separate, reset]) {
+    expect(frame.edge).toBeNull();
+    expect(frame.highlighted).toBeNull();
+    expect(frame.actual).toBe(frame.rows);
+    expect(frame.blank).toEqual(base.blank);
+  }
+  for (const pixels of [a.left, b.right, a.common, b.common, both.left, both.right, both.common]) {
+    for (const p of pixels) {
+      expect(p).toEqual(accent);
+    }
+  }
+  for (const p of [...base.left, ...base.right, ...base.common]) {
+    expect(p).not.toEqual(base.blank[0]);
+  }
+  expect(a.right).toEqual(base.right);
+  expect(b.left).toEqual(base.left);
+  expect(separate.left[0]).toEqual(accent);
+  expect(separate.left[1]).toEqual(base.left[1]);
+  expect(separate.common.slice(0, 3)).toEqual(base.common.slice(0, 3));
+  expect(separate.common.slice(3)).toEqual(a.common.slice(3));
+  expect(reset).toEqual({ ...base, id: base.id + 5 });
+  expect(proof).toMatchObject({ writes: [], labels: 1, leaks: 0 });
+});
+
+test('coordinates a path change during upload, replacement and cancellation', async ({ page }) => {
+  const diagram = draw(fork());
+  await openDiagram(page, diagram);
+  const proof = await page.evaluate(
+    ({ diagram, paths: [a, b] }) => {
+      const lab = window.runtimeLab;
+      const { engine, step, pixel, api, trace } = lab;
+      const first = step();
+      let interrupted = false;
+      lab.afterUpload = ({ label, method }) => {
+        if (!label && method === 'bufferData') {
+          delete lab.afterUpload;
+          interrupted = true;
+          engine.setDiagramHighlight(b);
+        }
+      };
+      engine.setDiagramHighlight(a);
+      const aborted = step();
+      const retry = step();
+      const right = pixel(416, 180);
+      engine.setWorldPack(api.Prisms);
+      const pack = step();
+      const preserved = pixel(416, 180);
+      const bad = structuredClone(diagram);
+      Object.assign(bad.steps[0]!, { text: '😃' });
+      let rejected = false;
+      try {
+        engine.setScene(bad);
+      } catch (error) {
+        rejected = error instanceof RangeError;
+      }
+      const failed = step();
+      engine.setScene(diagram);
+      const clear = step();
+      const cleared = pixel(416, 180);
+      engine.setScene(null);
+      let unavailable = false;
+      try {
+        engine.setDiagramHighlight([]);
+      } catch (error) {
+        unavailable = error instanceof RangeError;
+      }
+      engine.dispose();
+      return {
+        first,
+        aborted,
+        retry,
+        pack,
+        failed,
+        clear,
+        right,
+        preserved,
+        cleared,
+        rejected,
+        unavailable,
+        interrupted,
+        leaks: trace.createdBuffers - trace.deletedBuffers,
+      };
+    },
+    { diagram, paths },
+  );
+  expect(proof).toMatchObject({
+    interrupted: true,
+    rejected: true,
+    unavailable: true,
+    leaks: 0,
+    right: accent,
+    preserved: accent,
+  });
+  expect(proof.aborted.frameId).toBe(proof.first.frameId);
+  expect(proof.retry.submittedInstances).toBe(71);
+  expect(proof.pack.submittedInstances).toBe(71);
+  expect(proof.failed.frameId).toBe(proof.pack.frameId);
+  expect(proof.clear.submittedInstances).toBe(59);
+  expect(proof.cleared).not.toEqual(accent);
+});
+
+test('draws the supplied detour and its middle across a chunk cut with both steps offscreen', async ({
+  page,
+}) => {
+  const u = 1e6,
+    v = -1e6;
+  const diagram = draw({
+    containerId: 'sheet',
+    steps: [step('x', u, v, [down()]), step('y', u, v + 58, [top()])],
+    segments: [
+      segment('s', u, v + 1, u, v + 3),
+      segment('east', u, v + 3, u + 3, v + 3),
+      segment('drop', u + 3, v + 3, u + 3, v + 56),
+      segment('west', u + 3, v + 56, u, v + 56),
+      segment('t', u, v + 56, u, v + 58),
+    ],
+    connections: [connection('x', 'y', 's', 'east', 'drop', 'west', 't')],
+  });
+  await openDiagram(page, diagram, u, v + 31.5);
+  const result = await page.evaluate(() => {
+    const { engine, step, pixel } = window.runtimeLab;
+    function inspect() {
+      const stats = step();
+      return {
+        visible: stats.visibleInstances,
+        rows: stats.submittedInstances,
+        across: [0, 1, 100, 286, 287, 288, 289, 430, 574, 575].map((y) => pixel(464, y)),
+        unused: pixel(320, 288),
+        field: pixel(325, 288),
+      };
+    }
+    const base = inspect();
+    engine.setDiagramHighlight(['x-y']);
+    return { base, active: inspect() };
+  });
+  expect(result.base.visible).toBe(0);
+  expect(result.active.rows - result.base.rows).toBe(2);
+  expect(result.active.unused).toEqual(result.base.field);
+  for (const color of result.base.across) {
+    expect(color).not.toEqual(result.base.field);
+  }
+  for (const color of result.active.across) {
+    expect(color).toEqual(accent);
+  }
+});
+
+for (const dpr of [1, 2]) {
+  test.describe('parallel lines at DPR ' + dpr, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test('hides indistinguishable paths together and retains the request down to the threshold', async ({
+      page,
+    }) => {
+      const diagram = draw({
+        containerId: 'sheet',
+        steps: [
+          step('x', 0, 0, [down(), { ...down(), id: 'a', u: 1.75 }]),
+          step('y', 0, 5, [top(), { ...top(), id: 'b', u: 1.75 }]),
+        ],
+        segments: [segment('first', 0, 1, 0, 5), segment('second', 0.25, 1, 0.25, 5)],
+        connections: [
+          connection('x', 'y', 'first'),
+          {
+            id: 'other',
+            directed: false,
+            segments: ['second'],
+            source: { entityId: 'x', portId: 'a' },
+            target: { entityId: 'y', portId: 'b' },
+          },
+        ],
+      });
+      await openDiagram(page, diagram, 0, 3);
+      const samples = await page.evaluate(() => {
+        const { engine, step, pixel, trace, submissions } = window.runtimeLab;
+        engine.setDiagramHighlight(['x-y']);
+        engine.interaction.select('x');
+        return [3, 15.99, 16, 23.99, 24, 48, 96].map((zoom) => {
+          engine.flyTo({ centerU: 0, centerV: 3, zoom }, 0);
+          const { submittedInstances, idle } = step();
+          return {
+            rows: submittedInstances,
+            actual: submissions.at(-1)!.instances,
+            idle,
+            selection: engine.interaction.selection,
+            uploads: trace.labelUploads,
+            field: pixel(318 - zoom, 288),
+            line: pixel(320, 288),
+            middle: pixel(320 + zoom / 8, 288),
+            other: pixel(320 + zoom / 4, 288),
+          };
+        });
+      });
+      expect(samples.map((s) => s.rows)).toEqual([13, 13, 16, 16, 22, 22, 22]);
+      for (const [i, sample] of samples.entries()) {
+        expect(sample).toMatchObject({
+          idle: true,
+          selection: ['x'],
+          uploads: 1,
+          actual: sample.rows,
+        });
+        if (i < 2) {
+          expect(sample.line).toEqual(sample.field);
+          expect(sample.other).toEqual(sample.field);
+        } else {
+          expect(sample.line).toEqual(accent);
+          expect(sample.other).not.toEqual(accent);
+          expect(sample.other).not.toEqual(sample.field);
+          expect(sample.middle).toEqual(sample.field);
+        }
+      }
+    });
+  });
+}
+
+test('restores only the latest request or replacement after context loss and returns to idle', async ({
+  page,
+}) => {
+  const diagram = draw(fork());
+  await openDiagram(page, diagram);
+  for (const action of ['replace-path', 'clear', 'replace-sheet'] as const) {
+    const suspended = await page.evaluate(
+      async ({ diagram, paths: [a, b], action }) => {
+        const { engine, step, gl, canvas, trace, resetTrace, ticks } = window.runtimeLab;
+        engine.setDiagramHighlight(a);
+        const last = step();
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const lost = new Promise((done) =>
+          canvas.addEventListener('webglcontextlost', done, { once: true }),
+        );
+        ext.loseContext();
+        await lost;
+        resetTrace();
+        engine.setDiagramHighlight(b);
+        if (action === 'replace-sheet') {
+          engine.setScene(diagram);
+          engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+        } else if (action === 'clear') {
+          engine.setDiagramHighlight([]);
+        }
+        await ticks(2);
+        const result = {
+          id: last.frameId,
+          state: engine.getStats().state,
+          writes: trace.writes.length,
+          requests: trace.requests,
+          draws: trace.draws,
+        };
+        ext.restoreContext();
+        return result;
+      },
+      { diagram, paths, action },
+    );
+    expect(suspended).toMatchObject({ state: 'lost', writes: 0, requests: 0, draws: 0 });
+    await startFrames(page, suspended.id);
+    const shown = await page.evaluate(async () => {
+      const { engine, trace, step, pixel, ticks } = window.runtimeLab;
+      const frame = engine.getStats(),
+        requests = trace.requests;
+      await ticks(2);
+      const after = step(1000);
+      return {
+        id: frame.frameId,
+        idle: after.idle,
+        latest: after.frameId,
+        state: after.state,
+        extra: trace.requests - requests,
+        rows: after.submittedInstances,
+        left: pixel(224, 180),
+        right: pixel(416, 180),
+      };
+    });
+    expect(shown).toMatchObject({
+      id: suspended.id + 1,
+      latest: suspended.id + 1,
+      idle: true,
+      state: 'ready',
+      extra: 0,
+      rows: action === 'replace-path' ? 71 : 59,
+    });
+    expect(shown.left).not.toEqual(accent);
+    if (action === 'replace-path') {
+      expect(shown.right).toEqual(accent);
+    } else {
+      expect(shown.right).toEqual(shown.left);
+    }
+  }
+});
+
+test('keeps graph, pending source and map routing lifetimes separate from a sheet', async ({
+  page,
+}) => {
+  const { root, cache, bytes } = delivery();
+  const diagram = draw(fork());
+  await openDiagram(page, diagram);
+  const proof = await page.evaluate(
+    async ({ diagram, paths, root, cache, bytes, limits, version }) => {
+      const { engine, layout, step, ticks, trace } = window.runtimeLab;
+      const input = {
+        containers: [{ id: 'map', parentId: null }],
+        nodes: [
+          { id: 'a', containerId: 'map' },
+          { id: 'b', containerId: 'map' },
+        ],
+        landmarks: [],
+        edges: [
+          { id: 'pair', source: { entityId: 'a' }, target: { entityId: 'b' }, directed: true },
+        ],
+      };
+      const options = { lod: { maxInstances: 32000 } };
+      const map = layout.packScene(layout.layoutGraph(input));
+      engine.setDiagramHighlight(paths[0]);
+      step();
+      engine.setScene(map, { routing: true });
+      engine.setEdgeHighlight('pair');
+      const onMap = step();
+      let rejected = false;
+      try {
+        engine.setDiagramHighlight(paths[0]);
+      } catch (error) {
+        rejected = error instanceof RangeError;
+      }
+      engine.setDebug({ footprint: true, ports: true, origin: true });
+      engine.setScene(diagram);
+      const offMap = engine.highlightedEdgeId;
+      engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+      const first = step();
+      engine.setDiagramHighlight(paths[0]);
+      step();
+      engine.setGraph({ input, version }, options);
+      engine.setScene(diagram);
+      await ticks(2);
+      engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+      const second = step();
+      engine.setDiagramHighlight(paths[1]);
+      step();
+      let finish!: (value: ArrayBuffer) => void;
+      let cancelled = false;
+      engine.setScene(
+        {
+          limits,
+          cache,
+          source: {
+            root,
+            locate: () => Promise.resolve(null),
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected request')),
+            loadPart(_ref, signal) {
+              signal.addEventListener('abort', () => {
+                cancelled = true;
+              });
+              return new Promise<ArrayBuffer>((resolve) => {
+                finish = resolve;
+              });
+            },
+          },
+        },
+        options,
+      );
+      await ticks(1);
+      const loading = engine.getStats().pyramid?.state;
+      const invalid = structuredClone(diagram);
+      Object.assign(invalid.steps[0]!, { text: '' });
+      try {
+        engine.setScene(invalid);
+      } catch {
+        /* still loading */
+      }
+      const before = cancelled;
+      engine.setScene(diagram);
+      finish(Uint8Array.from(bytes).buffer);
+      await ticks(2);
+      engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 48 }, 0);
+      const third = step();
+      engine.setDiagramHighlight(paths[1]);
+      const current = step();
+      engine.dispose();
+      return {
+        map: onMap.edgeHighlight?.edgeId,
+        rejected,
+        offMap,
+        loading,
+        before,
+        cancelled,
+        rows: [first, second, third, current].map((s) => s.submittedInstances),
+        idle: current.idle,
+        pyramid: current.pyramid,
+        leaks: trace.createdBuffers - trace.deletedBuffers,
+      };
+    },
+    { diagram, paths, root, cache, bytes, limits, version },
+  );
+  expect(proof).toEqual({
+    map: 'pair',
+    rejected: true,
+    offMap: null,
+    loading: 'loading',
+    before: false,
+    cancelled: true,
+    rows: [59, 59, 59, 71],
+    idle: true,
+    pyramid: null,
+    leaks: 0,
+  });
+});
+
+test('draws the full row allowance with every contour selected and map debug enabled', async ({
+  page,
+}) => {
+  const ports = Array.from({ length: 512 }, (_, i) => ({ ...top(), id: String(i), u: i / 10 }));
+  // A 4 by 4 field, 16 perimeter sections, 48 pairs of outlines and 31,584 glyphs.
+  const diagram = draw({
+    containerId: 'sheet',
+    steps: Array.from({ length: 48 }, (_, i) => ({
+      ...step(String(i), 0, 1.25 * i, i === 0 ? ports : []),
+      u: 0,
+      text: 'i'.repeat(658),
+      footprint: [62, 1],
+    })),
+    segments: [],
+    connections: [],
+  });
+  await runtimePage(page, { manual: true });
+  await page.evaluate((diagram) => {
+    const { host, mount, layout, scene } = window.runtimeLab;
+    host.style.width = '1536px';
+    host.style.height = '1536px';
+    const engine = mount({ scene: layout.packScene(scene()) });
+    engine.setDebug({ footprint: true, ports: true, origin: true });
+    engine.setScene(diagram);
+    engine.flyTo({ centerU: 31, centerV: 30, zoom: 24 }, 0);
+    engine.interaction.select('sheet');
+    for (const { id } of diagram.steps) {
+      engine.interaction.select(id, 'add');
+    }
+  }, diagram);
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step, submissions, area, trace, layout, scene } = window.runtimeLab;
+    const before = engine.getStats();
+    const actual = submissions.at(-1)!.instances;
+    const glyphs = trace.labelDraws.at(-1)!.instances;
+    const crop = area(24, 288, 64, 100);
+    engine.setDebug({ footprint: false, ports: false, origin: false });
+    const off = step();
+    const same = area(24, 288, 64, 100).every((v, i) => v === crop[i]);
+    engine.setDebug({ footprint: true, ports: true, origin: true });
+    const on = step();
+    engine.setScene(layout.packScene(scene()));
+    engine.interaction.select('test-0');
+    const map = step().submittedInstances;
+    engine.setDebug({ footprint: false, ports: false, origin: false });
+    const plain = step().submittedInstances;
+    engine.dispose();
+    return {
+      actual,
+      glyphs,
+      same,
+      rows: [before, off, on].map((s) => s.submittedInstances),
+      map,
+      plain,
+    };
+  });
+  expect(proof).toMatchObject({
+    actual: 32000,
+    rows: [32000, 32000, 32000],
+    glyphs: 31584,
+    same: true,
+  });
+  expect(proof.map).toBeGreaterThan(proof.plain);
+});

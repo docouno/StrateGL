@@ -10,6 +10,7 @@ import {
   type PlanDiagram,
   type Port,
 } from '../src/layout.js';
+import { packDiagram } from '../src/runtime/diagram.js';
 import { checkDiagram } from '../src/layout/diagram.js';
 import { measureLabel } from '../src/labels/font.js';
 
@@ -320,4 +321,54 @@ it('bounds all potential rows before expanding a huge field', () => {
   expect(field(width).steps).toHaveLength(1);
   expect(() => field(width, 'ab')).toThrow(/budget/);
   expect(() => field(2 ** 32 - 1)).toThrow(RangeError);
+});
+
+it('packs each stroke once and preserves the exact port and section coordinates in either direction', () => {
+  const joined = packDiagram(checkDiagram(draw()));
+  expect(joined.corridorIds).toEqual(['a', 'b', 'turn', 'tail']);
+  expect(joined.edges.map((e) => e.id)).toEqual(['left', 'right']);
+  expect(joined.edgeSpans.startU).toHaveLength(0);
+  for (const sign of [-1, 1]) {
+    const u = sign * 1e6,
+      v = -u;
+    const source = step('a', u, v, sign > 0 ? port('vMax', 1.375, 1) : port('vMin', 1.375, 0));
+    const target = step(
+      'b',
+      u,
+      v + sign * 40,
+      sign > 0 ? port('vMin', 1.375, 0) : port('vMax', 1.375, 1),
+    );
+    const from = v + source.ports[0]!.v;
+    const to = target.v + target.ports[0]!.v;
+    const snapshot = packDiagram(
+      checkDiagram(
+        draw({
+          steps: [source, target],
+          segments: [line('long', u + 1.375, from, u + 1.375, to)],
+          connections: [link('pair', 'a', 'b', 'long')],
+        }),
+      ),
+    );
+    const { corridorSpans: spans } = snapshot;
+    expect([...spans.startV]).toEqual([from]);
+    expect([...spans.endV]).toEqual([to]);
+    const sections = snapshot.chunks
+      .map(({ nodes, corridors, origin }) => {
+        expect([...corridors.pathIndex]).toEqual([0]);
+        const rank = nodes.entityIndex[0];
+        if (rank !== undefined) {
+          const { ports } = snapshot.nodes[rank]!;
+          expect(nodes.u[0]! + ports[0]!.u).toBe(spans.startU[0]! - origin[0]!);
+          expect(nodes.v[0]! + ports[0]!.v).toBe((rank === 0 ? from : to) - origin[1]!);
+        }
+        return [corridors.t0[0]!, corridors.t1[0]!];
+      })
+      .sort((a, b) => a[0]! - b[0]!);
+    const cuts = sign > 0 ? [0, 14.5 / 39, 30.5 / 39, 1] : [0, 8.5 / 39, 24.5 / 39, 1];
+    expect(sections).toHaveLength(3);
+    for (const [index, section] of sections.entries()) {
+      expect(section[0]).toBeCloseTo(cuts[index]!, 14);
+      expect(section[1]).toBeCloseTo(cuts[index + 1]!, 14);
+    }
+  }
 });

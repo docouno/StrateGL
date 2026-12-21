@@ -39,7 +39,12 @@ import { DynamicText } from '../labels/dynamic-text.js';
 import { createLabelPlacer, type LabelPlacer } from '../labels/placement.js';
 import type { PlanDiagram } from '../layout/diagram-model.js';
 import { checkDiagram } from '../layout/diagram.js';
-import { isDiagram, packDiagram } from './diagram.js';
+import {
+  isDiagram,
+  packDiagram,
+  prepareDiagramHighlight,
+  type DiagramHighlight,
+} from './diagram.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -257,6 +262,8 @@ export interface Engine {
   readonly interaction: EngineInteraction;
   readonly highlightedEdgeId: string | null;
   setEdgeHighlight(edgeId: string | null): void;
+  /** Highlight the supplied connections on the installed diagram. Pass [] to clear. */
+  setDiagramHighlight(connectionIds: readonly string[]): void;
   readonly specimens: readonly AssemblySpecimen[];
   setGraph(source: GraphSource, options: GraphOptions): GraphInstallation;
   revokeGraph(): void;
@@ -296,6 +303,11 @@ type Fit = {
   readonly automatic: boolean;
 };
 const borrowed = new WeakSet<SceneSnapshot>();
+type RequestedRoute = RequestedEdge | DiagramHighlight;
+
+function mapEdge(route: RequestedRoute | undefined): RequestedEdge | undefined {
+  return route && 'edgeId' in route ? route : undefined;
+}
 
 function fitTargetBounds(
   bounds: Bounds,
@@ -647,8 +659,8 @@ export function installEngine(
     heightCss: 0,
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
-  let requested: RequestedEdge | undefined;
-  let residentEdge: RequestedEdge | undefined;
+  let requested: RequestedRoute | undefined;
+  let residentRoute: RequestedRoute | undefined;
   let patchGeneration = 0;
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const sample: Mutable<FrameStats> = {
@@ -1427,16 +1439,17 @@ export function installEngine(
               candidate!,
               camera,
               preparedLod!.mandatoryRemaining,
-              residentEdge,
+              mapEdge(residentRoute),
             )
           : requested;
-      const edge = typeof prepared === 'string' ? undefined : prepared;
+      const route = typeof prepared === 'string' ? undefined : prepared;
+      const edge = mapEdge(route);
       let edgeStatus: EdgeHighlight['status'] | undefined =
         typeof prepared === 'string' ? prepared : undefined;
-      if (edge !== residentEdge) {
+      if (route !== residentRoute) {
         renderer.batchSceneChunks(() => {
-          const previous = residentEdge;
-          residentEdge = undefined;
+          const previous = residentRoute;
+          residentRoute = undefined;
           previous?.release(renderer);
           // A pack change replaces the local binding but preserves the
           // requested path. Text-only changes keep the same map detail cut.
@@ -1444,13 +1457,13 @@ export function installEngine(
             !backendFailed() &&
             (trace
               ? stillCurrent() && trace.edge === selected && frameNonTextIntact()
-              : requested === edge);
-          if (edge && isCurrent()) {
-            residentEdge = edge;
-            edge.install(renderer, isCurrent);
-            if (residentEdge === edge && !isCurrent()) {
-              residentEdge = undefined;
-              edge.release(renderer);
+              : requested === route);
+          if (route && isCurrent()) {
+            residentRoute = route;
+            route.install(renderer, isCurrent);
+            if (residentRoute === route && !isCurrent()) {
+              residentRoute = undefined;
+              route.release(renderer);
             }
           }
         }, true);
@@ -1484,7 +1497,9 @@ export function installEngine(
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
         }
         drawIds.length = draws;
-        if (edge) {
+        if (route && 'appendVisible' in route) {
+          route.appendVisible(chunks, camera.zoom, drawIds);
+        } else if (edge) {
           edgeStatus = edge.admit(camera, Infinity);
           if (edgeStatus === 'shown') {
             edge.append(drawIds);
@@ -1884,7 +1899,7 @@ export function installEngine(
 
   function clearSceneBindings(nextFit: Fit | null): {
     readonly previous: SceneBinding | null;
-    readonly edge: RequestedEdge | undefined;
+    readonly edge: RequestedRoute | undefined;
     readonly disposeHighlights: () => void;
     readonly pending: { abort(): void } | undefined;
     readonly pose: CameraPose | undefined;
@@ -1942,8 +1957,8 @@ export function installEngine(
     if (previous?.kind === 'explicit') {
       borrowed.delete(previous.source);
     }
-    const edge = residentEdge;
-    residentEdge = undefined;
+    const edge = residentRoute;
+    residentRoute = undefined;
     requested = undefined;
     // Both layers may still own GPU pages during a frame publication.
     // Release them in the same backend batch as the outgoing scene.
@@ -2198,8 +2213,8 @@ export function installEngine(
         }
         highlights = targets ? undefined : nextHighlights;
         if (!changingPack) {
-          const edge = residentEdge;
-          residentEdge = undefined;
+          const edge = residentRoute;
+          residentRoute = undefined;
           requested = undefined;
           edge?.release(renderer);
         }
@@ -2468,8 +2483,9 @@ export function installEngine(
                 const renderer = backend!;
                 renderer.commitSceneChunks(() => {
                   for (const id of partIds) {
-                    if (residentEdge?.anchors && usesPart(residentEdge.anchors, id)) {
-                      residentEdge.anchors = undefined;
+                    const edge = mapEdge(residentRoute);
+                    if (edge?.anchors && usesPart(edge.anchors, id)) {
+                      edge.anchors = undefined;
                     }
                     active.evict(id, renderer);
                   }
@@ -2892,7 +2908,7 @@ export function installEngine(
       return disposed ? [] : world.specimens;
     },
     get highlightedEdgeId() {
-      return cache?.trace.edge?.id ?? requested?.edgeId ?? null;
+      return cache?.trace.edge?.id ?? mapEdge(requested)?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
       alive();
@@ -2905,7 +2921,7 @@ export function installEngine(
         'Diagrams do not accept map edge requests',
       );
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
-      if ((requested?.edgeId ?? null) === edgeId) {
+      if ((mapEdge(requested)?.edgeId ?? null) === edgeId) {
         return;
       }
       let next: RequestedEdge | undefined;
@@ -2917,6 +2933,29 @@ export function installEngine(
           edgeId,
           scene.lod?.budget ?? Infinity,
         );
+      }
+      requested = next;
+      if (preparing) {
+        framePatched = true;
+      }
+      invalidate();
+    },
+    setDiagramHighlight(connectionIds) {
+      alive();
+      check(
+        !graphHost.active && scene?.kind === 'explicit' && scene.drawing !== undefined,
+        'Expected an installed diagram',
+      );
+      const current = scene;
+      const prior = requested;
+      const next = prepareDiagramHighlight(
+        scene.drawing,
+        scene.snapshot,
+        connectionIds,
+        prior && 'ids' in prior ? prior : undefined,
+      );
+      if (scene !== current || requested !== prior || next === prior) {
+        return;
       }
       requested = next;
       if (preparing) {
@@ -3221,11 +3260,11 @@ export function installEngine(
           cache?.trace.resetAnchors();
           if (
             backend &&
-            residentEdge &&
-            (scene?.storage === 'pyramid' || residentEdge !== requested)
+            residentRoute &&
+            (scene?.storage === 'pyramid' || residentRoute !== requested)
           ) {
-            const previous = residentEdge;
-            residentEdge = undefined;
+            const previous = residentRoute;
+            residentRoute = undefined;
             previous.release(backend);
           }
         },

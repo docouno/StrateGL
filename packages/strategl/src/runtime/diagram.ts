@@ -15,7 +15,8 @@ import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderChunk, RenderView, PolylineBatch } from '../render/backend.js';
 import { LABEL_STRIDE, lightLabelInk, type LabelBatches } from '../render/label-batch.js';
 import type { DirectPages } from './scene.js';
-import { appendPaths } from './ground.js';
+import { appendPaths, type RouteCell } from './ground.js';
+import { routeOverlay, type RouteOverlay } from './routing.js';
 import { addPolyline, stepPath } from './lines.js';
 
 export function isDiagram(scene: unknown): scene is PlanDiagram {
@@ -92,12 +93,16 @@ function stroke(rows: number[]): PolylineBatch {
   return { segments: new Float64Array(rows), color: 'outline', width: 1.5, widthUnit: 'css' };
 }
 
-function arrowsForChunk(drawing: CheckedDiagram, chunk: Chunk): number[] {
+function arrowsForChunk(
+  drawing: CheckedDiagram,
+  chunk: Chunk,
+  selected?: ReadonlySet<number>,
+): number[] {
   const rows: number[] = [];
   const { pathIndex, t1 } = chunk.corridors;
   for (let row = 0; row < pathIndex.length; row++) {
     const index = pathIndex[row]!;
-    if (t1[row] !== 1 || !drawing.arrows.has(index)) {
+    if (t1[row] !== 1 || !drawing.arrows.has(index) || (selected && !selected.has(index))) {
       continue;
     }
     const { from, to } = drawing.diagram.segments[index]!;
@@ -190,7 +195,7 @@ export function prepareDiagramPages(
     },
     prepareText(view, chunks) {
       const { camera } = view;
-      if (camera.zoom < diagramReadingZoom / 2) {
+      if (!tipsVisible(camera.zoom)) {
         return undefined;
       }
       const em = diagramEm * Math.min(1, camera.zoom / diagramReadingZoom);
@@ -242,14 +247,114 @@ export function prepareDiagramPages(
       for (const index of chunks) {
         const page = pages[index]!;
         out[count++] = page.prefix;
-        if (page.lineId && gap * zoom >= 4) {
+        if (page.lineId && linksVisible(gap, zoom)) {
           out[count++] = page.lineId;
         }
-        if (page.arrowId && zoom >= diagramReadingZoom / 2) {
+        if (page.arrowId && tipsVisible(zoom)) {
           out[count++] = page.arrowId;
         }
       }
       return count;
+    },
+  };
+}
+
+function linksVisible(gap: number, zoom: number): boolean {
+  return gap * zoom >= 4;
+}
+
+function tipsVisible(zoom: number): boolean {
+  return zoom >= diagramReadingZoom / 2;
+}
+
+export interface DiagramHighlight extends RouteOverlay {
+  readonly ids: ReadonlySet<string>;
+  appendVisible(chunks: readonly number[], zoom: number, out: string[]): void;
+}
+
+export function prepareDiagramHighlight(
+  drawing: CheckedDiagram,
+  snapshot: SceneSnapshot,
+  input: readonly string[],
+  previous?: DiagramHighlight,
+): DiagramHighlight | undefined {
+  check(Array.isArray(input), 'Expected an array of diagram connection IDs');
+  const ids = new Set<string>();
+  let same = previous !== undefined;
+  for (let i = 0; i < input.length; i++) {
+    const field = Object.getOwnPropertyDescriptor(input, i);
+    const id: unknown = field?.value;
+    check(typeof id === 'string' && drawing.paths.has(id), `Invalid diagram connection at [${i}]`);
+    ids.add(id);
+    if (same && !previous?.ids.has(id)) {
+      same = false;
+    }
+  }
+  if (!ids.size) {
+    return undefined;
+  }
+  if (same && ids.size === previous?.ids.size) {
+    return previous;
+  }
+  const selected = new Set<number>();
+  for (const id of ids) {
+    for (const segment of drawing.paths.get(id)!) {
+      selected.add(segment);
+    }
+  }
+  return diagramOverlay(drawing, snapshot, ids, selected);
+}
+
+// A path is an explicit union. Preserve the full encoded span and each
+// chunk's cut parameters, even when both endpoint steps are offscreen.
+function diagramOverlay(
+  drawing: CheckedDiagram,
+  snapshot: SceneSnapshot,
+  ids: Set<string>,
+  selected: Set<number>,
+): DiagramHighlight {
+  const { gap } = drawing;
+  const cells = new Map<string, RouteCell>();
+  const locations = new Map<number, { line: number; tip: number }>();
+  for (let i = 0; i < snapshot.chunks.length; i++) {
+    const chunk = snapshot.chunks[i]!;
+    if (!chunk.corridors.pathIndex.length) {
+      continue;
+    }
+    const originU = chunk.origin[0]!,
+      originV = chunk.origin[1]!;
+    const rows: number[] = [];
+    appendPaths(rows, originU, originV, chunk.corridors, snapshot.corridorSpans, selected);
+    if (!rows.length) {
+      continue;
+    }
+    const line = cells.size;
+    cells.set('lines:' + i, { originU, originV, rows });
+    const arrows = arrowsForChunk(drawing, chunk, selected);
+    const tip = arrows.length ? cells.size : -1;
+    if (arrows.length) {
+      cells.set('arrows:' + i, { originU, originV, rows: arrows });
+    }
+    locations.set(i, { line, tip });
+  }
+  const pages: string[] = [];
+  return {
+    ids,
+    ...routeOverlay(cells, pages),
+    appendVisible(chunks, zoom, out) {
+      if (!linksVisible(gap, zoom)) {
+        return;
+      }
+      for (const index of chunks) {
+        const location = locations.get(index);
+        if (!location) {
+          continue;
+        }
+        out.push(pages[location.line]!);
+        if (location.tip >= 0 && tipsVisible(zoom)) {
+          out.push(pages[location.tip]!);
+        }
+      }
     },
   };
 }

@@ -271,6 +271,10 @@ const source: PyramidSource = {
 };
 declare const signal: AbortSignalLike;
 runtime.setScene(diagram);
+runtime.setDiagramHighlight(['one', 'two'] as const);
+runtime.setDiagramHighlight([]);
+// @ts-expect-error A diagram highlight is a collection of connection IDs.
+runtime.setDiagramHighlight('one');
 runtime.setScene({ source, limits, cache: limits }, { lod: { maxInstances: 32_000 } });
 const navigation: PyramidNavigation | null = runtime.pyramid;
 if (navigation) {

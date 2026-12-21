@@ -20,12 +20,15 @@ export interface EdgeHighlight {
   readonly status: 'shown' | 'portal' | 'hidden' | 'budget' | 'blocked';
 }
 
-export interface RequestedEdge {
+export interface RouteOverlay {
+  install(this: void, backend: RouteBackend, isCurrent: () => boolean): void;
+  release(backend: RouteBackend): void;
+}
+
+export interface RequestedEdge extends RouteOverlay {
   readonly edgeId: string;
   readonly cost: number;
   anchors: RouteAnchors | undefined;
-  install(backend: RouteBackend, isCurrent: () => boolean): void;
-  release(backend: RouteBackend): void;
   admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
   append(out: string[]): void;
 }
@@ -148,13 +151,32 @@ function routePages(
   admit: RequestedEdge['admit'],
   anchors?: RequestedEdge['anchors'],
 ): RequestedEdge {
-  let pending: Map<string, RouteCell> | undefined = sliced?.cells;
   const pages: string[] = [];
+  const overlay = routeOverlay(sliced?.cells, pages);
   return {
     edgeId,
     cost: sliced?.cost ?? 0,
     admit,
     anchors,
+    install: overlay.install,
+    release(backend) {
+      this.anchors = undefined;
+      overlay.release(backend);
+    },
+    append(out) {
+      for (let i = 0; i < pages.length; i++) {
+        out.push(pages[i]!);
+      }
+    },
+  };
+}
+
+/** Keep only installed page IDs once the backend owns the line data. */
+export function routeOverlay(
+  pending: Map<string, RouteCell> | undefined,
+  pages: string[],
+): RouteOverlay {
+  return {
     install(backend, isCurrent) {
       if (!pending) {
         return;
@@ -180,14 +202,8 @@ function routePages(
     },
     release(backend) {
       pending = undefined;
-      this.anchors = undefined;
       while (pages.length) {
         backend.setChunk(pages.pop()!, null);
-      }
-    },
-    append(out) {
-      for (let i = 0; i < pages.length; i++) {
-        out.push(pages[i]!);
       }
     },
   };

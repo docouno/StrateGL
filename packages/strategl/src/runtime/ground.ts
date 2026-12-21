@@ -63,6 +63,7 @@ export function appendPaths(
   originV: number,
   sections: SectionColumns,
   spans: PathSpanColumns,
+  selected?: ReadonlySet<number>,
 ): void {
   const { offsets, startU, startV, endU, endV, distance } = spans;
   const spanDirection = (i: number): Point => {
@@ -85,6 +86,9 @@ export function appendPaths(
       path !== undefined && i !== undefined && t0 !== undefined && t1 !== undefined,
       'Invalid or detached snapshot chunk',
     );
+    if (selected && !selected.has(path)) {
+      continue;
+    }
     const first = offsets[path];
     const nextOffset = offsets[path + 1];
     check(first !== undefined && nextOffset !== undefined, 'Invalid or detached snapshot chunk');

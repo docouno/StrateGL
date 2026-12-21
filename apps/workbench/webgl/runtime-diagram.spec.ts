@@ -1,86 +1,7 @@
-import { expect, test, type Page } from '@playwright/test';
-import type { DiagramLayout, DiagramStep, PlanDiagram, Port } from 'strategl';
-import { layoutDiagram } from 'strategl/layout';
+import { expect, test } from '@playwright/test';
+import type { PlanDiagram } from 'strategl';
+import { draw, fork, openDiagram, step } from './diagram-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
-
-function step(id: string, u: number, v: number, ports: Port[] = []): DiagramStep {
-  return { id, u: u - 1.5, v, footprint: [3, 1], shape: 'rectangle', text: id, ports };
-}
-function top(): Port {
-  return { id: 'in', u: 1.5, v: 0, side: 'vMin', z: 0 };
-}
-function down(v = 1): Port {
-  return { id: 'down', u: 1.5, v, side: 'vMax', z: 0 };
-}
-function connection(a: string, b: string, ...segments: string[]) {
-  return {
-    id: a + '-' + b,
-    source: { entityId: a, portId: 'down' },
-    target: { entityId: b, portId: 'in' },
-    segments,
-    directed: true,
-  };
-}
-function segment(id: string, x: number, y: number, u: number, v: number) {
-  return { id, from: { u: x, v: y }, to: { u, v } };
-}
-
-function fork(): DiagramLayout {
-  return {
-    containerId: 'sheet',
-    steps: [
-      {
-        ...step('check', 0, 0, [down(1.5), { id: 'right', u: 3, v: 0.75, z: 0, side: 'uMax' }]),
-        shape: 'diamond',
-        text: 'AV Йё',
-        footprint: [3, 1.5],
-      },
-      step('one', 0, 3.5, [top(), down()]),
-      step('two', 4, 3.5, [top(), down()]),
-      step('join', 0, 6.5, [top(), down()]),
-      step('end', 0, 8.5, [top()]),
-    ],
-    segments: [
-      segment('a', 0, 1.5, 0, 3.5),
-      segment('b', 1.5, 0.75, 4, 0.75),
-      segment('c', 4, 0.75, 4, 3.5),
-      segment('d', 0, 4.5, 0, 5.5),
-      segment('e', 4, 4.5, 4, 5.5),
-      segment('f', 4, 5.5, 0, 5.5),
-      segment('g', 0, 5.5, 0, 6.5),
-      segment('h', 0, 7.5, 0, 8.5),
-    ],
-    connections: [
-      { ...connection('check', 'one', 'a'), exit: { u: -0.75, v: 2.5, text: 'Да' } },
-      {
-        ...connection('check', 'two', 'b', 'c'),
-        source: { entityId: 'check', portId: 'right' },
-        exit: { u: 2.75, v: 0.125, text: 'Нет' },
-      },
-      connection('one', 'join', 'd', 'g'),
-      connection('two', 'join', 'e', 'f', 'g'),
-      connection('join', 'end', 'h'),
-    ],
-  };
-}
-
-function draw(layout: DiagramLayout): PlanDiagram {
-  return layoutDiagram(layout, (d) => d);
-}
-
-async function open(page: Page, diagram = draw(fork()), centerU = 2, centerV = 4.75) {
-  await runtimePage(page, { manual: true });
-  await page.evaluate(
-    ({ diagram, centerU, centerV }) => {
-      const { host, mount } = window.runtimeLab;
-      host.style.height = '576px';
-      const engine = mount({ scene: diagram, labelsVisible: false });
-      engine.flyTo({ centerU, centerV, zoom: 48 }, 0);
-    },
-    { diagram, centerU, centerV },
-  );
-  await startFrames(page);
-}
 
 test('mounts a validated plan, keeps the old frame on rejection and returns to a map', async ({
   page,
@@ -170,7 +91,7 @@ for (const dpr of [1, 2]) {
     test('draws the actual outline and text, and picks the diamond through its label', async ({
       page,
     }) => {
-      await open(page);
+      await openDiagram(page);
       const sample = await page.evaluate(() => {
         const { engine, trace, step, pixel, area, submissions } = window.runtimeLab;
         const stats = engine.getStats();
@@ -271,10 +192,10 @@ test('reconciles by step identity and discards a press spanning a replacement', 
   page,
 }) => {
   const original = draw(fork());
-  await open(page, original);
+  await openDiagram(page, original);
   const moved = draw({
     containerId: 'sheet',
-    steps: [step('one', 4, 3.5), step('new', 0, 3.5)],
+    steps: [step('new', 4, 3.5), step('one', -1, 3.5)],
     connections: [],
     segments: [],
   });
@@ -306,7 +227,7 @@ test('reconciles by step identity and discards a press spanning a replacement', 
     focused: 'one',
     hover: null,
     removed: null,
-    bounds: { minU: 2.5 },
+    bounds: { minU: -2.5 },
   });
   await page.mouse.up();
   const removed = await page.evaluate(
@@ -463,7 +384,7 @@ test('loads a plan asynchronously through the public start entry point', async (
 test('keeps partially visible glyphs and uses the same CSS em above the reading zoom', async ({
   page,
 }) => {
-  await open(page);
+  await openDiagram(page);
   const proof = await page.evaluate(() => {
     const { engine, step, trace, resetTrace } = window.runtimeLab;
     function inspect(zoom: number, centerU = 0) {

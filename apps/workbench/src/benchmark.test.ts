@@ -265,6 +265,7 @@ async function runSimulatedFrames(
     specimens: [],
     highlightedEdgeId: null,
     setEdgeHighlight: vi.fn(),
+    setDiagramHighlight: vi.fn(),
     setGraph: vi.fn(),
     revokeGraph: vi.fn(),
     patchAttribute: vi.fn(),
