@@ -311,6 +311,43 @@ for (const dpr of [1, 2]) {
   });
 }
 
+test('presents only the final request when a hidden sheet regains its size', async ({ page }) => {
+  await openDiagram(page);
+  const proof = await page.evaluate(async ([left, right]) => {
+    const { engine, host, pixel, step, ticks, trace } = window.runtimeLab;
+    const before = engine.getStats().frameId;
+    host.style.height = '0px';
+    await ticks(3);
+    const writes = trace.writes.length;
+    engine.setDiagramHighlight(left);
+    step();
+    engine.setDiagramHighlight(right);
+    const hidden = step();
+    const uploads = trace.writes.length - writes;
+    host.style.height = '576px';
+    await ticks(3);
+    const shown = step();
+    return {
+      skipped: hidden.frameId - before,
+      uploads,
+      frames: shown.frameId - before,
+      rows: shown.submittedInstances,
+      idle: shown.idle,
+      left: pixel(224, 180),
+      right: pixel(416, 180),
+    };
+  }, paths);
+  expect(proof).toMatchObject({
+    skipped: 0,
+    uploads: 0,
+    frames: 1,
+    rows: 71,
+    idle: true,
+    right: accent,
+  });
+  expect(proof.left).not.toEqual(accent);
+});
+
 test('restores only the latest request or replacement after context loss and returns to idle', async ({
   page,
 }) => {

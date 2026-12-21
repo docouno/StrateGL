@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { PlanDiagram } from 'strategl';
+import { layoutDiagram, type Footprint } from 'strategl/layout';
 import { draw, fork, openDiagram, step } from './diagram-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
@@ -167,9 +168,19 @@ for (const dpr of [1, 2]) {
         engine.setWorldPack(window.runtimeLab.api.Prisms);
         engine.flyTo({ centerU: 1.5, centerV: 0.75, zoom: 240 }, 0);
         const stats = step();
-        return { stats, reads: trace.reads };
+        return {
+          stats,
+          reads: trace.reads,
+          frames: window.runtimeLab.frames.length,
+          uploads: trace.labelUploads,
+          rasters: trace.canvas2d,
+        };
       });
       expect(finish.stats.idle).toBe(true);
+      // The fixture reads one image per frame. Picking must add no readbacks.
+      expect(finish.reads).toBe(finish.frames);
+      expect(finish.uploads).toBe(1);
+      expect(finish.rasters).toBe(0);
       await page.mouse.move(260, 288);
       expect(
         await page.evaluate(() => {
@@ -379,6 +390,29 @@ test('loads a plan asynchronously through the public start entry point', async (
     return { view, id: target?.id };
   }, draw(fork()));
   expect(result).toEqual({ view: 'plan', id: 'join' });
+});
+
+test('measures the same protected text boxes in Node and in a browser', async ({ page }) => {
+  const texts = ['AV', ' Йё ', 'Left  Right', 'Внесите changes в конфигурацию'];
+  const sizes: Footprint[] = [];
+  const input = fork();
+  layoutDiagram(input, (sheet, { measure }) => {
+    sizes.push(...texts.map(measure));
+    return sheet;
+  });
+  await runtimePage(page);
+  const measured = await page.evaluate(
+    ({ input, texts }) => {
+      const sizes: Footprint[] = [];
+      window.runtimeLab.layout.layoutDiagram(input, (sheet, { measure }) => {
+        sizes.push(...texts.map(measure));
+        return sheet;
+      });
+      return sizes;
+    },
+    { input, texts },
+  );
+  expect(measured).toEqual(sizes);
 });
 
 test('keeps partially visible glyphs and uses the same CSS em above the reading zoom', async ({
