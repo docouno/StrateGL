@@ -608,7 +608,8 @@ test('culls distant cells without clipping the end of a long exit label', async 
     shape('W'.repeat(800)),
   );
   expect(proof.wide).toEqual(proof.short);
-  expect(proof).toMatchObject({ visible: true, glyphs: 800 });
+  // Count the partially visible quads on both sides of the viewport.
+  expect(proof).toMatchObject({ visible: true, glyphs: 44 });
 });
 
 test('uploads only visible sections of a highlighted sheet boundary', async ({ page }) => {

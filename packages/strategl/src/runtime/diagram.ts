@@ -90,6 +90,22 @@ function run(originU: number, originV: number, u: number, v: number, metrics: Ba
   return { originU, originV, u, v, metrics, glyphs, visited: 0 };
 }
 
+// Both horizontal edges advance monotonically in the base font, including
+// kerning. Look up the visible slice without scanning a long offscreen tail.
+function glyphBound(glyphs: readonly Glyph[], edge: 'left' | 'right', position: number): number {
+  let lo = 0;
+  let hi = glyphs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (glyphs[mid]![edge] < position) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 function stroke(rows: number[]): PolylineBatch {
   return { segments: new Float64Array(rows), color: 'outline', width: 1.5, widthUnit: 'css' };
 }
@@ -232,8 +248,13 @@ export function prepareDiagramPages(
           ) {
             continue;
           }
-          emitGlyphs(batches.screen, count, glyphs, metrics.count, 0, x, y, em, 0, 0, em);
-          count += metrics.count;
+          const first = x + metrics.left * em < 0 ? glyphBound(glyphs, 'right', -x / em) : 0;
+          const end =
+            x + metrics.right * em > widthCss
+              ? glyphBound(glyphs, 'left', (widthCss - x) / em)
+              : metrics.count;
+          emitGlyphs(batches.screen, count, glyphs, first, end, 0, x, y, em, 0, 0, em);
+          count += end - first;
         }
       }
       batches.lightInk = lightLabelInk(view.palette?.field ?? view.background);

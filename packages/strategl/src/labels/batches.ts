@@ -51,7 +51,8 @@ export function emitGlyphs(
   data: Float32Array,
   row: number,
   glyphs: readonly Glyph[],
-  count: number,
+  first: number,
+  end: number,
   kind: number,
   x: number,
   centerY: number,
@@ -60,7 +61,7 @@ export function emitGlyphs(
   vx: number,
   vy: number,
 ): void {
-  for (let i = 0; i < count; i++) {
+  for (let i = first; i < end; i++) {
     const g = glyphs[i]!;
     const w = g.right - g.left;
     const h = g.bottom - g.top;

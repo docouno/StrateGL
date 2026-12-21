@@ -201,7 +201,7 @@ export function createLabelPlacer(): LabelPlacer {
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
 
-    emitGlyphs(data, row, glyphs, metrics.count, metrics.kind, x, centerY, ux, uy, vx, vy);
+    emitGlyphs(data, row, glyphs, 0, metrics.count, metrics.kind, x, centerY, ux, uy, vx, vy);
     grid.add(box, count);
     remember(owner, pos);
   }

@@ -595,13 +595,14 @@ test('keeps partially visible glyphs and uses the same CSS em above the reading 
     const half = inspect(24);
     const read = inspect(48);
     const close = inspect(96);
-    const clipped = inspect(96, 320 / 96);
+    const clipped = inspect(96, 300 / 96);
     return { half, read, close, clipped };
   });
   expect(proof.half.width * 2).toBeCloseTo(proof.read.width);
   expect(proof.close.width).toBe(proof.read.width);
   expect(proof.clipped.width).toBe(proof.read.width);
   expect(proof.clipped.x).toBeLessThan(0);
+  expect(proof.clipped.x + proof.clipped.width).toBeGreaterThan(0);
   expect(proof.clipped.count).toBeGreaterThanOrEqual(4);
   expect(proof.clipped.uploads).toBe(0);
 });
