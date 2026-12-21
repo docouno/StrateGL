@@ -666,7 +666,9 @@ test('uploads the shared path only where the camera visits it', async ({ page })
     const { engine, step, pixel, trace, resetTrace } = window.runtimeLab;
     function inspect(centerU: number, id?: string) {
       resetTrace();
-      if (id) engine.setDiagramHighlight([id]);
+      if (id) {
+        engine.setDiagramHighlight([id]);
+      }
       engine.flyTo({ centerU, centerV: 2.5, zoom: 48 }, 0);
       step();
       return {
