@@ -4,11 +4,12 @@ import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { MapActions } from './MapActions.js';
+import { PlacementActions } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { parseSettings, serializeSettings, type Settings } from './settings.js';
+import { defaultSettings, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -137,6 +138,10 @@ export function Workbench({
         return;
       }
       const next = { ...latest.current, ...patch };
+      if (patch.scene && patch.scene !== 'placement') {
+        next.edit = defaultSettings.edit;
+        next.lod = defaultSettings.lod;
+      }
       latest.current = next;
       setSettings(next);
       writeLocation(next);
@@ -175,6 +180,14 @@ export function Workbench({
       ) {
         return;
       }
+      if (
+        event.key === 'Escape' &&
+        session?.engine.placement &&
+        (event.repeat || session.engine.placement.cancel())
+      ) {
+        event.preventDefault();
+        return;
+      }
       const drawer = visibleDrawer(latest.current, failed);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
@@ -185,8 +198,8 @@ export function Workbench({
         returnFocus();
       }
     }
-    // D can open the drawer while the graph keeps DOM focus. Give the
-    // drawer first use of Escape before the surface clears graph focus.
+    // D can open the drawer while the graph keeps DOM focus. Escape ends
+    // a move first, then closes the drawer before clearing graph focus.
     function graphEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         shortcut(event);
@@ -202,6 +215,12 @@ export function Workbench({
       window.removeEventListener('keydown', shortcut);
     };
   }, [change, failed, returnFocus, session]);
+
+  function closeNarrowPanel() {
+    if (panel.current && panel.current.getBoundingClientRect().left <= window.innerWidth / 2) {
+      change({ drawer: 'closed' });
+    }
+  }
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -299,6 +318,21 @@ export function Workbench({
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
+  const placementActions = !running &&
+    !failed &&
+    session &&
+    source?.kind === 'placed' &&
+    source.placement && (
+      <PlacementActions
+        engine={session.engine}
+        actions={source.placement}
+        editing={settings.edit}
+        disabled={backend !== 'ready'}
+        onEdit={(edit) => change({ edit })}
+        onBegin={closeNarrowPanel}
+        onReset={() => session.apply(latest.current, 'reopen')}
+      />
+    );
   return (
     <main aria-label="StrateGL Workbench">
       <div className="graph-host" ref={host} inert={running || failed} />
@@ -308,6 +342,9 @@ export function Workbench({
         </span>
         StrateGL<span className="brand-product">Workbench</span>
       </h1>
+      {drawer !== 'controls' && placementActions && (
+        <div className="placement-panel">{placementActions}</div>
+      )}
       {running ? (
         <div className="run-state">
           <span role="status">Benchmark running</span>
@@ -398,6 +435,7 @@ export function Workbench({
                 backend={backend}
                 available={available}
                 mapLoading={mapLoading}
+                placementActions={placementActions}
                 mapActions={
                   settings.scene === 'precomputed' &&
                   session &&
@@ -412,12 +450,7 @@ export function Workbench({
                       partial={partial}
                       onReopen={() => session.apply(latest.current, 'reopen')}
                       onFocused={() => {
-                        if (
-                          panel.current &&
-                          panel.current.getBoundingClientRect().left <= window.innerWidth / 2
-                        ) {
-                          change({ drawer: 'closed' });
-                        }
+                        closeNarrowPanel();
                         returnFocus();
                       }}
                     />

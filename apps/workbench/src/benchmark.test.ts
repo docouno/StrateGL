@@ -262,6 +262,7 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     pyramid: null,
+    placement: null,
     specimens: [],
     highlightedEdgeId: null,
     setEdgeHighlight: vi.fn(),

@@ -1,11 +1,15 @@
 import {
   mount,
+  type Engine,
+  type EngineOptions,
   type GraphState,
   type PyramidState,
   type RenderBackendState,
+  type SceneOptions,
   type SceneSnapshot,
 } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
+import { createPlacementDemo, type PlacementControls } from './placement.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
@@ -23,7 +27,7 @@ function reducedMotion({ motion }: Settings) {
 export type SourceState =
   | { kind: 'graph'; state: GraphState | null }
   | { kind: 'precomputed'; state: PyramidState['state'] }
-  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
+  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null; placement?: PlacementControls }
   | null;
 
 type Action = 'change' | 'navigate' | 'restore' | 'reopen';
@@ -36,12 +40,27 @@ export function openSession(
   onSource: (source: SourceState) => void,
 ) {
   let grant = 1;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
-    initial.scene,
-    grant,
-    onMapAbort,
-  );
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
+  let demo = placementFor(initial);
   let source: SourceState = null;
+  function placementFor(settings: Settings) {
+    if (settings.scene !== 'placement') {
+      return null;
+    }
+    const own = createPlacementDemo(
+      settings.edit,
+      () => engine.placement!,
+      () => {
+        if (active && demo === own) {
+          publishInstalled();
+        }
+      },
+    );
+    return own;
+  }
+  function install<T>(open: (options: Pick<SceneOptions, 'placement'>) => T): T {
+    return demo ? demo.install(open) : open({});
+  }
   function publish(next: SourceState) {
     if (
       next?.kind === 'precomputed' &&
@@ -58,6 +77,7 @@ export function openSession(
       publish({
         kind: 'placed',
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
+        ...(demo && { placement: demo.controls }),
       });
     } else if (prepared?.kind === 'graph') {
       publish({ kind: 'graph', state: null });
@@ -73,12 +93,7 @@ export function openSession(
       publish(null);
     }
   }
-  const engine = mount(host, {
-    ...(prepared.kind === 'graph'
-      ? { graph: prepared.graph, ...prepared.options }
-      : prepared.kind === 'precomputed'
-        ? { scene: prepared.scene, ...prepared.options }
-        : { scene: prepared.snapshot, ...sceneOptions(prepared, initial) }),
+  const engineSettings = {
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -147,6 +162,17 @@ export function openSession(
         stateListener?.(state);
       }
     },
+  } satisfies Omit<EngineOptions, 'scene' | 'graph'>;
+  const engine: Engine = install((placement) => {
+    const first = prepared!;
+    return mount(host, {
+      ...engineSettings,
+      ...(first.kind === 'graph'
+        ? { graph: first.graph, ...first.options }
+        : first.kind === 'precomputed'
+          ? { scene: first.scene, ...first.options }
+          : { scene: first.snapshot, ...sceneOptions(first, initial), ...placement }),
+    });
   });
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
@@ -186,7 +212,8 @@ export function openSession(
     const wasPrecomputed = prepared?.kind === 'precomputed';
     publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
     if (replace) {
-      const next = prepareSource(settings.scene, ++grant, onMapAbort);
+      const next = prepareSource(settings, ++grant, onMapAbort);
+      demo = placementFor(settings);
       // Local presets have independent IDs. Switching sources or graphs already clears interaction.
       if (prepared?.kind === 'placed' && next.kind === 'placed') {
         engine.interaction.clearSelection();
@@ -208,7 +235,9 @@ export function openSession(
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(prepared.scene, prepared.options);
     } else {
-      engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
+      const { snapshot } = prepared;
+      const options = sceneOptions(prepared, settings);
+      install((placement) => engine.setScene(snapshot, { ...options, ...placement }));
       if (!prepared) {
         return;
       }
@@ -227,7 +256,9 @@ export function openSession(
       return;
     }
     const restoreScene = action === 'restore';
-    const changed = applied.scene !== settings.scene;
+    const changed =
+      applied.scene !== settings.scene ||
+      (settings.scene === 'placement' && settings.lod !== applied.lod);
     const replace = changed || action === 'reopen';
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
@@ -255,6 +286,9 @@ export function openSession(
     } else if (renamed && prepared?.kind === 'placed') {
       engine.setLabels(dictionary[settings.names]);
       observeScene(settings, prepared);
+    }
+    if (settings.edit !== applied.edit) {
+      demo?.setEditing(settings.edit);
     }
     if (toggled || restoreScene) {
       engine.setLabelsVisible(settings.labels);

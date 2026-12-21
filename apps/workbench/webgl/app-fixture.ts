@@ -10,6 +10,7 @@ interface AppTrace {
   readStats?: () => EngineStats;
   flyTo?: Engine['flyTo'];
   readTarget?: Engine['interaction']['getTarget'];
+  readPlace?: (id: string) => ReturnType<NonNullable<Engine['placement']>['get']> | undefined;
   graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
   frames: Frame[];
   states: RenderBackendState[];
@@ -40,7 +41,7 @@ declare global {
 }
 
 // Installed before any application code. All counters belong to this page.
-function observeApp(): void {
+function observeApp(observe: boolean): void {
   const trace: AppTrace = {
     graph: [],
     frames: [],
@@ -64,12 +65,13 @@ function observeApp(): void {
     },
     { capture: true, passive: true },
   );
-  window.__observeWorkbench = (event) => {
+  const record = (event: WorkbenchObservation) => {
     switch (event.type) {
       case 'mount':
         trace.readStats = () => event.engine.getStats();
         trace.flyTo = (pose, ms) => event.engine.flyTo(pose, ms);
         trace.readTarget = (id) => event.engine.interaction.getTarget(id);
+        trace.readPlace = (id) => event.engine.placement?.get(id);
         break;
       case 'graph':
         if (event.stage === 'loading' || event.stage === 'revoked') {
@@ -110,6 +112,10 @@ function observeApp(): void {
         break;
     }
   };
+
+  if (observe) {
+    window.__observeWorkbench = record;
+  }
 
   const request = window.requestAnimationFrame.bind(window);
   window.requestAnimationFrame = (callback) => {
@@ -164,62 +170,71 @@ function observeApp(): void {
   }
 }
 
-export { expect };
-export const test = base.extend({
-  reducedMotion: 'reduce',
-  page: async ({ page }, use) => {
-    const failures: string[] = [];
-    page.on('pageerror', (error) => failures.push(error.message));
-    page.on('console', (message) => {
-      if (message.type() === 'error') {
-        failures.push(message.text());
-      }
-    });
-    page.on('requestfailed', (request) => {
-      failures.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`);
-    });
-    page.on('response', (response) => {
-      if (!response.ok()) {
-        failures.push(`${response.status()} ${response.url()}`);
-      }
-    });
-    await page.addInitScript(observeApp);
-    await page.route('https://workbench.test/**', async (route) => {
-      const path = new URL(route.request().url()).pathname;
-      const mime =
-        path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
-      if (
-        /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
-          path,
-        )
-      ) {
-        try {
-          await route.fulfill({
-            contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
-            body: await readFile('dist' + path),
-          });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw error;
-          }
-          await route.fulfill({ status: 404, body: 'Unknown map asset' });
+/** Attach production routes and check every document, including a fresh tab
+ * opened in the same context to verify persisted host data. */
+export async function connectApp(page: Page, observe = true) {
+  const failures: string[] = [];
+  page.on('pageerror', (error) => failures.push(error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      failures.push(message.text());
+    }
+  });
+  page.on('requestfailed', (request) => {
+    failures.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`);
+  });
+  page.on('response', (response) => {
+    if (!response.ok()) {
+      failures.push(`${response.status()} ${response.url()}`);
+    }
+  });
+  await page.addInitScript(observeApp, observe);
+  await page.route('https://workbench.test/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const mime =
+      path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
+    if (
+      /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
+        path,
+      )
+    ) {
+      try {
+        await route.fulfill({
+          contentType: path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+          body: await readFile('dist' + path),
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
         }
-        return;
+        await route.fulfill({ status: 404, body: 'Unknown map asset' });
       }
-      if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {
-        await route.fulfill({ status: 404, body: 'Unknown asset' });
-        return;
-      }
-      await route.fulfill({
-        contentType: mime,
-        body: await readFile(path === '/' ? 'dist/index.html' : 'dist' + path),
-      });
+      return;
+    }
+    if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {
+      await route.fulfill({ status: 404, body: 'Unknown asset' });
+      return;
+    }
+    await route.fulfill({
+      contentType: mime,
+      body: await readFile(path === '/' ? 'dist/index.html' : 'dist' + path),
     });
-    await use(page);
+  });
+  return async () => {
     if (!page.isClosed()) {
       await checkGL(page);
     }
     expect(failures).toEqual([]);
+  };
+}
+
+export { expect };
+export const test = base.extend({
+  reducedMotion: 'reduce',
+  page: async ({ page }, use) => {
+    const verify = await connectApp(page);
+    await use(page);
+    await verify();
   },
 });
 

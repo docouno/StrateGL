@@ -70,6 +70,15 @@ it('defaults invalid and repeated fields independently and keeps the explicit em
   expect(serializeSettings(empty)).toBe('?debug=none');
 });
 
+it('uses the placement flags only on the editable fixture', () => {
+  const query = '?scene=placement&mode=plan&edit=0&lod=0';
+  const settings = parseSettings(query);
+  expect(settings).toMatchObject({ scene: 'placement', edit: false, lod: false });
+  expect(serializeSettings(settings)).toBe(query);
+  expect(parseSettings(query + '&edit=0&lod=invalid')).toMatchObject({ edit: true, lod: true });
+  expect(parseSettings('?edit=0&lod=0')).toEqual(defaultSettings);
+});
+
 it.each([
   'shared-corridors',
   'precomputed',

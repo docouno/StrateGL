@@ -249,6 +249,72 @@ a:focus-visible {
 .graph-actions {
   margin-top: 12px;
 }
+.placement-panel {
+  position: absolute;
+  top: 66px;
+  right: 16px;
+  width: min(300px, calc(100vw - 32px));
+  padding: 12px;
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+}
+.placement-panel:has(+ .panel.open) {
+  left: 16px;
+  right: auto;
+}
+.placement-panel .placement-actions,
+.controls .placement-actions {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  border: 0;
+}
+.controls .placement-actions {
+  margin: 12px 0 16px;
+}
+.placement-options,
+.placement-options label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 13px;
+}
+.placement-options input {
+  accent-color: var(--accent);
+}
+.placement-options button {
+  margin-left: auto;
+  background: transparent;
+  border: 0;
+  padding: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: underline;
+}
+.placement-actions [role='status'] {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.placement-actions strong {
+  color: var(--text);
+}
+.placement-actions [role='alert'] {
+  color: #ffce99;
+}
+.placement-actions .choices button {
+  flex: auto;
+}
+.placement-actions .choices button:enabled {
+  background: var(--active);
+  color: var(--accent);
+}
 .panel nav button:disabled,
 .controls button:disabled,
 .controls button[aria-disabled='true'] {

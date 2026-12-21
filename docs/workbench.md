@@ -18,6 +18,18 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+## Move a node
+
+Open `/?scene=placement&mode=plan&drawer=controls` or choose **Move a node** in **Controls**. The Harbor grid has 65 nodes and two rows with open slots near Gate and Pier. The two named reference points stay fixed. All other nodes can move. Coordinates in the status display are the lower corner of a slot in world units relative to Harbor.
+
+1. Select **A** at (1, 1) and choose **Link** to trace the route from `A.out` to **B**. Drag A to (5, 17) on the last row, below the gap between Gate and Pier. The status shows the destination before release. This move crosses a chunk boundary. The original slot is now free.
+2. Zoom out to the overview, zoom back in and switch to **Isometric**. The selection and route follow A. For a move without dragging, select A, click **Choose destination**, then click (5, 15) in the preceding row. Point inside the unit square. A lane, occupied slot or obscured destination cannot accept a drop. **Cancel** or Escape ends a pending move. With the drawer open, press Escape again to close it.
+3. Close the tab and open the same URL on the same origin. Select A again and choose **Undo**. A returns to (5, 17) and stays pinned. Reload to check the result. **Reset placement** clears only this example's data. Try just one move and undo it after reopening to see A return to **Automatic**.
+
+The action buttons remain available with the drawer closed. Turn off **Edit placement** to pan from any node while viewing the same arrangement. Use `&lod=0` for direct rendering without adaptive detail. The other presets always use their own navigation controls.
+
+Workbench saves the [accepted placement](engine.md#move-and-restore-a-node) and latest move together under `strategl.workbench.placement` in browser local storage. The URL carries the preset and viewing options. The data stays in this browser profile. A failed write leaves a visible **Unsaved changes** warning. You can lose those changes when you leave the example. An unreadable record or a different layout key opens the original layout with editing disabled until an explicit reset. A mismatched undo record leaves the restored layout in place.
+
 ## Progressive opening
 
 Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
@@ -76,12 +88,13 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `placement`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
-| `labels` | `1` shows eligible names on label presets and `precomputed`, `0` hides them | `1` |
+| `labels` | `1` shows eligible names on label presets, `placement` and `precomputed`, `0` hides them | `1` |
+| `edit`, `lod` | `1` or `0` for editing and adaptive detail on `placement` | `1`, `1` |
 | `names` | `base` or `multilingual` on label presets | `base` |
 | `motion` | `system`, `reduce`, `allow` | `system` |
 | `preview` | `iso`, `plan`, `both` | `both` |
@@ -110,6 +123,8 @@ In CI the Workbench job checks that the three groups cover the full suite exactl
 For an intentional visual change, run `make update-workbench-snapshots`, inspect the changed PNGs in `apps/workbench/webgl/baselines`, then rerun `make test-webgl`. Actual and diff images from failed comparisons go under `.artifacts/webgl/`. The update target uses the same pinned browser, viewport and device scale as the comparison.
 
 ## Measure performance
+
+Run `make benchmark-placement placement_smoke=1` for a quick functional comparison or `make benchmark-placement` for the full [placement benchmark](placement-benchmark.md).
 
 Use [M1 verification](m1.md) for combined navigation, displayed startup and transition-enabled frame timing. The Controls benchmark below uses the original direct scene.
 

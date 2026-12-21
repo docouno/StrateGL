@@ -9,6 +9,7 @@ export const sceneLabels = {
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
   'shared-corridors': 'Shared corridors',
+  placement: 'Move a node',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Load regions',
@@ -32,6 +33,8 @@ export interface Settings {
   readonly night: boolean;
   readonly mono: boolean;
   readonly labels: boolean;
+  readonly edit: boolean;
+  readonly lod: boolean;
   readonly names: 'base' | 'multilingual';
   readonly motion: 'system' | 'reduce' | 'allow';
   readonly preview: 'iso' | 'plan' | 'both';
@@ -48,6 +51,8 @@ export const defaultSettings: Settings = {
   night: true,
   mono: false,
   labels: true,
+  edit: true,
+  lod: true,
   names: 'base',
   motion: 'system',
   preview: 'both',
@@ -82,18 +87,21 @@ export function parseSettings(search: string): Settings {
     const value = single(key);
     return options.find((option) => option === value) ?? fallback;
   }
-  function flag(key: 'night' | 'mono' | 'lit' | 'labels') {
+  function flag(key: 'night' | 'mono' | 'lit' | 'labels' | 'edit' | 'lod') {
     const value = single(key);
     return value === '1' ? true : value === '0' ? false : defaultSettings[key];
   }
+  const scene = choice('scene', scenes, defaultSettings.scene);
   return {
-    scene: choice('scene', scenes, defaultSettings.scene),
+    scene,
     mode: choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
     night: flag('night'),
     mono: flag('mono'),
     labels: flag('labels'),
+    edit: scene === 'placement' ? flag('edit') : defaultSettings.edit,
+    lod: scene === 'placement' ? flag('lod') : defaultSettings.lod,
     names: choice('names', ['base', 'multilingual'], defaultSettings.names),
     motion: choice('motion', ['system', 'reduce', 'allow'], defaultSettings.motion),
     preview: choice('preview', ['iso', 'plan', 'both'], defaultSettings.preview),

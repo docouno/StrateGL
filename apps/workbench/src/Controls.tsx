@@ -79,6 +79,7 @@ export function Controls({
   available = true,
   mapLoading = false,
   mapActions,
+  placementActions,
   source,
   onRevoke,
   onReopen,
@@ -92,6 +93,7 @@ export function Controls({
   available?: boolean;
   mapLoading?: boolean;
   mapActions?: ReactNode;
+  placementActions?: ReactNode;
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
@@ -130,7 +132,9 @@ export function Controls({
             ))}
           </select>
         </label>
-        {(settings.scene.startsWith('labels-') || settings.scene === 'precomputed') && (
+        {(settings.scene.startsWith('labels-') ||
+          settings.scene === 'precomputed' ||
+          settings.scene === 'placement') && (
           <label className="label-toggle">
             <input
               type="checkbox"
@@ -141,6 +145,7 @@ export function Controls({
             Labels
           </label>
         )}
+        {placementActions}
         {session && source?.kind === 'placed' && source.routes && (
           <EdgeControls session={session} monitor={monitor} edges={source.routes} />
         )}

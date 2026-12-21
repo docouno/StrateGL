@@ -1,0 +1,453 @@
+import type { BrowserContext, Page } from '@playwright/test';
+import type { ScreenPoint } from 'strategl';
+import type { LayoutTransaction, PlacementState } from 'strategl/layout';
+import {
+  connectApp,
+  expect,
+  frame,
+  openApp,
+  pixelDiff,
+  projection,
+  test,
+  waitIdle,
+  zoomTo,
+} from './app-fixture.js';
+
+const key = 'strategl.workbench.placement';
+const plan = 'scene=placement&mode=plan&motion=reduce';
+const controls = '&drawer=controls';
+const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const actions = (page: Page) => page.getByRole('group', { name: 'Node placement' });
+const status = (page: Page) => actions(page).getByRole('status');
+const raw = (page: Page) => page.evaluate((name) => localStorage.getItem(name), key);
+
+async function saved(page: Page) {
+  return JSON.parse((await raw(page))!) as {
+    state: PlacementState;
+    transaction: LayoutTransaction | null;
+  };
+}
+
+async function tab(context: BrowserContext, run: (page: Page) => Promise<void>, observe = true) {
+  const page = await context.newPage();
+  const verify = await connectApp(page, observe);
+  try {
+    await run(page);
+  } finally {
+    try {
+      await verify();
+    } finally {
+      await page.close();
+    }
+  }
+}
+
+function points(sample: Awaited<ReturnType<typeof frame>>) {
+  const { project } = projection(sample);
+  return {
+    roof: (u: number, v: number) => project(u + 0.5, v + 0.5, 1.5 * 0.995),
+    floor: (u: number, v: number) => project(u + 0.5, v + 0.5),
+    // A.out is on the vMax side. Sample inside the first half-unit segment.
+    exit: (u: number, v: number) => project(u + 0.5, v + 1.25),
+  };
+}
+
+function sample(page: Page, { x, y }: ScreenPoint) {
+  return page.screenshot({
+    clip: { x: Math.floor(x) - 2, y: Math.floor(y) - 2, width: 5, height: 5 },
+  });
+}
+
+async function position(page: Page, u: number, v: number, pinned: boolean) {
+  await waitIdle(page);
+  const observed = await page.evaluate(() => {
+    const { readTarget, readPlace } = window.appTrace;
+    return {
+      place: readPlace!('A'),
+      nodes: ['A', 'B', 'Gate', 'Pier'].map((id) => {
+        const { minU, minV, maxU, maxV } = readTarget!(id)!.bounds;
+        return [id, minU, minV, maxU, maxV];
+      }),
+    };
+  });
+  expect(observed).toEqual({
+    place: { slot: { explicitContainerId: 'Harbor', localU: u, localV: v }, pinned },
+    nodes: [
+      ['A', u, v, u + 1, v + 1],
+      ['B', 3, 1, 4, 2],
+      ['Gate', 3, 13, 4, 14],
+      ['Pier', 7, 13, 8, 14],
+    ],
+  });
+}
+
+async function hover(page: Page, point: ScreenPoint, id: string) {
+  await page.mouse.move(point.x, point.y);
+  await expect.poll(async () => (await frame(page)).hoveredId).toBe(id);
+}
+
+async function select(page: Page, point: ScreenPoint, id = 'A') {
+  await page.mouse.click(point.x, point.y);
+  await expect.poll(async () => (await frame(page)).selection).toEqual([id]);
+  expect(await page.evaluate(() => window.appTrace.lastHit)).toMatchObject({
+    source: 'pointer',
+    kind: 'node',
+    id,
+    containerId: 'Harbor',
+  });
+}
+
+async function drag(page: Page, start: ScreenPoint, end: ScreenPoint) {
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y);
+}
+
+async function moveAcross(page: Page) {
+  const { roof, floor } = points(await frame(page));
+  await drag(page, roof(1, 1), floor(5, 17));
+  await expect(status(page)).toContainText('A → (5, 17) · Free slot');
+  await waitIdle(page);
+  expect(await raw(page)).toBeNull();
+  await page.mouse.up();
+  await expect(status(page)).toContainText('Moved A to (5, 17).');
+  await position(page, 5, 17, true);
+}
+
+async function verifyHighlight(page: Page) {
+  const sampleFrame = await frame(page);
+  expect(sampleFrame.stats.edgeHighlight).toEqual({ edgeId: 'Link', status: 'shown' });
+  const { exit } = points(sampleFrame);
+  const port = exit(5, 17);
+  const previous = exit(1, 1);
+  const active = await sample(page, port);
+  const cleared = await sample(page, previous);
+  await named(page, 'Off').click();
+  await waitIdle(page);
+  expect(await pixelDiff(page, active, await sample(page, port))).toBeGreaterThan(0);
+  expect(await pixelDiff(page, cleared, await sample(page, previous))).toBe(0);
+  await named(page, 'Link').click();
+  await waitIdle(page);
+}
+
+for (const adaptive of [true, false]) {
+  const variant = adaptive ? 'adaptive' : 'direct';
+  const query = plan + controls + (adaptive ? '' : '&lod=0');
+  test(
+    'moves, restores and undoes a pin on the ' + variant + ' grid',
+    async ({ context }, info) => {
+      test.setTimeout(90_000);
+      await tab(context, async (page) => {
+        await openApp(page, query);
+        await position(page, 1, 1, false);
+        const initial = await frame(page);
+        const { roof, floor } = points(initial);
+        const vacant = await sample(page, roof(5, 17));
+        await select(page, roof(1, 1));
+        await expect(status(page)).toContainText('A · (1, 1) · Automatic');
+        await named(page, 'Link').click();
+        await waitIdle(page);
+        const address = await page.evaluate(() => window.appTrace.readTarget!('A'));
+        expect(address).toMatchObject({
+          kind: 'node',
+          storage: 'snapshot',
+          address: { kind: 'nodes', row: 0 },
+        });
+        await moveAcross(page);
+        expect(await pixelDiff(page, vacant, await sample(page, roof(5, 17)))).toBeGreaterThan(0);
+        expect(await frame(page)).toMatchObject({
+          origin: initial.origin,
+          unit: initial.unit,
+          selection: ['A'],
+        });
+        const current = await page.evaluate(() => window.appTrace.readTarget!('A'));
+        expect(
+          current?.kind === 'node' && current.storage === 'snapshot' && current.address,
+        ).toEqual(address?.kind === 'node' && address.storage === 'snapshot' && address.address);
+        await hover(page, floor(1, 1), 'Harbor');
+        await hover(page, roof(5, 17), 'A');
+        await verifyHighlight(page);
+        if (adaptive) {
+          const overview = await zoomTo(page, 0.5);
+          expect(overview).toMatchObject({
+            selection: ['A'],
+            stats: { detail: 'summary', edgeHighlight: { status: 'hidden' } },
+          });
+          expect((await zoomTo(page, projection(initial).pitch)).selection).toEqual(['A']);
+        }
+        await named(page, 'Isometric').click();
+        await position(page, 5, 17, true);
+        await verifyHighlight(page);
+        const iso = points(await frame(page));
+        await hover(page, iso.roof(5, 17), 'A');
+        await named(page, 'Choose destination').click();
+        await expect(page.getByRole('application')).toBeFocused();
+        const next = iso.floor(5, 15);
+        await page.mouse.move(next.x, next.y);
+        await expect(status(page)).toContainText('A → (5, 15) · Free slot');
+        await page.screenshot({ path: info.outputPath('destination-' + variant + '.png') });
+        await page.mouse.click(next.x, next.y);
+        await expect(status(page)).toContainText('A · (5, 15) · Pinned');
+        await position(page, 5, 15, true);
+        expect(await saved(page)).toMatchObject({
+          state: { revision: 2, undoOf: { nodeId: 'A', from: { pinned: true } } },
+          transaction: { revision: 2, forward: { from: { slot: { localV: 17 } } } },
+        });
+        expect(
+          await page.evaluate(() => {
+            const { contexts, sceneChanges, selectionChanges } = window.appTrace;
+            return [contexts.size, sceneChanges, selectionChanges];
+          }),
+        ).toEqual([1, 1, 1]);
+      });
+      await tab(context, async (page) => {
+        await openApp(page, query.replace('mode=plan', 'mode=isometric').replace(controls, ''));
+        await position(page, 5, 15, true);
+        expect((await frame(page)).selection).toEqual([]);
+        await expect(status(page)).toContainText('Restored saved layout.');
+        const { floor, roof } = points(await frame(page));
+        await select(page, roof(5, 15));
+        await named(page, 'Undo').click();
+        await position(page, 5, 17, true);
+        await expect(status(page)).toContainText('A · (5, 17) · Pinned');
+        await expect(named(page, 'Undo')).toBeDisabled();
+        await hover(page, floor(5, 15), 'Harbor');
+        await hover(page, roof(5, 17), 'A');
+        expect(await saved(page)).toMatchObject({
+          state: { revision: 3, undoOf: null },
+          transaction: null,
+        });
+      });
+      await tab(context, async (page) => {
+        await openApp(page, query + '&edit=0');
+        await position(page, 5, 17, true);
+        await expect(named(page, 'Choose destination')).toHaveCount(0);
+        await expect(named(page, 'Undo')).toHaveCount(0);
+        const before = await frame(page);
+        const { roof, floor } = points(before);
+        const data = await raw(page);
+        await drag(page, roof(5, 17), floor(5, 15));
+        await page.mouse.up();
+        await waitIdle(page);
+        expect((await frame(page)).origin).not.toEqual(before.origin);
+        expect(await raw(page)).toBe(data);
+        await page.getByLabel('Scene preset').selectOption('shared-corridors');
+        await waitIdle(page);
+        await expect(actions(page)).toHaveCount(0);
+        expect(await page.evaluate(() => window.appTrace.readPlace!('tower'))).toBeUndefined();
+        expect(new URL(page.url()).searchParams.has('edit')).toBe(false);
+        expect(new URL(page.url()).searchParams.has('lod')).toBe(false);
+      });
+    },
+  );
+}
+
+test('chooses a destination without diagnostics and restores automatic mode after reopening', async ({
+  context,
+}) => {
+  // Obtain the screen positions once, then use an identical clean page with
+  // no observer or diagnostic selection callback.
+  let start: ScreenPoint;
+  let end: ScreenPoint;
+  await tab(context, async (page) => {
+    await openApp(page, plan);
+    const { roof, floor } = points(await frame(page));
+    start = roof(1, 1);
+    end = floor(5, 15);
+    await select(page, floor(3, 13), 'Gate');
+    await expect(status(page)).toContainText('Locked');
+    await expect(named(page, 'Choose destination')).toBeDisabled();
+    await page.getByLabel('Edit placement').uncheck();
+    await expect(named(page, 'Choose destination')).toHaveCount(0);
+    await page.getByLabel('Edit placement').check();
+    expect(await raw(page)).toBeNull();
+  });
+  await tab(
+    context,
+    async (page) => {
+      await page.goto('https://workbench.test/?' + plan);
+      await expect(named(page, 'Performance and state')).toHaveText('IDLE 0 FPS');
+      expect(await page.evaluate(() => typeof window.__observeWorkbench)).toBe('undefined');
+      await page.mouse.click(start.x, start.y);
+      await expect(status(page)).toContainText('A · (1, 1) · Automatic');
+      await named(page, 'Choose destination').click();
+      await page.mouse.click(end.x, end.y);
+      await expect(status(page)).toContainText('A · (5, 15) · Pinned');
+      expect((await saved(page)).state.revision).toBe(1);
+    },
+    false,
+  );
+  await tab(context, async (page) => {
+    await openApp(page, plan);
+    await position(page, 5, 15, true);
+    await named(page, 'Undo').click();
+    await position(page, 1, 1, false);
+    await select(page, start);
+    await expect(status(page)).toContainText('A · (1, 1) · Automatic');
+    expect(await saved(page)).toMatchObject({
+      state: { revision: 2, patch: { nodePins: [] }, undoOf: null },
+      transaction: null,
+    });
+  });
+});
+
+test('keeps A accessible with Controls closed and reports an occupied destination', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await openApp(page, plan);
+  const { roof } = points(await frame(page));
+  await select(page, roof(1, 1));
+  await named(page, 'Choose destination').click();
+  const other = roof(3, 1);
+  await page.mouse.click(other.x, other.y);
+  await expect(status(page)).toContainText('This slot is occupied.');
+  await expect(named(page, 'Choose destination')).toBeEnabled();
+  await expect(named(page, 'Undo')).toBeDisabled();
+  await position(page, 1, 1, false);
+  expect((await frame(page)).selection).toEqual(['A']);
+  expect(await raw(page)).toBeNull();
+  await page.screenshot({ path: info.outputPath('occupied.png') });
+});
+
+test('cancels the preview or pending release before giving Escape to Controls', async ({
+  page,
+}) => {
+  await openApp(page, plan + controls);
+  const { roof, floor } = points(await frame(page));
+  const start = roof(1, 1);
+  const end = floor(5, 17);
+  await select(page, start);
+  const panel = named(page, 'Controls');
+  const choose = named(page, 'Choose destination');
+  const cancel = named(page, 'Cancel');
+  await choose.click();
+  await expect(cancel).toBeEnabled();
+  await cancel.click();
+  await expect(status(page)).toContainText('Move cancelled.');
+  await choose.click();
+  await page.mouse.move(end.x, end.y);
+  await expect(status(page)).toContainText('Free slot');
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  await expect(panel).toHaveAttribute('aria-expanded', 'true');
+  await expect(cancel).toBeDisabled();
+  await expect(status(page)).toContainText('Move cancelled.');
+  await waitIdle(page);
+
+  // Release with no frame showing this destination, then cancel before the
+  // browser submits the pending preview. Replay all requested callbacks.
+  const resume = await page.evaluateHandle(() => {
+    const original = window.requestAnimationFrame.bind(window);
+    const pending: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = (callback) => -pending.push(callback);
+    return () => {
+      window.requestAnimationFrame = original;
+      for (const callback of pending) {
+        window.requestAnimationFrame(callback);
+      }
+      return pending.length;
+    };
+  });
+  await drag(page, start, end);
+  await page.mouse.up();
+  expect(await status(page).textContent()).toContain('Free slot');
+  await page.keyboard.press('Escape');
+  expect(await resume.evaluate((release) => release())).toBeGreaterThan(0);
+  await expect(panel).toHaveAttribute('aria-expanded', 'true');
+  await expect(status(page)).toContainText('Move cancelled.');
+  await position(page, 1, 1, false);
+  expect((await frame(page)).selection).toEqual(['A']);
+  expect(await raw(page)).toBeNull();
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveAttribute('aria-expanded', 'false');
+  await expect(choose).toBeVisible();
+  expect((await frame(page)).selection).toEqual(['A']);
+  await moveAcross(page);
+});
+
+test('rejects a stale undo independently and preserves the record until an explicit reset', async ({
+  page,
+}) => {
+  await openApp(page, plan);
+  await moveAcross(page);
+  const pair = await saved(page);
+  const stale = JSON.stringify({ ...pair, transaction: { ...pair.transaction, revision: 2 } });
+  await page.evaluate(([key, text]) => localStorage.setItem(key!, text!), [key, stale]);
+  await page.reload();
+  await position(page, 5, 17, true);
+  await named(page, 'Undo').click();
+  await expect(status(page)).toContainText('This move does not match the saved layout.');
+  expect(await raw(page)).toEqual(stale);
+  await position(page, 5, 17, true);
+
+  const wrongBase = JSON.stringify({ ...pair, state: { ...pair.state, baseKey: 'other' } });
+  for (const text of [wrongBase, '{invalid']) {
+    await page.evaluate(
+      ({ key, text }) => {
+        localStorage.setItem(key, text);
+        localStorage.setItem('another-preset', 'untouched');
+      },
+      { key, text },
+    );
+    await page.reload();
+    await waitIdle(page);
+    await expect(actions(page).getByRole('alert')).toContainText('Showing the original layout.');
+    await expect(named(page, 'Undo')).toHaveCount(0);
+    await expect(named(page, 'Choose destination')).toHaveCount(0);
+    expect(await raw(page)).toBe(text);
+    expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
+    await named(page, 'Reset placement').click();
+    await position(page, 1, 1, false);
+    expect(await raw(page)).toBeNull();
+    expect(await page.evaluate(() => localStorage.getItem('another-preset'))).toBe('untouched');
+  }
+});
+
+test('reports an unsaved move and still allows undo in the live session', async ({ page }) => {
+  await openApp(page, plan);
+  const restore = await page.evaluateHandle((name) => {
+    const write: unknown = Reflect.get(Storage.prototype, 'setItem');
+    if (typeof write !== 'function') {
+      throw new Error('Storage write method missing');
+    }
+    Storage.prototype.setItem = function (key, value) {
+      if (key === name) {
+        throw new DOMException('Write denied', 'QuotaExceededError');
+      }
+      Reflect.apply(write, this, [key, value]);
+    };
+    return () => {
+      Object.defineProperty(Storage.prototype, 'setItem', { value: write });
+    };
+  }, key);
+  await moveAcross(page);
+  await expect(actions(page).getByRole('alert')).toContainText('Unsaved changes.');
+  expect(await raw(page)).toBeNull();
+  await restore.evaluate((enable) => enable());
+  await named(page, 'Undo').click();
+  await position(page, 1, 1, false);
+  await expect(actions(page).getByRole('alert')).toHaveCount(0);
+  expect((await saved(page)).state.revision).toEqual(2);
+});
+
+test('keeps the original view read-only when browser storage is inaccessible', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        throw new DOMException('Storage denied', 'SecurityError');
+      },
+    });
+  });
+  await openApp(page, plan + controls);
+  const warning = actions(page).getByRole('alert');
+  await expect(warning).toContainText('Cannot read saved placement.');
+  await expect(named(page, 'Choose destination')).toHaveCount(0);
+  await named(page, 'Reset placement').click();
+  await expect(warning).toContainText('Cannot clear saved placement.');
+  await select(page, points(await frame(page)).roof(1, 1));
+  await page.getByLabel('Scene preset').selectOption('nested-graph');
+  await waitIdle(page);
+  await expect(actions(page)).toHaveCount(0);
+});
