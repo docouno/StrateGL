@@ -21,13 +21,18 @@ function validSite(row: Box, leaf: LayoutLeaf | null): boolean {
   if (row.spanU !== 1 || row.spanV !== 1) {
     return !grid || row.v + row.spanV < grid.v;
   }
+  if (!grid) {
+    return false;
+  }
+  // A partial publication only attests the dense prefix produced by layoutGraph.
+  const slot = routingSlot(grid, row);
   return (
-    !!grid &&
     grid.u > leaf.u &&
     grid.v > leaf.v &&
     grid.u - leaf.u + grid.columns * SLOT_PITCH <= leaf.spanU &&
     grid.v - leaf.v + grid.rows * SLOT_PITCH <= leaf.spanV &&
-    routingSlot(grid, row) >= 0
+    slot >= 0 &&
+    slot < grid.occupied
   );
 }
 

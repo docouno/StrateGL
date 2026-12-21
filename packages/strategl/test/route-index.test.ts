@@ -1,11 +1,100 @@
 import { expect, it } from 'vitest';
-import { createEdgeRouter, layoutGraph, type GraphLayout } from '../src/layout.js';
+import { createEdgeRouter, layoutGraph, packScene, type GraphLayout } from '../src/layout.js';
 import { routeEdge } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Endpoint, type Region } from '../src/layout/route-index.js';
+import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
 
 const root = { id: 'root', parentId: null };
 const a = { id: 'a', containerId: 'root' };
 const b = { id: 'b', containerId: 'root' };
+
+function unitLayout(count: number, minFreeSlots = 1) {
+  return layoutGraph(
+    {
+      containers: [root],
+      nodes: Array.from({ length: count }, (_, i) => ({ id: String(i), containerId: 'root' })),
+      landmarks: [],
+      edges: [{ id: 'e', source: { entityId: '0' }, target: { entityId: '1' }, directed: true }],
+    },
+    { minFreeSlots },
+  );
+}
+
+function move(layout: GraphLayout, id: string, u: number, v: number): GraphLayout {
+  const { scene } = layout;
+  const placements = scene.placements.map((row) => (row.entityId === id ? { ...row, u, v } : row));
+  return { ...layout, scene: { ...scene, placements } };
+}
+
+it.each([
+  { count: 4, columns: 3, rows: 2, v: 3, cellV: 0 },
+  { count: 100, columns: 11, rows: 10, v: 19, cellV: 1 },
+])(
+  'routes through a gap and reuses it with $count objects',
+  ({ count, columns, rows, v, cellV }) => {
+    const base = unitLayout(count);
+    expect(base.leaves[0]!.grid).toEqual({ u: 1, v: 1, columns, rows, occupied: count });
+    expect(base.scene.placements[0]).toMatchObject({ u: 1, v: 1 });
+    const sparse = move(base, '0', 1, v);
+    for (const layout of [sparse, move(sparse, '1', 1, 1)]) {
+      const result = createEdgeRouter(layout).route('e');
+      expect(result.status).toBe('routed');
+      if (result.status === 'routed') {
+        expect(result.route.points[0]).toEqual({ u: 1.5, v });
+      }
+      const snapshot = structuredClone(packScene(layout));
+      const { targets, routing } = validateSceneSnapshot(snapshot, {
+        collectTargets: true,
+        buildRouting: true,
+      });
+      expect(routing!.ends.get('0')).toMatchObject({ u: 1, v });
+      expect(snapshot.chunks[targets!.entityChunks[0]!]).toMatchObject({ cellU: 0, cellV });
+      expect(routing!.ends.get('1')).toMatchObject({
+        u: layout.scene.placements[1]!.u,
+        v: layout.scene.placements[1]!.v,
+      });
+    }
+  },
+);
+
+it('validates a few occupied sites without allocating the whole grid', () => {
+  const base = unitLayout(2, 2 ** 34);
+  const grid = base.leaves[0]!.grid!;
+  const u = grid.u + 2 * (grid.columns - 1);
+  const v = grid.v + 2 * (grid.rows - 1);
+  expect(grid.columns * grid.rows).toBeGreaterThan(2 ** 34);
+  expect(prepareRouteIndex(move(base, '0', u, v)).ends.get('0')).toMatchObject({ u, v });
+});
+
+it('rejects duplicate, off-grid and miscounted sparse rows before and after transfer', () => {
+  const sparse = move(unitLayout(4), '0', 1, 3);
+  const leaf = sparse.leaves[0]!;
+  const reject = (layout: GraphLayout) => {
+    expect(() => packScene(layout)).toThrow();
+    expect(() => createEdgeRouter(layout)).toThrow(RangeError);
+  };
+  for (const occupied of [3, 5]) {
+    const leaves = [{ ...leaf, grid: { ...leaf.grid!, occupied } }];
+    reject({ ...sparse, leaves });
+    expect(() =>
+      validateSceneSnapshot(
+        { ...packScene(sparse), leaves },
+        { collectTargets: true, buildRouting: true },
+      ),
+    ).toThrow(RangeError);
+  }
+  for (const u of [1, 1.5, 2, 7, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    reject(move(sparse, '1', u, 3));
+    const snapshot = structuredClone(packScene(sparse));
+    const cols = snapshot.chunks[0]!.nodes;
+    const row = cols.entityIndex.indexOf(1);
+    cols.u[row] = u;
+    cols.v[row] = 3;
+    expect(() =>
+      validateSceneSnapshot(snapshot, { collectTargets: true, buildRouting: true }),
+    ).toThrow(RangeError);
+  }
+});
 
 it('requires a separated physical layout with intact slots and safe lanes', () => {
   const layout = layoutGraph({
@@ -41,7 +130,7 @@ it('requires a separated physical layout with intact slots and safe lanes', () =
   for (const placements of [
     [{ ...first!, u: second!.u }, second!, site!],
     [{ ...first!, u: 2 }, second!, site!],
-    [first!, { ...second!, v: second!.v + 2 }, site!],
+    [first!, { ...second!, v: second!.v + 4 }, site!],
     [first!, { ...second!, u: first!.u + 4 }, site!],
     [{ ...first!, baseZ: 1 }, second!, site!],
     [first!, second!, { ...site!, v: 2 }],

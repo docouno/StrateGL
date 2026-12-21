@@ -458,12 +458,16 @@ it('rejects altered grid slots, missing insets and touching sites in the selecte
   expect(cut.show(edge('a', 'b')).status).toBe('blocked');
   store.objects.set('a', { ...a, u: a.u + 1 });
   expect(cut.show(edge('a', 'b')).status).toBe('blocked');
+  // The partial publication promises a dense prefix. The final row is reserved.
+  const grid = leaf.grid!;
+  expect(grid).toMatchObject({ columns: 2, rows: 2, occupied: 2 });
+  store.objects.set('a', { ...a, u: grid.u, v: grid.v + 2 });
+  expect(cut.show(edge('a', 'b')).status).toBe('blocked');
   store.objects.set('a', a);
   const p = store.objects.get('p')!;
   const q = store.objects.get('q')!;
   store.objects.set('q', { ...q, u: p.u, v: p.v });
   expect(cut.show(edge('p', 'q')).status).toBe('blocked');
-  const grid = leaf.grid!;
   store.regions.set(
     0,
     physicalRegion({

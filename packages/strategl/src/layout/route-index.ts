@@ -272,18 +272,17 @@ function shelves(parent: Box, boxes: Box[]): number {
   return bottom;
 }
 
-export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, item: Box): number {
+/** Geometric address within the complete grid, including its reserve. */
+export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, item: Point): number {
   const x = (item.u - grid.u) / SLOT_PITCH;
   const y = (item.v - grid.v) / SLOT_PITCH;
-  const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
   return Number.isInteger(x) &&
     Number.isInteger(y) &&
     x >= 0 &&
     x < grid.columns &&
     y >= 0 &&
-    y < grid.rows &&
-    slot < grid.occupied
-    ? slot
+    y < grid.rows
+    ? y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x)
     : -1;
 }
 
@@ -297,12 +296,7 @@ function checkLeaf(leaf: LayoutLeaf, items: readonly Box[] | undefined): void {
     return;
   }
   let sites: Box[] | undefined;
-  let occupied: Uint8Array | undefined;
-  let occupiedCount = 0;
-  if (grid !== null) {
-    check(grid.occupied <= items.length, 'Invalid leaf grid or inset');
-    occupied = new Uint8Array(grid.occupied);
-  }
+  const occupied = new Set<number>();
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
     if (item.spanU !== 1 || item.spanV !== 1) {
@@ -311,15 +305,14 @@ function checkLeaf(leaf: LayoutLeaf, items: readonly Box[] | undefined): void {
     }
     check(grid !== null, 'Missing routing grid');
     const slot = routingSlot(grid, item);
-    check(slot >= 0 && occupied![slot] === 0, 'Invalid routing slot');
-    occupied![slot] = 1;
-    occupiedCount++;
+    check(slot >= 0 && !occupied.has(slot), 'Invalid routing slot');
+    occupied.add(slot);
   }
   const bottom = sites ? shelves(leaf, sites) : leaf.v;
   check(
     leaf.spanU >= 3 &&
       leaf.spanV >= 3 &&
-      (!grid || (grid.v > bottom && grid.occupied === occupiedCount)),
+      (!grid || (grid.v > bottom && grid.occupied === occupied.size)),
     'Invalid leaf grid or inset',
   );
 }

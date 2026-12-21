@@ -88,7 +88,9 @@ Explicit gap and padding apply at every branch. Wrappers add no spacing and cons
 
 Multi-cell objects keep their size and orientation on shelves above the unit grid. Their shelves use at least the width already reserved by unit rows. A one-unit lane surrounds each leaf's contents, separates the two fields and separates adjacent objects. These lanes remain open space. A leaf with `n` unit objects requests `n + max(minFreeSlots, ceil(n * reserveRatio))` slots. Rounding up to complete rows can leave extra slots. Set both reserve options to zero to disable the requested reserve. Zero capacity yields `grid: null`. The minimum size of an empty leaf is 3×3. For example, `minFreeSlots: 2` expands it to 5×3.
 
-For a non-null `grid`, slots start at its world corner and advance in steps of two, reversing direction every row. The slot index describes occupancy. To find an object's slot, read its placement by ID. Slots from `grid.occupied` to `grid.columns * grid.rows - 1` are free. To locate any valid zero-based index `i` use
+For a non-null `grid`, `occupied` counts the unit nodes and landmarks in that leaf. A fresh `layoutGraph` result fills the first `occupied` slots. A complete `GraphLayout` can have gaps anywhere. Both `packScene(layout)` and `createEdgeRouter(layout)` check that each unit object occupies a distinct slot of its owner and the count matches. Find free slots by comparing actual placements with the grid, including all positions in the final row.
+
+Slots start at the world corner of the grid and advance in steps of two, reversing direction every row. To locate a zero-based index `i` in the range `0 <= i < grid.columns * grid.rows`, use
 
 ```js
 const row = Math.floor(i / grid.columns);
