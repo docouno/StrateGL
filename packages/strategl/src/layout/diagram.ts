@@ -155,7 +155,7 @@ function capture(layout: DiagramLayout, geometryRevision: number): PlanDiagram {
         target: end(field(row, 'target', id), id + '.target'),
         segments: path,
       };
-      if (!Object.hasOwn(row, 'exit')) {
+      if (!('exit' in row)) {
         return connection;
       }
       const exit = field(row, 'exit', id);

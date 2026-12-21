@@ -7,7 +7,6 @@ import {
   type DiagramSegment,
   type DiagramStep,
   type LayoutStrategy,
-  type PlanDiagram,
   type Port,
 } from '../src/layout.js';
 import { packDiagram } from '../src/runtime/diagram.js';
@@ -127,32 +126,143 @@ it('rejects invalid data fields and sparse tables without invoking getters', () 
   const original = draw();
   const { steps, segments, connections } = original;
   const a = steps[0]!;
-  for (const invalid of [
-    { steps: [] },
-    { steps: [a, a] },
-    { containerId: 'a' },
-    { steps: Array<DiagramStep>(2) },
-    { steps: [Object.defineProperty({ ...a }, 'u', { get }), ...steps.slice(1)] },
-    { steps: [{ ...a, u: NaN }] },
-    { steps: [{ ...a, id: '' }] },
-    { steps: [{ ...a, shape: 'circle' }] },
-    { steps: [{ ...a, footprint: [1, Infinity] }] },
-    { steps: [{ ...a, ports: [...a.ports, ...a.ports] }] },
-    { steps: [{ ...a, ports: [{ ...a.ports[0]!, z: 1 }] }] },
-    { segments: [...segments, segments[0]] },
-    { segments: [...segments, line('free', 7, 8, 7, 9)] },
-    { connections: [...connections, connections[0]] },
-    { connections: [{ ...connections[0], directed: 1 }] },
-    { connections: [{ ...connections[0], segments: ['a'].concat(Array<string>(1), 'tail') }] },
-    { connections: [{ ...connections[0], segments: Array<string>(32001) }] },
-    { connections: [{ ...connections[0], exit: { u: 0, v: 2, text: 'x\ny' } }] },
-    { connections: [{ ...connections[0], target: { entityId: 'c' } }] },
-    { connections: [{ ...connections[0], source: { entityId: 'a', portId: '?' } }] },
-    { geometryRevision: undefined },
-  ]) {
-    expect(() => checkDiagram({ ...original, ...invalid } as PlanDiagram)).toThrow(RangeError);
+  const left = connections[0]!;
+  function badStep(fields: object) {
+    return { steps: [{ ...a, ...fields }, ...steps.slice(1)] };
+  }
+  function badLink(fields: object) {
+    return { connections: [{ ...left, ...fields }, ...connections.slice(1)] };
+  }
+  const exit = { u: -0.75, v: 2, text: 'Yes' };
+  const labeled = { ...left, exit };
+  expect(draw({ connections: [labeled, ...connections.slice(1)] }).connections[0]!.exit).toEqual(
+    exit,
+  );
+  const invalidCases: [object, RegExp][] = [
+    [{ steps: [] }, /at least one/],
+    [{ steps: [a, ...steps] }, /Duplicate step/],
+    [{ containerId: 'a' }, /conflicts/],
+    [{ steps: Array<DiagramStep>(2) }, /data property steps\.0/],
+    [
+      { steps: [Object.defineProperty({ ...a }, 'u', { get }), ...steps.slice(1)] },
+      /data property a\.u/,
+    ],
+    [badStep({ u: NaN }), /Non-finite a\.u/],
+    [badStep({ id: '' }), /nonempty ID/],
+    [badStep({ shape: 'circle' }), /shape of a/],
+    [badStep({ footprint: [1, Infinity] }), /footprint spanV/],
+    [badStep({ ports: [...a.ports, ...a.ports] }), /Duplicate port/],
+    [badStep({ ports: [{ ...a.ports[0]!, z: 1 }] }), /Port above/],
+    [{ segments: [...segments, segments[0]] }, /Duplicate segment/],
+    [{ segments: [...segments, line('free', 7, 8, 7, 9)] }, /Unused segment free/],
+    [{ connections: [...connections, left] }, /Duplicate connection/],
+    [badLink({ directed: 1 }), /directed flag/],
+    [
+      badLink({ segments: ['a'].concat(Array<string>(1), 'tail') }),
+      /data property left\.segments\.1/,
+    ],
+    [badLink({ exit: { ...exit, text: 'x\ny' } }), /unsupported diagram text at left\.exit/],
+    [badLink({ exit: { ...exit, text: '🙂' } }), /unsupported diagram text at left\.exit/],
+    [badLink({ target: { entityId: 'c' } }), /left\.target\.portId/],
+    [badLink({ source: { entityId: 'a', portId: '?' } }), /Unknown port/],
+    [{ geometryRevision: undefined }, /geometryRevision/],
+  ];
+  for (const [invalid, reason] of invalidCases) {
+    const validate = () => checkDiagram({ ...original, ...invalid });
+    expect(validate).toThrow(RangeError);
+    expect(validate).toThrow(reason);
+  }
+  for (const proto of [{ exit }, Object.defineProperty({}, 'exit', { get })]) {
+    const inherited = Object.assign(Object.create(proto) as DiagramConnection, left);
+    expect(() => draw({ connections: [inherited, ...connections.slice(1)] })).toThrow(
+      /data property left\.exit/,
+    );
   }
   expect(get).not.toHaveBeenCalled();
+});
+
+it('bounds the dense sum of references even when all strokes are shared', () => {
+  const [left, right] = sheet().connections;
+  // 15,997 two-stroke paths and two three-stroke paths. Changing just
+  // the last path to take the longer branch consumes one more reference.
+  function many(last: DiagramConnection) {
+    const connections = Array.from({ length: 15_999 }, (_, i) => ({
+      ...(i === 15_998 ? last : i < 2 ? right! : left!),
+      id: String(i),
+    }));
+    return draw({ connections });
+  }
+  const full = many(left!);
+  expect(full.connections.reduce((n, c) => n + c.segments.length, 0)).toBe(32_000);
+  expect(() => many(right!)).toThrow(/budget exceeded by 15998\.segments/);
+});
+
+it('checks lengths in either step order, down to the last representable bit', () => {
+  function pair(height: number, gap: number, reverse: boolean) {
+    const a = {
+      ...step('a', 0, -height, port('vMax', 1.5, height)),
+      footprint: [3, height] as const,
+    };
+    const b = step('b', 0, gap, port('vMin', 1.5, 0));
+    return draw({
+      steps: reverse ? [b, a] : [a, b],
+      segments: [line('s', 1.5, 0, 1.5, gap)],
+      connections: [{ ...link('ab', 'a', 'b', 's'), directed: false }],
+    });
+  }
+  const min = 8 / diagramReadingZoom;
+  for (const reverse of [false, true]) {
+    expect(() => pair(1.3, min - Number.EPSILON / 8, reverse)).toThrow(/Short segment/);
+    expect(checkDiagram(pair(1.5, min, reverse)).gap).toBe(min);
+    // Packing the second corner to Float32 moves it inside the clearance.
+    expect(() => pair(1, min, reverse)).toThrow(/clearance/);
+  }
+});
+
+it('rejects equal exit distances to a parallel stroke or its endpoint regardless of order', () => {
+  function exits(offset: number, bottom: number, u: number, v: number) {
+    const a = step('a', -1.3, 0, port('vMax', 1.3, 1));
+    const b = step('b', offset - 1.5, bottom - 1, port('vMax', 1.5, 1));
+    const c = step('c', -1.5, 9, port('vMin', 1.5, 0));
+    const d = step('d', offset - 1.5, 12, port('vMin', 1.5, 0));
+    for (const steps of [
+      [a, b, c, d],
+      [d, c, b, a],
+    ]) {
+      const plan = (x: number) =>
+        draw({
+          steps,
+          segments: [line('x', 0, 1, 0, 9), line('y', offset, bottom, offset, 12)],
+          connections: [
+            { ...link('x', 'a', 'c', 'x'), exit: { u: x, v, text: 'Yes' } },
+            link('y', 'b', 'd', 'y'),
+          ],
+        });
+      expect(() => plan(u)).toThrow(/Ambiguous exit/);
+      expect(() => plan(u + 1e-6)).toThrow(/Ambiguous exit/);
+      expect(plan(u - 1e-6).connections[0]!.exit?.text).toBe('Yes');
+    }
+  }
+  exits(4, 1, 2, 3);
+  // 21² + 220² = 221². Both distances are exactly 221/64.
+  exits(242 / 64, 540 / 64, 221 / 64, 5);
+});
+
+it('checks the same chunk-local and world footprint endpoints as the packer', () => {
+  function blocks(u: number, width: number) {
+    return draw({
+      steps: [
+        { ...step('a', u, 0), footprint: [10.5, 1], text: 'I' },
+        { ...step('b', u + 5, 2), footprint: [width, 1], text: 'I' },
+      ],
+      segments: [],
+      connections: [],
+    });
+  }
+  for (const u of [2 ** 52 + 3, -(2 ** 52) - 13]) {
+    expect(() => blocks(u, 0.5000000000000001)).toThrow(/Collapsed footprint of b/);
+    expect(packDiagram(checkDiagram(blocks(u, 0.51))).nodes).toHaveLength(2);
+  }
 });
 
 it('validates required glyphs, real shape padding, ports and direction', () => {

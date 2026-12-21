@@ -7,6 +7,7 @@ import type { DiagramTopology } from './diagram-paths.js';
 import { boundary, cellAt, groundAxisRange, local, positiveEnd } from './grid.js';
 import type { Footprint, Point } from './model.js';
 import { preparePath, representablePath, type PathSegment } from './path.js';
+import { isDistinctSpan } from './validation.js';
 
 /** CSS pixels per world unit at the recommended reading scale in plan view. */
 export const diagramReadingZoom = 48;
@@ -50,10 +51,42 @@ function box(x: number, y: number, u = x, v = y): Box {
   };
 }
 
-function distance(a: Box, b: Box): number {
+// Subtraction is exact for two same-sign values within a factor of two
+// (Sterbenz's lemma). Keep the original axis otherwise. An arbitrary first
+// step can round a tie or a segment length in either direction.
+function localOrigin({ steps, segments, connections }: DiagramLayout): Point {
+  let left = Infinity,
+    right = -Infinity,
+    top = Infinity,
+    bottom = -Infinity;
+  function add({ u, v }: Point) {
+    left = Math.min(left, u);
+    right = Math.max(right, u);
+    top = Math.min(top, v);
+    bottom = Math.max(bottom, v);
+  }
+  for (const step of steps) {
+    add(step);
+  }
+  for (const { from, to } of segments) {
+    add(from);
+    add(to);
+  }
+  for (const { exit } of connections) {
+    if (exit) {
+      add(exit);
+    }
+  }
+  function offset(min: number, max: number) {
+    return max <= 2 * min ? min : min >= 2 * max ? max : 0;
+  }
+  return { u: offset(left, right), v: offset(top, bottom) };
+}
+
+function distanceSquared(a: Box, b: Box): number {
   const x = Math.max(0, a.left - b.right, b.left - a.right);
   const y = Math.max(0, a.top - b.bottom, b.top - a.bottom);
-  return x === 0 || y === 0 ? x + y : Math.hypot(x, y);
+  return x * x + y * y;
 }
 
 function include(a: Box, b: Box): void {
@@ -110,14 +143,16 @@ function checkExits(exits: Exit[], lines: Box[], blocks: Box[], markers: Map<num
       alongU ? axis.left < x && x < axis.right : axis.top < y && y < axis.bottom,
       `Exit outside first segment of ${id}`,
     );
-    const gap = distance(center, axis);
+    // Account for rounding in the differences, squares and final sum.
+    // The first stroke must be distinguishably nearer, including at a tip.
+    const gapSquared = distanceSquared(center, axis) * (1 + 4 * Number.EPSILON);
     const leader = alongU ? box(x, y, x, axis.top) : box(x, y, axis.left, y);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       if (touches(bounds, line)) {
         throw new RangeError(`Exit intersects line at ${id}`);
       }
-      if (i !== index && gap >= distance(center, line)) {
+      if (i !== index && gapSquared >= distanceSquared(center, line)) {
         throw new RangeError(`Ambiguous exit of ${id}`);
       }
     }
@@ -206,7 +241,7 @@ function checkSpacing(
       if (b.bounds[lo] - a.bounds[hi] >= (lines.length ? gap : clearance)) {
         break;
       }
-      const d = distance(a.bounds, b.bounds);
+      const d = Math.sqrt(distanceSquared(a.bounds, b.bounds));
       if (d >= gap || attached(a, b)) {
         continue;
       }
@@ -306,7 +341,7 @@ export function checkDiagramGeometry(
   labels: readonly BaseMetrics[],
 ): DiagramGeometry {
   const { steps, segments, connections } = layout;
-  const base = steps[0]!;
+  const base = localOrigin(layout);
   const blocks = steps.map((s, i) => stepBounds(s, labels[i]!, base));
   const field = { ...blocks[0]! };
   for (const block of blocks) {
@@ -360,8 +395,14 @@ export function checkDiagramGeometry(
     } = steps[i]!;
     const ou = boundary(origin.u, cellAt(u, origin.u)),
       ov = boundary(origin.v, cellAt(v, origin.v));
-    const x = ou - base.u + local(u, ou),
-      y = ov - base.v + local(v, ov);
+    const localU = local(u, ou),
+      localV = local(v, ov);
+    check(
+      isDistinctSpan(ou, localU, w) && isDistinctSpan(ov, localV, h),
+      `Collapsed footprint of ${steps[i]!.id}`,
+    );
+    const x = ou - base.u + localU,
+      y = ov - base.v + localV;
     if (x !== blocks[i]!.left || y !== blocks[i]!.top) {
       blocks[i] = box(x, y, x + w, y + h);
       shifted = true;
