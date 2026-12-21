@@ -1376,7 +1376,7 @@ export function installEngine(
       let animated = camera.advance(now);
       submission.widthPx = widthPx;
       submission.heightPx = heightPx;
-      submission.views = previews!.collect(camera.widthCss, camera.heightCss, theme, monochrome);
+      submission.views = previews!.collect(submission, theme, monochrome);
       captureFrameView();
       let visible: number;
       let detail: AssemblyDetail;
@@ -2737,7 +2737,7 @@ export function installEngine(
           scale: surfaceSize!.readInputScale,
           zoomAt: zoomFromPointer,
           view: presentedView,
-          blocked: (x, y, isPending) => previews!.contains(x, y, isPending),
+          previews: previews!,
           canResolve,
           canPick,
           shapeRevision: () => shapeRevision,

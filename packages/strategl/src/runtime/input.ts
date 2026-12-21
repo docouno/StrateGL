@@ -6,6 +6,7 @@ import { attachNavigation, type PointerAction } from '../viewport/navigation.js'
 import { pathHasControl, type SurfaceKeys } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
 import { createPlacementInput, type PlacementHost } from './placement-input.js';
+import type { Previews } from './previews.js';
 
 type HitSource = 'displayed' | 'pressed' | 'candidate';
 
@@ -19,7 +20,7 @@ interface RuntimeInputOptions {
   shapeRevision(this: void): number;
   canResolve(): boolean;
   canPick(this: void): boolean;
-  blocked(xCss: number, yCss: number, candidate: boolean): boolean;
+  readonly previews: Pick<Previews, 'contains' | 'exposedPixel'>;
   resolve(
     source: HitSource,
     xCss: number,
@@ -79,6 +80,7 @@ export function attachRuntimeInput(
   const { controller } = options;
   const taps: Tap[] = [];
   const local = { x: 0, y: 0 };
+  const pixel = { x: 0, y: 0 };
   const elements: EventTarget[] = [];
   let disposed = false;
   let generation = 0;
@@ -150,7 +152,7 @@ export function attachRuntimeInput(
       local.y >= 0 &&
       local.x < widthCss &&
       local.y < heightCss &&
-      !options.blocked(local.x, local.y, candidate !== undefined) &&
+      !options.previews.contains(local.x, local.y, candidate !== undefined) &&
       surfaceOwnsPoint(x, y)
     );
   }
@@ -332,15 +334,21 @@ export function attachRuntimeInput(
     shapeRevision: options.shapeRevision,
     exposed(camera, x, y, candidate) {
       const { widthCss, heightCss } = camera;
-      if (x < 0 || y < 0 || x >= widthCss || y >= heightCss || options.blocked(x, y, candidate)) {
-        return false;
+      if (
+        x < 0 ||
+        y < 0 ||
+        x >= widthCss ||
+        y >= heightCss ||
+        !options.previews.exposedPixel(x, y, candidate, pixel)
+      ) {
+        return null;
       }
       const { left, top, width, height } = surface.getBoundingClientRect();
-      return (
-        width > 0 &&
+      return width > 0 &&
         height > 0 &&
-        surfaceOwnsPoint(left + (x * width) / widthCss, top + (y * height) / heightCss)
-      );
+        surfaceOwnsPoint(left + (pixel.x * width) / widthCss, top + (pixel.y * height) / heightCss)
+        ? pixel
+        : null;
     },
     sample(clientX, clientY) {
       if (!allowsPoint(clientX, clientY, surface.getBoundingClientRect())) {

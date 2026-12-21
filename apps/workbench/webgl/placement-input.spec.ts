@@ -421,6 +421,80 @@ test('requires a visible source before and after specimen changes', async ({ pag
   });
 });
 
+for (const dpr of [0.75, 1]) {
+  test.describe(`placement at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test('requires a backing pixel in the gap between specimen windows', async ({ page }) => {
+      await placementPage(page, { count: 4, adaptive: true });
+      const result = await page.evaluate(
+        (target) => {
+          const { engine, step, area } = window.runtimeLab;
+          const editor = engine.placement!;
+          engine.flyTo({ centerU: 3.53125, centerV: 2.5, zoom: 48 }, 0);
+          // Keep [222,223) open in CSS. The edges both round to 167 at DPR 0.75.
+          const panel = (x: number, y: number, width: number, height: number) => ({
+            x,
+            y,
+            width,
+            height,
+          });
+          const gap = (y: number, h: number) => [panel(176, y, 46, h), panel(223, y, 49, h)];
+          function cover(panels: ReturnType<typeof panel>[]) {
+            engine.setPreviews(
+              panels.map((clipCss, i) => ({
+                key: String(i),
+                mode: 'plan',
+                specimenId: engine.specimens[0]!.id,
+                rectCss: panel(152, 96, 144, 230),
+                clipCss,
+              })),
+            );
+            step();
+          }
+          cover(gap(110, 96));
+          const source = () => area(176, 110, 96, 96);
+          const initial = source();
+          const move = editor.move('n0', target);
+          if (!move.ok) {
+            throw new Error(move.reason);
+          }
+          step();
+          const absent = source();
+          if (!editor.undo(move.transaction).ok) {
+            throw new Error('Expected undo');
+          }
+          step();
+          const began = editor.begin('n0');
+          editor.cancel();
+          // Keep the destination center clickable with the same gap on its top edge.
+          cover([
+            ...gap(210, 32),
+            panel(176, 274, 96, 32),
+            panel(176, 242, 32, 32),
+            panel(240, 242, 32, 32),
+          ]);
+          const armed = editor.begin('n0');
+          step();
+          return { visible: initial.some((v, i) => v !== absent[i]), began, armed };
+        },
+        slot(3, 3),
+      );
+      const open = dpr === 1;
+      expect(result).toEqual({ visible: open, began: open ? null : 'unavailable', armed: null });
+      const to = await point(page, 1.5, 3.5);
+      await page.mouse.move(to.x, to.y);
+      await step(page);
+      expect((await state(page)).preview).toMatchObject({
+        target: slot(1, 3),
+        reason: open ? null : 'unavailable',
+      });
+      await page.mouse.click(to.x, to.y);
+      await step(page);
+      expect(await state(page)).toMatchObject({ revision: open ? 3 : 2, preview: null });
+    });
+  });
+}
+
 test('requires an exposed edge even when a specimen leaves the destination clickable', async ({
   page,
 }) => {

@@ -4,6 +4,7 @@ import type {
   InstancePatch,
   RenderBackend,
   RenderChunk,
+  RenderFrame,
   RenderOverlay,
   RenderRect,
   RenderSubview,
@@ -18,7 +19,7 @@ import {
   type TemplateData,
 } from '../render/descriptors.js';
 import { createViewportCamera } from '../viewport/camera.js';
-import type { ViewMode } from '../viewport/geometry.js';
+import type { ScreenPoint, ViewMode } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblySpecimen, CompiledWorldPack, WorldTheme } from '../world/types.js';
 import { worldPalette } from './appearance.js';
@@ -91,22 +92,18 @@ function resourcesFor(world: CompiledWorldPack): PreviewResources {
   return resources;
 }
 
-interface Previews {
+export interface Previews {
   /** Candidate frame, valid through draw. Only the first maskCount entries are live. */
   readonly masks: readonly PreviewMask[];
   readonly maskCount: number;
   set(input: readonly SpecimenPreview[], world: CompiledWorldPack, debug: DebugFlags): void;
   setDebug(debug: DebugFlags): void;
   clear(): void;
-  collect(
-    widthCss: number,
-    heightCss: number,
-    theme: WorldTheme,
-    monochrome: boolean,
-  ): readonly RenderSubview[];
+  collect(frame: RenderFrame, theme: WorldTheme, monochrome: boolean): readonly RenderSubview[];
   commit(): void;
   resetCommitted(): void;
-  contains(x: number, y: number, candidate?: boolean): boolean;
+  contains(x: number, y: number, candidate: boolean): boolean;
+  exposedPixel(x: number, y: number, candidate: boolean, out: ScreenPoint): ScreenPoint | null;
 }
 
 function optionalBoolean(value: unknown, name: string): boolean | undefined {
@@ -284,6 +281,10 @@ function fitSpecimen(specimen: AssemblySpecimen, options: SpecimenPreview) {
   return camera;
 }
 
+function coverage() {
+  return { masks: [] as Mutable<PreviewMask>[], count: 0, ratioX: 0, ratioY: 0 };
+}
+
 export function createPreviews(backend: RenderBackend): Previews {
   let entries = new Map<string, Preview>();
   let world: CompiledWorldPack | null = null;
@@ -291,10 +292,9 @@ export function createPreviews(backend: RenderBackend): Previews {
   let nextId = 0;
   let nextRevision = 0;
   const views: RenderSubview[] = [];
-  let masks: Mutable<PreviewMask>[] = [];
-  let committed: Mutable<PreviewMask>[] = [];
+  let pending = coverage();
+  let committed = coverage();
   let ordered: Preview[] = [];
-  let committedCount = 0;
 
   function set(
     input: readonly SpecimenPreview[],
@@ -420,28 +420,27 @@ export function createPreviews(backend: RenderBackend): Previews {
     set,
     setDebug,
     get masks() {
-      return masks;
+      return pending.masks;
     },
     get maskCount() {
-      return views.length;
+      return pending.count;
     },
     clear(): void {
       const previous = entries;
       entries = new Map();
       world = null;
       catalog.clear();
-      views.length = 0;
+      pending.count = views.length = 0;
       ordered.length = 0;
       for (const preview of previous.values()) {
         backend.setChunk(preview.id, null);
       }
     },
-    collect(
-      widthCss: number,
-      heightCss: number,
-      theme: WorldTheme,
-      monochrome: boolean,
-    ): readonly RenderSubview[] {
+    collect(frame: RenderFrame, theme: WorldTheme, monochrome: boolean): readonly RenderSubview[] {
+      const { widthCss, heightCss } = frame.camera;
+      const { masks } = pending;
+      pending.ratioX = frame.widthPx / widthCss;
+      pending.ratioY = frame.heightPx / heightCss;
       let count = 0;
       if (widthCss && heightCss && world) {
         for (let i = 0; i < ordered.length; i++) {
@@ -472,28 +471,50 @@ export function createPreviews(backend: RenderBackend): Previews {
           views[count++] = preview.view;
         }
       }
-      views.length = count;
+      pending.count = views.length = count;
       return views;
     },
     commit(): void {
       const previous = committed;
-      committed = masks;
-      masks = previous;
-      committedCount = views.length;
+      committed = pending;
+      pending = previous;
     },
     resetCommitted(): void {
-      committedCount = 0;
+      committed.count = 0;
     },
-    contains(x: number, y: number, candidate = false): boolean {
-      const active = candidate ? masks : committed;
-      const count = candidate ? views.length : committedCount;
+    contains(x, y, candidate): boolean {
+      const { masks, count } = candidate ? pending : committed;
       for (let i = 0; i < count; i++) {
-        const { left, top, right, bottom } = active[i]!;
+        const { left, top, right, bottom } = masks[i]!;
         if (x >= left && x < right && y >= top && y < bottom) {
           return true;
         }
       }
       return false;
+    },
+    exposedPixel(x, y, candidate, out) {
+      // Input and labels use CSS rectangles. For a visible placement
+      // sample also require a pixel outside the rounded scissor edges.
+      if (this.contains(x, y, candidate)) {
+        return null;
+      }
+      const { masks, count, ratioX, ratioY } = candidate ? pending : committed;
+      const px = Math.floor(x * ratioX);
+      const py = Math.floor(y * ratioY);
+      for (let i = 0; i < count; i++) {
+        const { left, top, right, bottom } = masks[i]!;
+        if (
+          px >= Math.round(left * ratioX) &&
+          px < Math.round(right * ratioX) &&
+          py >= Math.round(top * ratioY) &&
+          py < Math.round(bottom * ratioY)
+        ) {
+          return null;
+        }
+      }
+      out.x = (px + 0.5) / ratioX;
+      out.y = (py + 0.5) / ratioY;
+      return out;
     },
   };
 }

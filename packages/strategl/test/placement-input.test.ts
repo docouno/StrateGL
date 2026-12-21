@@ -101,7 +101,10 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       view: () => camera,
       canPick: () => true,
       shapeRevision: () => 1,
-      exposed: (view, x, y) => x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss,
+      exposed: (view, x, y) =>
+        x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+          ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5 }
+          : null,
       sample: (x, y) => (host.visible ? sample(x, y) : null),
       owns: () => host.visible,
       remember() {},

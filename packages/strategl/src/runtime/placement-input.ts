@@ -45,7 +45,7 @@ interface SurfaceInput {
   view(): CameraView | null;
   canPick(): boolean;
   shapeRevision(): number;
-  exposed(camera: CameraView, x: number, y: number, candidate: boolean): boolean;
+  exposed(camera: CameraView, x: number, y: number, candidate: boolean): ScreenPoint | null;
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
@@ -143,15 +143,17 @@ function sourceVisible(
     return false;
   }
   const detail = view?.detailAt(s.rank) ?? directDetail;
-  const exposed = (x: number, y: number): boolean => {
-    if (!input.exposed(camera, x, y, candidate)) {
-      return false;
+  const exposed = (x: number, y: number): ScreenPoint | null => {
+    const pixel = input.exposed(camera, x, y, candidate);
+    // Only isometric silhouettes can occlude each other on this grid.
+    if (
+      pixel &&
+      camera.mode === 'isometric' &&
+      pickScene(s.scene, camera, pixel.x, pixel.y, detail, s.different, view) !== null
+    ) {
+      return null;
     }
-    // Plan footprints cannot overlap on this grid. In isometric mode
-    // materialize a hit only if a different silhouette wins.
-    return (
-      camera.mode === 'plan' || pickScene(s.scene, camera, x, y, detail, s.different, view) === null
-    );
+    return pixel;
   };
   const { snapshot, targets } = s.scene;
   const chunk = snapshot.chunks[targets.entityChunks[s.rank]!]!;
@@ -203,8 +205,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   const point = { u: 0, v: 0, z: 0 };
 
   function targetVisible(s: Gesture, target: NodeSlot, candidate = false): boolean {
-    return visibleMarker(s.camera, s.model.world(target), (x, y) =>
-      input.exposed(s.camera, x, y, candidate),
+    return visibleMarker(
+      s.camera,
+      s.model.world(target),
+      (x, y) => input.exposed(s.camera, x, y, candidate) !== null,
     );
   }
 

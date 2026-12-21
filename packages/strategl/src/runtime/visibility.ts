@@ -326,7 +326,7 @@ function exposedBox(
   u1: number,
   v1: number,
   z1: number,
-  exposed: (x: number, y: number) => boolean,
+  exposedPixel: (x: number, y: number) => ScreenPoint | null,
   preferred: ScreenPoint | undefined,
 ): boolean {
   const { mode, zoom, widthCss, heightCss } = camera;
@@ -345,6 +345,16 @@ function exposedBox(
   if (left >= right) {
     return false;
   }
+  // A clipped footprint can miss all pixel centers. Plan already has
+  // exact rectangle bounds. Only isometric samples need a scene hit.
+  function exposed(x: number, y: number): boolean {
+    const pixel = exposedPixel(x, y);
+    return (
+      !!pixel &&
+      (iso || (pixel.x >= left && pixel.x <= right && pixel.y >= top && pixel.y <= bottom))
+    );
+  }
+
   // Picking includes a boundary. Only probe inside the clipped shape,
   // even when we have an actual press in a narrow opening.
   function column(x: number, y?: number): boolean {
@@ -383,7 +393,7 @@ export function visibleNode(
   row: number,
   entry: ObjectEntry,
   detail: AssemblyDetail,
-  exposed: (x: number, y: number) => boolean,
+  exposed: (x: number, y: number) => ScreenPoint | null,
   preferred: ScreenPoint | undefined,
 ): boolean {
   const originU = chunk.origin[0]!;

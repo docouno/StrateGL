@@ -279,6 +279,9 @@ for (const adaptive of [false, true]) {
       }
       align(256, roofU, roofV, 320, 420);
       const roofTangent = probe();
+      // This tip enters the viewport but ends before the last pixel center.
+      align(256, roofU, roofV, 320, 419.6);
+      const subpixel = probe();
       const edges = [6, 48].map((scale) => {
         engine.setViewMode('plan');
         align(scale, 11, 11, 640, 210);
@@ -297,7 +300,7 @@ for (const adaptive of [false, true]) {
         return { tangent, plan, shell, roof, corner: probe() };
       });
       if (!adaptive) {
-        return { low, high, roofTangent, edges };
+        return { low, high, roofTangent, subpixel, edges };
       }
       // Hold the gesture while the active cut switches under a stationary camera.
       align(24, 11, 11, 320, 419);
@@ -314,6 +317,7 @@ for (const adaptive of [false, true]) {
         low,
         high,
         roofTangent,
+        subpixel,
         edges,
         cut: { begin, before, after, tail, active: editor.cancel() },
       };
@@ -321,6 +325,7 @@ for (const adaptive of [false, true]) {
     expect(result.low).toMatchObject({ hit: 'root', begin: 'unavailable' });
     expect(result.high).toMatchObject({ hit: 'n0', begin: null });
     expect(result.roofTangent).toMatchObject({ detail: 'full', begin: 'unavailable' });
+    expect(result.subpixel.begin).toBe('unavailable');
     for (const [i, edge] of result.edges.entries()) {
       const detail = i === 0 ? 'coarse' : 'full';
       expect(edge).toMatchObject({
