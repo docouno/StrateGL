@@ -43,7 +43,9 @@ Use the integer grid produced by [layoutGraph](graph-layout.md) with a single ro
 
 Pass `packScene(layout)` for all three [placement modes](graph-layout.md#placement-modes). A collapsed parent has no internal walls. A continuous field stays open as siblings appear or disappear. For a docked contact the renderer shows one solid edge when only one side is represented and one wall with a centered opening when both are represented. The opening spans `min(1, (end - start) / 2)` world units.
 
-A primary counts even at summary detail. A direct block counts while its parent is open and the physical block reaches the view, including the stroke margin. Its occupied slots can be entirely off screen. Neither the block nor a technical group becomes a target. Selection and focus use the full primary perimeter even where the normal outline is absent.
+A primary counts even at summary detail. A direct block counts while its parent is open and the physical block reaches the view, including the stroke margin. Its occupied slots can be entirely off screen. Neither the block nor a technical group becomes a target.
+
+On maps with contacts, coincident primaries share the outermost primary's outline. Selection and focus use the full perimeter of each primary even where the normal outline is absent.
 
 ## Progressive opening
 

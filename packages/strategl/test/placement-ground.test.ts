@@ -176,6 +176,40 @@ const pose = {
   heightCss: 480,
 } as const;
 
+it.each(['continuous', 'docked'] as const)(
+  'charges one outer perimeter above a wrapped %s branch',
+  (mode) => {
+    const chain = Array.from({ length: 7 }, (_, i) => ({
+      id: 'c' + i,
+      parentId: i ? 'c' + (i - 1) : null,
+    }));
+    const children = ['a', 'b'].map((id) => ({ id, parentId: 'c6' }));
+    const layout = layoutGraph(
+      {
+        containers: [...chain, ...children],
+        nodes: children.map(({ id }) => ({ id: 'n' + id, containerId: id })),
+        landmarks: [],
+        edges: [],
+      },
+      { placementMode: () => mode, minFreeSlots: 0, reserveRatio: 0 },
+    );
+    const scene = { ...layout.scene, fragments: layout.scene.fragments.toReversed() };
+    const snapshot = packScene({ ...layout, scene });
+    const outside = (chunks: RenderChunk[]) => intervals(chunks, 'u', 0, 0, 10);
+    expect(outside(direct(packScene(scene)))).toHaveLength(7);
+    expect(outside(direct(snapshot))).toEqual([[0, 10]]);
+
+    const probe = drawProbe(snapshot);
+    const camera = createViewportCamera({ ...pose, centerU: 5, centerV: 6 });
+    const frame = probe.replay(camera, 1, 32)();
+    expect(outside(frame.ids.map((id) => probe.pages.get(id)!))).toEqual([[0, 10]]);
+    expect(frame.count).toBe(mode === 'continuous' ? 23 : 31);
+    expect(frame.choice.cost).toBe(frame.count);
+    expect(frame.view.targets.visible('na')).toBe(true);
+    expect(frame.view.targets.visible('nb')).toBe(true);
+  },
+);
+
 it.each([29, 34])('charges the wall exactly once from either side at u=%i', (centerU) => {
   const probe = drawProbe(grid('docked'));
   const camera = createViewportCamera({ ...pose, centerU });

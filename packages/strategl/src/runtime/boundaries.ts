@@ -254,9 +254,8 @@ export function prepareBoundaries(
       }
     }
   }
-  // An exact wrapper never supplies a second copy of the contact outline.
-  // Fragment order is independent of container preorder.
-  const wrappers = new Map<number, number>();
+  // The outermost primary owns a coincident perimeter, whether the
+  // wrappers are above a contact branch or on one of its sides.
   for (let i = 0; i < fragments.length; i++) {
     const child = fragments[i]!;
     const parent = byId.get('p:' + child.spatialHostId)!;
@@ -268,14 +267,7 @@ export function prepareBoundaries(
       child.spanU === outer.spanU &&
       child.spanV === outer.spanV
     ) {
-      wrappers.set(parent, i);
-    }
-  }
-  // Iterating the live map also reaches each successive nested wrapper.
-  for (const parent of outlines.keys()) {
-    const child = wrappers.get(parent);
-    if (child !== undefined) {
-      outlines.set(child, null);
+      outlines.set(i, null);
     }
   }
   return { outlines, noGuides, fixed, walls };
