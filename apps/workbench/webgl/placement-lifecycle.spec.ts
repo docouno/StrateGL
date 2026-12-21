@@ -504,60 +504,84 @@ for (const operation of ['replace', 'clear', 'pack', 'dispose'] as const) {
   });
 }
 
-for (const failed of [false, true]) {
-  test(`notifies once when an upload replaces an active preview and ${failed ? 'fails' : 'succeeds'}`, async ({
-    page,
-  }) => {
-    await placementPage(page);
-    const result = await page.evaluate((failed) => {
-      const { engine, gl, step } = window.runtimeLab;
-      const { scene, options, selections } = window.placementLab;
-      const interaction = engine.interaction;
-      interaction.select('n2');
-      step();
-      selections.length = 0;
-      if (engine.placement!.begin('n0') !== null) {
-        throw new Error('Expected an active preview');
-      }
-      const read = () => ({
-        key: engine.placement?.save().baseKey ?? null,
-        selection: interaction.selection,
-        target: interaction.getTarget('n1')?.id ?? null,
-      });
-      const updates: ReturnType<typeof read>[] = [];
-      interaction.subscribe(() => updates.push(read()));
-      const check = gl.getError.bind(gl);
-      gl.getError = () => {
-        gl.getError = check;
-        const error = check();
-        if (failed) {
-          Object.defineProperty(gl, 'bufferData', {
-            value() {
-              throw new Error('Injected replacement failure');
-            },
+for (const initiator of ['GL call', 'subscriber'] as const) {
+  for (const failed of [false, true]) {
+    test(`notifies once when a ${initiator} replaces a preview and the upload ${failed ? 'fails' : 'succeeds'}`, async ({
+      page,
+    }) => {
+      await placementPage(page);
+      const result = await page.evaluate(
+        ({ failed, initiator }) => {
+          const { engine, gl, step, trace, resetTrace } = window.runtimeLab;
+          const { scene, options, selections } = window.placementLab;
+          const interaction = engine.interaction;
+          interaction.select('n2');
+          step();
+          selections.length = 0;
+          if (engine.placement!.begin('n0') !== null) {
+            throw new Error('Expected an active preview');
+          }
+          const read = () => ({
+            key: engine.placement?.save().baseKey ?? null,
+            selection: interaction.selection,
+            target: interaction.getTarget('n1')?.id ?? null,
+            uploaded: trace.writes.length > 0,
           });
-        }
-        // The preview still owns the GL bindings. Neither the replacement
-        // nor a nested selection can notify before its queued writes finish.
-        engine.setScene(scene, { placement: { ...options, baseKey: 'replacement' } });
-        interaction.select('n1');
-        return error;
-      };
-      step();
-      return { updates, selections, state: engine.getStats().state, current: read() };
-    }, failed);
-    const selection = failed ? [] : ['n1'];
-    expect(result.state).toBe(failed ? 'failed' : 'ready');
-    expect(result.current).toEqual({
-      key: failed ? null : 'replacement',
-      selection,
-      target: failed ? null : 'n1',
+          const replace = () => {
+            engine.setScene(scene, { placement: { ...options, baseKey: 'replacement' } });
+            interaction.select('n1');
+          };
+          if (initiator === 'subscriber') {
+            const unsubscribe = interaction.subscribe(() => {
+              unsubscribe();
+              replace();
+            });
+          }
+          const updates: ReturnType<typeof read>[] = [];
+          interaction.subscribe(() => updates.push(read()));
+          const check = gl.getError.bind(gl);
+          gl.getError = () => {
+            gl.getError = check;
+            const error = check();
+            resetTrace();
+            if (failed) {
+              Object.defineProperty(gl, 'bufferData', {
+                value() {
+                  throw new Error('Injected replacement failure');
+                },
+              });
+            }
+            // Preview still owns the bindings, even when notification delivery has begun.
+            if (initiator === 'subscriber') {
+              interaction.select('n0');
+            } else {
+              replace();
+            }
+            return error;
+          };
+          step();
+          return { updates, selections, state: engine.getStats().state, current: read() };
+        },
+        { failed, initiator },
+      );
+      const selection = failed ? [] : ['n1'];
+      expect(result.state).toBe(failed ? 'failed' : 'ready');
+      expect(result.current).toEqual({
+        key: failed ? null : 'replacement',
+        selection,
+        target: failed ? null : 'n1',
+        uploaded: !failed,
+      });
+      expect(result.updates).toEqual([result.current]);
+      expect(result.selections).toMatchObject([
+        {
+          previous: [initiator === 'subscriber' ? 'n0' : 'n2'],
+          next: selection,
+          source: failed ? 'scene' : 'programmatic',
+        },
+      ]);
     });
-    expect(result.updates).toEqual([result.current]);
-    expect(result.selections).toMatchObject([
-      { previous: ['n2'], next: selection, source: failed ? 'scene' : 'programmatic' },
-    ]);
-  });
+  }
 }
 
 for (const observer of ['upload', 'frame request'] as const) {

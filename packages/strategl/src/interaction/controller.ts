@@ -782,7 +782,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   function runDrained(fn: () => void): void {
-    if (!isLive()) {
+    if (pendingScene || !isLive()) {
       return;
     }
     try {
@@ -817,6 +817,7 @@ export function createInteractionControllerWithLifetime(
       // After an exception, drop remaining user callbacks but flush committed state to
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
+        !pendingScene &&
         isLive() &&
         ((!drainFailed && head < eventQueue.length) ||
           ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
@@ -871,11 +872,19 @@ export function createInteractionControllerWithLifetime(
         throw drainError;
       }
     } finally {
-      eventQueue.length = 0;
-      pendingHoverProposal = undefined;
-      dirtyInvalidate = false;
-      dirtySubscribe = false;
-      highlightChanges = undefined;
+      // A subscriber can replace the scene inside a draw or upload. Resume
+      // undelivered changes when the renderer releases those bindings.
+      if (pendingScene && !drainFailed) {
+        eventQueue.splice(0, head);
+      } else {
+        eventQueue.length = 0;
+        pendingHoverProposal = undefined;
+      }
+      if (!pendingScene) {
+        dirtyInvalidate = false;
+        dirtySubscribe = false;
+        highlightChanges = undefined;
+      }
       drainFailed = false;
       drainError = undefined;
       draining = false;
@@ -1946,6 +1955,7 @@ export function createInteractionControllerWithLifetime(
     controller,
     presentation,
     clearListeners() {
+      pendingScene = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;
       reveal = null;

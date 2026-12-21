@@ -207,7 +207,7 @@ A refusal returns `{ ok: false, reason }` from a command or the reason itself fr
 
 See [saving an arrangement](spatial-snapshots.md#save-an-arrangement) for base identity and validation. If a write fails, keep the accepted pair for retry and show an unsaved state. Exceptions from notifications cannot reverse a committed change. The host owns storage and the last transaction. The engine keeps no history stack.
 
-Changing the view, theme or WorldPack and restoring a WebGL context retain the accepted arrangement. Each successful scene replacement retires the editor, even for the same snapshot. Pass `initial` again to keep a saved arrangement. Clearing the scene and disposing the engine also retire the handle. On a retired handle commands return `stale`, `get` returns `null`, `cancel` returns `false`, and `save` and reading `revision` throw a `RangeError`. A failed installation leaves the current editor usable.
+Changing the view, theme or WorldPack and restoring a WebGL context retain the accepted arrangement. Each successful scene replacement retires the editor, even for the same snapshot. Pass `initial` again to keep a saved arrangement. Clearing the scene and disposing the engine also retire the handle. On a retired handle commands return `stale`, `get` returns `null`, `cancel` returns `false`, and `save` and reading `revision` throw a `RangeError`. If validation rejects the proposed scene or saved state, the current editor stays usable. A terminal backend failure retires it.
 
 ## Map labels
 
