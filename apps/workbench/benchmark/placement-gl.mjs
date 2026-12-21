@@ -1,0 +1,169 @@
+import { check } from './placement-scene.mjs';
+
+// Loaded only in the untimed replay. A single main view draws ground, then
+// volumes, then overlay lines. Shared mesh buffers keep their identity on pan.
+export function observe() {
+  let requests = 0;
+  const request = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (callback) => {
+    requests++;
+    return request(callback);
+  };
+  const GL = WebGL2RenderingContext;
+  const buffers = new WeakMap();
+  const bound = new Map();
+  const meshes = new WeakMap();
+  const origins = new WeakSet();
+  const writes = [];
+  const deleted = [];
+  const visible = new Set();
+  let context, vao, origin, afterVolumes;
+  let live = 0;
+  let dynamicLines = 0;
+  function watch(name, record) {
+    const fn = GL.prototype[name];
+    GL.prototype[name] = function (...args) {
+      context ??= this;
+      check(context === this, 'Multiple GL contexts');
+      const result = fn.apply(this, args);
+      record(result, ...args);
+      return result;
+    };
+  }
+  watch('createBuffer', (buffer) => {
+    buffers.set(buffer, { role: 'template', capacity: 0 });
+    live++;
+  });
+  watch('bindBuffer', (_, target, buffer) => bound.set(target, buffers.get(buffer)));
+  watch('deleteBuffer', (_, buffer) => {
+    const item = buffers.get(buffer);
+    if (item) {
+      live--;
+      dynamicLines -= Number(!!item.dynamicLine);
+      deleted.push(item);
+      buffers.delete(buffer);
+    }
+  });
+  function bytes(data, offset = 0, length = 0) {
+    const unit = data.BYTES_PER_ELEMENT ?? 1;
+    return length ? unit * length : data.byteLength - unit * offset;
+  }
+  watch('bufferData', (_, target, data, usage, offset, length) => {
+    const item = bound.get(target);
+    const reserve = typeof data === 'number';
+    item.capacity = reserve ? data : bytes(data, offset, length);
+    item.dynamic = usage === GL.DYNAMIC_DRAW;
+    writes.push({ item, allocation: item.capacity, payload: reserve ? 0 : item.capacity });
+  });
+  watch('bufferSubData', (_, target, destination, data, offset, length) => {
+    const item = bound.get(target);
+    const payload = bytes(data, offset, length);
+    check(destination + payload <= item.capacity, 'Out-of-range buffer update');
+    writes.push({ item, allocation: 0, payload });
+  });
+  watch('getUniformLocation', (location, program, name) => {
+    if (name === 'u_origin' && location) {
+      origins.add(location);
+    }
+  });
+  watch('uniform2f', (_, location, u, v) => {
+    if (origins.has(location)) {
+      origin = [u, v].join();
+    }
+  });
+  watch('bindVertexArray', (_, value) => (vao = value));
+  watch('vertexAttribPointer', (_, index, size, type, normalized, stride) => {
+    const item = bound.get(GL.ARRAY_BUFFER);
+    if (index === 3 && size === 3 && stride === 60) {
+      item.role = 'volume';
+    } else if (index === 0 && size === 4) {
+      item.role = 'ground';
+    } else if (index === 0 && size === 3 && (stride === 96 || stride === 144)) {
+      item.role = item.dynamic ? 'overlay' : 'line';
+      item.dynamicLine = item.dynamic;
+      dynamicLines += Number(item.dynamic);
+    } else {
+      return;
+    }
+    meshes.set(vao, item);
+  });
+  watch('clear', () => (afterVolumes = false));
+  watch('drawElementsInstanced', () => {
+    const item = meshes.get(vao);
+    check(item?.role === 'volume' && origin !== undefined, 'Unidentified volume page');
+    item.origin = origin;
+    visible.add(origin);
+    afterVolumes = true;
+  });
+  watch('drawArraysInstanced', () => {
+    const item = meshes.get(vao);
+    if (item?.role === 'line') {
+      item.role = afterVolumes ? 'overlay' : 'ground';
+    }
+  });
+  return {
+    get requests() {
+      return requests;
+    },
+    pixel({ x, y }) {
+      const color = new Uint8Array(4);
+      const gl = context;
+      gl.readPixels(
+        Math.floor(x),
+        gl.drawingBufferHeight - 1 - Math.floor(y),
+        1,
+        1,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        color,
+      );
+      check(color[3] === 255, 'Unreadable framebuffer');
+      return [...color.slice(0, 3)];
+    },
+    finish() {
+      const out = {
+        allocBytes: 0,
+        uploadBytes: 0,
+        overlayBytes: 0,
+        dynamicBytes: 0,
+        groundBytes: 0,
+        volumeBytes: 0,
+        unseenLineBytes: 0,
+        writes: writes.length,
+        deleted: deleted.length,
+        live,
+        dynamicLines,
+        removedDynamic: deleted.filter((b) => b.dynamicLine).length,
+        visible: [...visible].sort(),
+      };
+      const changed = new Set();
+      for (const { item, allocation, payload } of writes) {
+        out.allocBytes += allocation;
+        out.uploadBytes += payload;
+        if (item.role === 'overlay') {
+          out.overlayBytes += payload;
+        }
+        if (item.dynamicLine) {
+          out.dynamicBytes += payload;
+        }
+        if (item.role === 'ground') {
+          out.groundBytes += payload;
+        }
+        if (item.role === 'line') {
+          out.unseenLineBytes += payload;
+        }
+        if (item.role === 'volume') {
+          out.volumeBytes += payload;
+          if (item.origin) {
+            changed.add(item.origin);
+          }
+        }
+      }
+      out.changed = [...changed].sort();
+      out.retiredGround = deleted.filter((item) => item.role === 'ground').length;
+      writes.length = deleted.length = 0;
+      visible.clear();
+      return out;
+    },
+  };
+}

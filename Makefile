@@ -4,6 +4,7 @@ include apps/workbench/benchmark/pyramid.mk
 TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
 LABELS_ARTIFACTS_DIR ?= .artifacts/31-render-multilingual-map-labels/benchmark
 DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
+PLACEMENT_ARTIFACTS_DIR ?= .artifacts/44/proof
 BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
@@ -96,12 +97,14 @@ test-transfer:
 		sh -ec 'node node_modules/tsdown/dist/run.mjs --config transfer/tsdown.config.mjs && \
 			node /workspace/tests/transfer/run.mjs'
 
-.PHONY: benchmark-detail benchmark-labels
+.PHONY: benchmark-detail benchmark-labels benchmark-placement
 benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
 benchmark-detail: benchmark_dir = $(DETAIL_ARTIFACTS_DIR)
 benchmark-labels: benchmark_dir = $(LABELS_ARTIFACTS_DIR)
-benchmark-detail benchmark-labels:
+benchmark-placement: benchmark_dir = $(PLACEMENT_ARTIFACTS_DIR)
+benchmark-placement: export PLACEMENT_SMOKE := $(placement_smoke)
+benchmark-detail benchmark-labels benchmark-placement:
 	@$(MAKE) --no-print-directory build app=workbench
 	@mkdir -p "$(benchmark_dir)"
 	@set -eu; \
@@ -112,6 +115,7 @@ benchmark-detail benchmark-labels:
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env DETAIL_WIDTH --env DETAIL_DPR \
 			--env BENCHMARK_SHA="$$(git rev-parse HEAD)" --env BENCHMARK_TREE="$$(git rev-parse HEAD^{tree})" \
 			--env BENCHMARK_DIRTY="$$dirty" \
+			--env PLACEMENT_SMOKE \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench,dst=/workspace/apps/workbench,readonly" \
 			--mount "type=bind,src=$$results,dst=/results" \
