@@ -1232,3 +1232,59 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it.each(['continuous', 'docked'] as const)(
+  'avoids both addressed rooms after the first %s crossing',
+  (mode) => {
+    // At the right edge, enter the cap and descend into C. B blocks
+    // the direct approach to A, while the source blocks the way above.
+    // The lower room connects C to A regardless of the row to its left.
+    function run(count: number, id: string) {
+      const row = Array.from({ length: count }, (_, i) => 's' + i);
+      const graph: LayoutGraph = {
+        containers: [
+          root,
+          { id, parentId: 'r', ports: [{ id: 'p', side: 'uMax', u: 102, v: 32.5, z: 0 }] },
+          ...['cap', ...row, 'A'].map((id) => ({ id, parentId: 'r' })),
+          { id: 'B', parentId: 'r', ports: [{ id: 'p', side: 'uMin', u: 0, v: 32, z: 0 }] },
+          { id: 'C', parentId: 'r' },
+          { id: 'floor', parentId: 'r' },
+        ],
+        nodes: [
+          { id: 'start', containerId: id, footprint: [100, 63] },
+          { id: 'top', containerId: 'cap', footprint: [1, 63] },
+          ...row.map((containerId) => ({
+            id: 'n' + containerId,
+            containerId,
+            footprint: [96 / count - 2, 62] as const,
+          })),
+          ...['A', 'B', 'C'].map((containerId) => ({
+            id: 'n' + containerId,
+            containerId,
+            footprint: [1, 62] as const,
+          })),
+          { id: 'bottom', containerId: 'floor', footprint: [103, 61] },
+        ],
+        landmarks: [],
+        edges: [{ ...edge('go', id, 'B', 'p'), target: { entityId: 'B', portId: 'p' }, weight: 0 }],
+      };
+      const layout = layoutGraph(graph, { ...tight, placementMode: () => mode });
+      const index = prepareRouteIndex(layout);
+      const below = index.ends.get(id)!.region.tile!.sides.vMax;
+      expect(below).toHaveLength(count + 2);
+      const visited = trackVisits(below.slice(0, count));
+      const points = routeEdgePath(index, 'go').route!.points;
+      // The docked exit probes can reach the two nearest tiles to the left.
+      for (const tile of visited) {
+        expect(below.slice(count - 2, count).some((face) => face.to === tile)).toBe(true);
+      }
+      checkGeometry(layout, graph.edges[0]!, points, graph);
+      const [length, turns] = metrics(points);
+      expect(length + turns).toBeLessThanOrEqual(mode === 'continuous' ? 138.5 : 152.5);
+      return points;
+    }
+    for (const id of ['0', 'z']) {
+      expect(run(32, id)).toEqual(run(4, id));
+    }
+  },
+);

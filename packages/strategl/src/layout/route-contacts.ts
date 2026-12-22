@@ -311,7 +311,7 @@ function* exits(
   goal: Point,
   to: Tile | undefined,
   first: Axis,
-  blocked?: Set<Tile | LayoutContact>,
+  blocked: Set<Tile | LayoutContact>,
 ) {
   if (to) {
     const face = adjacent(tile, to);
@@ -340,31 +340,34 @@ function* exits(
       return { side, list, index, score, preferred: (score >= 0 || !to) && key === first };
     })
     .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score);
-  // If the target lies behind an addressed room, both axis orders
-  // would otherwise turn away along the same row. Follow opposite
-  // sides of the blocker, starting on this face when possible.
-  if (to && !to.outer && !tile.outer && blocked?.size) {
-    for (const { side, list, index, score } of order) {
-      const near = list[index];
-      if (
-        score < 0 ||
-        !near ||
-        (!unavailable(blocked, near) && !obstructed(tile, side, goal, blocked))
-      ) {
-        continue;
-      }
+  // An addressed room can obstruct any step. Turn toward the goal
+  // while it lies beyond the side. When it projects onto the side,
+  // let the two walks try opposite ends of the obstruction.
+  if (to && !to.outer && !tile.outer && blocked.size) {
+    const { side, list, index, score } = order[0]!;
+    const near = list[index];
+    if (
+      score >= 0 &&
+      near &&
+      (unavailable(blocked, near) || obstructed(tile, side, goal, blocked))
+    ) {
       const axis = axisOf(side);
-      const dir = first === axis ? -1 : 1;
+      const toward = order.find((p) => axisOf(p.side) !== axis && p.score > 0);
+      const dir = toward ? sign(toward.side) : first === axis ? -1 : 1;
       const next = unavailable(blocked, near) && list[index + dir];
       if (next) {
         yield next;
       }
-      const turn = order.find((p) => axisOf(p.side) !== axis && sign(p.side) === dir)!;
-      const neighbor = turn.list[turn.index];
-      if (neighbor) {
-        yield neighbor;
+      // The other addressed room can block the preferred turn.
+      // Check the opposite direction before retreating along the row.
+      for (const direction of [dir, -dir]) {
+        const turn = order.find((p) => axisOf(p.side) !== axis && sign(p.side) === direction)!;
+        const neighbor = turn.list[turn.index];
+        if (neighbor && !unavailable(blocked, neighbor)) {
+          yield neighbor;
+          break;
+        }
       }
-      break;
     }
   }
   for (let i = 0; ; i++) {
@@ -419,7 +422,9 @@ function* walk(
       path.push({ tile, face: next.value });
       tile = next.value.to;
       seen.add(tile);
-      stack.push(exits(tile, goal, to, alternate ? across(axisOf(next.value.side)) : first));
+      stack.push(
+        exits(tile, goal, to, alternate ? across(axisOf(next.value.side)) : first, blocked),
+      );
     }
   }
   return path;
