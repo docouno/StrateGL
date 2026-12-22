@@ -9,7 +9,8 @@ import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
 const openSessionMock = vi.fn<typeof openSession>();
-vi.mock('./session.js', () => ({
+vi.mock(import('./session.js'), async (original) => ({
+  ...(await original()),
   openSession: (...args: Parameters<typeof openSession>): ReturnType<typeof openSession> =>
     openSessionMock(...args),
 }));

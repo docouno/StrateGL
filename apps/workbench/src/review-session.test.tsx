@@ -21,13 +21,18 @@ afterEach(() => {
 
 function session() {
   let latest: SourceState = null;
+  const published: SourceState[] = [];
   let installed: PlanDiagram;
   let state: RenderBackendState = 'ready';
   const setScene = vi.fn((next: PlanDiagram) => {
     installed = next;
   });
   const highlight = vi.fn();
-  const flyTo = vi.fn();
+  let zoom = 48;
+  const flyTo = vi.fn((pose: { zoom: number }) => {
+    zoom = pose.zoom;
+  });
+  const setTheme = vi.fn();
   const select = vi.fn();
   const focus = vi.fn();
   const unsubscribe = vi.fn();
@@ -54,10 +59,11 @@ function session() {
         setHover() {},
       },
       flyTo,
+      project: (u: number) => ({ x: zoom * u, y: 0 }),
       setDiagramHighlight: highlight,
       setLabelsVisible() {},
       setReducedMotion() {},
-      setTheme() {},
+      setTheme,
       setViewMode() {},
       setScene,
       dispose() {},
@@ -70,6 +76,7 @@ function session() {
     () => {},
     (s) => {
       latest = s;
+      published.push(s);
     },
   );
   function view() {
@@ -85,9 +92,11 @@ function session() {
   commands.review(view().plan, 'Late');
   return {
     commands,
+    published,
     settings,
     view,
     clearSelection,
+    setTheme,
     unsubscribe,
     fail,
     getTarget,
@@ -268,5 +277,115 @@ it('restores a fresh copy of the active edition with no pending commands after a
   expect(clearSelection).toHaveBeenCalledOnce();
   expect(commands.follow(previous, 'retryAddr')).toBe(0);
   expect(select).not.toHaveBeenCalled();
+  commands.dispose();
+});
+
+it('uses the live camera for an edit before the next animation frame', () => {
+  const { commands, view, flyTo } = session();
+  const fitted = flyTo.mock.lastCall![0].zoom;
+  expect(fitted).toBeLessThan(48);
+  commands.readPlan(view().plan, 'retryAddr');
+  commands.editPlan(view().plan, 'Guarded');
+  expect(flyTo.mock.lastCall![0].zoom).toBe(48);
+  expect(view().overview).toBe(false);
+  commands.fitPlan(view().plan);
+  commands.editPlan(view().plan, 'Inverted');
+  expect(flyTo.mock.lastCall![0].zoom).toBe(fitted);
+  expect(view().overview).toBe(true);
+  commands.dispose();
+});
+
+it('applies a nested history change to the live revision before the next theme change', () => {
+  const { commands, view, setScene, setTheme, settings } = session();
+  const install = setScene.getMockImplementation()!;
+  setScene.mockImplementationOnce((next) => {
+    install(next);
+    commands.apply({ ...settings, night: false }, 'navigate');
+  });
+  commands.editPlan(view().plan, 'Guarded');
+  expect(view().error).toBeNull();
+  expect(view().trace!.visible).toBe('B');
+  expect(setTheme).toHaveBeenLastCalledWith('light', false);
+  commands.apply(settings);
+  expect(setTheme).toHaveBeenLastCalledWith('dark', false);
+  commands.dispose();
+});
+
+it('still reconciles a committed change when the thrown value cannot be formatted', () => {
+  const { commands, view, setScene } = session();
+  const install = setScene.getMockImplementation()!;
+  setScene.mockImplementationOnce((next) => {
+    install(next);
+    throw Object.create(null);
+  });
+  commands.editPlan(view().plan, 'Guarded');
+  expect(view()).toMatchObject({
+    plan: { revision: 'Guarded' },
+    trace: { visible: 'B' },
+    error: 'Notification failed. Unknown error.',
+  });
+  commands.dispose();
+});
+
+it.each(['restore', 'navigate'] as const)(
+  'keeps a committed sheet usable on %s after an observer failure',
+  (action) => {
+    const { commands, view, setScene, source, settings, highlight } = session();
+    commands.editPlan(view().plan, 'Guarded');
+    const install = setScene.getMockImplementation()!;
+    setScene.mockImplementationOnce((next) => {
+      install(next);
+      throw new Error('observer');
+    });
+    const scene = action === 'restore' ? 'drakon' : 'routed-plan';
+    commands.apply({ ...settings, scene }, action);
+    const state = source();
+    expect(state).toMatchObject({
+      plan: { preset: scene },
+      error: 'Notification failed. observer',
+    });
+    if (state?.kind !== 'diagram') {
+      throw new Error('Missing installed sheet');
+    }
+    highlight.mockClear();
+    if ('trace' in state) {
+      expect(state.trace).toBeNull();
+      expect(state.plan.revision).toBe('Guarded');
+      commands.review(state.plan, 'Late');
+    } else {
+      expect(state.branch).toBeNull();
+      commands.tracePlan(state.plan, 0);
+    }
+    expect(highlight).toHaveBeenCalledOnce();
+    commands.dispose();
+  },
+);
+
+it('stops restoring on disposal before publishing or touching the camera', () => {
+  const { commands, setScene, source, settings, flyTo, setTheme } = session();
+  const install = setScene.getMockImplementation()!;
+  setScene.mockImplementationOnce((next) => {
+    install(next);
+    commands.dispose();
+  });
+  flyTo.mockClear();
+  commands.apply(settings, 'restore');
+  expect(source()).toBeNull();
+  expect(flyTo).not.toHaveBeenCalled();
+  expect(setTheme).not.toHaveBeenCalled();
+});
+
+it('does not publish a restoration superseded by navigation inside setScene', () => {
+  const { commands, settings, published, setScene } = session();
+  const install = setScene.getMockImplementation()!;
+  setScene.mockImplementationOnce((next) => {
+    install(next);
+    commands.apply({ ...settings, scene: 'routed-plan' }, 'navigate');
+  });
+  published.length = 0;
+  commands.apply(settings, 'restore');
+  expect(published.flatMap((s) => (s?.kind === 'diagram' ? [s.plan.preset] : []))).toEqual([
+    'routed-plan',
+  ]);
   commands.dispose();
 });

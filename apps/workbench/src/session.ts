@@ -26,6 +26,14 @@ function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, set
   return labels ? { ...options, labels: labels[settings.names] } : options;
 }
 
+export function errorMessage(reason: unknown) {
+  try {
+    return String(reason instanceof Error ? reason.message : reason) || 'Unknown error.';
+  } catch {
+    return 'Unknown error.';
+  }
+}
+
 function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
@@ -55,6 +63,7 @@ export function openSession(
     onMapAbort,
   );
   let source: SourceState = null;
+  let pending: { settings: Settings; action: Action } | null = null;
   function publish(next: SourceState) {
     if (
       next?.kind === 'precomputed' &&
@@ -96,7 +105,20 @@ export function openSession(
       publish(null);
     }
   }
+  function live() {
+    if (!active) {
+      return false;
+    }
+    const { state } = engine.getStats();
+    return state !== 'failed' && state !== 'disposed';
+  }
   const ruler = { x: 0, y: 0 };
+  function inOverview() {
+    const start = engine.project(0, 0, 0, ruler).x;
+    const pitch = engine.project(1, 0, 0, ruler).x - start;
+    // Subtracting projected positions can lose a fraction of a CSS pixel on pan.
+    return pitch + 1e-9 < diagramReadingZoom;
+  }
   const initialSource =
     prepared.kind === 'diagram'
       ? { scene: prepared.diagram, viewMode: 'plan' as const }
@@ -128,10 +150,7 @@ export function openSession(
         frameListener?.(submittedAt);
         // During the benchmark the engine presents its own maps.
         if (source?.kind === 'diagram' && !frameListener) {
-          const start = engine.project(0, 0, 0, ruler).x;
-          const pitch = engine.project(1, 0, 0, ruler).x - start;
-          // Subtracting two projected positions can lose a fraction of a CSS pixel on pan.
-          const overview = pitch + 1e-9 < diagramReadingZoom;
+          const overview = inOverview();
           if (overview !== source.overview) {
             publish({ ...source, overview });
           }
@@ -196,6 +215,9 @@ export function openSession(
 
   function resetView({ mode, scene }: Settings) {
     if (prepared?.kind === 'diagram') {
+      if (pending && pending.settings.scene !== prepared.preset) {
+        return;
+      }
       if (prepared.preset === 'drakon') {
         fitPlan(engine, host, prepared);
       } else {
@@ -231,48 +253,125 @@ export function openSession(
   resetView(initial);
   let applied = initial;
   let sceneFrameId = engine.getStats().frameId;
-  let pending: { settings: Settings; action: Action } | null = null;
+  let changing = false;
+  // A notification or a root read can synchronously navigate. Finish the
+  // current change before comparing settings or resetting the new camera.
+  function update(edit?: () => void) {
+    if (changing) {
+      return;
+    }
+    changing = true;
+    try {
+      edit?.();
+      while (pending && live()) {
+        const { settings, action } = pending;
+        pending = null;
+        applySettings(settings, action);
+      }
+    } finally {
+      pending = null;
+      changing = false;
+    }
+  }
+
+  // setScene can throw both before and after the engine commits. Identify
+  // the live installation for edits, preset switches and benchmark returns.
+  function installPlan(next: Plan, notice: string | null = null) {
+    const previous = prepared;
+    try {
+      engine.setScene(next.diagram);
+    } catch (reason) {
+      notice = errorMessage(reason);
+    }
+    if (!live() || prepared !== previous) {
+      return;
+    }
+    const kept =
+      previous?.kind === 'diagram' && !!engine.interaction.getTarget(previous.diagram.containerId);
+    const installed = !!engine.interaction.getTarget(next.diagram.containerId);
+    if (kept === installed) {
+      unavailable();
+      return;
+    }
+    if (kept) {
+      return { installed: false, error: notice };
+    }
+    prepared = next;
+    sceneFrameId = engine.getStats().frameId;
+    return { installed: true, error: notice && 'Notification failed. ' + notice };
+  }
 
   function installSource(settings: Settings, replace: boolean) {
     const wasPrecomputed = prepared?.kind === 'precomputed';
     publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
-    if (replace || prepared?.kind === 'diagram') {
-      const next =
-        !replace && prepared?.kind === 'diagram'
-          ? prepared.preset === 'drakon'
-            ? drakonPlan(prepared.revision, ++grant)
-            : routedPlan(prepared.revision, ++grant)
-          : prepareSource(settings.scene, ++grant, onMapAbort);
-      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
-      if (
-        (prepared?.kind === 'placed' || prepared?.kind === 'diagram') &&
-        (next.kind === 'placed' || next.kind === 'diagram')
-      ) {
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
-      }
-      prepared = next;
-    }
-    if (!prepared) {
+    if (!live()) {
       return;
     }
-    if (prepared.kind === 'graph') {
-      engine.setGraph(prepared.graph, prepared.options);
-      if (active && engine.getStats().state !== 'failed') {
+    const next = replace
+      ? prepareSource(settings.scene, ++grant, onMapAbort)
+      : prepared?.kind === 'diagram'
+        ? prepared.preset === 'drakon'
+          ? drakonPlan(prepared.revision, ++grant)
+          : routedPlan(prepared.revision, ++grant)
+        : prepared;
+    if (!next) {
+      return;
+    }
+    let notice: string | null = null;
+    // Local presets have independent IDs. Switching graphs or remote
+    // sources already clears interaction. A listener can throw on a clear.
+    if (
+      next !== prepared &&
+      (prepared?.kind === 'placed' || prepared?.kind === 'diagram') &&
+      (next.kind === 'placed' || next.kind === 'diagram')
+    ) {
+      for (const clear of [
+        () => engine.interaction.clearSelection(),
+        () => engine.interaction.setFocus(null),
+        () => engine.interaction.setHover(null),
+      ]) {
+        try {
+          clear();
+        } catch (reason) {
+          if (next.kind !== 'diagram') {
+            throw reason;
+          }
+          notice ??= errorMessage(reason);
+        }
+        if (!live()) {
+          return;
+        }
+      }
+    }
+    if (next.kind === 'diagram') {
+      const result = installPlan(next, notice);
+      if (result?.installed) {
+        if (!current(next)) {
+          return;
+        }
+        if (wasPrecomputed) {
+          hud.clearFrame();
+        }
+        publishInstalled(result.error);
+      } else if (result) {
+        // A different preset cannot offer controls for the previous one.
+        unavailable();
+      }
+      return;
+    }
+    prepared = next;
+    if (next.kind === 'graph') {
+      engine.setGraph(next.graph, next.options);
+      if (live()) {
         hud.clearFrame();
         publishInstalled();
       }
-    } else if (prepared.kind === 'precomputed') {
+    } else if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
-      engine.setScene(prepared.scene, prepared.options);
+      engine.setScene(next.scene, next.options);
     } else {
-      if (prepared.kind === 'diagram') {
-        engine.setScene(prepared.diagram);
-      } else {
-        engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
-      }
-      if (!prepared) {
+      engine.setScene(next.snapshot, sceneOptions(next, settings));
+      if (!live() || prepared !== next) {
         return;
       }
       if (wasPrecomputed) {
@@ -280,20 +379,17 @@ export function openSession(
       }
       sceneFrameId = engine.getStats().frameId;
       publishInstalled();
-      if (prepared.kind === 'placed') {
-        observeScene(settings, prepared);
-      }
+      observeScene(settings, next);
     }
   }
 
-  let editing = false;
   function current(plan: Plan) {
-    return active && prepared === plan && engine.getStats().state !== 'failed';
+    return live() && prepared === plan && (!pending || pending.settings.scene === plan.preset);
   }
 
   function canRead(plan: Plan) {
     return (
-      !editing &&
+      !changing &&
       !frameListener &&
       current(plan) &&
       source?.kind === 'diagram' &&
@@ -330,93 +426,73 @@ export function openSession(
         return;
       }
       trace = null;
-      error = (error ? error + ' ' : '') + 'Highlight failed. ' + message(reason);
+      error = (error ? error + ' ' : '') + 'Highlight failed. ' + errorMessage(reason);
     }
     if (current(plan)) {
       publish({ kind: 'diagram', plan, overview, error, trace });
     }
   }
 
-  function message(reason: unknown) {
-    return reason instanceof Error ? reason.message : String(reason);
-  }
-
-  function editPlan(plan: Plan, revision?: Edition, probe?: Probe) {
-    if (!canRead(plan) || source?.kind !== 'diagram') {
-      return;
-    }
-    const previous = source;
+  function editPlan(previous: PlanState, revision?: Edition, probe?: Probe) {
+    const { plan } = previous;
     const before = engine.interaction.focusedId ?? engine.interaction.selection[0];
-    editing = true;
+    const overview = plan.preset === 'drakon' && inOverview();
+    let next: Plan;
+    let trace: Trace | null = null;
     try {
-      let next: Plan;
-      let trace: Trace | null = null;
-      try {
-        next =
-          plan.preset === 'routed-plan'
-            ? routedPlan(plan.revision === 'A' ? 'B' : 'A', ++grant)
-            : drakonPlan(revision ?? plan.revision, ++grant, probe);
-        if (next.preset === 'drakon' && 'trace' in previous && previous.trace) {
-          trace = traceCase(next, previous.trace.scenario);
-        }
-      } catch (reason) {
+      next =
+        plan.preset === 'routed-plan'
+          ? routedPlan(plan.revision === 'A' ? 'B' : 'A', ++grant)
+          : drakonPlan(revision ?? plan.revision, ++grant, probe);
+      if (next.preset === 'drakon' && 'trace' in previous && previous.trace) {
+        trace = traceCase(next, previous.trace.scenario);
+      }
+    } catch (reason) {
+      if (current(plan)) {
         publish({
           ...previous,
-          error: 'Edit rejected. ' + message(reason) + ' Still showing ' + plan.revision + '.',
+          error: 'Edit rejected. ' + errorMessage(reason) + ' Still showing ' + plan.revision + '.',
         });
-        return;
       }
+      return;
+    }
 
-      let error: string | null = null;
-      try {
-        engine.setScene(next.diagram);
-      } catch (reason) {
-        error = message(reason);
-      }
-      // A listener can navigate, dispose or throw after the engine commits.
-      if (!current(plan)) {
-        return;
-      }
-      const oldTarget = engine.interaction.getTarget(plan.diagram.containerId);
-      const newTarget = engine.interaction.getTarget(next.diagram.containerId);
-      if (!!oldTarget === !!newTarget) {
-        unavailable();
-        return;
-      }
-      if (oldTarget) {
+    const result = installPlan(next);
+    if (!result) {
+      return;
+    }
+    const { error } = result;
+    if (!result.installed) {
+      if (current(plan)) {
         publish({
           ...previous,
           error: 'Edit rejected. ' + (error ?? '') + ' Still showing ' + plan.revision + '.',
         });
-        return;
       }
-      prepared = next;
-      sceneFrameId = engine.getStats().frameId;
-      if (error !== null) {
-        error = 'Notification failed. ' + error;
-      }
-      if (next.preset === 'drakon') {
-        const first = next.algorithm.branches[0]!.id;
-        if (previous.overview || !before) {
-          fitPlan(engine, host, next, previous.overview ? undefined : first);
-        } else {
-          const anchor = next.diagram.steps.some((s) => s.id === before) ? before : first;
-          readPlan(engine, host, next, anchor);
-        }
-        if (current(next)) {
-          showTrace(next, trace, error, previous.overview);
-          if (current(next)) {
-            observePlan(next);
-          }
-        }
+      return;
+    }
+    if (!current(next)) {
+      return;
+    }
+    if (next.preset === 'drakon') {
+      const first = next.algorithm.branches[0]!.id;
+      if (overview || !before) {
+        fitPlan(engine, host, next, overview ? undefined : first);
       } else {
-        readPlan(engine, host, next);
+        const anchor = next.diagram.steps.some((s) => s.id === before) ? before : first;
+        readPlan(engine, host, next, anchor);
+      }
+      if (current(next)) {
+        showTrace(next, trace, error, inOverview());
         if (current(next)) {
-          publishInstalled(error);
+          observePlan(next);
         }
       }
-    } finally {
-      editing = false;
+    } else {
+      readPlan(engine, host, next);
+      if (current(next)) {
+        publishInstalled(error);
+      }
     }
   }
 
@@ -439,7 +515,7 @@ export function openSession(
 
   function applySettings(settings: Settings, action: Action) {
     // History and benchmark cleanup can bypass the disabled controls.
-    if (!active || engine.getStats().state === 'failed') {
+    if (!live()) {
       return;
     }
     const restoreScene = action === 'restore';
@@ -452,7 +528,7 @@ export function openSession(
       try {
         installSource(settings, replace);
       } catch (error) {
-        if (!active || engine.getStats().state === 'failed') {
+        if (!live()) {
           return;
         }
         if (settings.scene !== 'precomputed') {
@@ -462,7 +538,7 @@ export function openSession(
         // the previous scene. Leave only the option to reopen the map.
         prepared = null;
         engine.setScene(null);
-        if (!active || engine.getStats().state === 'failed') {
+        if (!live()) {
           return;
         }
         hud.state('unavailable');
@@ -471,6 +547,9 @@ export function openSession(
     } else if (renamed && prepared?.kind === 'placed') {
       engine.setLabels(dictionary[settings.names]);
       observeScene(settings, prepared);
+    }
+    if (!live()) {
+      return;
     }
     if (toggled || restoreScene) {
       engine.setLabelsVisible(settings.labels);
@@ -520,7 +599,12 @@ export function openSession(
     get sceneFrameId() {
       return sceneFrameId;
     },
-    editPlan,
+    editPlan(plan: Plan, revision?: Edition, probe?: Probe) {
+      const previous = source;
+      if (previous?.kind === 'diagram' && canRead(plan)) {
+        update(() => editPlan(previous, revision, probe));
+      }
+    },
     tracePlan(plan: ForkView['plan'], branch: ForkView['branch']) {
       if (!canRead(plan) || source?.kind !== 'diagram' || !('branch' in source)) {
         return;
@@ -554,22 +638,8 @@ export function openSession(
       }
     },
     apply(settings: Settings, action: Action = 'change') {
-      // A root read or cancellation can synchronously navigate again.
-      // Finish the installation before comparing the latest settings.
-      const nested = pending !== null;
       pending = { settings, action };
-      if (nested) {
-        return;
-      }
-      try {
-        let current;
-        do {
-          current = pending;
-          applySettings(current.settings, current.action);
-        } while (pending !== current);
-      } finally {
-        pending = null;
-      }
+      update();
     },
     subscribeFrame(listener: (time: number) => void) {
       frameListener = listener;

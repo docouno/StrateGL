@@ -7,13 +7,9 @@ import { MapActions } from './MapActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type SourceState, type WorkbenchSession } from './session.js';
+import { errorMessage, openSession, type SourceState, type WorkbenchSession } from './session.js';
 import { FollowAddress } from './ReviewControls.js';
 import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
