@@ -36,6 +36,8 @@ export async function expectTraces(
       // Compare the entire crop, including labels, unused branches and
       // blank shortcuts. Only a selected shaft or wing may change.
       const dpr = devicePixelRatio;
+      const light = new URLSearchParams(location.search).get('night') === '0';
+      const accent = light ? [18, 107, 120] : [81, 204, 195];
       const original = decoded[0]!;
       for (const [i, path] of paths.entries()) {
         const current = decoded[i + 1]!;
@@ -48,10 +50,12 @@ export async function expectTraces(
           for (let j = 0; j <= length; j++) {
             const px = Math.floor((x + 48 * (a + ((c - a) * j) / length)) * dpr);
             const py = Math.floor((y + 48 * (b + ((d - b) * j) / length)) * dpr);
+            const pixel = px + width * py;
             if (
               j >= 2 * dpr &&
               j <= length - 2 * dpr &&
-              !changed(px + width * py) &&
+              (!changed(pixel) ||
+                accent.some((value, k) => current.data[4 * pixel + k] !== value)) &&
               failures.length < 5
             ) {
               failures.push('Missing accent at ' + px + ',' + py);

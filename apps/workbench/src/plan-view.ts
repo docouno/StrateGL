@@ -12,11 +12,15 @@ export interface PlanState {
   draft: string | null;
   branch: 0 | 1 | null;
   overview: boolean;
-  error: string | null;
+  editError: string | null;
+  notificationError: string | null;
 }
 
-export function planStatus({ plan, draft, error, shown }: PlanState, backend: RenderBackendState) {
-  const change = draft === null ? '' : error ? 'Draft rejected. ' : 'Unapplied draft. ';
+export function planStatus(
+  { plan, draft, editError, shown }: PlanState,
+  backend: RenderBackendState,
+) {
+  const change = draft === null ? '' : editError ? 'Draft rejected. ' : 'Unapplied draft. ';
   const id = 'revision ' + plan.revision;
   if (backend !== 'ready') {
     return change + 'Image unavailable for ' + id + '.';
@@ -33,11 +37,14 @@ export function hasPlan(engine: Engine, plan: Plan) {
 
 export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, id?: string) {
   const { interaction } = engine;
-  const root = interaction.getTarget(diagram.containerId)!.bounds;
+  // History can request a reset while setScene is publishing another sheet.
+  const root = interaction.getTarget(diagram.containerId)?.bounds;
+  if (!root) {
+    return;
+  }
   const zoom = diagramReadingZoom;
   let bounds = root;
   if (
-    id ||
     (root.maxU - root.minU) * zoom > host.clientWidth ||
     // Keep the centered sheet clear of the top bar and bottom HUD.
     (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56
@@ -47,7 +54,11 @@ export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, i
       diagram.steps.find((s) => s.id === (id ?? focus)) ??
       diagram.steps.find((s) => interaction.selection.includes(s.id)) ??
       diagram.steps[0]!;
-    bounds = interaction.getTarget(step.id)!.bounds;
+    const target = interaction.getTarget(step.id);
+    if (!target) {
+      return;
+    }
+    bounds = target.bounds;
   }
   engine.flyTo(
     { centerU: (bounds.minU + bounds.maxU) / 2, centerV: (bounds.minV + bounds.maxV) / 2, zoom },

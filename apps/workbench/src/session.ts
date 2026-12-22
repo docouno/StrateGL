@@ -72,11 +72,23 @@ export function openSession(
     );
   }
 
-  function publishInstalled(error: string | null = null, draft: string | null = null) {
+  function publishInstalled(
+    restored: PlanState | null = null,
+    notificationError: string | null = null,
+  ) {
     if (prepared?.kind === 'diagram') {
       const plan = prepared;
       sceneFrameId = engine.getStats().frameId;
-      publish({ kind: 'diagram', plan, shown: false, draft, overview: false, branch: null, error });
+      publish({
+        kind: 'diagram',
+        plan,
+        shown: false,
+        overview: false,
+        branch: null,
+        draft: restored?.draft ?? null,
+        editError: restored?.editError ?? null,
+        notificationError,
+      });
       if (active && prepared === plan) {
         observePlan(plan);
       }
@@ -258,9 +270,17 @@ export function openSession(
         (prepared?.kind === 'placed' || isPlan(applied.scene)) &&
         (next.kind === 'placed' || next.kind === 'diagram')
       ) {
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
+        // An unknown sheet can leave the interaction controller revoked.
+        const { interaction } = engine;
+        if (interaction.selection.length) {
+          interaction.clearSelection();
+        }
+        if (interaction.focusedId !== null) {
+          interaction.setFocus(null);
+        }
+        if (interaction.hoveredId !== null) {
+          interaction.setHover(null);
+        }
       }
       prepared = next;
     }
@@ -329,7 +349,7 @@ export function openSession(
     if (!installed && retained && source?.kind === 'diagram') {
       publish({
         ...source,
-        error: 'Edit rejected. ' + (error ?? 'The previous revision is still active.'),
+        editError: 'Edit rejected. ' + (error ?? 'The previous revision is still active.'),
       });
       return;
     }
@@ -339,12 +359,11 @@ export function openSession(
     }
     prepared = next;
     const width = edit ? readPlan(engine, host, next) : undefined;
-    const restored = edit ? null : previous;
     publishInstalled(
-      error === null ? restored?.error : 'Notification failed. ' + error,
-      restored?.draft,
+      edit ? null : previous,
+      error === null ? null : 'Notification failed. ' + error,
     );
-    return width;
+    return active && prepared === next ? width : undefined;
   }
 
   function editPlan() {
@@ -370,7 +389,7 @@ export function openSession(
           reason instanceof SyntaxError
             ? reason.message
             : 'Could not build the diagram. ' + String(reason);
-        publish({ ...current, error: 'Edit rejected. ' + message });
+        publish({ ...current, editError: 'Edit rejected. ' + message });
         return;
       }
       return installPlan(next, current);
@@ -473,7 +492,12 @@ export function openSession(
         source?.kind === 'diagram' &&
         source.plan.preset === 'mermaid-flowchart'
       ) {
-        publish({ ...source, draft: text === source.plan.text ? null : text, error: null });
+        publish({
+          ...source,
+          draft: text === source.plan.text ? null : text,
+          editError: null,
+          notificationError: null,
+        });
       }
     },
     tracePlan(branch: PlanState['branch']) {
@@ -486,15 +510,22 @@ export function openSession(
     readPlan(id?: string) {
       const current = currentPlan();
       if (!current) {
-        return 0;
+        return;
       }
       const { plan } = current;
       if (id !== undefined) {
         if (!plan.diagram.steps.some((step) => step.id === id)) {
-          return 0;
+          return;
         }
         engine.interaction.select(id);
+        // Selection and focus listeners can synchronously navigate away.
+        if (currentPlan()?.plan !== plan || !hasPlan(engine, plan)) {
+          return;
+        }
         engine.interaction.setFocus(id);
+        if (currentPlan()?.plan !== plan) {
+          return;
+        }
       }
       return readPlan(engine, host, plan, id);
     },

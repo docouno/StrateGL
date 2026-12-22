@@ -31,9 +31,11 @@ Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the e
    ```
 
 3. The path clears. The selection and focus move with C. Trace **No → X** through C to the merge. **Yes → D** still goes directly from D to the merge. To see the order change, swap the two lines leaving B. The first exit goes on the left.
-4. Append `E -.-> F[Finish]` and apply again. The error identifies the unsupported line. Close the drawer and check the rejection notice beside the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
+4. Append `E -.-> F[Finish]` and apply again. The error identifies the unsupported line. Close the drawer and check the rejection notice below the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
 
-Typing keeps the installed sheet and its commands active. The notice distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. Each attempt reserves a new revision number, so numbers can skip. Use **Read plan** after zooming out, or choose a step to center it on a small screen. Pan to read text wider than the viewport. The usual drawer shortcuts leave text editing keys alone.
+Typing keeps the installed sheet and its commands active. The footer distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. A notification failure is reported separately. Each attempt reserves a new revision number, so numbers can skip. The usual drawer shortcuts leave text editing keys alone.
+
+Use **Read plan** after zooming out. Choosing a step keeps both exits in view when the sheet fits. On smaller screens or wider sheets, the camera centers the chosen step at reading size. Pan to read text wider than the viewport.
 
 Changing the theme or drawer preserves the source. After a benchmark run or cancellation, the last applied sheet and any draft return separately with the path cleared. The text stays in memory for this visit. Sharing the URL, leaving and returning to the preset, or reloading starts with the original example. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
 

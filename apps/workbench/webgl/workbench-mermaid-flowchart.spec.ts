@@ -110,22 +110,38 @@ test('retains the moved step, updates its accessible name and drops a removed se
   const surface = page.getByRole('application');
   const item = page.getByRole('treeitem');
   const canvas = await page.locator('canvas').elementHandle();
-  const view = projection(await frame(page));
-  const c = view.project(-3, 5);
+  const initial = await frame(page);
+  const c = projection(initial).project(-3, 5);
   await page.mouse.click(c.x, c.y);
   await expect.poll(async () => (await frame(page)).selection).toEqual(['C']);
   await page.mouse.move(20, 300);
   await press(page, 'Issue refund · C');
   await expect(item).toHaveAttribute('aria-label', 'Issue refund');
+  await press(page, 'No → C');
   await press(page, 'Yes → D');
+  expect((await frame(page)).origin).toEqual(initial.origin);
   await apply(page, b);
   await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
   const revised = await frame(page);
   expect(revised).toMatchObject({ selection: ['C'], focusedId: 'C' });
-  const moved = projection(revised).project(-3, 7);
-  expect(moved.y).toBeGreaterThan(c.y);
-  await page.mouse.click(moved.x, moved.y);
-  await expect.poll(() => page.evaluate(() => window.appTrace.lastHit?.id)).toBe('C');
+  const view = projection(revised);
+  expect(view.project(-3, 7).y).toBeGreaterThan(c.y);
+  // Picking X first makes a stale hit on C from the previous revision fail.
+  for (const [id, v] of [
+    ['X', 5],
+    ['C', 7],
+  ] as const) {
+    const point = view.project(-3, v);
+    await page.mouse.click(point.x, point.y);
+    await expect
+      .poll(() => page.evaluate(() => window.appTrace.lastHit))
+      .toMatchObject({
+        source: 'pointer',
+        id,
+        containerId: 'mermaid:2',
+      });
+    await expect.poll(async () => (await frame(page)).selection).toEqual([id]);
+  }
   await press(page, 'Issue refund · C');
   await apply(page, b.replace('Issue refund', 'Send refund'));
   await surface.focus();
@@ -249,7 +265,9 @@ test('retains the map projection across both sheets and starts a fresh visit aft
   await scene.selectOption('mermaid-flowchart');
   await waitIdle(page);
   await apply(page, b);
+  const full = await frame(page);
   await press(page, 'Request refund · A');
+  expect((await frame(page)).origin).toEqual(full.origin);
   await scene.selectOption('spatial-summaries');
   await waitIdle(page);
   expect(await frame(page)).toMatchObject({
@@ -282,6 +300,28 @@ test('retains the map projection across both sheets and starts a fresh visit aft
   await expect(input(page)).toHaveCount(0);
 });
 
+test('keeps the rejected draft notice clear of the drawing when reading a branch', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 599, height: 500 });
+  await openApp(page, query);
+  await apply(page, b);
+  await press(page, 'Controls');
+  await press(page, 'Explain refusal · D');
+  const view = projection(await frame(page));
+  const title = view.project(0, 0.5);
+  const clip = { x: Math.round(title.x) - 70, y: Math.round(title.y) - 20, width: 140, height: 40 };
+  expect(clip.y).toBeGreaterThan(0);
+  const before = await page.screenshot({ clip });
+  await press(page, 'Controls');
+  await apply(page, b + '\nBAD');
+  await press(page, 'Read plan');
+  const status = page.locator('.plan-notice');
+  await expect(status).toHaveText('Draft rejected. Showing revision 2.');
+  expect((await status.boundingBox())!.y).toBeGreaterThan(clip.y + clip.height);
+  expect(await pixelDiff(page, before, await page.screenshot({ clip }))).toBe(0);
+});
+
 test('wraps long commands and returns from overview to a focused step on a small screen', async ({
   page,
 }) => {
@@ -312,8 +352,8 @@ test('wraps long commands and returns from overview to a focused step on a small
   await expect(overview).toBeVisible();
   const status = page.locator('.plan-notice');
   await expect(status).toBeVisible();
-  const box = (await status.boundingBox())!;
-  expect(box.y + box.height).toBeLessThan((await overview.boundingBox())!.y);
+  const box = (await overview.boundingBox())!;
+  expect(box.y + box.height).toBeLessThan((await status.boundingBox())!.y);
   await overview.click();
   await waitIdle(page);
   expect(projection(await frame(page)).pitch).toBe(48);

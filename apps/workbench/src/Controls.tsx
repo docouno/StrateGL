@@ -78,12 +78,13 @@ function PlanControls({
   source: Extract<SourceState, { kind: 'diagram' }>;
   onFocused: ((widthCss: number) => void) | undefined;
 }) {
-  const { plan, draft, error } = source;
+  const { plan, draft, editError, notificationError } = source;
   const editable = plan.preset === 'mermaid-flowchart';
   const errorId = useId();
-  function read(id?: string) {
-    const width = session.readPlan(id);
-    onFocused?.(width);
+  function focus(width: number | undefined) {
+    if (width !== undefined) {
+      onFocused?.(width);
+    }
   }
   return (
     <div className="plan-actions">
@@ -94,33 +95,26 @@ function PlanControls({
             spellCheck={false}
             autoCapitalize="off"
             autoComplete="off"
-            aria-invalid={draft !== null && !!error}
-            aria-describedby={error ? errorId : undefined}
+            aria-invalid={draft !== null && !!editError}
+            aria-describedby={editError ? errorId : undefined}
             rows={7}
             value={draft ?? plan.text}
             onChange={(event) => session.updateDraft(event.target.value)}
           />
         </label>
       )}
-      {error && (
+      {editError && (
         <p id={errorId} role="alert">
-          {error}
+          {editError}
         </p>
       )}
+      {notificationError && <p role="alert">{notificationError}</p>}
       {editable && <p className="draft-hint">Edits last until you leave this example or reload.</p>}
       <fieldset disabled={backend !== 'ready'}>
         <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
         <div className="choices">
           {editable ? (
-            <button
-              disabled={draft === null}
-              onClick={() => {
-                const width = session.editPlan();
-                if (width !== undefined) {
-                  onFocused?.(width);
-                }
-              }}
-            >
+            <button disabled={draft === null} onClick={() => focus(session.editPlan())}>
               Apply
             </button>
           ) : (
@@ -128,7 +122,7 @@ function PlanControls({
               Switch to {plan.revision === 'A' ? 'B' : 'A'}
             </button>
           )}
-          <button onClick={() => read()}>Read plan</button>
+          <button onClick={() => focus(session.readPlan())}>Read plan</button>
         </div>
       </fieldset>
       <fieldset disabled={backend !== 'ready'}>
@@ -153,7 +147,7 @@ function PlanControls({
         <legend>Go to step</legend>
         <div className="choices plan-steps">
           {plan.diagram.steps.map(({ id, text }) => (
-            <button key={id} onClick={() => read(id)}>
+            <button key={id} onClick={() => focus(session.readPlan(id))}>
               {text}
               {editable && ' · ' + id}
             </button>

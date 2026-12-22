@@ -19,6 +19,21 @@ function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
 }
 
+function flowchartNotice(source: SourceState, backend: RenderBackendState) {
+  if (source?.kind === 'unavailable') {
+    return 'Diagram unavailable.';
+  }
+  if (source?.kind !== 'diagram') {
+    return null;
+  }
+  if (source.notificationError) {
+    return 'Notification failed. ' + planStatus(source, backend);
+  }
+  return source.draft !== null || !source.shown || backend !== 'ready'
+    ? planStatus(source, backend)
+    : null;
+}
+
 function writeLocation(settings: Settings) {
   history.replaceState(
     history.state,
@@ -333,19 +348,12 @@ export function Workbench({
     : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
-  const notice =
-    !running &&
-    settings.scene === 'mermaid-flowchart' &&
-    (source?.kind === 'unavailable'
-      ? 'Diagram unavailable.'
-      : source?.kind === 'diagram' &&
-          (source.draft !== null || !source.shown || backend !== 'ready')
-        ? planStatus(source, backend)
-        : null);
+  const flowchart = !running && settings.scene === 'mermaid-flowchart';
+  const notice = flowchart && flowchartNotice(source, backend);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
-    <main aria-label="StrateGL Workbench">
+    <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
       <div className="graph-host" ref={host} inert={running || failed} />
       <h1 className="brand">
         <span className="brand-symbol" aria-hidden="true">
@@ -362,8 +370,9 @@ export function Workbench({
         <button
           className="plan-overview"
           onClick={() => {
-            if (session) {
-              focusPlan(session.readPlan());
+            const width = session?.readPlan();
+            if (width !== undefined) {
+              focusPlan(width);
             }
           }}
         >
@@ -408,7 +417,6 @@ export function Workbench({
               </button>
             )}
           </nav>
-          {drawer === 'assets' && notice && <span className="asset-notice">{notice}</span>}
           {drawer === 'assets' &&
             session &&
             (settings.scene === 'precomputed' || isPlan(settings.scene) ? (

@@ -38,8 +38,10 @@ function renderer() {
   const scenes: Array<string | number | undefined> = [];
   const highlight = vi.fn();
   const flyTo = vi.fn();
+  const setTheme = vi.fn();
   const interaction = {
     selection: ['A'],
+    select: vi.fn<(id: string) => void>(),
     focusedId: 'A' as string | null,
     hoveredId: 'A' as string | null,
     clearSelection() {
@@ -88,7 +90,7 @@ function renderer() {
       fitBounds() {},
       setViewMode() {},
       setLabelsVisible() {},
-      setTheme() {},
+      setTheme,
       setReducedMotion() {},
       dispose() {},
     } as unknown as Engine;
@@ -101,6 +103,7 @@ function renderer() {
     targets,
     highlight,
     flyTo,
+    setTheme,
     state(next: RenderBackendState) {
       state = next;
       options.onStateChange!(next);
@@ -181,10 +184,15 @@ it('adopts a published candidate after a notification throws and ignores nested 
   expect(app.setScene).toHaveBeenCalledOnce();
   expect(app.scenes).toEqual([1, 2]);
   expect(screen.getByRole('alert').textContent).toMatch(/Notification failed.*test listener/);
+  expect(app.field.getAttribute('aria-invalid')).toBe('false');
+  act(() => app.frame());
+  expect(app.notice()).toBe('Notification failed. Showing revision 2.');
   expect(button('Clear').getAttribute('aria-pressed')).toBe('true');
   expect(button('Confirm refund · C')).toBeTruthy();
   fireEvent.click(button('Check → C'));
   expect(app.highlight).toHaveBeenLastCalledWith(['A:B', 'B:C', 'C:E']);
+  fireEvent.click(button('Close panel'));
+  expect(app.notice()).toBe('Notification failed. Showing revision 2.');
 });
 
 it('keeps a rejected draft distinct from a pending frame across loss and restoration', async () => {
@@ -200,7 +208,10 @@ it('keeps a rejected draft distinct from a pending frame across loss and restora
   expect(app.interaction.getTarget).not.toHaveBeenCalled();
   expect(app.scenes).toEqual([1, 2]);
   expect(app.setScene).toHaveBeenCalledOnce();
-  expect(screen.getByRole('alert').textContent).toContain('Line 8.');
+  const alert = screen.getByRole('alert');
+  expect(alert.textContent).toContain('Line 8.');
+  expect(app.field.getAttribute('aria-invalid')).toBe('true');
+  expect(app.field.getAttribute('aria-describedby')).toBe(alert.id);
   expect(app.notice()).toMatch(/Draft rejected.*Installed revision 2.*Waiting/);
   for (const state of ['lost', 'pending'] as const) {
     act(() => app.state(state));
@@ -219,6 +230,8 @@ it('keeps a rejected draft distinct from a pending frame across loss and restora
   app.input(inserted);
   expect(button('Apply').disabled).toBe(true);
   expect(screen.queryByRole('alert')).toBeNull();
+  expect(app.field.getAttribute('aria-invalid')).toBe('false');
+  expect(app.field.hasAttribute('aria-describedby')).toBe(false);
   act(() => app.state('failed'));
   expect(app.notice()).toBe('Diagram unavailable.');
   expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
@@ -260,6 +273,70 @@ it.each(['neither', 'both', 'failed'] as const)(
   },
 );
 
+it('can leave an unknown installation even if the interaction controller was revoked', async () => {
+  const app = await editor();
+  app.input(renamed);
+  const { interaction } = app;
+  app.setScene.mockImplementationOnce(() => {
+    app.targets.clear();
+    interaction.selection = [];
+    interaction.focusedId = null;
+    interaction.hoveredId = null;
+  });
+  app.apply();
+  const clear = vi.spyOn(interaction, 'clearSelection');
+  const focus = vi.spyOn(interaction, 'setFocus');
+  const hover = vi.spyOn(interaction, 'setHover');
+  fireEvent.change(screen.getByLabelText('Scene preset'), {
+    target: { value: 'spatial-summaries' },
+  });
+  expect(app.targets.has('A')).toBe(true);
+  expect(clear).not.toHaveBeenCalled();
+  expect(focus).not.toHaveBeenCalled();
+  expect(hover).not.toHaveBeenCalled();
+});
+
+it.each(['selection', 'focus'])(
+  'stops a step command when %s opens a map with the same ID',
+  async (event) => {
+    const app = await editor();
+    const navigate = () => {
+      history.replaceState(null, '', '?scene=spatial-summaries&drawer=controls');
+      fireEvent.popState(window);
+    };
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce(navigate);
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce(navigate);
+    }
+    fireEvent.click(button('Request refund · A'));
+    expect(screen.getByLabelText<HTMLSelectElement>('Scene preset').value).toBe(
+      'spatial-summaries',
+    );
+    expect(app.targets.has('A')).toBe(true);
+    expect(app.interaction.focusedId).toBeNull();
+    expect(app.flyTo).toHaveBeenCalledOnce();
+  },
+);
+
+it('applies history settings during publication without fitting the outgoing sheet', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    history.replaceState(null, '', query + '&night=0');
+    fireEvent.popState(window);
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(app.flyTo).toHaveBeenCalledTimes(2);
+  fireEvent.click(button('Dark'));
+  expect(app.setTheme.mock.calls).toEqual([
+    ['light', false],
+    ['dark', false],
+  ]);
+});
+
 it('lets navigation inside setScene supersede an edit', async () => {
   const app = await editor();
   app.input(renamed);
@@ -276,7 +353,7 @@ it('lets navigation inside setScene supersede an edit', async () => {
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
-it('never confirms a different document or a benchmark frame, including between samples', () => {
+function directSession() {
   const app = renderer();
   const settings = parseSettings(query);
   const changes: SourceState[] = [];
@@ -287,6 +364,11 @@ it('never confirms a different document or a benchmark frame, including between 
     () => {},
     (next) => changes.push(next),
   );
+  return { app, session, settings, changes };
+}
+
+it('never confirms a different document or a benchmark frame, including between samples', () => {
+  const { app, session, settings, changes } = directSession();
   try {
     session.updateDraft(inserted);
     session.editPlan();
@@ -318,16 +400,7 @@ it('never confirms a different document or a benchmark frame, including between 
 it.each(['refused', 'failed'] as const)(
   'keeps the draft readable when restoring the sheet is %s',
   (outcome) => {
-    const app = renderer();
-    const settings = parseSettings(query);
-    const changes: SourceState[] = [];
-    const session = openSession(
-      document.createElement('div'),
-      settings,
-      new PerfMonitor(),
-      () => {},
-      (next) => changes.push(next),
-    );
+    const { app, session, settings, changes } = directSession();
     try {
       session.updateDraft(inserted);
       app.targets.clear();
@@ -342,6 +415,37 @@ it.each(['refused', 'failed'] as const)(
       session.tracePlan(0);
       expect(app.highlight).not.toHaveBeenCalled();
       expect(app.scenes).toEqual([1]);
+    } finally {
+      session.dispose();
+    }
+  },
+);
+
+it.each([false, true])(
+  'preserves the draft when a restore listener throws (rejected = %s)',
+  (rejected) => {
+    const { app, session, settings, changes } = directSession();
+    try {
+      const draft = rejected ? a + '\nBAD' : renamed;
+      session.updateDraft(draft);
+      if (rejected) {
+        session.editPlan();
+      }
+      app.setScene.mockImplementationOnce((next) => {
+        app.install(next);
+        throw new Error('test listener');
+      });
+      session.apply(settings, 'restore');
+      app.frame();
+      expect(changes.at(-1)).toMatchObject({
+        kind: 'diagram',
+        draft,
+        editError: rejected
+          ? 'Edit rejected. Line 7. Expected one arrow per line using A --> B or A -->|label| B.'
+          : null,
+        notificationError: 'Notification failed. test listener',
+        shown: true,
+      });
     } finally {
       session.dispose();
     }
