@@ -112,6 +112,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
     closed: boolean;
   }[] = [];
   const ancestors: Box[] = [];
+  const rooms: Box[] = [...scene.fragments];
   for (const branch of branches) {
     const owner = scene.fragments.find((f) => f.fragmentId === branch.parentId)!;
     const children: Box[] = input.containers
@@ -120,6 +121,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
     const block = leaves.find((f) => f.id === 'b:' + owner.logicalContainerId);
     if (block) {
       children.push(block);
+      rooms.push(block);
     }
     for (const a of children) {
       if (contains(a, source.box) && contains(a, target.box)) {
@@ -242,6 +244,18 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       ) {
         return 'boundary crossing';
       }
+    }
+    // A free edge can be crossed, but it does not supply a turn.
+    // A direct block has the same physical boundary as a child primary.
+    if (
+      !equal(b, target.point) &&
+      rooms.some(
+        (f) =>
+          ((b.u === f.u || b.u === right(f)) && b.v >= f.v && b.v <= bottom(f)) ||
+          ((b.v === f.v || b.v === bottom(f)) && b.u >= f.u && b.u <= right(f)),
+      )
+    ) {
+      return 'turn on boundary';
     }
     const axis = a.u === b.u ? 'v' : 'u';
     return cutFailure(a[axis], b[axis], scene.origin[axis]);
@@ -370,13 +384,6 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
   ];
   const us = axes(lca.u, lca.spanU, 'u');
   const vs = axes(lca.v, lca.spanV, 'v');
-  // A free edge can be crossed, but it does not supply an inset.
-  const onBoundary = (p: Point) =>
-    layout.scene.fragments.some(
-      (f) =>
-        ((p.u === f.u || p.u === right(f)) && p.v >= f.v && p.v <= bottom(f)) ||
-        ((p.v === f.v || p.v === bottom(f)) && p.u >= f.u && p.u <= right(f)),
-    );
   type Step = {
     point: Point;
     horizontal: boolean;
@@ -422,7 +429,6 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
         equal(p, q) ||
         (bends < 0 && direction(p, q) !== source.side) ||
         (equal(q, target.point) && direction(q, p) !== target.side) ||
-        (!equal(q, target.point) && onBoundary(q)) ||
         legal(p, q)
       ) {
         continue;

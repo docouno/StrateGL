@@ -60,6 +60,52 @@ it('keeps reference turns off room boundaries when an inset rounds to an integer
   }
 });
 
+it('requires the same clearance around a direct block and a child of the same size', () => {
+  for (const owner of ['r', 'b']) {
+    const containers = [root, { id: 'a', parentId: 'r' }];
+    if (owner === 'b') {
+      containers.push({ id: owner, parentId: 'r' });
+    }
+    for (const u of [0, 2 ** 52, -(2 ** 52) - 128]) {
+      const layout = layoutGraph(
+        {
+          containers,
+          nodes: [
+            {
+              id: 'x',
+              containerId: 'a',
+              footprint: [3, 3],
+              ports: [{ id: 'p', side: 'vMax', u: 1, v: 3, z: 0 }],
+            },
+            {
+              id: 'y',
+              containerId: owner,
+              footprint: [3, 3],
+              ports: [{ id: 'p', side: 'uMin', u: 0, v: 1.5, z: 0 }],
+            },
+          ],
+          landmarks: [],
+          edges: pair('x', 'y', 'p'),
+        },
+        { ...tight, padding: 1, origin: { u, v: 0 }, placementMode: () => 'continuous' },
+      );
+      // The target needs a turn strictly between the left edge and the footprint.
+      const lane = u === 0 ? 1.5 : u + 1;
+      verify(
+        layout,
+        [
+          { u: u + 3, v: 5 },
+          { u: u + 3, v: 6.5 },
+          { u: lane, v: 6.5 },
+          { u: lane, v: 8.5 },
+          { u: u + 2, v: 8.5 },
+        ],
+        u === 0 ? undefined : 'turn on boundary',
+      );
+    }
+  }
+});
+
 it.each(['separated', 'continuous', 'docked'] as const)(
   'keeps an addressed container and its coincident child inside their common boundary in %s',
   (mode) => {
