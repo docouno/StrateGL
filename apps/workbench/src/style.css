@@ -231,11 +231,13 @@ a:focus-visible {
 .plan-actions .draft-hint {
   font-size: 12px;
 }
-.plan-steps {
+.plan-choices {
   flex-wrap: wrap;
 }
-.plan-steps button {
+.plan-choices button {
   flex: 1 0 auto;
+  max-height: min(8rem, 40vh);
+  overflow: auto;
 }
 .plan-overview {
   position: absolute;

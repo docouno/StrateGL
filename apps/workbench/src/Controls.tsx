@@ -139,7 +139,7 @@ function PlanControls({
       </fieldset>
       <fieldset disabled={backend !== 'ready'}>
         <legend>Trace path</legend>
-        <div className="choices">
+        <div className="choices plan-choices">
           {([0, 1] as const).map((index) => (
             <button
               key={index}
@@ -157,7 +157,7 @@ function PlanControls({
       </fieldset>
       <fieldset disabled={backend !== 'ready'}>
         <legend>Go to step</legend>
-        <div className="choices plan-steps">
+        <div className="choices plan-choices">
           {plan.diagram.steps.map(({ id, text }) => (
             <button key={id} onClick={() => focus(session.readPlan(id))}>
               {text}

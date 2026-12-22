@@ -35,7 +35,7 @@ Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the e
 
 Typing keeps the installed sheet and its commands active. The footer distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. A notification failure is reported separately. Each attempt reserves a new revision number, so numbers can skip. The usual drawer shortcuts leave text editing keys alone.
 
-Use **Read plan** after zooming out. Choosing a step keeps both exits in view when the sheet fits. On smaller screens or wider sheets, the camera centers the chosen step at reading size. Pan to read text wider than the viewport. On narrow screens, opening the metrics closes the drawer. Opening the drawer collapses the metrics.
+Use **Read plan** after zooming out. Choosing a step keeps both exits in view when the sheet fits. On smaller screens or wider sheets, the camera centers the chosen step at reading size. Pan to read text wider than the viewport. For a very long step ID, scroll within its button to read the full ID. On narrow screens, opening the metrics closes the drawer. Opening the drawer collapses the metrics.
 
 Changing the theme or drawer preserves the source. If rendering fails or Workbench loses track of the installed sheet, copy your text from the read-only field in **Controls** before leaving. The text stays in memory for this visit. Sharing the URL, leaving and returning to the preset, or reloading starts with the original example. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
 

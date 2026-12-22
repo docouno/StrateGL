@@ -570,6 +570,36 @@ test('keeps the rejected draft notice clear of the drawing when reading a branch
   expect(await pixelDiff(page, before, await page.screenshot({ clip }))).toBe(0);
 });
 
+test('keeps keyboard commands in view beside a long branch ID', async ({ page }) => {
+  await page.setViewportSize({ width: 568, height: 320 });
+  await openApp(page, query);
+  const target = 'W'.repeat(1000);
+  await apply(page, 'flowchart TD\nA{X} -->|L| B[Y]\nA -->|R| ' + target + '[Y]');
+  await press(page, 'Controls');
+  await input(page).focus();
+  for (const name of [
+    'Read plan',
+    'L → B',
+    'R → ' + target,
+    'Clear',
+    'X · A',
+    'Y · B',
+    'Y · ' + target,
+  ]) {
+    await page.keyboard.press('Tab');
+    await expect(button(page, name)).toBeFocused();
+    await expect(button(page, name)).toBeInViewport({ ratio: 1 });
+  }
+  const step = button(page, 'Y · ' + target);
+  const end = await step.evaluate((el) => el.scrollHeight - el.clientHeight);
+  expect(end).toBeGreaterThan(0);
+  await page.keyboard.press('End');
+  await expect(step).toHaveJSProperty('scrollTop', end);
+  await page.keyboard.press('Enter');
+  await waitIdle(page);
+  expect((await frame(page)).focusedId).toBe(target);
+});
+
 test('wraps long commands and returns from overview to a focused step on a small screen', async ({
   page,
 }) => {
