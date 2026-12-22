@@ -307,14 +307,23 @@ export class Lanes {
     if (!gap(a, b, axis, children)) {
       return;
     }
-    const low = Math.max(a[other], b[other]),
-      high = Math.min(far(a, other), far(b, other));
-    if (low >= high) {
-      return;
-    }
     const start = far(a, axis) + 0.5,
       end = b[axis] - 0.5;
     if (!lane(start) || !lane(end) || start === end) {
+      return;
+    }
+    if (axis === 'v') {
+      // No intervening row fits in the gap. The lane above the next row
+      // spans the whole parent, even for diagonally opposite endpoints.
+      for (const u of [a.u + 0.5, far(a, 'u') - 0.5]) {
+        if (lane(u)) {
+          field.lane(axis, u, start, end);
+        }
+      }
+    }
+    const low = Math.max(a[other], b[other]),
+      high = Math.min(far(a, other), far(b, other));
+    if (low >= high) {
       return;
     }
     const add = (at: number) => {

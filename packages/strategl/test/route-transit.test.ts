@@ -68,6 +68,26 @@ function route(layout: GraphLayout, limit: readonly [number, number], small = tr
   return forward;
 }
 
+it('reaches the next separated shelf from either diagonal without circling the row', () => {
+  const children = rooms(9);
+  for (const from of [0, 2]) {
+    const graph: LayoutGraph = {
+      containers: [root, ...children],
+      landmarks: [],
+      nodes: children.map(({ id: containerId }, i) => ({
+        id: 'n' + i,
+        containerId,
+        ports: [{ id: 'port', side: 'vMin', u: 0.5, v: 0, z: 0 }],
+      })),
+      edges: connect('n' + from, 'n4'),
+    };
+    const layout = layoutGraph(graph, { ...tight, gap: 2, padding: 2 });
+    const path = route(layout, [11, 4]);
+    expect(path[0]).toEqual({ u: 3.5 + 5 * from, v: 3 });
+    expect(path.at(-1)).toEqual({ u: 8.5, v: 8 });
+  }
+});
+
 it.each(['continuous', 'docked'] as const)(
   'compares a %s transit through the middle room with the outside lane',
   (mode) => {
