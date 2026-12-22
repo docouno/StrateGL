@@ -182,6 +182,18 @@ it('constructs the stem, side, T, frame and a loop on the lower exit', () => {
   expect(drawSheet(structuredClone(source), 4).diagram).toEqual(diagram);
 });
 
+it('keeps the lower answer beside its question when the other arm grows', () => {
+  const short = drawSheet(source, 1).diagram;
+  const right = { ...loop.right, actions: [action('check'), action('wait')] };
+  const longer = { ...first, exit: { ...loop, right } };
+  const tall = drawSheet({ title, branches: [longer, done] }, 2).diagram;
+  const addressTop = (d: PlanDiagram) => d.steps.find((s) => s.id === 'back')!.v;
+  const answer = (d: PlanDiagram) =>
+    d.connections.find((c) => c.source.entityId === 'more' && c.source.portId === 'down')!.exit!;
+  expect(addressTop(tall)).toBeGreaterThan(addressTop(short));
+  expect(answer(tall)).toEqual(answer(short));
+});
+
 it.each(['down', 'right'] as const)(
   'measures modified %s arms, sequential forks and more branches',
   (side) => {

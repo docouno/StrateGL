@@ -22,6 +22,7 @@ interface Figure {
 
 const bottom = (f: Figure) => f.top + f.h;
 const up = (value: number) => Math.ceil(value * 8) / 8;
+const answerMargin = 0.5;
 
 type Approach = { from: Figure; side?: Figure; to: Figure };
 
@@ -91,8 +92,10 @@ function routes(
         exit: { text, u: (start + to.x) / 2, v: y - h / 2 - 0.25 },
       });
     } else {
+      // Aligning the addresses can stretch this line. Keep the answer
+      // in the gap reserved below the question, even on a long stem.
       link(from, to, [line(from.x, bottom(from), to.x, to.top)], {
-        exit: { text, u: from.x - w / 2 - 0.25, v: (bottom(from) + to.top) / 2 },
+        exit: { text, u: from.x - w / 2 - 0.25, v: bottom(from) + answerMargin + h / 2 },
       });
     }
   }
@@ -152,7 +155,7 @@ const placeSilhouette: LayoutStrategy<Algorithm & { containerId: string }> = (
   const labels = { Yes: padded('Yes'), No: padded('No') };
   const labelWidth = Math.max(labels.Yes[0], labels.No[0]);
   const labelHeight = Math.max(labels.Yes[1], labels.No[1]);
-  const firstGap = labelHeight + 1;
+  const firstGap = labelHeight + 2 * answerMargin;
   const heading = size(title, 'capsule');
   const figures = [heading];
   const heads: Figure[] = [],

@@ -794,7 +794,11 @@ test('keeps both answers visible on keyboard traversal and Read beside the drawe
 for (const [width, height] of [
   [320, 300],
   [320, 224],
+  [320, 180],
+  [320, 150],
   [390, 208],
+  [400, 192],
+  [480, 192],
   [568, 220],
 ] as const) {
   test(`keeps both answers clear of the HUD and viewport at ${width} × ${height}`, async ({

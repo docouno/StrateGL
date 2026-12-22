@@ -68,7 +68,7 @@ const input: Sheet = {
 const { diagram } = drawSheet(input, 1);
 ```
 
-[Mount the resulting diagram](engine.md#mounting-a-routed-plan). The strategy measures text at reading size, reserves space for both exit labels, packs each branch around its vertical stem and aligns the address row below the deepest path. Extending an action or adding a branch requires no input coordinates. The [plan diagram limits](plan-diagrams.md) also apply to the generated frame and its shared strokes.
+[Mount the resulting diagram](engine.md#mounting-a-routed-plan). The strategy measures text at reading size, reserves space for both exit labels, packs each branch around its vertical stem and aligns the address row below the deepest path. When a longer path pushes the address row down, the lower answer stays beside the question. Extending an action or adding a branch requires no input coordinates. The [plan diagram limits](plan-diagrams.md) also apply to the generated frame and its shared strokes.
 
 Use a new number on every edit attempt. The host checks a complete candidate before replacing the sheet. It resolves addresses by branch ID, so a renamed branch changes all corresponding address labels. The three review cases interpret only the actions of the full Load map example. For a different algorithm, supply its facts and action semantics in the application.
 
