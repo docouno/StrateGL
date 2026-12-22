@@ -262,6 +262,8 @@ async function cancelDiagramRun(page: Page) {
   );
   await button('Cancel benchmark').press('Enter');
   await waitIdle(page);
+  await expect(button('Run benchmark')).toBeFocused();
+  await expect(button('Run benchmark')).toBeInViewport({ ratio: 1 });
   const report = await downloadReport(page);
   expect(report.status).toBe('invalid');
   expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);

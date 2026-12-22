@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
@@ -81,6 +81,17 @@ function PlanControls({
   const { plan, draft, editError, notificationError } = source;
   const editable = plan.preset === 'mermaid-flowchart';
   const errorId = useId();
+  const editor = useRef<HTMLTextAreaElement>(null);
+  function apply() {
+    const width = session.editPlan();
+    if (width === undefined) {
+      // Native focus alone can scroll just the caret into view.
+      editor.current?.scrollIntoView({ block: 'nearest' });
+      editor.current?.focus();
+    } else {
+      onFocused?.(width);
+    }
+  }
   function focus(width: number | undefined) {
     if (width !== undefined) {
       onFocused?.(width);
@@ -92,6 +103,7 @@ function PlanControls({
         <label>
           Mermaid source
           <textarea
+            ref={editor}
             spellCheck={false}
             autoCapitalize="off"
             autoComplete="off"
@@ -114,7 +126,7 @@ function PlanControls({
         <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
         <div className="choices">
           {editable ? (
-            <button disabled={draft === null} onClick={() => focus(session.editPlan())}>
+            <button disabled={draft === null} onClick={apply}>
               Apply
             </button>
           ) : (

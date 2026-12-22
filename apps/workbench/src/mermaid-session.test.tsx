@@ -137,6 +137,7 @@ async function editor() {
   history.replaceState(null, '', query);
   render(<Workbench />);
   const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Mermaid source' });
+  Object.defineProperty(field, 'scrollIntoView', { value: vi.fn() });
   vi.spyOn(screen.getByRole('complementary'), 'getBoundingClientRect').mockReturnValue(
     new DOMRect(1000, 0, 350, 720),
   );
@@ -173,6 +174,7 @@ it('keeps the previous sheet and commands on a rejected edit, even with identica
   expect(app.flyTo).toHaveBeenCalledOnce();
   expect(app.notice()).toBe('Draft rejected. Showing revision 1.');
   expect(screen.getByRole('alert').textContent).toContain('Rejected geometry');
+  expect(document.activeElement).toBe(app.field);
   expect(button('No → C').getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(button('Yes → D'));
   expect(app.highlight).toHaveBeenLastCalledWith(['A:B', 'B:D', 'D:E']);

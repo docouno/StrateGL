@@ -196,6 +196,30 @@ test('follows new exit labels and destinations even when all step IDs survive', 
   }
 });
 
+for (const [width, height] of [
+  [320, 520],
+  [568, 320],
+] as const) {
+  test(`returns keyboard focus to rejected text at ${width} × ${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await openApp(page, query);
+    const field = input(page);
+    await field.press('Control+End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('BAD');
+    await page.keyboard.press('Tab');
+    await expect(button(page, 'Apply')).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await expect(field).toBeFocused();
+    await expect(field).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Shift+Home');
+    await page.keyboard.type('E --> F[Finish]');
+    await expect(field).toHaveValue(a + '\nE --> F[Finish]');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+}
+
 test('marks rejected text across drawers and leaves the installed drawing and commands intact', async ({
   page,
 }) => {

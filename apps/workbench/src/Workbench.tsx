@@ -349,7 +349,7 @@ export function Workbench({
           session.engine.getStats().state === 'ready' && !runButton.current?.disabled
             ? runButton.current
             : null;
-        (run ?? controlsButton.current)?.focus({ preventScroll: true });
+        (run ?? controlsButton.current)?.focus();
       }
     }
   }

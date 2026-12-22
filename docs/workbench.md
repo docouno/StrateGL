@@ -31,7 +31,7 @@ Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the e
    ```
 
 3. The path clears. The selection and focus move with C. Trace **No → X** through C to the merge. **Yes → D** still goes directly from D to the merge. To see the order change, swap the two lines leaving B. The first exit goes on the left.
-4. Append `E -.-> F[Finish]` and apply again. The error identifies the unsupported line. Close the drawer and check the rejection notice below the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
+4. Append `E -.-> F[Finish]` and apply again. Focus returns to the source and the error identifies the unsupported line. Close the drawer and check the rejection notice below the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
 
 Typing keeps the installed sheet and its commands active. The footer distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. A notification failure is reported separately. Each attempt reserves a new revision number, so numbers can skip. The usual drawer shortcuts leave text editing keys alone.
 
