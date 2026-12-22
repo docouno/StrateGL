@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import type { PlanDiagram } from 'strategl';
 import { layoutDiagram, type Footprint } from 'strategl/layout';
 import { draw, fork, openDiagram, step } from './diagram-fixture.js';
+import { version } from './pyramid-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
 test('mounts a validated plan, keeps the old frame on rejection and returns to a map', async ({
@@ -560,6 +561,80 @@ for (const hook of ['capture', 'frame', 'reinstall'] as const) {
       await page.mouse.up();
     }
     expect(proof).toEqual({ left: 2.5, requests: 1, visible: 1, old: null });
+  });
+}
+
+for (const source of ['graph', 'sheet'] as const) {
+  test('keeps new pages when leaving a ' + source + ' triggers a replacement', async ({ page }) => {
+    await runtimePage(page, { manual: true });
+    const diagram = draw(fork());
+    await page.evaluate(
+      ({ source, diagram, version }) => {
+        const { mount } = window.runtimeLab;
+        if (source === 'sheet') {
+          mount({ scene: diagram });
+          return;
+        }
+        const input = {
+          containers: [{ id: 'map', parentId: null }],
+          nodes: [{ id: 'a', containerId: 'map' }],
+          landmarks: [],
+          edges: [],
+        };
+        mount({ graph: { input, version }, lod: { maxInstances: 32000 } });
+      },
+      { source, diagram, version },
+    );
+    await startFrames(page);
+    if (source === 'graph') {
+      await page.mouse.move(320, 210);
+      await page.mouse.down();
+      await page.mouse.move(321, 210);
+    }
+    const result = await page.evaluate(
+      ({ source, diagram }) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        let installed = false;
+        const install = () => {
+          engine.setScene(diagram);
+          engine.setDiagramHighlight(['join-end']);
+          engine.flyTo({ centerU: 2, centerV: 4.75, zoom: 36 }, 0);
+          installed = true;
+        };
+        if (source === 'graph') {
+          const surface = canvas.parentElement!;
+          const release = surface.releasePointerCapture.bind(surface);
+          surface.releasePointerCapture = (id) => {
+            surface.releasePointerCapture = release;
+            release(id);
+            install();
+          };
+          engine.setScene({ ...diagram, geometryRevision: 2 });
+        } else {
+          engine.setDiagramHighlight(['check-one']);
+          const cancel = window.cancelAnimationFrame.bind(window);
+          window.cancelAnimationFrame = (id) => {
+            window.cancelAnimationFrame = cancel;
+            cancel(id);
+            install();
+          };
+          engine.setScene(null);
+        }
+        const frame = step();
+        engine.setDiagramHighlight([]);
+        return {
+          installed,
+          target: engine.interaction.getTarget('check')?.id,
+          visible: frame.visibleInstances,
+          highlighted: frame.submittedInstances - step().submittedInstances,
+        };
+      },
+      { source, diagram },
+    );
+    if (source === 'graph') {
+      await page.mouse.up();
+    }
+    expect(result).toEqual({ installed: true, target: 'check', visible: 5, highlighted: 3 });
   });
 }
 

@@ -832,11 +832,12 @@ export function installEngine(
     deferredSurfaceFrame = false;
     continuous = false;
     if (frameStatus !== 'idle') {
-      loop.dispose();
+      const previous = loop;
       frameStatus = 'idle';
       if (!disposed) {
         loop = createFrameLoop(frame, clock);
       }
+      previous.dispose();
     }
   }
 
@@ -1932,7 +1933,7 @@ export function installEngine(
     sample.previewChunkUploads = 0;
   }
 
-  function detachController(): HTMLElement | undefined {
+  function detachController() {
     unsubscribe?.();
     unsubscribe = undefined;
     clearListeners?.();
@@ -1942,9 +1943,18 @@ export function installEngine(
     interaction.revoke();
     controller = null;
     presentation = undefined;
-    input?.dispose();
+    const oldInput = input;
     input = undefined;
-    return tree?.detach();
+    const root = tree?.detach();
+    return {
+      remove() {
+        try {
+          oldInput?.dispose();
+        } finally {
+          root?.remove();
+        }
+      },
+    };
   }
 
   function clearSceneBindings(nextFit: Fit | null): {
@@ -2022,11 +2032,30 @@ export function installEngine(
   function releaseSceneResources(
     renderer: OwnedWebGL2Backend | null,
     outgoing: ReturnType<typeof clearSceneBindings>,
-    tree: HTMLElement | undefined,
+    detached: ReturnType<typeof detachController> | undefined,
     clearPreviews: boolean,
   ): void {
-    try {
-      renderer?.commitSceneChunks(() => {
+    const previousInput = input;
+    // Cancelling a frame, releasing capture or removing a focused tree can
+    // install another scene. Clear the outgoing pages first, then operate
+    // only on the controller and input that owned them.
+    function finish() {
+      try {
+        stopFrames();
+      } finally {
+        if (detached) {
+          detached.remove();
+        } else {
+          previousInput?.reset(true);
+        }
+      }
+    }
+    if (!renderer) {
+      finish();
+      return;
+    }
+    renderer.commitSceneChunks(() => {
+      try {
         graphHost.dropPending();
         outgoing.disposeHighlights();
         if (clearPreviews) {
@@ -2038,12 +2067,10 @@ export function installEngine(
         // A progressive upload can be interrupted before handing its
         // binding to the host. Its pages also belong to the outgoing scene.
         renderer.clearSceneChunks();
-      });
-    } finally {
-      // Removing a focused tree can synchronously close the engine or install
-      // a replacement. Relinquish the controller and all its pages first.
-      tree?.remove();
-    }
+      } finally {
+        finish();
+      }
+    });
   }
 
   function clearGraph(
@@ -2065,20 +2092,17 @@ export function installEngine(
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphHost.clearTransient();
-    stopFrames();
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
     const expectedLifetime = switchingMode ? ++lifetime : lifetime;
     const outgoing = clearSceneBindings(nextFit);
     const { pending: pendingPyramid, pose } = outgoing;
     previews?.resetCommitted();
-    let tree: HTMLElement | undefined;
+    const detached = switchingMode ? detachController() : undefined;
     if (switchingMode) {
       pyramid = null;
       cameraMap = undefined;
-      tree = detachController();
     } else {
-      input?.reset(true);
       presentation?.clear(next?.installation ?? null, !previous && !next);
     }
     if (pose) {
@@ -2089,7 +2113,7 @@ export function installEngine(
     const renderer = backend;
     mutate(() => {
       try {
-        releaseSceneResources(renderer, outgoing, tree, clearPreviews || switchingMode);
+        releaseSceneResources(renderer, outgoing, detached, clearPreviews || switchingMode);
       } finally {
         try {
           previous?.stop();
@@ -2117,7 +2141,7 @@ export function installEngine(
         }
         presentation!.clear(next?.installation ?? null, !next);
       } catch (error) {
-        detachController()?.remove();
+        detachController().remove();
         if (!disposed) {
           interaction = createInteractionSlot(false);
         }
@@ -2374,16 +2398,15 @@ export function installEngine(
     pyramid = null;
     // Cover a still-composited canvas before any observer, including abort.
     attachment!.canvas.style.visibility = 'hidden';
-    const tree = detachController();
+    const detached = detachController();
     camera.flyTo(outgoing.pose ?? camera, 0);
-    stopFrames();
     if (!preserveStats) {
       clearSampleStats();
     }
     const renderer = backend!;
     mutate(() => {
       try {
-        releaseSceneResources(renderer, outgoing, tree, true);
+        releaseSceneResources(renderer, outgoing, detached, true);
       } finally {
         try {
           try {
@@ -2763,7 +2786,7 @@ export function installEngine(
     const { disposeHighlights, previous, edge } = clearSceneBindings(null);
     placer = undefined;
     pyramid = null;
-    detachController()?.remove();
+    detachController().remove();
     loop.dispose();
     frameStatus = 'idle';
     deferredSurfaceFrame = false;
