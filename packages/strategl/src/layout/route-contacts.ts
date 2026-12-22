@@ -278,6 +278,32 @@ function adjacent(tile: Tile, to: Tile) {
   }
 }
 
+// A blocked addressed room can still be several steps away. Its
+// projection is known before walking toward it from either endpoint.
+function obstructed(tile: Tile, side: Side, goal: Point, blocked: Set<Tile | LayoutContact>) {
+  const axis = axisOf(side),
+    other = across(axis);
+  const from = sign(side) > 0 ? far(tile.box, axis) : tile.box[axis];
+  const low = Math.min(from, goal[axis]),
+    high = Math.max(from, goal[axis]);
+  const at = goal[other];
+  if (at < tile.box[other] || at > far(tile.box, other)) {
+    return false;
+  }
+  for (const item of blocked) {
+    if (
+      'box' in item &&
+      item.box[axis] >= low &&
+      far(item.box, axis) <= high &&
+      item.box[other] <= at &&
+      at <= far(item.box, other)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Look at the projected interval first. Keep the remaining intervals lazy
 // so reaching a close neighbor does not enumerate a long, busy side.
 function* exits(
@@ -311,27 +337,34 @@ function* exits(
       const at = goal[across(key)];
       const index = Math.min(locate(list, at), list.length - 1);
       const score = sign(side) > 0 ? goal[key] - far(tile.box, key) : tile.box[key] - goal[key];
-      return { list, index, score, preferred: (score >= 0 || !to) && key === first };
+      return { side, list, index, score, preferred: (score >= 0 || !to) && key === first };
     })
     .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score);
-  // An addressed room can hide the destination on its far side.
-  // At the first step, check for a shared neighbor before walking away
-  // along the row. At a blocked interval try its two neighbors too.
+  // If the target lies behind an addressed room, both axis orders
+  // would otherwise turn away along the same row. Follow opposite
+  // sides of the blocker, starting on this face when possible.
   if (to && !to.outer && !tile.outer && blocked?.size) {
-    for (const { list, index } of order) {
+    for (const { side, list, index, score } of order) {
       const near = list[index];
-      if (!near) {
+      if (
+        score < 0 ||
+        !near ||
+        (!unavailable(blocked, near) && !obstructed(tile, side, goal, blocked))
+      ) {
         continue;
       }
-      for (const face of unavailable(blocked, near) ? [list[index - 1], list[index + 1]] : [near]) {
-        if (!face || unavailable(blocked, face)) {
-          continue;
-        }
-        const next = adjacent(face.to, to);
-        if (next && !unavailable(blocked, next)) {
-          yield face;
-        }
+      const axis = axisOf(side);
+      const dir = first === axis ? -1 : 1;
+      const next = unavailable(blocked, near) && list[index + dir];
+      if (next) {
+        yield next;
       }
+      const turn = order.find((p) => axisOf(p.side) !== axis && sign(p.side) === dir)!;
+      const neighbor = turn.list[turn.index];
+      if (neighbor) {
+        yield neighbor;
+      }
+      break;
     }
   }
   for (let i = 0; ; i++) {

@@ -1124,9 +1124,17 @@ it('checks both approaches when one entrance needs a longer strip for its first 
 });
 
 it.each(['continuous', 'docked'] as const)(
-  'reaches the back of a neighboring %s room through a shared neighbor',
+  'reaches the back of a neighboring %s room past a blocked projection',
   (mode) => {
-    function run(count: number, id: string, reverse: boolean) {
+    function run(count: number, id: string, reverse: boolean, split: number[], offset: number) {
+      const along = Array.from({ length: offset }, (_, i) => ({ id: 'along' + i, parentId: 'r' }));
+      const total = 105 + offset * 3;
+      const cut = split.reduce((w, s) => w + s, 0);
+      const roof = [total - cut, ...split].map((w, i) => ({
+        id: 'top' + i,
+        containerId: 'roof' + i,
+        footprint: [w - 2, 63] as const,
+      }));
       const rooms = Array.from({ length: count }, (_, i) => ({ id: 's' + i, parentId: 'r' }));
       const port: Port = {
         id: 'end',
@@ -1139,47 +1147,60 @@ it.each(['continuous', 'docked'] as const)(
       const graph: LayoutGraph = {
         containers: [
           root,
-          { id: 'roof', parentId: 'r' },
+          ...roof.map(({ containerId: id }) => ({ id, parentId: 'r' })),
           ...rooms,
           { id: 'left', parentId: 'r' },
+          ...(!reverse ? along : []),
           { id, parentId: 'r', ports: [port] },
+          ...(reverse ? along : []),
           { id: 'right', parentId: 'r' },
           { id: 'floor', parentId: 'r' },
         ],
         nodes: [
-          { id: 'top', containerId: 'roof', footprint: [103, 63] },
+          ...roof,
           ...rooms.map(({ id: containerId }, i) => ({
             id: 'f' + i,
             containerId,
             footprint: [96 / count - 2, 62] as const,
           })),
+          ...along.map(({ id: containerId }) => ({
+            id: 'n' + containerId,
+            containerId,
+            footprint: [1, 61] as const,
+          })),
           { id: reverse ? 'c' : 'a', containerId: 'left', footprint: [1, 61] },
           { id: 'b', containerId: id, footprint: [1, 61] },
           { id: reverse ? 'a' : 'c', containerId: 'right', footprint: [1, 61] },
-          { id: 'bottom', containerId: 'floor', footprint: [103, 60] },
+          { id: 'bottom', containerId: 'floor', footprint: [total - 2, 60] },
         ],
         landmarks: [],
         edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
       };
       const layout = layoutGraph(graph, { ...tight, placementMode: () => mode });
       const index = prepareRouteIndex(layout);
-      const row = index.ends.get('roof')!.region.tile!.sides.vMax.filter((f) => f.contact);
-      expect(row).toHaveLength(count + 3);
+      const row = index.ends.get('roof0')!.region.tile!.sides.vMax.filter((f) => f.contact);
+      expect(row).toHaveLength(count + 3 + offset - Math.floor(cut / 3));
       const visits = trackVisits(row.slice(0, count));
       const result = routeEdgePath(index, 'go');
       const points = result.route!.points;
       expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
       // The optional docked exit can check the first neighboring face.
-      expect(visits.size).toBeLessThanOrEqual(Number(mode === 'docked'));
-      expect(metrics(points)).toEqual(mode === 'continuous' ? [39, 3] : [41, 5]);
-      expect(result.doors).toHaveLength(mode === 'docked' ? 3 : 0);
+      expect(visits.size).toBeLessThanOrEqual(mode === 'docked' ? 1 + split.length : 0);
+      const [length, bends] =
+        mode === 'continuous' ? ([39, 3] as const) : ([split.length ? 103 : 41, 5] as const);
+      expect(metrics(points)).toEqual([length + 3 * offset, bends]);
+      expect(result.doors).toHaveLength(mode === 'docked' ? (split.length ? 1 : 3) : 0);
       checkGeometry(layout, go, points, graph);
       return points;
     }
-    for (const reverse of [false, true]) {
-      const expected = run(4, '0', reverse);
-      for (const id of ['z', '0']) {
-        expect(run(32, id, reverse)).toEqual(expected);
+    for (const offset of [0, 3]) {
+      for (const split of [[], [4], [3, 3]]) {
+        for (const reverse of [false, true]) {
+          const expected = run(4, '0', reverse, split, offset);
+          for (const id of ['z', '0']) {
+            expect(run(32, id, reverse, split, offset)).toEqual(expected);
+          }
+        }
       }
     }
   },
