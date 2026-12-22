@@ -491,6 +491,119 @@ test('validates every supplied scene and allows unrelated map metadata', async (
   expect(proof).toEqual(Array(10).fill(true));
 });
 
+for (const hook of ['capture', 'frame', 'reinstall'] as const) {
+  test('allows a new scene during ' + hook + ' callbacks', async ({ page }) => {
+    await runtimePage(page, { manual: true });
+    await page.evaluate(() => {
+      const { mount, layout, scene } = window.runtimeLab;
+      mount({ scene: layout.packScene(scene()), viewMode: 'isometric' });
+    });
+    await startFrames(page);
+    if (hook === 'capture') {
+      await page.mouse.move(320, 210);
+      await page.mouse.down();
+      await page.mouse.move(321, 210);
+    }
+    const proof = await page.evaluate(
+      ({ hook, diagram, next }) => {
+        const { engine, step, canvas, trace } = window.runtimeLab;
+        step();
+        if (hook === 'reinstall') {
+          engine.setScene(null);
+        }
+        let left: number | undefined;
+        const swap = () => {
+          left = engine.interaction.getTarget('two')?.bounds.minU;
+          engine.setScene(next);
+        };
+        if (hook === 'capture') {
+          const surface = canvas.parentElement!;
+          const release = surface.releasePointerCapture.bind(surface);
+          surface.releasePointerCapture = (id) => {
+            surface.releasePointerCapture = release;
+            release(id);
+            swap();
+          };
+        } else {
+          const request = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (callback) => {
+            window.requestAnimationFrame = request;
+            const id = request(callback);
+            swap();
+            return id;
+          };
+        }
+        const before = trace.requests;
+        engine.setScene(diagram);
+        const requests = trace.requests - before;
+        engine.flyToEntity('last', { durationMs: 0 });
+        const frame = step();
+        return {
+          left,
+          requests,
+          visible: frame.visibleInstances,
+          old: engine.interaction.getTarget('two'),
+        };
+      },
+      {
+        hook,
+        diagram: draw(fork()),
+        next: draw({
+          containerId: 'sheet',
+          steps: [step('last', 100, 4)],
+          segments: [],
+          connections: [],
+        }),
+      },
+    );
+    if (hook === 'capture') {
+      await page.mouse.up();
+    }
+    expect(proof).toEqual({ left: 2.5, requests: 1, visible: 1, old: null });
+  });
+}
+
+test('delivers scene removals once across a nested LOD change', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const observed = await page.evaluateHandle((scene) => {
+    const events: string[] = [];
+    window.runtimeLab.mount({
+      scene,
+      interaction: {
+        onFocusChange: ({ source }) => events.push('focus-' + source),
+        onSelectionChange: ({ source }) => events.push('selection-' + source),
+        onHoverChange: ({ source }) => events.push('hover-' + source),
+      },
+    });
+    return events;
+  }, draw(fork()));
+  await startFrames(page);
+  const result = await observed.evaluate((events) => {
+    const lab = window.runtimeLab;
+    const { engine } = lab;
+    engine.interaction.select('two');
+    engine.interaction.setFocus('two');
+    engine.interaction.setHover('two');
+    lab.step();
+    events.length = 0;
+    const map = lab.layout.packScene(lab.scene());
+    let nested = false;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      nested = true;
+      engine.setScene(map, { lod: { maxInstances: 32000 } });
+    };
+    engine.setScene(map);
+    lab.step();
+    return { nested, events: events.sort(), target: engine.interaction.getTarget('two') };
+  });
+  expect(result).toEqual({
+    nested: true,
+    events: ['focus-scene', 'hover-scene', 'selection-scene'],
+    target: null,
+  });
+});
+
 test('publishes the new targets and names together when an upload triggers focus', async ({
   page,
 }) => {

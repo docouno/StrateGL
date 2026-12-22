@@ -1368,6 +1368,9 @@ export function createInteractionControllerWithLifetime(
       reveal = null;
       presentation.discard();
       index.view = wait ? null : undefined;
+      // Changing LOD invalidates queued input, but the same catalog still
+      // owes removals from the previous scene to the host.
+      pendingSceneChanges?.();
       if (restoreHover && displayedHover !== hoveredId) {
         commit(index, selection, hoveredId, focusedId, { refreshHover: true });
       }

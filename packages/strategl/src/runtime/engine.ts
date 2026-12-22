@@ -471,7 +471,15 @@ export function installEngine(
   const lifecycle = new view.AbortController();
   const clock: FrameClock = {
     now: () => view!.performance.now(),
-    requestFrame: (fn) => view!.requestAnimationFrame(fn),
+    requestFrame(fn) {
+      const owner = loop;
+      const target = view!;
+      const id = target.requestAnimationFrame(fn);
+      if (disposed || owner !== loop) {
+        target.cancelAnimationFrame(id);
+      }
+      return id;
+    },
     cancelFrame: (id) => view!.cancelAnimationFrame(id),
     setTimer: (fn, delay) => view!.setTimeout(fn, delay),
     clearTimer: (id) => view!.clearTimeout(id),
@@ -526,7 +534,7 @@ export function installEngine(
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
-  let frameQueued = false;
+  let frameStatus: 'idle' | 'pending' | 'requested' = 'idle';
   let preparing = false;
   let continuous = false;
   let reduce = false;
@@ -795,10 +803,19 @@ export function installEngine(
       camera.widthCss > 0 &&
       camera.heightCss > 0
     ) {
-      frameQueued = true;
-      if (!deferredSurfaceFrame) {
-        loop.invalidate();
+      if (frameStatus === 'idle') {
+        frameStatus = 'pending';
       }
+      scheduleFrame();
+    }
+  }
+
+  // Registering a frame can itself enter setScene. Publish the entire
+  // binding first and coalesce any work requested during registration.
+  function scheduleFrame(): void {
+    if (frameStatus === 'pending' && !deferredSurfaceFrame && !mutationDepth) {
+      frameStatus = 'requested';
+      loop.invalidate();
     }
   }
 
@@ -814,9 +831,9 @@ export function installEngine(
   function stopFrames(): void {
     deferredSurfaceFrame = false;
     continuous = false;
-    if (frameQueued) {
+    if (frameStatus !== 'idle') {
       loop.dispose();
-      frameQueued = false;
+      frameStatus = 'idle';
       if (!disposed) {
         loop = createFrameLoop(frame, clock);
       }
@@ -941,7 +958,11 @@ export function installEngine(
     } finally {
       mutationDepth--;
       if (mutationDepth === 0) {
-        flushStateNotification();
+        try {
+          flushStateNotification();
+        } finally {
+          scheduleFrame();
+        }
       }
     }
   }
@@ -1046,7 +1067,7 @@ export function installEngine(
     if (deferredSurfaceFrame) {
       deferredSurfaceFrame = false;
       frame(clock.now());
-    } else if (wasAwaiting && frameQueued) {
+    } else if (wasAwaiting && frameStatus !== 'idle') {
       invalidate();
     } else if (wasAwaiting && presentedView()) {
       input?.flush(true);
@@ -1206,7 +1227,7 @@ export function installEngine(
   }
 
   function frame(now: number): void {
-    frameQueued = false;
+    frameStatus = 'idle';
     const replacement = graphHost.pending;
     let binding = replacement?.binding ?? scene;
     let overlay = replacement?.highlights ?? highlights;
@@ -1832,7 +1853,7 @@ export function installEngine(
       }
       candidate = undefined;
       preparing = false;
-      continuous = committedFrame && frameQueued;
+      continuous = committedFrame && frameStatus !== 'idle';
       if (stagedHighlights && stagedHighlights === highlights) {
         batchHighlights(() => highlights!.sync(controller!.getHighlights()));
       }
@@ -2203,10 +2224,8 @@ export function installEngine(
         resizeAnchor = null;
         sample.edgeHighlight = null;
       }
+      const hideLabels = replacingSnapshot && hadShownLabels;
       if (replacingSnapshot) {
-        if (hadShownLabels) {
-          attachment!.canvas.style.visibility = 'hidden';
-        }
         placer?.clearShown();
         hadShownLabels = false;
       } else {
@@ -2223,7 +2242,6 @@ export function installEngine(
         }
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
-        discardPresentation();
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -2277,6 +2295,15 @@ export function installEngine(
             }
             highlights = nextHighlights;
             nextHighlights.setDebug(debug);
+          }
+        }
+        // Releasing pointer capture can synchronously replace this scene.
+        if (current() && !changingPack && (replacingSnapshot || replacingRegions)) {
+          if (hideLabels) {
+            attachment!.canvas.style.visibility = 'hidden';
+          }
+          if (current()) {
+            discardPresentation();
           }
         }
       });
@@ -2738,7 +2765,7 @@ export function installEngine(
     pyramid = null;
     detachController()?.remove();
     loop.dispose();
-    frameQueued = false;
+    frameStatus = 'idle';
     deferredSurfaceFrame = false;
     lifecycle.abort('Engine disposed');
     surfaceSize = undefined;
@@ -3273,7 +3300,7 @@ export function installEngine(
         state,
         error: backend?.error ?? terminalError,
         gpuRenderer: backend?.gpuRenderer ?? null,
-        idle: state === 'ready' && !frameQueued && !deferredSurfaceFrame && !preparing,
+        idle: state === 'ready' && frameStatus === 'idle' && !deferredSurfaceFrame && !preparing,
       });
     },
     dispose() {
