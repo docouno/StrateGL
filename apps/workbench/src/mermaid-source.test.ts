@@ -78,13 +78,16 @@ it('uses only outgoing line order to break ties and follows the actual arrow tar
     ['No', 'D', ['A:B', 'B:D']],
     ['Yes', 'C', ['A:B', 'B:C']],
   ]);
-  expect(choices(separate.replace(/(  B .*)\n(  B .*)/, '$2\n$1'))).toEqual([
+  expect(choices(separate.replace(/( {2}B .*)\n( {2}B .*)/, '$2\n$1'))).toEqual([
     ['Yes', 'D', ['A:B', 'B:D']],
     ['No', 'C', ['A:B', 'B:C']],
   ]);
 });
 
 it('checks the source, step and text limits inclusively without truncation', () => {
+  const spaced = a.replace(' --> B', ' '.repeat(4096 - a.length + 1) + '--> B');
+  expect(parseFlowchart(spaced)).toEqual(parseFlowchart(a));
+  expect(() => parseFlowchart(spaced.replace('-->', '-.>'))).toThrow('Line 2.');
   const full = a.padEnd(4096, '\n');
   expect(parseFlowchart(full)).toEqual(parseFlowchart(a));
   expect(() => parseFlowchart(full + ' ')).toThrow('Line ' + full.split('\n').length + '. Limit');

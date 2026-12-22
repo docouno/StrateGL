@@ -133,7 +133,7 @@ it('keeps the short side in its column until the last half-unit above the merge'
 });
 
 it('uses the labels and targets from the same edge even when those disagree with the example', () => {
-  const reversed = a.replace(/(  B .*)\n(  B .*)/, '$2\n$1');
+  const reversed = a.replace(/( {2}B .*)\n( {2}B .*)/, '$2\n$1');
   for (const [source, expected] of [
     [
       a.replace('|No|', '|Yes|').replace('|Yes| D', '|No| D'),

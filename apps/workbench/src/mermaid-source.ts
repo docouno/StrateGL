@@ -64,7 +64,7 @@ export function parseFlowchart(source: string): Flowchart {
   const references = new Map<string, number>();
   const edges = new Map<string, Edge>();
   function term(value: string, line: number) {
-    const match = /^([A-Z]+)(?:\[([^\]]*)\]|\{([^}]*)\})?$/.exec(value);
+    const match = /^[ \t]*([A-Z]+)(?:\[([^\]]*)\]|\{([^}]*)\})?[ \t]*$/.exec(value);
     if (!match) {
       reject(line, 'Expected ID, ID[text] or ID{text} with an uppercase A–Z ID.');
     }
@@ -89,27 +89,31 @@ export function parseFlowchart(source: string): Flowchart {
   let header = 0;
   for (const [index, raw] of source.split(/\r?\n/).entries()) {
     const line = index + 1;
-    const row = raw.replace(/^[ \t]+|[ \t]+$/g, '');
-    if (!row) {
+    if (/^[ \t]*$/.test(raw)) {
       continue;
     }
     if (!header) {
-      if (!/^flowchart[ \t]+TD$/.test(row)) {
+      if (!/^[ \t]*flowchart[ \t]+TD[ \t]*$/.test(raw)) {
         reject(line, 'Start with flowchart TD. Only top-down flowcharts are supported.');
       }
       header = line;
       continue;
     }
-    const match = /^(.+?)[ \t]+-->(?:\|([^|]*)\|)?[ \t]+(.+)$/.exec(row);
+    // Locate the literal arrow first so a long run of spaces is scanned once.
+    const arrow = raw.indexOf('-->');
+    const match =
+      arrow > 0 &&
+      /[ \t]/.test(raw[arrow - 1]!) &&
+      /^(?:\|([^|]*)\|)?[ \t]+(.*)$/.exec(raw.slice(arrow + 3));
     if (!match) {
       reject(line, 'Expected one arrow per line using A --> B or A -->|label| B.');
     }
-    const from = term(match[1]!, line);
-    const label = match[2];
+    const from = term(raw.slice(0, arrow), line);
+    const label = match[1];
     if (label !== undefined) {
       checkText(label, line);
     }
-    const to = term(match[3]!, line);
+    const to = term(match[2]!, line);
     const id = from + ':' + to;
     if (from === to || edges.has(id)) {
       reject(line, 'Unsupported ' + (from === to ? 'loop ' : 'duplicate arrow ') + id + '.');
