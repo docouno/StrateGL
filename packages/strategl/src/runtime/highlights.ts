@@ -31,9 +31,11 @@ import {
   addPolyline,
   appendObjectDecor,
   footprintPath,
+  stepPath,
   gridDebugRows,
   type DebugFlags,
 } from './lines.js';
+import type { DiagramStep } from '../layout/diagram-model.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 import { intersects, visibleGround as intersectsGround } from './visibility.js';
@@ -115,6 +117,7 @@ interface Entry {
   readonly contours: Piece[];
   ground?: Map<GroundContour, GroundOverlay>;
   tiles?: Map<number, GroundTile>;
+  sheetChunks?: Set<number>;
   readonly decorations: Piece[];
   debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
@@ -139,12 +142,14 @@ export interface RuntimeHighlights {
     marginCss: number,
     portTop: (address: RowAddress) => number,
   ): void;
+  prepareSheet(chunks: readonly number[]): void;
   append(
     chunk: number,
     mode: ViewMode,
     detail: AssemblyDetail,
     out: ResourceId[],
     offset: number,
+    includeContainer: boolean,
   ): number;
   objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
   appendLod(
@@ -159,7 +164,11 @@ export interface RuntimeHighlights {
   dispose(): void;
 }
 
-function stroke(field: WorldFieldStyle, layer: Layer): Omit<PolylineBatch, 'segments'> {
+function stroke(
+  field: WorldFieldStyle,
+  layer: Layer,
+  diagram = false,
+): Omit<PolylineBatch, 'segments'> {
   if (layer === 'debugContact') {
     return { color: 'contact', widthUnit: 'css', width: field.contact.widthCss };
   }
@@ -167,9 +176,9 @@ function stroke(field: WorldFieldStyle, layer: Layer): Omit<PolylineBatch, 'segm
     return { color: 'outline', widthUnit: 'css', width: field.outline.widthCss };
   }
   return {
-    color: 'outline',
+    color: diagram ? 'accent' : 'outline',
     widthUnit: 'css',
-    width: layer === 'hovered' ? 1.5 : 3,
+    width: !diagram && layer === 'hovered' ? 1.5 : 3,
     ...(layer === 'focused' ? { dash: { onCss: 4, offCss: 2 } } : {}),
   };
 }
@@ -225,6 +234,7 @@ interface HighlightOptions {
   readonly lod?: boolean;
   readonly previous?: PyramidContours | undefined;
   readonly editable?: boolean;
+  readonly steps?: readonly DiagramStep[] | undefined;
 }
 
 export function createHighlights(
@@ -232,7 +242,7 @@ export function createHighlights(
   snapshot: TargetSnapshot,
   world: CompiledWorldPack,
   namespace: string,
-  { debug = {}, lod = false, previous, editable = false }: HighlightOptions = {},
+  { debug = {}, lod = false, previous, editable = false, steps }: HighlightOptions = {},
 ): RuntimeHighlights {
   let nextPageId = 0;
   let revision = 0;
@@ -255,8 +265,12 @@ export function createHighlights(
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
   const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
   let pass = 0;
+  const sheet = steps && direct ? direct.fragments[0] : undefined;
   const fragmentRows =
-    direct && !editable && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
+    direct &&
+    !editable &&
+    !sheet &&
+    Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
   if (direct && fragmentRows) {
     for (let ci = 0; ci < direct.chunks.length; ci++) {
       const fragments = direct.chunks[ci]!.ground.fragmentIndex;
@@ -418,7 +432,7 @@ export function createHighlights(
           backend.setOverlay(page.id, {
             revision: page.revision++,
             dynamic: true,
-            polylines: [{ ...stroke(field, page.layer), segments }],
+            polylines: [{ ...stroke(field, page.layer, !!steps), segments }],
           });
         } catch (error) {
           if (!failed) {
@@ -482,6 +496,7 @@ export function createHighlights(
         : { type: 'landmark', kind: target.landmarkKind, footprint, heightEnvelope };
     return {
       source,
+      diamond: steps?.[entityIndex]?.shape === 'diamond',
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
@@ -547,11 +562,14 @@ export function createHighlights(
       const segments: number[] = [];
       addPolyline(
         segments,
-        footprintPath(u, v, 0, footprint[0], footprint[1]),
+        stepPath(u, v, footprint[0], footprint[1], object.diamond),
         true,
         role === 'focused' ? 'plan' : undefined,
       );
       entry.contours.push(write(target.id, chunk, kind, row, 'plan', role, segments, origin));
+    }
+    if (steps) {
+      return;
     }
     for (const detail of ['full', 'coarse'] as const) {
       if (disposed) {
@@ -813,6 +831,7 @@ export function createHighlights(
     }
     if (entry) {
       remove(entry.contours);
+      entry.sheetChunks?.clear();
       entry.isoShapes.clear();
       releaseGround(entry);
       entry.target = target;
@@ -867,7 +886,9 @@ export function createHighlights(
   }
 
   function build(entry: Entry, target: HighlightTarget): void {
-    prepareDebug(entry);
+    if (!steps) {
+      prepareDebug(entry);
+    }
     if (!liveEntry(target.id, entry, target)) {
       return;
     }
@@ -1292,7 +1313,7 @@ export function createHighlights(
       }
     },
     setDebug(flags: DebugFlags): void {
-      if (disposed) {
+      if (disposed || steps) {
         return;
       }
       debug = flags;
@@ -1314,7 +1335,34 @@ export function createHighlights(
       flush();
     },
     prepareDirect,
-    append(chunk, mode, detail, out, offset) {
+    prepareSheet(chunks) {
+      // A diagram has one fragment. Build its outline on first sight
+      // of each cell while the sheet has an interaction role.
+      const entry = sheet && entries.get(sheet.logicalContainerId);
+      if (!entry || !direct) {
+        return;
+      }
+      const seen = (entry.sheetChunks ??= new Set());
+      const role = dominantRole(entry.target);
+      for (const index of chunks) {
+        if (seen.has(index)) {
+          continue;
+        }
+        seen.add(index);
+        const chunk = direct.chunks[index]!;
+        const segments: number[] = [];
+        appendFragmentPerimeter(segments, direct.origin, chunk, sheet);
+        if (segments.length) {
+          entry.contours.push(
+            write(entry.target.id, index, 'ground', 0, 'container', role, segments, chunk.origin),
+          );
+        }
+      }
+      if (dirty.size) {
+        flush();
+      }
+    },
+    append(chunk, mode, detail, out, offset, includeContainer) {
       if (disposed) {
         return offset;
       }
@@ -1327,6 +1375,9 @@ export function createHighlights(
         const pages = groups.get(group);
         if (pages) {
           for (const page of pages.values()) {
+            if (page.variant === 'container' && !includeContainer) {
+              continue;
+            }
             if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
               continue;
             }

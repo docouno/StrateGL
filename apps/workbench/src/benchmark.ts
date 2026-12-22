@@ -165,8 +165,8 @@ async function smallScene(engine: Engine, observe: Observe) {
   const snapshot = packScene(buildPreset('prisms-100').input);
   await observe(
     () => {
-      engine.setViewMode('isometric');
       engine.setScene(snapshot);
+      engine.setViewMode('isometric');
       fitScene(engine, snapshot);
     },
     (_at, stats) => {

@@ -45,6 +45,14 @@ When a mounted [engine](engine.md) accepts a move or undo, `engine.interaction.g
 
 The `address` on an interaction target or event hit still identifies the row in the snapshot supplied by the host. Read the current bounds from the target and the current slot and pin from `engine.placement.get(id)`. A standalone spatial index and `pick()` built on the supplied snapshot continue to describe the base arrangement. Keep its buffers attached for the lifetime of the installation.
 
+## Diagram steps
+
+A mounted [plan diagram](plan-diagrams.md) exposes its steps and container through `engine.interaction`. A rectangle includes its boundary. A diamond with center `(cu, cv)` and size `[w, h]` includes points satisfying `abs(2 * (u - cu) / w) + abs(2 * (v - cv) / h) <= 1`. Its empty corners fall through to the underlying field. A label, stroke or arrow adds no hit target. The same geometry drives the visible outline and the dashed focus contour. Standalone `pick()` takes an ordinary snapshot.
+
+Use `interaction.select(id)` and `interaction.setFocus(id)` to follow an application-defined order. Each step uses its installed text as its accessible name. To override this name, supply `accessibility.describeTarget` and resolve names against the installed revision during scene replacement. The built-in spatial traversal has no knowledge of the application's paths.
+
+On a successful replacement, losing a step clears its engine-owned selection, hover and focus. A press spanning two installations cannot activate a new step. With [controlled interaction](#interaction-state), reconcile each host-owned field yourself. Keep surviving IDs and call `sync` to remove missing ones. Replacing the document emits no selection or hover proposal. For a late reply, compare the host's captured installation object with its current object before calling `sync`. Create a fresh object on every successful installation, even when returning to the same IDs and revision. Keep the existing object on validation failure. When a subscriber throws, check [which sheet is installed](plan-diagrams.md#replace-a-sheet) before deciding which object to use.
+
 ## Open parts
 
 Call `pick({ part, camera, world, xCss, yCss })` with an [opened part](precomputed-maps.md#reading-one-part). It tests the immediate summaries of a composite or the Coarse objects of a terminal. The part supplies its own index. The deepest presented primary wins on the ground. A technical group's bounds limit the query without creating a selectable rectangle.
@@ -127,7 +135,7 @@ Omit `selection` or `hover` to let the controller own that field. Use `defaultSe
 
 When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. This prevents a stale hit from reaching the application.
 
-Use `subscribe()` to observe committed state, including scene replacement. During replacement, synchronous target lookups and the placement editor switch to the new coordinates together. Subscribers see the final state after the renderer accepts the upload. A terminal upload failure clears the targets without announcing an intermediate scene.
+Use `subscribe()` to observe committed state, including scene replacement. During replacement, synchronous target lookups and the placement editor switch to the new coordinates together. If a command changes focus during upload, the active ARIA item follows it immediately. Subscribers and live announcements wait for the renderer to accept the upload. A terminal upload failure clears the targets without announcing an intermediate scene.
 
 `getHighlights()` gives ordered, style-independent targets for selection, hover and focus, with row addresses or container fragment indices. `highlightRevision` advances only when those descriptors change within the controller. Pass an `invalidate` callback to schedule rendering when that happens. Entity bounds on `InteractionTarget` and `HighlightTarget` describe the structural height envelope. A host drawing a silhouette-exact Pass 3 highlight can use the address to resolve the current assembly and detail, and should maintain its own `RenderOverlay.revision` that also accounts for `chunk.attributeRevision`, `ViewMode`, `detail` and theme changes instead of passing `highlightRevision` directly.
 

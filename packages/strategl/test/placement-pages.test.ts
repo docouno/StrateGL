@@ -286,7 +286,7 @@ it.each([false, true])(
           };
           const chunks = queryFrustumChunks(scene.index, camera);
           expect(scene.countVisible(camera, chunks, 2)).toBe(1);
-          ids.length = scene.append(chunks, mode, detail, ids);
+          ids.length = scene.append(chunks, camera, detail, ids);
           const volumes = ids.flatMap((id) => pages.get(id)!.volumes ?? []);
           expect(volumes).toHaveLength(1);
           expect([...volumes[0]!.geometry.slice(0, 2)]).toEqual([1, 1]);
@@ -426,7 +426,7 @@ it.each([false, true])(
         const chunks = queryFrustumChunks(scene.index, camera);
         const ids: string[] = [];
         scene.countVisible(camera, chunks, 0);
-        ids.length = scene.append(chunks, camera.mode, 'full', ids);
+        ids.length = scene.append(chunks, camera, 'full', ids);
         expect(ids.filter((id) => overlays.has(id))).toHaveLength(2);
       }
     }

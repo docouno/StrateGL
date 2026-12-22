@@ -354,7 +354,7 @@ test('a queued selection replacement cannot erase the contour taking a vacated r
   });
   function pages() {
     overlay.prepareDirect([0], camera, 0, () => 0);
-    return overlay.append(0, 'plan', 'full', [], 0);
+    return overlay.append(0, 'plan', 'full', [], 0, true);
   }
   apply(null);
   expect(pages()).toBe(1);
@@ -679,7 +679,7 @@ test(
         }
         overlay.apply(changes);
         overlay.prepareDirect(visible, camera, 0, () => 0);
-        overlay.append(0, 'plan', 'full', [], 0);
+        overlay.append(0, 'plan', 'full', [], 0, true);
         if (commit) {
           presentation.commit();
           presentation.flush();

@@ -430,6 +430,9 @@ for (const dpr of [0.75, 1]) {
         (target) => {
           const { engine, step, area } = window.runtimeLab;
           const editor = engine.placement!;
+          // Check the first displayed size before another frame can mask a stale pixel scale.
+          const first = editor.begin('n0');
+          editor.cancel();
           engine.flyTo({ centerU: 3.53125, centerV: 2.5, zoom: 48 }, 0);
           // Keep [222,223) open in CSS. The edges both round to 167 at DPR 0.75.
           const panel = (x: number, y: number, width: number, height: number) => ({
@@ -475,12 +478,17 @@ for (const dpr of [0.75, 1]) {
           ]);
           const armed = editor.begin('n0');
           step();
-          return { visible: initial.some((v, i) => v !== absent[i]), began, armed };
+          return { first, visible: initial.some((v, i) => v !== absent[i]), began, armed };
         },
         slot(3, 3),
       );
       const open = dpr === 1;
-      expect(result).toEqual({ visible: open, began: open ? null : 'unavailable', armed: null });
+      expect(result).toEqual({
+        first: null,
+        visible: open,
+        began: open ? null : 'unavailable',
+        armed: null,
+      });
       const to = await point(page, 1.5, 3.5);
       await page.mouse.move(to.x, to.y);
       await step(page);

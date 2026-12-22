@@ -229,6 +229,7 @@ interface ControllerObservers {
   readonly accessibility: Set<AccessibilityListener>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
+  awaitingScene(): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<BaseController, ControllerObservers>();
 
@@ -251,6 +252,10 @@ export function acceptsKeyboardInput(controller: BaseController): boolean {
 
 export function awaitingFocus(controller: BaseController): boolean {
   return observers.get(controller)?.awaitingFocus() ?? false;
+}
+
+export function awaitingScene(controller: BaseController): boolean {
+  return observers.get(controller)?.awaitingScene() ?? false;
 }
 
 type AccessibilityListener = (clear?: boolean) => void;
@@ -804,7 +809,17 @@ export function createInteractionControllerWithLifetime(
   }
 
   function drain(): void {
-    if (draining || pendingScene) {
+    if (pendingScene) {
+      // A command during upload must update the active DOM item together
+      // with the target lookup. Keep live messages and subscribers pending.
+      if (dirtySubscribe && isLive()) {
+        for (const refresh of accessibilityListeners) {
+          refresh();
+        }
+      }
+      return;
+    }
+    if (draining) {
       return;
     }
     draining = true;
@@ -1497,6 +1512,9 @@ export function createInteractionControllerWithLifetime(
       reveal = null;
       presentation.discard();
       index.view = wait ? null : undefined;
+      // Changing LOD invalidates queued input, but the same catalog still
+      // owes removals from the previous scene to the host.
+      pendingScene?.();
       if (restoreHover && displayedHover !== hoveredId) {
         commit(index, selection, hoveredId, focusedId, { refreshHover: true });
       }
@@ -1950,6 +1968,7 @@ export function createInteractionControllerWithLifetime(
     accessibility: accessibilityListeners,
     hasPresentation: () => hasPresentation() && !awaitingPlacement(),
     awaitingFocus: () => restoreId !== null || pendingReveal,
+    awaitingScene: () => pendingScene !== undefined,
   });
   return {
     controller,

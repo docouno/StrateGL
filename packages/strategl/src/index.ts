@@ -3,6 +3,7 @@ import metadata from '../package.json' with { type: 'json' };
 export const version: string = metadata.version;
 
 export type * from './layout/model.js';
+export type * from './layout/diagram-model.js';
 export type {
   Bounds,
   Chunk,

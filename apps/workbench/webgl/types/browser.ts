@@ -23,6 +23,7 @@ import {
 } from 'strategl';
 import type {
   LayoutGraph,
+  PlanDiagram,
   PyramidEdgeReply,
   PyramidLocation,
   PyramidRef,
@@ -80,6 +81,24 @@ engine.setScene(scene, { placement: { baseKey: 'fixture' } });
 engine.setScene(scene, { placement: { baseKey: 'fixture', canMove: () => Promise.resolve(true) } });
 const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
 engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
+declare const drawing: PlanDiagram;
+mount(document.createElement('div'), { scene: drawing, labelsVisible: false });
+await mountAsync(document.createElement('div'), { scene: drawing, viewMode: 'plan' });
+engine.setScene(drawing);
+// @ts-expect-error The diagram strategy owns step positions.
+mount(document.createElement('div'), { scene: drawing, placement });
+// @ts-expect-error Diagram steps have no editable grid slots.
+await mountAsync(document.createElement('div'), { scene: drawing, placement });
+// @ts-expect-error Only a resident grid accepts placement.
+engine.setScene(drawing, { placement });
+// @ts-expect-error Diagram content is planar.
+mount(document.createElement('div'), { scene: drawing, viewMode: 'isometric' });
+// @ts-expect-error Required text belongs to the diagram.
+mount(document.createElement('div'), { scene: drawing, labels });
+// @ts-expect-error Adaptive map detail does not apply to a diagram.
+mount(document.createElement('div'), { scene: drawing, lod: { maxInstances: 32000 } });
+// @ts-expect-error Routes have already been supplied.
+engine.setScene(drawing, { routing: true });
 engine.setLabels(labels);
 engine.setLabelsVisible(true);
 // @ts-expect-error Visibility belongs to the engine, outside the installed scene.

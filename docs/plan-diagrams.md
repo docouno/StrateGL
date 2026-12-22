@@ -1,0 +1,82 @@
+# Routed plan diagrams
+
+Use a `PlanDiagram` when the application knows which steps connect, how to place them and which connections to trace. A sheet has one container, two step shapes and orthogonal strokes in the `plan` projection. The application supplies a synchronous layout function. StrateGL measures the text, checks the result, draws the sheet and handles interaction.
+
+[Try the fork in Workbench](workbench.md#read-a-routed-plan). The [example strategy](../apps/workbench/src/routed-plan.ts) places a decision, two branches, a merge and a continuation from ordered data. The two branches share a final approach to the merge. Changing the title of one step makes that step wider and moves its neighbor.
+
+## Draw two steps
+
+Run the [standalone example](../packages/strategl/examples/plan-diagram.mjs) in Node from the repository root after `make setup`.
+
+```sh
+make build package=strategl
+make exec package=strategl command='node examples/plan-diagram.mjs'
+```
+
+The example exports `drawPlan(title, geometryRevision)`. Copy the module next to this browser code and give the host element a width and height.
+
+```js
+import { mount } from 'strategl';
+import { diagramReadingZoom } from 'strategl/layout';
+import { drawPlan } from './plan-diagram.mjs';
+
+export function showPlan(host) {
+  const first = drawPlan('Check', 1);
+  const engine = mount(host, { scene: first });
+  const bounds = engine.interaction.getTarget(first.containerId).bounds;
+  engine.flyTo({
+    centerU: (bounds.minU + bounds.maxU) / 2,
+    centerV: (bounds.minV + bounds.maxV) / 2,
+    zoom: diagramReadingZoom,
+  }, 0);
+  engine.interaction.select('check');
+  engine.interaction.setFocus('check');
+  engine.setDiagramHighlight(['next']);
+  return engine;
+}
+```
+
+Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
+
+## Write a strategy
+
+Import `layoutDiagram`, `diagramReadingZoom` and the types from `strategl/layout`. The shared diagram types are also exported by `strategl`. A `LayoutStrategy<T>` takes the host's data and a context with `measure(text)`, and returns a `DiagramLayout`. `layoutDiagram(data, strategy, { geometryRevision: 1 })` calls the strategy once, copies its data and returns a checked `PlanDiagram` with `kind: 'diagram'`. The optional revision defaults to zero. Use a nonnegative safe integer and advance it when changing geometry. The result can be passed through `structuredClone`.
+
+The strategy owns placement and routing. Return the steps in the desired reading order. Give every table dense arrays and plain records with stable data properties. IDs are nonempty strings. Use finite world coordinates, increasing to the right and down. All heights above the sheet are zero.
+
+| Record | Required data and meaning |
+| --- | --- |
+| `DiagramLayout` | `containerId`, one or more `steps`, `segments` and `connections`. The latter two arrays may be empty. |
+| `DiagramStep` | `id`, `text`, `shape` (`'rectangle'` or `'diamond'`), minimum corner `u, v`, positive `footprint: [width, height]` and `ports`. Fractional dimensions are allowed. The container and steps share an ID namespace. |
+| `Port` | A step-local `id`, offsets `u, v`, `z: 0` and `side` (`uMin`, `uMax`, `vMin` or `vMax`). The point must lie on that side. At a rectangle corner, the side determines the outward direction. A diamond uses only the midpoints of its bounding sides. |
+| `DiagramSegment` | Unique `id` and two absolute points `from` and `to`, each with `u, v`. Change exactly one coordinate. |
+| `DiagramConnection` | Unique `id`, `source` and `target` with both `entityId` and `portId`, boolean `directed` and an ordered, nonempty array of segment IDs in `segments`. An optional `exit: { text, u, v }` specifies a label and its absolute center. |
+
+Segment and connection IDs have separate namespaces. A connection starts at its source port, goes straight out of that side and enters the target against its outward normal. Even an undirected connection follows the specified segment order and orientation. Endpoints must match exactly. Compute shared coordinates once and reuse them.
+
+Split strokes at junctions. Share a run by reusing the **same segment ID** in each connection. At an interior junction, the consecutive pairs used by the connections must link every incident stroke into one group. Two paths touching or crossing independently are invalid, even if both are split at the meeting point. A shared endpoint uses one named port and one marker choice. Use every segment. A single connection cannot double back, revisit a point, cross itself or pass through a step.
+
+## Reserve space for reading
+
+At `diagramReadingZoom` (48 CSS pixels per world unit), the type size is 16 CSS pixels per em. The device pixel ratio does not change layout. `measure(text)` returns the protected width and height in world units, including spaces, kerning and glyph overhangs. Use the same strings for measurement and drawing.
+
+- Use a single nonblank line of printable ASCII, U+0400–045F or U+0490–0491. The [embedded font](map-font.md#embedded-msdf) covers these characters. Unsupported characters, line breaks and blank strings fail validation. Required text has no host font fallback.
+- Expand each measured box by 6 CSS pixels on every side (add `12 / 48` to each dimension). Center the padded box inside the step. For a diamond, the sum of the padded width divided by the step width and the padded height divided by the step height must be at most one.
+- Reserve a step's entire bounding box for routing. Keep independent boxes and strokes at least 8 CSS pixels apart, including nonadjacent pieces of the same route. Allow contact only at a port or a declared junction. Each segment needs at least 8 CSS pixels of length. The length check for a directed final segment requires 12 pixels. Its arrow extends 8 pixels back and 4 to each side. Keep the arrow box at least 8 pixels from every other stroke, every step except the target and every other arrow. Allow at least 16 pixels for the final segment to clear the preceding stroke or the source step.
+- Place an exit label beside its connection's **unshared first segment**. Its center must project strictly inside that segment and be closer to it than to any other segment on the sheet. Leave the perpendicular to the segment unobstructed. The padded label box must clear all steps, strokes, markers and other padded labels.
+
+These reservations use world distances at the reading zoom. The minimum clearance on an axis or between corners is the JavaScript value `8 / diagramReadingZoom`. The same minimum applies after packing step positions into chunks. A sheet has a half-unit outer margin. At higher zoom, text stays at 16 CSS pixels per em while shapes and arrow geometry grow. At zooms from 24 to 48 the text scales with the drawing. Below 24, text and arrowheads disappear. If the shortest segment or the nearest independent stroke clearance projects to less than 4 CSS pixels, all connections and their highlights disappear together. The request returns with the lines. Panning clips text at the viewport edge.
+
+Use this API for a bounded local sheet. The engine allows up to 32,000 segment references across connections and a separate total of 32,000 drawing rows. That total includes field cells, perimeter sections, outlines, split strokes, arrow wings, non-space glyphs and the maximum simultaneous highlights. Preparation checks pairs of shapes and strokes. Very sparse sheets can exceed the limit even with few steps. Choose a compact layout and representable coordinates. Validation rejects a collapsed chunk section or a lost clearance. When packing the sheet, the engine allows at most 2⁻¹⁶ world units per axis for a port mismatch or a reduction in the outer margin.
+
+## Trace a path
+
+Pass any set of installed **connection IDs** as an array to `engine.setDiagramHighlight(ids)`. The engine copies the request. Repetition and order have no effect. Disjoint paths stay disjoint. A shared stroke or arrow appears once. A visible middle segment stays lit even with both endpoint steps offscreen. The engine uses the supplied geometry without searching the graph. The 3 CSS pixel accent leaves step selection, focus and camera unchanged.
+
+Calling the command outside a diagram, passing a sparse array or including any invalid ID throws `RangeError`. A rejected request leaves the previous path intact. Map diagnostics `highlightedEdgeId` and `getStats().edgeHighlight` are both `null` on a presented diagram. Keep the requested path in the host if the UI needs to display it.
+
+## Replace a sheet
+
+Run the strategy again after an edit and call `engine.setScene(next)`. The engine validates and copies the sheet again before installation. It never keeps the application input or calls the strategy on pan, zoom or highlight. A strategy exception propagates. Invalid geometry or text throws `RangeError` before replacing a live sheet. Keep the previous UI and path on rejection.
+
+Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) can distinguish its documents by checking the live targets for `skip` and `hold`. If the renderer has failed or the installed document cannot be identified, disable document actions.

@@ -11,6 +11,8 @@ For a hierarchy without coordinates, start with [nested graph layout](docs/graph
 
 [Move and restore a node](docs/engine.md#move-and-restore-a-node) at `/?scene=placement&mode=plan&drawer=controls`. Drag A to an empty slot or select it and click **Choose destination**. Reopen the example and use **Undo** to restore its previous position.
 
+For a small diagram with explicit paths, try `/?scene=routed-plan&mode=plan&drawer=controls`. Read the fork, trace **Yes** and **No**, then select **Apply** and switch to revision B. The [plan diagram guide](docs/plan-diagrams.md) and [Node example](packages/strategl/examples/plan-diagram.mjs) show how to size the steps and supply a route.
+
 Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.
 
 To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=controls`, enter `n1` in **Map ID** and choose **List edges**. Choose **Next page**, select `e14` and follow it with **Go to n14**. Toggle **Labels** to compare the same view. The host can publish titles and names with the map so they arrive as each region loads. The [precomputed map guide](docs/precomputed-maps.md) covers building a host index, opening from one packet, tracing a link to an unloaded region, returning to an ID after eviction and revoking access. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.

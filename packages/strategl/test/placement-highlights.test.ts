@@ -119,7 +119,7 @@ test.each([100, 10_000, 100_000])(
       highlights.prepareDirect(visible, camera, 12, portTop);
       const pages: string[] = [];
       for (const chunk of visible) {
-        highlights.append(chunk, 'plan', 'full', pages, pages.length);
+        highlights.append(chunk, 'plan', 'full', pages, pages.length, true);
       }
       expect(chunks.size).toBe(pages.length);
       expect(reads.chunks).toBe(highlighted ? visible.length : 0);
@@ -208,7 +208,7 @@ test('materializes visible selected rows on pan with current role, debug and att
     expect(visible).toEqual([snapshot.chunks.indexOf(chunk)]);
     highlights.prepareDirect(visible, camera, 0, portTop);
     const pages: string[] = [];
-    highlights.append(visible[0]!, camera.mode, 'full', pages, 0);
+    highlights.append(visible[0]!, camera.mode, 'full', pages, 0, true);
     return pages.map((id) => overlays.get(id)!.polylines[0]!);
   }
   highlights.sync(controller.getHighlights());
@@ -475,7 +475,7 @@ function draw(snapshot: SceneSnapshot, targets: readonly HighlightTarget[], lod:
           portTop,
         );
         for (const index of snapshot.chunks.keys()) {
-          highlights.append(index, mode, detail, ids, ids.length);
+          highlights.append(index, mode, detail, ids, ids.length, true);
         }
       }
       for (const id of ids) {

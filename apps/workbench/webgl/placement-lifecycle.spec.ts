@@ -512,7 +512,7 @@ for (const initiator of ['GL call', 'subscriber'] as const) {
       await placementPage(page);
       const result = await page.evaluate(
         ({ failed, initiator }) => {
-          const { engine, gl, step, trace, resetTrace } = window.runtimeLab;
+          const { engine, gl, host, step, trace, resetTrace } = window.runtimeLab;
           const { scene, options, selections } = window.placementLab;
           const interaction = engine.interaction;
           interaction.select('n2');
@@ -527,9 +527,21 @@ for (const initiator of ['GL call', 'subscriber'] as const) {
             target: interaction.getTarget('n1')?.id ?? null,
             uploaded: trace.writes.length > 0,
           });
+          const accessible = () => ({
+            name:
+              host.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label') ??
+              null,
+            live: Array.from(
+              host.querySelectorAll('[role="status"]'),
+              (item) => item.textContent,
+            ).join(''),
+          });
+          let during: ReturnType<typeof accessible> | undefined;
           const replace = () => {
             engine.setScene(scene, { placement: { ...options, baseKey: 'replacement' } });
             interaction.select('n1');
+            interaction.setFocus('n1');
+            during = accessible();
           };
           if (initiator === 'subscriber') {
             const unsubscribe = interaction.subscribe(() => {
@@ -560,7 +572,14 @@ for (const initiator of ['GL call', 'subscriber'] as const) {
             return error;
           };
           step();
-          return { updates, selections, state: engine.getStats().state, current: read() };
+          return {
+            updates,
+            selections,
+            state: engine.getStats().state,
+            current: read(),
+            during,
+            after: accessible(),
+          };
         },
         { failed, initiator },
       );
@@ -573,6 +592,11 @@ for (const initiator of ['GL call', 'subscriber'] as const) {
         uploaded: !failed,
       });
       expect(result.updates).toEqual([result.current]);
+      expect(result.during).toEqual({ name: 'Node n1, in root', live: '' });
+      expect(result.after).toEqual({
+        name: failed ? null : 'Node n1, in root',
+        live: failed ? '' : 'Selected Node n1, in root. 1 item selected.',
+      });
       expect(result.selections).toMatchObject([
         {
           previous: [initiator === 'subscriber' ? 'n0' : 'n2'],

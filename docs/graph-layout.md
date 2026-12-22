@@ -44,6 +44,12 @@ The four scene tables retain input order. Placements follow nodes then landmarks
 
 Each `LayoutLeaf` describes the space for one container's direct objects. A childless container gets its whole primary, even when empty. A mixed container gets a separate block with ID `b:` followed by the container ID, packed alongside its children. Composite containers with only child containers have no leaf. Leaves follow their owners' preorder. Join using `logicalContainerId` and `containerId`. Physical IDs live in their own namespace and can match user IDs. The generated block creates no entity, ground fragment, edge endpoint or interaction target. [Picking](picking-and-focus.md) a direct node returns its original ID, owner and primary.
 
+## Supply an entire diagram
+
+For one flat container with measured step text and known paths, use [`layoutDiagram(input, strategy)`](plan-diagrams.md). The strategy receives your input and `measure(text)`, and returns both the shapes and the ordered strokes of each connection. Pass its checked `PlanDiagram` directly to the engine. A shared segment has one ID across all its connections.
+
+Choose the input by the kind of route you need. A [placed scene](spatial-snapshots.md#placed-input) can draw fixed `EdgeRoute` lines. A grid layout supports querying one physical path between endpoints. A plan diagram can show all authored paths together and highlight any subset by connection ID.
+
 ## Route one edge
 
 Pass the complete result of `layoutGraph`, including `leaves`, to `createEdgeRouter`. Keep that layout and its borrowed records immutable. The [Node example](../packages/strategl/examples/nested-graph.mjs) routes the edge from the direct block to its sibling.

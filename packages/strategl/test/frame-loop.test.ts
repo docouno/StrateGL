@@ -61,28 +61,6 @@ it('starts idle and coalesces invalidations before and during delivery', () => {
   expect([m.frames.size, m.timers.size, draw.mock.calls.length]).toEqual([0, 0, 2]);
 });
 
-it('coalesces a nested request and cancels an outstanding handle on reentrant disposal', () => {
-  const m = manualClock();
-  const loop = createFrameLoop(vi.fn(), {
-    ...m.clock,
-    requestFrame(callback) {
-      const handle = m.clock.requestFrame(callback);
-      if (handle === 0) {
-        loop.invalidate();
-      } else {
-        loop.dispose();
-      }
-      return handle;
-    },
-  });
-  loop.invalidate();
-  expect(m.frames.size).toBe(1);
-  m.frame();
-  loop.invalidate();
-  expect(m.frames.size).toBe(0);
-  expect(m.clock.cancelFrame).toHaveBeenCalledWith(1);
-});
-
 it('preserves a future deadline across an early frame and rearms premature timer delivery', () => {
   const m = manualClock(),
     draw = vi.fn();

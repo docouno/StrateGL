@@ -4,15 +4,8 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { AssemblyDetail } from '../world/types.js';
-import {
-  FONT_HEIGHT,
-  FONT_RANGE,
-  FONT_WIDTH,
-  fontPixels,
-  measureLabel,
-  writeGlyphs,
-  type Glyph,
-} from './font.js';
+import { createBatches, emitGlyphs, quad } from './batches.js';
+import { measureLabel, writeGlyphs, type Glyph } from './font.js';
 import type { DynamicText } from './dynamic-text.js';
 import type { LabelMetrics } from './raster.js';
 import type { Measurement } from './text-cache.js';
@@ -32,35 +25,6 @@ function reserve(data: Float32Array, count: number): Float32Array {
   const next = new Float32Array(Math.max(size, data.length * 2, 32 * LABEL_STRIDE));
   next.set(data);
   return next;
-}
-
-function quad(
-  data: Float32Array,
-  row: number,
-  x: number,
-  y: number,
-  ux: number,
-  uy: number,
-  vx: number,
-  vy: number,
-  kind: number,
-  u0 = 0,
-  v0 = 0,
-  u1 = 1,
-  v1 = 1,
-): void {
-  const i = row * LABEL_STRIDE;
-  data[i] = x;
-  data[i + 1] = y;
-  data[i + 2] = ux;
-  data[i + 3] = uy;
-  data[i + 4] = vx;
-  data[i + 5] = vy;
-  data[i + 6] = u0;
-  data[i + 7] = v0;
-  data[i + 8] = u1;
-  data[i + 9] = v1;
-  data[i + 10] = kind;
 }
 
 interface Masks {
@@ -93,17 +57,7 @@ export interface LabelPlacer {
 export function createLabelPlacer(): LabelPlacer {
   const grid = createGrid();
   let occlusion: ReturnType<typeof createOcclusion> | undefined;
-  const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
-    font: { width: FONT_WIDTH, height: FONT_HEIGHT, range: FONT_RANGE, pixels: fontPixels },
-    lightInk: false,
-    msdf: false,
-    sdf: undefined,
-    runs: undefined,
-    ground: new Float32Array(),
-    groundCount: 0,
-    screen: new Float32Array(),
-    screenCount: 0,
-  };
+  const batches = createBatches();
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
   const glyphs: Glyph[] = [];
   // Only the occupied prefixes hold owners. Clearing slots keeps both
@@ -254,26 +208,7 @@ export function createLabelPlacer(): LabelPlacer {
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
 
-    for (let i = 0; i < metrics.count; i++) {
-      const g = glyphs[i]!;
-      const w = g.right - g.left;
-      const h = g.bottom - g.top;
-      quad(
-        data,
-        row++,
-        x + ux * g.left + vx * g.top,
-        centerY + uy * g.left + vy * g.top,
-        w * ux,
-        w * uy,
-        h * vx,
-        h * vy,
-        metrics.kind,
-        g.u0,
-        g.v0,
-        g.u1,
-        g.v1,
-      );
-    }
+    emitGlyphs(data, row, glyphs, 0, metrics.count, metrics.kind, x, centerY, ux, uy, vx, vy);
     grid.add(box, count);
     remember(owner, pos);
   }

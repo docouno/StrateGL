@@ -85,7 +85,7 @@ function editHighlightedEntity(count: number) {
     ['isometric', 'coarse'],
   ] as const) {
     const pages: string[] = [];
-    highlights.append(indices[0]!, mode, detail, pages, 0);
+    highlights.append(indices[0]!, mode, detail, pages, 0, true);
     const focused = pages.flatMap((page) =>
       (overlays.get(page)?.polylines ?? []).filter(({ dash }) => dash !== undefined),
     );

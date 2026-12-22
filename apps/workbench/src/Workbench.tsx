@@ -58,6 +58,7 @@ export function Workbench({
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
+  const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
@@ -65,6 +66,7 @@ export function Workbench({
       : null,
   );
   const [hud] = useState(() => new PerfMonitor());
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const partial = useSyncExternalStore(hud.subscribe, hud.needsMapRetry);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
@@ -81,6 +83,9 @@ export function Workbench({
       }
       try {
         const initial = latest.current;
+        if (initial.scene === 'routed-plan') {
+          writeLocation(initial);
+        }
         owned = openSession(
           host.current,
           initial,
@@ -137,7 +142,16 @@ export function Workbench({
       if (measurement.current) {
         return;
       }
-      const next = { ...latest.current, ...patch };
+      const previous = latest.current;
+      const next = { ...previous, ...patch };
+      if (next.scene === 'routed-plan') {
+        next.mode = 'plan';
+      } else {
+        if (previous.scene === 'routed-plan' && !patch.mode) {
+          next.mode = mapMode.current;
+        }
+        mapMode.current = next.mode;
+      }
       if (patch.scene && patch.scene !== 'placement') {
         next.edit = defaultSettings.edit;
         next.lod = defaultSettings.lod;
@@ -159,6 +173,11 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
+      if (next.scene === 'routed-plan') {
+        writeLocation(next);
+      } else {
+        mapMode.current = next.mode;
+      }
       latest.current = next;
       setSettings(next);
       if (!measurement.current) {
@@ -194,7 +213,8 @@ export function Workbench({
       }
       event.preventDefault();
       change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
-      if (drawer !== 'closed') {
+      // A narrow drawer hides the overview shortcut. Keep keyboard focus on the surface.
+      if (drawer !== 'closed' || (field instanceof Element && field.matches('.plan-overview'))) {
         returnFocus();
       }
     }
@@ -244,6 +264,19 @@ export function Workbench({
       change({ drawer: 'closed' });
       session.surface.focus({ preventScroll: true });
     }
+  }
+
+  function focusPlan(widthCss: number) {
+    setMetricsOpen(false);
+    // Close only if the drawer would obscure the centered sheet or step.
+    if (
+      settings.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
+    ) {
+      change({ drawer: 'closed' });
+    }
+    returnFocus();
   }
 
   async function benchmark() {
@@ -313,7 +346,10 @@ export function Workbench({
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const available =
+    settings.scene === 'routed-plan'
+      ? source?.kind === 'diagram'
+      : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -344,6 +380,18 @@ export function Workbench({
       </h1>
       {drawer !== 'controls' && placementActions && (
         <div className="placement-panel">{placementActions}</div>
+      )}
+      {!running && !failed && source?.kind === 'diagram' && source.overview && (
+        <button
+          className="plan-overview"
+          onClick={() => {
+            if (session) {
+              focusPlan(session.readPlan());
+            }
+          }}
+        >
+          Overview · Zoom in to read
+        </button>
       )}
       {running ? (
         <div className="run-state">
@@ -385,7 +433,7 @@ export function Workbench({
           </nav>
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' ? (
+            (settings.scene === 'precomputed' || settings.scene === 'routed-plan' ? (
               available ? (
                 <Assets
                   engine={session.engine}
@@ -398,9 +446,11 @@ export function Workbench({
               ) : (
                 <div className="controls-scroll">
                   <p className="assets-wait">
-                    {mapLoading
-                      ? 'Specimens will appear when the precomputed overview is ready.'
-                      : 'Precomputed overview is unavailable.'}
+                    {settings.scene === 'routed-plan'
+                      ? 'Diagram unavailable.'
+                      : mapLoading
+                        ? 'Specimens will appear when the precomputed overview is ready.'
+                        : 'Precomputed overview is unavailable.'}
                   </p>
                 </div>
               )
@@ -457,6 +507,7 @@ export function Workbench({
                   )
                 }
                 source={source}
+                onPlanFocused={focusPlan}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}
@@ -470,7 +521,12 @@ export function Workbench({
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} graph={running ? null : graph} />
+      <PerfHud
+        monitor={hud}
+        graph={running ? null : graph}
+        expanded={metricsOpen}
+        onExpandedChange={setMetricsOpen}
+      />
       {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>

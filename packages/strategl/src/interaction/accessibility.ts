@@ -4,6 +4,7 @@ import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/s
 import {
   acceptsKeyboardInput,
   awaitingFocus,
+  awaitingScene,
   dispatchInput,
   subscribeAccessibility,
   type BaseController,
@@ -419,6 +420,7 @@ export function attachRuntimeAccessibility(
   keys?: SurfaceKeys,
   explicitReceiver?: object,
   onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+  nodeName?: (id: string) => string | undefined,
   cancelPlacement?: () => boolean,
 ): RuntimeAccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
@@ -441,9 +443,11 @@ export function attachRuntimeAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
+  const fallbackName = (target: FocusTargetInfo) =>
+    (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target);
   const displayName = (target: FocusTargetInfo): string => {
     const name = describeTarget && Reflect.apply(describeTarget, receiver, [target]);
-    return name?.trim() ? name : defaultDescription(target);
+    return name?.trim() ? name : fallbackName(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
   const hostLabelledBy = surface.getAttribute('aria-labelledby');
@@ -918,7 +922,7 @@ export function attachRuntimeAccessibility(
         return;
       }
       try {
-        name = fallback ? defaultDescription(target) : displayName(target);
+        name = fallback ? fallbackName(target) : displayName(target);
       } catch (error) {
         descriptionFailure = { error };
       }
@@ -933,7 +937,7 @@ export function attachRuntimeAccessibility(
       return;
     }
     if (target && descriptionFailure) {
-      name = defaultDescription(target);
+      name = fallbackName(target);
     }
     renderActive(target, focusUpdated, name);
     activeViewDirty = false;
@@ -998,6 +1002,12 @@ export function attachRuntimeAccessibility(
       : null;
     const announceFocus = focusUpdated || retry?.focus === true;
     const event = selectionEvent ?? retry?.selection ?? null;
+    if ((announceFocus || event) && awaitingScene(controller)) {
+      // The active item is synchronous. Announce it only if this catalog
+      // survives the upload. A later replacement clears this pending message.
+      pendingAnnouncement = { focus: announceFocus, selection: event, passes };
+      return;
+    }
     const messages: string[] = [];
     if (announceFocus && owner === revision && stillCurrent(nextFocus, nextSelection)) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });

@@ -66,6 +66,62 @@ function EdgeControls({
   );
 }
 
+function PlanControls({
+  session,
+  source,
+  onFocused,
+}: {
+  session: WorkbenchSession;
+  source: Extract<SourceState, { kind: 'diagram' }>;
+  onFocused: ((widthCss: number) => void) | undefined;
+}) {
+  function read(id?: string) {
+    const width = session.readPlan(id);
+    onFocused?.(width);
+  }
+  return (
+    <div className="plan-actions">
+      <fieldset>
+        <legend>Revision {source.plan.revision}</legend>
+        <div className="choices">
+          <button onClick={() => session.editPlan()}>
+            Switch to {source.plan.revision === 'A' ? 'B' : 'A'}
+          </button>
+          <button onClick={() => read()}>Read plan</button>
+        </div>
+      </fieldset>
+      {source.error && <p role="alert">{source.error}</p>}
+      <fieldset>
+        <legend>Trace path</legend>
+        <div className="choices">
+          {([0, 1] as const).map((index) => (
+            <button
+              key={index}
+              aria-pressed={source.branch === index}
+              onClick={() => session.tracePlan(index)}
+            >
+              {source.plan.branches[index].exit}
+            </button>
+          ))}
+          <button aria-pressed={source.branch === null} onClick={() => session.tracePlan(null)}>
+            Clear
+          </button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Go to step</legend>
+        <div className="choices plan-steps">
+          {source.plan.diagram.steps.map(({ id, text }) => (
+            <button key={id} onClick={() => read(id)}>
+              {text}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+    </div>
+  );
+}
+
 export function Controls({
   settings,
   session,
@@ -83,6 +139,7 @@ export function Controls({
   source,
   onRevoke,
   onReopen,
+  onPlanFocused,
 }: {
   settings: Settings;
   session: WorkbenchSession | null;
@@ -97,6 +154,7 @@ export function Controls({
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
+  onPlanFocused?: (widthCss: number) => void;
   onRun: () => void;
   download: string | null;
   status: string | null;
@@ -146,6 +204,12 @@ export function Controls({
           </label>
         )}
         {placementActions}
+        {settings.scene === 'routed-plan' &&
+          (session && source?.kind === 'diagram' && !failed ? (
+            <PlanControls session={session} source={source} onFocused={onPlanFocused} />
+          ) : (
+            <p role="status">Diagram unavailable.</p>
+          ))}
         {session && source?.kind === 'placed' && source.routes && (
           <EdgeControls session={session} monitor={monitor} edges={source.routes} />
         )}
@@ -167,7 +231,7 @@ export function Controls({
       </section>
       <section>
         <h2>Viewport</h2>
-        <fieldset disabled={failed}>
+        <fieldset disabled={failed || settings.scene === 'routed-plan'}>
           <legend>Projection</legend>
           <div className="choices">
             {(['isometric', 'plan'] as const).map((mode) => (
