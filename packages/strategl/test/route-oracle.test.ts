@@ -133,3 +133,35 @@ it.each([
     valid ? undefined : 'lost port offset',
   );
 });
+
+it.each([
+  [1 - 2 ** -53, true],
+  [1 - 2 ** -50, true],
+  [1 - 2 ** -49, false],
+  [1, false],
+] as const)('checks the world position of port %s near a chunk boundary', (offset, lost) => {
+  const layout = layoutGraph(
+    {
+      containers: [root, { id: 'a', parentId: 'r' }, { id: 'b', parentId: 'r' }],
+      nodes: [
+        { id: 'x', containerId: 'a', ports: [{ id: 'p', side: 'vMin', u: offset, v: 0, z: 0 }] },
+        { id: 'y', containerId: 'a' },
+      ],
+      landmarks: [],
+      edges: pair('x', 'y'),
+    },
+    { ...tight, origin: { u: -15, v: 0 }, padding: 14 },
+  );
+  // The chunk boundary is at 1. Subtracting the origin rounds the two
+  // closest offsets up to 16, erasing a nonzero part of the path.
+  verify(
+    layout,
+    [
+      { u: offset, v: 15 },
+      { u: offset, v: 14.5 },
+      { u: 2.5, v: 14.5 },
+      { u: 2.5, v: 15 },
+    ],
+    lost ? 'lost port offset' : undefined,
+  );
+});

@@ -39,6 +39,13 @@ function equal(a: Point, b: Point) {
 
 const packed = (v: number) => Math.fround(v) + Math.fround(v - Math.fround(v));
 
+// Map origins and chunk boundaries are integral. Locate the containing
+// world unit first, before translation can round a point into the next one.
+function chunkStart(world: number, origin: number) {
+  const unit = Math.floor(world);
+  return origin + 16 * Math.floor((unit - origin) / 16);
+}
+
 // Reconstruct the physical tree, including coincident wrappers and direct
 // blocks, without consulting the index, links or supplied contacts.
 function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: LayoutGraph) {
@@ -60,7 +67,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
     const key = port.side.startsWith('u') ? 'v' : 'u';
     const world = point[key];
     const origin = scene.origin[key];
-    const base = origin + 16 * Math.floor((world - origin) / 16);
+    const base = chunkStart(world, origin);
     const lost =
       !Number.isInteger(port[key]) &&
       (Number.isInteger(world) ||
@@ -76,7 +83,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       const a = source.point[key];
       const b = target.point[key];
       const origin = scene.origin[key];
-      const base = origin + 16 * Math.floor((Math.min(a, b) - origin) / 16);
+      const base = chunkStart(Math.min(a, b), origin);
       return packed(a - base) === packed(b - base);
     });
   const obstacles: Box[] = [...objects];
@@ -253,7 +260,7 @@ function cutFailure(start: number, end: number, origin: number) {
   const high = Math.max(start, end);
   let forward = 0;
   let reverse = 1;
-  for (let base = origin + 16 * Math.floor((low - origin) / 16); base < high; base += 16) {
+  for (let base = chunkStart(low, origin); base < high; base += 16) {
     const left = Math.max(low, base);
     const right = Math.min(high, base + 16);
     const f = (right - low) / (high - low);
