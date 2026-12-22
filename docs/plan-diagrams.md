@@ -38,7 +38,7 @@ export function showPlan(host) {
 }
 ```
 
-Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
+Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. They include the direction of a pentagon and the presence of a crossbar. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
 
 ## Write a strategy
 

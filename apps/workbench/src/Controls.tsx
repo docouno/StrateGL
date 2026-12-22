@@ -92,7 +92,6 @@ function PlanControls({
           <button onClick={() => read()}>Read plan</button>
         </div>
       </fieldset>
-      {source.error && <p role="alert">{source.error}</p>}
       <fieldset>
         <legend>Trace path</legend>
         <div className="choices">

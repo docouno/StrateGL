@@ -6,7 +6,14 @@ import {
   type SceneSnapshot,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import { fitPlan, readPlan, type Plan, type PlanState, type ForkView } from './plan-view.js';
+import {
+  fitPlan,
+  readPlan,
+  stepVisible,
+  type Plan,
+  type PlanState,
+  type ForkView,
+} from './plan-view.js';
 import { routedPlan } from './routed-plan.js';
 import {
   drakonPlan,
@@ -55,6 +62,7 @@ export function openSession(
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
+  onKeyboardReveal: (width: number) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
@@ -132,13 +140,27 @@ export function openSession(
         };
   const engine = mount(host, {
     ...initialSource,
-    ...(window.__observeWorkbench && {
-      interaction: {
+    interaction: {
+      ...(window.__observeWorkbench && {
         onSelectionChange(event) {
           window.__observeWorkbench?.({ type: 'selection', event });
         },
+      }),
+      onFocusChange({ source: origin, next }) {
+        if (
+          origin === 'keyboard' &&
+          next?.kind === 'node' &&
+          prepared?.kind === 'diagram' &&
+          prepared.preset === 'drakon' &&
+          canRead(prepared) &&
+          next.containerId === prepared.diagram.containerId &&
+          !stepVisible(engine, host, next.bounds)
+        ) {
+          const width = readPlan(engine, host, prepared, next.id);
+          onKeyboardReveal(width);
+        }
       },
-    }),
+    },
     theme: initial.night ? 'dark' : 'light',
     monochrome: initial.mono,
     labelsVisible: initial.labels,

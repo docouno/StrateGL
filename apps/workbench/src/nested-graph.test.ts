@@ -41,7 +41,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=nested-graph');
   expect(serializeSettings(settings)).toBe('?scene=nested-graph');
-  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn(), vi.fn());
   const result = vi.mocked(layoutGraph).mock.results[0]!.value as ReturnType<typeof layoutGraph>;
   const scene = result.scene;
   expect(session.specimenSource).toBe(scene);
@@ -91,7 +91,7 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     const settings = parseSettings('?scene=' + preset);
     expect(serializeSettings(settings)).toBe('?scene=' + preset);
     const onSource = vi.fn();
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
     const source = vi.mocked(runtime.mount).mock.calls[0]![1];
     if (!('graph' in source) || !source.graph) {
       throw new Error('Expected a graph');
@@ -145,7 +145,7 @@ it('toggles names in place and respects the hidden state across scene changes', 
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=labels-regions&labels=0&mode=plan');
-  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn(), vi.fn());
   const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
   expect(initial).toHaveProperty(
     'labels',
@@ -192,7 +192,7 @@ it('keeps routing and labels local when switching to and restoring a precomputed
   try {
     const settings = parseSettings('?scene=precomputed&labels=0');
     const onSource = vi.fn<(state: SourceState) => void>();
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
     const map = { source: { root }, limits, cache };
     const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
     expect(initial).toMatchObject({ scene: map, lod, labelsVisible: false });

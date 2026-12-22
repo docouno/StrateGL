@@ -78,6 +78,7 @@ function session() {
       latest = s;
       published.push(s);
     },
+    vi.fn(),
   );
   function view() {
     if (latest?.kind !== 'diagram' || !('trace' in latest)) {

@@ -135,6 +135,25 @@ for (const dpr of [1, 2]) {
   });
 }
 
+test('distinguishes opposite tips and marks when the captions match', async ({ page }) => {
+  await openDiagram(page, sheet, 0, 0);
+  const names = await page.evaluate((ids) => {
+    const { engine, host } = window.runtimeLab;
+    return ids.map((id) => {
+      engine.interaction.setFocus(id);
+      return host.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label');
+    });
+  }, shapes);
+  expect(names).toEqual([
+    'I, upward pentagon',
+    'I, downward pentagon',
+    'I, upward pentagon with crossbar',
+    'I, downward pentagon with crossbar',
+    'I',
+    'I',
+  ]);
+});
+
 test('revalidates copies before replacing the active sheet', async ({ page }) => {
   await openDiagram(page, sheet, 0, 0);
   const proof = await page.evaluate((sheet) => {

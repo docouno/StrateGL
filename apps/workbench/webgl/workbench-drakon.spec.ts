@@ -214,6 +214,31 @@ async function center(page: Page, id: string) {
     node.v + node.footprint[1] / 2,
   );
 }
+async function visibleStep(page: Page, id: string) {
+  await waitIdle(page);
+  const step = (await sheet(page)).steps.find((s) => s.id === id)!;
+  const { project } = projection(await frame(page));
+  const top = project(step.u, step.v);
+  const bottom = project(step.u + step.footprint[0], step.v + step.footprint[1]);
+  // Sample the center, corners and edge midpoints through the focus stroke.
+  const exposed = await page.evaluate(
+    ({ top, bottom }) => {
+      const canvas = document.querySelector('canvas')!;
+      const surface = canvas.parentElement!;
+      for (const x of [top.x - 2, (top.x + bottom.x) / 2, bottom.x + 2]) {
+        for (const y of [top.y - 2, (top.y + bottom.y) / 2, bottom.y + 2]) {
+          if (!surface.contains(document.elementFromPoint(x, y))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    },
+    { top, bottom },
+  );
+  expect(exposed, id + ' at ' + JSON.stringify({ top, bottom })).toBe(true);
+}
+
 async function centered(page: Page, id: string) {
   await waitIdle(page);
   const size = page.viewportSize()!;
@@ -245,7 +270,10 @@ test('follows a repeated pointer selection and keeps the trace through an invers
   await button(page, 'Follow to Request').click();
   await centered(page, 'request');
   await expect(button(page, 'Follow to Request')).toHaveCount(0);
-  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Request');
+  await expect(page.getByRole('treeitem')).toHaveAttribute(
+    'aria-label',
+    'Request, downward pentagon with crossbar',
+  );
   await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
 });
 
@@ -255,24 +283,32 @@ test('follows an address from the virtual tree with Enter, Space and Tab', async
   const item = page.getByRole('treeitem');
   await press(page, 'Branch Request');
   await surface.press(']');
-  await expect(item).toHaveAttribute('aria-label', 'Process');
+  await expect(item).toHaveAttribute('aria-label', 'Process, downward pentagon');
+  await visibleStep(page, 'process');
   await surface.press('[');
-  for (const name of ['Load A', 'Retry?', 'Process']) {
+  for (const name of ['Load A', 'Retry?', 'Process, upward pentagon']) {
     await surface.press('Shift+ArrowDown');
     await expect(item).toHaveAttribute('aria-label', name);
   }
+  await visibleStep(page, 'processAddr');
+  expect(await frame(page)).toMatchObject({ selection: ['request'], focusedId: 'processAddr' });
   await expect(button(page, 'Follow to Process')).toHaveCount(0);
   await surface.press('Enter');
   await expect(item).toHaveAttribute('aria-selected', 'true');
   await expect(button(page, 'Follow to Process')).toBeVisible();
   await surface.press('Space');
+  const follow = button(page, 'Follow to Process');
+  const before = await follow.screenshot();
   await surface.press('Tab');
-  await expect(button(page, 'Follow to Process')).toBeFocused();
+  await expect(follow).toBeFocused();
+  expect(await pixelDiff(page, before, await follow.screenshot())).toBeGreaterThan(200);
   await page.keyboard.press('Enter');
   await centered(page, 'process');
+  await expect(item).toHaveAttribute('aria-label', 'Process, downward pentagon');
   await surface.press('Shift+ArrowDown');
   await surface.press('Shift+ArrowDown');
-  await expect(item).toHaveAttribute('aria-label', 'Finish');
+  await expect(item).toHaveAttribute('aria-label', 'Finish, upward pentagon');
+  await visibleStep(page, 'finishAddr');
   await surface.press('Shift+Space');
   await expect(button(page, 'Follow to Finish')).toHaveCount(0);
   await surface.press('Space');
@@ -433,6 +469,17 @@ test('keeps overview, reading, repeated visits and the address command usable on
   await press(page, 'Controls');
   await button(page, 'Missing address').click();
   await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  for (let i = 0; i < 10; i++) {
+    await page.keyboard.press('Shift+Tab');
+    const focused = page.locator(':focus');
+    await expect(focused).toBeInViewport({ ratio: 1 });
+    expect(
+      await focused.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }),
+    ).toBe(true);
+  }
   expect(await changes()).toBe(count);
 });
 
@@ -487,4 +534,50 @@ test('enters each preset afresh through history and the scene picker on a single
   });
   await expect(page.locator('canvas')).toHaveCount(1);
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+test('keeps keyboard focus and the fitted title clear of controls on small screens', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await openApp(page, query);
+  const surface = page.getByRole('application');
+  await press(page, 'Guarded');
+  await press(page, 'Branch Request');
+  await surface.press(']');
+  await surface.press('Shift+ArrowDown');
+  await visibleStep(page, 'guard');
+  expect(await frame(page)).toMatchObject({ selection: ['request'], focusedId: 'guard' });
+  for (const size of [
+    { width: 1024, height: 640 },
+    { width: 390, height: 420 },
+  ]) {
+    await page.setViewportSize(size);
+    await press(page, 'Fit');
+    await visibleStep(page, 'title');
+    await visibleStep(page, 'end');
+  }
+  await press(page, 'Controls');
+  await press(page, 'Branch Request');
+  await surface.press(']');
+  await visibleStep(page, 'process');
+  expect(await frame(page)).toMatchObject({ selection: ['request'], focusedId: 'process' });
+});
+
+test('keeps the overview command usable above expanded metrics with an address selected', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 600, height: 280 });
+  await openApp(page, query);
+  await press(page, 'Address to Request');
+  await page.getByRole('application').press('-');
+  await waitIdle(page);
+  await button(page, 'Performance and state').click();
+  await expect(page.getByRole('region', { name: 'Renderer metrics' })).toBeVisible();
+  const overview = button(page, 'Overview · Zoom in to read');
+  const metrics = page.getByRole('region', { name: 'Renderer metrics' });
+  const rect = (await overview.boundingBox())!;
+  expect(rect.y + rect.height).toBeLessThan((await metrics.boundingBox())!.y);
+  await overview.click();
+  await centered(page, 'retryAddr');
 });

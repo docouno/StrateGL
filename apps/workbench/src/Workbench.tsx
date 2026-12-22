@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { flushSync } from 'react-dom';
 import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
@@ -69,6 +76,7 @@ export function Workbench({
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
 
+  const revealStep = useEffectEvent((width: number) => focusPlan(width));
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
@@ -102,6 +110,7 @@ export function Workbench({
               setSource(next);
             }
           },
+          (width) => revealStep(width),
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since
@@ -448,6 +457,11 @@ export function Workbench({
                 </p>
               </div>
             ))}
+          {drawer === 'controls' && source?.kind === 'diagram' && source.error && (
+            <p className="plan-error" role="alert">
+              {source.error}
+            </p>
+          )}
           {drawer === 'controls' && (
             <div className="controls-scroll">
               <Controls

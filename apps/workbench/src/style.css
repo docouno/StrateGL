@@ -139,6 +139,7 @@ a:focus-visible {
   overflow: auto;
   background: var(--panel);
   overscroll-behavior: contain;
+  scroll-padding-block: 4px;
 }
 .controls section {
   padding: 18px;
@@ -299,6 +300,10 @@ a:focus-visible {
   border-radius: 5px;
   font-weight: 600;
 }
+.primary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
+}
 .controls a {
   color: var(--accent);
 }
@@ -366,10 +371,12 @@ a:focus-visible {
 .review-result strong {
   display: block;
 }
-.review-actions [role='alert'] {
-  position: sticky;
-  top: 0;
-  padding: 8px 0;
+.plan-error {
+  margin: 0;
+  padding: 10px 18px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--stroke);
   background: var(--panel);
   color: #ffce99;
 }
@@ -405,6 +412,9 @@ a:focus-visible {
   }
   .follow-address:has(button) ~ .plan-overview {
     top: 100px;
+  }
+  .follow-address:has(button) ~ .plan-overview ~ .perf-hud .perf-hud-metrics {
+    max-height: calc(100vh - 186px - max(16px, env(safe-area-inset-bottom)));
   }
   .follow-address:has(button) ~ .panel.open {
     top: 102px;

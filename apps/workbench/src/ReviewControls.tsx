@@ -64,7 +64,7 @@ export function ReviewControls({
   session: WorkbenchSession;
   onFocused: ((width: number) => void) | undefined;
 }) {
-  const { plan, trace, error } = source;
+  const { plan, trace } = source;
   const { branches, targets } = plan.algorithm;
   function read(id?: string) {
     const width = session.readPlan(plan, id);
@@ -114,7 +114,6 @@ export function ReviewControls({
             </p>
           )}
         </fieldset>
-        {error && <p role="alert">{error}</p>}
         <div className="choices" role="group" aria-label="Sheet view">
           <button
             onClick={() => {
@@ -140,6 +139,7 @@ export function ReviewControls({
             ))}
           </ol>
         )}
+        <p>Branch names point down. Addresses point up. A crossbar marks a return.</p>
         <fieldset>
           <legend>Branch names</legend>
           <div className="choices">
