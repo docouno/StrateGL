@@ -10,6 +10,7 @@ import { flushSync } from 'react-dom';
 import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
+import { errorMessage } from './error-message.js';
 import { MapActions } from './MapActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
@@ -17,10 +18,6 @@ import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
 import { planStatus } from './plan-view.js';
 import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
 
 // Leave room for both the 350 px drawer and the metrics table.
 const sideBySideWidth = 600;

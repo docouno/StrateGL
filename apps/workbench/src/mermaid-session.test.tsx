@@ -210,6 +210,24 @@ it('adopts a published candidate after a notification throws and ignores nested 
   expect(app.notice()).toBe('Notification failed. Showing revision 2.');
 });
 
+it('checks publication even when the thrown value has no readable message', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    throw Object.defineProperty(new Error(), 'message', {
+      get() {
+        throw new Error('Unreadable message');
+      },
+    });
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(screen.getByRole('alert').textContent).toBe('Notification failed. No details available.');
+  expect(button('Check → C')).toBeTruthy();
+  expect(button('Apply').disabled).toBe(true);
+});
+
 it('keeps a rejected draft distinct from a pending frame across loss and restoration', async () => {
   const app = await editor();
   act(() => app.frame());

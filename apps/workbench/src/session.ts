@@ -8,6 +8,7 @@ import {
   type SpecimenPreview,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
+import { errorMessage } from './error-message.js';
 import { hasPlan, readPlan, type Plan, type PlanState } from './plan-view.js';
 import { mermaidPlan } from './mermaid-plan.js';
 import { routedPlan } from './routed-plan.js';
@@ -31,7 +32,7 @@ function runPlanCommand(command: () => void) {
     command();
     return null;
   } catch (reason) {
-    return reason instanceof Error ? reason.message : String(reason);
+    return errorMessage(reason);
   }
 }
 
@@ -450,7 +451,7 @@ export function openSession(
         const message =
           reason instanceof SyntaxError
             ? reason.message
-            : 'Could not build the diagram. ' + String(reason);
+            : 'Could not build the diagram. ' + errorMessage(reason);
         publish({ ...current, editError: 'Edit rejected. ' + message });
         return;
       }
