@@ -125,9 +125,16 @@ const placeSilhouette: LayoutStrategy<Algorithm & { containerId: string }> = (
   { containerId, title, branches, marked, targets, questions },
   { measure },
 ) => {
+  // Every address repeats a branch name, sometimes across many columns.
+  const sizes = new Map<string, Footprint>();
   function padded(text: string): Footprint {
-    const [w, h] = measure(text);
-    return [up(w + 12 / diagramReadingZoom), up(h + 12 / diagramReadingZoom)];
+    let size = sizes.get(text);
+    if (!size) {
+      const [w, h] = measure(text);
+      size = [up(w + 12 / diagramReadingZoom), up(h + 12 / diagramReadingZoom)];
+      sizes.set(text, size);
+    }
+    return size;
   }
   function size({ id, text }: { id: string; text: string }, shape: DiagramStep['shape']): Figure {
     const [a, b] = padded(text);

@@ -174,6 +174,35 @@ it('includes exact fractional ports without extending the hit beyond the step', 
   }
 });
 
+it.each(shapes)(
+  'reserves the full %s outline and a glyph per label before measurement',
+  (shape, cost) => {
+    const diagram = draw(shape);
+    const count = Math.floor((32_000 - 5) / (cost + 1));
+    // An unsupported first character distinguishes a measurement from
+    // a structural refusal, without relying on timings or a large string.
+    const steps = Array.from({ length: count + 1 }, (_, i) => ({
+      ...diagram.steps[0]!,
+      id: 's' + i,
+      v: 3 * i,
+      text: i ? 'I' : '🙂',
+    }));
+    const data = { ...diagram, steps };
+    expect(() => layoutDiagram(data, (d) => d)).toThrow(/row budget/);
+    expect(() => checkDiagram(data)).toThrow(/row budget/);
+    expect(() => checkDiagram({ ...data, steps: steps.slice(0, 10) })).toThrow(
+      /unsupported diagram text/,
+    );
+  },
+);
+
+it('counts every occurrence of repeated text toward the limit', () => {
+  const diagram = draw('capsule');
+  const first = { ...diagram.steps[0]!, footprint: [6000, 2] as const, text: 'I'.repeat(16_000) };
+  const steps = [first, { ...first, id: 'second', v: 4 }];
+  expect(() => checkDiagram({ ...diagram, steps })).toThrow(/glyph budget/);
+});
+
 it('stops measuring after the last affordable glyph, including across labels', () => {
   // The unsupported character after the excess glyph must never be reached.
   const text = 'I'.repeat(16_001);

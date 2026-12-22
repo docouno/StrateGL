@@ -84,7 +84,7 @@ function step(row: DiagramStep, where: string): DiagramStep {
   check(hasPlainObject(row), `Invalid step at ${where}`);
   const id = readId(field(row, 'id', where), where);
   const shape = field(row, 'shape', id);
-  check(diagramShapes.includes(shape), `Invalid shape of ${id}`);
+  check(typeof shape === 'string' && Object.hasOwn(diagramShapes, shape), `Invalid shape of ${id}`);
   const size = field(row, 'footprint', id);
   check(isArrayObject(size) && size.length === 2, `Invalid footprint of ${id}`);
   const footprint: Footprint = [field(size, 0, id), field(size, 1, id)];
@@ -185,12 +185,30 @@ export interface CheckedDiagram extends DiagramGeometry {
 function validate(layout: DiagramLayout, geometryRevision: number): CheckedDiagram {
   const diagram = capture(layout, geometryRevision);
   const topology = connectDiagram(diagram);
-  // Stop scanning text as soon as the glyphs alone exceed the row limit.
-  // Spaces contribute width but require no glyph rows.
-  let remaining = diagramRowLimit;
+  // Reserve one cell and its rim, unsplit lines with highlights, shared
+  // arrowheads, all outlines and one required glyph per label. Geometry
+  // checks the actual cell grid and the cost of splitting the lines.
+  let extra = diagramRowLimit - 5 - 2 * diagram.segments.length - 4 * topology.arrows.size;
+  for (const { shape } of diagram.steps) {
+    extra -= diagramShapes[shape] + 1;
+  }
+  for (const { exit } of diagram.connections) {
+    if (exit) {
+      extra--;
+    }
+  }
+  check(extra >= 0, 'Diagram exceeds row budget before text measurement');
+  // Repeated labels can contain long runs of spaces. Measure each string
+  // once per validation, but charge its glyphs at every occurrence.
+  const measured = new Map<string, BaseMetrics>();
   function takeLabel(text: string, where: string) {
-    const metrics = label(text, where, remaining);
-    remaining -= metrics.count;
+    let metrics = measured.get(text);
+    if (!metrics) {
+      metrics = label(text, where, extra + 1);
+      measured.set(text, metrics);
+    }
+    extra -= metrics.count - 1;
+    check(extra >= 0, 'Label exceeds glyph budget');
     return metrics;
   }
   const labels = diagram.steps.map((s) => takeLabel(s.text, s.id));
