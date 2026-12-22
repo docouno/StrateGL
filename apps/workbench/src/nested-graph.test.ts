@@ -184,6 +184,36 @@ it('rejects a graph whose token changed before setGraph returned', () => {
   session.dispose();
 });
 
+it.each(['source', 'view', 'data', 'access', 'layout'])(
+  'checks the graph %s key when a notification interrupts setGraph',
+  (key) => {
+    const host = document.createElement('div');
+    host.append(document.createElement('canvas'));
+    const settings = parseSettings('?scene=nested-graph');
+    const onSource = vi.fn<(state: SourceState) => void>();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    const installation = {} as runtime.GraphInstallation;
+    engine.setGraph.mockImplementationOnce(() => {
+      present(null);
+      engine.interaction.installation = installation;
+      throw new Error('test observer');
+    });
+    session.apply({ ...settings, scene: 'progressive-mixed' });
+    const requested = engine.setGraph.mock.lastCall![0] as runtime.GraphSource;
+    const { onGraphState } = vi.mocked(runtime.mount).mock.calls[0]![1];
+    onGraphState!({
+      stage: 'loading',
+      execution: 'main',
+      installation,
+      version: { ...requested.version, [key]: 'other' },
+    });
+    expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+    expect(session.specimenSource).toBeNull();
+    expect(engine.setScene).toHaveBeenLastCalledWith(null);
+    session.dispose();
+  },
+);
+
 it.each(['progressive-mixed', 'progressive-100k'])(
   'hands %s to the engine as a fresh graph and keeps revoked data out of later UI changes',
   (preset) => {

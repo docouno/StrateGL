@@ -2,6 +2,7 @@ import {
   mount,
   type GraphInstallation,
   type GraphState,
+  type GraphVersion,
   type PyramidState,
   type RenderBackendState,
   type SceneSnapshot,
@@ -40,6 +41,16 @@ export function errorMessage(reason: unknown) {
   } catch {
     return 'Unknown error.';
   }
+}
+
+function sameGraphVersion(a: GraphVersion, b: GraphVersion) {
+  return (
+    a.source === b.source &&
+    a.view === b.view &&
+    a.data === b.data &&
+    a.access === b.access &&
+    a.layout === b.layout
+  );
 }
 
 function reducedMotion({ motion }: Settings) {
@@ -187,6 +198,18 @@ export function openSession(
     },
     onGraphState(state) {
       if (!active) {
+        return;
+      }
+      // A notification can interrupt setGraph after commit, before it
+      // returns a token. The first progress event also identifies the input.
+      if (
+        state.stage !== 'revoked' &&
+        live() &&
+        (prepared?.kind !== 'graph' ||
+          state.installation !== engine.interaction.installation ||
+          !sameGraphVersion(state.version, prepared.graph.version))
+      ) {
+        unavailable('The graph changed during installation.');
         return;
       }
       if (state.stage === 'loading' || state.stage === 'revoked') {
