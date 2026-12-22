@@ -49,7 +49,19 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       portId === undefined
         ? { side: 'vMin' as const, u: box.spanU / 2, v: 0 }
         : box.ports!.find((p) => p.id === portId)!;
-    return { box, port, side: port.side, point: { u: box.u + port.u, v: box.v + port.v } };
+    const point = { u: box.u + port.u, v: box.v + port.v };
+    // Test the tangential coordinate independently of the opposite port.
+    // A fractional offset must survive both translation and chunk packing.
+    const key = port.side.startsWith('u') ? 'v' : 'u';
+    const world = point[key];
+    const origin = scene.origin[key];
+    const base = origin + 16 * Math.floor((world - origin) / 16);
+    const lost =
+      !Number.isInteger(port[key]) &&
+      (Number.isInteger(world) ||
+        Math.abs(world - box[key] - port[key]) > 2 ** -24 ||
+        Number.isInteger(packed(world - base)));
+    return { box, port, side: port.side, point, lost };
   }
   const source = endpoint(edge.source);
   const target = endpoint(edge.target);
@@ -78,7 +90,15 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       });
     }
   }
-  const walls: { axis: 'u' | 'v'; at: number; start: number; end: number; closed: boolean }[] = [];
+  const walls: {
+    axis: 'u' | 'v';
+    at: number;
+    start: number;
+    end: number;
+    alignedStart: boolean;
+    alignedEnd: boolean;
+    closed: boolean;
+  }[] = [];
   const ancestors: Box[] = [];
   for (const branch of branches) {
     const owner = scene.fragments.find((f) => f.fragmentId === branch.parentId)!;
@@ -110,6 +130,8 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
             at: b.u,
             start: Math.max(a.v, b.v),
             end: Math.min(bottom(a), bottom(b)),
+            alignedStart: a.v === b.v,
+            alignedEnd: bottom(a) === bottom(b),
             closed,
           });
         }
@@ -119,6 +141,8 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
             at: b.v,
             start: Math.max(a.u, b.u),
             end: Math.min(right(a), right(b)),
+            alignedStart: a.u === b.u,
+            alignedEnd: right(a) === right(b),
             closed,
           });
         }
@@ -136,6 +160,9 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
   function legal(a: Point, b: Point) {
     if (collapsed) {
       return 'collapsed chunk endpoints';
+    }
+    if (source.lost || target.lost) {
+      return 'lost port offset';
     }
     if (
       Math.min(a.u, b.u) < lca.u ||
@@ -165,7 +192,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         return 'crosses obstacle';
       }
     }
-    for (const { axis, at, start, end, closed } of walls) {
+    for (const { axis, at, start, end, alignedStart, alignedEnd, closed } of walls) {
       const other = axis === 'u' ? 'v' : 'u';
       if (
         Math.min(a[axis], b[axis]) > at ||
@@ -175,12 +202,13 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       ) {
         continue;
       }
-      // An exposed corner may point out of the row along the extension
-      // of the shared interval. No positive part of the wall is used.
+      // The normal can extend the seam only where both rooms end.
+      // Otherwise it would graze the longer room.
       if (
         a[axis] === b[axis] &&
         (equal(a, source.point) || equal(b, target.point)) &&
-        (Math.min(a[other], b[other]) === end || Math.max(a[other], b[other]) === start)
+        ((alignedEnd && Math.min(a[other], b[other]) === end) ||
+          (alignedStart && Math.max(a[other], b[other]) === start))
       ) {
         continue;
       }

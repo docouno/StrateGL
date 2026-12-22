@@ -1,0 +1,98 @@
+import { expect, it } from 'vitest';
+import { layoutGraph, type Edge, type GraphLayout, type Point } from '../src/layout.js';
+import { checkGeometry, reference } from './route-oracle.js';
+
+const root = { id: 'r', parentId: null };
+const tight = { reserveRatio: 0, minFreeSlots: 0 };
+
+function pair(from: string, to: string): Edge[] {
+  const source = { entityId: from, portId: 'p' };
+  const target = { entityId: to };
+  return [
+    { id: 'forward', source, target, directed: true, weight: 0 },
+    { id: 'back', source: target, target: source, directed: true, weight: 0 },
+  ];
+}
+
+function verify(layout: GraphLayout, path: Point[], failure?: string) {
+  for (const [i, edge] of layout.scene.edges.entries()) {
+    const check = () => checkGeometry(layout, edge, i ? path.toReversed() : path);
+    if (failure) {
+      expect(check).toThrow(failure);
+      expect(reference(layout, edge)).toBe(Infinity);
+    } else {
+      check();
+      expect(Number.isFinite(reference(layout, edge))).toBe(true);
+    }
+  }
+}
+
+it.each(['continuous', 'docked'] as const)(
+  'allows an outward corner normal only past both neighbors in %s',
+  (mode) => {
+    for (const height of [2, 3]) {
+      const v = height + 2;
+      const layout = layoutGraph(
+        {
+          containers: [
+            root,
+            { id: 'a', parentId: 'r' },
+            { id: 'b', parentId: 'r', ports: [{ id: 'p', side: 'vMax', u: 0, v, z: 0 }] },
+          ],
+          nodes: [
+            { id: 'x', containerId: 'a', footprint: [1, 3] },
+            { id: 'y', containerId: 'b', footprint: [1, height] },
+          ],
+          landmarks: [],
+          edges: pair('b', 'x'),
+        },
+        { ...tight, placementMode: () => mode },
+      );
+      verify(
+        layout,
+        [
+          { u: 5, v: v + 2 },
+          { u: 5, v: 7.5 },
+          { u: 1.5, v: 7.5 },
+          { u: 1.5, v: 2.5 },
+          { u: 3.5, v: 2.5 },
+          { u: 3.5, v: 3 },
+        ],
+        height === 2 ? 'boundary crossing' : undefined,
+      );
+    }
+  },
+);
+
+it.each([
+  [1e-17, 0, false],
+  [1e-17, -1, false],
+  [0.7, 2 ** 51, false],
+  [0.7, 0, true],
+  [0.5, 2 ** 51, true],
+] as const)('checks the individual port offset %s at origin %s', (offset, origin, valid) => {
+  const layout = layoutGraph(
+    {
+      containers: [root],
+      nodes: [
+        { id: 'x', containerId: 'r', ports: [{ id: 'p', side: 'vMin', u: offset, v: 0, z: 0 }] },
+        { id: 'y', containerId: 'r' },
+      ],
+      landmarks: [],
+      edges: pair('x', 'y'),
+    },
+    { ...tight, origin: { u: origin, v: 0 } },
+  );
+  const a = origin + 1 + offset,
+    b = origin + 3.5;
+  verify(
+    layout,
+    [
+      { u: a, v: 1 },
+      { u: a, v: 0.5 },
+      { u: b, v: 0.5 },
+      { u: b, v: 1 },
+    ],
+    valid ? undefined : 'lost port offset',
+  );
+});
