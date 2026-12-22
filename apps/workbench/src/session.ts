@@ -67,6 +67,7 @@ export function openSession(
   );
   let source: SourceState = null;
   let syncQueued = false;
+  let cancellingSource = false;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   let diagramPreviewOwner: EngineInteraction | undefined;
   function publish(next: SourceState) {
@@ -273,6 +274,12 @@ export function openSession(
       });
     },
     onPyramidStateChange(map) {
+      // A cancellation can reopen the map. Stop it before its first read
+      // can register yet another retry on abort.
+      if (cancellingSource && map.state === 'loading') {
+        engine.setScene(null);
+        return;
+      }
       if (handleSourceUpdate(map)) {
         publish({ kind: 'precomputed', state: map.state });
         if (map.state === 'ready') {
@@ -371,9 +378,21 @@ export function openSession(
     }
     if (replace) {
       const next = prepareSource(settings.scene, ++grant, onMapAbort);
-      // Unrelated presets may reuse IDs. Revoke the entire controller so
-      // outgoing listeners cannot interrupt the switch between documents.
       if (isPlan(applied.scene) || next.kind === 'diagram') {
+        if (engine.interaction.installation || engine.getStats().pyramid) {
+          cancellingSource = true;
+          try {
+            engine.setScene(null);
+          } finally {
+            cancellingSource = false;
+          }
+          if (!active || backend === 'failed') {
+            return;
+          }
+        }
+        // Stop forwarding events for the old preset. Its abort handler may
+        // have installed another controller with IDs used by the next one.
+        prepared = null;
         engine.setScene(null);
       } else if (prepared?.kind === 'placed' && next.kind === 'placed') {
         engine.interaction.clearSelection();
@@ -443,7 +462,6 @@ export function openSession(
   function installPlan(next: Plan, previous: PlanState | null) {
     const expected = prepared;
     const edit = previous !== null && previous.plan !== next;
-    const before = engine.interaction;
     const error = runPlanCommand(() => engine.setScene(next.diagram));
     if (!active || prepared !== expected) {
       return;
@@ -461,12 +479,9 @@ export function openSession(
       return;
     }
 
-    // Edits and restores keep our subscription. A new visit must instead get
-    // a fresh controller. An outgoing source can install its own during abort.
-    const needsController = planWatch
-      ? planWatch.owner !== engine.interaction
-      : before === engine.interaction;
-    if (needsController) {
+    // A listener can replace our controller during an edit or restore.
+    const replaced = planWatch !== undefined && planWatch.owner !== engine.interaction;
+    if (replaced) {
       const confirmed = retained?.plan ?? next;
       const failure = runPlanCommand(() => {
         engine.setScene(null);
@@ -493,7 +508,7 @@ export function openSession(
       };
       // A subscriber may have installed the old sheet again. Its path and
       // frame are then gone, unlike a rejection before publication.
-      if (editPhase === 'published' || needsController) {
+      if (editPhase === 'published' || replaced) {
         publishInstalled(rejected);
       } else {
         publish(rejected);

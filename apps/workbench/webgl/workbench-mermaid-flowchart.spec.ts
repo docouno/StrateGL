@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import type { PyramidScene } from 'strategl';
 import {
   applyMermaid,
   expect,
@@ -11,6 +12,7 @@ import {
   zoomTo,
 } from './app-fixture.js';
 import { down, expectTraces, type Segment } from './plan-traces.js';
+import { delivery, limits } from './pyramid-fixture.js';
 
 const query = 'scene=mermaid-flowchart&drawer=controls';
 const a = `flowchart TD
@@ -485,35 +487,37 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
   expect(await page.evaluate(() => !!window.appTrace.readTarget!('A'))).toBe(true);
 });
 
+const otherGraph = {
+  input: {
+    containers: [{ id: 'foreign', parentId: null }],
+    nodes: [{ id: 'Z', containerId: 'foreign' }],
+    landmarks: [],
+    edges: [],
+  },
+  version: { source: 'foreign', view: 'flat', data: '1', access: '1', layout: 'test' },
+};
+
 for (const action of ['Apply', 'click with Assets open']) {
   test(`keeps the draft if a graph replaces the diagram during ${action}`, async ({ page }) => {
     await openApp(page, query);
     await press(page, 'Issue refund · C');
     await input(page).fill(b);
-    await page.evaluate((apply) => {
-      const engine = window.appTrace.engine!;
-      const { interaction } = engine;
-      const stop = interaction.subscribe(() => {
-        if (apply ? interaction.getTarget('mermaid:2') : interaction.selection.includes('D')) {
-          stop();
-          engine.setGraph(
-            {
-              input: {
-                containers: [{ id: 'foreign', parentId: null }],
-                nodes: [{ id: 'Z', containerId: 'foreign' }],
-                landmarks: [],
-                edges: [],
-              },
-              version: { source: 'foreign', view: 'flat', data: '1', access: '1', layout: 'test' },
-            },
-            { lod: { maxInstances: 48000 } },
-          );
-          if (!apply) {
-            engine.revokeGraph();
+    await page.evaluate(
+      ({ apply, graph }) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const stop = interaction.subscribe(() => {
+          if (apply ? interaction.getTarget('mermaid:2') : interaction.selection.includes('D')) {
+            stop();
+            engine.setGraph(graph, { lod: { maxInstances: 48000 } });
+            if (!apply) {
+              engine.revokeGraph();
+            }
           }
-        }
-      });
-    }, action === 'Apply');
+        });
+      },
+      { apply: action === 'Apply', graph: otherGraph },
+    );
     if (action === 'Apply') {
       await press(page, 'Apply');
       await page.waitForFunction(() => !!window.appTrace.readTarget?.('Z'));
@@ -572,7 +576,7 @@ test('starts a new visit even if the outgoing map installs another sheet on abor
   const cancelled = await page.evaluateHandle((sheet) => {
     const engine = window.appTrace.engine!;
     const observe = window.__observeWorkbench!;
-    const state = { aborted: false };
+    const state = { aborted: false, notifications: 0 };
     window.__observeWorkbench = (event) => {
       observe(event);
       if (event.type === 'part') {
@@ -585,6 +589,7 @@ test('starts a new visit even if the outgoing map installs another sheet on abor
           early.setFocus('A');
           early.setHover('A');
           early.subscribe(() => {
+            state.notifications++;
             if (early.selection.includes('D')) {
               engine.setScene(null);
             }
@@ -600,7 +605,7 @@ test('starts a new visit even if the outgoing map installs another sheet on abor
   await waitIdle(page);
   await preset.selectOption('mermaid-flowchart');
   await waitIdle(page);
-  expect(await cancelled.evaluate((state) => state.aborted)).toBe(true);
+  expect(await cancelled.jsonValue()).toEqual({ aborted: true, notifications: 0 });
   const current = await frame(page);
   expect.soft(current).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
   const point = projection(current).project(3, 5);
@@ -610,21 +615,111 @@ test('starts a new visit even if the outgoing map installs another sheet on abor
   await expect(input(page)).toHaveValue(a);
 });
 
+for (const [preset, target, phase] of [
+  ['spatial-summaries', 'n2', 'loading'],
+  ['progressive-mixed', 'tower', 'ready'],
+] as const) {
+  test(`can leave a cancelled map for ${preset} without inheriting its listeners`, async ({
+    page,
+  }) => {
+    await openApp(page, query);
+    const sheet = await installB(page);
+    const { root, bytes, cache } = delivery();
+    const result = await page.evaluateHandle(
+      ({ sheet, root, bytes, cache, limits, phase }) => {
+        const engine = window.appTrace.engine!;
+        const state = { reads: 0, cancellations: 0, notifications: 0 };
+        const options = { lod: { maxInstances: 48000 } };
+        function cancel() {
+          state.cancellations++;
+          if (state.cancellations > 1) {
+            return;
+          }
+          // Try to reopen the map, then publish a sheet with shared IDs.
+          engine.setScene(scene, options);
+          engine.setScene({ ...sheet, containerId: 'other' });
+          const early = engine.interaction;
+          early.select('A');
+          early.setFocus('A');
+          early.setHover('A');
+          early.subscribe(() => {
+            state.notifications++;
+          });
+        }
+        const scene: PyramidScene = {
+          limits,
+          cache,
+          source: {
+            root,
+            locate: () => Promise.resolve(null),
+            loadEntityEdges: () => Promise.reject(new Error('Unexpected edge request')),
+            loadPart(_, signal) {
+              state.reads++;
+              signal.addEventListener('abort', cancel, { once: true });
+              if (phase === 'ready') {
+                return Promise.resolve(Uint8Array.from(bytes).buffer);
+              }
+              return new Promise<ArrayBuffer>((_, reject) => {
+                signal.addEventListener('abort', () => reject(new Error('Cancelled')), {
+                  once: true,
+                });
+              });
+            },
+          },
+        };
+        engine.setScene(scene, options);
+        return state;
+      },
+      { sheet, root, bytes, cache, limits, phase },
+    );
+    await expect(input(page)).toHaveJSProperty('readOnly', true);
+    await page.waitForFunction(
+      (phase) => window.appTrace.engine!.getStats().pyramid?.state === phase,
+      phase,
+    );
+    await page.getByLabel('Scene preset').selectOption(preset);
+    await page.waitForFunction((id) => !!window.appTrace.readTarget?.(id), target);
+    await waitIdle(page);
+    expect
+      .soft(await frame(page))
+      .toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+    await page.evaluate((id) => window.appTrace.engine!.interaction.select(id), target);
+    await waitIdle(page);
+    expect(await frame(page)).toMatchObject({ selection: [target] });
+    expect(await result.jsonValue()).toEqual({ reads: 1, cancellations: 1, notifications: 0 });
+  });
+}
+
 test('retires graph listeners before opening a diagram', async ({ page }) => {
   await openApp(page, 'scene=progressive-mixed&drawer=controls');
   await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));
-  const graph = await page.evaluateHandle(() => {
-    const { interaction } = window.appTrace.engine!;
-    interaction.select('tower');
-    interaction.subscribe(() => {
+  const graph = await page.evaluateHandle((other) => {
+    const engine = window.appTrace.engine!;
+    const { interaction } = engine;
+    function oldListener() {
       throw new Error('Old graph listener');
-    });
+    }
+    interaction.select('tower');
+    interaction.subscribe(oldListener);
+    const observe = window.__observeWorkbench!;
+    window.__observeWorkbench = (event) => {
+      observe(event);
+      if (event.type === 'graph' && event.stage === 'revoked') {
+        window.__observeWorkbench = observe;
+        engine.setGraph(other, { lod: { maxInstances: 48000 } });
+        engine.interaction.subscribe(oldListener);
+      }
+    };
     return interaction;
-  });
+  }, otherGraph);
   await page.getByLabel('Scene preset').selectOption('mermaid-flowchart');
   await press(page, 'Issue refund · C');
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(await graph.evaluate((old) => old.getTarget('C'))).toBeNull();
+  // Only the original graph belonged to the Workbench preset.
+  expect(
+    await page.evaluate(() => window.appTrace.graph.filter((e) => e.stage === 'revoked')),
+  ).toHaveLength(1);
   expect(await frame(page)).toMatchObject({ selection: ['C'], focusedId: 'C' });
 });
 
