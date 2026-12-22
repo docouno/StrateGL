@@ -1,3 +1,4 @@
+import { first, advance, reach } from './route-clearance.js';
 import type { Box } from './graph.js';
 import type { LayoutContact, LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
@@ -27,20 +28,6 @@ export function rows(items: Item[]): Row[] {
     row.items.push(item);
   }
   return out;
-}
-
-function first<T>(list: T[], before: (item: T) => boolean) {
-  let lo = 0,
-    hi = list.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (before(list[mid]!)) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
 }
 
 // The entire rectangular grid is occupied for routing purposes, including
@@ -301,10 +288,17 @@ function checkLegs(
       to = i === points.length - 1 ? b : undefined;
     // The first half-unit outside a site is clear by construction.
     const endpoint = from ?? to;
-    if (points.length === 4 && endpoint && !endpoint.container) {
+    const start = points[i - 1]!,
+      end = points[i]!;
+    if (
+      points.length === 4 &&
+      endpoint &&
+      !endpoint.container &&
+      Math.abs(start.u - end.u) + Math.abs(start.v - end.v) <= 0.5
+    ) {
       continue;
     }
-    if (!visible(points[i - 1]!, points[i]!, from, to, lca, visited, doors)) {
+    if (!visible(start, end, from, to, lca, visited, doors)) {
       if (doors) {
         doors.length = 0;
       }
@@ -742,13 +736,6 @@ function directLane(
   }
 }
 
-// Find the next representable grid line even when a half-step
-// would round back onto the point or the port uses a decimal offset.
-function advance(value: number, dir: number) {
-  const base = Math.floor(2 * dir * value) / 2;
-  return dir * (base + 0.5 > base ? base + 0.5 : base + 1);
-}
-
 // A normal may need to turn before reaching a common lane. The first
 // and last landings inside the room see different sides of its shelves.
 // Clip the latter at the first obstruction, including reserved cells.
@@ -952,7 +939,7 @@ export function parallelPath(
   shift: Point | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  if (!lca.rows?.length) {
+  if (!lca.rows || (!lca.rows.length && !shift)) {
     return;
   }
   for (const end of [a, b]) {
@@ -965,5 +952,15 @@ export function parallelPath(
   if (direct || budget.exhausted) {
     return direct;
   }
-  return joinTurns(a, b, paths, lca, path, budget, shift, doors);
+  const short = joinTurns(a, b, paths, lca, path, budget, shift, doors);
+  if (short || path || !shift) {
+    return short;
+  }
+  // A collapsed lane can disconnect the sparse graph even when nearby
+  // free intervals still connect. Only the indexed map can prove them.
+  const allowed = new Set(paths.flat());
+  const points = reach(a, b, lca, allowed, shift);
+  if (points) {
+    return checkLegs(points, a, b, lca, allowed, doors);
+  }
 }

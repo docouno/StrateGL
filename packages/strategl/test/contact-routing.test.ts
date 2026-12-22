@@ -1294,17 +1294,23 @@ it.each(['continuous', 'docked'] as const)(
   (mode) => {
     // All rows have the same width. Only the subdivision of the left
     // 96 units varies. Neither entrance nor its neighbors move.
-    function run(count: number, reverse: boolean, shape: 'inside' | 'corner' | 'outside') {
+    function run(
+      count: number,
+      reverse: boolean,
+      shape: 'inside' | 'corner' | 'outside' | 'rim',
+      offset = 0,
+    ) {
       const source = reverse ? 'z' : 'a';
       const target = 'm';
       const widths = [96, 3, 3, 3, 3];
       const divided = [...new Array<number>(count - 2).fill(90 / (count - 2)), 3, 3, 3, 3, 3, 3];
-      const rows =
-        shape === 'outside'
-          ? [widths, divided, widths]
-          : shape === 'inside'
-            ? [[102, 3, 3], divided, [108]]
-            : [divided, [105, 3], [108]];
+      const rim = shape === 'rim';
+      const rows = {
+        inside: [[102, 3, 3], divided, [108]],
+        rim: [[105, 3], divided, [108]],
+        outside: [widths, divided, widths],
+        corner: [divided, [105, 3], [108]],
+      }[shape];
       const rooms = rows.flatMap((row, i) =>
         row.map((width, j) => {
           const height = 65 - i;
@@ -1314,11 +1320,11 @@ it.each(['continuous', 'docked'] as const)(
             return { ...box, id, ports: [{ id: 'p', side, u, v, z: 0 }] };
           }
           let container: LayoutGraph['containers'][number] = box;
-          if (shape === 'inside') {
+          if (rim || shape === 'inside') {
             if (i === 0 && !j) {
-              container = end(source, 'vMax', width - 1.5, height);
+              container = end(source, 'vMax', width - (rim ? 1 : 1.5), height);
             }
-            if (i === 1 && j === count + 2) {
+            if (i === 1 && j === count + (rim ? 3 : 2)) {
               container = end(target, 'uMax', width, height / 2);
             }
           } else if (shape === 'corner') {
@@ -1350,7 +1356,8 @@ it.each(['continuous', 'docked'] as const)(
         edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
         landmarks: [],
       };
-      const layout = layoutGraph(graph, { ...tight, placementMode: () => mode });
+      const origin = { u: offset ? 2 ** 52 - 108 + offset : 0, v: 0 };
+      const layout = layoutGraph(graph, { ...tight, origin, placementMode: () => mode });
       const index = prepareRouteIndex(layout);
       const visits = trackVisits(
         Array.from({ length: count }, (_, i) => ({ to: index.ends.get('s' + i)!.region.tile! })),
@@ -1365,7 +1372,23 @@ it.each(['continuous', 'docked'] as const)(
       if (shape === 'inside') {
         expect(metrics(points)).toEqual(mode === 'continuous' ? [102.5, 5] : [106.5, 9]);
       }
+      if (rim) {
+        // The last room opens on three sides. A turn at its right
+        // edge avoids a detour around the entire shelf (102 + 5).
+        // Moving the usable turn left adds at most two units per step.
+        const [length, turns] = metrics(points);
+        expect(length + turns).toBeLessThanOrEqual(107 + 2 * offset);
+      }
       return points;
+    }
+    if (mode === 'continuous') {
+      // The port projects off the center of the common side. Move the
+      // last representable half step across the neighboring rooms.
+      for (const offset of [0, 4, 6, 9]) {
+        for (const reverse of [false, true]) {
+          expect(run(32, reverse, 'rim', offset)).toEqual(run(17, reverse, 'rim', offset));
+        }
+      }
     }
     for (const shape of ['inside', 'corner', 'outside'] as const) {
       for (const reverse of [false, true]) {

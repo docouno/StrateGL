@@ -156,7 +156,6 @@ export class Lanes {
   constructor(
     ends: readonly End[],
     private readonly shift: Point | undefined,
-    private readonly expanded: boolean = false,
   ) {
     this.goals = ends.map((end) => end.vertex.point);
     this.ends = shift
@@ -532,9 +531,8 @@ export class Lanes {
       this.tile(b, parent);
     }
     const right = b ? this.rim(parent, b) : 0;
-    // All exposed tiles share the parent inset. If a shifted turn
-    // failed the precision check, also try a specific internal strip.
-    if (!this.expanded && (!b || a.outer || b.outer)) {
+    // All exposed tiles share the parent inset.
+    if (!b || a.outer || b.outer) {
       if (left && (!b || right)) {
         return true;
       }
@@ -542,6 +540,12 @@ export class Lanes {
       const paths = strips(a.outer && b ? b : a, undefined, toward, this.blocked);
       for (const path of paths) {
         this.include(parent, path);
+        // The last room may open onto more than one side of the
+        // parent. Compare those exits before following its full rim.
+        const last = path.at(-1);
+        if (last) {
+          this.rim(parent, last.tile, true);
+        }
       }
       return paths.length > 0;
     }
@@ -550,32 +554,19 @@ export class Lanes {
     // addressed room blocks progress, different exposed sides also
     // give a way around it without walking an unrelated row.
     // Charge each axis order to the two extreme probes per side per end.
-    const connected =
-      !this.expanded && (this.blocked.size ? left !== 0 && right !== 0 : (left & right) !== 0);
+    const connected = this.blocked.size ? left !== 0 && right !== 0 : (left & right) !== 0;
     const budget = connected ? 2 * sides.length * 2 : Infinity;
-    const paths = strips(
-      a,
-      b,
-      goal,
-      this.blocked,
-      budget,
-      this.expanded ? undefined : this.goals[0],
-    );
+    const paths = strips(a, b, goal, this.blocked, budget, this.goals[0]);
     const first = paths[0];
     if (!first) {
       return connected;
-    }
-    if (this.expanded && b && first.length) {
-      // The first strip may require an unrepresentable turn. Approach
-      // from the opposite end with one attempt per side of each step.
-      paths.push(...strips(b, a, this.goals[0]!, this.blocked, sides.length * first.length));
     }
     let limit = 0;
     for (const path of paths) {
       this.include(parent, path);
       limit = Math.max(limit, path.length);
     }
-    if (b && limit > 1 && (this.shift || first.some((step) => step.face.contact?.portal))) {
+    if (limit > 1 && (this.shift || first.some((step) => step.face.contact?.portal))) {
       // A straight run along the rim can avoid two bends per door.
       // Bound both approaches by the length of an actual connection.
       const forward = diagonal(a, b, goal, this.blocked, limit);

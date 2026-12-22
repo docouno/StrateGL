@@ -1,0 +1,469 @@
+import type { LayoutLeaf, Point } from './model.js';
+import type { Region } from './route-index.js';
+import type { End } from './route-lanes.js';
+import {
+  across,
+  axisOf,
+  sign,
+  far,
+  sides,
+  locate,
+  through,
+  type Axis,
+  type Side,
+} from './route-contacts.js';
+import { link, solve, unfold, Vertex } from './route-network.js';
+
+type Grid = NonNullable<LayoutLeaf['grid']>;
+
+// A cell is a connected set of turn positions. Shelves split the free
+// space into rectangles. Intersecting slot lanes form a single cell too.
+// A side cut is valid through stop (inclusive) and either blocks, leads to
+// a cell or permits a straight crossing only. A pitch restricts the crossing
+// to the gaps between consecutive slots without visiting each slot.
+type Cell = { low: Point; high: Point; grid?: Grid };
+type Cut = { stop: number; pass?: boolean; skip?: number; pitch?: number; cell?: Cell };
+const at = (p: Point, key: Axis, v: number) => ({ ...p, [key]: v });
+const sideOf = (axis: Axis, d: number): Side =>
+  axis === 'u' ? (d < 0 ? 'uMin' : 'uMax') : d < 0 ? 'vMin' : 'vMax';
+const extent = (cell: Cell, key: Axis, d: number) => (d > 0 ? cell.high : cell.low)[key];
+
+// Find the next representable grid line even when a half-step
+// would round back onto the point or the port uses a decimal offset.
+export function advance(value: number, dir: number): number {
+  const base = Math.floor(2 * dir * value) / 2;
+  return dir * (base + 0.5 > base ? base + 0.5 : base + 1);
+}
+
+// Restrict the arithmetic progression to the open half-step range.
+function pitch(low: number, base: number) {
+  const floor = Math.max(low, -(2 ** 52) + 0.5);
+  const next = base + Math.max(0, 2 * Math.ceil((floor - base - 1.5) / 2)) + 1.5;
+  return Number.isInteger(next) ? Infinity : next;
+}
+
+function gap(pos: number, start: number) {
+  return (pos - start) % 2 === 1.5;
+}
+
+export function first<T>(list: T[], before: (item: T) => boolean): number {
+  let lo = 0,
+    hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (before(list[mid]!)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// Locate a single crossed interval by descending the shelf index.
+// The two rows or boxes sharing a coordinate may both constrain a cut.
+function partition(
+  root: Region,
+  allowed: ReadonlySet<Region>,
+  ends: End[],
+  p: Point,
+  axis: Axis,
+  d: number,
+  entry: boolean,
+): Cut {
+  const other = across(axis);
+  let r = root;
+  for (;;) {
+    const box = r.box;
+    let left = advance(box.u, 1),
+      right = advance(far(box, 'u'), -1),
+      top = advance(box.v, 1),
+      bottom = advance(far(box, 'v'), -1);
+    if (p.u <= box.u || p.u >= far(box, 'u') || p.v <= box.v || p.v >= far(box, 'v')) {
+      return { stop: Infinity };
+    }
+    const grid = r.grid;
+    if (grid) {
+      const u = grid.u + grid.columns * 2 - 1,
+        v = grid.v + grid.rows * 2 - 1;
+      if (p.v < grid.v) {
+        bottom = advance(grid.v, -1);
+      } else if (p.v > v) {
+        top = advance(v, 1);
+      } else {
+        top = grid.v;
+        bottom = v;
+        if (p.u < grid.u) {
+          right = advance(grid.u, -1);
+        } else if (p.u > u) {
+          left = advance(u, 1);
+        } else {
+          const high = { u, v },
+            low = { u: grid.u, v: grid.v };
+          const stop = high[other];
+          const along = pitch(grid[other], grid[other]) <= high[other],
+            cross = pitch(grid[axis], grid[axis]) <= high[axis];
+          // A port between slots may already lie in a transverse gap.
+          if (entry && gap(p[axis], grid[axis])) {
+            if (!along) {
+              return { stop, cell: { low: at(low, axis, p[axis]), high: at(high, axis, p[axis]) } };
+            }
+            return { stop, cell: { low, high, grid } };
+          }
+          if (!along) {
+            return { stop };
+          }
+          if (!cross) {
+            return { stop, pass: true, skip: d > 0 ? high[axis] : low[axis], pitch: grid[other] };
+          }
+          return { stop, cell: { low, high, grid }, pitch: grid[other] };
+        }
+      }
+    }
+    let child: Region | undefined;
+    const rows = r.rows ?? [];
+    let i = first(rows, (row) => row.bottom < p.v);
+    if (i) {
+      top = Math.max(top, advance(rows[i - 1]!.bottom, 1));
+    }
+    if (i < rows.length && rows[i]!.top > p.v) {
+      bottom = Math.min(bottom, advance(rows[i]!.top, -1));
+    }
+    for (; i < rows.length && rows[i]!.top <= p.v; i++) {
+      const row = rows[i]!;
+      if (p.v === row.top || p.v === row.bottom) {
+        top = bottom = p.v;
+      } else {
+        top = advance(row.top, 1);
+        bottom = advance(row.bottom, -1);
+      }
+      const items = row.items;
+      let j = first(items, (item) => far(item.box, 'u') < p.u);
+      if (j) {
+        left = Math.max(left, advance(far(items[j - 1]!.box, 'u'), 1));
+      }
+      if (j < items.length && items[j]!.box.u > p.u) {
+        right = Math.min(right, advance(items[j]!.box.u, -1));
+      }
+      for (; j < items.length && items[j]!.box.u <= p.u; j++) {
+        const { box: b, region } = items[j]!;
+        // The empty strip below a short item owns its shared endpoints
+        // only where the neighbor also ends above. Break ties to the left.
+        if (p.v > far(b, 'v')) {
+          const west = items[j - 1]?.box,
+            east = items[j + 1]?.box;
+          const l =
+            west && far(west, 'u') === b.u && far(west, 'v') >= far(b, 'v') ? advance(b.u, 1) : b.u;
+          const h =
+            east && far(b, 'u') === east.u && far(east, 'v') > far(b, 'v')
+              ? advance(east.u, -1)
+              : far(b, 'u');
+          if (p.u < l || p.u > h) {
+            continue;
+          }
+          left = Math.max(left, l);
+          right = Math.min(right, h);
+          top = Math.max(top, advance(far(b, 'v'), 1));
+          continue;
+        }
+        const stop = far(b, other),
+          pos = p[other];
+        if (
+          !region ||
+          ends.some((e) => e.container && e.region === region) ||
+          (!region.tile && !allowed.has(region))
+        ) {
+          return { stop };
+        }
+        if (pos === b[other] || pos === stop) {
+          return { stop: pos };
+        }
+        const side =
+          p[axis] === b[axis]
+            ? sideOf(axis, -1)
+            : p[axis] === far(b, axis)
+              ? sideOf(axis, 1)
+              : undefined;
+        if (!side) {
+          child = region;
+          break;
+        }
+        const tile = region.tile;
+        if (!tile) {
+          return { stop: advance(stop, -1), pass: true };
+        }
+        const list = tile.sides[side],
+          face = list[locate(list, pos)];
+        if (!face) {
+          return { stop: pos };
+        }
+        if (face.start === pos || face.end === pos) {
+          return { stop: pos, pass: through(tile, face, pos) };
+        }
+        if (face.contact?.portal) {
+          const center = face.start + (face.end - face.start) * 0.5;
+          if (pos < center) {
+            return { stop: advance(center, -1) };
+          }
+          if (pos === center) {
+            return { stop: pos, pass: through(tile, face, pos) };
+          }
+          return { stop: advance(face.end, -1) };
+        }
+        return { stop: advance(face.end, -1), pass: true };
+      }
+      if (child) {
+        break;
+      }
+    }
+    if (child) {
+      r = child;
+      continue;
+    }
+    const cell = { low: { u: left, v: top }, high: { u: right, v: bottom } };
+    return { stop: cell.high[other], cell };
+  }
+}
+
+interface Passage {
+  axis: Axis;
+  d: number;
+  lo: number;
+  hi: number;
+  pitch: number | undefined;
+  point: Point;
+  cell: Cell;
+}
+
+interface Arrival extends Passage {
+  previous?: Arrival;
+}
+
+function same(a: Point, b: Point) {
+  return a.u === b.u && a.v === b.v;
+}
+
+function aim(curr: Passage, origin: Point) {
+  const key = across(curr.axis);
+  let pos = Math.max(curr.lo, Math.min(curr.hi, origin[key]));
+  if (curr.pitch !== undefined && !gap(pos, curr.pitch)) {
+    pos = curr.lo;
+  }
+  return at(curr.point, key, pos);
+}
+
+/** Continue only through reachable, representable cells. Bounds and
+ * obstacles are integral, so between consecutive cuts an available half
+ * step or integer represents every equivalent turn. A wall constrains the
+ * tangent interval but cannot itself supply a turn. */
+export function reach(
+  a: End,
+  b: End,
+  lca: Region,
+  allowed: ReadonlySet<Region>,
+  shift: Point,
+): Point[] | undefined {
+  const ends = [a, b];
+  function enter(
+    p: Point,
+    axis: Axis,
+    d: number,
+    limit: number,
+    slot: number | undefined,
+    goal?: Passage,
+  ) {
+    const other = across(axis);
+    let lo = slot === undefined ? p[other] : pitch(p[other], slot),
+      hi = limit,
+      next = p[axis];
+    while (lo <= hi) {
+      next = advance(next, d);
+      const point = at(at(p, axis, next), other, lo);
+      const cut = partition(lca, allowed, ends, point, axis, d, !goal);
+      hi = Math.min(hi, cut.stop);
+      if (cut.pitch !== undefined) {
+        if (slot !== undefined && (slot - cut.pitch) % 2) {
+          return { hi };
+        }
+        slot = cut.pitch;
+        lo = pitch(lo, slot);
+        if (lo > hi) {
+          return { hi };
+        }
+        // A terminal in an isolated slot lane is reachable only by
+        // crossing that exact lane, not another gap in the progression.
+        if (goal && cut.skip !== undefined) {
+          const x = goal.point[other],
+            y = goal.point[axis];
+          if (x >= lo && x <= hi && d * (y - next) >= 0 && d * (cut.skip - y) >= 0) {
+            return {
+              hi,
+              pass: {
+                lo: x,
+                hi: x,
+                axis,
+                d,
+                pitch: slot,
+                cell: goal.cell,
+                point: at(point, other, x),
+              },
+            };
+          }
+        }
+      }
+      if (cut.cell) {
+        const pass = { cell: cut.cell, point: at(point, other, lo), lo, hi, axis, d, pitch: slot };
+        return { pass, hi };
+      }
+      if (!cut.pass) {
+        return { hi };
+      }
+      next = cut.skip ?? next;
+    }
+    return { hi };
+  }
+  function start(e: End) {
+    const p = e.vertex.point,
+      axis = axisOf(e.side);
+    return enter(p, axis, sign(e.side), p[across(axis)], undefined).pass;
+  }
+  const source = start(a),
+    target = start(b);
+  if (!source || !target) {
+    return;
+  }
+  if (same(source.cell.low, target.cell.low)) {
+    return connect(a, b, source, target);
+  }
+  const seen = new Map<number, Set<number>>([[source.cell.low.u, new Set([source.cell.low.v])]]);
+  type Border = { curr: Arrival; side: Side; low: number; high: number };
+  let queue: Border[] = [];
+  function expand(curr: Arrival) {
+    for (const side of sides) {
+      const key = across(axisOf(side));
+      queue.push({ curr, side, low: curr.cell.low[key], high: curr.cell.high[key] });
+    }
+  }
+  expand(source);
+  // Avoid sweeping a long row beyond both ends for a nearby usable
+  // coordinate. Widen only the axes that lost half steps. Defer clipped
+  // side intervals, never a complete prefix, and impose no search cap.
+  for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
+    const deferred: Border[] = [];
+    const low = (k: Axis) =>
+      !shift[k] ? -Infinity : Math.floor(Math.min(source.point[k], target.point[k])) - radius;
+    const high = (k: Axis) =>
+      !shift[k] ? Infinity : Math.ceil(Math.max(source.point[k], target.point[k])) + radius;
+    for (const border of queue) {
+      const { curr, side } = border,
+        { cell } = curr;
+      const axis = axisOf(side),
+        other = across(axis),
+        d = sign(side);
+      const from = extent(cell, axis, d),
+        next = advance(from, d);
+      let cursor = Math.max(border.low, low(other));
+      const limit = Math.min(border.high, high(other));
+      if (next < low(axis) || next > high(axis) || cursor > limit) {
+        deferred.push(border);
+        continue;
+      }
+      if (cursor > border.low) {
+        deferred.push({ ...border, high: advance(cursor, -1) });
+      }
+      while (cursor <= limit) {
+        const p = at(at(cell.low, axis, from), other, cursor);
+        const { pass, hi } = enter(p, axis, d, limit, cell.grid?.[other], target);
+        if (pass) {
+          const { u, v } = pass.cell.low;
+          let rows = seen.get(u);
+          if (!rows) {
+            seen.set(u, (rows = new Set()));
+          }
+          if (!rows.has(v)) {
+            rows.add(v);
+            const arrival = { ...pass, point: aim(pass, curr.point), previous: curr };
+            if (same(pass.cell.low, target.cell.low)) {
+              return connect(a, b, arrival, target);
+            }
+            expand(arrival);
+          }
+        }
+        cursor = advance(hi, 1);
+      }
+      if (cursor <= border.high) {
+        deferred.push({ ...border, low: cursor });
+      }
+    }
+    queue = deferred;
+  }
+}
+
+// Project the crossings from both ends of this chain. Within an
+// empty rectangle both elbows are legal. Let the existing path solver
+// choose the shorter sequence, then check its exact spans and doors.
+function connect(a: End, b: End, last: Arrival, target: Passage) {
+  const start = { roundedToPortal: a.roundedToPortal, vertex: new Vertex(a.vertex.point) },
+    finish = { roundedToPortal: b.roundedToPortal, vertex: new Vertex(b.vertex.point) };
+  let vertex = finish.vertex;
+  function add(p: Point) {
+    if (same(vertex.point, p)) {
+      return;
+    }
+    const next = new Vertex(p);
+    link(vertex, next);
+    vertex = next;
+  }
+  function join(p: Point, grid?: Grid) {
+    const q = vertex.point;
+    if (same(p, q)) {
+      return;
+    }
+    if (grid) {
+      const row = gap(p.v, grid.v),
+        line = gap(q.v, grid.v);
+      if (row !== line) {
+        add(row ? { u: q.u, v: p.v } : { u: p.u, v: q.v });
+      } else {
+        const k = row ? 'u' : 'v';
+        const other = across(k);
+        if (q[other] !== p[other]) {
+          const x = pitch(grid[k], grid[k]);
+          add(at(q, k, x));
+          add(at(p, k, x));
+        }
+      }
+    } else if (p.u !== q.u && p.v !== q.v) {
+      const dest = new Vertex(p);
+      for (const tip of [
+        { u: p.u, v: q.v },
+        { u: q.u, v: p.v },
+      ]) {
+        const via = new Vertex(tip);
+        link(vertex, via);
+        link(via, dest);
+      }
+      vertex = dest;
+      return;
+    }
+    add(p);
+  }
+  for (const forward of [false, true]) {
+    vertex = finish.vertex;
+    add(target.point);
+    let curr = last;
+    while (curr.previous) {
+      const { axis, d, cell, previous } = curr;
+      const out = forward ? curr.point : aim(curr, vertex.point);
+      join(out, cell.grid);
+      add(at(out, axis, extent(previous.cell, axis, d)));
+      curr = previous;
+    }
+    join(curr.point, curr.cell.grid);
+    link(vertex, start.vertex);
+  }
+  const path = solve(start, finish);
+  if (path) {
+    return unfold(path);
+  }
+}

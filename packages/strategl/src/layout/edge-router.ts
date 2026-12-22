@@ -255,16 +255,11 @@ export function traceAnchors(
     }
     return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
   };
-  let regions = 0;
-  const find = (expanded: boolean) => {
-    const lanes = new Lanes([a, b], shift, expanded);
-    if (lanes.build(paths, lca)) {
-      regions = lanes.regionCount;
-      return solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined);
-    }
-  };
-  // Only a failed shifted contact path needs the additional approaches.
-  const path = find(false) ?? (shift && lca.rows ? find(true) : undefined);
+  const lanes = new Lanes([a, b], shift);
+  const path = lanes.build(paths, lca)
+    ? solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined)
+    : undefined;
+  const regions = lanes.regionCount;
   const alternative = accept(parallelPath(a, b, paths, lca, path, regions, shift, doors));
   if (alternative) {
     return alternative;

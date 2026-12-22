@@ -873,3 +873,133 @@ it('excludes the addressed room before choosing the nearest crossing', () => {
     route(layout, [12.5, 4]);
   }
 });
+
+function site(
+  room: number,
+  id: string,
+  spanU: number,
+  spanV: number,
+  port?: readonly [Port['side'], number, number],
+): LayoutGraph['nodes'][number] {
+  return {
+    containerId: 'c' + room,
+    id,
+    footprint: [spanU, spanV],
+    ports: port ? [{ id: 'port', side: port[0], u: port[1], v: port[2], z: 0 }] : [],
+  };
+}
+
+function checkDoors(layout: GraphLayout, expected: number) {
+  const index = prepareRouteIndex(layout);
+  const doors = routeEdgePath(index, 'go').doors;
+  expect(doors).toHaveLength(expected);
+  expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+}
+
+it.each(['continuous', 'docked'] as const)(
+  'turns from the open margin into a %s room below a short shelf',
+  (mode) => {
+    for (const extra of [false, true]) {
+      for (const id of ['A', 'Z']) {
+        const graph: LayoutGraph = {
+          containers: [root, ...rooms(2)],
+          nodes: [
+            site(0, id, 5, 7, ['vMax', 1, 7]),
+            site(0, 'Ar', 3, 3),
+            site(1, 'B', 5, 4, ['vMax', 3, 4]),
+            site(1, 'Br', 2, extra ? 3 : 7),
+            ...(extra ? [site(1, 'Bb', 2, 4)] : []),
+          ],
+          edges: connect(id, 'B'),
+          landmarks: [],
+        };
+        for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+          const layout = layoutGraph(graph, {
+            ...tight,
+            padding: 2,
+            origin: { u, v: 0 },
+            placementMode: () => mode,
+          });
+          // A closed wall forces the horizontal crossing below the shorter room.
+          // A continuous contact admits a lane one unit higher.
+          const docked = mode === 'docked';
+          const points = route(layout, [
+            (docked ? 15 : 13) + (extra ? 4 : 0),
+            !extra && !docked ? 2 : 4,
+          ]);
+          expect(Math.max(...points.map((p) => p.v))).toBe(
+            (docked ? 11.5 : 10.5) + (extra ? 2 : 0),
+          );
+          checkDoors(layout, 0);
+        }
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'combines both shelf approaches with an internal %s crossing',
+  (mode) => {
+    for (const sideways of [false, true]) {
+      for (const id of ['A', 'Z']) {
+        const graph: LayoutGraph = {
+          containers: [root, ...rooms(3)],
+          nodes: [
+            site(0, id, 3, 3, ['vMin', 2, 0]),
+            site(0, 'Ab', 5, 3),
+            site(1, 'Bt', 5, 3),
+            site(1, 'Bb', 5, 3),
+            ...(sideways
+              ? [site(2, 'Cl', 2, 1), site(2, 'C', 2, 4, ['uMin', 0, 2.5]), site(2, 'Cb', 5, 2)]
+              : [site(2, 'Ct', 5, 3), site(2, 'C', 3, 3, ['vMax', 2, 3])]),
+          ],
+          edges: connect(id, 'C'),
+          landmarks: [],
+        };
+        for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+          const layout = layoutGraph(graph, {
+            ...tight,
+            padding: 1,
+            origin: { u, v: 0 },
+            placementMode: () => mode,
+          });
+          // The side clearances round onto the walls. Only the gap between the
+          // two large sites in the middle room remains open at both doors.
+          const limit = sideways ? ([20.5, 5] as const) : ([27, 6] as const);
+          expect(metrics(route(layout, limit))).toEqual(limit);
+          checkDoors(layout, mode === 'docked' ? 2 : 0);
+        }
+      }
+    }
+  },
+);
+
+it('connects each chamber through its own pair of offset clearances', () => {
+  const width = 9;
+  const children = rooms(width * width);
+  const graph: LayoutGraph = {
+    containers: [root, ...children],
+    nodes: children.flatMap(({ id }, i) => [
+      site(i, id + '-left', 2, 1),
+      site(i, id + '-center', 3, 6, i === width ? ['uMax', 3, 4.5] : ['uMin', 0, 4.5]),
+      site(i, id + '-right', 2, 1),
+      site(i, id + '-base', 9, 2),
+    ]),
+    edges: connect('c' + width + '-center', 'c' + (2 * width - 1) + '-center'),
+    landmarks: [],
+  };
+  for (const u of [2 ** 52, -(2 ** 52) - 128]) {
+    const layout = layoutGraph(graph, {
+      ...tight,
+      padding: 1,
+      origin: { u, v: 0 },
+      placementMode: () => 'docked',
+    });
+    // Horizontal walls have no representable door. Each intervening room
+    // adds its width, two vertical legs of two units and four bends.
+    const count = width - 2;
+    const limit = [8 + 15 * count, 4 * count] as const;
+    expect(metrics(route(layout, limit))).toEqual(limit);
+    checkDoors(layout, width - 1);
+  }
+});
