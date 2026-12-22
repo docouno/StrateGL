@@ -770,7 +770,7 @@ it.each(['continuous', 'docked'] as const)(
             edges: connect(name, 'C'),
             landmarks: [],
           };
-          for (const u of [2 ** 52, -(2 ** 52) - 64, 2 ** 52 - 8, ...(turns === 1 ? [0] : [])]) {
+          for (const u of [0, 2 ** 52, -(2 ** 52) - 64, 2 ** 52 - 8]) {
             const layout = layoutGraph(graph, {
               ...tight,
               origin: { u, v: 0 },

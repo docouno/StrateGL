@@ -821,12 +821,17 @@ function joinTurns(
 ) {
   const p = a.vertex.point,
     q = b.vertex.point;
-  // Equal axes already have their half-step lanes at ordinary scale.
-  // An addressed room opens onto the contact network directly.
-  // Limit optional interior approaches to sites where a pivot can
-  // save a bend. A missing route must always get the full sweep.
-  const parallel = axisOf(a.side) === axisOf(b.side);
-  if (!shift && parallel) {
+  // Facing ports on one line have no two-turn alternative when the
+  // straight crossing is blocked. A four-turn shortcut through a gap
+  // can still beat a four-turn detour along the rim.
+  const normal = axisOf(a.side);
+  const parallel = normal === axisOf(b.side);
+  const facing =
+    parallel &&
+    a.side !== b.side &&
+    p[across(normal)] === q[across(normal)] &&
+    sign(a.side) * (q[normal] - p[normal]) > 0;
+  if (!shift && parallel && !facing) {
     return;
   }
   const bends = parallel ? 4 : 3;
@@ -834,7 +839,8 @@ function joinTurns(
     path &&
     (a.container ||
       b.container ||
-      path.bends <= bends ||
+      path.bends < bends ||
+      (path.bends === bends && !facing) ||
       path.score < Math.abs(p.u - q.u) + Math.abs(p.v - q.v) + bends)
   ) {
     return;
@@ -865,7 +871,7 @@ function joinTurns(
 
         const improves = (pos: number) => {
           const cost = base + bends + Math.abs(pos - start[axis]) + Math.abs(pos - end[axis]);
-          return !path || cost <= path.score;
+          return !path || cost < path.score || (cost === path.score && bends < path.bends);
         };
         for (const side of directions) {
           const left = start === p ? a : pivot(a, start, side),
