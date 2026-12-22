@@ -323,15 +323,18 @@ export function openSession(
       return;
     }
     const restoreScene = action === 'restore' || source?.kind === 'unavailable';
+    // A retry after a benchmark must reinstall the saved revision. A
+    // revoked graph has no saved source and needs an explicit fresh open.
+    const restoreSource = restoreScene && prepared !== null;
     const changed = applied.scene !== settings.scene;
     const replace =
       changed ||
-      action === 'reopen' ||
+      (action === 'reopen' && !restoreSource) ||
       (settings.scene === 'placement-modes' && applied.placement !== settings.placement);
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;
-    if (replace || (restoreScene && prepared)) {
+    if (replace || restoreSource) {
       const previous = source;
       try {
         installSource(settings, replace);

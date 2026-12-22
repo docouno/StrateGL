@@ -242,9 +242,7 @@ test('enters the same benchmark profile from an inspected graph and restores it 
   ).toBe(true);
 });
 
-test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
-  page,
-}) => {
+async function benchmarkRevisedPlan(page: Page) {
   await openApp(page, 'scene=routed-plan&drawer=controls');
   const button = (name: string) => page.getByRole('button', { name, exact: true });
   for (const name of ['Switch to B', 'Hold for review', 'No']) {
@@ -268,6 +266,39 @@ test('starts the unchanged benchmark on a revised diagram and restores its curre
     start,
     { polling: 25, timeout: 90000 },
   );
+  return { button, initialUrl };
+}
+
+test('retries the saved diagram revision after a failed benchmark restore', async ({ page }) => {
+  const { button, initialUrl } = await benchmarkRevisedPlan(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const scene = args[0];
+      if (scene && typeof scene === 'object' && 'kind' in scene && scene.kind === 'diagram') {
+        engine.setScene = install;
+        args[0] = { ...scene, geometryRevision: -1 };
+      }
+      Reflect.apply(install, engine, args);
+    };
+  });
+  await button('Cancel benchmark').press('Enter');
+  await expect(button('Restore scene')).toBeVisible();
+  await expect(button('No')).toHaveCount(0);
+  await button('Restore scene').press('Enter');
+  await waitIdle(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button('Hold for review')).toBeEnabled();
+  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
+  expect(page.url()).toBe(initialUrl);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget?.('hold'))).toBe(true);
+});
+
+test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
+  page,
+}) => {
+  const { button, initialUrl } = await benchmarkRevisedPlan(page);
   await button('Cancel benchmark').press('Enter');
   await waitIdle(page);
   const report = await downloadReport(page);
