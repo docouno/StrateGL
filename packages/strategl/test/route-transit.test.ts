@@ -265,3 +265,34 @@ it('preserves both endpoint normals on the short turn inside a unit grid', () =>
   };
   route(layoutGraph(graph, tight), [3, 3]);
 });
+
+it('rejects a ray grazing a third footprint and admits the true corner ports', () => {
+  const layout = chain('continuous', true, 0);
+  const edge = layout.scene.edges[0]!;
+  expect(() =>
+    checkGeometry(layout, edge, [
+      { u: 6, v: 3 },
+      { u: 13, v: 3 },
+    ]),
+  ).toThrow('crosses obstacle');
+  route(layout, [8, 4]);
+  expect(reference(layout, edge)).toBe(12);
+});
+
+it('includes the integer door of an even wall in the independent search', () => {
+  const children = rooms(2);
+  const graph: LayoutGraph = {
+    containers: [root, ...children],
+    landmarks: [],
+    nodes: children.map(({ id: containerId }, i) => ({
+      id: 'n' + i,
+      containerId,
+      footprint: [1, 4],
+      ports: [{ id: 'port', side: i ? 'uMin' : 'uMax', u: i ? 0 : 1, v: 1.5, z: 0 }],
+    })),
+    edges: connect('n0', 'n1'),
+  };
+  const layout = layoutGraph(graph, { ...tight, placementMode: () => 'docked' });
+  expect(reference(layout, layout.scene.edges[0]!)).toBe(7);
+  expect(metrics(route(layout, [3, 4]))).toEqual([3, 4]);
+});

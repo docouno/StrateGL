@@ -15,13 +15,8 @@ function surrounds(box: Box, child: Box) {
   );
 }
 
-function crossesInterior(box: Box, a: Point, b: Point) {
-  return (
-    Math.min(a.u, b.u) < right(box) &&
-    Math.max(a.u, b.u) > box.u &&
-    Math.min(a.v, b.v) < bottom(box) &&
-    Math.max(a.v, b.v) > box.v
-  );
+function coincides(a: Box, b: Box) {
+  return equal(a, b) && a.spanU === b.spanU && a.spanV === b.spanV;
 }
 
 function touches(a: Point, b: Point, c: Point, d: Point) {
@@ -137,7 +132,22 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       return 'left common ancestor';
     }
     for (const box of obstacles) {
-      if (crossesInterior(box, a, b)) {
+      const left = Math.max(box.u, Math.min(a.u, b.u));
+      const rightEdge = Math.min(right(box), Math.max(a.u, b.u));
+      const top = Math.max(box.v, Math.min(a.v, b.v));
+      const bottomEdge = Math.min(bottom(box), Math.max(a.v, b.v));
+      if (left > rightEdge || top > bottomEdge) {
+        continue;
+      }
+      // Closed footprints allow a single point of contact at their own port.
+      if (
+        left !== rightEdge ||
+        top !== bottomEdge ||
+        !(
+          (coincides(box, source.box) && equal(a, source.point)) ||
+          (coincides(box, target.box) && equal(b, target.point))
+        )
+      ) {
         return 'crosses obstacle';
       }
     }
@@ -174,7 +184,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
     }
     return '';
   }
-  return { source, target, legal, lca };
+  return { source, target, legal, lca, walls };
 }
 
 function direction(a: Point, b: Point): Port['side'] {
@@ -259,13 +269,16 @@ export function metrics(points: readonly Point[]) {
 }
 
 // A finite reference network for small maps. Every half-cell center and
-// every port projection is a possible turn. An arc can span many doors.
+// every port or door projection is a possible turn. An arc can span many doors.
 export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
-  const { source, target, lca, legal } = space(layout, edge, layout.scene);
+  const { source, target, lca, legal, walls } = space(layout, edge, layout.scene);
   const axes = (start: number, size: number, key: 'u' | 'v') => [
     ...new Set([
       source.point[key],
       target.point[key],
+      ...walls
+        .filter((w) => w.closed && w.axis !== key)
+        .map((w) => w.start + (w.end - w.start) / 2),
       ...Array.from({ length: size }, (_, i) => start + i + 0.5),
     ]),
   ];
