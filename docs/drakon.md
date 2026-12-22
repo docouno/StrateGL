@@ -27,7 +27,11 @@ Use plain records and dense, plain arrays with their own data properties. The ad
 - An exit is an `address` with a `target` branch ID, a `split` or the final `end`. Each arm of a split has a list of zero or more `actions` and its own `address`. The two addresses may name the same branch.
 - A fork or split carries a question with `predicateKey` and boolean `downWhen`. The example knows `retry`, `cancelled` and `current`. An answer equal to `downWhen` takes the downward exit. The other answer turns right. Neither wording nor object key order sets the priority.
 
-The adapter checks every branch before resolving addresses. It reports `invalid` for malformed or inconsistent input, `missing-address` for an unknown branch and `unsupported` for constructs outside the subset. Each diagnostic identifies the location or step. Additional fields, coordinates, nested questions, empty arms of a merging fork and loops drawn inside a branch are outside this subset. The host edits structured data. File import, free-form editing and general program execution are outside this example.
+The adapter checks every branch before resolving addresses. It reports `invalid` for malformed or inconsistent input, `missing-address` for an unknown branch and `unsupported` for constructs or sizes outside the subset. These input diagnostics identify the location or step. Additional fields, coordinates, nested questions, empty arms of a merging fork and loops drawn inside a branch are outside this subset.
+
+Before measuring text, the adapter checks whether the minimum cost of the steps and non-space glyphs already exceeds the drawing budget. Each address counts its target's name again. The subsequent [geometry checks](plan-diagrams.md#reserve-space-for-reading) can reject a drawing that would exceed the full budget or lose precision when packed.
+
+The host edits structured data. File import, free-form editing and general program execution are outside this example.
 
 ## Build a sheet from data
 

@@ -178,7 +178,10 @@ it.each(['Guarded', 'Inverted'] as const)(
     const guard = data.branches[1]!.body[0]!;
     const labels = new Map([
       ['retry', 'Try again?'],
-      ['guard', edition === 'Guarded' ? 'Was the request cancelled?' : 'Is it still current?'],
+      [
+        'guard',
+        edition === 'Guarded' ? 'Has the request been superseded?' : 'Is this the latest request?',
+      ],
     ]);
     Object.assign(retry, { text: labels.get('retry') });
     Object.assign(guard, { text: labels.get('guard') });

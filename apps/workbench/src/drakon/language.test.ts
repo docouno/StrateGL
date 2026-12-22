@@ -75,6 +75,33 @@ it('accepts empty bodies, nonempty forks and independent split addresses with th
   expect([...sheet.targets.keys()]).toEqual(['startDown', 'startRight']);
 });
 
+it('rejects unaffordable steps and labels by ID before measuring or reading the next action', () => {
+  const text = 'I'.repeat(16_000);
+  const read = (body: Sheet['branches'][number]['body']) =>
+    checkSheet({ title, branches: [{ ...bravo, body }, done] });
+  expect(() => read([{ ...action, text: 'I'.repeat(32_001) }])).toThrow(
+    /unsupported at check.*row budget/,
+  );
+  expect(() =>
+    read([
+      { ...action, text },
+      { ...action, id: 'later', text },
+      { ...action, id: '' },
+    ]),
+  ).toThrow(/unsupported at later.*row budget/);
+  const actions = Array.from({ length: 4_000 }, (_, i) => ({ ...action, id: 'a' + i, text: 'I' }));
+  expect(() => read(actions)).toThrow(/unsupported at a\d+.*row budget/);
+  expect(() => read([{ ...action, text: 'I' + ' '.repeat(32_000) + 'I' }])).not.toThrow();
+});
+
+it('charges a branch caption at every resolved address', () => {
+  const first = split('start', 'Done', 'Done');
+  const last = { ...done, text: 'I'.repeat(11_000) };
+  expect(() => checkSheet({ title, branches: [first, last] })).toThrow(
+    /unsupported at startRight.*row budget/,
+  );
+});
+
 it('captures own data fields and reads dense, plain lists only', () => {
   const input = { title, branches: [bravo, done] };
   Object.defineProperty(input, 'title', { enumerable: false });

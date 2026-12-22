@@ -330,5 +330,6 @@ it('bounds the frame before return searches and accepts the last linear sheet th
   const { diagram } = drawSheet(sheet(175), 1);
   expect(diagram.connections.reduce((sum, c) => sum + c.segments.length, 0)).toBe(31_671);
   expect(() => drawSheet(sheet(176), 1)).toThrow(/branches.*reference budget.*frame/);
-  expect(() => drawSheet(sheet(2000, true), 1)).toThrow(/branches.*reference budget.*frame/);
+  expect(() => drawSheet(sheet(352, true), 1)).toThrow(/branches.*reference budget.*frame/);
+  expect(() => drawSheet(sheet(2000, true), 1)).toThrow(/unsupported at .*row budget/);
 });

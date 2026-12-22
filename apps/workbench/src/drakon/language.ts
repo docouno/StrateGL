@@ -127,15 +127,6 @@ function list<T, R>(values: readonly T[], where: string, read: (item: T, at: str
   return items;
 }
 
-function text(value: string, where: string) {
-  if (typeof value !== 'string' || !value.trim()) {
-    fail(where, 'expected a nonblank label');
-  }
-  if (/[^ -~\u0400-\u045F\u0490\u0491]/u.test(value)) {
-    fail(where, 'expected one line in the embedded font', 'unsupported');
-  }
-}
-
 export const referenceLimit = 32_000;
 
 function reachable(start: number, graph: number[][]) {
@@ -205,6 +196,34 @@ export function checkSheet(sheet: Sheet): Algorithm {
   const addresses = new Map<Address, number>();
   const questions = new Map<string, Question>();
 
+  // Every ID becomes a step with at least four sides, drawn twice.
+  // Bound the text work before measuring. Layout charges the full drawing.
+  let remainingRows = 32_000;
+  function reserve(id: string, rows: number) {
+    remainingRows -= rows;
+    if (remainingRows < 0) {
+      fail(id, 'diagram row budget exceeded by steps and labels', 'unsupported');
+    }
+  }
+
+  function reserveGlyphs(value: string, id: string) {
+    for (const char of value) {
+      if (char !== ' ') {
+        reserve(id, 1);
+      }
+    }
+  }
+
+  function label(value: string, id: string) {
+    if (typeof value !== 'string' || !value.trim()) {
+      fail(id, 'expected a nonblank label');
+    }
+    if (/[^ -~\u0400-\u045F\u0490\u0491]/u.test(value)) {
+      fail(id, 'expected one line in the embedded font', 'unsupported');
+    }
+    reserveGlyphs(value, id);
+  }
+
   function identify(id: string, where: string) {
     if (typeof id !== 'string' || !id.trim() || id.startsWith('sheet/')) {
       fail(where, 'expected a nonblank ID outside sheet/');
@@ -212,12 +231,13 @@ export function checkSheet(sheet: Sheet): Algorithm {
     if (ids.has(id)) {
       fail(where, 'duplicate ID ' + id);
     }
+    reserve(id, 8);
     ids.add(id);
   }
 
   function named<T extends Named>(item: T, where: string): T {
     identify(item.id, where);
-    text(item.text, item.id);
+    label(item.text, item.id);
     return item;
   }
 
@@ -226,6 +246,7 @@ export function checkSheet(sheet: Sheet): Algorithm {
   }
 
   function question(item: Fork | Split) {
+    reserve(item.id, 'Yes'.length + 'No'.length);
     if (typeof item.downWhen !== 'boolean') {
       fail(item.id, 'expected boolean downWhen');
     }
@@ -275,9 +296,10 @@ export function checkSheet(sheet: Sheet): Algorithm {
     }
     identify(exit.id, at);
     if (exit.kind === 'end') {
+      reserve(exit.id, 'End'.length);
       return exit;
     }
-    text(exit.text, exit.id);
+    label(exit.text, exit.id);
     question(exit);
     const arm = (side: 'down' | 'right') => {
       const path = exit.id + '.' + side;
@@ -318,5 +340,9 @@ export function checkSheet(sheet: Sheet): Algorithm {
   if (branches.length < 2) {
     fail('branches', 'a silhouette needs at least two branches');
   }
-  return { title, branches, questions, ...resolve(branches, addresses) };
+  const resolved = resolve(branches, addresses);
+  for (const [id, branch] of resolved.targets) {
+    reserveGlyphs(branch.text, id);
+  }
+  return { title, branches, questions, ...resolved };
 }

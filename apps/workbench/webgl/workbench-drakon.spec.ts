@@ -137,18 +137,21 @@ async function compare(page: Page, off: Buffer, on: Buffer, ids: string[]) {
           base![4 * p + 2] !== next![4 * p + 2]
         );
       }
+      // Interior pixels on a selected stroke carry the dark theme accent.
+      // Erasing a stroke also changes its pixels, but loses the path.
+      function accented(p: number) {
+        return next![4 * p] === 81 && next![4 * p + 1] === 204 && next![4 * p + 2] === 195;
+      }
       for (const { a, b, id, active } of segments) {
         const length = Math.hypot(b.x - a.x, b.y - a.y);
         for (let j = 0; j <= length; j++) {
           const x = Math.floor(a.x + ((b.x - a.x) * j) / length - crop.x);
           const y = Math.floor(a.y + ((b.y - a.y) * j) / length - crop.y);
-          if (
-            j >= 4 &&
-            length - j >= 4 &&
-            changed(y * crop.width + x) !== active &&
-            errors.length < 5
-          ) {
-            errors.push(id + ' at ' + x + ',' + y);
+          if (j >= 4 && length - j >= 4 && errors.length < 5) {
+            const p = y * crop.width + x;
+            if (changed(p) !== active || (active && !accented(p))) {
+              errors.push(id + ' at ' + x + ',' + y);
+            }
           }
           if (active) {
             for (let row = y - 3; row <= y + 3; row++) {
