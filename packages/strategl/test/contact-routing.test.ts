@@ -385,6 +385,91 @@ it.each(['separated', 'continuous', 'docked'] as const)(
   },
 );
 
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'continues %s port normals into the first representable margin',
+  (mode) => {
+    for (const side of ['uMin', 'uMax', 'vMin', 'vMax'] as const) {
+      const horizontal = side.startsWith('u');
+      const far = side.endsWith('Max');
+      const point = (normal: number, along: number) =>
+        horizontal ? { u: normal, v: along } : { u: along, v: normal };
+      const port = (size: number): Port => ({
+        id: 'exit',
+        side,
+        z: 0,
+        ...point(far ? size : 0, size / 2),
+      });
+      const rooms = Array.from({ length: 4 }, (_, i) => ({
+        id: 'c' + i,
+        parentId: 'r',
+        ports: [port(3)],
+      }));
+      const first = far ? (horizontal ? 1 : 2) : 0;
+      const last = first + (horizontal ? 2 : 1);
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms],
+        nodes: rooms.map(({ id }, i) => ({ id: 'n' + i, containerId: id, ports: [port(1)] })),
+        landmarks: [],
+        edges: ['n', 'c'].map((k) => ({
+          ...edge(k, k + first, k + last, 'exit'),
+          target: { entityId: k + last, portId: 'exit' },
+        })),
+      };
+      const step = mode === 'separated' ? 7 : 3;
+      for (const padding of [1, 2, 5]) {
+        const size = 2 * padding + step + 3;
+        const origin = point(far ? -(2 ** 52) - size + 1 : 2 ** 52 - 1, 0);
+        const paths = checkPaths(graph, mode, [], { origin, padding });
+        const width = padding === 1 ? 0.5 : 1;
+        expect(metrics(paths.get('c')!)).toEqual([step + 2 * width, 2]);
+        expect(metrics(paths.get('n')!)).toEqual([step + 2 * width + 2, 2]);
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'checks the next %s shelf lane when the nearest turn would round onto a footprint',
+  (mode) => {
+    const rooms = ['A', 'B', 'C'].map((id) => ({ id, parentId: 'r' }));
+    for (const blocked of [true, false]) {
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms],
+        nodes: [
+          { id: 'a', containerId: 'A', footprint: [2, 1] },
+          { id: 'b', containerId: 'A', footprint: [2, 4] },
+          {
+            id: 'x',
+            containerId: 'A',
+            footprint: [3, 5],
+            ports: [{ id: 'p', side: 'uMax', u: 3, v: 0, z: 0 }],
+          },
+          ...(blocked ? [{ id: 'obstacle', containerId: 'A', footprint: [1, 2] as const }] : []),
+          { id: 'c', containerId: 'B', footprint: [1, 11] },
+          {
+            id: 'y',
+            containerId: 'C',
+            footprint: [9, 3],
+            ports: [{ id: 'p', side: 'vMin', u: 9, v: 0, z: 0 }],
+          },
+        ],
+        landmarks: [],
+        edges: [{ ...edge('go', 'x', 'y', 'p'), target: { entityId: 'y', portId: 'p' } }],
+      };
+      for (const u of [0, 2 ** 52, -(2 ** 52) - 48]) {
+        const lost = blocked && u !== 0;
+        const paths = checkPaths(graph, mode, lost ? ['go'] : [], {
+          origin: { u, v: 0 },
+          padding: 3,
+        });
+        if (!lost) {
+          expect(metrics(paths.get('go')!)).toEqual([11, 3]);
+        }
+      }
+    }
+  },
+);
+
 function expectClear(points: readonly Point[], left: number, top: number, bottom: number) {
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!;

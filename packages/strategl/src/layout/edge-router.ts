@@ -3,11 +3,12 @@ import { check } from '../guards.js';
 import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
-import { across, axisOf, far, type Axis } from './route-contacts.js';
+import { across, axisOf, type Axis } from './route-contacts.js';
 import { rayPath } from './route-ray.js';
 import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
 import {
+  laneShift,
   prepareRouteIndex,
   type Endpoint,
   type Region,
@@ -170,11 +171,6 @@ function touches(point: Point, { box }: End) {
     point.v >= box.v &&
     point.v <= box.v + box.spanV
   );
-}
-
-function laneShift({ box }: Region, key: Axis) {
-  const limit = 2 ** 52;
-  return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
 }
 
 export function traceAnchors(

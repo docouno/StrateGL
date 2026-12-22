@@ -18,6 +18,7 @@ import {
   unavailable,
   type Tile,
 } from './route-contacts.js';
+import { clearSiteLane } from './route-ray.js';
 import { Field, link, type Terminal, Vertex } from './route-network.js';
 
 export interface End extends Terminal {
@@ -181,6 +182,28 @@ export class Lanes {
     return this.shift ? { ...p, u: p.u - this.shift.u, v: p.v - this.shift.v } : p;
   }
 
+  // The rectangle outside the hull of all children is free. Continue
+  // both projected approaches past a lost inset and add the nearest
+  // integer lane strictly between the children and their parent.
+  private margin(field: Field, outer: Box, inner: Box) {
+    for (const { side, vertex } of this.ends) {
+      const axis = axisOf(side),
+        other = across(axis);
+      const shift = this.shift![axis],
+        d = sign(side) * 0.5;
+      const start = wall(inner, side) + d,
+        end = wall(outer, side) - d;
+      if ((end - start) * d <= 0 || start + shift - shift === start) {
+        continue;
+      }
+      field.lane(other, start + d, outer[other] + 0.5, far(outer, other) - 0.5);
+      const at = vertex.point[other];
+      if (at >= inner[other] - 0.5 && at <= far(inner, other) + 0.5) {
+        field.lane(axis, at, Math.min(start, end), Math.max(start, end));
+      }
+    }
+  }
+
   private room(r: Space) {
     let field = this.fields.get(r);
     if (field) {
@@ -193,7 +216,11 @@ export class Lanes {
     const box = this.local(r.box);
     ring(field, box, 0.5);
     if ('depth' in r && r.envelope) {
-      ring(field, this.local(r.envelope), -0.5);
+      const inner = this.local(r.envelope);
+      ring(field, inner, -0.5);
+      if (this.shift) {
+        this.margin(field, box, inner);
+      }
     }
     if ('depth' in r && r.grid) {
       const slots = this.local(r.grid);
@@ -553,8 +580,19 @@ export class Lanes {
       if (!end.container) {
         const field = this.room(path[0] ?? lca);
         shelf(field, this.local(end.region.box), end.box);
-        if (!attach(end, field, end.side, wall(end.box, end.side) + sign(end.side) * 0.5)) {
+        const at = wall(end.box, end.side) + sign(end.side) * 0.5;
+        if (!attach(end, field, end.side, at)) {
           return false;
+        }
+        if (this.shift) {
+          const axis = axisOf(end.side),
+            other = across(axis);
+          const offset = this.shift[axis];
+          const next = at + sign(end.side) * 0.5;
+          if (at + offset - offset !== at && clearSiteLane(end, this.shift, next)) {
+            field.lane(other, next, end.box[other] - 0.5, far(end.box, other) + 0.5);
+            field.lane(axis, end.vertex.point[other], Math.min(at, next), Math.max(at, next));
+          }
         }
       } else if (!path.length) {
         if (!end.temporary || !attach(end, this.room(lca), 'vMin', this.local(lca.box).v + 0.5)) {

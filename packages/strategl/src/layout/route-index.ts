@@ -17,7 +17,7 @@ import type {
   PortalLink,
   SpatialFragment,
 } from './model.js';
-import { prepareRouteContacts, type Tile } from './route-contacts.js';
+import { far, prepareRouteContacts, type Axis, type Tile } from './route-contacts.js';
 import { rows, type Row } from './route-ray.js';
 import { drain } from './steps.js';
 import { SLOT_PITCH } from './shelves.js';
@@ -42,6 +42,35 @@ export interface Region extends Point {
   grid?: LayoutLeaf['grid'];
   readonly depth: number;
   readonly parent: Region | undefined;
+}
+
+export function laneShift({ box }: Region, key: Axis): number {
+  const limit = 2 ** 52;
+  return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
+}
+
+// A wide margin may admit a turn even when its nearest half step is
+// lost. Prove its extent once, including children outside either path.
+export function captureMargin<T>(
+  parent: Region,
+  children: readonly T[],
+  boxOf: (child: T) => Box,
+): void {
+  if (!laneShift(parent, 'u') && !laneShift(parent, 'v')) {
+    return;
+  }
+  let u = Infinity,
+    v = Infinity,
+    right = -Infinity,
+    bottom = -Infinity;
+  for (const item of children) {
+    const box = boxOf(item);
+    u = Math.min(u, box.u);
+    v = Math.min(v, box.v);
+    right = Math.max(right, far(box, 'u'));
+    bottom = Math.max(bottom, far(box, 'v'));
+  }
+  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v };
 }
 
 export interface Endpoint extends Box {
@@ -405,6 +434,9 @@ export function buildRouteEnds(
       if (branch.mode === 'separated') {
         check(branch.contacts.length === 0, 'Unexpected contact on separated shelf');
         shelves(primary, boxes);
+        if (ends) {
+          captureMargin(ends.get(id)!.region, boxes, (box) => box);
+        }
       } else {
         const local: PhysicalChild[] = boxes.map((box) => ({
           id: 'fragmentId' in box ? box.fragmentId : box.id,

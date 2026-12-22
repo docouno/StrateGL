@@ -168,6 +168,29 @@ function visible(
   return true;
 }
 
+// Obstacles have integer bounds. Clearance along the full face at
+// distance one proves the half-unit extensions at both ends too.
+export function clearSiteLane(end: End, shift: Point, next: number): boolean {
+  const { region, side, box } = end;
+  const axis = axisOf(side),
+    other = across(axis);
+  const at = next + shift[axis];
+  const distance = sign(side) > 0 ? far(region.box, axis) - at : at - region.box[axis];
+  if (distance <= 0) {
+    return false;
+  }
+  // A second site needs a unit for itself and one for the wall inset.
+  if (distance === 1) {
+    return true;
+  }
+  if (!region.rows) {
+    return false;
+  }
+  const point = (along: number) =>
+    axis === 'u' ? { u: at, v: along + shift.v } : { u: along + shift.u, v: at };
+  return visible(point(box[other]), point(far(box, other)), undefined, undefined, region);
+}
+
 // Two facing projections can be joined without revealing any other
 // parts when no intermediate site (or child, at least three units wide)
 // fits together with both clearances. Apply the proof at each level.

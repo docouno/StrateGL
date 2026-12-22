@@ -213,39 +213,112 @@ it('shares a temporary entrance then matches both full routes exactly, including
   expect(summary.show(edge('n1', 'n10')).status).toBe('hidden');
 });
 
-it('retains a straight approach across lost intermediate insets on temporary and exact traces', () => {
+it.each([1, 5])(
+  'retains a straight approach across a margin of %i on temporary and exact traces',
+  (padding) => {
+    const graph: LayoutGraph = {
+      containers: [
+        { id: 'r', parentId: null },
+        { id: 'A', parentId: 'r' },
+        { id: 'B', parentId: 'r' },
+      ],
+      nodes: [
+        { id: 'x', containerId: 'A', footprint: [1, 9] },
+        { id: 'y', containerId: 'B', footprint: [1, 9] },
+      ],
+      landmarks: [],
+      edges: [{ id: 'x-y', source: { entityId: 'x' }, target: { entityId: 'y' }, directed: false }],
+    };
+    const v = 2 ** 52 - 1;
+    const options = { origin: { u: 0, v }, padding, reserveRatio: 0, minFreeSlots: 0 };
+    const { frame, entry, edge } = fixture(graph, options);
+    const collapsed = frame([entry('B').ref.partId]);
+    const top = v + padding;
+    const lane = top - (padding === 1 ? 0.5 : 1);
+    const points = [
+      { u: padding + 1.5, v: top + 1 },
+      { u: padding + 1.5, v: lane },
+      { u: padding + 7.5, v: lane },
+      { u: padding + 7.5, v: top },
+    ];
+    expect(collapsed.show(edge('x', 'y'))).toEqual({ status: 'portal', points });
+    expect(collapsed.show(edge('y', 'x')).points).toEqual(points.toReversed());
+    const result = createEdgeRouter(layoutGraph(graph, options)).route('x-y');
+    if (result.status !== 'routed') {
+      throw new Error('Unroutable reference');
+    }
+    const full = frame();
+    expect(full.show(edge('x', 'y'))).toEqual({ status: 'shown', points: result.route.points });
+    expect(full.show(edge('y', 'x')).points).toEqual(result.route.points.toReversed());
+  },
+);
+
+it('uses resident child hulls for wide margins and drops them on eviction', () => {
+  const rooms = Array.from({ length: 17 }, (_, i) => ({ id: 'c' + i, parentId: 'A' }));
   const graph: LayoutGraph = {
     containers: [
       { id: 'r', parentId: null },
       { id: 'A', parentId: 'r' },
-      { id: 'B', parentId: 'r' },
+      { id: 'spare', parentId: 'r' },
+      ...rooms,
     ],
     nodes: [
-      { id: 'x', containerId: 'A', footprint: [1, 9] },
-      { id: 'y', containerId: 'B', footprint: [1, 9] },
+      ...rooms.map(({ id }, i) => ({ id: 'n' + i, containerId: id })),
+      { id: 'mixed', containerId: 'A' },
+      { id: 'unused', containerId: 'spare' },
     ],
     landmarks: [],
-    edges: [{ id: 'x-y', source: { entityId: 'x' }, target: { entityId: 'y' }, directed: false }],
+    edges: [{ id: 'go', directed: false, source: { entityId: 'n0' }, target: { entityId: 'n1' } }],
   };
-  const v = 2 ** 52 - 1;
-  const options = { origin: { u: 0, v }, padding: 1, reserveRatio: 0, minFreeSlots: 0 };
-  const { frame, entry, edge } = fixture(graph, options);
-  const collapsed = frame([entry('B').ref.partId]);
-  const points = [
-    { u: 2.5, v: v + 2 },
-    { u: 2.5, v: v + 0.5 },
-    { u: 8.5, v: v + 0.5 },
-    { u: 8.5, v: v + 1 },
-  ];
-  expect(collapsed.show(edge('x', 'y'))).toEqual({ status: 'portal', points });
-  expect(collapsed.show(edge('y', 'x')).points).toEqual(points.toReversed());
-  const result = createEdgeRouter(layoutGraph(graph, options)).route('x-y');
-  if (result.status !== 'routed') {
+  const padding = 5;
+  const options = {
+    padding,
+    origin: { u: 0, v: 2 ** 52 - padding - 1 },
+    minFreeSlots: 0,
+    reserveRatio: 0,
+  };
+  const ids = ['n0', 'n1'];
+  const { root, store, entry, insert, load, edge, frame } = fixture(graph, options, undefined, ids);
+  const a = entry('A');
+  const region = store.regions.get(a.ref.partId)!;
+  const children = store.parts.get(a.ref.partId)!.children;
+  expect(children.some((t) => t.summary.kind === 'group')).toBe(true);
+  expect(children.some((t) => t.summary.kind === 'direct' && t.summary.leaf)).toBe(true);
+  const { u, v, spanU, spanV } = region.box;
+  const margin = region.envelope;
+  expect(margin).toEqual({
+    u: u + padding,
+    v: v + padding,
+    spanU: spanU - 2 * padding,
+    spanV: spanV - 2 * padding,
+  });
+  expect(() => insert(a)).toThrow('Duplicate pyramid part');
+  expect(region.envelope).toBe(margin);
+  const expected = createEdgeRouter(layoutGraph(graph, options)).route('go');
+  if (expected.status !== 'routed') {
     throw new Error('Unroutable reference');
   }
-  const full = frame();
-  expect(full.show(edge('x', 'y'))).toEqual({ status: 'shown', points: result.route.points });
-  expect(full.show(edge('y', 'x')).points).toEqual(result.route.points.toReversed());
+  const shown = { status: 'shown', points: expected.route.points };
+  expect(frame().show(edge('n0', 'n1'))).toEqual(shown);
+  const charge = store.protect(root, []);
+  const spare = entry('spare');
+  store.makeRoom(
+    spare,
+    { ...limits, maxBytes: charge.total.bytes + spare.ref.byteLength },
+    0,
+    0,
+    charge,
+    (part) => {
+      if (part.summary.kind === 'group') {
+        expect(region.envelope).toBe(margin);
+      }
+    },
+  );
+  expect(store.parts.has(a.ref.partId)).toBe(false);
+  expect(region.envelope).toBeUndefined();
+  load(ids);
+  expect(region.envelope).toEqual(margin);
+  expect(frame().show(edge('n0', 'n1'))).toEqual(shown);
 });
 
 it('ignores technical tiles and approaches the enclosing root from inside at the Float64 edge', () => {

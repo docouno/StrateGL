@@ -1,6 +1,7 @@
 import { check } from '../guards.js';
 import { REF_RECORDS, refBytes } from '../layout/pyramid-format.js';
 import type { PyramidEntry, PyramidLimits, PyramidObject, PyramidPart } from '../layout/pyramid.js';
+import { captureMargin } from '../layout/route-index.js';
 import { physicalRegion, type PhysicalRegion } from './pyramid-region.js';
 
 /** The packet validator proves contiguous, sorted terminal intervals. */
@@ -139,6 +140,17 @@ export class PyramidResidency {
         'Conflicting pyramid object',
       );
     });
+    if (part.summary.kind === 'primary' && !part.summary.leaf && part.childCount > 1) {
+      // A technical group bounds all its children. The direct block
+      // occupies its full leaf, including its own routing inset.
+      captureMargin(this.regions.get(partId)!, part.children, ({ summary: { leaf, bounds } }) => {
+        if (leaf) {
+          return leaf;
+        }
+        const { minU: u, minV: v, maxU, maxV } = bounds;
+        return { u, v, spanU: maxU - u, spanV: maxV - v };
+      });
+    }
     this.parts.set(partId, part);
     this.depths.set(partId, part.parentPartId === null ? 0 : this.depth(part.parentPartId) + 1);
     this.recent.set(partId, 0);
@@ -178,6 +190,9 @@ export class PyramidResidency {
 
   private remove(part: PyramidPart): void {
     const { byteLength, recordCount, partId } = part.ref;
+    if (part.summary.kind === 'primary') {
+      delete this.regions.get(partId)!.envelope;
+    }
     this.parts.delete(partId);
     this.revisions.delete(partId);
     this.depths.delete(partId);
