@@ -11,6 +11,7 @@ export const sceneLabels = {
   'nested-graph': 'Nested graph',
   'placement-modes': 'Placement modes',
   'shared-corridors': 'Shared corridors',
+  'routed-plan': 'Routed plan · Decision and merge',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Load regions',
@@ -23,7 +24,10 @@ export const sceneLabels = {
 };
 export const placements = ['separated', 'continuous', 'docked'] as const;
 export type ScenePreset = keyof typeof sceneLabels;
-export type PlacedPreset = Exclude<ScenePreset, 'precomputed' | `progressive-${string}`>;
+export type PlacedPreset = Exclude<
+  ScenePreset,
+  'routed-plan' | 'precomputed' | `progressive-${string}`
+>;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
 
@@ -98,7 +102,10 @@ export function parseSettings(search: string): Settings {
       scene === 'placement-modes'
         ? choice('placement', placements, defaultSettings.placement)
         : defaultSettings.placement,
-    mode: choice('mode', ['isometric', 'plan'], defaultSettings.mode),
+    mode:
+      scene === 'routed-plan'
+        ? 'plan'
+        : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
     night: flag('night'),
@@ -134,7 +141,9 @@ export function serializeSettings(settings: Settings): string {
     if (key === 'placement' && settings.scene !== 'placement-modes') {
       continue;
     }
-    const value = encode(settings[key]);
+    const value = encode(
+      key === 'mode' && settings.scene === 'routed-plan' ? 'plan' : settings[key],
+    );
     if (value !== encode(defaultSettings[key])) {
       params.set(key, value);
     }

@@ -1,3 +1,5 @@
+import type { CheckedDiagram } from '../layout/diagram.js';
+import { prepareDiagramPages, type DiagramPages } from './diagram.js';
 import type { Owners } from '../labels/owners.js';
 import { preparePacketLabels, PyramidLabels, type PacketLabels } from '../labels/packet.js';
 import type { RouteIndex } from '../layout/route-index.js';
@@ -180,6 +182,7 @@ export interface PyramidBinding extends Resources {
 }
 
 interface ExplicitGeometry {
+  readonly drawing?: CheckedDiagram;
   readonly snapshot: CapturedSnapshot;
   readonly source: SceneSnapshot;
   readonly sourceChunks: readonly Chunk[];
@@ -193,7 +196,8 @@ interface ExplicitGeometry {
   readonly accents: ReadonlyMap<string, string>;
 }
 
-export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
+export interface ExplicitSceneBinding extends Resources, ExplicitGeometry, DirectPages {
+  readonly diagram?: DiagramPages;
   readonly docked: DockedSides | undefined;
   objectById(id: string): ObjectEntry | undefined;
   labels: Owners | undefined;
@@ -210,10 +214,13 @@ export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
     press?: PressGeometry,
     isCurrent?: () => boolean,
   ): ScenePatch;
+}
+
+export interface DirectPages {
   countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
   append(
     chunks: readonly number[],
-    mode: CameraView['mode'],
+    camera: CameraView,
     detail: AssemblyDetail,
     out: string[],
   ): number;
@@ -722,8 +729,16 @@ export function prepareScene(
   world: CompiledWorldPack,
   namespace: string,
   options: SceneOptions = {},
+  drawing?: CheckedDiagram,
 ): ExplicitSceneBinding {
-  const binding = prepareExplicit(snapshot, world, namespace, readSceneOptions(options));
+  const binding = prepareExplicit(
+    snapshot,
+    world,
+    namespace,
+    readSceneOptions(options),
+    undefined,
+    drawing,
+  );
   assertSnapshotUnchanged(binding);
   return binding;
 }
@@ -734,6 +749,7 @@ export function prepareExplicit(
   namespace: string,
   { budget, accents, enabled }: ResolvedSceneOptions,
   current?: ExplicitSceneBinding,
+  drawing?: CheckedDiagram,
 ): ExplicitSceneBinding {
   // Options on a borrowed snapshot change the presentation, not its target identity.
   if (current?.source === source) {
@@ -760,6 +776,7 @@ export function prepareExplicit(
       source,
       snapshot,
       targets,
+      ...(drawing && { drawing }),
       routing: validated.routing,
       routingEnabled: enabled,
       bounds,
@@ -776,7 +793,12 @@ export function prepareExplicit(
 
 // A pack change replaces recipes and pages without reopening host geometry.
 export function preparePages(
-  {
+  geometry: ExplicitGeometry,
+  world: CompiledWorldPack,
+  namespace: string,
+  budget: number | undefined,
+): ExplicitSceneBinding {
+  const {
     source,
     snapshot,
     targets,
@@ -787,12 +809,30 @@ export function preparePages(
     index,
     sourceChunks,
     sourceTables,
-  }: ExplicitGeometry,
-  world: CompiledWorldPack,
-  namespace: string,
-  budget: number | undefined,
-): ExplicitSceneBinding {
+  } = geometry;
   verifySnapshotBuffers(targets);
+  const { resources, register, registrations, templates, atlas } = prepareResources(
+    world,
+    budget !== undefined,
+  );
+  if (geometry.drawing) {
+    return {
+      ...geometry,
+      docked: undefined,
+      kind: 'explicit',
+      storage: 'snapshot',
+      world,
+      labels: undefined,
+      lod: undefined,
+      overview: undefined,
+      ...resources,
+      ...prepareDiagramPages(geometry.drawing, snapshot, namespace, register),
+      objectById: () => undefined,
+      patch() {
+        throw new RangeError('Diagram attributes cannot be patched');
+      },
+    };
+  }
   const {
     chunkOrigins,
     chunkNodeCounts,
@@ -812,10 +852,6 @@ export function preparePages(
       ? undefined
       : objects[slot - targets.containerCount];
   }
-  const { resources, register, registrations, templates, atlas } = prepareResources(
-    world,
-    budget !== undefined,
-  );
   const entity = (rank: number) => {
     const nodes = snapshot.nodes.length;
     return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
@@ -1093,7 +1129,7 @@ export function preparePages(
       }
       return count;
     },
-    append(chunks, mode, detail, out) {
+    append(chunks, { mode }, detail, out) {
       let offset = 0;
       let orderCount = 0;
       for (const index of chunks) {

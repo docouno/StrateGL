@@ -46,7 +46,10 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
   const catalog = engine.specimens;
   const installation = engine.interaction.installation;
   const targets = scene && specimenTargets(scene);
-  const absent = scene ? 'No matching instance in this scene' : 'Use Map ID in Controls';
+  const absent =
+    settings.scene === 'precomputed'
+      ? 'Use Map ID in Controls'
+      : 'No matching instance in this scene';
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 

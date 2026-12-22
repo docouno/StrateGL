@@ -132,6 +132,42 @@ test('changes view in place and clears shared IDs only when switching graphs', a
   expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
 });
 
+test('keeps map routes and authored paths separate on one surface', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  const scene = page.getByLabel('Scene preset');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const docked = await frame(page);
+  expect(docked.stats.edgeHighlight).toMatchObject({ edgeId: 'Cross', status: 'shown' });
+
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { viewMode: 'plan', edgeHighlight: null },
+  });
+  await button(page, 'Switch to B').click();
+  await button(page, 'No').click();
+  await waitIdle(page);
+  await expect(button(page, 'No')).toHaveAttribute('aria-pressed', 'true');
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+
+  await scene.selectOption('placement-modes');
+  await waitIdle(page);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('group', { name: 'Trace path' })).toHaveCount(0);
+  expect((await frame(page)).stats).toMatchObject({ viewMode: 'isometric', edgeHighlight: null });
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toEqual(docked.stats.edgeHighlight);
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
 for (const mode of ['plan', 'isometric'] as const) {
   test(`keeps a hidden route and limits focus restoration to one placement in ${mode}`, async ({
     page,

@@ -451,7 +451,7 @@ export function createPreviews(backend: RenderBackend): Previews {
           const top = Math.max(0, rect.y, clip.y);
           const right = Math.min(widthCss, rect.x + rect.width, clip.x + clip.width);
           const bottom = Math.min(heightCss, rect.y + rect.height, clip.y + clip.height);
-          // Input and labels share CSS coverage even if the GPU scissor rounds to zero.
+          // Input and map label placement share CSS coverage even if the GPU scissor rounds to zero.
           if (left >= right || top >= bottom) {
             continue;
           }

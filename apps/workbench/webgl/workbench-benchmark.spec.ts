@@ -241,3 +241,53 @@ test('enters the same benchmark profile from an inspected graph and restores it 
     ),
   ).toBe(true);
 });
+
+test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  for (const name of ['Switch to B', 'Hold for review', 'No']) {
+    await button(name).press('Enter');
+  }
+  await waitIdle(page);
+  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
+  const initialUrl = page.url();
+  const start = await page.evaluate(() => window.appTrace.frames.length);
+  await button('Run benchmark').press('Enter');
+  await page.waitForFunction(
+    (offset) =>
+      window.appTrace.frames
+        .slice(offset)
+        .some(
+          ({ stats }) =>
+            stats.viewMode === 'isometric' &&
+            stats.visibleInstances === 10001 &&
+            stats.chunkUploads > 0,
+        ),
+    start,
+    { polling: 25, timeout: 90000 },
+  );
+  await button('Cancel benchmark').press('Enter');
+  await waitIdle(page);
+  const report = await downloadReport(page);
+  expect(report.status).toBe('invalid');
+  expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);
+  expect(report.profile).toMatchObject(profile);
+  expect(report.warmInit.length).toBeGreaterThan(0);
+  expect(page.url()).toBe(initialUrl);
+  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button('Hold for review')).toBeEnabled();
+  const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
+  expect(restored).toMatchObject({
+    stats: { viewMode: 'plan', visibleInstances: 5 },
+    selection: [],
+    focusedId: null,
+  });
+  expect(restored.unit.x - restored.origin.x).toBe(48);
+  await button('No').press('Enter');
+  await waitIdle(page);
+  expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
+    restored.stats.submittedInstances + 12,
+  );
+});

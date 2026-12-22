@@ -221,7 +221,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   }
   const snapshot = source.scene;
   expect(snapshot).toBe(vi.mocked(packScene).mock.results[0]!.value);
-  if ('source' in snapshot) {
+  if (!('schemaVersion' in snapshot)) {
     throw new Error('Expected local snapshot');
   }
   expect(snapshot.edges).toEqual(scene.edges);

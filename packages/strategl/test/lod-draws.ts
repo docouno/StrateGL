@@ -107,7 +107,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     {},
     true,
     undefined,
-    binding.kind === 'explicit' ? binding.docked : undefined,
+    binding.kind === 'explicit' ? binding : undefined,
   );
   function instanceCount(id: string, frame: RenderFrame) {
     const chunk = pages.get(id)!;

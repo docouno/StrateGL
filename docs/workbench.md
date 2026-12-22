@@ -26,6 +26,16 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+## Read a routed plan
+
+Open `/?scene=routed-plan&mode=plan&drawer=controls`. At 1280 × 720, follow **Ready?** down to **Apply** or right to **Skip**. Both routes meet before **Record result** and continue to **Done**. Under **Trace path**, try **Yes**, **No** and **Clear**. Only the chosen branch and the common tail should light up.
+
+Under **Go to step**, choose **Apply** with the pointer or keyboard. **Switch to B** widens the selected step to fit “Apply the reviewed changes” and moves the neighboring branch. Selection and focus stay on the same ID. The path clears. Switch back to A, choose **Skip**, then switch to B again. Its replacement, **Hold for review**, starts unselected. The [source strategy](../apps/workbench/src/routed-plan.ts) computes this geometry from the two input versions.
+
+Drag to pan and scroll to zoom. Below 48 CSS pixels per unit, choose **Overview · Zoom in to read** or **Read plan** to restore reading size. On a small screen the camera centers the focused or selected step, or the first step if necessary. Use the step buttons to visit the rest. These reading commands collapse the metrics panel. The drawer closes if it would obscure the destination.
+
+This preset always uses plan. Map names and edge routing controls apply again when you return to their maps. Running and cancelling the benchmark restores the current diagram revision with no path selected. Reloading or visiting the preset again starts at A. See the [diagram API](plan-diagrams.md) for admission limits and editing behavior.
+
 ## Progressive opening
 
 Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
@@ -84,9 +94,9 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
-| `mode` | `isometric`, `plan` | `isometric` |
+| `mode` | `isometric`, `plan` | `plan` for `routed-plan`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |

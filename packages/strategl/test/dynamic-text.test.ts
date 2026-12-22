@@ -7,7 +7,8 @@ import { bindOwners, readLabelInput } from '../src/labels/owners.js';
 import { createLabelPlacer } from '../src/labels/placement.js';
 import { Atlas } from '../src/labels/atlas.js';
 import { DynamicText } from '../src/labels/dynamic-text.js';
-import { fontPixels, type Glyph } from '../src/labels/font.js';
+import { fontPixels } from '../src/labels/font-pixels.js';
+import type { Glyph } from '../src/labels/font.js';
 
 function fixture() {
   let last = '';

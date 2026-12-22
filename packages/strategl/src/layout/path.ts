@@ -1,6 +1,7 @@
+import { isDistinctLineSpan, pointAt } from '../segment.js';
 import { finite } from '../finite.js';
 import { pathSpanColumns, type PathSpanColumns, type PathSpanRow } from './columns.js';
-import { axisRange, cellAt, readSlice, type AxisRange } from './grid.js';
+import { axisRange, boundary, cellAt, readSlice, type AxisRange } from './grid.js';
 import type { Point } from './model.js';
 import { forEachRow, uint32 } from './validation.js';
 
@@ -14,6 +15,38 @@ export interface PathSegment extends PathSpanRow {
 
 export function pathParameter(start: number, end: number, position: number): number {
   return position === start ? 0 : position === end ? 1 : (position - start) / (end - start);
+}
+
+function cuts(
+  start: number,
+  end: number,
+  from: number,
+  to: number,
+  first: number,
+  last: number,
+): boolean {
+  const a = pathParameter(start, end, first);
+  const b = pathParameter(start, end, last);
+  if (!(a > 0 && b < 1 && (first === last || a < b))) {
+    return false;
+  }
+  const left = pointAt(start - from, end - from, a);
+  const right = pointAt(start - to, end - to, b);
+  return start < end
+    ? isDistinctLineSpan(start - from, left) && isDistinctLineSpan(right, end - to)
+    : isDistinctLineSpan(left, start - from) && isDistinctLineSpan(end - to, right);
+}
+
+/** At most Uint32 cells. Full interior slices are 16 units apart, so
+ * only the two partial ends can collapse. Check both path orientations. */
+export function representablePath({ origin, min, max, first, last }: AxisRange): boolean {
+  const lo = boundary(origin, first);
+  if (first === last) {
+    return isDistinctLineSpan(min - lo, max - lo);
+  }
+  const next = boundary(origin, first + 1);
+  const hi = boundary(origin, last);
+  return cuts(min, max, lo, hi, next, hi) && cuts(max, min, hi, lo, hi, next);
 }
 
 /** One descriptor per input segment, even when it crosses billions of cells. */

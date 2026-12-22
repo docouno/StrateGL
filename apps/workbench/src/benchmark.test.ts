@@ -265,6 +265,7 @@ async function runSimulatedFrames(
     specimens: [],
     highlightedEdgeId: null,
     setEdgeHighlight: vi.fn(),
+    setDiagramHighlight: vi.fn(),
     setGraph: vi.fn(),
     revokeGraph: vi.fn(),
     patchAttribute: vi.fn(),
@@ -289,7 +290,7 @@ async function runSimulatedFrames(
       setHover: vi.fn(),
     },
     setScene(scene) {
-      if (!scene || 'source' in scene) {
+      if (!scene || !('schemaVersion' in scene)) {
         throw new Error('The benchmark requires a local scene');
       }
       count = scene.nodes.length + scene.landmarks.length;

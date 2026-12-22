@@ -1,16 +1,8 @@
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { GLYPH_COUNT, glyphIndex, glyphTable, kernPairs } from '../src/labels/font-data.js';
-import {
-  FONT_HEIGHT,
-  FONT_RANGE,
-  FONT_WIDTH,
-  fontPixels,
-  isBaseText,
-  measureLabel,
-  writeGlyphs,
-  type Glyph,
-} from '../src/labels/font.js';
+import { GLYPH_COUNT, glyphIndex, glyphTable, kernPairs } from '../src/labels/font-metrics.js';
+import { FONT_HEIGHT, FONT_RANGE, FONT_WIDTH, fontPixels } from '../src/labels/font-pixels.js';
+import { isBaseText, measureLabel, writeGlyphs, type Glyph } from '../src/labels/font.js';
 
 it('decodes the linear MSDF once and only when requested', () => {
   const decode = vi.spyOn(globalThis, 'atob');
@@ -26,20 +18,38 @@ it('decodes the linear MSDF once and only when requested', () => {
   );
 });
 
+const chars = (start: number, end: number) =>
+  Array.from({ length: end - start + 1 }, (_, i) => String.fromCharCode(i + start)).join('');
+const alphabet = chars(32, 126) + chars(0x400, 0x45f) + chars(0x490, 0x491);
+it('keeps both glyph edges ordered for viewport clipping after kerning', () => {
+  const glyphs: Glyph[] = [];
+  let advance = Infinity;
+  for (const a of alphabet.trim()) {
+    for (const b of alphabet.trim()) {
+      for (const pair of [a + b, a + ' ' + b]) {
+        writeGlyphs(measureLabel(pair)!, glyphs);
+        advance = Math.min(
+          advance,
+          glyphs[1]!.left - glyphs[0]!.left,
+          glyphs[1]!.right - glyphs[0]!.right,
+        );
+      }
+    }
+  }
+  expect(advance).toBeGreaterThan(0);
+});
+
 it('bounds all base glyphs and keeps texel padding between all UV rectangles', () => {
-  const chars = (start: number, end: number) =>
-    Array.from({ length: end - start + 1 }, (_, i) => String.fromCharCode(i + start)).join('');
-  const text = chars(32, 126) + chars(0x400, 0x45f) + chars(0x490, 0x491);
   expect(GLYPH_COUNT).toBe(193);
-  expect(isBaseText(text)).toBe(true);
+  expect(isBaseText(alphabet)).toBe(true);
   const table = glyphTable();
   expect(table.length).toBe(193 * 9);
   expect(table.every(Number.isFinite)).toBe(true);
-  for (let i = 0; i < text.length; i++) {
-    expect(glyphIndex(text.charCodeAt(i))).toBe(i);
+  for (let i = 0; i < alphabet.length; i++) {
+    expect(glyphIndex(alphabet.charCodeAt(i))).toBe(i);
     expect(table[i * 9]).toBeGreaterThan(0);
   }
-  const m = measureLabel(text)!;
+  const m = measureLabel(alphabet)!;
   const glyphs: Glyph[] = [];
   writeGlyphs(m, glyphs);
   expect(glyphs).toHaveLength(192);

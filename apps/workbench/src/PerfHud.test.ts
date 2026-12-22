@@ -1,9 +1,17 @@
 import { act, render, screen } from '@testing-library/react';
-import { createElement } from 'react';
+import { createElement, useState } from 'react';
 import type { EdgeHighlight, EngineStats } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
+
+function renderHud(monitor: PerfMonitor) {
+  function Hud() {
+    const [expanded, onExpandedChange] = useState(false);
+    return createElement(PerfHud, { monitor, source: null, expanded, onExpandedChange });
+  }
+  return render(createElement(Hud));
+}
 
 function setup(pyramid: EngineStats['pyramid'] = null) {
   const host = document.createElement('div');
@@ -209,7 +217,7 @@ it('drops the previous graph metrics immediately when access is revoked', async 
 
 it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, source: null }));
+  const hud = renderHud(monitor);
   await act(() => frame(10, null, true, 154, 158));
   expect(screen.getByRole('status').textContent).toBe(
     'Overview needs 158 instances. Limit is 154.',
@@ -223,7 +231,7 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
 
 it('uses the final demand of each idle frame for the map data warning', async () => {
   const { monitor, frame, publishDemand } = setup();
-  const hud = render(createElement(PerfHud, { monitor, source: null }));
+  const hud = renderHud(monitor);
   publishDemand(0);
   for (const [index, budgetBlocked] of [0, 4, 0].entries()) {
     await act(() => {
@@ -246,7 +254,7 @@ it('uses the final demand of each idle frame for the map data warning', async ()
 
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor, source: null }));
+  const hud = renderHud(monitor);
   act(() => screen.getByRole('button').click());
   const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
   await act(() => frame(10, null, false, 154));
@@ -273,7 +281,7 @@ it.each([true, false])(
   'switches from a failed read to a budget warning without a new frame (idle %s)',
   async (idle) => {
     const { monitor, frame, publishDemand } = setup();
-    const hud = render(createElement(PerfHud, { monitor, source: null }));
+    const hud = renderHud(monitor);
     await act(() => frame(10, null, idle));
     publishDemand(0, 1);
     await act(() => frame(26, 16, idle));

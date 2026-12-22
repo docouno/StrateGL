@@ -22,12 +22,12 @@ export interface EdgeHighlight {
 }
 
 export interface RequestedEdge {
+  install(backend: RouteBackend, isCurrent: () => boolean): void;
+  release(backend: RouteBackend): void;
   readonly edgeId: string;
   readonly cost: number;
   readonly doors?: ReadonlySet<LayoutContact>;
   anchors: RouteAnchors | undefined;
-  install(backend: RouteBackend, isCurrent: () => boolean): void;
-  release(backend: RouteBackend): void;
   admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
   append(out: string[]): void;
 }
@@ -157,8 +157,8 @@ function routePages(
   anchors?: RequestedEdge['anchors'],
   doors?: readonly LayoutContact[],
 ): RequestedEdge {
-  let pending: Map<string, RouteCell> | undefined = sliced?.cells;
-  const pages: string[] = [];
+  let pending = sliced?.cells;
+  const overlay = createRouteOverlay();
   return {
     edgeId,
     cost: sliced?.cost ?? 0,
@@ -169,16 +169,41 @@ function routePages(
       if (!pending) {
         return;
       }
-      for (const [key, { originU, originV, rows }] of pending) {
+      for (const [key, cell] of pending) {
         if (!isCurrent()) {
           return;
         }
-        const id = 'route:' + key;
-        pages.push(id);
-        backend.setChunk(id, { originU, originV, geometryRevision: 0 });
-        if (!isCurrent()) {
-          return;
-        }
+        overlay.add(backend, isCurrent, key, cell);
+      }
+      pending = undefined;
+    },
+    release(backend) {
+      pending = undefined;
+      this.anchors = undefined;
+      overlay.release(backend);
+    },
+    append(out) {
+      for (let i = 0; i < overlay.pages.length; i++) {
+        out.push(overlay.pages[i]!);
+      }
+    },
+  };
+}
+
+/** Keep only installed page IDs once the backend owns the line data. */
+export function createRouteOverlay(): {
+  readonly pages: readonly string[];
+  add(backend: RouteBackend, isCurrent: () => boolean, key: string, cell: RouteCell): string;
+  release(this: void, backend: RouteBackend): void;
+} {
+  const pages: string[] = [];
+  return {
+    pages,
+    add(backend, isCurrent, key, { originU, originV, rows }) {
+      const id = 'route:' + key;
+      pages.push(id);
+      backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+      if (isCurrent()) {
         backend.setOverlay(id, {
           revision: 0,
           polylines: [
@@ -186,18 +211,11 @@ function routePages(
           ],
         });
       }
-      pending = undefined;
+      return id;
     },
     release(backend) {
-      pending = undefined;
-      this.anchors = undefined;
       while (pages.length) {
         backend.setChunk(pages.pop()!, null);
-      }
-    },
-    append(out) {
-      for (let i = 0; i < pages.length; i++) {
-        out.push(pages[i]!);
       }
     },
   };

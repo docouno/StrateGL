@@ -19,6 +19,7 @@ import {
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
 import { placementGraph } from './placement-graph.js';
+import { routedPlan } from './routed-plan.js';
 import { precomputedScene } from './precomputed.js';
 import { defaultSettings, type PlacedPreset, type Settings } from './settings.js';
 
@@ -68,6 +69,9 @@ export function prepareSource(
   revision: number,
   onMapAbort: () => void,
 ) {
+  if (scene === 'routed-plan') {
+    return routedPlan('A', revision);
+  }
   if (scene === 'precomputed') {
     return precomputedScene(onMapAbort);
   }

@@ -5,7 +5,7 @@ import {
   type EdgeHighlight,
   type RequestedEdge,
 } from './routing.js';
-import { check, isPlainObject } from '../guards.js';
+import { check, hasPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
   type RuntimeAccessibilityHandle,
@@ -37,6 +37,14 @@ import {
 } from '../labels/owners.js';
 import { DynamicText } from '../labels/dynamic-text.js';
 import { createLabelPlacer, type LabelPlacer } from '../labels/placement.js';
+import type { PlanDiagram } from '../layout/diagram-model.js';
+import { checkDiagram } from '../layout/diagram.js';
+import {
+  isDiagram,
+  packDiagram,
+  prepareDiagramHighlight,
+  type DiagramHighlight,
+} from './diagram.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -170,6 +178,15 @@ export interface PyramidSceneOptions {
 type CameraMap = Pick<PyramidVersion, 'source' | 'view'>;
 
 export type EngineOptions = (
+  | {
+      readonly scene: PlanDiagram;
+      readonly graph?: never;
+      readonly viewMode?: 'plan';
+      readonly labels?: never;
+      readonly lod?: never;
+      readonly routing?: never;
+      readonly containerAccents?: never;
+    }
   | (SceneOptions & { readonly scene: SceneSnapshot; readonly graph?: never })
   | (PyramidSceneOptions & { readonly scene: PyramidScene; readonly graph?: never })
   | (GraphOptions & { readonly graph: GraphSource; readonly scene?: never })
@@ -182,7 +199,7 @@ export type EngineOptions = (
   readonly viewMode?: ViewMode;
   readonly theme?: WorldTheme;
   readonly monochrome?: boolean;
-  /** Show the current scene's labels from the first frame. Defaults to true. */
+  /** Show map names from the first frame. Defaults to true. Diagram text follows zoom. */
   readonly labelsVisible?: boolean;
   readonly reducedMotion?: ReducedMotion;
   readonly interaction?: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
@@ -192,7 +209,7 @@ export type EngineOptions = (
 };
 
 export interface EngineInteraction {
-  /** The active graph or pyramid installation. An explicit snapshot has no token. */
+  /** The active graph or pyramid installation. Snapshots and diagrams have no token. */
   readonly installation: GraphInstallation | PyramidNavigation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
@@ -245,15 +262,19 @@ export interface Engine {
   readonly interaction: EngineInteraction;
   readonly highlightedEdgeId: string | null;
   setEdgeHighlight(edgeId: string | null): void;
+  /** Highlight the supplied connections on the installed diagram. Pass [] to clear. */
+  setDiagramHighlight(connectionIds: readonly string[]): void;
   readonly specimens: readonly AssemblySpecimen[];
   setGraph(source: GraphSource, options: GraphOptions): GraphInstallation;
   revokeGraph(): void;
+  /** Validate and copy the sheet, enter plan view and clear the highlighted path. */
+  setScene(scene: PlanDiagram): void;
   setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   setScene(scene: null): void;
   /** Replace the names on a placed snapshot without changing geometry or interaction. */
   setLabels(labels: readonly MapLabel[]): void;
-  /** Change visibility without replacing names, including while a map loads. */
+  /** Change map name visibility, including during loading. Diagram text is independent. */
   setLabelsVisible(visible: boolean): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
@@ -283,6 +304,11 @@ type Fit = {
   readonly automatic: boolean;
 };
 const borrowed = new WeakSet<SceneSnapshot>();
+type RequestedRoute = RequestedEdge | DiagramHighlight;
+
+function mapEdge(route: RequestedRoute | undefined): RequestedEdge | undefined {
+  return route && 'edgeId' in route ? route : undefined;
+}
 
 function fitTargetBounds(
   bounds: Bounds,
@@ -371,13 +397,32 @@ export function installEngine(
 ): Engine {
   let view: (Window & typeof globalThis) | null = mountView(container, startup);
   const asynchronous = startup !== undefined;
-  check(isPlainObject(options), 'Expected engine options');
+  check(hasPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
   const hasScene = initial !== undefined && initial !== null;
   const hasGraph = graph !== undefined && graph !== null;
   check(hasScene !== hasGraph, 'Expected exactly one scene or graph');
-  const isPyramid = hasScene && isSource(initial);
-  const snapshot = hasScene && !isPyramid ? initial : null;
+  if (hasGraph) {
+    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
+  }
+  const hasDiagram = isDiagram(initial);
+  if (hasDiagram) {
+    check(
+      options.viewMode === undefined || options.viewMode === 'plan',
+      'Diagrams require plan view',
+    );
+    check(
+      options.routing === undefined &&
+        options.containerAccents === undefined &&
+        options.lod === undefined &&
+        options.labels === undefined,
+      'Diagrams do not accept map options',
+    );
+  }
+  const drawing = hasDiagram ? checkDiagram(initial) : undefined;
+  const source = hasDiagram ? packDiagram(drawing!) : initial;
+  const isPyramid = source !== undefined && source !== null && isSource(source);
+  const snapshot = source && !isPyramid ? source : null;
   check(
     snapshot !== null || options.routing === undefined,
     'Routing requires a packed layout snapshot',
@@ -393,9 +438,6 @@ export function installEngine(
     'Invalid onPyramidStateChange callback',
   );
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
-  if (hasGraph) {
-    check(options.labels === undefined, 'Progressive graphs do not accept the labels option');
-  }
   const initialBudget = isPyramid ? sourceBudget(options) : undefined;
   const interactionSettings = prepareInteractionSettings(options.interaction, isPyramid);
   const initialInteraction = interactionSettings.initial;
@@ -429,7 +471,15 @@ export function installEngine(
   const lifecycle = new view.AbortController();
   const clock: FrameClock = {
     now: () => view!.performance.now(),
-    requestFrame: (fn) => view!.requestAnimationFrame(fn),
+    requestFrame(fn) {
+      const owner = loop;
+      const target = view!;
+      const id = target.requestAnimationFrame(fn);
+      if (disposed || owner !== loop) {
+        target.cancelAnimationFrame(id);
+      }
+      return id;
+    },
     cancelFrame: (id) => view!.cancelAnimationFrame(id),
     setTimer: (fn, delay) => view!.setTimeout(fn, delay),
     clearTimer: (id) => view!.clearTimeout(id),
@@ -484,7 +534,7 @@ export function installEngine(
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
-  let frameQueued = false;
+  let frameStatus: 'idle' | 'pending' | 'requested' = 'idle';
   let preparing = false;
   let continuous = false;
   let reduce = false;
@@ -495,7 +545,7 @@ export function installEngine(
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
-  const mode = options.viewMode;
+  const mode = hasDiagram ? 'plan' : options.viewMode;
   // The pose belongs to the last displayed map, even while a replacement
   // is pending. Never keep that map's data or access version alive here.
   let cameraMap: CameraMap | undefined;
@@ -591,9 +641,9 @@ export function installEngine(
   }
   let world = compileWorldPack(options.worldPack ?? Prisms);
   let worldPack = getWorldPackSnapshot(world);
-  const initialLabels = snapshot ? sceneLabels(options) : [];
+  const initialLabels = snapshot && !drawing ? sceneLabels(options) : [];
   let scene: SceneBinding | null = snapshot
-    ? prepareScene(snapshot, world, 'scene:0', options)
+    ? prepareScene(snapshot, world, 'scene:0', drawing ? {} : options, drawing)
     : null;
   if (snapshot && scene?.kind === 'explicit') {
     scene.labels = bindLabels(scene, initialLabels);
@@ -618,8 +668,9 @@ export function installEngine(
     heightCss: 0,
   };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
-  let requested: RequestedEdge | undefined;
-  let residentEdge: RequestedEdge | undefined;
+  let requested: RequestedRoute | undefined;
+  let diagramCommand = 0;
+  let residentRoute: RequestedRoute | undefined;
   let patchGeneration = 0;
   const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const sample: Mutable<FrameStats> = {
@@ -641,8 +692,11 @@ export function installEngine(
     attributeUploadBytes: 0,
   };
   const initialPaint = worldPalette(world, camera.mode, theme, monochrome);
+  // A nested command can move the live camera and return it to the same
+  // pose before validation. Keep one view for picking, uploads and drawing.
+  const frameCamera = { ...presented };
   const submission: Mutable<RenderFrame> = {
-    camera,
+    camera: frameCamera,
     widthPx: 0,
     heightPx: 0,
     chunks: drawIds,
@@ -749,10 +803,19 @@ export function installEngine(
       camera.widthCss > 0 &&
       camera.heightCss > 0
     ) {
-      frameQueued = true;
-      if (!deferredSurfaceFrame) {
-        loop.invalidate();
+      if (frameStatus === 'idle') {
+        frameStatus = 'pending';
       }
+      scheduleFrame();
+    }
+  }
+
+  // Registering a frame can itself enter setScene. Publish the entire
+  // binding first and coalesce any work requested during registration.
+  function scheduleFrame(): void {
+    if (frameStatus === 'pending' && !deferredSurfaceFrame && !mutationDepth) {
+      frameStatus = 'requested';
+      loop.invalidate();
     }
   }
 
@@ -768,12 +831,13 @@ export function installEngine(
   function stopFrames(): void {
     deferredSurfaceFrame = false;
     continuous = false;
-    if (frameQueued) {
-      loop.dispose();
-      frameQueued = false;
+    if (frameStatus !== 'idle') {
+      const previous = loop;
+      frameStatus = 'idle';
       if (!disposed) {
         loop = createFrameLoop(frame, clock);
       }
+      previous.dispose();
     }
   }
 
@@ -895,7 +959,11 @@ export function installEngine(
     } finally {
       mutationDepth--;
       if (mutationDepth === 0) {
-        flushStateNotification();
+        try {
+          flushStateNotification();
+        } finally {
+          scheduleFrame();
+        }
       }
     }
   }
@@ -1000,7 +1068,7 @@ export function installEngine(
     if (deferredSurfaceFrame) {
       deferredSurfaceFrame = false;
       frame(clock.now());
-    } else if (wasAwaiting && frameQueued) {
+    } else if (wasAwaiting && frameStatus !== 'idle') {
       invalidate();
     } else if (wasAwaiting && presentedView()) {
       input?.flush(true);
@@ -1089,12 +1157,6 @@ export function installEngine(
     );
   }
 
-  let frameMode: ViewMode;
-  let frameCenterU: number;
-  let frameCenterV: number;
-  let frameZoom: number;
-  let frameWidthCss: number;
-  let frameHeightCss: number;
   let frameShape: number;
   let frameInteraction: number;
   let frameCache: number | undefined;
@@ -1105,13 +1167,19 @@ export function installEngine(
   let frameReduced: boolean;
   let framePatched = false;
 
+  function releaseRoute(renderer: OwnedWebGL2Backend): void {
+    const previous = residentRoute;
+    residentRoute = undefined;
+    previous?.release(renderer);
+  }
+
   function captureFrameView(): void {
-    frameMode = camera.mode;
-    frameCenterU = camera.centerU;
-    frameCenterV = camera.centerV;
-    frameZoom = camera.zoom;
-    frameWidthCss = camera.widthCss;
-    frameHeightCss = camera.heightCss;
+    frameCamera.mode = camera.mode;
+    frameCamera.centerU = camera.centerU;
+    frameCamera.centerV = camera.centerV;
+    frameCamera.zoom = camera.zoom;
+    frameCamera.widthCss = camera.widthCss;
+    frameCamera.heightCss = camera.heightCss;
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
     frameCache = cache?.revision;
@@ -1135,12 +1203,12 @@ export function installEngine(
 
   function frameNonTextIntact(): boolean {
     return (
-      camera.mode === frameMode &&
-      camera.centerU === frameCenterU &&
-      camera.centerV === frameCenterV &&
-      camera.zoom === frameZoom &&
-      camera.widthCss === frameWidthCss &&
-      camera.heightCss === frameHeightCss &&
+      camera.mode === frameCamera.mode &&
+      camera.centerU === frameCamera.centerU &&
+      camera.centerV === frameCamera.centerV &&
+      camera.zoom === frameCamera.zoom &&
+      camera.widthCss === frameCamera.widthCss &&
+      camera.heightCss === frameCamera.heightCss &&
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
       cache?.revision === frameCache &&
@@ -1160,7 +1228,7 @@ export function installEngine(
   }
 
   function frame(now: number): void {
-    frameQueued = false;
+    frameStatus = 'idle';
     const replacement = graphHost.pending;
     let binding = replacement?.binding ?? scene;
     let overlay = replacement?.highlights ?? highlights;
@@ -1251,6 +1319,7 @@ export function installEngine(
       submission.heightPx = heightPx;
       submission.views = previews!.collect(camera.widthCss, camera.heightCss, theme, monochrome);
       captureFrameView();
+      let cells: readonly number[] = chunks;
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
@@ -1321,14 +1390,19 @@ export function installEngine(
       } else {
         check(binding.kind === 'explicit', 'Missing resident index');
         const pitch = camera.cellPitchCss(1);
-        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera);
-        queryFrustumChunks(binding.index, camera, frustum);
-        visible = binding.countVisible(camera, chunks, frustum.marginCss);
+        const paint = preparePaint(pitch);
+        frustum.marginCss =
+          binding.diagram?.marginCss(frameCamera.zoom) ?? strokeMarginCss(paint, frameCamera);
+        queryFrustumChunks(binding.index, frameCamera, frustum);
+        if (binding.diagram) {
+          cells = binding.diagram.prepareCells(frameCamera, chunks);
+        }
+        visible = binding.countVisible(frameCamera, chunks, frustum.marginCss);
         if (!frameReady()) {
           continuous = false;
           return;
         }
-        detail = chooseDetail(directDetail, visible, pitch);
+        detail = binding.diagram ? 'full' : chooseDetail(directDetail, visible, pitch);
       }
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
@@ -1336,12 +1410,12 @@ export function installEngine(
         !shown ||
         shownShape !== shapeRevision ||
         (candidate ? candidate.detailChanged : directDetail !== detail) ||
-        presented.mode !== camera.mode ||
-        presented.zoom !== camera.zoom ||
-        presented.centerU !== camera.centerU ||
-        presented.centerV !== camera.centerV ||
-        presented.widthCss !== camera.widthCss ||
-        presented.heightCss !== camera.heightCss ||
+        presented.mode !== frameCamera.mode ||
+        presented.zoom !== frameCamera.zoom ||
+        presented.centerU !== frameCamera.centerU ||
+        presented.centerV !== frameCamera.centerV ||
+        presented.widthCss !== frameCamera.widthCss ||
+        presented.heightCss !== frameCamera.heightCss ||
         previewsDirty ||
         sample.dpr !== dpr;
       const controlledId =
@@ -1352,7 +1426,7 @@ export function installEngine(
           (candidate?.targets.visible(controlledId) ?? true);
       const hover =
         changed || input!.hoverPending
-          ? input!.prepareHover(camera, detail, recheckHover)
+          ? input!.prepareHover(frameCamera, detail, recheckHover)
           : undefined;
       if (!frameReady() || !frameViewIntact()) {
         continuous = false;
@@ -1373,9 +1447,19 @@ export function installEngine(
         }
         return;
       }
-      if (updates) {
-        stagedHighlights = overlay;
-        batchHighlights(() => overlay!.apply(updates));
+      const sheet = binding.kind === 'explicit' && binding.diagram;
+      if (updates || sheet) {
+        if (updates) {
+          stagedHighlights = overlay;
+        }
+        batchHighlights(() => {
+          if (updates) {
+            overlay!.apply(updates);
+          }
+          if (sheet) {
+            overlay!.prepareSheet(cells);
+          }
+        });
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
           if (frameReady()) {
@@ -1394,32 +1478,36 @@ export function installEngine(
               trace,
               binding.snapshot,
               candidate!,
-              camera,
+              frameCamera,
               preparedLod!.mandatoryRemaining,
-              residentEdge,
+              mapEdge(residentRoute),
             )
           : requested;
-      const edge = typeof prepared === 'string' ? undefined : prepared;
+      const route = typeof prepared === 'string' ? undefined : prepared;
+      const edge = mapEdge(route);
       let edgeStatus: EdgeHighlight['status'] | undefined =
         typeof prepared === 'string' ? prepared : undefined;
-      if (edge !== residentEdge) {
+      // An interrupted upload can leave the new path cached for a camera
+      // that was never presented. Check for missing pages even on a retry
+      // at the last presented camera.
+      if (route !== residentRoute || (sheet && route)) {
         renderer.batchSceneChunks(() => {
-          const previous = residentEdge;
-          residentEdge = undefined;
-          previous?.release(renderer);
+          if (route !== residentRoute) {
+            releaseRoute(renderer);
+          }
           // A pack change replaces the local binding but preserves the
           // requested path. Text-only changes keep the same map detail cut.
           const isCurrent = () =>
             !backendFailed() &&
             (trace
               ? stillCurrent() && trace.edge === selected && frameNonTextIntact()
-              : requested === edge);
-          if (edge && isCurrent()) {
-            residentEdge = edge;
-            edge.install(renderer, isCurrent);
-            if (residentEdge === edge && !isCurrent()) {
-              residentEdge = undefined;
-              edge.release(renderer);
+              : requested === route);
+          if (route && isCurrent()) {
+            residentRoute = route;
+            route.install(renderer, isCurrent, cells, frameCamera.zoom);
+            if (residentRoute === route && !isCurrent()) {
+              residentRoute = undefined;
+              route.release(renderer);
             }
           }
         }, true);
@@ -1448,13 +1536,22 @@ export function installEngine(
         expected = rows;
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
-        let draws = binding.append(chunks, camera.mode, detail, drawIds);
+        let draws = binding.append(chunks, frameCamera, detail, drawIds);
+        // The visible cells are an ordered subset of the step owners.
+        // A remote owner can have a cached perimeter from an earlier view.
+        let cell = 0;
         for (const index of chunks) {
-          draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+          const inside = !sheet || cells[cell] === index;
+          if (sheet && inside) {
+            cell++;
+          }
+          draws = highlights!.append(index, frameCamera.mode, detail, drawIds, draws, inside);
         }
         drawIds.length = draws;
-        if (edge) {
-          edgeStatus = edge.admit(camera, Infinity);
+        if (route && 'appendVisible' in route) {
+          route.appendVisible(cells, frameCamera.zoom, drawIds);
+        } else if (edge) {
+          edgeStatus = edge.admit(frameCamera, Infinity);
           if (edgeStatus === 'shown') {
             edge.append(drawIds);
           }
@@ -1486,7 +1583,9 @@ export function installEngine(
             dynamic,
             canSubmit,
           )
-        : undefined;
+        : binding.kind === 'explicit'
+          ? binding.diagram?.prepareText(submission, chunks)
+          : undefined;
       // Font and canvas callbacks can invalidate this attempt, even if a
       // toggle restores the original value before measurement returns.
       if (!canSubmit() || dynamic?.cancelled) {
@@ -1554,7 +1653,7 @@ export function installEngine(
       }
       lodFrame = preparedLod;
       lodFrame?.commit();
-      if (text) {
+      if (text && labels) {
         placer!.commit();
       } else {
         placer?.clearShown();
@@ -1582,19 +1681,19 @@ export function installEngine(
       } else {
         sample.edgeHighlight = null;
       }
-      sample.viewMode = camera.mode;
+      sample.viewMode = frameCamera.mode;
       sample.visibleInstances = visible;
       sample.detail = candidate?.detail ?? detail;
       sample.dpr = dpr;
       sample.chunkUploads = renderer.chunkUploads;
       sample.previewChunkUploads = renderer.previewChunkUploads;
       sample.attributeUploadBytes = renderer.attributeUploadBytes;
-      presented.mode = camera.mode;
-      presented.centerU = camera.centerU;
-      presented.centerV = camera.centerV;
-      presented.zoom = camera.zoom;
-      presented.widthCss = camera.widthCss;
-      presented.heightCss = camera.heightCss;
+      presented.mode = frameCamera.mode;
+      presented.centerU = frameCamera.centerU;
+      presented.centerV = frameCamera.centerV;
+      presented.zoom = frameCamera.zoom;
+      presented.widthCss = frameCamera.widthCss;
+      presented.heightCss = frameCamera.heightCss;
       previews!.commit();
       previewsDirty = false;
       shownShape = shapeRevision;
@@ -1755,7 +1854,7 @@ export function installEngine(
       }
       candidate = undefined;
       preparing = false;
-      continuous = committedFrame && frameQueued;
+      continuous = committedFrame && frameStatus !== 'idle';
       if (stagedHighlights && stagedHighlights === highlights) {
         batchHighlights(() => highlights!.sync(controller!.getHighlights()));
       }
@@ -1834,7 +1933,7 @@ export function installEngine(
     sample.previewChunkUploads = 0;
   }
 
-  function detachController(): HTMLElement | undefined {
+  function detachController() {
     unsubscribe?.();
     unsubscribe = undefined;
     clearListeners?.();
@@ -1844,14 +1943,23 @@ export function installEngine(
     interaction.revoke();
     controller = null;
     presentation = undefined;
-    input?.dispose();
+    const oldInput = input;
     input = undefined;
-    return tree?.detach();
+    const root = tree?.detach();
+    return {
+      remove() {
+        try {
+          oldInput?.dispose();
+        } finally {
+          root?.remove();
+        }
+      },
+    };
   }
 
   function clearSceneBindings(nextFit: Fit | null): {
     readonly previous: SceneBinding | null;
-    readonly edge: RequestedEdge | undefined;
+    readonly edge: RequestedRoute | undefined;
     readonly disposeHighlights: () => void;
     readonly pending: { abort(): void } | undefined;
     readonly pose: CameraPose | undefined;
@@ -1909,8 +2017,8 @@ export function installEngine(
     if (previous?.kind === 'explicit') {
       borrowed.delete(previous.source);
     }
-    const edge = residentEdge;
-    residentEdge = undefined;
+    const edge = residentRoute;
+    residentRoute = undefined;
     requested = undefined;
     // Both layers may still own GPU pages during a frame publication.
     // Release them in the same backend batch as the outgoing scene.
@@ -1924,11 +2032,30 @@ export function installEngine(
   function releaseSceneResources(
     renderer: OwnedWebGL2Backend | null,
     outgoing: ReturnType<typeof clearSceneBindings>,
-    tree: HTMLElement | undefined,
+    detached: ReturnType<typeof detachController> | undefined,
     clearPreviews: boolean,
   ): void {
-    try {
-      renderer?.commitSceneChunks(() => {
+    const previousInput = input;
+    // Cancelling a frame, releasing capture or removing a focused tree can
+    // install another scene. Clear the outgoing pages first, then operate
+    // only on the controller and input that owned them.
+    function finish() {
+      try {
+        stopFrames();
+      } finally {
+        if (detached) {
+          detached.remove();
+        } else {
+          previousInput?.reset(true);
+        }
+      }
+    }
+    if (!renderer) {
+      finish();
+      return;
+    }
+    renderer.commitSceneChunks(() => {
+      try {
         graphHost.dropPending();
         outgoing.disposeHighlights();
         if (clearPreviews) {
@@ -1940,12 +2067,10 @@ export function installEngine(
         // A progressive upload can be interrupted before handing its
         // binding to the host. Its pages also belong to the outgoing scene.
         renderer.clearSceneChunks();
-      });
-    } finally {
-      // Removing a focused tree can synchronously close the engine or install
-      // a replacement. Relinquish the controller and all its pages first.
-      tree?.remove();
-    }
+      } finally {
+        finish();
+      }
+    });
   }
 
   function clearGraph(
@@ -1967,20 +2092,17 @@ export function installEngine(
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphHost.clearTransient();
-    stopFrames();
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
     const expectedLifetime = switchingMode ? ++lifetime : lifetime;
     const outgoing = clearSceneBindings(nextFit);
     const { pending: pendingPyramid, pose } = outgoing;
     previews?.resetCommitted();
-    let tree: HTMLElement | undefined;
+    const detached = switchingMode ? detachController() : undefined;
     if (switchingMode) {
       pyramid = null;
       cameraMap = undefined;
-      tree = detachController();
     } else {
-      input?.reset(true);
       presentation?.clear(next?.installation ?? null, !previous && !next);
     }
     if (pose) {
@@ -1991,7 +2113,7 @@ export function installEngine(
     const renderer = backend;
     mutate(() => {
       try {
-        releaseSceneResources(renderer, outgoing, tree, clearPreviews || switchingMode);
+        releaseSceneResources(renderer, outgoing, detached, clearPreviews || switchingMode);
       } finally {
         try {
           previous?.stop();
@@ -2019,7 +2141,7 @@ export function installEngine(
         }
         presentation!.clear(next?.installation ?? null, !next);
       } catch (error) {
-        detachController()?.remove();
+        detachController().remove();
         if (!disposed) {
           interaction = createInteractionSlot(false);
         }
@@ -2095,7 +2217,7 @@ export function installEngine(
       debug,
       !!next.lod,
       undefined,
-      next.docked,
+      next,
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2121,10 +2243,13 @@ export function installEngine(
       }
       previous?.labels?.cache.clear();
       scene = next;
+      if (next.drawing && replacingSnapshot) {
+        camera.setViewMode('plan');
+        resizeAnchor = null;
+        sample.edgeHighlight = null;
+      }
+      const hideLabels = replacingSnapshot && hadShownLabels;
       if (replacingSnapshot) {
-        if (hadShownLabels) {
-          attachment!.canvas.style.visibility = 'hidden';
-        }
         placer?.clearShown();
         hadShownLabels = false;
       } else {
@@ -2141,7 +2266,6 @@ export function installEngine(
         }
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
-        discardPresentation();
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -2160,8 +2284,8 @@ export function installEngine(
         }
         highlights = targets ? undefined : nextHighlights;
         if (!changingPack) {
-          const edge = residentEdge;
-          residentEdge = undefined;
+          const edge = residentRoute;
+          residentRoute = undefined;
           requested = undefined;
           edge?.release(renderer);
         }
@@ -2173,44 +2297,57 @@ export function installEngine(
           registerPack(renderer, next.world);
         }
         next.install(renderer);
-      });
-      if (!current()) {
-        return;
-      }
-      if (fit?.bounds && confirmSurfaceSize()) {
-        applyFit();
-      }
-      invalidate();
-      if (targets) {
-        let setSceneFailed = false;
-        try {
-          presentation!.setScene(targets, () => {
+        // Uploads can synchronously ask for a target or move focus. Commit
+        // the catalog with its pages before the backend drains its queue.
+        if (targets && current()) {
+          try {
+            presentation!.setScene(targets);
+          } catch (error) {
             if (current()) {
-              highlights = nextHighlights;
-              nextHighlights.setDebug(debug);
-            }
-          });
-        } catch (error) {
-          setSceneFailed = true;
-          throw error;
-        } finally {
-          if (current() && controller?.snapshot !== next.snapshot) {
-            if (setSceneFailed) {
               try {
                 revoke();
               } catch {
-                // Preserve the scene preparation error while rolling back the uncommitted binding.
+                // Preserve the cause of the failed catalog installation.
               }
-            } else {
-              revoke();
             }
+            throw error;
+          }
+          if (current()) {
+            if (controller?.snapshot !== next.snapshot) {
+              revoke();
+              return;
+            }
+            highlights = nextHighlights;
+            nextHighlights.setDebug(debug);
           }
         }
-      } else {
-        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
-        if (replacingRegions && current()) {
-          presentation!.flush();
+        // Releasing pointer capture can synchronously replace this scene.
+        if (current() && !changingPack && (replacingSnapshot || replacingRegions)) {
+          if (hideLabels) {
+            attachment!.canvas.style.visibility = 'hidden';
+          }
+          if (current()) {
+            discardPresentation();
+          }
         }
+      });
+      if (current()) {
+        if (fit?.bounds && confirmSurfaceSize()) {
+          applyFit();
+        }
+        invalidate();
+        if (!targets) {
+          batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+        }
+      }
+      // A pack change during upload replaces the page bindings but keeps
+      // this catalog. Its notifications are still due after the GPU check.
+      if (
+        (targets || replacingRegions) &&
+        controller?.snapshot === next.snapshot &&
+        renderer.state !== 'failed'
+      ) {
+        presentation!.flush();
       }
     });
   }
@@ -2261,16 +2398,15 @@ export function installEngine(
     pyramid = null;
     // Cover a still-composited canvas before any observer, including abort.
     attachment!.canvas.style.visibility = 'hidden';
-    const tree = detachController();
+    const detached = detachController();
     camera.flyTo(outgoing.pose ?? camera, 0);
-    stopFrames();
     if (!preserveStats) {
       clearSampleStats();
     }
     const renderer = backend!;
     mutate(() => {
       try {
-        releaseSceneResources(renderer, outgoing, tree, true);
+        releaseSceneResources(renderer, outgoing, detached, true);
       } finally {
         try {
           try {
@@ -2317,6 +2453,10 @@ export function installEngine(
     mutate(() => {
       try {
         scene = binding;
+        if (binding.kind === 'explicit' && binding.drawing) {
+          camera.setViewMode('plan');
+          resizeAnchor = null;
+        }
         bindController(
           binding.snapshot,
           resetInteraction,
@@ -2426,8 +2566,9 @@ export function installEngine(
                 const renderer = backend!;
                 renderer.commitSceneChunks(() => {
                   for (const id of partIds) {
-                    if (residentEdge?.anchors && usesPart(residentEdge.anchors, id)) {
-                      residentEdge.anchors = undefined;
+                    const edge = mapEdge(residentRoute);
+                    if (edge?.anchors && usesPart(edge.anchors, id)) {
+                      edge.anchors = undefined;
                     }
                     active.evict(id, renderer);
                   }
@@ -2529,6 +2670,17 @@ export function installEngine(
       keys,
       accessibilityOptions?.receiver,
       attachInput,
+      (id) => {
+        if (scene?.kind !== 'explicit' || !scene.drawing) {
+          return undefined;
+        }
+        // The installed sheet owns the text, even during setScene callbacks.
+        const { slots, containerCount } = scene.targets;
+        const slot = slots.get(id);
+        return slot === undefined
+          ? undefined
+          : scene.drawing.diagram.steps[slot - containerCount]?.text;
+      },
     );
 
     function attachInput(handle: RuntimeAccessibilityHandle) {
@@ -2562,7 +2714,7 @@ export function installEngine(
             const next = source === 'candidate';
             return pickScene(
               (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
-              next ? camera : presented,
+              next ? frameCamera : presented,
               xCss,
               yCss,
               next ? detail : directDetail,
@@ -2589,7 +2741,7 @@ export function installEngine(
       debug,
       !!binding.lod,
       undefined,
-      binding.kind === 'explicit' ? binding.docked : undefined,
+      binding.kind === 'explicit' ? binding : undefined,
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
@@ -2634,9 +2786,9 @@ export function installEngine(
     const { disposeHighlights, previous, edge } = clearSceneBindings(null);
     placer = undefined;
     pyramid = null;
-    detachController()?.remove();
+    detachController().remove();
     loop.dispose();
-    frameQueued = false;
+    frameStatus = 'idle';
     deferredSurfaceFrame = false;
     lifecycle.abort('Engine disposed');
     surfaceSize = undefined;
@@ -2692,15 +2844,16 @@ export function installEngine(
     }
   }
 
+  function setScene(scene: PlanDiagram): void;
   function setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   function setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   function setScene(scene: null): void;
   function setScene(
-    next: SceneSnapshot | PyramidScene | null,
+    inputScene: SceneSnapshot | PyramidScene | PlanDiagram | null,
     sceneOptions?: SceneOptions | PyramidSceneOptions,
   ): void {
     alive();
-    if (next === null) {
+    if (inputScene === null) {
       revoke(undefined, true);
       return;
     }
@@ -2709,6 +2862,15 @@ export function installEngine(
     const rev = generation;
     const currentWorld = world;
     const labelRev = labelRevision;
+    let next: SceneSnapshot | PyramidScene;
+    let drawing;
+    if (isDiagram(inputScene)) {
+      check(sceneOptions === undefined, 'Diagrams do not accept map options');
+      drawing = checkDiagram(inputScene);
+      next = packDiagram(drawing);
+    } else {
+      next = inputScene;
+    }
     if (isSource(next)) {
       const current = scene;
       const options = sceneOptions as PyramidSceneOptions | undefined;
@@ -2750,7 +2912,14 @@ export function installEngine(
       return;
     }
     const expectedPatch = patchGeneration;
-    const prepared = prepareExplicit(next, world, 'scene:' + (generation + 1), settings, previous);
+    const prepared = prepareExplicit(
+      next,
+      world,
+      'scene:' + (generation + 1),
+      settings,
+      previous,
+      drawing,
+    );
     prepared.labels = bindLabels(prepared, names, previous);
     // Reject a bad candidate before withdrawing a live source. Publication
     // checks again after teardown and highlight preparation.
@@ -2833,7 +3002,7 @@ export function installEngine(
       return disposed ? [] : world.specimens;
     },
     get highlightedEdgeId() {
-      return cache?.trace.edge?.id ?? requested?.edgeId ?? null;
+      return cache?.trace.edge?.id ?? mapEdge(requested)?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
       alive();
@@ -2841,8 +3010,12 @@ export function installEngine(
         pyramid?.state !== 'loading' && pyramid?.state !== 'ready' && scene?.storage !== 'pyramid',
         'Use the map handle to highlight a pyramid edge',
       );
+      check(
+        scene?.kind !== 'explicit' || !scene.drawing,
+        'Diagrams do not accept map edge requests',
+      );
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
-      if ((requested?.edgeId ?? null) === edgeId) {
+      if ((mapEdge(requested)?.edgeId ?? null) === edgeId) {
         return;
       }
       let next: RequestedEdge | undefined;
@@ -2864,6 +3037,42 @@ export function installEngine(
       }
       invalidate();
     },
+    setDiagramHighlight(connectionIds) {
+      alive();
+      check(
+        !graphHost.active && scene?.kind === 'explicit' && scene.drawing !== undefined,
+        'Expected an installed diagram',
+      );
+      const drawing = scene.drawing;
+      const command = diagramCommand;
+      const prior = requested;
+      const next = prepareDiagramHighlight(
+        drawing,
+        scene.snapshot,
+        connectionIds,
+        prior && 'ids' in prior ? prior : undefined,
+      );
+      // Reading the input can reenter this command. Even a nested clear
+      // that leaves the same set wins, but an invalid request never does.
+      // A pack change replaces the page bindings but keeps this drawing.
+      if (scene?.kind !== 'explicit' || scene.drawing !== drawing || diagramCommand !== command) {
+        return;
+      }
+      diagramCommand++;
+      if (next === prior) {
+        return;
+      }
+      requested = next;
+      // The command can arrive while a restored context is replaying its
+      // retained pages, even after the initial pre-upload reconciliation.
+      if (backend?.state === 'pending') {
+        releaseRoute(backend);
+      }
+      if (preparing) {
+        framePatched = true;
+      }
+      invalidate();
+    },
     setGraph(source, graphOptions) {
       return graphHost.install(source, graphOptions);
     },
@@ -2875,7 +3084,7 @@ export function installEngine(
     setLabels(input) {
       installationBackend();
       check(
-        !graphHost.active && scene?.kind === 'explicit',
+        !graphHost.active && scene?.kind === 'explicit' && !scene.drawing,
         'setLabels requires a scene snapshot. For precomputed maps, supply labelFor at build time.',
       );
       const rev = labelRevision;
@@ -2888,6 +3097,9 @@ export function installEngine(
         return;
       }
       labelsVisible = visible;
+      if (scene?.kind === 'explicit' && scene.drawing) {
+        return;
+      }
       if (hadShownLabels || labelSource(scene) || labelSource(staging)) {
         textChanged();
       }
@@ -2895,10 +3107,10 @@ export function installEngine(
     patchAttribute(id, key, value) {
       const { backend: renderer } = active();
       check(
-        !graphHost.active && scene?.kind === 'explicit',
+        !graphHost.active && scene?.kind === 'explicit' && !scene.drawing,
         scene?.storage === 'pyramid'
           ? 'Pyramid scenes are immutable'
-          : 'patchAttribute is only supported on explicit scenes mounted via scene/setScene, not progressive graphs',
+          : 'patchAttribute requires a placed SceneSnapshot',
       );
       const current = scene;
       let applied: AttributePatch | null = null;
@@ -2984,6 +3196,10 @@ export function installEngine(
     },
     setViewMode(mode) {
       alive();
+      check(
+        mode === 'plan' || scene?.kind !== 'explicit' || !scene.drawing,
+        'Diagrams require plan view',
+      );
       // Automatic fits drop excessive height in fitTargetBounds once the surface has room.
       if (mode === 'isometric' && fit?.bounds && !fit.automatic) {
         validateIsometricFitBounds(fit.bounds);
@@ -3110,7 +3326,7 @@ export function installEngine(
         state,
         error: backend?.error ?? terminalError,
         gpuRenderer: backend?.gpuRenderer ?? null,
-        idle: state === 'ready' && !frameQueued && !deferredSurfaceFrame && !preparing,
+        idle: state === 'ready' && frameStatus === 'idle' && !deferredSurfaceFrame && !preparing,
       });
     },
     dispose() {
@@ -3154,12 +3370,10 @@ export function installEngine(
           cache?.trace.resetAnchors();
           if (
             backend &&
-            residentEdge &&
-            (scene?.storage === 'pyramid' || residentEdge !== requested)
+            residentRoute &&
+            (scene?.storage === 'pyramid' || residentRoute !== requested)
           ) {
-            const previous = residentEdge;
-            residentEdge = undefined;
-            previous.release(backend);
+            releaseRoute(backend);
           }
         },
       },
@@ -3188,7 +3402,7 @@ export function installEngine(
         asynchronous,
       );
     } else if (isPyramid) {
-      openSource(initial, initialBudget!, undefined, true);
+      openSource(source, initialBudget!, undefined, true);
     }
     // User-supplied options and DOM hooks can cancel or move the host
     // during installation. Roll back before exposing any live callbacks.
