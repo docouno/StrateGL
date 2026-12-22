@@ -5,8 +5,11 @@ import {
   type LayoutGraph,
   type PlacementMode,
   type Point,
+  type Port,
   type GraphLayout,
 } from '../src/layout.js';
+import { prepareRouteIndex } from '../src/layout/route-index.js';
+import { routeEdgePath } from '../src/layout/edge-router.js';
 import { checkGeometry, metrics, reference } from './route-oracle.js';
 
 const tight = { minFreeSlots: 0, reserveRatio: 0 };
@@ -295,4 +298,131 @@ it('includes the integer door of an even wall in the independent search', () => 
   const layout = layoutGraph(graph, { ...tight, placementMode: () => 'docked' });
   expect(reference(layout, layout.scene.edges[0]!)).toBe(7);
   expect(metrics(route(layout, [3, 4]))).toEqual([3, 4]);
+});
+
+it.each(['continuous', 'docked'] as const)(
+  'uses a clear lane between large footprints in the middle %s room',
+  (mode) => {
+    for (const horizontal of [false, true]) {
+      const children = rooms(horizontal ? 3 : 9);
+      const width = horizontal ? 3 : 1;
+      for (const outward of [true, false]) {
+        const ports: Port[] = horizontal
+          ? [{ id: 'port', side: outward ? 'vMax' : 'vMin', u: 2, v: outward ? 3 : 0, z: 0 }]
+          : [{ id: 'port', side: outward ? 'uMax' : 'uMin', u: outward ? 1 : 0, v: 2, z: 0 }];
+        const suffix = outward ? '-0' : '-1';
+        const graph: LayoutGraph = {
+          containers: [root, ...children],
+          landmarks: [],
+          nodes: children.flatMap(({ id: containerId }) =>
+            [0, 1].map((j) => ({
+              id: containerId + '-' + j,
+              containerId,
+              footprint: [width, 3] as const,
+              ports,
+            })),
+          ),
+          edges: connect('c0' + suffix, (horizontal ? 'c2' : 'c6') + suffix),
+        };
+        for (const offset of [0, 2 ** 52]) {
+          const origin = horizontal ? { u: offset, v: 0 } : { u: 0, v: offset };
+          const layout = layoutGraph(graph, { ...tight, placementMode: () => mode, origin });
+          expect(metrics(route(layout, [11, 2]))).toEqual([11, 2]);
+          const index = prepareRouteIndex(layout);
+          const doors = routeEdgePath(index, 'go').doors;
+          expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
+          expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+        }
+        const middle = horizontal ? 'c1' : 'c3';
+        const nodes = graph.nodes.filter((n) => n.containerId !== middle);
+        nodes.push({ id: 'solid', containerId: middle, footprint: [3, horizontal ? 7 : 3] });
+        const solid = layoutGraph({ ...graph, nodes }, { ...tight, placementMode: () => mode });
+        expect(metrics(route(solid, [19, 6]))[0]).toBeGreaterThan(11);
+      }
+    }
+  },
+);
+
+it('probes just the rows and columns crossed by the lane in a large room', () => {
+  const size = 16;
+  const children = rooms(9);
+  for (const horizontal of [true, false]) {
+    const ports: Port[] = horizontal
+      ? [{ id: 'port', side: 'vMax', u: 2, v: 3, z: 0 }]
+      : [{ id: 'port', side: 'uMax', u: 3, v: 2, z: 0 }];
+    const graph: LayoutGraph = {
+      containers: [root, ...children],
+      landmarks: [],
+      nodes: children.flatMap(({ id: containerId }) =>
+        Array.from({ length: size * size }, (_, i) => ({
+          id: containerId + '-' + i,
+          containerId,
+          footprint: [3, 3] as const,
+          ports,
+        })),
+      ),
+      edges: connect('c0-0', horizontal ? 'c2-0' : 'c6-0'),
+    };
+    const layout = layoutGraph(graph, { ...tight, placementMode: () => 'continuous' });
+    const index = prepareRouteIndex(layout);
+    const rows = index.ends.get(horizontal ? 'c1-0' : 'c3-0')!.region.rows!;
+    expect(rows).toHaveLength(size);
+    const visited = new Set();
+    for (const row of rows) {
+      for (const item of row.items) {
+        const box = item.box;
+        Object.defineProperty(item, 'box', {
+          get() {
+            visited.add(item);
+            return box;
+          },
+        });
+      }
+    }
+    const result = routeEdgePath(index, 'go');
+    expect(metrics(result.route!.points)).toEqual([2 * (4 * size + 1) + 1, 2]);
+    // A binary search plus the following item in each intersected row.
+    expect(visited.size).toBeLessThanOrEqual(size * (Math.log2(size) + 2));
+  }
+});
+
+it('discards the doors of a clear ray whose reverse cut would disappear', () => {
+  const children = rooms(9);
+  const graph: LayoutGraph = {
+    containers: [root, ...children],
+    landmarks: [],
+    nodes: children.flatMap(({ id: containerId }) =>
+      [0, 1].map((i) => ({
+        id: containerId + '-' + i,
+        containerId,
+        footprint: [17, 3] as const,
+        ports: [
+          {
+            id: 'port',
+            side: 'vMax' as const,
+            u: containerId === 'c0' ? 12.999999999999998 : 8,
+            v: 3,
+            z: 0,
+          },
+        ],
+      })),
+    ),
+    edges: connect('c2-0', 'c0-0'),
+  };
+  const layout = layoutGraph(graph, { ...tight, placementMode: () => 'docked' });
+  const points = route(layout, [42, 6]);
+  const start = points[0]!,
+    end = points.at(-1)!;
+  expect(() =>
+    checkGeometry(layout, layout.scene.edges[0]!, [
+      start,
+      { u: start.u, v: 6.5 },
+      { u: end.u, v: 6.5 },
+      end,
+    ]),
+  ).toThrow('lost chunk cut');
+  const index = prepareRouteIndex(layout);
+  const go = routeEdgePath(index, 'go');
+  expect(go.doors.map((d) => d.beforeId)).toEqual(['p:c1', 'p:c0']);
+  expect(routeEdgePath(index, 'back').doors).toEqual(go.doors.toReversed());
 });

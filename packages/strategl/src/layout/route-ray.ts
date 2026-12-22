@@ -1,5 +1,5 @@
 import type { Box } from './graph.js';
-import type { LayoutContact, LayoutLeaf } from './model.js';
+import type { LayoutContact, LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
 import type { End } from './route-lanes.js';
 import { across, axisOf, sign, far, locate, through, type Axis } from './route-contacts.js';
@@ -64,17 +64,18 @@ function hitsGrid(
 /** A complete map with contacts can inspect the rows intersected by the
  * ray. Use an explicit stack for nested rooms and preserve every crossing. */
 function visible(
-  a: End,
-  b: End,
+  a: Point,
+  b: Point,
+  roundedToPortal: boolean,
   paths: Region[][],
   lca: Region,
   axis: Axis,
   doors?: LayoutContact[],
 ) {
   const key = across(axis);
-  const start = a.vertex.point[axis],
-    end = b.vertex.point[axis],
-    pos = a.vertex.point[key];
+  const start = a[axis],
+    end = b[axis],
+    pos = a[key];
   const minU = axis === 'u' ? start : pos,
     maxU = axis === 'u' ? end : pos;
   const minV = axis === 'v' ? start : pos,
@@ -124,7 +125,7 @@ function visible(
             if (!face || !through(r.tile, face, pos)) {
               return false;
             }
-            if (face.contact?.portal && (a.roundedToPortal || b.roundedToPortal)) {
+            if (face.contact?.portal && roundedToPortal) {
               return false;
             }
             if ((incoming || at === end) && face.contact?.portal) {
@@ -171,44 +172,59 @@ function separated(a: End, b: End, paths: Region[][], axis: Axis) {
   return gap > 0 && gap < 5;
 }
 
-export function direct(
+export function rayPath(
   a: End,
   b: End,
   paths: Region[][],
   lca: Region,
   doors?: LayoutContact[],
-): boolean {
+): Point[] | undefined {
   const p = a.vertex.point,
     q = b.vertex.point;
   const key = axisOf(a.side);
-  if (
-    axisOf(b.side) !== key ||
-    sign(a.side) === sign(b.side) ||
-    p[across(key)] !== q[across(key)]
-  ) {
-    return false;
-  }
-  const distance = sign(a.side) * (q[key] - p[key]);
-  if (distance <= 0) {
-    return false;
-  }
-  if (!paths[0]!.length && !paths[1]!.length && !a.container && !b.container && distance < 3) {
-    return true;
-  }
-  if (!lca.rows) {
-    return separated(a, b, paths, key);
-  }
-  for (const e of [a, b]) {
-    if (e.container && e.region.tile && !e.region.tile.ports.has(e.port)) {
-      return false;
+  let axis = key,
+    start = p,
+    end = q;
+  if (a.side === b.side) {
+    // Half a unit along either site normal is clear. Prove the span
+    // between those turns through just the shelves crossed by the ray.
+    if (!lca.rows || a.container || b.container || p[key] !== q[key]) {
+      return;
+    }
+    const lane = p[key] + sign(a.side) * 0.5;
+    if (Number.isInteger(lane)) {
+      return;
+    }
+    start = { ...p, [key]: lane };
+    end = { ...q, [key]: lane };
+    axis = across(key);
+  } else {
+    if (axisOf(b.side) !== key || p[across(key)] !== q[across(key)]) {
+      return;
+    }
+    const distance = sign(a.side) * (q[key] - p[key]);
+    if (distance <= 0) {
+      return;
+    }
+    if (!paths[0]!.length && !paths[1]!.length && !a.container && !b.container && distance < 3) {
+      return [p, q];
+    }
+    if (!lca.rows) {
+      return separated(a, b, paths, key) ? [p, q] : undefined;
+    }
+    for (const e of [a, b]) {
+      if (e.container && e.region.tile && !e.region.tile.ports.has(e.port)) {
+        return;
+      }
     }
   }
-  if (sign(a.side) > 0) {
-    return visible(a, b, paths, lca, key, doors);
+  const rounded = axis === key && (a.roundedToPortal || b.roundedToPortal);
+  const reverse = start[axis] > end[axis];
+  if (!visible(reverse ? end : start, reverse ? start : end, rounded, paths, lca, axis, doors)) {
+    return;
   }
-  const ok = visible(b, a, paths, lca, key, doors);
-  if (ok) {
+  if (reverse) {
     doors?.reverse();
   }
-  return ok;
+  return axis === key ? [p, q] : [p, start, end, q];
 }

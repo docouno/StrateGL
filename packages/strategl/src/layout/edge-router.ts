@@ -4,7 +4,7 @@ import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
 import { across, axisOf, far, type Axis } from './route-contacts.js';
-import { direct } from './route-ray.js';
+import { rayPath } from './route-ray.js';
 import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
 import {
@@ -225,46 +225,45 @@ export function traceAnchors(
   if (!precise(p, q, origin)) {
     return;
   }
-  const row = rowPath(a, b, paths);
-  if (row && drawable(row, origin)) {
-    return reverse ? row.reverse() : row;
+  const candidate = rowPath(a, b, paths) ?? rayPath(a, b, paths, lca, doors);
+  if (candidate) {
+    if (drawable(candidate, origin)) {
+      if (reverse) {
+        doors?.reverse();
+      }
+      return reverse ? candidate.reverse() : candidate;
+    }
+    if (doors) {
+      doors.length = 0;
+    }
   }
-  let points: Point[];
-  if (direct(a, b, paths, lca, doors)) {
-    points = [p, q];
-  } else {
-    const u = laneShift(lca, 'u'),
-      v = laneShift(lca, 'v');
-    const shift = u || v ? { u, v } : undefined;
-    const lanes = new Lanes([a, b], shift);
-    if (!lanes.build(paths, lca)) {
-      return;
+  const u = laneShift(lca, 'u'),
+    v = laneShift(lca, 'v');
+  const shift = u || v ? { u, v } : undefined;
+  const lanes = new Lanes([a, b], shift);
+  if (!lanes.build(paths, lca)) {
+    return;
+  }
+  // A non-half-cell projection can lose the last sliver before a
+  // chunk boundary. Exclude that extension while comparing alternatives.
+  const valid = (turn: Point, point: Point, axis: Axis) => {
+    if (shift && (turn.u + u - u !== turn.u || turn.v + v - v !== turn.v)) {
+      return false;
     }
-    // A non-half-cell projection can lose the last sliver before a
-    // chunk boundary. Exclude that extension while comparing alternatives.
-    const valid = (turn: Point, point: Point, axis: Axis) => {
-      if (shift && (turn.u + u - u !== turn.u || turn.v + v - v !== turn.v)) {
-        return false;
-      }
-      const x = turn[axis],
-        y = point[axis];
-      if (Number.isInteger(2 * x) && Number.isInteger(2 * y)) {
-        return true;
-      }
-      return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
-    };
-    const path = solve(
-      lanes.ends[0]!,
-      lanes.ends[1]!,
-      shift || a.port || b.port ? valid : undefined,
-    );
-    if (!path) {
-      return;
+    const x = turn[axis],
+      y = point[axis];
+    if (Number.isInteger(2 * x) && Number.isInteger(2 * y)) {
+      return true;
     }
-    points = unfold(path, doors);
-    if (shift) {
-      points = points.map((p) => ({ u: p.u + u, v: p.v + v }));
-    }
+    return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
+  };
+  const path = solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined);
+  if (!path) {
+    return;
+  }
+  let points = unfold(path, doors);
+  if (shift) {
+    points = points.map((p) => ({ u: p.u + u, v: p.v + v }));
   }
   if (!drawable(points, origin)) {
     return;
