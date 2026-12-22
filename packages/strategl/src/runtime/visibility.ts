@@ -10,6 +10,7 @@ import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, ISO_HEIGHT, upper, type ScreenPoint } from '../viewport/geometry.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { ObjectEntry } from './instances.js';
+import type { ExposedPixel } from './previews.js';
 import type { PyramidView } from './pyramid-view.js';
 import type { Selection } from './selector.js';
 
@@ -327,7 +328,7 @@ function exposedBox(
   u1: number,
   v1: number,
   z1: number,
-  exposedPixel: (x: number, y: number) => ScreenPoint | null,
+  exposedPixel: (x: number, y: number) => ExposedPixel | null,
   preferred: ScreenPoint | undefined,
 ): boolean {
   const { mode, zoom, widthCss, heightCss } = camera;
@@ -352,7 +353,11 @@ function exposedBox(
     const pixel = exposedPixel(x, y);
     return (
       !!pixel &&
-      (iso || (pixel.x >= left && pixel.x <= right && pixel.y >= top && pixel.y <= bottom))
+      (iso ||
+        (pixel.x - pixel.marginX > left &&
+          pixel.x + pixel.marginX < right &&
+          pixel.y - pixel.marginY > top &&
+          pixel.y + pixel.marginY < bottom))
     );
   }
 
@@ -394,7 +399,7 @@ export function visibleNode(
   row: number,
   entry: ObjectEntry,
   detail: AssemblyDetail,
-  exposed: (x: number, y: number) => ScreenPoint | null,
+  exposed: (x: number, y: number) => ExposedPixel | null,
   preferred: ScreenPoint | undefined,
 ): boolean {
   const originU = chunk.origin[0]!;

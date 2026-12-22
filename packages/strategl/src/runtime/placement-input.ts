@@ -21,6 +21,7 @@ import {
   type MarkerBackend,
   type PlacementOverlay,
 } from './placement-overlay.js';
+import type { ExposedPixel } from './previews.js';
 import type { RegionView } from './region-view.js';
 import type { ExplicitSceneBinding } from './scene.js';
 import { visibleNode } from './visibility.js';
@@ -45,7 +46,7 @@ interface SurfaceInput {
   view(): CameraView | null;
   canPick(): boolean;
   shapeRevision(): number;
-  exposed(camera: CameraView, x: number, y: number, candidate: boolean): ScreenPoint | null;
+  exposed(camera: CameraView, x: number, y: number, candidate: boolean): ExposedPixel | null;
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
@@ -143,18 +144,25 @@ function sourceVisible(
     return false;
   }
   const detail = view?.detailAt(s.rank) ?? directDetail;
-  const exposed = (x: number, y: number): ScreenPoint | null => {
+  function exposed(x: number, y: number): ExposedPixel | null {
     const pixel = input.exposed(camera, x, y, candidate);
-    // Only isometric silhouettes can occlude each other on this grid.
-    if (
-      pixel &&
-      camera.mode === 'isometric' &&
-      pickScene(s.scene, camera, pixel.x, pixel.y, detail, s.different, view) !== null
-    ) {
-      return null;
+    if (!pixel || camera.mode === 'plan') {
+      return pixel;
     }
-    return pixel;
-  };
+    // Both the source and a nearer silhouette can round across the center.
+    // Check the same small margin as in plan, including sloping roof edges.
+    const { x: px, y: py, marginX: dx, marginY: dy } = pixel;
+    return sourceAt(px, py) &&
+      sourceAt(px - dx, py - dy) &&
+      sourceAt(px + dx, py - dy) &&
+      sourceAt(px - dx, py + dy) &&
+      sourceAt(px + dx, py + dy)
+      ? pixel
+      : null;
+  }
+  function sourceAt(x: number, y: number): boolean {
+    return pickScene(s.scene, camera, x, y, detail, s.different, view) === null;
+  }
   const { snapshot, targets } = s.scene;
   const chunk = snapshot.chunks[targets.entityChunks[s.rank]!]!;
   return visibleNode(

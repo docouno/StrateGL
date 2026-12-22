@@ -80,7 +80,7 @@ export function attachRuntimeInput(
   const { controller } = options;
   const taps: Tap[] = [];
   const local = { x: 0, y: 0 };
-  const pixel = { x: 0, y: 0 };
+  const pixel = { x: 0, y: 0, marginX: 0, marginY: 0 };
   const elements: EventTarget[] = [];
   let disposed = false;
   let generation = 0;

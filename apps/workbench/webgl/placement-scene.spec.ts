@@ -282,6 +282,16 @@ for (const adaptive of [false, true]) {
       // This tip enters the viewport but ends before the last pixel center.
       align(256, roofU, roofV, 320, 419.6);
       const subpixel = probe();
+      // The analytic shape can reach a pixel center while the rasterized
+      // right edge or roof still excludes it. Keep a clearly visible control.
+      const lastPixel = [0.51, 0.75].map((width) => {
+        engine.setViewMode('plan');
+        align(6, 12, 11, width, 210);
+        const plan = probe();
+        engine.setViewMode('isometric');
+        align(256, roofU, roofV, 320.5, 420 - width);
+        return { plan: plan.begin, roof: probe().begin };
+      });
       const edges = [6, 48].map((scale) => {
         engine.setViewMode('plan');
         align(scale, 11, 11, 640, 210);
@@ -300,7 +310,7 @@ for (const adaptive of [false, true]) {
         return { tangent, plan, shell, roof, corner: probe() };
       });
       if (!adaptive) {
-        return { low, high, roofTangent, subpixel, edges };
+        return { low, high, roofTangent, subpixel, lastPixel, edges };
       }
       // Hold the gesture while the active cut switches under a stationary camera.
       align(24, 11, 11, 320, 419);
@@ -318,6 +328,7 @@ for (const adaptive of [false, true]) {
         high,
         roofTangent,
         subpixel,
+        lastPixel,
         edges,
         cut: { begin, before, after, tail, active: editor.cancel() },
       };
@@ -326,6 +337,10 @@ for (const adaptive of [false, true]) {
     expect(result.high).toMatchObject({ hit: 'n0', begin: null });
     expect(result.roofTangent).toMatchObject({ detail: 'full', begin: 'unavailable' });
     expect(result.subpixel.begin).toBe('unavailable');
+    expect(result.lastPixel).toEqual([
+      { plan: 'unavailable', roof: 'unavailable' },
+      { plan: null, roof: null },
+    ]);
     for (const [i, edge] of result.edges.entries()) {
       const detail = i === 0 ? 'coarse' : 'full';
       expect(edge).toMatchObject({
@@ -419,6 +434,54 @@ for (const adaptive of [false, true]) {
       tip: ['unavailable', null],
       revision: 2,
     });
+  });
+
+  test(`accounts for rasterization of a roof in front of the source, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { mode: 'isometric', adaptive, count: 4 });
+    const result = await page.evaluate((adaptive) => {
+      const { engine, layout, step } = window.runtimeLab;
+      // The tips project to (320.69,419.1) and (320.69,419.406). Only one
+      // pixel could expose the back roof. Its center misses the nearer
+      // silhouette by 0.001 CSS pixels before rasterization.
+      const scale = 50;
+      const lift = Math.sqrt(1.5);
+      const front = 4 + (2 - 0.306 / scale) / lift / 0.995;
+      const graph = layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [4, front].map((heightEnvelope, i) => ({
+            id: 'n' + i,
+            containerId: 'root',
+            heightEnvelope,
+            attributes: { metric: 1 },
+          })),
+          edges: [],
+          landmarks: [],
+        },
+        { minFreeSlots: 62, reserveRatio: 0 },
+      );
+      const placements = graph.scene.placements.map((row) => {
+        const corner = row.entityId === 'n0' ? 7 : 9;
+        return { ...row, u: corner, v: corner };
+      });
+      engine.setScene(layout.packScene({ ...graph, scene: { ...graph.scene, placements } }), {
+        placement: window.placementLab.options,
+        ...(adaptive && { lod: { maxInstances: 18_000 } }),
+      });
+      const center = 7.255 - lift * 3.98 - 209.1 / scale;
+      const offset = (0.03 - 0.69 / scale) / 2;
+      engine.flyTo({ centerU: center + offset, centerV: center - offset, zoom: 2 * scale }, 0);
+      step();
+      const editor = engine.placement!;
+      const blocked = editor.begin('n0');
+      editor.cancel();
+      const moved = editor.move('n1', { explicitContainerId: 'root', localU: 13, localV: 1 });
+      step();
+      return { moved: moved.ok, blocked, exposed: editor.begin('n0') };
+    }, adaptive);
+    expect(result).toEqual({ moved: true, blocked: 'unavailable', exposed: null });
   });
 
   test(`publishes a new hover proposal only when a move changes the hit, adaptive=${adaptive}`, async ({

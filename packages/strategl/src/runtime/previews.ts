@@ -92,6 +92,12 @@ function resourcesFor(world: CompiledWorldPack): PreviewResources {
   return resources;
 }
 
+/** Center of a drawing-buffer pixel and a rasterization margin in CSS pixels. */
+export interface ExposedPixel extends ScreenPoint {
+  marginX: number;
+  marginY: number;
+}
+
 export interface Previews {
   /** Candidate frame, valid through draw. Only the first maskCount entries are live. */
   readonly masks: readonly PreviewMask[];
@@ -103,7 +109,7 @@ export interface Previews {
   commit(): void;
   resetCommitted(): void;
   contains(x: number, y: number, candidate: boolean): boolean;
-  exposedPixel(x: number, y: number, candidate: boolean, out: ScreenPoint): ScreenPoint | null;
+  exposedPixel(x: number, y: number, candidate: boolean, out: ExposedPixel): ExposedPixel | null;
 }
 
 function optionalBoolean(value: unknown, name: string): boolean | undefined {
@@ -514,6 +520,10 @@ export function createPreviews(backend: RenderBackend): Previews {
       }
       out.x = (px + 0.5) / ratioX;
       out.y = (py + 0.5) / ratioY;
+      // One subpixel at the minimum four fractional bits in OpenGL ES 3.
+      // The rounded buffer dimensions can give each axis a different scale.
+      out.marginX = 1 / (16 * ratioX);
+      out.marginY = 1 / (16 * ratioY);
       return out;
     },
   };
