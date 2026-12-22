@@ -485,6 +485,59 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
   expect(await page.evaluate(() => !!window.appTrace.readTarget!('A'))).toBe(true);
 });
 
+for (const action of ['Apply', 'click with Assets open']) {
+  test(`keeps the draft if a graph replaces the diagram during ${action}`, async ({ page }) => {
+    await openApp(page, query);
+    await press(page, 'Issue refund · C');
+    await input(page).fill(b);
+    await page.evaluate((apply) => {
+      const engine = window.appTrace.engine!;
+      const { interaction } = engine;
+      const stop = interaction.subscribe(() => {
+        if (apply ? interaction.getTarget('mermaid:2') : interaction.selection.includes('D')) {
+          stop();
+          engine.setGraph(
+            {
+              input: {
+                containers: [{ id: 'foreign', parentId: null }],
+                nodes: [{ id: 'Z', containerId: 'foreign' }],
+                landmarks: [],
+                edges: [],
+              },
+              version: { source: 'foreign', view: 'flat', data: '1', access: '1', layout: 'test' },
+            },
+            { lod: { maxInstances: 48000 } },
+          );
+          if (!apply) {
+            engine.revokeGraph();
+          }
+        }
+      });
+    }, action === 'Apply');
+    if (action === 'Apply') {
+      await press(page, 'Apply');
+      await page.waitForFunction(() => !!window.appTrace.readTarget?.('Z'));
+      await waitIdle(page);
+    } else {
+      await press(page, 'Assets');
+      expect(await page.evaluate(() => window.appTrace.previews.length)).toBeGreaterThan(0);
+      const point = projection(await frame(page)).project(3, 5);
+      await page.mouse.click(point.x, point.y);
+      await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+      await expect(page.getByRole('region', { name: 'Specimen catalog' })).toHaveCount(0);
+      await button(page, 'Controls').click();
+      expect(await page.evaluate(() => window.appTrace.previews.length)).toBe(0);
+    }
+    await expect(input(page)).toHaveValue(b);
+    await expect(input(page)).toHaveJSProperty('readOnly', true);
+    await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+    await page.getByLabel('Scene preset').selectOption('spatial-summaries');
+    await waitIdle(page);
+    expect(await page.evaluate(() => !!window.appTrace.readTarget!('A'))).toBe(true);
+  });
+}
+
 test('clears the specimen windows if another sheet replaces the diagram', async ({ page }) => {
   await openApp(page, query);
   const sheet = await installB(page);

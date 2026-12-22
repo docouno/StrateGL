@@ -491,6 +491,23 @@ it.each(['scene', 'frame', 'state', 'previews'] as const)(
   },
 );
 
+it('preserves the draft through loading and failure of a map outside the preset', async () => {
+  const { app, session, changes } = directSession();
+  try {
+    const notify = vi.mocked(mount).mock.calls[0]![1].onPyramidStateChange!;
+    session.updateDraft(inserted);
+    app.install(null);
+    notify({ state: 'loading', error: null });
+    await Promise.resolve();
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+    notify({ state: 'error', error: new Error('Map failed') });
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+    expect(changes.map((source) => source?.kind)).not.toContain('precomputed');
+  } finally {
+    session.dispose();
+  }
+});
+
 it('checks the live sheet before a trace can run inside an interaction callback', () => {
   const { app, session, changes } = directSession();
   try {

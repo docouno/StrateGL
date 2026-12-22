@@ -95,6 +95,17 @@ export function openSession(
 
   // A subscriber can revoke the sheet during a pointer or keyboard event.
   // Wait for the whole notification to drain, even if it cancels the next frame.
+  function onPlanChange() {
+    if (editPhase === 'pending' && source?.kind === 'diagram') {
+      if (!hasPlan(engine, source.plan)) {
+        editPhase = 'published';
+      }
+    } else if (!syncQueued && currentPlan()) {
+      syncQueued = true;
+      queueMicrotask(syncInteraction);
+    }
+  }
+
   function watchPlan() {
     const owner = engine.interaction;
     // Keep our place ahead of listeners that can revoke the controller
@@ -103,17 +114,7 @@ export function openSession(
       return;
     }
     planWatch?.stop();
-    const stop = owner.subscribe(() => {
-      if (editPhase === 'pending' && source?.kind === 'diagram') {
-        if (!hasPlan(engine, source.plan)) {
-          editPhase = 'published';
-        }
-      } else if (!syncQueued && currentPlan()) {
-        syncQueued = true;
-        queueMicrotask(syncInteraction);
-      }
-    });
-    planWatch = { owner, stop };
+    planWatch = { owner, stop: owner.subscribe(onPlanChange) };
   }
 
   function syncInteraction() {
@@ -171,10 +172,32 @@ export function openSession(
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
+
+  // A subscriber can open another source without changing the preset.
+  // Its state can invalidate the drawing, but cannot take over the controls.
+  function handleSourceUpdate(event: GraphState | PyramidState) {
+    if (!active) {
+      return false;
+    }
+    const graph = 'stage' in event;
+    const kind = graph ? 'graph' : 'precomputed';
+    if (prepared?.kind === kind || source?.kind === kind) {
+      return true;
+    }
+    onPlanChange();
+    // Opening a map or revoking a graph already cleared the previews.
+    // The controller can survive a revocation with no scene to write to.
+    if (diagramPreviewOwner && (!graph || event.stage === 'revoked')) {
+      diagramPreviewOwner = undefined;
+      observePreviews([]);
+    }
+    return false;
+  }
+
   // The engine aborts pending reads before notifying us of terminal failure.
   // Ordinary cancellations on a live map must leave its controls alone.
   function onMapAbort() {
-    if (active && !engine.pyramid) {
+    if (active && prepared?.kind === 'precomputed' && !engine.pyramid) {
       publish(null);
     }
   }
@@ -234,7 +257,7 @@ export function openSession(
       }
     },
     onGraphState(state) {
-      if (!active) {
+      if (!handleSourceUpdate(state)) {
         return;
       }
       if (state.stage === 'loading' || state.stage === 'revoked') {
@@ -250,7 +273,7 @@ export function openSession(
       });
     },
     onPyramidStateChange(map) {
-      if (active) {
+      if (handleSourceUpdate(map)) {
         publish({ kind: 'precomputed', state: map.state });
         if (map.state === 'ready') {
           hud.refreshFrame();
@@ -620,11 +643,11 @@ export function openSession(
       ) {
         return;
       }
-      const { state, pyramid } = engine.getStats();
-      if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
-        return;
-      }
       if (!clearingOwner || clearingOwner === engine.interaction) {
+        const { state, pyramid } = engine.getStats();
+        if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
+          return;
+        }
         engine.setPreviews(views);
       }
       diagramPreviewOwner =
