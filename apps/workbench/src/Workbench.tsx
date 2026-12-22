@@ -32,29 +32,30 @@ function writeLocation(settings: Settings) {
   );
 }
 
-// A keyboard command can move or replace a sheet button under a finger.
+// Changing presets can put a new control under a finger, even when
+// the touch started on the map or on a different kind of control.
 // The original node receives touchend even after removal. Cancel there
-// before the browser sends a mouse press and click to the new button.
-function finishSheetTouch(event: TouchEvent) {
+// before the browser sends a mouse press and click to the new target.
+function finishTouch(event: TouchEvent) {
   const target = event.currentTarget;
   if (!(target instanceof HTMLElement) || target !== event.target) {
     return;
   }
-  target.removeEventListener('touchend', finishSheetTouch);
-  target.removeEventListener('touchcancel', finishSheetTouch);
+  target.removeEventListener('touchend', finishTouch);
+  target.removeEventListener('touchcancel', finishTouch);
   if (event.type === 'touchend' && event.cancelable) {
     const end = event.changedTouches[0]!;
     const hit = document.elementFromPoint(end.clientX, end.clientY);
-    if (!target.isConnected || target.closest('button') !== hit?.closest('button')) {
+    if (hit !== target && !target.closest('button, label, a')?.contains(hit)) {
       event.preventDefault();
     }
   }
 }
 
-function guardSheetTouch({ target }: ReactTouchEvent) {
+function guardTouchTarget({ target }: ReactTouchEvent) {
   if (target instanceof HTMLElement) {
-    target.addEventListener('touchend', finishSheetTouch);
-    target.addEventListener('touchcancel', finishSheetTouch);
+    target.addEventListener('touchend', finishTouch);
+    target.addEventListener('touchcancel', finishTouch);
   }
 }
 
@@ -380,10 +381,7 @@ export function Workbench({
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
-    <main
-      aria-label="StrateGL Workbench"
-      onTouchStart={isPlan(settings.scene) ? guardSheetTouch : undefined}
-    >
+    <main aria-label="StrateGL Workbench" onTouchStart={guardTouchTarget}>
       <div className="graph-host" ref={host} inert={running || failed} />
       <header className="brand">
         <h1>

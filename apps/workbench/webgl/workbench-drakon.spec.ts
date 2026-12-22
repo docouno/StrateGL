@@ -340,13 +340,13 @@ test.describe('held touch on a sheet command', () => {
   async function touchAcrossKey(
     page: Page,
     point: { x: number; y: number },
-    command: string,
+    action: () => Promise<void>,
     end: 'touchEnd' | 'touchCancel' = 'touchEnd',
   ) {
     const cdp = await page.context().newCDPSession(page);
     try {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-      await press(page, command);
+      await action();
       await cdp.send('Input.dispatchTouchEvent', { type: end, touchPoints: [] });
       await waitIdle(page);
     } finally {
@@ -357,9 +357,9 @@ test.describe('held touch on a sheet command', () => {
   test('does not follow a different address selected during the touch', async ({ page }) => {
     await openApp(page, query);
     const header = await midpoint(page.locator('.follow-address'));
-    await touchAcrossKey(page, header, 'Address to Request');
+    await touchAcrossKey(page, header, () => press(page, 'Address to Request'));
     await centered(page, 'retryAddr');
-    await touchAcrossKey(page, header, 'Address to Process');
+    await touchAcrossKey(page, header, () => press(page, 'Address to Process'));
     await centered(page, 'processAddr');
     await button(page, 'Follow to Process').tap();
     await centered(page, 'process');
@@ -368,14 +368,15 @@ test.describe('held touch on a sheet command', () => {
   test('allows a fresh tap after cancellation on the heading', async ({ page }) => {
     await openApp(page, query);
     const header = await midpoint(page.locator('.follow-address'));
-    await touchAcrossKey(page, header, 'Address to Request', 'touchCancel');
+    await touchAcrossKey(page, header, () => press(page, 'Address to Request'), 'touchCancel');
     await button(page, 'Follow to Request').tap();
     await centered(page, 'request');
   });
 
   test('does not activate a visit that moved under the finger', async ({ page }) => {
     await openApp(page, query);
-    await touchAcrossKey(page, await midpoint(button(page, 'Branch Request')), 'Late');
+    const point = await midpoint(button(page, 'Branch Request'));
+    await touchAcrossKey(page, point, () => press(page, 'Late'));
     await expect(button(page, 'Late')).toBeFocused();
     expect((await frame(page)).selection).toEqual([]);
     await page.getByRole('list', { name: 'Visits' }).getByRole('button', { name: 'Load A' }).tap();
@@ -386,17 +387,44 @@ test.describe('held touch on a sheet command', () => {
     await openApp(page, query);
     const point = await midpoint(button(page, 'Guarded'));
     await press(page, 'Close panel');
-    await touchAcrossKey(page, point, 'Controls');
+    await touchAcrossKey(page, point, () => press(page, 'Controls'));
     await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
   });
 
   test('does not reverse a revision switch on the other sheet', async ({ page }) => {
     await openApp(page, 'scene=routed-plan&drawer=controls');
-    await touchAcrossKey(page, await midpoint(button(page, 'Switch to B')), 'Switch to B');
+    const point = await midpoint(button(page, 'Switch to B'));
+    await touchAcrossKey(page, point, () => press(page, 'Switch to B'));
     await expect(button(page, 'Switch to A')).toBeFocused();
     await button(page, 'Switch to A').tap();
     await expect(button(page, 'Switch to B')).toBeVisible();
   });
+
+  for (const [key, scene, control] of [
+    ['d', 'drakon', 'A'],
+    ['r', 'routed-plan', 'A'],
+    ['d', 'drakon', 'Reduced motion'],
+  ] as const) {
+    test(`does not carry a press on ${control} from the map into ${scene}`, async ({ page }) => {
+      await openApp(page, 'scene=shared-corridors&drawer=controls');
+      const preset = page.getByLabel('Scene preset');
+      await preset.focus();
+      const point = await midpoint(
+        control === 'A' ? button(page, control) : page.getByLabel(control),
+      );
+      await touchAcrossKey(page, point, async () => {
+        await page.keyboard.press(key);
+        await waitIdle(page);
+      });
+      await expect(preset).toHaveValue(scene);
+      await expect(preset).toBeFocused();
+      if (scene === 'drakon') {
+        await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+      } else {
+        await expect(button(page, 'Switch to B')).toBeVisible();
+      }
+    });
+  }
 });
 
 for (const stage of ['selection', 'focus'] as const) {
