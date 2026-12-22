@@ -69,6 +69,10 @@ import type { createEdgeRouter as LeakedEdgeRouterFunction } from 'strategl';
 import type { SNAPSHOT_VERSION as LeakedRootSnapshotVersion } from 'strategl';
 // @ts-expect-error Internal snapshot schema version constant must not leak into layout types.
 import type { SNAPSHOT_VERSION as LeakedLayoutSnapshotVersion } from 'strategl/layout';
+// @ts-expect-error The shape table is internal. Use DiagramStep['shape'].
+import type { diagramShapes as RootShapes } from 'strategl';
+// @ts-expect-error The same applies to the headless entry point.
+import type { diagramShapes as LayoutShapes } from 'strategl/layout';
 // @ts-expect-error Worker delivery payloads stay on the worker subpath.
 import type { CompleteDelivery as LeakedCompleteDelivery } from 'strategl';
 import {
@@ -129,6 +133,8 @@ const outlines: DiagramStep['shape'][] = [
   'pentagon-down-marked',
   'capsule',
 ];
+declare const internalShapes: [typeof RootShapes, typeof LayoutShapes];
+void internalShapes;
 const layoutShapes: LayoutStep['shape'][] = outlines;
 // @ts-expect-error The shape set is closed.
 layoutShapes.push('circle');
