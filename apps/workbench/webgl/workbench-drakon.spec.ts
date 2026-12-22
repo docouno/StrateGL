@@ -667,9 +667,7 @@ test('reveals keyboard focus and metrics over a narrow drawer', async ({ page })
   expect(await run.evaluate(exposed)).toBe(true);
 });
 
-test('keeps the overview command usable above expanded metrics with an address selected', async ({
-  page,
-}) => {
+test('keeps Follow and Overview above expanded metrics on a short screen', async ({ page }) => {
   await page.setViewportSize({ width: 600, height: 280 });
   await openApp(page, query);
   await press(page, 'Address to Request');
@@ -683,6 +681,19 @@ test('keeps the overview command usable above expanded metrics with an address s
   expect(rect.y + rect.height).toBeLessThan((await metrics.boundingBox())!.y);
   await overview.click();
   await centered(page, 'retryAddr');
+
+  await button(page, 'Performance and state').click();
+  const follow = button(page, 'Follow to Request');
+  const address = (await follow.boundingBox())!;
+  expect(address.y + address.height).toBeLessThan((await metrics.boundingBox())!.y);
+  await expect(metrics.getByText('Backend')).toBeInViewport();
+  await press(page, 'Controls');
+  await button(page, 'Run benchmark').press('Tab');
+  await expect(metrics).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(metrics.getByText('p95 frame')).toBeInViewport();
+  await follow.click();
+  await centered(page, 'request');
 });
 
 test('drops the interaction of an unrecognized sheet before switching presets', async ({

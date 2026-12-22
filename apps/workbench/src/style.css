@@ -231,7 +231,8 @@ a:focus-visible {
   font-size: 13px;
   padding: 8px 12px;
 }
-/* Reserve the shortcut and its focus ring above the scrollable metrics. */
+/* Reserve room above scrollable metrics for either shortcut in Read or Overview. */
+.follow-address:has(button) ~ .perf-hud .perf-hud-metrics,
 .plan-overview ~ .perf-hud .perf-hud-metrics {
   max-height: calc(100vh - 150px - max(16px, env(safe-area-inset-bottom)));
 }
