@@ -474,6 +474,32 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
   expect(await page.evaluate(() => !!window.appTrace.readTarget!('A'))).toBe(true);
 });
 
+test('clears the specimen windows if another sheet replaces the diagram', async ({ page }) => {
+  await openApp(page, query);
+  const sheet = await installB(page);
+  await press(page, 'Assets');
+  const clip = await page.evaluate((sheet) => {
+    const { engine, previews } = window.appTrace;
+    const { interaction } = engine!;
+    const stop = interaction.subscribe(() => {
+      if (interaction.selection.includes('D')) {
+        stop();
+        engine!.setScene({ ...sheet, containerId: 'other' });
+      }
+    });
+    return previews[0]!.clipCss!;
+  }, sheet);
+  const point = projection(await frame(page)).project(3, 5);
+  await page.mouse.click(point.x, point.y);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await press(page, 'Close panel');
+  const closed = await page.screenshot({ clip });
+  await page.evaluate(() => window.appTrace.engine!.setPreviews([]));
+  await waitIdle(page);
+  expect(await pixelDiff(page, closed, await page.screenshot({ clip }))).toBe(0);
+  expect(await page.evaluate(() => window.appTrace.previews.length)).toBe(0);
+});
+
 test('retires graph listeners before opening a diagram', async ({ page }) => {
   await openApp(page, 'scene=progressive-mixed&drawer=controls');
   await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));

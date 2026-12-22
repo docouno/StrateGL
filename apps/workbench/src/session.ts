@@ -68,6 +68,7 @@ export function openSession(
   let source: SourceState = null;
   let syncQueued = false;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
+  let diagramPreviewOwner: EngineInteraction | undefined;
   function publish(next: SourceState) {
     if (
       next?.kind === 'precomputed' &&
@@ -574,19 +575,28 @@ export function openSession(
       return sceneFrameId;
     },
     setPreviews(views: SpecimenPreview[]) {
-      // Revocation has already removed the previews. Drawer cleanup must
-      // not issue even an empty update against a missing scene.
-      if (!active || !prepared) {
+      // Replacing a sheet retains its previews. Revoking the controller
+      // removes them even before the drawer unmounts.
+      const clearingOwner = views.length === 0 ? diagramPreviewOwner : undefined;
+      if (!active || (!clearingOwner && !prepared)) {
         return;
       }
-      if (prepared.kind === 'diagram' && (source?.kind !== 'diagram' || !verifyPlan(source))) {
+      if (
+        !clearingOwner &&
+        prepared?.kind === 'diagram' &&
+        (source?.kind !== 'diagram' || !verifyPlan(source))
+      ) {
         return;
       }
       const { state, pyramid } = engine.getStats();
       if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
         return;
       }
-      engine.setPreviews(views);
+      if (!clearingOwner || clearingOwner === engine.interaction) {
+        engine.setPreviews(views);
+      }
+      diagramPreviewOwner =
+        views.length > 0 && prepared?.kind === 'diagram' ? engine.interaction : undefined;
       observePreviews(views);
       verifyPlan();
     },
