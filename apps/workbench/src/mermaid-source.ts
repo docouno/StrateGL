@@ -48,7 +48,10 @@ function checkText(text: string, line: number) {
     text.length > 32 ||
     !/^[A-Za-zА-Яа-яЁё0-9?]+(?: [A-Za-zА-Яа-яЁё0-9?]+)*$/.test(text)
   ) {
-    reject(line, 'Use 1–32 letters, digits or question marks with single spaces between words.');
+    reject(
+      line,
+      'Use 1–32 characters (A–Z, a–z, А–Я, а–я, Ё, ё, 0–9 or ?) with single spaces between words.',
+    );
   }
   if (/direction (TB|BT|RL|LR|TD)/.test(text)) {
     reject(line, 'Direction directives in names and labels are unsupported.');
@@ -99,21 +102,21 @@ export function parseFlowchart(source: string): Flowchart {
       header = line;
       continue;
     }
-    // Locate the literal arrow first so a long run of spaces is scanned once.
+    // Match only the operator. Each term consumes its own text exactly once.
     const arrow = raw.indexOf('-->');
-    const match =
+    const operator =
       arrow > 0 &&
       /[ \t]/.test(raw[arrow - 1]!) &&
-      /^(?:\|([^|]*)\|)?[ \t]+(.*)$/.exec(raw.slice(arrow + 3));
-    if (!match) {
+      /^(?:\|([^|]*)\|)?[ \t]+/.exec(raw.slice(arrow + 3));
+    if (!operator) {
       reject(line, 'Expected one arrow per line using A --> B or A -->|label| B.');
     }
     const from = term(raw.slice(0, arrow), line);
-    const label = match[1];
+    const label = operator[1];
     if (label !== undefined) {
       checkText(label, line);
     }
-    const to = term(match[2]!, line);
+    const to = term(raw.slice(arrow + 3 + operator[0].length), line);
     const id = from + ':' + to;
     if (from === to || edges.has(id)) {
       reject(line, 'Unsupported ' + (from === to ? 'loop ' : 'duplicate arrow ') + id + '.');
@@ -162,7 +165,7 @@ function decompose(steps: Map<string, Step>, edges: Edge[], header: number): Flo
   }
   const [start, other] = [...steps.values()].filter((step) => !incoming.has(step.id));
   if (!start) {
-    reject(check.line, 'No starting step. Check for cycles.');
+    reject(check.line, 'No starting step for decision ' + decision + '. Check for cycles.');
   }
   if (other) {
     reject(other.line, 'Unexpected second starting step ' + other.id + '.');

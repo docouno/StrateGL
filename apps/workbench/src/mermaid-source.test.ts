@@ -111,6 +111,7 @@ it.each([
   [a.replace('-->', '-.->'), 2, 'Expected one'],
   [a.replace('B -->|No|', 'B --> |No|'), 3, 'Expected ID'],
   [a.replace('No', ''), 3, 'Use 1'],
+  [a.replace('Issue refund', 'Rückzahlung'), 3, 'Use 1–32 characters (A–Z, a–z, А–Я, а–я, Ё, ё'],
   [a.replace('No', 'direction LR'), 3, 'Direction'],
   [a.replace('Issue refund', 'direction TD'), 3, 'Direction'],
   [a.replace('Expired?', 'direction TDA'), 2, 'Direction'],
@@ -128,7 +129,7 @@ it.each([
   [a + '\nD --> F[Other]', 7, 'D allows'],
   [a + '\nE --> E', 7, 'Unsupported loop'],
   [a + '\nD --> E', 7, 'Unsupported duplicate'],
-  [a + '\nE --> A', 2, 'No starting step'],
+  [a + '\nE --> A', 2, 'No starting step for decision B'],
   [a + '\nE --> B', 2, 'Cycle through B'],
   [a + '\nF[Extra] --> G[Other]', 7, 'Unexpected second'],
   [a + '\nF[Extra] --> G[Other]\nG --> F', 7, 'Unreachable arrow'],
@@ -139,6 +140,10 @@ it.each([
 });
 
 it('consumes every line and rejects unsupported characters even in a valid prefix', () => {
+  for (const separator of ['\u2028', '\u2029', '\r']) {
+    const malformed = 'flowchart TD\nA -->' + ' '.repeat(4060) + 'B' + separator + 'X';
+    expect(() => parseFlowchart(malformed)).toThrow('Line 2. Expected ID');
+  }
   for (const name of [
     '',
     ' A',
