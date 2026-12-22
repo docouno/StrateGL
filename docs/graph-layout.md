@@ -27,6 +27,8 @@ make exec package=strategl command='node examples/nested-graph.mjs'
 
 Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example runs all three placement modes and prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
 
+The example also prints the route, total length and turns. With the default gaps the line leaves (3.5, 6), crosses the narrow margin to the parent inset and reaches (3.5, 22) in 23 units and four turns. The touching modes move the target to (3.5, 14). The continuous route takes 11 units and the docked route takes 13, each with four turns.
+
 ## Placement modes
 
 Choose how each parent places its immediate children. A mixed parent counts its block of direct objects as one more child. The default is `separated`. Change the placement by calling `layoutGraph` again with the same graph.
@@ -42,7 +44,7 @@ const next = packScene(mixed, { geometryRevision: 2 });
 | `PlacementMode` | Siblings | Crossing between neighbors |
 | --- | --- | --- |
 | `separated` | Each rectangle keeps its outline and a gap | Follow the free lanes between shelves |
-| `continuous` | Rectangles touch on a continuous field without internal outlines | The whole interval is open |
+| `continuous` | Rectangles touch on a continuous field without internal outlines | Cross anywhere strictly inside a shared interval |
 | `docked` | Each shared interval has one wall | Cross at the central portal |
 
 `LocalLayoutOptions` extends `LayoutOptions` with `placementMode?: (parent: Container) => PlacementMode`. The synchronous selector receives a frozen `{ id, parentId }` once per parent with at least two physical children, in tree preorder. It skips leaves and unary wrappers. Each decision applies to one level. Returning an unsupported value, returning a promise or throwing aborts the layout. Packing and rendering use the recorded decisions.
@@ -57,9 +59,9 @@ The selector is local to `layoutGraph`. Progressive graphs, [Worker runs](worker
 
 Contact coordinates are relative to the parent. For `axis: 'u'` the maximum-u face of `beforeId` meets the minimum-u face of `afterId` at `u = at` along `start ≤ v ≤ end`. For `axis: 'v'` exchange u and v. Contacts sort by `axis`, `at`, `start` and `end`. A docked contact stores one shared `portal` at the midpoint. A continuous contact stores `portal: null`. For example, two siblings meeting at `u = 7` from `v = 2` to `5` share the docked portal `{ u: 7, v: 3.5 }`.
 
-`GraphLayout.portalLinks` describes a different connection, from each physical child to its parent. The root has no outgoing link. `childId` and `parentId` identify physical rectangles, using the primary's `fragmentId` or a direct block's `id`. Each link stores Float64 offsets from the parent's top left and ends at `(0.5, 0)`. Coincident rectangles share that single point.
+`GraphLayout.portalLinks` describes a reference connection from each physical child to its parent. The router checks these records and chooses its own crossing points for the requested endpoints. The root has no outgoing link. `childId` and `parentId` identify physical rectangles, using the primary's `fragmentId` or a direct block's `id`. Each link stores Float64 offsets from the parent's top left and ends at `(0.5, 0)`. Coincident rectangles share that single point.
 
-- For separated shelves a child at `(x, y)` exits at `(x + 0.5, y)`. The link runs along the free lane at `y - 0.5` to the left inset at `u = 0.5`.
+- For separated shelves the link from a child at `(x, y)` starts at `(x + 0.5, y)` and runs along the free lane at `y - 0.5` to the left inset at `u = 0.5`.
 - For touching shelves the link follows the row edge at `y` to the same inset. If a contact covers the nominal exit from above, the link starts at that contact's midpoint.
 
 ## Input and ownership
@@ -92,19 +94,27 @@ if (result.status === 'routed') {
 
 Both results borrow the original layout edge, including its direction, named ports, weight and metadata. The factory captures validated endpoints once during preparation so later `route()` calls never re-read external getters. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. Both `createEdgeRouter(layout)` and `packScene(layout)` check every branch, contact and portal link against the physical rectangles. The snapshot keeps enough geometry to derive these links again, so it needs no separate point arrays for them. The router rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry. Both `strategl/layout` and `strategl` export the `EdgeRouter` and `EdgeRouteResult` types.
 
-The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. Each object reaches the clear lane above its shelf. The router can go straight across this lane or use a clear column between rows. For different regions the router follows the two branches to their lowest common physical ancestor.
+The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. The route stays inside the lowest common physical ancestor of the two ends. An addressed container must leave by its port, crossing any coincident wrappers together. A direct block counts as a physical region.
 
-When the branches meet across a contact, an object-to-object path crosses the midpoint along the normal. The midpoint can lie inside a segment after collinear points are removed. A longer path can follow a shared boundary tangentially. It stays out of unrelated regions, occupied footprints and reserved slots. Each parent supplies its own rule.
+Each parent sets the crossing rule at its own level, including inside any region visited in transit.
 
-An addressed container must leave by its port, including through coincident wrappers. A port on a contact can enter the neighbor only when the other end lies strictly inside that neighbor. The port must be strictly inside the open interval for `continuous` or exactly at the portal for `docked`. The visible gap in the wall marks a single crossing point. An endpoint of a contact cannot serve as a crossing.
+- `separated` uses known free lanes in the leaves and between siblings. The path avoids unrelated child rectangles. Even on a complete separated map the router uses only clearances it can establish from the two branches. This keeps the result independent of which parts are loaded on a precomputed map.
+- `continuous` admits a perpendicular crossing anywhere strictly inside a contact.
+- `docked` admits a perpendicular crossing only at the contact's portal. The visible gap marks that one point. Following a wall, slipping through a corner or using the end of an interval at a T junction would violate the crossing rule.
 
-The router folds collinear runs and returns `blocked` without points if no usable path remains. Examples include an enclosing container connected to its descendant, a loop using the same entrance twice and a path that loses a required offset or a nonzero chunk section to rounding. Different ports on one object can form a loop. Edges can overlap and cross. The router favors deterministic paths and does not guarantee a shortest path.
+In either touching mode, a path may visit a third sibling, enter a free pocket or cross an unshared edge into the parent's open space. These rules also apply to a container port that starts or finishes a path on a contact. For example, a single horizontal segment can cross two aligned doors if there is a clear lane between them. Occupied footprints and reserved slots both obstruct a route. Filling that lane can move the route outside the row even when both endpoints stay fixed.
+
+The router checks a direct path first. For longer paths it builds local lanes along a connected sequence of regions and gaps, then compares alternatives by Manhattan length plus the number of turns. It favors fewer turns at equal cost. The search covers a bounded selection of alternatives and offers no global shortest-path guarantee. Reversing the endpoints reverses the points. Different edges may overlap or cross.
+
+Collinear runs fold into one segment, including runs through several portals. A path between different objects has no loops or self-contacts. Distinct entrances on one object can support a loop, including two normals at the same corner. The router returns `blocked` without points for an unusable entrance, an enclosing container connected to its descendant, a loop using the same entrance twice or a route that loses a required offset or nonzero chunk section to rounding.
 
 At large origins a fractional offset can round to a different position even inside the same face. A fractional exit must stay fractional after adding the world origin of the object and after encoding its chunk-local position as two Float32 words. Its recovered offset may differ by at most 2⁻²⁴ world units, allowing for decimal rounding. At chunk cuts the router checks both directions using the same interpolation and high and low Float32 words as the renderer.
 
-Preparation takes linear space and at most O(N log N) time for the input records, including ports and edges. A request looks up one edge and two owners. It walks only their branches up to the meeting point. With h traversed links and s returned segments, expected query time and temporary space are O(1 + h + s). The headless check uses only the extreme cells of each segment. [Rendering](engine.md#highlight-one-edge) adds work proportional to the number of submitted sections. See [measurements and ADR 03 controls](edge-routing-measurements.md).
+Preparation takes linear space and at most O(N log N) time for the input records, including ports and edges. A request looks up one edge and two owners. With separated branches throughout, expected query time and temporary space are O(1 + h + s) for h links up to the common ancestor and s returned segments. The headless check uses only the extreme cells of each segment.
 
-[Precomputed maps](precomputed-maps.md#trace-one-edge) use separated shelves and their physical links. The two terminal addresses select the relevant branches. A grouping step can partition a leaf or group siblings without adding a physical portal. A temporary entrance on an enclosing region is approached from inside, so the trace stays within the common ancestor. When the destination opens, the path extends to its real port. This does not turn an edge addressed to an enclosing container into a valid exact route.
+Contact maps add work for the actual region, contact and obstacle records examined, including rejected crossings. A ray can cross 127 shared edges in one segment. The index locates contacts along a side by binary search. The initial connected path and the direct check run independently of the alternative searches. Each extra walk is bounded by the initial path length in region transitions. [Rendering](engine.md#highlight-one-edge) splits the final path into chunk sections and accounts for visible wall openings. See [measurements and ADR 03 controls](edge-routing-measurements.md).
+
+[Precomputed maps](precomputed-maps.md#trace-one-edge) use separated shelves and their physical links. The two terminal addresses select the relevant branches. A grouping step can partition a leaf or group siblings without adding a physical portal. A temporary entrance on an enclosing region is approached from inside, so the trace stays within the common ancestor. When the destination opens, the router recomputes the path to its real port. This does not turn an edge addressed to an enclosing container into a valid exact route.
 
 ## Spacing and free cells
 

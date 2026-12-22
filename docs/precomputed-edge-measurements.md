@@ -11,7 +11,31 @@ make benchmark-edges
 
 The [runner](../apps/workbench/benchmark/edges.mjs) writes a new `report.json`, input columns, packet stores and indexes under `.artifacts/29/edges/run.*/`. Check `status`, `source` and both entries in `cases`. Each entry has a host build and three independent trials. Plan includes pagination. Isometric repeats the direct reads and navigation. The memory trial replays plan with sampling enabled. The [smaller protocol checks](../apps/workbench/webgl/workbench-edge-index.spec.mjs) also exercise prefixes that fit exactly or miss either budget by one.
 
-This run used clean tree `ca66dc913a1de683efc8f28495cf8272ee2f2104` on Linux with 6 CPU equivalents and 8 GiB of memory, the pinned Playwright 1.64.1 image, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader. Timings are single observations over loopback HTTP. They include validation and instrumentation. Software rendering gives functional evidence only.
+## Separated routes on the current grid
+
+A repeat on clean tree `14d2bd52d1522de6d2f29cfd07cc61178f30d5f8` used build SHA-256 `32f0f8bd051163a02e1318d99832c2fbf7104765062ee6ec83fb29abed1f4687`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
+
+The host and browser followed the same protocol as the earlier trial below. Each direct hit read one address, one price and one body. The missing ID read one address and zero bodies. Neither lookup nor highlight requested a detail packet. For the complete plan scans the ordered digests and all message totals in [Message costs](#message-costs) matched the earlier trial.
+
+| Case | Parts / bytes | Build s | Unique rows / pages | Scan s | Logical response bytes / records | Response body bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Balanced | 4,681 / 287,402,412 | 24.20 | 199,652 / 3,120 | 10.43 | 12,567,472 / 620,796 | 24,860,075 |
+| Star | 21,196 / 377,684,364 | 14.27 | 999,999 / 15,625 | 78.12 | 61,361,048 / 3,109,372 | 124,283,667 |
+
+The scan totals exclude three repeated pages per case. Those repeats returned another 164 and 191 rows respectively. In both projections `reveal` focused the exact target with one cold packet per level and zero `locate` calls.
+
+| Case and edge | Trace before → after reveal | Address path below root | Address bytes / records | Later visible packets in plan / isometric | Extra isometric bytes / records |
+| --- | --- | --- | ---: | ---: | ---: |
+| Balanced `e2999990` | portal → portal | 1, 2, 3, 4 | 971,380 / 21,739 | 0 / 3 | 153,724 / 4,282 |
+| Star `e500000` | hidden → portal | 1, 2, 3939, 4963, 5134, 5198, 5199, 5203 | 1,508,804 / 31,673 | 0 / 6 | 86,592 / 3,588 |
+
+Balanced reached `n0` at row 24 of part 4. Star reached `n500000` at row 63 of part 5203. The other end still used a temporary entrance. The [exact-endpoint test](../packages/strategl/test/pyramid-route.test.ts) separately checks that adding and evicting an unrelated part cannot change an exact path, including a case where an unseen footprint prevents a shortcut.
+
+Builder high-water RSS reached 1,439.5 MiB on balanced and 1,330.9 MiB on star. The separate memory replays observed provider high-water RSS of 180.3 and 210.0 MiB, renderer high-water RSS of 205.8 and 355.6 MiB and sampled JS heap peaks of 13.8 and 18.6 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
+
+## Earlier measurements
+
+The following host, browser and memory tables describe the earlier run on clean tree `ca66dc913a1de683efc8f28495cf8272ee2f2104` on Linux with 6 CPU equivalents and 8 GiB of memory, the pinned Playwright 1.64.1 image, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader. Timings are single observations over loopback HTTP. They include validation and instrumentation. Software rendering gives functional evidence only.
 
 ## Host preparation
 

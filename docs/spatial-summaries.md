@@ -41,11 +41,11 @@ Use the integer grid produced by [layoutGraph](graph-layout.md) with a single ro
 
 ### Shared edges in local scenes
 
-Pass `packScene(layout)` for all three [placement modes](graph-layout.md#placement-modes). A collapsed parent has no internal walls. A continuous field stays open as siblings appear or disappear. For a docked contact the renderer shows one solid edge when only one side is represented and one wall with a centered opening when both are represented. The opening spans `min(1, (end - start) / 2)` world units.
+Pass `packScene(layout)` for all three [placement modes](graph-layout.md#placement-modes). A collapsed parent has no internal walls. A continuous field stays open as siblings appear or disappear. For a docked contact the renderer shows a solid wall when only one side is represented, except where an admitted route crosses. Two represented sides always share one wall with a centered opening. An unshared edge leading to free ground is passable. Prisms draws it at 1.25 CSS px and a shared wall at 2.5 CSS px. The opening spans `min(1, (end - start) / 2)` world units.
 
 A primary counts even at summary detail. A direct block counts while its parent is open and the physical block reaches the view, including the stroke margin. Its occupied slots can be entirely off screen. Neither the block nor a technical group becomes a target.
 
-On maps with contacts, coincident primaries share the outermost primary's outline. Selection and focus use the full perimeter of each primary even where the normal outline is absent.
+On maps with contacts, coincident primaries share the outermost primary's outline. Hover, selection and focus trace the full perimeter even where the normal outline is absent. A translucent contour on a docked neighbor preserves the opening and wall contrast under selection. Coincident wrappers on that side share one selection stroke and keep distinct target IDs.
 
 ## Progressive opening
 
@@ -105,7 +105,11 @@ The engine reprices both sides before drawing, including space for selection and
 
 On a [precomputed map](precomputed-maps.md#trace-one-edge), the chosen line follows the active view. Each end can fall back to a visible physical entrance. If both would use the same temporary entrance the line disappears until they separate. Collapsing a region or evicting its packet leaves the original request intact. Neither lookup nor tracing changes the expansion order or protects a packet.
 
-On a routable snapshot, a [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection. Each chunk section costs one instance, including sections clipped by the viewport. A transition charges the active side once and draws the line after mixing. The renderer draws an admitted path above hover contours and diagnostic marks so a crossing stays visible. For example, with 31 mandatory rows and nine sections, a cap of 40 shows the line and 39 omits it entirely.
+On a routable snapshot, a [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection.
+
+Each route section costs one instance, including sections clipped by the viewport. On the active side, the remaining budget must cover all sections plus the difference between open and closed costs for the visible one-sided walls crossed by the route. An opening at a chunk boundary can replace two sections without increasing their count. During a transition, the other image must cover its own opening costs. The line itself is charged once to the active side and drawn after mixing, above hover contours and diagnostic marks.
+
+For example, 60 mandatory instances, 12 route sections and two extra wall sections require a cap of 74. At 73 the engine omits the whole path and leaves both walls in their ordinary state. Admitting the line or clearing it changes neither the underlying cut nor the available targets.
 
 When coverage costs too much, the main view clears and ignores object and background clicks. The backend remains ready and the frame loop can idle. A numeric `engine.getStats().requiredInstances` gives the minimum for a fresh attempt at this pose, including mandatory highlights and any reserve needed to show the only visible surface. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. You can raise the limit with `setScene`.
 

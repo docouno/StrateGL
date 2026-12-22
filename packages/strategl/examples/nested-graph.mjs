@@ -38,6 +38,11 @@ for (const mode of ['separated', 'continuous', 'docked']) {
   if (result.status === 'blocked') {
     throw new Error('Expected the direct block to reach its sibling');
   }
+  const { points } = result.route;
+  const length = points.slice(1).reduce((sum, point, i) => {
+    const from = points[i];
+    return sum + Math.abs(point.u - from.u) + Math.abs(point.v - from.v);
+  }, 0);
   const direct = scene.nodes.find((item) => item.id === 'direct');
   const placement = scene.placements.find((item) => item.entityId === direct.id);
   const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
@@ -54,7 +59,9 @@ for (const mode of ['separated', 'continuous', 'docked']) {
       grid,
       freeSlots: grid ? grid.columns * grid.rows - grid.occupied : 0,
       edge: result.edge,
-      route: result.route.points,
+      route: points,
+      length,
+      turns: points.length - 2,
       fragments: index.fragmentCount,
       objects: index.entityCount,
     },

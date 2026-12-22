@@ -239,8 +239,10 @@ Read `engine.getStats().edgeHighlight` after a successful frame. It is `null` be
 | `blocked` | No valid route. Any previous line has been removed. |
 | `hidden` | A snapshot endpoint is unavailable in this view. On a map, an end has no eligible entrance or both ends share one temporary entrance. |
 | `portal` | At least one end uses a temporary physical entrance on a precomputed map. The whole current path is admitted. |
-| `budget` | The current line cannot fit after mandatory content. |
+| `budget` | Mandatory content leaves too little room for the line or a required opening. |
 | `shown` | Both ends are exact and the active view admits every section. Normal viewport clipping still applies. |
+
+On a local map, the request retains every docked contact crossed by the final line, including an endpoint at a portal. A shown line opens those visible walls even when a neighboring region has no displayed primary. The engine [prices the replacements](spatial-summaries.md) on both sides of a detail transition before admitting the line. It keeps the ordinary walls for a blocked, hidden, over-budget or cleared request. Panning reuses the same path and crossing records. A replacement snapshot gets its own records, even with identical endpoint coordinates.
 
 Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 

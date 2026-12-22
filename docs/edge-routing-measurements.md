@@ -1,6 +1,6 @@
 # Edge routing measurements
 
-The [quality comparison](../packages/strategl/examples/route-quality.mjs) measures routes before chunk splitting. The [cost probe](../packages/strategl/examples/route-cost.mjs) times the public Node entry point. Both use the built package. The measurements exclude scene packing, drawing and data delivery.
+The [quality comparison](../packages/strategl/examples/route-quality.mjs) measures routes before chunk splitting. The [cost probe](../packages/strategl/examples/route-cost.mjs) times the public Node entry point. Both use the built package. The two probes exclude scene packing, drawing and data delivery. Additional measurements below cover installation and packing separately.
 
 ```sh
 make setup
@@ -10,7 +10,139 @@ make exec command='node packages/strategl/examples/route-quality.mjs'
 make exec command='node packages/strategl/examples/route-cost.mjs'
 ```
 
-The three Node commands print JSON Lines. We measured the routing changes on top of `4f998eb` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42). The container ran with an eight-CPU quota and a 16 GiB memory limit.
+The three Node commands print JSON Lines.
+
+## Routes with leaf-local placement
+
+The current control used clean tree `14d2bd52d1522de6d2f29cfd07cc61178f30d5f8`, Node 24.22.1 and Linux x86-64 with eight CPU equivalents and 16 GiB. The previous router ran on tree `ce8dd997c292b305bde692d5939319ec7fab124b` with the **same placements** for each input and mode. The ADR column uses the original study router. Only its 1,024-object control is aligned to the package placements. The 10k ADR input differs in all 73 primary rectangles and 9,996 object positions.
+
+The quality probe found zero blocked requests across the two balanced inputs. Each pair below gives **total Manhattan length / total segments** after folding, before chunk splitting. Each generator uses seed 9 and three edges per node.
+
+| Objects and scope | Edges | ADR | Previous | Current |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 local | 20,000 | 250,224 / 79,794 | 215,164 / 83,358 | 190,920 / 83,440 |
+| 10,000 cross | 10,000 | 3,613,716 / 117,484 | 3,491,812 / 121,916 | 2,297,672 / 80,574 |
+| 1,024 local | 2,048 | 20,252 / 8,444 | 18,268 / 8,444 | 16,624 / 8,444 |
+| 1,024 cross | 1,024 | 116,220 / 8,900 | 117,952 / 8,900 | 76,218 / 5,818 |
+
+On the 10k separated map, total distance between leaves fell by 34.2% from the previous router and segment count fell by 33.9%. The worst cross-leaf ratio of routed to direct distance fell from 25.55 to 3.50. The new worst case `e23282` still travels 189 units for a separation of 54. Within a leaf, some shorter routes add turns. The 20,000 local requests saved 24,244 units but added 82 segments.
+
+The [diagonal control](../packages/strategl/test/route-transit.test.ts) illustrates a frequent detour. The upper and lower boxes have no common column, yet the next shelf is close enough to rule out another row between them. The router can descend directly to the free lane above the lower shelf. Three balanced examples (`e3293`, `e11039` and `e19025`) now travel 26, 82 and 54 units for endpoint separations of 25, 81 and 53. Both ports face up, which accounts for one extra unit.
+
+### Distribution across maps
+
+Run the [distribution probe](../packages/strategl/examples/route-distribution.mjs) with the shape, mode, size and profile. Use a fresh process for each timing or memory run.
+
+```sh
+make exec command='node packages/strategl/examples/route-distribution.mjs balanced docked 10000 quality'
+make exec command='node packages/strategl/examples/route-distribution.mjs balanced docked 10000 time'
+make exec command='node --expose-gc packages/strategl/examples/route-distribution.mjs balanced docked 10000 memory'
+```
+
+The 10k controls use the same generator and preserve mixed direct ownership. Each branched input has 20,000 local edges and 10,000 cross-leaf edges. All 30,000 edges in the flat input are local. The local rows use separated placement. All three modes agree on local length and turns, but shifts across chunk boundaries can change the number of sections. For example, the maximum for deep local routes drops to 12 in either touching mode. Compare previous and current within a row, since changing the mode can also move the endpoints.
+
+Current values show p50/p95/p99/maximum using nearest ranks. The last column counts routes at least four times as long as their endpoint separation. Sections count nonempty spans after cutting at 16-unit chunk boundaries.
+
+| Shape and scope | Previous length p95 | Length | Turns | Sections | ≥4× previous → current |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| balanced local | 35 | 5/31/41/51 | 4/4/4/6 | 5/7/8/10 | 0 → 0 |
+| balanced separated | 578 | 216/432/478/516 | 6/10/12/12 | 21/36/39/45 | 987 → 0 |
+| balanced continuous | 714 | 198/352/422/462 | 6/8/8/8 | 19/29/33/37 | 1,808 → 0 |
+| balanced docked | 714 | 233/415/457/516 | 10/14/16/18 | 24/37/40/47 | 1,808 → 6 |
+| deep local | 55 | 5/51/87/114 | 4/4/4/6 | 5/8/10/13 | 0 → 0 |
+| deep separated | 727 | 219/407/461/530 | 6/8/10/14 | 21/34/38/42 | 884 → 0 |
+| deep continuous | 735 | 203/367/411/502 | 8/8/10/10 | 21/32/35/43 | 1,033 → 0 |
+| deep docked | 735 | 252/473/526/558 | 10/16/16/20 | 27/42/46/52 | 1,033 → 7 |
+| zipf local | 23 | 5/21/282/383 | 4/4/4/6 | 5/7/23/29 | 51 → 18 |
+| zipf separated | 694 | 199/337/385/431 | 6/6/6/6 | 19/27/31/35 | 2,293 → 0 |
+| zipf continuous | 464 | 192/328/381/430 | 6/6/6/8 | 18/27/30/34 | 290 → 0 |
+| zipf docked | 464 | 200/336/390/436 | 8/8/8/10 | 21/29/32/37 | 290 → 0 |
+| flat local | 263 | 9/243/315/394 | 4/4/4/6 | 5/20/25/30 | 81 → 20 |
+
+Long detours remain. Local edge `e14246` on the flat input takes 217 units for a separation of 12. On zipf, local `e18313` takes 232 for 37. The separated router cannot assume an unseen part of the shelf is empty. On deep docked, `e26165` crosses leaves in 187 units and 12 turns for a separation of 32.
+
+A separate control places one unit object at the center of each 3×3 room in a 9×9 square with a two-unit outer margin and no reserve. Each unordered pair has one zero-weight edge between the default ports. The reference uses the center of every empty unit cell, tracks the arrival axis and costs one per step and per turn. Both ends include a half-unit normal. In docked mode only the middle step across each shared side is open. All 3,240 continuous routes matched its cost. On docked shelves 2,956 matched, with a total score of 126,726 against 126,154 and a maximum ratio of 1.08. The extra walks are bounded by the initial connected path. The algorithm can miss a shorter alternative.
+
+### Cost of the path search
+
+The [cost probe](../packages/strategl/examples/route-cost.mjs) repeats a **single pair** and reports elapsed time per call within a batch. Each row runs in its own process. Live index estimates subtract heap after layout from heap after router construction in a second process with explicit collections. RSS is the timing process high-water mark.
+
+| Series | Points before → after | Previous median µs | Current median / p95 µs | Live index MiB | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| depth 1 | 8 → 4 | 1.41 | 56.73 / 138.90 | 0.05 | 94.0 |
+| depth 8 | 38 → 6 | 6.78 | 101.35 / 803.54 | 0.11 | 78.7 |
+| depth 64 | 262 → 6 | 46.13 | 181.05 / 326.13 | 0.17 | 75.7 |
+| depth 512 | 2054 → 6 | 305.67 | 298.19 / 1350.78 | 0.75 | 90.4 |
+| unary 20,000 | 8 → 4 | 155.72 | 380.65 / 529.18 | 10.10 | 213.4 |
+| unrelated 0 | 10 → 6 | 1.69 | 51.66 / 74.05 | 0.04 | 93.3 |
+| unrelated 1,000 | 10 → 6 | 1.70 | 53.57 / 78.90 | 0.41 | 93.8 |
+| unrelated 10,000 | 10 → 6 | 1.55 | 53.51 / 110.73 | 4.75 | 108.5 |
+| unrelated 100,000 | 10 → 6 | 1.71 | 55.21 / 77.83 | 23.87 | 321.0 |
+| siblings 100,000 | 8 → 4 | 1.39 | 59.41 / 97.30 | 34.12 | 446.8 |
+| degree 100,000 | 8 → 4 | 1.31 | 67.26 / 141.27 | 9.65 | 172.3 |
+
+Building and searching the local lane graph increases the fixed cost of short cross-leaf requests. The unrelated series keeps the same six points as unrelated nodes grow from zero to 100,000. A separate [access test](../packages/strategl/test/route-index.test.ts) checks which records the query reads. At depth 512, shared clearances near a common corner collapse many successive transitions. Other deeply nested arrangements can still require work at each level.
+
+The following samples time **individual calls**. The first call uses `e2`. For M edges, take k = min(M, 12,000) calls at indices floor(i × M / k), warming up with the last 2,000 first. Values are medians across three fresh processes per cell, except the last column, which shows the slowest single call across all three. Scheduling and collection pauses affect the tails.
+
+| Shape / mode | Previous p95 µs | Current p50 / p95 / p99 µs | First ms | Slowest ms |
+| --- | ---: | ---: | ---: | ---: |
+| balanced 1,024 separated | 4.4 | 2.9/160.7/277.7 | 4.28 | 35.57 |
+| balanced 1,024 continuous | 7.5 | 3.3/229.8/439.5 | 6.74 | 50.22 |
+| balanced 1,024 docked | 5.4 | 2.7/201.3/343.7 | 5.66 | 34.59 |
+| balanced 10,000 separated | 6.6 | 3.6/242.2/355.0 | 6.20 | 48.50 |
+| balanced 10,000 continuous | 8.9 | 3.4/166.7/243.9 | 5.69 | 43.68 |
+| balanced 10,000 docked | 8.9 | 3.3/188.0/278.7 | 6.54 | 42.78 |
+| balanced 100,000 separated | 8.2 | 4.7/283.4/423.9 | 4.44 | 47.83 |
+| balanced 100,000 continuous | 9.1 | 4.7/200.0/276.9 | 3.89 | 44.88 |
+| balanced 100,000 docked | 9.8 | 4.6/208.7/292.2 | 4.05 | 49.80 |
+| deep 10,000 separated | 7.7 | 3.6/209.2/340.9 | 8.35 | 44.77 |
+| deep 10,000 continuous | 10.3 | 4.0/332.1/561.1 | 4.61 | 49.89 |
+| deep 10,000 docked | 10.3 | 3.6/316.3/473.5 | 4.28 | 50.88 |
+| zipf 10,000 separated | 5.9 | 3.9/154.8/251.2 | 5.61 | 49.76 |
+| zipf 10,000 continuous | 5.8 | 3.6/113.9/182.9 | 5.63 | 46.61 |
+| zipf 10,000 docked | 5.4 | 3.6/111.9/167.0 | 4.64 | 39.62 |
+| flat 10,000 separated | 8.3 | 2.5/10.1/72.2 | 0.82 | 13.61 |
+
+On the 10k balanced separated map, warm p95 rose from 6.6 to 242.2 µs. A request can now build a lane graph and compare complete paths. The index retains no per-edge routes. The engine reuses the active path on camera changes and need not repeat the search on each frame.
+
+The following balanced inputs include phase timing in milliseconds. Post-collection samples come from a separate process holding the input graph, layout and router. The index column in MiB estimates retained heap growth at construction. Array buffers are included in external memory. Timing-run RSS includes packing and opening the snapshot for edits.
+
+| Objects / mode | Input / layout / index / pack ms | Index heap MiB | External / buffers after queries MiB | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 separated | 7.8/23.1/14.8/12.2 | 0.69 | 2.0/0.2 | 82.1 |
+| 1,024 continuous | 4.9/20.5/19.6/21.7 | 0.95 | 2.0/0.2 | 81.5 |
+| 1,024 docked | 6.4/20.1/17.4/13.6 | 0.76 | 2.0/0.2 | 82.3 |
+| 10,000 separated | 31.8/128.0/123.7/50.4 | 4.37 | 2.0/0.2 | 154.8 |
+| 10,000 continuous | 40.4/72.3/86.7/54.7 | 4.62 | 2.0/0.2 | 154.4 |
+| 10,000 docked | 35.1/114.0/105.4/83.4 | 4.63 | 2.0/0.2 | 154.2 |
+| 100,000 separated | 240.6/695.1/820.3/548.0 | 46.80 | 2.0/0.2 | 590.8 |
+| 100,000 continuous | 219.2/591.0/882.8/705.3 | 48.54 | 2.0/0.2 | 575.6 |
+| 100,000 docked | 333.3/594.5/864.7/597.9 | 48.58 | 2.0/0.2 | 562.9 |
+
+The following observations time the synchronous `setScene` call on the 10k balanced graph in Chromium 156 with SwiftShader. Each of three browser runs uses five installations per mode and routing setting, at 960×600 CSS px, DPR 1.5, Plan, reduced motion and a 4,096-instance cap. A fresh snapshot is packed before each measurement. Each installation reaches idle before the next. The table shows medians of 15 observations in milliseconds. These software measurements include CPU validation and page preparation and cannot establish a hardware frame rate.
+
+| Mode | Previous off / on | Current off / on |
+| --- | ---: | ---: |
+| separated | 353.4/394.8 | 268.5/262.6 |
+| continuous | 308.8/322.2 | 207.2/224.5 |
+| docked | 342.7/346.9 | 221.4/215 |
+
+### Highlighting in Chromium
+
+One additional run per build used the same viewport and graph with direct rendering and routing enabled. It timed the synchronous part of `setEdgeHighlight`. Sixteen individual requests started at `e2` and advanced by 1,725 edges, waiting for idle between calls. All reached `shown`. The batch trial started at `e2` and advanced by 12 edges for 22 consecutive groups of 100 calls. It dropped the first two groups and divided each elapsed time by 100. Batch p95 describes group averages. Only the last request in the burst needed a frame. Both runs returned to idle. Browser scheduling and software rendering can affect the measurements.
+
+| Mode | Individual median ms, previous → current | Current individual max ms | Batch median / p95 µs, previous → current |
+| --- | ---: | ---: | ---: |
+| separated | 0.20 → 0.80 | 6.1 | 24.5/77 → 245.5/719 |
+| continuous | 0.20 → 0.40 | 1.9 | 33/380 → 217/661 |
+| docked | 0.10 → 0.40 | 0.8 | 69/523 → 273/611 |
+
+## Historical study
+
+The sections below preserve the earlier study and its original placement and routing behavior. They report the results of that version only.
+
+We measured the earlier routing changes on top of `4f998eb` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42). The container ran with an eight-CPU quota and a 16 GiB memory limit.
 
 ## Route lengths and segments
 
