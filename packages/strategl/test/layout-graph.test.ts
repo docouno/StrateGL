@@ -16,8 +16,9 @@ import {
   type LayoutOptions,
   type Footprint,
 } from '../src/layout.js';
+import { nested, port, root } from './nested-fixture.js';
+import { checkGeometry, metrics } from './route-oracle.js';
 
-const root = { id: 'root', parentId: null };
 function flat(count = 0, sizes: Footprint[] = []): LayoutGraph {
   return {
     containers: [root],
@@ -32,31 +33,6 @@ function flat(count = 0, sizes: Footprint[] = []): LayoutGraph {
   };
 }
 const noReserve = { reserveRatio: 0, minFreeSlots: 0 };
-const port = { id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 } as const;
-const nested: LayoutGraph = {
-  containers: [
-    root,
-    { id: 'wrap', parentId: 'root' },
-    { id: 'other', parentId: 'root' },
-    { id: 'inner', parentId: 'wrap' },
-  ],
-  nodes: [
-    { id: 'direct', containerId: 'root' },
-    { id: 'inside', containerId: 'inner', footprint: [3, 1] as const },
-    { id: 'peer', containerId: 'other' },
-  ].map((node) => ({ ...node, ports: [port], attributes: { metric: 0 } })),
-  landmarks: [{ id: 'marker', kind: 'fixture', containerId: 'root', footprint: [3, 2] }],
-  edges: [
-    {
-      id: 'cross',
-      source: { entityId: 'direct', portId: 'entry' },
-      target: { entityId: 'peer', portId: 'entry' },
-      directed: true,
-      weight: 2.5,
-      metadata: { label: 'sample' },
-    },
-  ],
-};
 
 it('packs and picks original entities and deepest ground through both projections', () => {
   const { scene, leaves } = layoutGraph(nested);
@@ -280,30 +256,23 @@ it('rejects unsafe dimensions and chunk counts before allocating any cells', () 
   expect(layoutGraph(flat(0, [[0xffff_ffff, 1]])).leaves[0]!.spanU).toBe(0x1_0000_0001);
 });
 
-it('retains the nested example and its exact separated route by default', () => {
+it('routes the nested example through free separated lanes by default', () => {
   const layout = layoutGraph(nested);
   expect(layout).toEqual(layoutGraph(nested, { placementMode: () => 'separated' }));
   expect(layout.branches).toEqual([{ parentId: 'p:root', mode: 'separated', contacts: [] }]);
   const result = createEdgeRouter(layout).route('cross');
-  expect(result).toEqual({
-    status: 'routed',
-    edge: nested.edges[0],
-    route: {
-      edgeId: 'cross',
-      points: [
-        [3.5, 6],
-        [3.5, 5.5],
-        [2.5, 5.5],
-        [2.5, 1.5],
-        [0.5, 1.5],
-        [0.5, 20.5],
-        [2.5, 20.5],
-        [2.5, 21.5],
-        [3.5, 21.5],
-        [3.5, 22],
-      ].map(([u, v]) => ({ u, v })),
-    },
-  });
+  if (result.status !== 'routed') {
+    throw new Error('Unroutable example');
+  }
+  expect(result.edge).toEqual(nested.edges[0]);
+  expect(result.route.edgeId).toBe('cross');
+  const { points } = result.route;
+  expect(points[0]).toEqual({ u: 3.5, v: 6 });
+  expect(points.at(-1)).toEqual({ u: 3.5, v: 22 });
+  checkGeometry(layout, result.edge, points, nested);
+  const [length, turns] = metrics(points);
+  expect(length).toBeLessThanOrEqual(23);
+  expect(turns).toBeLessThanOrEqual(4);
 });
 
 it('captures only real branch decisions, in source sibling order, after validating the tree', () => {

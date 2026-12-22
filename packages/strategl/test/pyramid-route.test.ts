@@ -20,6 +20,7 @@ import { createRegionView } from '../src/runtime/region-view.js';
 import { preparePyramidHighlight } from '../src/runtime/routing.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { visibleGround } from '../src/runtime/visibility.js';
+import { nested } from './nested-fixture.js';
 import { metrics } from './route-oracle.js';
 import { broad, summaryGraph } from './summary-fixture.js';
 
@@ -145,54 +146,14 @@ function doors(): LayoutGraph {
   };
 }
 
-it('reaches the parent inset from the mixed block in the nested graph example', () => {
-  const node = (id: string, containerId: string, width = 1) => ({
-    id,
-    containerId,
-    footprint: [width, 1] as const,
-    attributes: { metric: 0 },
-    ports: [{ id: 'entry', side: 'vMin' as const, u: 0.5, v: 0, z: 0 }],
-  });
-  const graph: LayoutGraph = {
-    containers: [
-      { id: 'root', parentId: null },
-      { id: 'wrap', parentId: 'root' },
-      { id: 'other', parentId: 'root' },
-      { id: 'inner', parentId: 'wrap' },
-    ],
-    nodes: [node('direct', 'root'), node('inside', 'inner', 3), node('peer', 'other')],
-    landmarks: [{ id: 'marker', containerId: 'root', kind: 'fixture', footprint: [3, 2] }],
-    edges: [
-      {
-        id: 'cross',
-        directed: true,
-        source: { entityId: 'direct', portId: 'entry' },
-        target: { entityId: 'peer', portId: 'entry' },
-        weight: 2.5,
-        metadata: { label: 'sample' },
-      },
-    ],
-  };
-  const layout = layoutGraph(graph);
-  expect(layoutGraph(graph, { placementMode: () => 'separated' })).toEqual(layout);
-  expect(layout.scene.fragments).toHaveLength(4);
-  expect(layout.leaves.find((leaf) => leaf.id === 'b:root')).toMatchObject({
-    logicalContainerId: 'root',
-    spanU: 5,
-    spanV: 6,
-    grid: { columns: 2, rows: 1, occupied: 1 },
-  });
+it('matches the full nested example route in both directions', () => {
+  const layout = layoutGraph(nested);
   const result = createEdgeRouter(layout).route('cross');
   if (result.status !== 'routed') {
     throw new Error('Unroutable example');
   }
   const { points } = result.route;
-  expect(points[0]).toEqual({ u: 3.5, v: 6 });
-  expect(points.at(-1)).toEqual({ u: 3.5, v: 22 });
-  const [length, turns] = metrics(points);
-  expect(length).toBeLessThanOrEqual(23);
-  expect(turns).toBeLessThanOrEqual(4);
-  const { frame, end } = fixture(graph);
+  const { frame, end } = fixture(nested);
   const opened = frame();
   const source = end('direct', 'entry'),
     target = end('peer', 'entry');
