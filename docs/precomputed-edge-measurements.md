@@ -13,14 +13,14 @@ The [runner](../apps/workbench/benchmark/edges.mjs) writes a new `report.json`, 
 
 ## Separated routes on the current grid
 
-A repeat on clean tree `575a7280927d4abb73e389d9920a81525d5ea766` used build SHA-256 `5d73f9336310d65bcbe010c506fa149f7fa2bf7d5dc7096615c6afd326c0e3fa`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
+A repeat on clean tree `b83f7c4f1ada12e31511f97677f29ed9537c7b24` used build SHA-256 `332bdd8306f0c588eb1fdc95115448579cee5ec04f53bf43fda560222953ba3f`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
 
 The host and browser followed the same protocol as the earlier trial below. Each direct hit read one address, one price and one body. The missing ID read one address and zero bodies. Neither lookup nor highlight requested a detail packet. All [message totals](#message-costs) matched the earlier trial. Both plan scans matched the current builder's independent digests. The balanced digest stayed the same across trials. The star digest changed to `75c00953c016e468734ddf427c5c1a88c3ae14650c9828fe0763ff6d991a4ee9`. The digest includes the terminal addresses of both endpoints.
 
 | Case | Parts / bytes | Build s | Unique rows / pages | Scan s | Logical response bytes / records | Response body bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Balanced | 4,681 / 287,402,412 | 25.88 | 199,652 / 3,120 | 8.73 | 12,567,472 / 620,796 | 24,860,075 |
-| Star | 21,196 / 377,684,364 | 11.58 | 999,999 / 15,625 | 35.43 | 61,361,048 / 3,109,372 | 124,283,667 |
+| Balanced | 4,681 / 287,402,412 | 32.74 | 199,652 / 3,120 | 17.04 | 12,567,472 / 620,796 | 24,860,075 |
+| Star | 21,196 / 377,684,364 | 13.76 | 999,999 / 15,625 | 64.47 | 61,361,048 / 3,109,372 | 124,283,667 |
 
 The scan totals exclude three repeated pages per case. Those repeats returned another 164 and 191 rows respectively. In both projections `reveal` focused the exact target with one cold packet per level and zero `locate` calls.
 
@@ -29,9 +29,9 @@ The scan totals exclude three repeated pages per case. Those repeats returned an
 | Balanced `e2999990` | portal → portal | 1, 2, 3, 4 | 971,380 / 21,739 | 0 / 3 | 153,724 / 4,282 |
 | Star `e500000` | hidden → portal | 1, 2, 3939, 4963, 5134, 5198, 5199, 5203 | 1,508,804 / 31,673 | 0 / 6 | 86,592 / 3,588 |
 
-Balanced reached `n0` at row 24 of part 4. Star reached `n500000` at row 63 of part 5203. The other end still used a temporary entrance. The [route tests](../packages/strategl/test/pyramid-route.test.ts) separately check that unseen footprints still block shortcuts and that unloading and reopening a grouped branch preserves the exact path when a half-unit inset loses precision.
+Balanced reached `n0` at row 24 of part 4. Star reached `n500000` at row 63 of part 5203. The other end still used a temporary entrance. The [route tests](../packages/strategl/test/pyramid-route.test.ts) separately check hidden obstacles, eviction and reloading. When both half-unit insets lose precision, full and precomputed maps agree on integer turns inside gaps of two to four units and reject the one-unit gap in the same fixture.
 
-Builder high-water RSS reached 1,416.4 MiB on balanced and 1,335.7 MiB on star. The separate memory replays observed provider high-water RSS of 191.9 and 208.9 MiB, renderer high-water RSS of 203.7 and 359.6 MiB and sampled JS heap peaks of 14.0 and 18.5 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
+Builder high-water RSS reached 1,437.7 MiB on balanced and 1,331.2 MiB on star. The separate memory replays observed provider high-water RSS of 191.9 and 210.0 MiB, renderer high-water RSS of 205.8 and 386.6 MiB and sampled JS heap peaks of 13.8 and 33.1 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
 
 ## Earlier measurements
 
