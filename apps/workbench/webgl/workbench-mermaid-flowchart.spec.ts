@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
-import type { PlanDiagram } from 'strategl';
 import {
+  applyMermaid,
   expect,
   frame,
   openApp,
@@ -368,26 +368,9 @@ async function revokeOnD(page: Page) {
   });
 }
 
-// Keep the sheet supplied by the app so an external listener can reinstall
-// exactly that document. Restore the original method before publication.
 async function installB(page: Page) {
-  await input(page).fill(b);
-  const sheet = await button(page, 'Apply').evaluate((apply: HTMLButtonElement) => {
-    const engine = window.appTrace.engine!;
-    const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
-    let diagram: PlanDiagram | undefined;
-    Object.defineProperty(engine, 'setScene', {
-      value(next: PlanDiagram) {
-        Object.defineProperty(engine, 'setScene', original);
-        diagram = next;
-        engine.setScene(next);
-      },
-    });
-    apply.click();
-    return diagram!;
-  });
-  await waitIdle(page);
-  return sheet;
+  const sheet = await applyMermaid(page, b);
+  return sheet.evaluate((ref) => ref.deref()!);
 }
 
 for (const reset of [false, true]) {

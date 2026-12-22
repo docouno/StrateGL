@@ -350,8 +350,11 @@ export function Workbench({
       }
     }
   }
+  // Drawer callbacks can share a closure with the cleanup for a longer-lived report.
+  // Capture the source kind without retaining the document and its draft.
+  const sourceKind = source?.kind;
   const available = isPlan(settings.scene)
-    ? source?.kind === 'diagram'
+    ? sourceKind === 'diagram'
     : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
@@ -368,10 +371,10 @@ export function Workbench({
         ? 'Specimens will appear when the precomputed overview is ready.'
         : 'Precomputed overview is unavailable.';
     }
-    if (session?.specimenSource && (source?.kind === 'placed' || graph?.stage === 'ready')) {
+    if (session?.specimenSource && (sourceKind === 'placed' || graph?.stage === 'ready')) {
       return null;
     }
-    return (source?.kind === 'graph' && !graph) ||
+    return (sourceKind === 'graph' && !graph) ||
       graph?.stage === 'overview' ||
       graph?.stage === 'loading'
       ? 'Specimens will appear when the graph is ready.'
@@ -399,7 +402,7 @@ export function Workbench({
   }, [drawer, flowchart, metricsOpen]);
 
   // Keep the failure beside the saved text or in the footer, clear of the metrics.
-  const savedSource = flowchart && source?.kind === 'unavailable';
+  const savedSource = flowchart && sourceKind === 'unavailable';
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (

@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import { openBenchmarkFrame } from '../benchmark/driver.js';
 import type { BenchmarkReport } from '../src/benchmark-report.js';
-import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
+import { applyMermaid, expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 
 // Creating the next software-rendered browser context can outlast the default
 // fixture budget after the 600-frame run. Apply the limit before page setup.
@@ -310,9 +310,7 @@ test('restores a Mermaid sheet and its rejected draft separately after cancellat
     'C[Issue refund]',
     'X[Check order]\n  X --> C[Issue refund]',
   );
-  await field.fill(edited);
-  await button('Apply').press('Enter');
-  await waitIdle(page);
+  const sheet = await applyMermaid(page, edited);
   await button('No → X').press('Enter');
   const draft = edited + '\nE -.-> F[Invalid]';
   await field.fill(draft);
@@ -338,6 +336,18 @@ test('restores a Mermaid sheet and its rejected draft separately after cancellat
     focusedId: null,
   });
   expect(restored.unit.x - restored.origin.x).toBe(48);
+
+  // The download can outlive the visit. Its cleanup must release the source.
+  expect(await sheet.evaluate((ref) => ref.deref()?.containerId)).toBe('mermaid:2');
+  const scene = page.getByLabel('Scene preset');
+  for (const preset of ['prisms-100', 'spatial-summaries']) {
+    await scene.selectOption(preset);
+    await waitIdle(page);
+  }
+  const client = await page.context().newCDPSession(page);
+  await client.send('HeapProfiler.collectGarbage');
+  await client.detach();
+  expect(await sheet.evaluate((ref) => ref.deref())).toBeUndefined();
 });
 
 test('watches the restored Mermaid sheet after a benchmark loses its controller', async ({
