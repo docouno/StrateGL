@@ -27,7 +27,7 @@ export class Vertex {
 }
 
 export function link(a: Vertex, b: Vertex, contact?: LayoutContact, outside = false): void {
-  if (a === b) {
+  if (a.point.u === b.point.u && a.point.v === b.point.v) {
     return;
   }
   const axis = a.point.u === b.point.u ? 'v' : 'u';

@@ -76,6 +76,24 @@ export function through(tile: Tile, face: Face, at: number): boolean {
   return !face.contact?.portal || at - face.start === length / 2;
 }
 
+// At an exposed corner the normal can follow a tile edge. Both sides
+// of that edge must be empty until the first turn. All cuts are integral
+// and locate() includes the upper endpoint of each interval.
+function clearCorner(tile: Tile, { side, to }: Face, at: number) {
+  if (to.region) {
+    return false;
+  }
+  const axis = axisOf(side);
+  const key = across(axis);
+  if (at > to.box[key] && at < far(to.box, key)) {
+    return true;
+  }
+  const edge = at === to.box[key] ? (key === 'u' ? 'uMin' : 'vMin') : key === 'u' ? 'uMax' : 'vMax';
+  const list = to.sides[edge];
+  const pos = sign(side) > 0 ? far(tile.box, axis) + 1 : tile.box[axis];
+  return !list[locate(list, pos)]?.to.region;
+}
+
 function indexPort(t: Tile, p: Port | undefined) {
   const side = p?.side ?? 'vMin';
   const key = across(axisOf(side));
@@ -85,9 +103,8 @@ function indexPort(t: Tile, p: Port | undefined) {
   if (!face) {
     return;
   }
-  // A corner pointing into open space can still leave on its declared
-  // normal. A junction or the end of a shared interval cannot.
-  if (through(t, face, pos) || (!face.contact && (pos === t.box[key] || pos === far(t.box, key)))) {
+  const corner = pos === t.box[key] || pos === far(t.box, key);
+  if (corner ? clearCorner(t, face, pos) : through(t, face, pos)) {
     t.ports.set(p, face);
   }
 }

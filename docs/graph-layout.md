@@ -108,7 +108,9 @@ Each parent sets the crossing rule at its own level, including inside any region
 - `continuous` admits a perpendicular crossing anywhere strictly inside a contact.
 - `docked` admits a perpendicular crossing only at the contact's portal. The visible gap marks that one point. Following a wall, slipping through a corner or using the end of an interval at a T junction would violate the crossing rule.
 
-In either touching mode, a path may visit a third sibling, enter a free pocket or cross an unshared edge into the parent's open space. These rules also apply to a container port that starts or finishes a path on a contact. For example, a single horizontal segment can cross two aligned doors if there is a clear lane between them. Occupied footprints and reserved slots both obstruct a route. Filling that lane can move the route outside the row even when both endpoints stay fixed.
+In either touching mode, a path may visit a third sibling, enter a free pocket or cross an unshared edge into the parent's open space. These rules also apply to a container port that starts or finishes a path on a contact. An exposed corner can point out between two empty areas. The normal cannot run along a neighboring room or touch the other addressed container at its starting point.
+
+For example, a single horizontal segment can cross two aligned doors if there is a clear lane between them. Occupied footprints and reserved slots both obstruct a route. Filling that lane can move the route outside the row even when both endpoints stay fixed.
 
 The router checks a direct path first. For longer paths it builds local lanes along a connected sequence of regions and gaps, then compares alternatives by Manhattan length plus the number of turns. It favors fewer turns at equal cost. The search covers a bounded selection of alternatives and offers no global shortest-path guarantee. Reversing the endpoints reverses the points. Different edges may overlap or cross.
 

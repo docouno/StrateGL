@@ -163,7 +163,7 @@ function verticalWall(): LayoutGraph {
   };
 }
 
-it('blocks two container exits at the same exposed corner', () => {
+it('allows an exposed corner unless it also touches the other addressed room', () => {
   const graph = verticalWall();
   checkPaths(
     {
@@ -173,12 +173,59 @@ it('blocks two container exits at the same exposed corner', () => {
         { id: 'a', parentId: 'r', ports: [{ id: 'top', side: 'vMin', u: 3, v: 0, z: 0 }] },
         { id: 'b', parentId: 'r', ports: [{ id: 'top', side: 'vMin', u: 0, v: 0, z: 0 }] },
       ],
-      edges: [{ ...edge('same', 'a', 'b', 'top'), target: { entityId: 'b', portId: 'top' } }],
+      edges: [
+        { ...edge('same', 'a', 'b', 'top'), target: { entityId: 'b', portId: 'top' } },
+        edge('other', 'a', 'b', 'top'),
+        edge('free', 'a', 'two', 'top'),
+      ],
     },
     'continuous',
-    ['same'],
+    ['same', 'other'],
   );
 });
+
+it.each(['continuous', 'docked'] as const)(
+  'blocks corner normals that run along another %s room',
+  (mode) => {
+    // At a step in the skyline there is empty space across the short
+    // side, but the normal at its endpoint grazes the longer neighbor.
+    for (const id of ['A', 'Z']) {
+      for (const vertical of [false, true]) {
+        const ports: Port[] = [0.25, 0.5, 0.75].map((x) =>
+          vertical
+            ? { id: String(x), side: 'vMin', u: 3 + x, v: 0, z: 0 }
+            : { id: String(x), side: 'uMax', u: 3, v: 4 + x, z: 0 },
+        );
+        const corner: Port = vertical
+          ? { id: 'corner', side: 'uMax', u: 3, v: 4, z: 0 }
+          : { id: 'corner', side: 'vMax', u: 0, v: 4, z: 0 };
+        const edges = ports.map((p) => ({
+          ...edge(p.id, id, 'B', vertical ? corner.id : p.id),
+          target: { entityId: 'B', portId: vertical ? p.id : corner.id },
+          weight: 0,
+        }));
+        const graph: LayoutGraph = {
+          containers: [
+            root,
+            { id, parentId: 'r', ports: vertical ? [corner] : ports },
+            { id: 'B', parentId: 'r', ports: vertical ? ports : [corner] },
+          ],
+          nodes: [
+            { id: 'x', containerId: id, footprint: vertical ? [1, 2] : [1, 3] },
+            { id: 'y', containerId: 'B', footprint: vertical ? [2, 1] : [1, 2] },
+          ],
+          landmarks: [],
+          edges: [...edges, edge('grazes', vertical ? id : 'B', vertical ? 'y' : 'x', corner.id)],
+        };
+        checkPaths(
+          graph,
+          mode,
+          graph.edges.map((e) => e.id),
+        );
+      }
+    }
+  },
+);
 
 it.each(['continuous', 'docked'] as const)(
   'keeps the normal of an exposed upper corner on either end of a %s row',

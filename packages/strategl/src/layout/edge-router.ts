@@ -157,6 +157,15 @@ function precise(a: Point, b: Point, origin: Point) {
   return (a.u === b.u && a.v === b.v) || axis('u') || axis('v');
 }
 
+function touches(point: Point, { box }: End) {
+  return (
+    point.u >= box.u &&
+    point.u <= box.u + box.spanU &&
+    point.v >= box.v &&
+    point.v <= box.v + box.spanV
+  );
+}
+
 export function traceAnchors(
   origin: Point,
   source: Anchor,
@@ -183,6 +192,17 @@ export function traceAnchors(
   const p = a.vertex.point,
     q = b.vertex.point;
   if (p.u === q.u && p.v === q.v && (a.container || b.container || a.side === b.side)) {
+    return;
+  }
+  // An addressed room is a closed obstacle even at an exposed corner.
+  // A temporary ancestor, in contrast, must be approached from within.
+  if (
+    a.container &&
+    b.container &&
+    !a.temporary &&
+    !b.temporary &&
+    (touches(p, b) || touches(q, a))
+  ) {
     return;
   }
   const { paths, lca } = ancestry(a.region, b.region);
