@@ -616,3 +616,71 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it.each([5, 64])(
+  'sweeps staggered gaps in %i rows without losing the only clear crossing',
+  (count) => {
+    const width = count + 3,
+      height = 4 * count - 1;
+    function site(
+      room: number,
+      id: string,
+      u: number,
+      v: number,
+      port?: number,
+    ): LayoutGraph['nodes'][number] {
+      return {
+        id,
+        containerId: 'c' + room,
+        footprint: [u, v],
+        ports: port ? [{ id: 'port', side: 'vMin', u: port, v: 0, z: 0 }] : [],
+      };
+    }
+    for (const name of ['A', 'Z']) {
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms(4)],
+        nodes: [
+          site(0, 'left', 1, height - 3),
+          site(0, name, width, 2, width - 1),
+          ...[1, 2].flatMap((room) =>
+            Array.from({ length: count }, (_, i) =>
+              // Past the first row the right shelf moves down by a unit.
+              // Its last row gives that unit back, keeping both walls aligned.
+              site(
+                room,
+                's' + room + '-' + i,
+                width,
+                3 + (room === 1 ? 0 : Number(i === 1) - Number(i === count - 1)),
+              ),
+            ),
+          ),
+          site(3, 'short', 2, 1),
+          site(3, 'right', width - 3, height - 3),
+          site(3, 'C', width, 2, 1),
+        ],
+        edges: connect(name, 'C'),
+        landmarks: [],
+      };
+      for (const u of [2 ** 52, -(2 ** 52) - 8 * count - 64]) {
+        // With a one-unit outer margin there is no representable turn
+        // along the rim. A wider one also admits an alternative.
+        for (const padding of [1, 2]) {
+          const layout = layoutGraph(graph, {
+            ...tight,
+            padding,
+            origin: { u, v: 0 },
+            placementMode: () => 'continuous',
+          });
+          const points = route(layout, [10 * count + 1, 6]);
+          if (padding === 1 || count === 5) {
+            expect(metrics(points)).toEqual([10 * count + 1, 2]);
+            expect(points[1]!.v).toBe(padding + 4.5);
+          } else {
+            const [length, bends] = metrics(points);
+            expect(length + bends).toBeLessThan(10 * count + 3);
+          }
+        }
+      }
+    }
+  },
+);

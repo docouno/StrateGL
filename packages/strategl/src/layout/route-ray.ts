@@ -2,16 +2,9 @@ import type { Box } from './graph.js';
 import type { LayoutContact, LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
 import type { End } from './route-lanes.js';
-import {
-  across,
-  axisOf,
-  sign,
-  far,
-  locate,
-  through,
-  type Face,
-  type Axis,
-} from './route-contacts.js';
+import { across, axisOf, sign, far, locate, through, type Axis } from './route-contacts.js';
+
+const walls = { u: ['uMin', 'uMax'], v: ['vMin', 'vMax'] } as const;
 
 interface Item {
   readonly box: Box;
@@ -77,87 +70,19 @@ function hitsGrid(
   return cell < limit && (next < end || (endTurn && next === end));
 }
 
-// Sweep the common lane away from the first port. A rejected projection
-// jumps over the obstruction or to its next door, never to the next cell.
-class Projection {
-  private readonly inspected?: Set<object>;
+// A comparison can spend two visits for each kind of record
+// (region, row and box) on each of three legs, per region in the
+// existing route. No counter can rule out a required connection.
+class Comparison {
   private remaining: number;
-  next: number | undefined;
-
-  constructor(
-    readonly axis: Axis,
-    readonly direction: number,
-    readonly shrinking: boolean,
-    regions: number,
-  ) {
-    // When the lane graph already connects the endpoints, cap this
-    // comparison by its extent. A region can expose three record types
-    // (region, row and box) on entry and exit for each of three legs.
-    this.remaining = 3 * 2 * 3 * regions;
-    if (!regions) {
-      this.inspected = new Set();
-    }
+  constructor(regions: number) {
+    this.remaining = regions ? 3 * 2 * 3 * regions : Infinity;
   }
-
-  // With no path yet, keep looking through new obstacles, but charge
-  // repeated scans to first visits so a long prefix costs linear work.
-  inspect(record: object) {
-    if (this.inspected && !this.inspected.has(record)) {
-      this.inspected.add(record);
-      this.remaining += 3 * 2;
-    }
+  get exhausted() {
+    return this.remaining < 0;
+  }
+  inspect() {
     return this.remaining-- > 0;
-  }
-
-  past(edge: number) {
-    const pos = edge + this.direction * 0.5;
-    this.next = Number.isInteger(pos) ? edge + this.direction : pos;
-  }
-
-  block(box: Box, leg: Axis, to?: End) {
-    if (leg !== this.axis || (to && this.shrinking)) {
-      this.past(this.direction > 0 ? far(box, this.axis) : box[this.axis]);
-    }
-  }
-
-  wall(face: Face, at: number) {
-    const portal = face.contact?.portal;
-    const mid = face.start + (face.end - face.start) / 2;
-    if (
-      portal &&
-      this.direction * (mid - at) > 0 &&
-      mid - face.start === (face.end - face.start) / 2
-    ) {
-      this.next = mid;
-    } else if (!portal) {
-      this.past(at);
-    } else {
-      this.past(this.direction > 0 ? face.end : face.start);
-    }
-  }
-
-  grid(grid: NonNullable<LayoutLeaf['grid']>, leg: Axis, at: number, to?: End) {
-    if (leg === this.axis && !(to && this.shrinking)) {
-      return;
-    }
-    const axis = this.axis,
-      d = this.direction;
-    const count = axis === 'u' ? grid.columns : grid.rows;
-    const start = grid[axis],
-      last = start + 2 * count - 1;
-    const pos = leg === axis ? to!.vertex.point[axis] : at;
-    const i = Math.floor((pos - start - (leg === axis ? d : 0)) / 2);
-    const edge = start + 2 * Math.max(0, Math.min(count - 1, i)) + (d > 0 ? 1 : 0);
-    if (!Number.isInteger(edge + d * 0.5)) {
-      this.past(edge);
-      return;
-    }
-    // A grid can straddle the precision boundary. Jump straight to
-    // the first edge of the same parity with a representable half-step.
-    const outer = d > 0 ? last : start;
-    const limit = -d * 2 ** 52;
-    const first = limit + d * Math.abs(edge % 2);
-    this.past(d * (first - edge) > 0 && d * (outer - first) >= 0 ? first : outer);
   }
 }
 
@@ -171,7 +96,7 @@ function visible(
   lca: Region,
   visited?: ReadonlySet<Region>,
   doors?: LayoutContact[],
-  projection?: Projection,
+  projection?: Comparison,
 ) {
   const axis = a.u === b.u ? 'v' : 'u';
   const key = across(axis);
@@ -189,11 +114,10 @@ function visible(
   const hits: { at: number; contact: LayoutContact }[] = [];
   while (pending.length) {
     const region = pending.pop()!;
-    if (projection && !projection.inspect(region)) {
+    if (projection && !projection.inspect()) {
       return false;
     }
     if (region.grid && hitsGrid(region.grid, axis, start, end, pos, startTurn, endTurn)) {
-      projection?.grid(region.grid, axis, pos, to);
       return false;
     }
     const shelves = region.rows;
@@ -202,7 +126,7 @@ function visible(
     }
     for (let i = first(shelves, (row) => row.bottom < minV); i < shelves.length; i++) {
       const row = shelves[i]!;
-      if (projection && !projection.inspect(row)) {
+      if (projection && !projection.inspect()) {
         return false;
       }
       const { top, items } = row;
@@ -211,7 +135,7 @@ function visible(
       }
       for (let j = first(items, (item) => far(item.box, 'u') < minU); j < items.length; j++) {
         const { box, region: r } = items[j]!;
-        if (projection && !projection.inspect(box)) {
+        if (projection && !projection.inspect()) {
           return false;
         }
         if (box.u > maxU) {
@@ -228,33 +152,16 @@ function visible(
           (startTurn && (low === start || high === start)) ||
           (endTurn && (low === end || high === end))
         ) {
-          if (r && projection?.axis === axis) {
-            projection.past(endTurn ? end : start);
-          } else {
-            projection?.block(box, axis, to);
-          }
           return false;
         }
         if (low >= end || high <= start) {
           continue;
         }
         if (!r || pos <= box[key] || pos >= far(box, key) || (!r.tile && !visited?.has(r))) {
-          if (
-            r &&
-            projection &&
-            projection.axis !== axis &&
-            (pos === box[key] || pos === far(box, key))
-          ) {
-            projection.past(pos);
-          } else {
-            projection?.block(box, axis, to);
-          }
           return false;
         }
         if (r.tile) {
-          for (const side of axis === 'u'
-            ? (['uMin', 'uMax'] as const)
-            : (['vMin', 'vMax'] as const)) {
+          for (const side of walls[axis]) {
             const incoming = sign(side) < 0;
             const at = incoming ? box[axis] : far(box, axis);
             if (at < start || at > end) {
@@ -263,11 +170,6 @@ function visible(
             const list = r.tile.sides[side];
             const face = list[locate(list, pos)];
             if (!face || !through(r.tile, face, pos)) {
-              if (projection && face && projection.axis !== axis) {
-                projection.wall(face, pos);
-              } else if (projection?.shrinking && to) {
-                projection.past(at);
-              }
               return false;
             }
             if (face.contact?.portal && (from?.roundedToPortal || to?.roundedToPortal)) {
@@ -416,6 +318,271 @@ function confined(end: End, axis: Axis) {
   return sign(end.side) > 0 ? box[axis] < grid[axis] + 2 * (n - 1) : box[axis] > grid[axis];
 }
 
+// Find the first obstruction on the fixed normal. Crossing a wall
+// and turning on it are separate checks. The sweep excludes turns.
+function obstruction(
+  end: End,
+  root: Region,
+  visited: ReadonlySet<Region>,
+  until: number,
+  budget: Comparison,
+) {
+  const axis = axisOf(end.side),
+    other = across(axis);
+  const from = end.vertex.point[axis],
+    pos = end.vertex.point[other],
+    dir = sign(end.side);
+  let boundary: number | undefined;
+  const stop = (edge: number) => {
+    if (dir * (edge - until) < 0) {
+      boundary = edge;
+      until = edge;
+    }
+  };
+  const pending = [root];
+  while (pending.length) {
+    if (!budget.inspect()) {
+      return;
+    }
+    const region = pending.pop()!;
+    const grid = region.grid;
+    if (
+      grid &&
+      hitsGrid(grid, axis, Math.min(from, until), Math.max(from, until), pos, false, false)
+    ) {
+      const count = axis === 'u' ? grid.columns : grid.rows;
+      const edge = grid[axis] + (dir > 0 ? 0 : 2 * count - 1);
+      const cell = Math.max(0, Math.floor((dir * (from - edge) + 1) / 2));
+      stop(edge + dir * 2 * cell);
+    }
+    for (const { box, region: r } of intersect(budget, region, axis, from, until, pos, pos)) {
+      const near = dir > 0 ? box[axis] : far(box, axis),
+        farSide = dir > 0 ? far(box, axis) : box[axis];
+      if (dir * (farSide - from) <= 0 || dir * (near - until) >= 0) {
+        continue;
+      }
+      if (!r || pos === box[other] || pos === far(box, other) || (!r.tile && !visited.has(r))) {
+        stop(near);
+        continue;
+      }
+      if (r.tile) {
+        for (const side of walls[axis]) {
+          const edge = sign(side) > 0 ? far(box, axis) : box[axis];
+          if (dir * (edge - from) < 0) {
+            continue;
+          }
+          const list = r.tile.sides[side];
+          const face = list[locate(list, pos)];
+          if (
+            !face ||
+            !through(r.tile, face, pos) ||
+            (end.roundedToPortal && face.contact?.portal)
+          ) {
+            stop(edge);
+          }
+        }
+      }
+      if (dir * (near - until) < 0) {
+        pending.push(r);
+      }
+    }
+  }
+  return boundary;
+}
+
+interface Exclusion {
+  readonly lo: number;
+  readonly hi: number;
+  readonly slot?: number;
+}
+
+// Avoid retracing either approach or a common prefix of rooms for
+// each rejected lane. Each obstacle excludes a closed interval.
+// Measure distances in the sweep direction, relative to the first port.
+function clearLane(
+  a: End,
+  b: End,
+  root: Region,
+  visited: ReadonlySet<Region>,
+  start: number,
+  limit: number,
+  budget: Comparison,
+): number | undefined {
+  const axis = axisOf(a.side),
+    other = across(axis),
+    d = sign(a.side);
+  const p = a.vertex.point,
+    q = b.vertex.point;
+  const at = (world: number) => d * (world - p[axis]);
+  const low = Math.min(p[other], q[other]),
+    high = Math.max(p[other], q[other]);
+  const intervals: Exclusion[] = [];
+  let min = at(start),
+    max = Math.min(
+      limit,
+      at(a.side !== b.side ? q[axis] : d > 0 ? far(root.box, axis) : root.box[axis]),
+    );
+  if (min >= max) {
+    return;
+  }
+  // The two available lengths bound the transverse sweep. Approaches
+  // in the opposite direction get shorter as the lane advances.
+  for (const end of [a, b]) {
+    const outward = sign(end.side) === d;
+    const edge = obstruction(end, root, visited, p[axis] + d * (outward ? max : min), budget);
+    if (edge !== undefined) {
+      if (outward) {
+        max = Math.min(max, at(edge));
+      } else {
+        min = Math.max(min, at(edge) + 0.5);
+      }
+    }
+    if (min >= max || budget.exhausted) {
+      return;
+    }
+  }
+  const left = p[axis] + d * min,
+    right = p[axis] + d * max;
+  const pending = [root];
+  while (pending.length) {
+    if (!budget.inspect()) {
+      return;
+    }
+    const region = pending.pop()!;
+    const grid = region.grid;
+    if (grid && hitsGrid(grid, other, low, high, grid[axis], true, true)) {
+      const count = axis === 'u' ? grid.columns : grid.rows;
+      const lo = at(grid[axis] + (d > 0 ? 0 : 2 * count - 1));
+      intervals.push({ lo, hi: lo + 2 * count - 1, slot: lo + 1.5 });
+    }
+    for (const { box, region: r } of intersect(budget, region, axis, left, right, low, high)) {
+      const lo = at(d > 0 ? box[axis] : far(box, axis)),
+        hi = at(d > 0 ? far(box, axis) : box[axis]);
+      if (
+        !r ||
+        (!r.tile && !visited.has(r)) ||
+        box[other] === low ||
+        box[other] === high ||
+        far(box, other) === low ||
+        far(box, other) === high
+      ) {
+        intervals.push({ lo, hi });
+        continue;
+      }
+      intervals.push({ lo, hi: lo }, { lo: hi, hi });
+      pending.push(r);
+      if (!r.tile) {
+        continue;
+      }
+      for (const side of walls[other]) {
+        const edge = sign(side) > 0 ? far(box, other) : box[other];
+        if (edge < low || edge > high) {
+          continue;
+        }
+        const list = r.tile.sides[side];
+        for (let i = locate(list, Math.min(left, right)); i < list.length; i++) {
+          if (!budget.inspect()) {
+            return;
+          }
+          const face = list[i]!;
+          if (face.start > Math.max(left, right)) {
+            break;
+          }
+          const begin = at(d > 0 ? face.start : face.end),
+            end = at(d > 0 ? face.end : face.start);
+          if (face.contact?.portal) {
+            const mid = begin + (end - begin) / 2;
+            intervals.push({ lo: begin, hi: mid - 0.5 }, { lo: mid + 0.5, hi: end });
+          } else {
+            for (const x of [face.start, face.end]) {
+              if (!through(r.tile, face, x)) {
+                intervals.push({ lo: at(x), hi: at(x) });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (budget.exhausted) {
+    return;
+  }
+  const pos = nearest(intervals, min, max, at(-d * 2 ** 52), at(d * 2 ** 52));
+  if (pos !== undefined && at(p[axis] + d * pos) === pos) {
+    return p[axis] + d * pos;
+  }
+}
+
+// A pitch-two grid leaves one of four half-step residues open. Sweep
+// those residues separately, even across a billion reserved slots.
+function nearest(
+  intervals: Exclusion[],
+  min: number,
+  max: number,
+  threshold: number,
+  ceiling: number,
+) {
+  const initial = max;
+  intervals.sort((x, y) => x.lo - y.lo);
+  for (const phase of [0, 0.5, 1, 1.5]) {
+    const first = Number.isInteger(phase) ? min : Math.max(min, threshold + 0.5);
+    let pos = phase + 2 * Math.ceil((first - phase) / 2);
+    for (const { lo, hi, slot } of intervals) {
+      if (lo > pos || pos >= max) {
+        break;
+      }
+      if (hi >= pos && (slot === undefined || (slot - pos) % 2 !== 0)) {
+        pos += 2 * (Math.floor((hi - pos) / 2) + 1);
+      }
+    }
+    if (pos < max && (Number.isInteger(pos) || pos < ceiling)) {
+      max = pos;
+    }
+  }
+  return max < initial ? max : undefined;
+}
+
+function* intersect(
+  budget: Comparison,
+  region: Region,
+  axis: Axis,
+  a: number,
+  b: number,
+  low: number,
+  high: number,
+) {
+  const u = axis === 'u' ? Math.min(a, b) : low,
+    right = axis === 'u' ? Math.max(a, b) : high;
+  const v = axis === 'v' ? Math.min(a, b) : low,
+    bottom = axis === 'v' ? Math.max(a, b) : high;
+  const shelves = region.rows;
+  if (!shelves) {
+    return;
+  }
+  for (let i = first(shelves, (row) => row.bottom < v); i < shelves.length; i++) {
+    if (!budget.inspect()) {
+      return;
+    }
+    const { top, items } = shelves[i]!;
+    if (top > bottom) {
+      break;
+    }
+    for (let j = first(items, (item) => far(item.box, 'u') < u); j < items.length; j++) {
+      if (!budget.inspect()) {
+        return;
+      }
+      const item = items[j]!;
+      if (item.box.u > right) {
+        break;
+      }
+      if (far(item.box, 'v') >= v) {
+        yield item;
+      }
+    }
+  }
+}
+
 // A longer approach to a clear lane can beat a perimeter route. Compare
 // complete paths before committing the crossings of this alternative.
 export function parallelPath(
@@ -460,26 +627,48 @@ export function parallelPath(
   if (!shrinking && ((fixedA && delta >= 0) || (fixedB && delta <= 0))) {
     return;
   }
-  const projection = new Projection(axis, dir, shrinking, path ? regions : 0);
-  const visited = new Set(paths.flat());
   const cross = Math.abs(p[other] - q[other]);
-  // For opposed normals the second approach shrinks on each advance.
-  // If a slot pins that approach, its half-step is the only candidate.
-  const leading = !shrinking && delta > 0 ? q : p;
-  projection.past(shrinking && fixedB ? q[axis] - dir : leading[axis]);
-  let previous = p[axis];
-  while (projection.next !== undefined) {
-    const lane: number = projection.next;
+  // Opposing normals give a constant total length. Parallel ones
+  // add two units per unit of advance. Clip the sweep by that cost.
+  const limit = !shrinking && path ? (path.score - cross - 2 + delta) * 0.5 + 0.5 : Infinity;
+  const first = shrinking && fixedB ? q[axis] - dir : !shrinking && delta > 0 ? q[axis] : p[axis];
+  const next = first + dir * 0.5;
+  const firstLane = Number.isInteger(next) ? first + dir : next;
+  // The first possible score is a lower bound for all later lanes.
+  const minimum = Math.abs(firstLane - p[axis]) + Math.abs(firstLane - q[axis]) + cross + 2;
+  if (path && (minimum > path.score || (minimum === path.score && path.bends <= 2))) {
+    return;
+  }
+  const budget = new Comparison(path ? regions : 0);
+  const visited = new Set(paths.flat());
+  const tested =
+    !Number.isInteger(next) &&
+    next === p[axis] + dir * 0.5 &&
+    next === q[axis] + sign(b.side) * 0.5;
+  if (!tested) {
+    const direct = check(firstLane, budget);
+    if (direct) {
+      return direct;
+    }
+  }
+  if (fixedA || fixedB || budget.exhausted) {
+    return;
+  }
+  const candidate = clearLane(a, b, lca, visited, firstLane, limit, budget);
+  if (candidate !== undefined) {
+    // Recheck the winning legs to capture their ordered doors. They
+    // are contained in the three windows already examined above.
+    return check(candidate);
+  }
+
+  function check(lane: number, projection?: Comparison): Point[] | undefined {
     if (
-      dir * (lane - previous) <= 0 ||
       lane <= lca.box[axis] ||
       lane >= far(lca.box, axis) ||
       (shrinking && dir * (q[axis] - lane) <= 0)
     ) {
       return;
     }
-    previous = lane;
-    projection.next = undefined;
     const start = Math.abs(lane - p[axis]),
       end = Math.abs(lane - q[axis]);
     if ((fixedA && start > 0.5) || (fixedB && end > 0.5)) {
@@ -497,17 +686,17 @@ export function parallelPath(
       (a.container || start > 0.5) &&
       !visible(p, x, a, undefined, lca, visited, first, projection)
     ) {
-      continue;
+      return;
     }
     if (
       (b.container || end > 0.5) &&
       !visible(y, q, undefined, b, lca, visited, last, projection)
     ) {
-      continue;
+      return;
     }
     const middle: LayoutContact[] | undefined = doors && [];
     if (!visible(x, y, undefined, undefined, lca, visited, middle, projection)) {
-      continue;
+      return;
     }
     if (doors) {
       for (const list of [first!, middle!, last!]) {

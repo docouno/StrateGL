@@ -339,7 +339,14 @@ it.each(['u', 'v'] as const)(
       ports: ports(5),
     }));
     const across = axis === 'u' ? 1 : 2;
-    const edges = (['cc', 'nc', 'cn', 'nn'] as const).map(([a, b]) => ({
+    const edges = (
+      [
+        ['c', 'c'],
+        ['n', 'c'],
+        ['c', 'n'],
+        ['n', 'n'],
+      ] as const
+    ).map(([a, b]) => ({
       id: a + b,
       source: { entityId: a + '0', portId: 'max' },
       target: { entityId: b + across, portId: 'max' },
