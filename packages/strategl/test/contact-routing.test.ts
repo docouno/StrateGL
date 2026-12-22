@@ -579,52 +579,70 @@ it('turns where the two fractional container normals meet inside a continuous ne
 });
 
 it.each(['continuous', 'docked'] as const)(
-  'finds an adjacent %s room at the far end of a long wall locally',
+  'reaches a distant %s port without scanning an unrelated long row',
   (mode) => {
-    function run(count: number, id: string) {
+    function run(count: number, id: string, depth: number) {
       const rooms = Array.from({ length: count }, (_, i) => ({ id: 's' + i, parentId: 'r' }));
+      const wide = Array.from({ length: depth + 1 }, (_, i) => ({ id: 'w' + i, parentId: 'r' }));
       const width = 3 * 2048 - 2;
-      const go = edge('go', id, 'a', 'last');
+      const go = { ...edge('go', id, 'a', 'last'), weight: 0 };
       const graph: LayoutGraph = {
-        containers: [root, { id: 'wide', parentId: 'r' }, ...rooms],
+        containers: [root, ...wide, ...rooms],
         nodes: [
           {
             id,
-            containerId: 'wide',
-            footprint: [width, 2],
-            ports: [{ id: 'last', side: 'vMax', u: width - 0.5, v: 2, z: 0 }],
+            containerId: 'w0',
+            footprint: [width, 2 + depth],
+            ports: [{ id: 'last', side: 'vMax', u: width - 0.5, v: 2 + depth, z: 0 }],
           },
+          ...wide.slice(1).map((w, i) => ({
+            id: 'item' + i,
+            containerId: w.id,
+            footprint: [width, 1 + depth - i] as const,
+          })),
           { id: 'a', containerId: 's0' },
         ],
         landmarks: [],
         edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
       };
       const index = prepareRouteIndex(layoutGraph(graph, { ...tight, placementMode: () => mode }));
-      const row = index.ends.get(id)!.region.tile!.sides.vMax.filter((face) => face.contact);
+      const row = index.ends
+        .get('w' + depth)!
+        .region.tile!.sides.vMax.filter((face) => face.contact);
       expect(row.length).toBe(count);
-      let visits = 0;
+      const visits = new Set();
       for (const { to } of row.slice(1)) {
         const sides = to.sides;
         Object.defineProperty(to, 'sides', {
           get() {
-            visits++;
+            visits.add(to);
             return sides;
           },
         });
       }
       const result = routeEdgePath(index, 'go');
       const back = routeEdgePath(index, 'back');
-      expect(visits).toBe(0);
-      expect(result.doors).toHaveLength(Number(mode === 'docked'));
-      expect(back.doors).toEqual(result.doors);
+      expect(visits.size).toBeLessThanOrEqual(depth * 2);
+      expect(result.doors).toHaveLength(Number(mode === 'docked' && !depth));
+      expect(back.doors).toEqual(result.doors.toReversed());
       expect(result.route).toBeDefined();
       expect(back.route?.points).toEqual(result.route!.points.toReversed());
       return result.route!.points;
     }
-    const short = run(4, '0');
-    expect(metrics(short)).toEqual([6143, 2]);
-    for (const id of ['z', '0']) {
-      expect(run(2048, id)).toEqual(short);
+    for (const [depth, length] of [
+      [0, 6143],
+      [1, 6149],
+      [3, 6160],
+    ] as const) {
+      const short = run(4, '0', depth);
+      // The docked detour uses the outside lane, one unit further left.
+      expect(metrics(short)).toEqual([
+        length + (depth && mode === 'docked' ? 2 : 0),
+        depth ? 4 : 2,
+      ]);
+      for (const id of ['z', '0']) {
+        expect(run(2048, id, depth)).toEqual(short);
+      }
     }
   },
 );

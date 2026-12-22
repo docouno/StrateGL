@@ -7,7 +7,8 @@ import {
   far,
   sign,
   sides,
-  strip,
+  strips,
+  diagonal,
   type Axis,
   type Face,
   type Side,
@@ -361,44 +362,27 @@ export class Lanes {
   }
 
   private contact(parent: Region, a: Tile, b: Tile | undefined, goal: Point) {
-    const path = strip(a, b, goal, this.blocked);
+    const [path, alt] = strips(a, b, goal, this.blocked);
     if (!path) {
       return false;
     }
     this.tile(a, parent);
     this.include(parent, path);
+    if (alt) {
+      this.include(parent, alt);
+    }
     if (b) {
       this.tile(b, parent);
       if (path.length > 1) {
-        const alt = strip(a, b, goal, this.blocked, 'v', path.length);
-        if (alt) {
-          this.include(parent, alt);
-        }
         // A straight run along the rim can avoid two bends per door.
         // Bound both approaches by the length of the connected strip.
         if (path.some((step) => step.face.contact?.portal)) {
-          const diagonal = strip(
-            a,
-            b,
-            goal,
-            this.blocked,
-            goal.v < a.box.v ? 'v' : 'u',
-            path.length,
-            true,
-          );
-          if (diagonal) {
-            this.include(parent, diagonal);
+          const forward = diagonal(a, b, goal, this.blocked, path.length);
+          if (forward) {
+            this.include(parent, forward);
           }
           if (path.length > 2) {
-            const back = strip(
-              b,
-              a,
-              this.points[0]!,
-              this.blocked,
-              this.points[0]!.v < b.box.v ? 'v' : 'u',
-              path.length,
-              true,
-            );
+            const back = diagonal(b, a, this.points[0]!, this.blocked, path.length);
             if (back) {
               this.include(parent, back);
             }

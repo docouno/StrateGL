@@ -267,6 +267,17 @@ function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
         return;
       }
     }
+  } else {
+    // The projected interval may be an interior neighbor even when
+    // one end of this side already borders the outside lane.
+    for (const side of sides) {
+      const list = tile.sides[side];
+      const rim = list[0]?.to.outer ? list[0] : list.at(-1);
+      if (rim?.to.outer) {
+        yield rim;
+        return;
+      }
+    }
   }
   const order = sides
     .map((side) => {
@@ -275,18 +286,9 @@ function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
       const at = goal[across(key)];
       const index = Math.min(locate(list, at), list.length - 1);
       const score = sign(side) > 0 ? goal[key] - far(tile.box, key) : tile.box[key] - goal[key];
-      return {
-        list,
-        index,
-        score:
-          !to && list[index]?.to.outer
-            ? Infinity
-            : score >= 0 && key === first
-              ? Number.MAX_SAFE_INTEGER
-              : score,
-      };
+      return { list, index, score, preferred: (score >= 0 || !to) && key === first };
     })
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score);
   for (let i = 0; ; i++) {
     let more = false;
     for (const { list, index } of order) {
@@ -307,25 +309,26 @@ function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
   }
 }
 
-/** Find a connected strip independent of the quality budget. The visited
- * set also handles addressed rooms that break the direct chain. */
-export function strip(
+// Yield after each attempted transition, including rejected exits and
+// backtracking around addressed rooms.
+function* walk(
   from: Tile,
   to: Tile | undefined,
   goal: Point,
   blocked: Set<Tile>,
-  first: Axis = 'u',
-  budget: number = Infinity,
+  first: Axis,
   alternate: boolean = false,
-): Step[] | undefined {
+): Generator<void, Step[] | undefined> {
   const seen = new Set<Tile>([from]);
   const path: Step[] = [];
   const stack = [exits(from, goal, to, first)];
   let tile = from;
+  let started = false;
   while (to ? tile !== to : !tile.outer) {
-    if (budget-- <= 0) {
-      return;
+    if (started) {
+      yield;
     }
+    started = true;
     const iter = stack.at(-1)!;
     const next = iter.next();
     if (next.done) {
@@ -342,4 +345,40 @@ export function strip(
     }
   }
   return path;
+}
+
+/** Advance both axis orders together until one connects. Neither walk
+ * has a quota. Keep both strips when they arrive on the same step. */
+export function strips(
+  from: Tile,
+  to: Tile | undefined,
+  goal: Point,
+  blocked: Set<Tile>,
+): Step[][] {
+  const u = walk(from, to, goal, blocked, 'u');
+  const v = walk(from, to, goal, blocked, 'v');
+  for (;;) {
+    const a = u.next();
+    if (a.done && (!a.value || a.value.length <= 1)) {
+      return a.value ? [a.value] : [];
+    }
+    const b = v.next();
+    if (a.value && b.value) {
+      return [a.value, b.value];
+    }
+    if (a.done || b.done) {
+      const path = a.value || b.value;
+      return path ? [path] : [];
+    }
+  }
+}
+
+export function diagonal(from: Tile, to: Tile, goal: Point, blocked: Set<Tile>, budget: number) {
+  const steps = walk(from, to, goal, blocked, goal.v < from.box.v ? 'v' : 'u', true);
+  while (budget-- > 0) {
+    const next = steps.next();
+    if (next.done) {
+      return next.value;
+    }
+  }
 }
