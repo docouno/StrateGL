@@ -49,8 +49,7 @@ export function fitPlan(engine: Engine, host: HTMLElement, plan: Plan, readingAn
 // Allow for the focus outline on both explicit and keyboard moves.
 const focusPad = 4;
 
-// A question needs both answers. At reading size a one-unit square
-// around each exit covers either short caption, even with its padding.
+// At reading size a 48 × 24 CSS pixel box covers either short caption.
 function readingArea(plan: Plan, { id, bounds }: InteractionTarget) {
   if (plan.preset !== 'drakon' || !plan.algorithm.questions.has(id)) {
     return bounds;
@@ -60,8 +59,8 @@ function readingArea(plan: Plan, { id, bounds }: InteractionTarget) {
     if (exit && source.entityId === id) {
       minU = Math.min(minU, exit.u - 0.5);
       maxU = Math.max(maxU, exit.u + 0.5);
-      minV = Math.min(minV, exit.v - 0.5);
-      maxV = Math.max(maxV, exit.v + 0.5);
+      minV = Math.min(minV, exit.v - 0.25);
+      maxV = Math.max(maxV, exit.v + 0.25);
     }
   }
   return { minU, maxU, minV, maxV };
@@ -89,9 +88,13 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   }
   const { minU, minV, maxU, maxV } = target.bounds;
   const centerU = (minU + maxU) / 2;
-  engine.flyTo({ centerU, centerV: (minV + maxV) / 2, zoom }, 0);
-  // Keep the step centered and the drawer clear of the rightmost answer.
-  const right = (readingArea(plan, target).maxU - centerU) * zoom;
+  const area = readingArea(plan, target);
+  // Lift a question just enough to see the downward answer. If the
+  // combined area is taller than the viewport, center the whole area.
+  const halfHeight = Math.max(host.clientHeight / zoom, area.maxV - area.minV) / 2;
+  const centerV = Math.max((minV + maxV) / 2, area.maxV - halfHeight);
+  engine.flyTo({ centerU, centerV, zoom }, 0);
+  const right = (area.maxU - centerU) * zoom;
   return 2 * (right + focusPad);
 }
 

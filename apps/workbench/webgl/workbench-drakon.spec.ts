@@ -763,19 +763,28 @@ test('keeps both answers visible on keyboard traversal and Read beside the drawe
   expect(await frame(page)).toMatchObject({ focusedId: 'guard', selection: ['request'] });
 });
 
-test('keeps the downward answer clear of the HUD in a short viewport', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 300 });
-  await openApp(page, query);
-  await press(page, 'Branch Request');
-  const surface = page.getByRole('application');
-  await surface.press('Shift+ArrowDown');
-  await surface.press('Shift+ArrowDown');
-  await visibleStep(page, 'retry');
-  await press(page, 'Controls');
-  await press(page, 'Read');
-  await visibleStep(page, 'retry');
-  expect(projection(await frame(page)).pitch).toBe(48);
-});
+for (const [width, height] of [
+  [320, 300],
+  [320, 224],
+  [390, 208],
+  [568, 220],
+] as const) {
+  test(`keeps both answers clear of the HUD and viewport at ${width} × ${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await openApp(page, query);
+    await press(page, 'Branch Request');
+    const surface = page.getByRole('application');
+    await surface.press('Shift+ArrowDown');
+    await surface.press('Shift+ArrowDown');
+    await visibleStep(page, 'retry');
+    await press(page, 'Controls');
+    await press(page, 'Read');
+    await visibleStep(page, 'retry');
+    expect(projection(await frame(page)).pitch).toBe(48);
+  });
+}
 
 test('reads the sheet below Follow and centers the address when space runs out', async ({
   page,
