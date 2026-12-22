@@ -592,3 +592,60 @@ it('takes the same proven lane when an unseen shelf may block the apparent short
   }
   expect(exercise(true)).toEqual(exercise(false));
 });
+
+it('reverses the shared trace between two temporary entrances before and after expansion', () => {
+  const owners = ['a', 'b', 'c', 'd'];
+  const sizes = [
+    [3, 1],
+    [3, 3],
+    [1, 2],
+    [2, 6],
+  ] as const;
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'r', parentId: null },
+      { id: 'A', parentId: 'r' },
+      { id: 'B', parentId: 'r' },
+      ...owners.map((id, i) => ({ id, parentId: i < 2 ? 'A' : 'B' })),
+    ],
+    nodes: sizes.map((footprint, i) => ({ id: 'n' + i, containerId: owners[i]!, footprint })),
+    landmarks: [],
+    edges: [
+      {
+        id: 'go',
+        directed: true,
+        source: { entityId: 'n0' },
+        target: { entityId: 'n2' },
+        weight: 0,
+      },
+    ],
+  };
+  const options = { gap: 6, padding: 1, minFreeSlots: 0, reserveRatio: 0 };
+  const { frame, entry, edge, insert, load, store } = fixture(graph, options, undefined, []);
+  for (const id of ['A', 'B']) {
+    insert(entry(id));
+  }
+  function pair(closed: number[], status: 'portal' | 'shown') {
+    const view = frame(closed);
+    const before = store.parts.size;
+    const path = view.show(edge('n0', 'n2'));
+    expect(path.status).toBe(status);
+    expect(path.points).toBeDefined();
+    expect(view.show(edge('n2', 'n0'))).toEqual({ status, points: path.points!.toReversed() });
+    expect(store.parts.size).toBe(before);
+    return path.points!;
+  }
+  const cold = pair([], 'portal');
+  load();
+  const full = pair([], 'shown');
+  expect(createEdgeRouter(layoutGraph(graph, options)).route('go')).toMatchObject({
+    status: 'routed',
+    route: { points: full },
+  });
+  expect(
+    pair(
+      owners.map((id) => entry(id).ref.partId),
+      'portal',
+    ),
+  ).toEqual(cold);
+});

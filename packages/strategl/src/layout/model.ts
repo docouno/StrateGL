@@ -149,7 +149,8 @@ export interface LayoutLeaf extends Point {
     | null;
 }
 
-/** A physical passage to the parent, with points relative to the parent origin. */
+/** A reference connection to the parent in parent-relative coordinates.
+ * Its points may follow a wall. Use the router to find a traversable path. */
 export interface PortalLink {
   readonly childId: string;
   readonly parentId: string;

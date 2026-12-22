@@ -204,8 +204,12 @@ export function traceAnchors(
   if (!first || !last) {
     return;
   }
+  // Two temporary entrances share the empty ID. Their physical order
+  // remains stable across changes to the set of resident packets.
   const reverse =
-    sourceId > targetId || (sourceId === targetId && (sourcePort ?? '') > (targetPort ?? ''));
+    first.temporary && last.temporary
+      ? (first.box.u - last.box.u || first.box.v - last.box.v) > 0
+      : sourceId > targetId || (sourceId === targetId && (sourcePort ?? '') > (targetPort ?? ''));
   const a = reverse ? last : first,
     b = reverse ? first : last;
   const p = a.vertex.point,
@@ -305,7 +309,8 @@ export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
     : { status: 'blocked', edge: entry.edge };
 }
 
-/** Prepare an immutable layout once, then expand only the two requested branches. */
+/** Index an immutable layout once. A request can use neighboring rooms
+ * and their free lanes where the placement mode allows transit. */
 export function createEdgeRouter(layout: GraphLayout): EdgeRouter {
   const index = prepareRouteIndex(layout);
   return { route: (id) => routeEdge(index, id) };

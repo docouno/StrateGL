@@ -241,7 +241,8 @@ export function leafOf(group: Group): LayoutLeaf | null {
   };
 }
 
-/** A lane above the shelf and the parent's left inset are always free. */
+/** The separated shelf has a clear lane above it. A touching shelf
+ * records a reference along its boundary, which may include walls. */
 export function portalLink(
   childId: string,
   parentId: string,
