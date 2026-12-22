@@ -71,10 +71,13 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   let target = interaction.getTarget(diagram.containerId)!;
   const root = target.bounds;
   const zoom = diagramReadingZoom;
+  // At reading size the overview shortcut disappears. Leave the second
+  // row free so selecting an address cannot cover the title with Follow.
+  const margin = plan.preset === 'drakon' && host.clientWidth <= 800 ? 100 : 56;
   if (
     id ||
     (root.maxU - root.minU) * zoom > host.clientWidth ||
-    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56
+    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * margin
   ) {
     const focus = interaction.focusedId;
     const step =

@@ -420,3 +420,13 @@ a:focus-visible {
     top: 102px;
   }
 }
+
+/* The downward answer sits to the left of the stem. Keep it clear of
+   the collapsed HUD when there is no room below a centered question. */
+@media (max-width: 400px) and (max-height: 400px) {
+  .follow-address ~ .perf-hud {
+    left: auto;
+    right: max(16px, env(safe-area-inset-right));
+    justify-items: end;
+  }
+}

@@ -242,6 +242,19 @@ test('enters the same benchmark profile from an inspected graph and restores it 
   ).toBe(true);
 });
 
+async function expectRunFocus(page: Page) {
+  const run = page.getByRole('button', { name: 'Run benchmark', exact: true });
+  await expect(run).toBeFocused();
+  await expect(run).toBeInViewport({ ratio: 1 });
+  expect(
+    await run.evaluate((button) => {
+      const rect = button.getBoundingClientRect();
+      const scroll = button.closest('.controls-scroll')!.getBoundingClientRect();
+      return rect.top >= scroll.top && rect.bottom <= scroll.bottom;
+    }),
+  ).toBe(true);
+}
+
 for (const scene of ['routed-plan', 'drakon']) {
   test('clears the path on ' + scene + ' when cancelled during import', async ({ page }) => {
     await openApp(page, 'scene=' + scene + '&drawer=controls');
@@ -263,7 +276,7 @@ for (const scene of ['routed-plan', 'drakon']) {
     await expect(step).toBeEnabled();
     await waitIdle(page);
     expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
-    await expect(button('Run benchmark')).toBeFocused();
+    await expectRunFocus(page);
     await expect(page.getByRole('link', { name: 'Download report' })).toHaveCount(0);
   });
 
@@ -301,6 +314,7 @@ for (const scene of ['routed-plan', 'drakon']) {
     );
     await button('Cancel benchmark').press('Enter');
     await waitIdle(page);
+    await expectRunFocus(page);
     const report = await downloadReport(page);
     expect(report.status).toBe('invalid');
     expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);

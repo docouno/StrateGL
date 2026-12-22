@@ -480,6 +480,31 @@ test('keeps both answers visible on keyboard traversal and Read beside the drawe
   expect(await frame(page)).toMatchObject({ focusedId: 'guard', selection: ['request'] });
 });
 
+test('keeps the downward answer clear of the HUD in a short viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 300 });
+  await openApp(page, query);
+  await press(page, 'Branch Request');
+  const surface = page.getByRole('application');
+  await surface.press('Shift+ArrowDown');
+  await surface.press('Shift+ArrowDown');
+  await visibleStep(page, 'retry');
+  await press(page, 'Controls');
+  await press(page, 'Read');
+  await visibleStep(page, 'retry');
+  expect(projection(await frame(page)).pitch).toBe(48);
+});
+
+test('allows for the second row of controls when reading a selected address', async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 870 });
+  await openApp(page, query);
+  await press(page, 'Address to Request');
+  await press(page, 'Controls');
+  await press(page, 'Read');
+  await centered(page, 'retryAddr');
+  await press(page, 'Follow to Request');
+  await centered(page, 'request');
+});
+
 test('keeps overview, reading, repeated visits and the address command usable on a phone', async ({
   page,
 }) => {

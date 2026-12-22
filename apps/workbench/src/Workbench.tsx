@@ -344,7 +344,8 @@ export function Workbench({
           session.engine.getStats().state === 'ready' && !runButton.current?.disabled
             ? runButton.current
             : null;
-        (run ?? controlsButton.current)?.focus({ preventScroll: true });
+        // The restored drawer starts at the top. Let focus reveal the button.
+        (run ?? controlsButton.current)?.focus();
       }
     }
   }
