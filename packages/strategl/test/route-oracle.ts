@@ -360,11 +360,23 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
       ...walls
         .filter((w) => w.closed && w.axis !== key)
         .map((w) => w.start + (w.end - w.start) / 2),
-      ...Array.from({ length: size }, (_, i) => start + i + 0.5),
+      ...Array.from({ length: size }, (_, i) => {
+        // After a half step collapses, enumerate the actual integer
+        // lines instead of rounding successive turns to even numbers.
+        const line = start + i;
+        return Number.isInteger(line + 0.5) ? line : line + 0.5;
+      }),
     ]),
   ];
   const us = axes(lca.u, lca.spanU, 'u');
   const vs = axes(lca.v, lca.spanV, 'v');
+  // A free edge can be crossed, but it does not supply an inset.
+  const onBoundary = (p: Point) =>
+    layout.scene.fragments.some(
+      (f) =>
+        ((p.u === f.u || p.u === right(f)) && p.v >= f.v && p.v <= bottom(f)) ||
+        ((p.v === f.v || p.v === bottom(f)) && p.u >= f.u && p.u <= right(f)),
+    );
   type Step = {
     point: Point;
     horizontal: boolean;
@@ -410,6 +422,7 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
         equal(p, q) ||
         (bends < 0 && direction(p, q) !== source.side) ||
         (equal(q, target.point) && direction(q, p) !== target.side) ||
+        (!equal(q, target.point) && onBoundary(q)) ||
         legal(p, q)
       ) {
         continue;

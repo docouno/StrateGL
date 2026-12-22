@@ -27,6 +27,39 @@ function verify(layout: GraphLayout, path: Point[], failure?: string) {
   }
 }
 
+it('keeps reference turns off room boundaries when an inset rounds to an integer', () => {
+  for (const u of [2 ** 52, -(2 ** 52) - 128]) {
+    for (const padding of [1, 2]) {
+      const layout = layoutGraph(
+        {
+          containers: [root, { id: 'a', parentId: 'r' }, { id: 'b', parentId: 'r' }],
+          nodes: [
+            {
+              id: 'left',
+              containerId: 'a',
+              footprint: [3, 3],
+              ports: [{ id: 'p', side: 'uMin', u: 0, v: 1.5, z: 0 }],
+            },
+            {
+              id: 'right',
+              containerId: 'b',
+              footprint: [3, 3],
+              ports: [{ id: 'p', side: 'uMax', u: 3, v: 1.5, z: 0 }],
+            },
+          ],
+          landmarks: [],
+          edges: pair('left', 'right', 'p'),
+        },
+        { ...tight, padding, origin: { u, v: 0 }, placementMode: () => 'continuous' },
+      );
+      // Only a two-unit margin leaves an integer strictly inside it.
+      for (const edge of layout.scene.edges) {
+        expect(Number.isFinite(reference(layout, edge))).toBe(padding === 2);
+      }
+    }
+  }
+});
+
 it.each(['separated', 'continuous', 'docked'] as const)(
   'keeps an addressed container and its coincident child inside their common boundary in %s',
   (mode) => {
