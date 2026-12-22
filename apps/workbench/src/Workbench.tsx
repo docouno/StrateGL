@@ -351,7 +351,9 @@ export function Workbench({
   }
   const available = isPlan(settings.scene)
     ? source?.kind === 'diagram'
-    : settings.scene !== 'precomputed' || mapState === 'ready';
+    : settings.scene === 'precomputed'
+      ? mapState === 'ready'
+      : source?.kind === 'placed' || source?.kind === 'graph';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -459,11 +461,13 @@ export function Workbench({
             ) : (
               <div className="controls-scroll">
                 <p className="assets-wait">
-                  {(source?.kind === 'graph' && !graph) ||
-                  graph?.stage === 'overview' ||
-                  graph?.stage === 'loading'
-                    ? 'Specimens will appear when the graph is ready.'
-                    : 'Reopen the graph in Controls to inspect specimens.'}
+                  {source?.kind === 'unavailable'
+                    ? 'Scene unavailable. Choose another preset in Controls.'
+                    : (source?.kind === 'graph' && !graph) ||
+                        graph?.stage === 'overview' ||
+                        graph?.stage === 'loading'
+                      ? 'Specimens will appear when the graph is ready.'
+                      : 'Reopen the graph in Controls to inspect specimens.'}
                 </p>
               </div>
             ))}

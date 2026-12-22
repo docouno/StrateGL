@@ -42,7 +42,11 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
       interaction,
       flyTo,
       setDiagramHighlight: highlight,
-      setScene(next: PlanDiagram) {
+      setScene(next: PlanDiagram | null) {
+        if (!next) {
+          current = null;
+          return;
+        }
         if (failure === 'before') {
           // Reject a real unsupported title before publishing the replacement.
           layoutDiagram(next, (layout) => ({

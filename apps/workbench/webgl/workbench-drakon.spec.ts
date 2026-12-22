@@ -663,8 +663,34 @@ test('keeps the overview command usable above expanded metrics with an address s
   await centered(page, 'retryAddr');
 });
 
+test('drops the interaction of an unrecognized sheet before switching presets', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await press(page, 'Late');
+  await press(page, 'End');
+  expect(await frame(page)).toMatchObject({ selection: ['end'], focusedId: 'end' });
+  await page.evaluate(() => {
+    const { subscribe, setScene, scene } = window.appTrace;
+    const other = { ...scene!.diagram!, containerId: 'other' };
+    const stop = subscribe!(() => {
+      stop();
+      setScene!(other);
+    });
+  });
+  await button(page, 'Guarded').click();
+  await expect(page.getByText('Diagram unavailable.')).toBeVisible();
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  await page.getByRole('combobox', { name: 'Scene preset' }).selectOption('routed-plan');
+  await waitIdle(page);
+  await expect(button(page, 'Done')).toBeEnabled();
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+});
+
 for (const [preset, phase, navigate] of [
   ['multi-footprint', 'clear', null],
+  ['multi-footprint', 'withdraw', 'routed-plan'],
+  ['multi-footprint', 'withdraw-throw', 'routed-plan'],
   ['multi-footprint', 'install', 'routed-plan'],
   ['multi-footprint', 'install', 'nested-graph'],
   ['progressive-mixed', 'install', null],
@@ -672,7 +698,7 @@ for (const [preset, phase, navigate] of [
   ['progressive-mixed', 'install', 'nested-graph'],
 ] as const) {
   const destination = navigate ?? preset;
-  test(`reaches ${destination} after notification fails during ${phase} on ${preset}`, async ({
+  test(`reaches ${destination} after a subscriber intervenes during ${phase} on ${preset}`, async ({
     page,
   }) => {
     await openApp(page, query);
@@ -682,22 +708,27 @@ for (const [preset, phase, navigate] of [
     const picker = page.getByRole('combobox', { name: 'Scene preset' });
     await page.evaluate(
       ({ phase, navigate }) => {
-        const { subscribe, readTarget } = window.appTrace;
+        const { subscribe, readTarget, setScene } = window.appTrace;
         let next = navigate;
         const stop = subscribe!(() => {
-          if (phase === 'install' && readTarget!('request')) {
+          if (phase !== 'clear' && readTarget!('request')) {
             return;
           }
           // Exercise a second failure on the queued map as well.
           if (next !== 'nested-graph') {
             stop();
           }
+          if (phase === 'withdraw' || phase === 'withdraw-throw') {
+            setScene!(null);
+          }
           if (next) {
             history.replaceState(null, '', '?scene=' + next + '&night=0&drawer=controls');
             next = null;
             window.dispatchEvent(new PopStateEvent('popstate'));
           }
-          throw new Error('test observer');
+          if (phase !== 'withdraw') {
+            throw new Error('test observer');
+          }
         });
       },
       { phase, navigate },
@@ -735,3 +766,29 @@ for (const [preset, phase, navigate] of [
     await expect(page.locator('canvas')).toHaveCount(1);
   });
 }
+
+test('withdraws map actions when the requested scene was not installed', async ({ page }) => {
+  await openApp(page, query);
+  const picker = page.getByRole('combobox', { name: 'Scene preset' });
+  await page.evaluate(() => {
+    const { subscribe, setScene } = window.appTrace;
+    const stop = subscribe!(() => {
+      stop();
+      setScene!(null);
+    });
+  });
+  await picker.selectOption('multi-footprint');
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  expect(await page.evaluate(() => window.appTrace.readTarget!('node-1'))).toBeNull();
+  await button(page, 'Assets').click();
+  await expect(
+    page.getByText('Scene unavailable. Choose another preset in Controls.'),
+  ).toBeVisible();
+  await button(page, 'Controls').click();
+  await picker.selectOption('drakon');
+  await waitIdle(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await press(page, 'Late');
+  await expect(page.getByText('Visible map A', { exact: true })).toBeVisible();
+});

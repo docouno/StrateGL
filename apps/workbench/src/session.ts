@@ -1,5 +1,6 @@
 import {
   mount,
+  type GraphInstallation,
   type GraphState,
   type PyramidState,
   type RenderBackendState,
@@ -49,6 +50,7 @@ function reducedMotion({ motion }: Settings) {
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
   | PlanState
+  | { kind: 'unavailable'; error: string }
   | { kind: 'graph'; state: GraphState | null; error?: string }
   | { kind: 'precomputed'; state: PyramidState['state'] }
   | { kind: 'placed'; routes: SceneSnapshot['edges'] | null; error?: string }
@@ -237,10 +239,10 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
+    if (pending && pending.settings.scene !== scene) {
+      return;
+    }
     if (prepared?.kind === 'diagram') {
-      if (pending && pending.settings.scene !== prepared.preset) {
-        return;
-      }
       if (prepared.preset === 'drakon') {
         fitPlan(engine, host, prepared);
       } else {
@@ -389,38 +391,41 @@ export function openSession(
     // Two snapshots can share every ID and neither has an installation
     // token. Watch just the synchronous change, after clearing interaction.
     const token = engine.interaction.installation;
+    const root = next.kind === 'placed' ? next.snapshot.containers[0]!.id : null;
+    let graph: GraphInstallation | undefined;
     let published = false;
     const stop =
-      previous?.kind === 'placed' && next.kind === 'placed'
+      previous?.kind === 'placed' && root && engine.interaction.getTarget(root)
         ? engine.interaction.subscribe(() => {
             published = true;
           })
         : null;
     try {
       if (next.kind === 'graph') {
-        engine.setGraph(next.graph, next.options);
+        graph = engine.setGraph(next.graph, next.options);
       } else {
         engine.setScene(next.snapshot, sceneOptions(next, settings));
       }
     } catch (reason) {
-      if (!live() || prepared !== next) {
-        return;
-      }
-      // A graph has its token before the first targets arrive.
-      const { installation, getTarget } = engine.interaction;
-      const installed =
-        next.kind === 'graph'
-          ? installation && installation !== token
-          : !installation && (!stop || published) && getTarget(next.snapshot.containers[0]!.id);
-      if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {
-        prepared = null;
-        throw reason;
-      }
-      notice ??= errorMessage(reason);
+      notice = errorMessage(reason);
     } finally {
       stop?.();
     }
-    if (!live() || prepared !== next || (pending && pending.settings.scene !== settings.scene)) {
+    if (!live() || prepared !== next) {
+      return;
+    }
+    // A listener can revoke or replace the source even on a normal return.
+    // A graph has its token before the first targets arrive.
+    const { installation, getTarget } = engine.interaction;
+    const installed = root
+      ? !installation && (!stop || published) && getTarget(root)
+      : installation && installation !== token && (!graph || graph === installation);
+    const superseded = pending && pending.settings.scene !== settings.scene;
+    if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {
+      unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
+      return;
+    }
+    if (superseded) {
       return;
     }
     if (next.kind === 'graph' || wasPrecomputed) {
@@ -450,9 +455,25 @@ export function openSession(
     );
   }
 
-  function unavailable() {
+  function unavailable(reason?: string) {
     prepared = null;
     publish(null);
+    if (!live()) {
+      return;
+    }
+    // An unrecognized installation must not retain a selectable canvas or
+    // carry matching IDs into the next preset. Revocation can notify again.
+    try {
+      engine.setScene(null);
+    } catch (error) {
+      reason ??= errorMessage(error);
+    }
+    if (live() && !prepared) {
+      hud.state('unavailable');
+      if (reason) {
+        publish({ kind: 'unavailable', error: 'Scene unavailable. ' + reason });
+      }
+    }
   }
 
   // A highlight can fail after installation. Report only a path that we

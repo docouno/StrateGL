@@ -17,8 +17,9 @@ const engine = vi.hoisted(() => ({
     clearSelection: vi.fn(),
     setFocus: vi.fn(),
     setHover: vi.fn(),
-    getTarget: vi.fn((id: string) => (id === 'root' ? { id } : null)),
-    subscribe: vi.fn(() => vi.fn()),
+    installation: null as object | null,
+    getTarget: vi.fn<(id: string) => { id: string } | null>(),
+    subscribe: vi.fn<(listener: () => void) => () => void>(),
   },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
@@ -40,6 +41,26 @@ vi.mock('strategl', async (original) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  let root: string | undefined = 'root';
+  let notify: (() => void) | undefined;
+  engine.interaction.installation = null;
+  engine.interaction.getTarget.mockImplementation((id) => (id === root ? { id } : null));
+  engine.interaction.subscribe.mockImplementation((listener) => {
+    notify = listener;
+    return vi.fn(() => {
+      notify = undefined;
+    });
+  });
+  engine.setScene.mockImplementation((scene: runtime.SceneSnapshot | null) => {
+    engine.interaction.installation = null;
+    root = scene?.containers?.[0]?.id;
+    notify?.();
+  });
+  engine.setGraph.mockImplementation(() => {
+    root = undefined;
+    engine.interaction.installation = {};
+    return engine.interaction.installation;
+  });
 });
 
 it('prepares the nested preset once and reuses the same scene on projection changes', () => {
@@ -98,12 +119,50 @@ it('does not trust a shared root ID if a snapshot fails before publication', () 
   engine.setScene.mockImplementationOnce(() => {
     throw new Error('Rejected snapshot');
   });
-  expect(() => session.apply({ ...settings, scene: 'multi-footprint' })).toThrow(
-    'Rejected snapshot',
-  );
-  expect(onSource).toHaveBeenLastCalledWith(null);
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(engine.setScene).toHaveBeenLastCalledWith(null);
+  expect(onSource).toHaveBeenLastCalledWith({
+    kind: 'unavailable',
+    error: 'Scene unavailable. Rejected snapshot',
+  });
   expect(session.specimenSource).toBeNull();
   expect(engine.interaction.subscribe.mock.results.at(-1)?.value).toHaveBeenCalledOnce();
+  session.dispose();
+});
+
+it('still applies a queued navigation after a rejected snapshot', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockImplementationOnce(() => {
+    session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+    throw new Error('Rejected snapshot');
+  });
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(onSource.mock.calls.flatMap(([source]) => (source ? [source.kind] : []))).toEqual([
+    'placed',
+  ]);
+  expect(engine.setScene.mock.lastCall![1]).toHaveProperty('labels.0');
+  expect(engine.flyTo).toHaveBeenLastCalledWith({ centerU: 16, centerV: 8, zoom: 48 }, 0);
+  session.dispose();
+});
+
+it('rejects a graph whose token changed before setGraph returned', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  engine.setGraph.mockImplementationOnce(() => {
+    engine.interaction.installation = {};
+    return {};
+  });
+  session.apply({ ...settings, scene: 'progressive-mixed' });
+  expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+  expect(session.specimenSource).toBeNull();
   session.dispose();
 });
 

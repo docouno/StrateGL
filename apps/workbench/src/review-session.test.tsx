@@ -22,9 +22,9 @@ afterEach(() => {
 function session() {
   let latest: SourceState = null;
   const published: SourceState[] = [];
-  let installed: PlanDiagram;
+  let installed: PlanDiagram | null;
   let state: RenderBackendState = 'ready';
-  const setScene = vi.fn((next: PlanDiagram) => {
+  const setScene = vi.fn((next: PlanDiagram | null) => {
     installed = next;
   });
   const highlight = vi.fn();
@@ -39,7 +39,7 @@ function session() {
   const clearSelection = vi.fn();
   const settings = parseSettings('?scene=drakon');
   const getTarget = vi.fn((id: string) =>
-    installed.containerId === id || installed.steps.some((s) => s.id === id)
+    installed?.containerId === id || installed?.steps.some((s) => s.id === id)
       ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } }
       : null,
   );
@@ -202,6 +202,9 @@ it.each(['neither', 'both', 'failed', 'clear'] as const)(
     }
     commands.editPlan(old, 'Guarded');
     expect(source()).toBeNull();
+    if (failure !== 'failed') {
+      expect(setScene).toHaveBeenLastCalledWith(null);
+    }
     expect(commands.follow(old, 'retryAddr')).toBe(0);
     commands.dispose();
   },
