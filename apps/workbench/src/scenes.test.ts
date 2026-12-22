@@ -1,8 +1,9 @@
 import { compileWorldPack, Prisms } from 'strategl';
-import { createEdgeRouter } from 'strategl/layout';
+import { createEdgeRouter, layoutGraph } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
 import { placements } from './settings';
+import { placementGraph } from './placement-graph';
 
 it('keeps both street maps aligned across a chunk boundary with the same route and tower', () => {
   const sparse = preparePreset('labels-sparse');
@@ -162,12 +163,20 @@ it('retains the routed layout leaves in the snapshot and keeps it free of static
       const result = router.route(id);
       expect(result.status).toBe('routed');
       if (result.status === 'routed') {
-        expect(result.route.points).toEqual(
-          expect.arrayContaining([
-            { u: 0.5, v: 1.5 },
-            { u: 0.5, v: 20.5 },
-          ]),
-        );
+        // The two edges share the west exit, then use opposite free
+        // sides of the shelf, each across a chunk boundary at v = 16.
+        const points = result.route.points;
+        expect(points.slice(0, 2)).toEqual([
+          { u: 8, v: 9.5 },
+          { u: 7.5, v: 9.5 },
+        ]);
+        const lane = id === 'A' ? 2.5 : 12.5;
+        expect(
+          points.some(
+            (p, i) =>
+              p.u === lane && p.v < 16 && points[i + 1]?.u === lane && points[i + 1]!.v > 16,
+          ),
+        ).toBe(true);
       }
     }
     expect(router.route('Blocked').status).toBe('blocked');
@@ -265,3 +274,39 @@ it('packs the complete 100k grid under a smaller submission limit', () => {
   expect(snapshot.nodes).toHaveLength(100_000);
   expect(snapshot.nodes.every((n, i) => n.containerId === 'R' && n.id === 'n' + i)).toBe(true);
 }, 30_000);
+
+it.each(placements)('keeps Cross independent of west under %s', (root) => {
+  for (const west of placements) {
+    const map = layoutGraph(placementGraph, {
+      placementMode: ({ id }) => (id === 'west' ? west : root),
+    });
+    expect(map.scene.placements).toHaveLength(43);
+    const router = createEdgeRouter(map);
+    function measure(id: string) {
+      const route = router.route(id);
+      if (route.status !== 'routed') {
+        throw new Error('Unreachable ' + id);
+      }
+      const points = route.route.points;
+      const length = points
+        .slice(1)
+        .reduce(
+          (sum, p, i) => sum + Math.abs(p.u - points[i]!.u) + Math.abs(p.v - points[i]!.v),
+          0,
+        );
+      return [points[0], points.at(-1), length, points.length - 2];
+    }
+    expect(measure('Cross')).toEqual([
+      { u: 5, v: 7.5 },
+      { u: root === 'separated' ? 16 : 12, v: 3.5 },
+      root === 'continuous' ? 11 : 15,
+      root === 'docked' ? 6 : 4,
+    ]);
+    expect(measure('Inner')).toEqual([
+      { u: 5.5, v: 6 },
+      { u: 4.5, v: west === 'separated' ? 14 : 12 },
+      west === 'continuous' ? 7 : 9,
+      west === 'docked' ? 4 : 2,
+    ]);
+  }
+});

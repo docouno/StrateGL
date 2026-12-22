@@ -20,6 +20,7 @@ export interface WallSide {
 }
 
 export interface WallPage {
+  readonly contact: LayoutContact;
   readonly before: WallSide;
   readonly after: WallSide;
   readonly bounds: Bounds;
@@ -27,7 +28,12 @@ export interface WallPage {
   readonly open: string;
 }
 
+/** Physical sides keyed by target. A unary chain is ordered outside in. */
+export type DockedSides = ReadonlyMap<string, readonly string[] | null>;
+
 export interface Boundaries {
+  readonly width: number;
+  readonly docked: DockedSides;
   readonly outlines: Map<number, Cuts | null>;
   readonly noGuides: Set<number>;
   readonly fixed: Map<Chunk, number[]>;
@@ -92,7 +98,7 @@ export function prepareBoundaries(
   snapshot: SceneSnapshot,
   model: SummaryTree | undefined,
   namespace: string,
-  width: number,
+  outlineWidth: number,
   register: (id: string, page: RenderChunk) => void,
 ): Boundaries | undefined {
   const { branches, fragments, chunks, origin } = snapshot;
@@ -100,6 +106,9 @@ export function prepareBoundaries(
     return;
   }
   const byId = new Map(fragments.map((fragment, i) => [fragment.fragmentId, i]));
+  // The backend accepts all positive finite Float32 widths.
+  const width = Math.min(2 * outlineWidth, 3.4028234663852886e38);
+  const sides = new Set<number>();
   const outlines = new Map<number, Cuts | null>();
   const noGuides = new Set<number>();
   const walls = new Map<number, WallPage[]>();
@@ -201,7 +210,7 @@ export function prepareBoundaries(
         minZ: 0,
         maxHeightZ: 0,
       };
-      const page = { before, after, bounds, closed, open };
+      const page = { contact, before, after, bounds, closed, open };
       add(before.owner, page);
       if (before.owner !== after.owner) {
         add(after.owner, page);
@@ -231,6 +240,7 @@ export function prepareBoundaries(
         if (branch.mode === 'continuous') {
           outlines.set(child, null);
         } else {
+          sides.add(child);
           const cuts = outlines.get(child) ?? [[], [], [], []];
           removeSharedEdge(
             cuts,
@@ -256,6 +266,7 @@ export function prepareBoundaries(
   }
   // The outermost primary owns a coincident perimeter, whether the
   // wrappers are above a contact branch or on one of its sides.
+  const wrappers = new Map<number, number>();
   for (let i = 0; i < fragments.length; i++) {
     const child = fragments[i]!;
     const parent = byId.get('p:' + child.spatialHostId)!;
@@ -268,7 +279,23 @@ export function prepareBoundaries(
       child.spanV === outer.spanV
     ) {
       outlines.set(i, null);
+      wrappers.set(parent, i);
     }
   }
-  return { outlines, noGuides, fixed, walls };
+  const docked = new Map<string, readonly string[] | null>();
+  for (const i of sides) {
+    const id = fragments[i]!.logicalContainerId;
+    if (!wrappers.has(i)) {
+      docked.set(id, null);
+      continue;
+    }
+    const group = [id];
+    for (let child = wrappers.get(i); child !== undefined; child = wrappers.get(child)) {
+      group.push(fragments[child]!.logicalContainerId);
+    }
+    for (const member of group) {
+      docked.set(member, group);
+    }
+  }
+  return { width, docked, outlines, noGuides, fixed, walls };
 }

@@ -2094,6 +2094,8 @@ export function installEngine(
       'highlight:' + revision,
       debug,
       !!next.lod,
+      undefined,
+      next.docked,
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2586,6 +2588,8 @@ export function installEngine(
       'highlight:' + generation,
       debug,
       !!binding.lod,
+      undefined,
+      binding.kind === 'explicit' ? binding.docked : undefined,
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);

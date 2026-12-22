@@ -15,7 +15,7 @@ import type { PyramidObject } from '../layout/pyramid.js';
 import type { PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
-import { SEGMENT_STRIDE } from '../render/descriptors.js';
+import { SEGMENT_STRIDE, wallContours } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyOutline } from '../world/compile.js';
 import type {
@@ -25,6 +25,7 @@ import type {
   CompiledWorldPack,
   WorldFieldStyle,
 } from '../world/types.js';
+import type { DockedSides } from './boundaries.js';
 import { appendFragmentPerimeter } from './ground.js';
 import {
   addPolyline,
@@ -82,6 +83,7 @@ interface Page extends RetainedContour {
   readonly key: string;
   readonly layer: Layer;
   readonly variant: Variant;
+  readonly docked: boolean;
   revision: number;
 }
 
@@ -110,6 +112,7 @@ interface IsoShape {
 
 export interface RuntimeHighlights {
   readonly retained: PyramidContours | undefined;
+  readonly docked?: DockedSides;
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
@@ -174,6 +177,7 @@ export function createHighlights(
   initialDebug: DebugFlags,
   lod = false,
   previous?: PyramidContours,
+  docked?: DockedSides,
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
@@ -264,6 +268,7 @@ export function createHighlights(
         group,
         layer,
         variant,
+        docked: kind === 'wall',
         siblings,
         slots: new Map(),
         revision: 0,
@@ -345,6 +350,9 @@ export function createHighlights(
           for (const slot of page.slots.values()) {
             segments.set(slot, offset);
             offset += slot.length;
+          }
+          if (page.docked) {
+            wallContours.add(segments);
           }
           backend.setOverlay(page.id, {
             revision: page.revision++,
@@ -677,7 +685,15 @@ export function createHighlights(
           }
           if (segments.length > 0) {
             entry.contours.push(
-              write(piece.chunk, 'ground', piece.row, 'container', role, segments, origin),
+              write(
+                piece.chunk,
+                docked?.has(target.id) ? 'wall' : 'ground',
+                piece.row,
+                'container',
+                role,
+                segments,
+                origin,
+              ),
             );
           }
         }
@@ -687,7 +703,51 @@ export function createHighlights(
     }
   }
 
-  function apply(changes: readonly (HighlightTarget | string)[]): void {
+  // Distinct wrapper IDs may all be selected. Draw their coincident
+  // perimeter once, retaining focus dashes and hidden selection state.
+  const wrappers = new Map<string, HighlightTarget>();
+  function coalesce(changes: readonly (HighlightTarget | string)[]) {
+    if (!docked?.size) {
+      return changes;
+    }
+    const groups = new Set<readonly string[]>();
+    const result: (HighlightTarget | string)[] = [];
+    for (const change of changes) {
+      const id = typeof change === 'string' ? change : change.id;
+      const group = docked.get(id);
+      if (group) {
+        groups.add(group);
+        if (typeof change === 'string') {
+          wrappers.delete(id);
+        } else {
+          wrappers.set(id, change);
+        }
+      } else {
+        result.push(change);
+      }
+    }
+    for (const group of groups) {
+      let chosen: HighlightTarget | undefined;
+      for (const id of group) {
+        const target = wrappers.get(id);
+        if (target?.roles.includes('selected') && (!chosen || target.roles.includes('focused'))) {
+          chosen = target;
+        }
+      }
+      for (const id of group) {
+        const target = wrappers.get(id);
+        if (target && (target === chosen || !target.roles.includes('selected'))) {
+          result.push(target);
+        } else if ((targets ?? entries).has(id)) {
+          result.push(id);
+        }
+      }
+    }
+    return result;
+  }
+
+  function apply(input: readonly (HighlightTarget | string)[]): void {
+    const changes = coalesce(input);
     revision++;
     const prior = previous;
     previous = undefined;
@@ -843,6 +903,9 @@ export function createHighlights(
             return offset;
           }
           try {
+            if (docked?.has(target.id)) {
+              wallContours.add(perimeter);
+            }
             backend.setOverlay(id, {
               revision: 1,
               polylines: [{ ...stroke(field, role), segments: perimeter }],
@@ -955,6 +1018,7 @@ export function createHighlights(
 
   return {
     retained,
+    ...(docked ? { docked } : {}),
     sync(incoming: readonly HighlightTarget[]): void {
       if (disposed) {
         return;
@@ -968,6 +1032,7 @@ export function createHighlights(
           }
         }
       }
+      wrappers.clear();
       apply(incoming);
     },
     apply,
@@ -1108,6 +1173,7 @@ export function createHighlights(
         drop(id);
       }
       targets?.clear();
+      wrappers.clear();
       estimates.coarse.clear();
       estimates.full.clear();
       flush();

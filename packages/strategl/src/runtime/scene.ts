@@ -45,7 +45,7 @@ import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
-import { prepareBoundaries } from './boundaries.js';
+import { prepareBoundaries, type DockedSides } from './boundaries.js';
 import {
   appendFragmentPerimeter,
   createDecorationBuilder,
@@ -194,6 +194,7 @@ interface ExplicitGeometry {
 }
 
 export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
+  readonly docked: DockedSides | undefined;
   objectById(id: string): ObjectEntry | undefined;
   labels: Owners | undefined;
   readonly kind: 'explicit';
@@ -935,6 +936,7 @@ export function preparePages(
   return {
     kind: 'explicit',
     storage: 'snapshot',
+    docked: boundaries?.docked,
     source,
     snapshot,
     sourceChunks,

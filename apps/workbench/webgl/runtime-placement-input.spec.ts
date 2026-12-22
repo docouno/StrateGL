@@ -284,3 +284,88 @@ test('restores a docked passage and the active route after context loss', async 
   expect(restored).toEqual({ pixels: before.pixels, state: before.state });
   await probe.dispose();
 });
+
+test('keeps Cross and Inner readable as the owning branches change independently', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(
+    ({ graph }) => {
+      const { layout, mount } = window.runtimeLab;
+      mount({
+        scene: layout.packScene(layout.layoutGraph(graph)),
+        routing: true,
+        theme: 'dark',
+        viewMode: 'plan',
+      });
+    },
+    { graph: placementGraph },
+  );
+  await startFrames(page);
+  const frames = await page.evaluate(
+    ({ graph }) => {
+      const { layout, api, engine, submissions, pixel, step } = window.runtimeLab;
+      const modes = ['separated', 'continuous', 'docked'] as const;
+      const frames = [];
+      engine.interaction.select('west');
+      for (const root of modes) {
+        for (const west of modes) {
+          const scene = layout.packScene(
+            layout.layoutGraph(graph, { placementMode: ({ id }) => (id === 'west' ? west : root) }),
+          );
+          engine.setScene(scene, { routing: true, lod: { maxInstances: 512 } });
+          engine.flyTo({ centerU: 10, centerV: 9, zoom: 20 }, 0);
+          for (const id of ['Cross', 'Inner']) {
+            engine.setEdgeHighlight(id);
+            const { edgeHighlight, submittedInstances, idle } = step();
+            const sample = (u: number, v: number) => {
+              const { x, y } = engine.project(u, v, 0, { x: 0, y: 0 });
+              return pixel(x, y)[0]!;
+            };
+            const gap = id === 'Cross' && root === 'docked' ? sample(11, 9.25) : null;
+            const wall = gap === null ? null : sample(11, 8.75);
+            const portal =
+              id === 'Cross'
+                ? root === 'docked'
+                  ? sample(11, 9.5)
+                  : null
+                : west === 'docked'
+                  ? sample(6.5, 11)
+                  : null;
+            frames.push({
+              id,
+              root,
+              west,
+              edgeHighlight,
+              submittedInstances,
+              actual: submissions.at(-1)!.instances,
+              idle,
+              gap,
+              wall,
+              portal,
+              accent: api.Prisms.palettes.dark.accent[0] * 255,
+            });
+          }
+        }
+      }
+      engine.dispose();
+      return frames;
+    },
+    { graph: placementGraph },
+  );
+  expect(frames).toHaveLength(18);
+  for (const frame of frames) {
+    expect(frame).toMatchObject({
+      idle: true,
+      edgeHighlight: { edgeId: frame.id, status: 'shown' },
+      submittedInstances: frame.actual,
+    });
+    if (frame.portal !== null) {
+      expect(Math.abs(frame.portal - frame.accent)).toBeLessThan(12);
+    }
+    if (frame.gap !== null) {
+      expect(frame.gap).toBeGreaterThan(110);
+      expect(frame.wall! - frame.gap).toBeGreaterThan(36);
+    }
+  }
+});

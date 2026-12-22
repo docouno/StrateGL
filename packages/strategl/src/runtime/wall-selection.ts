@@ -1,4 +1,5 @@
 import { OPEN } from '../layout/detail.js';
+import type { LayoutContact } from '../layout/model.js';
 import type { SummaryRegion } from '../layout/summary.js';
 import type { ViewportCamera } from '../viewport/camera.js';
 import type { WallPage, WallSide } from './boundaries.js';
@@ -12,10 +13,27 @@ export interface WallPrices {
   readonly neighbors: number[];
 }
 
+// One reusable patch per image. Keep the ordinary cut intact until both
+// images and the complete route fit, including zero-cost replacements.
+export class Openings {
+  readonly indices: number[] = [];
+  readonly ids: string[] = [];
+  apply(out: string[]): void {
+    for (let i = 0; i < this.indices.length; i++) {
+      out[this.indices[i]!] = this.ids[i]!;
+    }
+  }
+}
+
 export interface WallSelection {
   begin(pass: number, stroke: number, band: number): void;
   change(owner: number, level: Uint8Array, proposed: (part: number) => number): WallPrices;
-  visit(cut: Pick<Cut, 'level' | 'active'>, out?: string[]): number;
+  visit(
+    cut: Pick<Cut, 'level' | 'active'>,
+    out?: string[],
+    doors?: ReadonlySet<LayoutContact>,
+    openings?: Openings,
+  ): number;
 }
 
 /** A primary becomes available when its immediate summary parent opens.
@@ -121,7 +139,10 @@ export function createWallSelection(
       return prices;
     },
 
-    visit({ level, active: parts }, out) {
+    visit({ level, active: parts }, out, doors, openings) {
+      if (openings) {
+        openings.indices.length = openings.ids.length = 0;
+      }
       let count = 0;
       for (const owner of parts) {
         if (level[owner] !== OPEN) {
@@ -143,6 +164,11 @@ export function createWallSelection(
             continue;
           }
           if (out) {
+            if (openings && id === wall.closed && doors?.has(wall.contact)) {
+              openings.indices.push(out.length);
+              openings.ids.push(wall.open);
+              count += cost(wall.open) - cost(id);
+            }
             out.push(id);
           } else {
             count += cost(id);

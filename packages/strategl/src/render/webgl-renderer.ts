@@ -22,6 +22,7 @@ import {
   INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
+  wallContours,
   type AtlasData,
   type ChunkData,
   type InstanceRange,
@@ -117,6 +118,7 @@ interface Labels {
 }
 
 interface LineMesh extends GroundMesh {
+  opacity: number;
   source: PolylineBatch;
   solidAxis: boolean;
   retainedData?: Float32Array;
@@ -788,6 +790,7 @@ export class WebGLRenderer {
     isCurrent?: () => boolean,
   ): LineMesh {
     const rows = source.segments;
+    const opacity = wallContours.has(rows) ? 0.4 : 1;
     const length = typedArrayLength(rows);
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {
@@ -852,6 +855,7 @@ export class WebGLRenderer {
         previous.count = count;
         previous.retainedData = data;
       }
+      previous.opacity = opacity;
       previous.solidAxis = solidAxis;
       previous.source = source;
       previous.linearColor = prepareColor(source.color);
@@ -869,6 +873,7 @@ export class WebGLRenderer {
     const line = {
       ...mesh,
       solidAxis,
+      opacity,
       source,
       capacity,
       ...(dynamic ? { retainedData: data } : {}),
@@ -1484,7 +1489,8 @@ export class WebGLRenderer {
           originSent = true;
         }
         const { width, widthUnit, dash } = mesh.source;
-        gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
+        const { opacity } = mesh;
+        gl.uniform4f(u.u_color, c[0] * opacity, c[1] * opacity, c[2] * opacity, c[3] * opacity);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
         if (program === lines) {
           const on = dash?.onCss ?? 0;

@@ -13,7 +13,8 @@ import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
 import { prepareScene } from '../src/runtime/scene.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createWallSelection } from '../src/runtime/wall-selection.js';
-import { drawProbe } from './lod-draws.js';
+import { prepareHighlight } from '../src/runtime/routing.js';
+import { drawPrepared, drawProbe } from './lod-draws.js';
 
 const root = { id: 'r', parentId: null };
 
@@ -385,4 +386,160 @@ it('prices each transition cut including when it reverses before settling', () =
   expect(settled.blend).toBeUndefined();
   expect(settled.count).toBe(31);
   expect(wall(settled.ids)).toEqual(open);
+});
+
+function transit(side: number, size: number, i: number, j: number) {
+  const children = Array.from({ length: side ** 2 }, (_, k) => ({ id: 'c' + k, parentId: 'r' }));
+  const map = layoutGraph(
+    {
+      containers: [root, ...children],
+      landmarks: [],
+      nodes: children.map(({ id: containerId }, k) => ({
+        id: 'n' + k,
+        containerId,
+        footprint: [size, size],
+        ports: [
+          { id: 'p', side: 'uMax', u: size, v: size / 2, z: 0 },
+          { id: 'q', side: 'uMin', u: 0, v: size / 2, z: 0 },
+        ],
+      })),
+      edges: [
+        {
+          id: 'go',
+          source: { entityId: 'n' + i, portId: 'p' },
+          target: { entityId: 'n' + j, portId: 'q' },
+          directed: true,
+          weight: 0,
+        },
+      ],
+    },
+    { minFreeSlots: 0, reserveRatio: 0, placementMode: () => 'docked' },
+  );
+  const binding = prepareScene(packScene(map), compileWorldPack(Prisms), 'flat', {
+    lod: { maxInstances: 32000 },
+    routing: true,
+  });
+  const probe = drawPrepared(binding);
+  const edge = prepareHighlight(binding.routing!, binding.targets, 'go', 32000);
+  edge.install(probe.backend, () => true);
+  return { ...probe, edge };
+}
+
+it.each([
+  {
+    side: 4,
+    size: 3,
+    i: 0,
+    j: 7,
+    centerU: 7,
+    centerV: 3.5,
+    zoom: 20,
+    base: 60,
+    q: 12,
+    delta: 2,
+    changes: 2,
+  },
+  // The door is centered on v=16. Both chunk pages change but neither gains a row.
+  {
+    side: 3,
+    size: 26,
+    i: 1,
+    j: 8,
+    centerU: 16,
+    centerV: 15,
+    zoom: 5,
+    base: 125,
+    q: 14,
+    delta: 0,
+    changes: 2,
+  },
+])(
+  'opens just the traversed one-sided walls with a $delta instance surcharge',
+  ({ side, size, i, j, centerU, centerV, zoom, base, q, delta, changes }) => {
+    const { binding, replay, edge, overlays } = transit(side, size, i, j);
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU,
+      centerV,
+      zoom,
+      widthCss: 640,
+      heightCss: 480,
+    });
+    const pages = new Set([...binding.lod!.walls!.values()].flat());
+    const limit = base + q + delta;
+    expect(edge.cost).toBe(q);
+    for (const budget of [limit - 1, limit, limit + 1]) {
+      const draw = replay(camera, 2, budget);
+      const before = draw();
+      const cut = before.view.level.slice();
+      const expected = before.ids.slice();
+      const opened = [...pages].filter(
+        (w) => expected.includes(w.closed) && edge.doors!.has(w.contact),
+      );
+      expect(before.count).toBe(base);
+      expect(opened.length).toBe(changes);
+      const after = draw(undefined, true, edge);
+      const fits = budget >= limit;
+      expect(after.lod.edgeStatus).toBe(fits ? 'shown' : 'budget');
+      expect(after.count).toBe(fits ? limit : base);
+      expect(after.view.level).toEqual(cut);
+      expect(after.lod.remaining).toBe(budget - after.count!);
+      const route = after.ids.filter((id) => id.startsWith('route:'));
+      expect(
+        route.reduce(
+          (n, id) => n + overlays.get(id)!.polylines[0]!.segments.length / SEGMENT_STRIDE,
+          0,
+        ),
+      ).toBe(fits ? q : 0);
+      for (const page of pages) {
+        expect(after.ids.includes(page.open)).toBe(
+          expected.includes(page.open) || (fits && opened.includes(page)),
+        );
+        expect(after.ids.includes(page.closed)).toBe(
+          expected.includes(page.closed) && !(fits && opened.includes(page)),
+        );
+      }
+      const restored = draw();
+      expect(restored.count).toBe(base);
+      expect(restored.ids).toEqual(expected);
+    }
+  },
+);
+
+it.each([73, 74, 75])('prices the same door independently in both cuts at budget %i', (budget) => {
+  const { binding, replay, edge } = transit(4, 3, 0, 7);
+  const from = { centerU: 0, centerV: 3.5, zoom: 10 };
+  const to = { centerU: 7, centerV: 3.5, zoom: 20 };
+  const camera = createViewportCamera({ ...from, mode: 'plan', widthCss: 640, heightCss: 480 });
+  const draw = replay(camera, 1, budget);
+  const walls = [...new Set([...binding.lod!.walls!.values()].flat())].filter((page) =>
+    edge.doors!.has(page.contact),
+  );
+  function read(time: number) {
+    const { blend, count, ids, lod } = draw(time, true, edge);
+    const closed = (list: readonly string[]) => walls.filter((w) => list.includes(w.closed)).length;
+    return {
+      active: blend?.active,
+      status: lod.edgeStatus,
+      charged: [count! - lod.expectedB, lod.expectedB],
+      closed: [closed(ids), closed(blend?.chunksB ?? [])],
+    };
+  }
+  expect(read(0).status).toBe('hidden');
+  camera.flyTo(to, 0);
+  read(20);
+  expect(read(85)).toEqual({ active: 'a', status: 'hidden', charged: [44, 60], closed: [1, 2] });
+  const fits = budget >= 74;
+  expect(read(155)).toEqual({
+    active: 'b',
+    status: fits ? 'shown' : 'budget',
+    charged: fits ? [45, 74] : [44, 60],
+    closed: fits ? [0, 0] : [1, 2],
+  });
+  const settled = read(250);
+  expect(settled.charged).toEqual([fits ? 74 : 60, 0]);
+  camera.flyTo(from, 0);
+  expect(read(260)).toMatchObject({ status: 'budget', closed: [2, 0] });
+  camera.flyTo(to, 0);
+  expect(read(500)).toEqual(settled);
 });

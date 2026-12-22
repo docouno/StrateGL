@@ -130,7 +130,10 @@ for (const mode of ['plan', 'isometric'] as const) {
       ] as const) {
         expect(normal.idle).toBe(true);
         expect(highlight.submittedInstances).toBe(normal.submittedInstances + 8);
-        expect(highlight.selected).toBeGreaterThan(200);
+        expect(highlight.selected).toBeGreaterThan(normal === docked ? 100 : 200);
+        if (normal === docked) {
+          expect(highlight.selected).toBeLessThan(195);
+        }
       }
     }
     const frames = await probe.evaluate(({ reserve }) => reserve());

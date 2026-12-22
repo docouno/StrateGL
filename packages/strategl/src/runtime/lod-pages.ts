@@ -11,7 +11,7 @@ import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
-import { createWallSelection } from './wall-selection.js';
+import { Openings, createWallSelection } from './wall-selection.js';
 import { indexPages } from './page-index.js';
 import type { WallPage } from './boundaries.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
@@ -588,6 +588,26 @@ export function createLodFrame(
     return proposal;
   }
 
+  // The outermost selected wrapper is present whenever a descendant
+  // can be drawn. It pays for one shared contour, even under focus.
+  const shared = new Map<readonly string[], string>();
+  let sharedRevision = -1;
+  function ownsOutline(id: string) {
+    const group = highlights.docked?.get(id);
+    if (!group) {
+      return true;
+    }
+    if (sharedRevision !== interaction.selectionRevision) {
+      sharedRevision = interaction.selectionRevision;
+      shared.clear();
+    }
+    let first = shared.get(group);
+    if (first === undefined) {
+      first = group.find((member) => interaction.selected.has(member))!;
+      shared.set(group, first);
+    }
+    return first === id;
+  }
   function selectedCost(part: number, level: number, margin: number) {
     const region = regions[part]!;
     const selected = interaction.selected;
@@ -595,7 +615,9 @@ export function createLodFrame(
       return 0;
     }
     let cost =
-      region.kind === 'primary' && selected.has(region.id) ? outline(region.id, level, margin) : 0;
+      region.kind === 'primary' && selected.has(region.id) && ownsOutline(region.id)
+        ? outline(region.id, level, margin)
+        : 0;
     if (level === SUMMARY) {
       const peak = region.peak;
       if (peak && selected.has(peak.id) && visibleRank(index, camera, peak.rank, margin)) {
@@ -895,7 +917,15 @@ export function createLodFrame(
     return count;
   }
 
-  function collect(cut: Pick<Cut, 'level' | 'active'>, out: string[], grid: string[]) {
+  const mainOpenings = new Openings();
+  const otherOpenings = new Openings();
+  function collect(
+    cut: Pick<Cut, 'level' | 'active'>,
+    out: string[],
+    grid: string[],
+    openings: Openings,
+    edge?: RequestedEdge,
+  ) {
     out.length = blocks.length = grid.length = 0;
     let parts = cut.active;
     if (cut === choice) {
@@ -910,14 +940,15 @@ export function createLodFrame(
     for (const i of parts) {
       visit(i, cut.level[i]!, 0, out, grid);
       if (!ready()) {
-        return;
+        return 0;
       }
     }
-    walls?.visit(cut, out);
+    const delta = walls?.visit(cut, out, edge?.doors, openings) ?? 0;
     for (const id of blocks) {
       out.push(id);
     }
     deferred?.ensure(out, ready);
+    return delta;
   }
 
   function prepend(out: string[], grid: string[]) {
@@ -1087,14 +1118,15 @@ export function createLodFrame(
         const main = a ? out : blend.chunksB;
         const other = a ? blend.chunksB : out;
         const lines = double ? blend.highlights : main;
+        let otherDelta = 0;
         if (double) {
           lines.length = 0;
-          collect(a ? step!.b : step!.a, other, otherGrid);
+          otherDelta = collect(a ? step!.b : step!.a, other, otherGrid, otherOpenings, edge);
           if (!ready()) {
             return null;
           }
         }
-        collect(view, main, mainGrid);
+        const delta = collect(view, main, mainGrid, mainOpenings, edge);
         if (!ready()) {
           return null;
         }
@@ -1112,10 +1144,21 @@ export function createLodFrame(
           count === activeCost && count <= budget && (!double || secondary <= otherCost),
           'Inconsistent mandatory instance count',
         );
+        let reserveB = otherCost;
         if (edge) {
           edgeStatus = edge.admit(camera, budget - count, view);
           if (edgeStatus === 'shown' || edgeStatus === 'portal') {
-            count += edge.cost;
+            if (count + edge.cost + delta > budget || secondary + otherDelta > budget) {
+              edgeStatus = 'budget';
+            } else {
+              mainOpenings.apply(main);
+              count += edge.cost + delta;
+              if (double) {
+                otherOpenings.apply(other);
+                secondary += otherDelta;
+                reserveB += otherDelta;
+              }
+            }
           }
         }
         for (const layer of OPTIONAL) {
@@ -1128,7 +1171,7 @@ export function createLodFrame(
             if (
               (cost > 0 || extra > 0) &&
               count + cost <= budget &&
-              (!double || otherCost + extra <= budget)
+              (!double || reserveB + extra <= budget)
             ) {
               if (lazy) {
                 for (let i = 0; i < mainGrid.length; i++) {

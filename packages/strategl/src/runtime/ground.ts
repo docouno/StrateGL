@@ -561,10 +561,6 @@ export function createGroundBuilder(
     const corridors: number[] = [];
     const edges: number[] = [];
     if ('snapshot' in source) {
-      const walls = boundaries?.fixed.get(source.chunk);
-      if (walls) {
-        perimeter.push(...walls);
-      }
       appendPaths(
         corridors,
         originU,
@@ -579,6 +575,10 @@ export function createGroundBuilder(
       appendStroke(polylines, guides, 'hairline', hairline.widthCss);
     }
     appendStroke(polylines, perimeter, 'outline', style.outline.widthCss);
+    const walls = 'snapshot' in source ? boundaries?.fixed.get(source.chunk) : undefined;
+    if (walls) {
+      appendStroke(polylines, walls, 'outline', boundaries!.width);
+    }
     appendStroke(polylines, corridors, 'outline', style.outline.widthCss);
     appendStroke(polylines, edges, 'contact', style.contact.widthCss);
     let field = fields.get(rectangles.length);
@@ -770,6 +770,7 @@ export function strokeMarginCss(style: WorldFieldStyle, camera: CameraView): num
   // For orthogonal world paths the projected turn's half-angle tangent is
   // at most 2. Bevel joins and the AA extension fit an axis-aligned margin
   // of 3 radii plus one extra AA pixel, where the radius includes AA.
+  // Walls have twice the outline radius but no joins, so also fit here.
   const stroke = 3 * halfWidth + 4 * Math.SQRT2;
   const projection = camera.mode === 'plan' ? camera.zoom : camera.zoom / Math.SQRT2;
   return stroke + projection * objectDecorRadius(style.contact.radiusWorld);
