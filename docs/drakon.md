@@ -1,0 +1,31 @@
+# Review a DRAKON algorithm
+
+The [Workbench adapter](../apps/workbench/src/drakon/language.ts) accepts a small structured silhouette. The application supplies the steps, branch order and answers. [StrateGL](plan-diagrams.md) measures labels and checks, renders and picks the resulting geometry. Neither component evaluates user code.
+
+## Supported input
+
+Use plain records and dense arrays. Each title, branch, action, question, address and end has a unique nonblank string `id`. The prefix `sheet/` identifies installations and is reserved. Supply single-line `text` in the [embedded font](plan-diagrams.md#reserve-space-for-reading) except on addresses and the end. Branch names must be distinct and trimmed.
+
+- A sheet has a `title` and at least two `branches` in reading order. A branch has a name (`id`, `text`), a possibly empty `body` and one `exit`.
+- A body holds `action` and `fork` records in order. A fork has two nonempty action lists, `down` and `right`. They meet before the next body element or exit. Several forks in sequence are allowed.
+- An exit is an `address` with a `target` branch ID, a `split` or the final `end`. Each arm of a split has a list of zero or more `actions` and its own `address`. The two addresses may name the same branch.
+- A fork or split carries a question with `predicateKey` and boolean `downWhen`. The example knows `retry`, `cancelled` and `current`. An answer equal to `downWhen` takes the downward exit. The other answer turns right. Neither wording nor object key order sets the priority.
+
+The adapter checks every branch before resolving addresses. It reports `invalid` for malformed or inconsistent input, `missing-address` for an unknown branch and `unsupported` for constructs outside the subset. Each diagnostic identifies the location or step. Additional fields, coordinates, nested questions, empty arms of a merging fork and loops drawn inside a branch are outside this subset. The host edits structured data. File import, free-form editing and general program execution are outside this example.
+
+## Reading rules and checks
+
+The reference is V. D. Parondzhanov, [*Yazyk DRAKON. Kratkoe opisanie*](https://www.computer-museum.ru/books/drakon_language.pdf) (in Russian). Links count PDF pages from one. The printed page number is one lower. The last column describes checks in this implementation.
+
+| Source | Reading rule and example | Counterexample and check |
+| --- | --- | --- |
+| [Fig. 4](https://www.computer-museum.ru/books/drakon_language.pdf#page=3), [p. 10](https://www.computer-museum.ru/books/drakon_language.pdf#page=10), [rules 2–5, 11](https://www.computer-museum.ru/books/drakon_language.pdf#page=28) | Give the algorithm a title such as Load map. Read the row of branch names. Distinguish rectangular actions, hexagonal questions, downward-pointing names, upward-pointing addresses and rounded terminals. | The adapter rejects Start as a title, duplicate names and custom address or end text. Drawing tests check the shapes. |
+| [p. 5](https://www.computer-museum.ru/books/drakon_language.pdf#page=5), [pp. 8–9](https://www.computer-museum.ru/books/drakon_language.pdf#page=8), [rules 4–8](https://www.computer-museum.ru/books/drakon_language.pdf#page=28) | Enter at the left. An address names the branch to enter at its head. It may skip a branch. Finish at End on the rightmost stem. | A jump into an action, an early End, a final address or a step after an exit fails validation. |
+| [p. 15](https://www.computer-museum.ru/books/drakon_language.pdf#page=15), [p. 18](https://www.computer-museum.ru/books/drakon_language.pdf#page=18), [rules 8–10](https://www.computer-museum.ru/books/drakon_language.pdf#page=28) | Keep the main route on a vertical stem from the name to the leftmost address or End. The example prefers the normal continuation. Equal priorities retain source order. | Drawing tests catch a long label or an inversion moving Show A to the right. Always putting Yes below would change the outcome. |
+| [pp. 31–32](https://www.computer-museum.ru/books/drakon_language.pdf#page=31), [Fig. 22](https://www.computer-museum.ru/books/drakon_language.pdf#page=22) | Enter a question from above. Label the downward and right exits Yes and No in the chosen order. Show A and Discard A join once. Retry? has separate address exits. | Input cannot supply a second Yes. Tests check port sides, a single continuation after a join and separate exits without a false join. |
+| [p. 24](https://www.computer-museum.ru/books/drakon_language.pdf#page=24), [rules 12–15](https://www.computer-museum.ru/books/drakon_language.pdf#page=28), [Fig. 22](https://www.computer-museum.ru/books/drakon_language.pdf#page=22) | Use continuous horizontal and vertical lines. Share the approach after a join, the header and the lower return line. | Geometry checks reject gaps, diagonals and independent intersections. Tests check owners so unrelated routes cannot share a run even under one ID. |
+| [p. 9](https://www.computer-museum.ru/books/drakon_language.pdf#page=9), [p. 13](https://www.computer-museum.ru/books/drakon_language.pdf#page=13), [Figs. 86–87](https://www.computer-museum.ru/books/drakon_language.pdf#page=88) | A branch loop returns to itself or an earlier branch. Mark the returning address and its target name with triangles. The repeat may be the downward arm. | A left jump outside a cycle fails validation. Tests catch a lone flag or a marked forward address. |
+
+The adapter requires a route from the first branch to every branch and a possible route from each branch to End. This does not guarantee termination for every sequence of answers. For a left jump from C to B, B must have a path back to C. For example, with A choosing B or C, B going to Done and C going to B, order A, B, C, Done is rejected. Ordering A, C, B, Done makes the jump forward. Giving B another exit to C in the original order makes C to B a genuine return.
+
+English labels, aligned rows of names and addresses, spacing, a crossbar closing each triangular flag and the omission of the arrow on the outer return line are presentation choices. The frame connects the title to names and the bottoms of addresses. End stands apart from the lower line. Only local execution paths carry an accent. There is no wire across the sheet between an address and its destination.
