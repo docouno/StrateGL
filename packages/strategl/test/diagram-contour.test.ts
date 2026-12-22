@@ -2,6 +2,10 @@ import { expect, it } from 'vitest';
 import { layoutDiagram, type DiagramStep, type Port } from '../src/layout.js';
 import { checkDiagram } from '../src/layout/diagram.js';
 import { packDiagram } from '../src/runtime/diagram.js';
+import { buildSpatialIndex } from '../src/layout/spatial-index.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+import { pickScene } from '../src/interaction/pick.js';
 
 type Shape = DiagramStep['shape'];
 const shapes = [
@@ -131,4 +135,56 @@ it.each(shapes)('includes all %s strokes and the maximum accent in 32,000 rows',
     draw(shape, { text: 'I'.repeat(glyphs), footprint: [cells * 16 - 1, 2] });
   expect(wide(count).steps).toHaveLength(1);
   expect(() => wide(count + 1)).toThrow(/budget/);
+});
+
+it('includes exact fractional ports without extending the hit beyond the step', () => {
+  const world = compileWorldPack(Prisms);
+  const variants: Shape[] = ['rectangle', 'diamond', ...shapes.map(([shape]) => shape)];
+  for (const shape of variants) {
+    for (const [u, w, zoom] of [
+      [-20.2, 20.2, 48],
+      [0, 16.03, 48],
+      [0, 3.52, 4096],
+    ] as const) {
+      const drawing = checkDiagram(
+        draw(shape, {
+          u,
+          footprint: [w, 2],
+          ports: [{ id: 'p', u: w, v: 1, z: 0, side: 'uMax' }],
+        }),
+      );
+      const snapshot = packDiagram(drawing);
+      const scene = { world, drawing, snapshot, index: buildSpatialIndex(snapshot) };
+      const camera = {
+        mode: 'plan' as const,
+        centerU: u + w,
+        centerV: 1,
+        widthCss: 640,
+        heightCss: 576,
+        zoom,
+      };
+      expect(
+        [-0.000001, 0, 0.000001].map((delta) => {
+          const hit = pickScene(scene, camera, 320 + delta, 288, 'full');
+          return hit && hit.kind !== 'background' ? hit.id : null;
+        }),
+        shape + ' at ' + w,
+      ).toEqual(['id', 'id', 'diagram']);
+    }
+  }
+});
+
+it('stops measuring after the last affordable glyph, including across labels', () => {
+  // The unsupported character after the excess glyph must never be reached.
+  const text = 'I'.repeat(16_001);
+  const diagram = draw('capsule');
+  const first = { ...diagram.steps[0]!, footprint: [6000, 2] as const, text };
+  const second = { ...first, id: 'next', v: 4, text: text + '🙂' };
+  const data = { ...diagram, steps: [first, second] };
+  expect(() => layoutDiagram(data, (d) => d)).toThrow(/glyph budget/);
+  expect(() => checkDiagram(data)).toThrow(/glyph budget/);
+  // Spaces affect layout without adding glyph rows.
+  expect(
+    draw('capsule', { footprint: [6000, 2], text: ' '.repeat(32_001) + 'I' }).steps,
+  ).toHaveLength(1);
 });

@@ -633,8 +633,13 @@ function inContour({ vertices }: StepContour, ray: Float64Array, error: number):
       dv = b[1] - a[1];
     const left = du * edgeMinusRay(a[1], 0, ray[2]!, ray[3]!);
     const right = dv * edgeMinusRay(a[0], 0, ray[0]!, ray[1]!);
+    // Adding the step offset to either endpoint can round even before
+    // projection. Bound that addition in chunk coordinates on each axis.
+    const uError = error + Number.EPSILON * Math.max(Math.abs(a[0]), Math.abs(b[0]));
+    const vError = error + Number.EPSILON * Math.max(Math.abs(a[1]), Math.abs(b[1]));
     const tolerance =
-      (Math.abs(du) + Math.abs(dv)) * error +
+      Math.abs(du) * vError +
+      Math.abs(dv) * uError +
       8 * Number.EPSILON * (Math.abs(left) + Math.abs(right));
     if (left - right > tolerance) {
       return false;

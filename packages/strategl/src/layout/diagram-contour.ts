@@ -103,20 +103,22 @@ function outline({ shape, footprint: [w, h] }: DiagramStep): Vertex[] {
 
 export function stepContour(step: DiagramStep, u: number, v: number): StepContour {
   const [w, h] = step.footprint;
-  const vertices = outline(step).map(([x, y]): Vertex => {
-    const a = packedLineCoordinate(u + x),
-      b = packedLineCoordinate(v + y);
-    check(
-      a >= u && a <= packedLineCoordinate(u + w) && b >= v && b <= packedLineCoordinate(v + h),
-      'Invalid packed contour of ' + step.id,
-    );
-    return [a, b, 0];
+  // Keep the Float64 contour for CPU hits and the line encoder. Rounding
+  // an exact side port twice can put it just outside its own polygon.
+  const vertices = outline(step).map(([x, y]): Vertex => [u + x, v + y, 0]);
+  const maxU = packedLineCoordinate(u + w);
+  const maxV = packedLineCoordinate(v + h);
+  const packed = vertices.map(([x, y]) => {
+    const a = packedLineCoordinate(x),
+      b = packedLineCoordinate(y);
+    check(a >= u && a <= maxU && b >= v && b <= maxV, 'Invalid packed contour of ' + step.id);
+    return [a, b] as const;
   });
   // Every corner must survive packing and still turn in the same direction.
-  for (let i = 0; i < vertices.length; i++) {
-    const a = vertices[i]!,
-      b = vertices[(i + 1) % vertices.length]!,
-      c = vertices[(i + 2) % vertices.length]!;
+  for (let i = 0; i < packed.length; i++) {
+    const a = packed[i]!,
+      b = packed[(i + 1) % packed.length]!,
+      c = packed[(i + 2) % packed.length]!;
     check(
       (b[0] - a[0]) * (c[1] - b[1]) > (b[1] - a[1]) * (c[0] - b[0]),
       'Collapsed contour of ' + step.id,

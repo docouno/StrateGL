@@ -70,8 +70,8 @@ function end(ref: DiagramEnd, where: string): DiagramEnd {
   };
 }
 
-function label(text: string, where: string): BaseMetrics {
-  const metrics = typeof text === 'string' ? measureLabel(text) : undefined;
+function label(text: string, where: string, remaining = diagramRowLimit): BaseMetrics {
+  const metrics = typeof text === 'string' ? measureLabel(text, remaining) : undefined;
   check(metrics !== undefined, `Empty or unsupported diagram text at ${where}`);
   return metrics;
 }
@@ -185,10 +185,18 @@ export interface CheckedDiagram extends DiagramGeometry {
 function validate(layout: DiagramLayout, geometryRevision: number): CheckedDiagram {
   const diagram = capture(layout, geometryRevision);
   const topology = connectDiagram(diagram);
-  const labels = diagram.steps.map((s) => label(s.text, s.id));
+  // Stop scanning text as soon as the glyphs alone exceed the row limit.
+  // Spaces contribute width but require no glyph rows.
+  let remaining = diagramRowLimit;
+  function takeLabel(text: string, where: string) {
+    const metrics = label(text, where, remaining);
+    remaining -= metrics.count;
+    return metrics;
+  }
+  const labels = diagram.steps.map((s) => takeLabel(s.text, s.id));
   for (const { exit, id } of diagram.connections) {
     if (exit) {
-      labels.push(label(exit.text, id + '.exit'));
+      labels.push(takeLabel(exit.text, id + '.exit'));
     }
   }
   const geometry = checkDiagramGeometry(diagram, topology, labels);
