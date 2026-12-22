@@ -386,6 +386,12 @@ test('keeps the rejected source readable and selectable after a rendering failur
   await openApp(page, query);
   const draft = a + '\nBAD';
   await apply(page, draft);
+  const metrics = button(page, 'Performance and state');
+  await metrics.click();
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await page.getByText('Submitted instances', { exact: true }).click({ trial: true });
+  await button(page, 'Controls').click();
+  await expect(metrics).toHaveAttribute('aria-expanded', 'false');
   await page.evaluate(() => {
     const [gl] = window.appTrace.contexts;
     Object.defineProperty(gl!, 'clear', {
@@ -398,8 +404,11 @@ test('keeps the rejected source readable and selectable after a rendering failur
   const field = input(page);
   await expect(field).toHaveJSProperty('readOnly', true);
   await button(page, 'Close panel').click();
-  await expect(page.getByRole('alert')).toContainText('Rendering failed');
+  await metrics.click();
+  await expect(page.getByRole('alert')).toContainText('Rendering failed. Open Controls');
+  await page.getByText('Backend', { exact: true }).click({ trial: true });
   await button(page, 'Controls').click();
+  await expect(metrics).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('alert')).toContainText('Rendering failed');
   await expect(field).toHaveValue(draft);
   await field.click();

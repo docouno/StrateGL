@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { flushSync } from 'react-dom';
 import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
@@ -14,6 +21,9 @@ import { isPlan, parseSettings, serializeSettings, type Settings } from './setti
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
+
+// Leave room for both the 350 px drawer and the metrics table.
+const sideBySideWidth = 600;
 
 function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
@@ -376,8 +386,24 @@ export function Workbench({
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const waiting = drawer === 'assets' && specimenMessage();
 
-  // Controls shows the failure beside the saved text so it remains selectable.
-  const readingSource = flowchart && drawer === 'controls' && source?.kind === 'unavailable';
+  // Opening the drawer or resizing can displace an already open metrics table.
+  useLayoutEffect(() => {
+    if (!flowchart || drawer === 'closed' || !metricsOpen) {
+      return;
+    }
+    function fitTools() {
+      if (window.innerWidth < sideBySideWidth) {
+        setMetricsOpen(false);
+      }
+    }
+    fitTools();
+    window.addEventListener('resize', fitTools);
+    return () => window.removeEventListener('resize', fitTools);
+  }, [drawer, flowchart, metricsOpen]);
+
+  // Keep the failure beside the saved text or in the footer, clear of the metrics.
+  const savedSource = flowchart && source?.kind === 'unavailable';
+  const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
@@ -389,8 +415,8 @@ export function Workbench({
         StrateGL<span className="brand-product">Workbench</span>
       </h1>
       {notice && (
-        <span className="plan-notice" role="status">
-          {notice}
+        <span className="plan-notice" role={showRecovery ? 'alert' : 'status'}>
+          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : notice}
         </span>
       )}
       {!running && backend === 'ready' && source?.kind === 'diagram' && source.overview && (
@@ -512,9 +538,14 @@ export function Workbench({
         monitor={hud}
         graph={running ? null : graph}
         expanded={metricsOpen}
-        onExpandedChange={setMetricsOpen}
+        onExpandedChange={(open) => {
+          if (open && flowchart && drawer !== 'closed' && window.innerWidth < sideBySideWidth) {
+            change({ drawer: 'closed' });
+          }
+          setMetricsOpen(open);
+        }}
       />
-      {message && !readingSource && (
+      {message && !savedSource && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
           <span>{message}</span>
