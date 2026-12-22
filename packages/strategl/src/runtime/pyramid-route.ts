@@ -352,6 +352,8 @@ export class PyramidTrace {
       source.portId,
       endpoint(store, target),
       target.portId,
+      source.entityId,
+      target.entityId,
     );
     return points && { edgeId: current!.id, points };
   }

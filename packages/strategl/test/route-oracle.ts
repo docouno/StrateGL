@@ -58,7 +58,9 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
   const target = endpoint(edge.target);
   const obstacles: Box[] = [...objects];
   for (const { grid } of leaves) {
-    if (!grid) continue;
+    if (!grid) {
+      continue;
+    }
     for (let i = grid.occupied; i < grid.rows * grid.columns; i++) {
       const row = Math.floor(i / grid.columns);
       const col = i % grid.columns;
@@ -78,19 +80,25 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       .filter((c) => c.parentId === owner.logicalContainerId)
       .map((c) => primary.get(c.id)!);
     const block = leaves.find((f) => f.id === 'b:' + owner.logicalContainerId);
-    if (block) children.push(block);
+    if (block) {
+      children.push(block);
+    }
     for (const a of children) {
-      if (surrounds(a, source.box) && surrounds(a, target.box)) ancestors.push(a);
-      else if (
+      if (surrounds(a, source.box) && surrounds(a, target.box)) {
+        ancestors.push(a);
+      } else if (
         branch.mode === 'separated' &&
         !surrounds(a, source.box) &&
         !surrounds(a, target.box)
-      )
+      ) {
         obstacles.push(a);
-      if (branch.mode === 'separated') continue;
+      }
+      if (branch.mode === 'separated') {
+        continue;
+      }
       for (const b of children) {
         const closed = branch.mode === 'docked';
-        if (right(a) === b.u && Math.max(a.v, b.v) < Math.min(bottom(a), bottom(b)))
+        if (right(a) === b.u && Math.max(a.v, b.v) < Math.min(bottom(a), bottom(b))) {
           walls.push({
             axis: 'u',
             at: b.u,
@@ -98,7 +106,8 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
             end: Math.min(bottom(a), bottom(b)),
             closed,
           });
-        if (bottom(a) === b.v && Math.max(a.u, b.u) < Math.min(right(a), right(b)))
+        }
+        if (bottom(a) === b.v && Math.max(a.u, b.u) < Math.min(right(a), right(b))) {
           walls.push({
             axis: 'v',
             at: b.v,
@@ -106,11 +115,16 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
             end: Math.min(right(a), right(b)),
             closed,
           });
+        }
       }
     }
   }
-  if (primary.has(edge.source.entityId)) obstacles.push(source.box);
-  if (primary.has(edge.target.entityId)) obstacles.push(target.box);
+  if (primary.has(edge.source.entityId)) {
+    obstacles.push(source.box);
+  }
+  if (primary.has(edge.target.entityId)) {
+    obstacles.push(target.box);
+  }
   ancestors.push(primary.get(input.containers.find((c) => c.parentId === null)!.id)!);
   const lca = ancestors.sort((a, b) => a.spanU - b.spanU)[0]!;
   function legal(a: Point, b: Point) {
@@ -119,9 +133,14 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       Math.min(a.v, b.v) < lca.v ||
       Math.max(a.u, b.u) > right(lca) ||
       Math.max(a.v, b.v) > bottom(lca)
-    )
+    ) {
       return 'left common ancestor';
-    for (const box of obstacles) if (crossesInterior(box, a, b)) return 'crosses obstacle';
+    }
+    for (const box of obstacles) {
+      if (crossesInterior(box, a, b)) {
+        return 'crosses obstacle';
+      }
+    }
     for (const { axis, at, start, end, closed } of walls) {
       const other = axis === 'u' ? 'v' : 'u';
       if (
@@ -129,8 +148,18 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         Math.max(a[axis], b[axis]) < at ||
         Math.min(a[other], b[other]) > end ||
         Math.max(a[other], b[other]) < start
-      )
+      ) {
         continue;
+      }
+      // An exposed corner may point out of the row along the extension
+      // of the shared interval. No positive part of the wall is used.
+      if (
+        a[axis] === b[axis] &&
+        (equal(a, source.point) || equal(b, target.point)) &&
+        (Math.min(a[other], b[other]) === end || Math.max(a[other], b[other]) === start)
+      ) {
+        continue;
+      }
       const along = a[other];
       if (
         a[axis] === b[axis] ||
@@ -139,8 +168,9 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         (closed && along !== start + (end - start) / 2) ||
         (a[axis] === at && !equal(a, source.point)) ||
         (b[axis] === at && !equal(b, target.point))
-      )
+      ) {
         return 'boundary crossing';
+      }
     }
     return '';
   }
@@ -168,8 +198,9 @@ function checkCuts(start: number, end: number, origin: number) {
         !(ratio > 0 && ratio < 1 && ratio !== last) ||
         packed(low - (seam - 16)) === 16 ||
         packed(high - seam) === 0
-      )
+      ) {
         throw new Error('lost chunk cut');
+      }
       last = ratio;
     }
   }
@@ -190,11 +221,16 @@ export function checkGeometry(
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!,
       b = points[i]!;
-    if (!Number.isFinite(b.u) || !Number.isFinite(b.v) || (a.u === b.u) === (a.v === b.v))
+    if (!Number.isFinite(b.u) || !Number.isFinite(b.v) || (a.u === b.u) === (a.v === b.v)) {
       throw new Error('invalid span');
+    }
     const reason = legal(a, b);
-    if (reason) throw new Error(edge.id + ' ' + reason + ' ' + JSON.stringify([a, b]));
-    if (i > 1 && (points[i - 2]!.u === a.u) === (a.u === b.u)) throw new Error('repeated axis');
+    if (reason) {
+      throw new Error(edge.id + ' ' + reason + ' ' + JSON.stringify([a, b]));
+    }
+    if (i > 1 && (points[i - 2]!.u === a.u) === (a.u === b.u)) {
+      throw new Error('repeated axis');
+    }
     const axis = a.u === b.u ? 'v' : 'u';
     checkCuts(a[axis], b[axis], layout.scene.origin[axis]);
     for (let j = 1; j < i - 1; j++) {
@@ -204,18 +240,21 @@ export function checkGeometry(
         edge.source.entityId === edge.target.entityId &&
         equal(source.point, target.point) &&
         source.side !== target.side
-      )
+      ) {
         continue;
-      if (touches(points[j - 1]!, points[j]!, a, b))
+      }
+      if (touches(points[j - 1]!, points[j]!, a, b)) {
         throw new Error('self contact ' + JSON.stringify(points));
+      }
     }
   }
 }
 
 export function metrics(points: readonly Point[]) {
   let length = 0;
-  for (let i = 1; i < points.length; i++)
+  for (let i = 1; i < points.length; i++) {
     length += Math.abs(points[i]!.u - points[i - 1]!.u) + Math.abs(points[i]!.v - points[i - 1]!.v);
+  }
   return [length, points.length - 2] as const;
 }
 
@@ -251,15 +290,18 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
   const best = new Map<string, number>();
   let score = Infinity;
   while (open.length) {
-    if (!exhaustive) open.sort((a, b) => b.length + b.bends - a.length - a.bends);
+    if (!exhaustive) {
+      open.sort((a, b) => b.length + b.bends - a.length - a.bends);
+    }
     const { point: p, horizontal, length, bends, seen } = open.pop()!;
     const key = [p.u, p.v, horizontal].join('/');
     if (
       length + bends >= score ||
       seen.has(key) ||
       (!exhaustive && (best.get(key) ?? Infinity) <= length + bends)
-    )
+    ) {
       continue;
+    }
     if (equal(p, target.point)) {
       score = length + bends;
       continue;
@@ -273,8 +315,9 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
         (bends < 0 && direction(p, q) !== source.side) ||
         (equal(q, target.point) && direction(q, p) !== target.side) ||
         legal(p, q)
-      )
+      ) {
         continue;
+      }
       open.push({
         point: q,
         horizontal: !horizontal,

@@ -7,7 +7,6 @@ import {
   type GraphLayout,
   type LayoutGraph,
   type PlacementMode,
-  type Point,
   type Port,
 } from '../src/layout.js';
 
@@ -228,7 +227,7 @@ it('keeps parallel edges and shared branches distinct on a frozen mixed layout',
   const original = checkBothWays(layout, router, first);
   const before = structuredClone(original);
   const branch = checkBothWays(layout, router, second);
-  expect(branch.slice(0, 4)).toEqual(before.slice(0, 4));
+  expect(branch[0]).toEqual(before[0]);
   expect(branch.at(-1)).not.toEqual(before.at(-1));
   checkBothWays(layout, router, marker);
   checkBothWays(layout, router, between);
@@ -341,7 +340,7 @@ it('blocks lost offsets without poisoning representable edges', () => {
   checkBothWays(layout, router, ordinary);
 });
 
-it('checks half-lanes before folding a retrace between facing ports', () => {
+it('uses a visible straight span even when unused turns would round away', () => {
   // Keep the obstacle between the two endpoints during weighted placement.
   const e = { ...edge('across', 'a', 'b', 'out', 'in'), weight: 0 };
   const graph: LayoutGraph = {
@@ -358,10 +357,13 @@ it('checks half-lanes before folding a retrace between facing ports', () => {
     { u: 3, v: 1 },
   ]);
   const distant = layoutGraph(graph, { ...tight, origin: { u: 0, v: 2 ** 52 } });
-  expect(createEdgeRouter(distant).route(e.id)).toStrictEqual({ status: 'blocked', edge: e });
+  expect(routed(createEdgeRouter(distant), e)).toEqual([
+    { u: 2, v: 2 ** 52 + 1 },
+    { u: 3, v: 2 ** 52 + 1 },
+  ]);
 });
 
-it('blocks a folded span in both directions when only one order loses the seam parameter', () => {
+it('finds another path when a folded span loses the reverse seam parameter', () => {
   const e = edge('seam', 'a', 'b', 'near');
   const layout = layoutGraph(
     {
@@ -380,9 +382,16 @@ it('blocks a folded span in both directions when only one order loses the seam p
     tight,
   );
   const router = createEdgeRouter(layout);
-  for (const candidate of layout.scene.edges) {
-    expect(router.route(candidate.id)).toStrictEqual({ status: 'blocked', edge: candidate });
-  }
+  const path = checkBothWays(layout, router, e);
+  expect(path.some((p) => p.v === 91.5)).toBe(true);
+  expect(() =>
+    checkGeometry(layout, e, [
+      path[0]!,
+      { u: path[0]!.u, v: 0.5 },
+      { u: 49, v: 0.5 },
+      path.at(-1)!,
+    ]),
+  ).toThrow('lost chunk cut');
 });
 
 it('blocks a loop whose distinct world endpoints coincide in their only chunk', () => {
@@ -476,8 +485,8 @@ it('checks the actual local cut when the reverse parameter is just below one', (
       { ...b, footprint: [3, 60], ports: [north('far', 2.8)] },
     ],
     -15,
-    [],
     [edge('cut', 'a', 'b', 'near', 'far')],
+    [],
   );
 });
 

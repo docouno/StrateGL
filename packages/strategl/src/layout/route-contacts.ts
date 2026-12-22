@@ -1,215 +1,290 @@
-import { contactMiddle } from './contacts.js';
+import type { Box } from './graph.js';
 import type { LayoutBranch, LayoutContact, Point, Port } from './model.js';
 import type { Endpoint, Region } from './route-index.js';
 
-type Side = Port['side'];
+export const sides = ['uMin', 'uMax', 'vMin', 'vMax'] as const;
+export type Side = Port['side'];
+export type Axis = 'u' | 'v';
+export const axisOf = (side: Side): Axis => (side === 'uMin' || side === 'uMax' ? 'u' : 'v');
+export const across = (axis: Axis): Axis => (axis === 'u' ? 'v' : 'u');
+export const far = (box: Box, axis: Axis): number =>
+  axis === 'u' ? box.u + box.spanU : box.v + box.spanV;
+export const sign = (side: Side): number => (side === 'uMax' || side === 'vMax' ? 1 : -1);
 
-/** Positions along a face are local to the child, just like named ports. */
-interface Face {
-  readonly neighbor: Region;
+export interface Face {
   readonly side: Side;
   readonly start: number;
   readonly end: number;
-  readonly docked: boolean;
+  readonly to: Tile;
+  readonly contact: LayoutContact | undefined;
+}
+export interface Tile {
+  readonly box: Box;
+  readonly region: Region | undefined;
+  readonly sides: Record<Side, Face[]>;
+  readonly outer: boolean;
+  readonly ports: Map<Port | undefined, Face>;
 }
 
-type PortExit = { readonly neighbor: Region } | { readonly turn: number };
-
-export interface RegionContacts {
-  readonly neighbors: Map<Region, Face>;
-  readonly ports: Map<Port | undefined, PortExit>;
-  top: number;
-}
-
-type Sides = Partial<Record<Side, Face[]>>;
-
-/** The validated contacts arrive in increasing order along each side. */
-function addFace(
-  sides: Map<Region, Sides>,
-  region: Region,
-  neighbor: Region,
-  side: Side,
-  contact: LayoutContact,
-): void {
-  const offset = contact.axis === 'u' ? region.v - region.parent!.v : region.u - region.parent!.u;
-  const face: Face = {
-    neighbor,
-    side,
-    start: contact.start - offset,
-    end: contact.end - offset,
-    docked: contact.portal !== null,
+function tile(box: Box, region?: Region, outer = false): Tile {
+  return {
+    box,
+    region,
+    outer,
+    sides: { uMin: [], uMax: [], vMin: [], vMax: [] },
+    ports: new Map(),
   };
-  let lists = sides.get(region);
-  if (!lists) {
-    sides.set(region, (lists = {}));
-    region.contacts = { neighbors: new Map(), ports: new Map(), top: 0.5 };
-  }
-  (lists[side] ??= []).push(face);
-  region.contacts!.neighbors.set(neighbor, face);
-  if (side === 'vMin' && face.start === 0) {
-    region.contacts!.top = contactMiddle(face.start, face.end);
-  }
 }
 
-/**
- * Locate one container exit at installation, including the unnamed exit.
- * A closed seam or a junction has no exit. On a free interval use one of
- * its ends to turn back onto the shelf boundary after the outward step.
- */
-function indexPort(region: Region, sides: Sides, port: Port | undefined): void {
-  const side = port?.side ?? 'vMin';
-  const horizontal = side === 'vMin' || side === 'vMax';
-  const at = port ? (horizontal ? port.u : port.v) : region.box.spanU / 2;
-  const faces = sides[side] ?? [];
-  let lo = 0;
-  let hi = faces.length;
+export function locate(list: Face[], at: number): number {
+  let lo = 0,
+    hi = list.length;
   while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (faces[mid]!.end < at) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid]!.end < at) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  const face = faces[lo];
-  const { ports } = region.contacts!;
-  if (face && at >= face.start) {
-    if (
-      at > face.start &&
-      at < face.end &&
-      (!face.docked || at === contactMiddle(face.start, face.end))
-    ) {
-      ports.set(port, { neighbor: face.neighbor });
-    }
-    return;
-  }
-  const start = lo ? faces[lo - 1]!.end : 0;
-  const length = horizontal ? region.box.spanU : region.box.spanV;
-  const turn = at === start ? (face?.start ?? length) : start;
-  ports.set(port, { turn });
+  return lo;
 }
 
-/** Index physical pairs and port decisions without storing a path per edge. */
+export function through(face: Face, at: number): boolean {
+  if (!(at > face.start && at < face.end)) {
+    return false;
+  }
+  const length = face.end - face.start;
+  return !face.contact?.portal || at - face.start === length / 2;
+}
+
+function indexPort(t: Tile, p: Port | undefined) {
+  const side = p?.side ?? 'vMin';
+  const key = across(axisOf(side));
+  const pos = t.box[key] + (p?.[key] ?? t.box.spanU / 2);
+  const list = t.sides[side];
+  const face = list[locate(list, pos)];
+  if (!face) {
+    return;
+  }
+  // A corner pointing into open space can still leave on its declared
+  // normal. A junction or the end of a shared interval cannot.
+  if (through(face, pos) || (!face.contact && (pos === t.box[key] || pos === far(t.box, key)))) {
+    t.ports.set(p, face);
+  }
+}
+
+// Partition unused shelf space as well. A short room can face an enclosed
+// pocket that is disconnected from the outer lane except through a room.
+function partition(parent: Region, rooms: Region[]): Tile[] {
+  const tiles: Tile[] = [];
+  const { box } = parent;
+  function empty(u: number, v: number, x: number, y: number) {
+    if (x > u && y > v) {
+      tiles.push(
+        tile(
+          { u, v, spanU: x - u, spanV: y - v },
+          undefined,
+          u === box.u || v === box.v || x === far(box, 'u') || y === far(box, 'v'),
+        ),
+      );
+    }
+  }
+  rooms.sort((a, b) => a.v - b.v || a.u - b.u);
+  const first = rooms[0]!;
+  let top = first.v;
+  let right = first.u;
+  empty(box.u, box.v, far(box, 'u'), top);
+  let i = 0;
+  while (i < rooms.length) {
+    let j = i;
+    let bottom = top;
+    while (j < rooms.length && rooms[j]!.v === top) {
+      bottom = Math.max(bottom, far(rooms[j++]!.box, 'v'));
+    }
+    empty(box.u, top, first.u, bottom);
+    for (; i < j; i++) {
+      const region = rooms[i]!;
+      const t = tile(region.box, region);
+      region.tile = t;
+      tiles.push(t);
+      empty(region.u, far(region.box, 'v'), far(region.box, 'u'), bottom);
+    }
+    right = Math.max(right, far(rooms[i - 1]!.box, 'u'));
+    empty(far(rooms[i - 1]!.box, 'u'), top, far(box, 'u'), bottom);
+    top = bottom;
+  }
+  empty(box.u, top, far(box, 'u'), far(box, 'v'));
+  parent.envelope = { u: first.u, v: first.v, spanU: right - first.u, spanV: top - first.v };
+  return tiles;
+}
+
+/** Sweep opposite faces. Room-to-room intervals name the same captured
+ * records that the ground renderer uses. Empty tiles have no walls. */
+function connect(tiles: Tile[], key: Axis, contacts: Map<Region, Map<Region, LayoutContact>>) {
+  const other = across(key);
+  const before = tiles
+    .slice()
+    .sort((a, b) => far(a.box, key) - far(b.box, key) || a.box[other] - b.box[other]);
+  const after = tiles.sort((a, b) => a.box[key] - b.box[key] || a.box[other] - b.box[other]);
+  const out = key === 'u' ? 'uMax' : 'vMax';
+  const into = key === 'u' ? 'uMin' : 'vMin';
+  let i = 0,
+    j = 0;
+  while (i < before.length && j < after.length) {
+    const a = before[i]!,
+      b = after[j]!;
+    const diff = far(a.box, key) - b.box[key];
+    if (diff === 0) {
+      const start = Math.max(a.box[other], b.box[other]);
+      const stopA = far(a.box, other),
+        stopB = far(b.box, other);
+      const end = Math.min(stopA, stopB);
+      if (start < end) {
+        const contact = a.region && b.region ? contacts.get(a.region)!.get(b.region)! : undefined;
+        a.sides[out].push({ side: out, to: b, start, end, contact });
+        b.sides[into].push({ side: into, to: a, start, end, contact });
+      }
+      if (stopA <= stopB) {
+        i++;
+      }
+      if (stopB <= stopA) {
+        j++;
+      }
+    } else if (diff < 0) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+}
+
 export function prepareRouteContacts(
   branches: readonly LayoutBranch[],
   regions: ReadonlyMap<string, Region>,
   ends: ReadonlyMap<string, Endpoint>,
 ): void {
-  const sides = new Map<Region, Sides>();
-  for (const { contacts } of branches) {
-    for (const contact of contacts) {
-      const before = regions.get(contact.beforeId)!;
-      const after = regions.get(contact.afterId)!;
-      addFace(sides, before, after, contact.axis === 'u' ? 'uMax' : 'vMax', contact);
-      addFace(sides, after, before, contact.axis === 'u' ? 'uMin' : 'vMin', contact);
+  for (const branch of branches) {
+    if (branch.mode === 'separated') {
+      continue;
     }
+    const contacts = new Map<Region, Map<Region, LayoutContact>>();
+    const rooms = new Set<Region>();
+    for (const c of branch.contacts) {
+      const a = regions.get(c.beforeId)!,
+        b = regions.get(c.afterId)!;
+      rooms.add(a);
+      rooms.add(b);
+      let list = contacts.get(a);
+      if (!list) {
+        contacts.set(a, (list = new Map<Region, LayoutContact>()));
+      }
+      list.set(b, c);
+    }
+    const parent = regions.get(branch.parentId)!;
+    const tiles = partition(parent, Array.from(rooms));
+    connect(tiles, 'u', contacts);
+    connect(tiles, 'v', contacts);
   }
-  // Ends are parent-first. The same wall governs every coincident wrapper,
-  // but named ports in those wrappers are independent captured records.
   for (const end of ends.values()) {
     if (!end.container) {
       continue;
     }
-    const { region } = end;
-    const { parent } = region;
-    if (parent?.contacts && region.u === parent.u && region.v === parent.v) {
-      region.contacts = parent.contacts;
-      sides.set(region, sides.get(parent)!);
-    } else if (region.contacts) {
-      indexPort(region, sides.get(region)!, undefined);
+    const r = end.region,
+      p = r.parent;
+    if (p?.tile && p.u === r.u && p.v === r.v) {
+      r.tile = p.tile;
+    } else if (r.tile) {
+      indexPort(r.tile, undefined);
     }
-    if (region.contacts && end.ports) {
-      const lists = sides.get(region)!;
+    if (r.tile && end.ports) {
       for (const port of end.ports.values()) {
-        indexPort(region, lists, port);
+        indexPort(r.tile, port);
       }
     }
   }
 }
 
-/** A free half-unit strip reaches the end of the opening. From there the
- * exact edges of the rectangle are safe tangents all the way to the row top. */
-export function leaveFreeSide(
-  region: Region,
-  side: Side,
-  turn: number,
-  sameRow: boolean,
-  points: Point[],
-): boolean {
-  const { u, v } = points[0]!;
-  if (side === 'vMin' || side === 'vMax') {
-    const outside = side === 'vMin' ? v - 0.5 : v + 0.5;
-    if (Number.isInteger(outside)) {
-      return false;
-    }
-    const lane = region.u + turn;
-    points.push({ u, v: outside }, { u: lane, v: outside }, { u: lane, v });
-    if (side === 'vMax') {
-      const edge = turn === region.box.spanU ? lane : region.u;
-      points.push({ u: edge, v }, { u: edge, v: region.v });
-    }
-  } else {
-    const outside = side === 'uMin' ? u - 0.5 : u + 0.5;
-    if (Number.isInteger(outside)) {
-      return false;
-    }
-    if (side === 'uMin' && v === region.v && !sameRow) {
-      // The parent inset continues this normal. A trip around the
-      // rectangle would return through the source corner.
-      points.push({ u: outside, v });
-      return true;
-    }
-    const lane = region.v + turn;
-    points.push({ u: outside, v }, { u: outside, v: lane });
-    if (turn > 0) {
-      // A free upper corner faces out of the entire row. Follow the
-      // bottom and opposite edge to avoid reversing through the port.
-      const opposite = side === 'uMin' ? region.u + region.box.spanU : region.u;
-      const edge = turn === region.box.spanV ? opposite : u;
-      points.push({ u: edge, v: lane }, { u: edge, v: region.v });
-    }
-  }
-  return true;
+export interface Step {
+  readonly tile: Tile;
+  readonly face: Face;
 }
 
-/** Start on the left inset. The top and bottom have a direct turn; only
- * the opposite vertical side needs a choice, clockwise (via top) on ties.
- * Near a corner a fractional port extends the chosen lane past the turn. */
-export function approach(region: Region, points: Point[], side: Side, crossing: Point): boolean {
-  const { u, v, spanU, spanV } = region.box;
-  const from = points[points.length - 1]!.v;
-  const viaTop = side === 'vMin' || (side === 'uMax' && from - v + (crossing.v - v) <= spanV);
-  const lane = side === 'uMin' ? crossing.v : viaTop ? v + 0.5 : v + spanV - 0.5;
-  // A horizontal run already on its lane never uses the left inset.
-  // For a left exit the inset itself is the required normal.
-  if (side === 'uMin' || from !== lane) {
-    const left = u + 0.5;
-    if (Number.isInteger(left)) {
-      return false;
+// Look at the projected interval first. Keep the remaining intervals lazy
+// so reaching a close neighbor does not enumerate a long, busy side.
+function* exits(tile: Tile, goal: Point, outer: boolean, first: Axis) {
+  const order = sides
+    .map((side) => {
+      const list = tile.sides[side];
+      const key = axisOf(side);
+      const at = goal[across(key)];
+      const index = Math.min(locate(list, at), list.length - 1);
+      const score = sign(side) > 0 ? goal[key] - far(tile.box, key) : tile.box[key] - goal[key];
+      return {
+        list,
+        index,
+        score:
+          outer && list[index]?.to.outer
+            ? Infinity
+            : score >= 0 && key === first
+              ? Number.MAX_SAFE_INTEGER
+              : score,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+  for (let i = 0; ; i++) {
+    let more = false;
+    for (const { list, index } of order) {
+      const next = list[index + i];
+      if (next) {
+        more = true;
+        yield next;
+      }
+      const prev = i > 0 ? list[index - i] : undefined;
+      if (prev) {
+        more = true;
+        yield prev;
+      }
     }
-    points.push({ u: left, v: from }, { u: left, v: lane });
+    if (!more) {
+      return;
+    }
   }
-  if (side !== 'uMin') {
-    const to = side === 'uMax' ? u + spanU - 0.5 : crossing.u;
-    if (Number.isInteger(lane) || (side === 'uMax' && Number.isInteger(to))) {
-      return false;
-    }
-    points.push({ u: to, v: lane });
-    if (side === 'uMax') {
-      points.push({ u: to, v: crossing.v });
-    }
-  }
-  points.push(crossing);
-  return true;
 }
 
-export function midpoint(region: Region, face: Face): Point | undefined {
-  const { u, v, spanU, spanV } = region.box;
-  const offset = contactMiddle(face.start, face.end);
-  if (face.side === 'uMin' || face.side === 'uMax') {
-    const y = v + offset;
-    return y - v === offset ? { u: face.side === 'uMin' ? u : u + spanU, v: y } : undefined;
+/** Find a connected strip independent of the quality budget. The visited
+ * set also handles addressed rooms that break the direct chain. */
+export function strip(
+  from: Tile,
+  to: Tile | undefined,
+  goal: Point,
+  blocked: Set<Tile>,
+  first: Axis = 'u',
+  budget: number = Infinity,
+  alternate: boolean = false,
+): Step[] | undefined {
+  const seen = new Set<Tile>([from]);
+  const path: Step[] = [];
+  const stack = [exits(from, goal, !to, first)];
+  let tile = from;
+  while (to ? tile !== to : !tile.outer) {
+    if (budget-- <= 0) {
+      return;
+    }
+    const iter = stack.at(-1)!;
+    const next = iter.next();
+    if (next.done) {
+      if (!path.length) {
+        return;
+      }
+      tile = path.pop()!.tile;
+      stack.pop();
+    } else if (!seen.has(next.value.to) && !blocked.has(next.value.to)) {
+      path.push({ tile, face: next.value });
+      tile = next.value.to;
+      seen.add(tile);
+      stack.push(exits(tile, goal, !to, alternate ? across(axisOf(next.value.side)) : first));
+    }
   }
-  const x = u + offset;
-  return x - u === offset ? { u: x, v: face.side === 'vMin' ? v : v + spanV } : undefined;
+  return path;
 }

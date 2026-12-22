@@ -20,13 +20,14 @@ import { createRegionView } from '../src/runtime/region-view.js';
 import { preparePyramidHighlight } from '../src/runtime/routing.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { visibleGround } from '../src/runtime/visibility.js';
+import { metrics } from './route-oracle.js';
 import { broad, summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 const world = compileWorldPack(Prisms);
 
-function fixture(graph: LayoutGraph, layout: LayoutOptions = {}, skip?: string) {
+function fixture(graph: LayoutGraph, layout: LayoutOptions = {}, skip?: string, only?: string[]) {
   const buffers = new Map<number, ArrayBuffer>();
   const locations = new Map<string, number>();
   const ref = buildLayoutPyramid(
@@ -44,11 +45,22 @@ function fixture(graph: LayoutGraph, layout: LayoutOptions = {}, skip?: string) 
     );
     store.insert(part);
   }
-  for (const entry of store.entries.values()) {
-    if (entry !== root && entry.summary.id !== skip) {
-      insert(entry);
+  function load(ids?: string[]) {
+    for (const entry of store.entries.values()) {
+      if (
+        !store.parts.has(entry.ref.partId) &&
+        entry.summary.id !== skip &&
+        (!ids ||
+          ids.some(
+            (id) =>
+              entry.firstTerminal <= locations.get(id)! && locations.get(id)! < entry.endTerminal,
+          ))
+      ) {
+        insert(entry);
+      }
     }
   }
+  load(only);
   const scene = preparePyramidScene(root, world, 'test', { maxInstances: 32_000 });
   const trace = new PyramidTrace(store, root);
   const end = (entityId: string, portId?: string) => ({
@@ -101,7 +113,7 @@ function fixture(graph: LayoutGraph, layout: LayoutOptions = {}, skip?: string) 
   }
   const entry = (id: string) =>
     [...store.entries.values()].find((e) => e.summary.kind === 'primary' && e.summary.id === id)!;
-  return { root, store, insert, entry, frame, trace, camera, edge, end };
+  return { root, store, insert, entry, frame, trace, camera, edge, end, load };
 }
 
 function doors(): LayoutGraph {
@@ -472,4 +484,90 @@ it('rejects altered grid slots, missing insets and touching sites in the selecte
     }),
   );
   expect(cut.show(edge('a', 'b')).status).toBe('blocked');
+});
+
+it('takes the same proven lane when an unseen shelf may block the apparent shortcut', () => {
+  function exercise(closed: boolean) {
+    const from = 'n30_0',
+      to = 'n66_0';
+    const nodes = Array.from({ length: 3750 }, (_, i) => {
+      const x = i % 50,
+        y = Math.floor(i / 50);
+      const wide = y === 30 || y === 66 || (closed && y === 49) ? 0 : 1;
+      const side = y === 30 ? ('vMax' as const) : ('vMin' as const);
+      const ports =
+        x === 0 && (y === 30 || y === 66)
+          ? [{ id: 'p', side, u: 2.5, v: y === 30 ? 1 : 0, z: 0 }]
+          : [];
+      return {
+        id: 'n' + y + '_' + x,
+        containerId: 'r',
+        footprint: [x === wide ? 3 : 2, 1] as const,
+        ports,
+      };
+    });
+    const row = {
+      id: 'link',
+      source: { entityId: from, portId: 'p' },
+      target: { entityId: to, portId: 'p' },
+      weight: 0,
+      directed: true,
+    };
+    const graph = { containers: [{ id: 'r', parentId: null }], nodes, landmarks: [], edges: [row] };
+    const opts = { minFreeSlots: 0 };
+    const layout = layoutGraph(graph, opts);
+    const hits = layout.scene.placements.filter(
+      (p, i) => p.u < 3.5 && p.u + nodes[i]!.footprint[0] > 3.5 && p.v >= 62 && p.v < 133,
+    );
+    expect(hits.map((p) => p.entityId)).toEqual(closed ? ['n49_0'] : []);
+    const local = createEdgeRouter(layout).route('link');
+    if (local.status !== 'routed') {
+      throw new Error('Missing local path');
+    }
+    const { points } = local.route;
+    expect(points[0]).toEqual({ u: 3.5, v: 62 });
+    expect(points.at(-1)).toEqual({ u: 3.5, v: 133 });
+    expect(metrics(points)).toEqual([77, 4]);
+    expect(points.some((p) => p.u === 0.5)).toBe(true);
+    const { store, root, load, frame, end } = fixture(graph, opts, undefined, [from, to]);
+    const edge = { ...row, source: end(from, 'p'), target: end(to, 'p') };
+    const charge = store.protect(root, []);
+    const accepted = Array.from(store.parts.values());
+    for (const id of store.parts.keys()) {
+      store.retain(charge, id);
+    }
+    function verify() {
+      const cut = frame();
+      const touch = vi.spyOn(store, 'touch');
+      expect(cut.show(edge)).toEqual({ status: 'shown', points });
+      expect(cut.show({ ...edge, source: edge.target, target: edge.source }).points).toEqual(
+        points.toReversed(),
+      );
+      expect(touch).not.toHaveBeenCalled();
+      touch.mockRestore();
+    }
+    expect(store.objects.has('n49_0')).toBe(false);
+    verify();
+    load(['n49_0']);
+    expect(store.objects.has('n49_0')).toBe(true);
+    verify();
+    const spare = Array.from(store.entries.values()).find(
+      (c) =>
+        !store.parts.has(c.ref.partId) && accepted.some((a) => a.ref.partId === c.parentPartId),
+    )!;
+    expect(
+      store.makeRoom(
+        spare,
+        { ...limits, maxBytes: charge.total.bytes + spare.ref.byteLength },
+        0,
+        0,
+        charge,
+        () => {},
+      ),
+    ).toBe('ready');
+    expect(store.objects.has('n49_0')).toBe(false);
+    verify();
+    return { accepted, points };
+  }
+  expect(exercise(true)).toEqual(exercise(false));
 });

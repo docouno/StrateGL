@@ -59,6 +59,7 @@ export function physicalRegion(entry: PyramidEntry, parent?: PhysicalRegion): Ph
   const { u, v, spanU, spanV } = box;
   return {
     entry,
+    ...(leaf && { grid: leaf.grid }),
     parent,
     box,
     u,

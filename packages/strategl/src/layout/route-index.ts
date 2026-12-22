@@ -17,7 +17,8 @@ import type {
   PortalLink,
   SpatialFragment,
 } from './model.js';
-import { prepareRouteContacts, type RegionContacts } from './route-contacts.js';
+import { prepareRouteContacts, type Tile } from './route-contacts.js';
+import { rows, type Row } from './route-ray.js';
 import { drain } from './steps.js';
 import { SLOT_PITCH } from './shelves.js';
 import {
@@ -35,7 +36,10 @@ import {
 /** Physical ancestry only. Coincident wrappers retain their identity and have no run. */
 export interface Region extends Point {
   readonly box: Box;
-  contacts?: RegionContacts;
+  tile?: Tile;
+  envelope?: Box;
+  rows?: Row[];
+  grid?: LayoutLeaf['grid'];
   readonly depth: number;
   readonly parent: Region | undefined;
 }
@@ -371,6 +375,7 @@ export function buildRouteEnds(
       regions?.set(primary.fragmentId, current);
       if (block) {
         block.region = childIds ? region(block.leaf, current) : current;
+        block.region.grid = block.leaf.grid;
         if (childIds) {
           regions?.set(block.leaf.id, block.region);
         }
@@ -428,6 +433,15 @@ export function buildRouteEnds(
 
   if (regions) {
     prepareRouteContacts(branches, regions, ends!);
+    for (const [id, ids] of children) {
+      const parent = ends!.get(id)!.region;
+      const childRegions = ids.map((child) => ends!.get(child)!.region);
+      const block = blocks.get(id);
+      if (block) {
+        childRegions.push(block.region!);
+      }
+      parent.rows = rows(childRegions.map((region) => ({ box: region.box, region })));
+    }
   }
 
   const occupied = new Uint8Array(slotCount);
@@ -466,6 +480,21 @@ export function buildRouteEnds(
     );
   }
 
+  if (regions) {
+    for (const block of blocks.values()) {
+      block.region!.rows = rows((block.sites ?? []).map((box) => ({ box })));
+    }
+    for (const parent of Array.from(regions.values()).reverse()) {
+      const child = parent.rows?.[0]?.items[0]?.region;
+      if (child && sameBox(child.box, parent.box)) {
+        parent.rows = child.rows!;
+        if (child.envelope) {
+          parent.envelope = child.envelope;
+        }
+        parent.grid = child.grid ?? null;
+      }
+    }
+  }
   return ends;
 }
 

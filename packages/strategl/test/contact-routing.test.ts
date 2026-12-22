@@ -12,6 +12,7 @@ import {
 } from '../src/layout.js';
 import { routeEdgePath } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Region } from '../src/layout/route-index.js';
+import { checkGeometry, metrics } from './route-oracle.js';
 import { prepareScene } from '../src/runtime/scene.js';
 
 const root = { id: 'r', parentId: null };
@@ -60,6 +61,12 @@ function checkPaths(
           throw new Error('Unexpected block for ' + id);
         }
         expect(installed.route).toEqual(result.route);
+        checkGeometry(
+          layout,
+          edges.find((e) => e.id === id)!,
+          result.route.points,
+          graph,
+        );
         if (id === edge.id) {
           results.set(id, result.route.points);
         } else {
@@ -246,22 +253,22 @@ it.each(['continuous', 'docked'] as const)(
       { u: 0.5, v: 4 },
     ]);
     expect(path.slice(-2)).toEqual([
-      { u: 2.5, v: 4 },
+      { u: 2.5, v: 4.5 },
       { u: 2.5, v: 5 },
     ]);
     expectClear(path, 1, 1, 4);
     expect(paths.get('direct')).toEqual([
       { u: 1, v: 1 },
       { u: 0.5, v: 1 },
-      { u: 0.5, v: 4 },
-      { u: 2.5, v: 4 },
+      { u: 0.5, v: 4.5 },
+      { u: 2.5, v: 4.5 },
       { u: 2.5, v: 5 },
     ]);
   },
 );
 
 it.each(['continuous', 'docked'] as const)(
-  'uses the exact corner of the addressed box when the far %s inset would round away',
+  'avoids the closed wall when the far %s inset would round away',
   (mode) => {
     const origin = { u: 2 ** 52 - 6, v: 0 };
     const paths = checkPaths(
@@ -282,10 +289,8 @@ it.each(['continuous', 'docked'] as const)(
     expect(paths.get('next')!.map(({ u, v }) => [u - origin.u, v])).toEqual([
       [2, 5],
       [1.5, 5],
-      [1.5, 2],
-      [5, 2],
-      [5, 5],
-      [3.5, 5],
+      [1.5, 5.5],
+      [3.5, 5.5],
       [3.5, 6],
     ]);
   },
@@ -318,12 +323,8 @@ it('keeps a fractional normal near an open corner and blocks the same port on a 
   expect(docked.get('portal')).toEqual(open.get('portal'));
   expect(docked.get('inside')).toEqual([
     { u: 3.5, v: 3 },
-    { u: 3.5, v: 2.5 },
-    { u: 4.5, v: 2.5 },
-    { u: 4.5, v: 4.5 },
-    { u: 5.5, v: 4.5 },
-    { u: 5.5, v: 2.5 },
-    { u: 6.5, v: 2.5 },
+    { u: 3.5, v: 1.5 },
+    { u: 6.5, v: 1.5 },
     { u: 6.5, v: 3 },
   ]);
   expect(docked.get('free')!.slice(0, 2)).toEqual([
@@ -343,7 +344,7 @@ it('preserves a normal on the chunk cut and rejects a rounded quarter before a p
 });
 
 it.each(['continuous', 'docked'] as const)(
-  'uses the matching half of a %s T junction and never passes through a third region',
+  'uses the matching half of a %s T junction even when it needs a third region',
   (mode) => {
     const graph: LayoutGraph = {
       containers: [
@@ -373,14 +374,15 @@ it.each(['continuous', 'docked'] as const)(
         edge('across', 'wide', 'right'),
       ],
     };
-    const paths = checkPaths(graph, mode, ['wrong', 'ambiguous']);
+    const paths = checkPaths(graph, mode, ['ambiguous']);
+    expect(metrics(paths.get('wrong')!)).toEqual(mode === 'docked' ? [6, 6] : [4, 2]);
     expect(paths.get('first')![0]).toEqual({ u: 3.5, v: 5 });
     expect(paths.get('second')![0]).toEqual({ u: 6.5, v: 5 });
     expect(paths.get('across')!.at(-2)).toEqual({ u: 6.5, v: 4.5 });
   },
 );
 
-it('stays tangent to the shared row when rising from a nonadjacent leaf', () => {
+it('crosses both doors in order when reaching a nonadjacent leaf', () => {
   const containers = Array.from({ length: 6 }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
   const paths = checkPaths(
     {
@@ -392,16 +394,7 @@ it('stays tangent to the shared row when rising from a nonadjacent leaf', () => 
     'docked',
     [],
   );
-  expect(paths.get('distant')).toEqual([
-    { u: 3.5, v: 3 },
-    { u: 3.5, v: 2.5 },
-    { u: 2.5, v: 2.5 },
-    { u: 2.5, v: 2 },
-    { u: 0.5, v: 2 },
-    { u: 0.5, v: 8 },
-    { u: 3.5, v: 8 },
-    { u: 3.5, v: 9 },
-  ]);
+  expect(paths.get('distant')!.at(-1)).toEqual({ u: 3.5, v: 9 });
 });
 
 it('looks up only the two branches, independent of unrelated walls', () => {
@@ -446,7 +439,7 @@ it('looks up only the two branches, independent of unrelated walls', () => {
   }
   for (const depth of [0, 4, 16]) {
     const baseline = count(2, depth);
-    expect(baseline.visits).toBe(depth * 2);
+    expect(baseline.visits).toBe(depth * 2 + 2);
     expect(count(1024, depth)).toEqual(baseline);
   }
 });

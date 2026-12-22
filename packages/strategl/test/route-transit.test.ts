@@ -49,11 +49,18 @@ function route(layout: GraphLayout, limit: readonly [number, number], small = tr
   let forward: readonly Point[] = [];
   for (const edge of layout.scene.edges) {
     const r = router.route(edge.id);
-    if (r.status !== 'routed') throw new Error('Unreachable ' + edge.id);
+    if (r.status !== 'routed') {
+      throw new Error('Unreachable ' + edge.id);
+    }
     const p = r.route.points;
-    if (small) checkGeometry(layout, edge, p);
-    if (edge.id === 'go') forward = p;
-    else expect(p).toEqual(forward.toReversed());
+    if (small) {
+      checkGeometry(layout, edge, p);
+    }
+    if (edge.id === 'go') {
+      forward = p;
+    } else {
+      expect(p).toEqual(forward.toReversed());
+    }
     const [length, bends] = metrics(p);
     expect(length, JSON.stringify(p)).toBeLessThanOrEqual(limit[0]);
     expect(bends).toBeLessThanOrEqual(limit[1]);
@@ -71,8 +78,9 @@ it.each(['continuous', 'docked'] as const)(
           middle && !solid ? [7, 0] : [middle || (solid && mode === 'docked') ? 11 : 9, 4];
         expect(reference(layout, layout.scene.edges[0]!)).toBe(limit[0] + limit[1]);
         const points = route(layout, limit);
-        if (!middle && solid && mode === 'docked')
+        if (!middle && solid && mode === 'docked') {
           expect(points.some((p) => p.v === 1.5)).toBe(true);
+        }
       }
     }
   },
@@ -128,7 +136,7 @@ it.each(['continuous', 'docked', 'separated'] as const)(
         ...tight,
         placementMode: ({ id }) => (id === 'c1' ? inner : outer),
       });
-      if (inner === 'separated')
+      if (inner === 'separated') {
         expect(
           layout.leaves
             .filter((l) => l.logicalContainerId === 'left' || l.logicalContainerId === 'right')
@@ -137,6 +145,7 @@ it.each(['continuous', 'docked', 'separated'] as const)(
           [13, 3],
           [18, 3],
         ]);
+      }
       route(
         layout,
         outer === 'docked' ? [w + 10, 8] : inner === 'continuous' ? [10, 0] : [w + 6, 4],
@@ -188,4 +197,51 @@ it('checks negative controls and agrees with exhaustive enumeration on a tiny ne
       ),
     ),
   ).toThrow('crosses obstacle');
+});
+
+it('compares both axis orders, a diagonal and a short return from the rim', () => {
+  const children = rooms(81);
+  const graph = {
+    containers: [root, ...children],
+    nodes: children.map(({ id: containerId }, i) => ({ id: 'n' + i, containerId })),
+    landmarks: [],
+    edges: [],
+  };
+  for (const [mode, from, to, length, bends] of [
+    ['continuous', 'n0', 'n79', 46, 4],
+    ['docked', 'n8', 'n10', 27, 4],
+    ['docked', 'n19', 'n59', 25, 24],
+  ] as const) {
+    const edges = connect(from, to).map((e) => ({
+      ...e,
+      source: { entityId: e.source.entityId },
+      target: { entityId: e.target.entityId },
+    }));
+    route(layoutGraph({ ...graph, edges }, { ...tight, placementMode: () => mode }), [
+      length,
+      bends,
+    ]);
+  }
+});
+
+it('preserves both endpoint normals on the short turn inside a unit grid', () => {
+  const graph: LayoutGraph = {
+    containers: [root],
+    nodes: Array.from({ length: 4 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      ports: [
+        {
+          id: 'port',
+          side: i === 1 ? 'vMax' : 'uMax',
+          u: i === 1 ? 0.5 : 1,
+          v: i === 1 ? 1 : 0.5,
+          z: 0,
+        },
+      ],
+    })),
+    landmarks: [],
+    edges: connect('n1', 'n3'),
+  };
+  route(layoutGraph(graph, tight), [3, 3]);
 });
