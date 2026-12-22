@@ -760,11 +760,16 @@ test('retires graph listeners before opening a diagram', async ({ page }) => {
   expect(await frame(page)).toMatchObject({ selection: ['C'], focusedId: 'C' });
 });
 
-test('keeps the rejected source readable and selectable after a rendering failure', async ({
+test('keeps the rejected source available after rendering fails until the visit ends', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 520 });
-  await openApp(page, query);
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  // The preset selector replaces the current entry. Keep one to go back to.
+  await page.goto(page.url() + '#edit');
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('mermaid-flowchart');
+  await waitIdle(page);
   const draft = a + '\nBAD';
   await apply(page, draft);
   const metrics = button(page, 'Performance and state');
@@ -797,6 +802,17 @@ test('keeps the rejected source readable and selectable after a rendering failur
   expect(
     await field.evaluate((el: HTMLTextAreaElement) => el.selectionEnd - el.selectionStart),
   ).toBe(draft.length);
+
+  await page.goBack();
+  await expect(preset).toHaveValue('routed-plan');
+  await expect(field).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await page.goForward();
+  await expect(preset).toHaveValue('mermaid-flowchart');
+  await expect(field).toHaveCount(0);
+  await expect(preset).toBeDisabled();
+  await page.reload();
+  await expect(field).toHaveValue(a);
 });
 
 test('keeps the rejected draft notice clear of the drawing when reading a branch', async ({

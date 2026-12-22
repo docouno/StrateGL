@@ -559,8 +559,14 @@ export function openSession(
   }
 
   function applySettings(settings: Settings, action: Action) {
-    // History and benchmark cleanup can bypass the disabled controls.
-    if (!active || engine.getStats().state === 'failed') {
+    if (!active) {
+      return;
+    }
+    if (engine.getStats().state === 'failed') {
+      // History can end the visit even when the renderer no longer accepts commands.
+      if (source?.kind === 'unavailable' && settings.scene !== 'mermaid-flowchart') {
+        publish(null);
+      }
       return;
     }
     const restoreScene = action === 'restore';
