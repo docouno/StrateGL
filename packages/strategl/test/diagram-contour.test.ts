@@ -1,7 +1,7 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { layoutDiagram, type DiagramStep, type Port } from '../src/layout.js';
 import { checkDiagram } from '../src/layout/diagram.js';
-import { packDiagram } from '../src/runtime/diagram.js';
+import { packDiagram, prepareDiagramPages } from '../src/runtime/diagram.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -201,6 +201,38 @@ it('counts every occurrence of repeated text toward the limit', () => {
   const first = { ...diagram.steps[0]!, footprint: [6000, 2] as const, text: 'I'.repeat(16_000) };
   const steps = [first, { ...first, id: 'second', v: 4 }];
   expect(() => checkDiagram({ ...diagram, steps })).toThrow(/glyph budget/);
+});
+
+it('expands one repeated caption once and draws it in both cells', () => {
+  const text = 'I' + ' '.repeat(24) + 'I';
+  const base = draw('capsule', { text, footprint: [10, 2] });
+  const first = base.steps[0]!;
+  const drawing = checkDiagram({ ...base, steps: [first, { ...first, id: 'later', v: 20 }] });
+  const snapshot = packDiagram(drawing);
+  const chunks = snapshot.chunks.map((_, i) => i);
+  expect(chunks).toHaveLength(2);
+  const scans = vi.spyOn(String.prototype, 'charCodeAt');
+  try {
+    const { diagram } = prepareDiagramPages(drawing, snapshot, 'test', () => {});
+    function visible(centerV: number, heightCss: number) {
+      const camera = {
+        mode: 'plan' as const,
+        centerU: 5,
+        centerV,
+        zoom: 48,
+        widthCss: 640,
+        heightCss,
+      };
+      return diagram.prepareText({ camera, background: [0, 0, 0, 1], chunks: [] }, chunks)
+        ?.screenCount;
+    }
+    expect(visible(11, 1200)).toBe(4);
+    expect(visible(1, 200)).toBe(2);
+    expect(visible(21, 200)).toBe(2);
+    expect(scans.mock.contexts.filter((line) => line === text)).toHaveLength(text.length);
+  } finally {
+    scans.mockRestore();
+  }
 });
 
 it('stops measuring after the last affordable glyph, including across labels', () => {

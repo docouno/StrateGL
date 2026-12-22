@@ -82,13 +82,7 @@ interface Run {
   readonly u: number;
   readonly v: number;
   readonly metrics: BaseMetrics;
-  readonly glyphs: Glyph[];
-}
-
-function run(originU: number, originV: number, u: number, v: number, metrics: BaseMetrics): Run {
-  const glyphs: Glyph[] = [];
-  writeGlyphs(metrics, glyphs);
-  return { originU, originV, u, v, metrics, glyphs, visited: 0 };
+  readonly glyphs: readonly Glyph[];
 }
 
 // Both horizontal edges advance monotonically in the base font, including
@@ -152,6 +146,19 @@ export function prepareDiagramPages(
   register: (id: string, chunk: RenderChunk) => void,
 ): DirectPages & { diagram: DiagramPages } {
   const { diagram, labels, gap, contours } = drawing;
+  // Equal captions share metrics and glyph offsets. Positions and visibility
+  // belong to each occurrence, even when two steps occupy the same cell.
+  const captions = new Map<BaseMetrics, Glyph[]>();
+  function run(originU: number, originV: number, u: number, v: number, metrics: BaseMetrics): Run {
+    let glyphs = captions.get(metrics);
+    if (!glyphs) {
+      glyphs = [];
+      writeGlyphs(metrics, glyphs);
+      captions.set(metrics, glyphs);
+    }
+    return { originU, originV, u, v, metrics, glyphs, visited: 0 };
+  }
+
   const batches = createBatches();
   batches.msdf = true;
   batches.screen = new Float32Array(labels.reduce((count, m) => count + m.count, 0) * LABEL_STRIDE);
