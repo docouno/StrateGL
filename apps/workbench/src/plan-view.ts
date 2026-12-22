@@ -1,4 +1,4 @@
-import type { Bounds, Engine } from 'strategl';
+import type { Engine, InteractionTarget } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
 import type { RoutedPlan } from './routed-plan.js';
 import type { DrakonPlan, Trace } from './drakon/review.js';
@@ -47,12 +47,30 @@ export function fitPlan(engine: Engine, host: HTMLElement, plan: Plan, readingAn
   return Math.max(1, (b.maxU - b.minU) * zoom - reserved);
 }
 
+// A question needs both answers. At reading size a one-unit square
+// around each exit covers either short caption, even with its padding.
+function readingArea(plan: Plan, { id, bounds }: InteractionTarget) {
+  if (plan.preset !== 'drakon' || !plan.algorithm.questions.has(id)) {
+    return bounds;
+  }
+  let { minU, maxU, minV, maxV } = bounds;
+  for (const { source, exit } of plan.diagram.connections) {
+    if (exit && source.entityId === id) {
+      minU = Math.min(minU, exit.u - 0.5);
+      maxU = Math.max(maxU, exit.u + 0.5);
+      minV = Math.min(minV, exit.v - 0.5);
+      maxV = Math.max(maxV, exit.v + 0.5);
+    }
+  }
+  return { minU, maxU, minV, maxV };
+}
+
 export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: string) {
   const { interaction } = engine;
   const { diagram } = plan;
-  const root = interaction.getTarget(diagram.containerId)!.bounds;
+  let target = interaction.getTarget(diagram.containerId)!;
+  const root = target.bounds;
   const zoom = diagramReadingZoom;
-  let bounds = root;
   if (
     id ||
     (root.maxU - root.minU) * zoom > host.clientWidth ||
@@ -63,19 +81,24 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
       diagram.steps.find((s) => s.id === (id ?? focus)) ??
       diagram.steps.find((s) => interaction.selection.includes(s.id)) ??
       (plan.preset === 'drakon' ? plan.algorithm.branches[0]! : diagram.steps[0]!);
-    bounds = interaction.getTarget(step.id)!.bounds;
+    target = interaction.getTarget(step.id)!;
   }
-  engine.flyTo(
-    { centerU: (bounds.minU + bounds.maxU) / 2, centerV: (bounds.minV + bounds.maxV) / 2, zoom },
-    0,
-  );
-  return (bounds.maxU - bounds.minU) * zoom;
+  const { minU, minV, maxU, maxV } = target.bounds;
+  const centerU = (minU + maxU) / 2;
+  engine.flyTo({ centerU, centerV: (minV + maxV) / 2, zoom }, 0);
+  // Keep the step centered and the drawer clear of the rightmost answer.
+  return 2 * (readingArea(plan, target).maxU - centerU) * zoom;
 }
 
 // Keyboard traversal includes the whole sheet. Check the focus outline
 // against the viewport and overlays only when moving to a different step.
-export function stepVisible(engine: Engine, host: HTMLElement, bounds: Bounds) {
-  const { minU, minV, maxU, maxV } = bounds;
+export function stepVisible(
+  engine: Engine,
+  host: HTMLElement,
+  plan: Plan,
+  target: InteractionTarget,
+) {
+  const { minU, minV, maxU, maxV } = readingArea(plan, target);
   const a = engine.project(minU, minV, 0, { x: 0, y: 0 });
   const b = engine.project(maxU, maxV, 0, { x: 0, y: 0 });
   const pad = 4;

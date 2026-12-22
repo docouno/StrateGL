@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -75,6 +76,14 @@ export function Workbench({
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
+
+  const notice = source?.kind === 'diagram' ? source.error : null;
+  useLayoutEffect(() => {
+    // A longer alert shrinks the scroll area after the command already took focus.
+    if (notice) {
+      panel.current?.querySelector('.controls-scroll :focus')?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [notice]);
 
   const revealStep = useEffectEvent((width: number) => focusPlan(width));
   useEffect(() => {
@@ -457,9 +466,9 @@ export function Workbench({
                 </p>
               </div>
             ))}
-          {drawer === 'controls' && source?.kind === 'diagram' && source.error && (
+          {drawer === 'controls' && notice && (
             <p className="plan-error" role="alert">
-              {source.error}
+              {notice}
             </p>
           )}
           {drawer === 'controls' && (

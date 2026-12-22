@@ -154,7 +154,7 @@ export function openSession(
           prepared.preset === 'drakon' &&
           canRead(prepared) &&
           next.containerId === prepared.diagram.containerId &&
-          !stepVisible(engine, host, next.bounds)
+          !stepVisible(engine, host, prepared, next)
         ) {
           const width = readPlan(engine, host, prepared, next.id);
           onKeyboardReveal(width);

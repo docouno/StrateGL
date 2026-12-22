@@ -219,13 +219,17 @@ async function center(page: Page, id: string) {
 }
 async function visibleStep(page: Page, id: string) {
   await waitIdle(page);
-  const step = (await sheet(page)).steps.find((s) => s.id === id)!;
+  const { steps, connections } = await sheet(page);
+  const step = steps.find((s) => s.id === id)!;
   const { project } = projection(await frame(page));
   const top = project(step.u, step.v);
   const bottom = project(step.u + step.footprint[0], step.v + step.footprint[1]);
+  const answers = connections.flatMap(({ source, exit }) =>
+    source.entityId === id && exit ? [project(exit.u, exit.v)] : [],
+  );
   // Sample the center, corners and edge midpoints through the focus stroke.
   const exposed = await page.evaluate(
-    ({ top, bottom }) => {
+    ({ top, bottom, answers }) => {
       const canvas = document.querySelector('canvas')!;
       const surface = canvas.parentElement!;
       for (const x of [top.x - 2, (top.x + bottom.x) / 2, bottom.x + 2]) {
@@ -235,9 +239,13 @@ async function visibleStep(page: Page, id: string) {
           }
         }
       }
-      return true;
+      return answers.every(({ x, y }) =>
+        [x - 14, x, x + 14].every((u) =>
+          [y - 8, y, y + 8].every((v) => surface.contains(document.elementFromPoint(u, v))),
+        ),
+      );
     },
-    { top, bottom },
+    { top, bottom, answers },
   );
   expect(exposed, id + ' at ' + JSON.stringify({ top, bottom })).toBe(true);
 }
@@ -420,6 +428,58 @@ test('does not deliver an old press to a new sheet or address command', async ({
   await centered(page, 'request');
 });
 
+async function visibleControl(page: Page) {
+  const focused = page.locator(':focus');
+  await expect(focused).toBeInViewport({ ratio: 1 });
+  expect(
+    await focused.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    }),
+  ).toBe(true);
+}
+
+test('keeps keyboard focus visible as a rejected edit changes the height of the drawer', async ({
+  page,
+}) => {
+  for (const size of [
+    { width: 390, height: 710 },
+    { width: 1280, height: 720 },
+  ]) {
+    await page.setViewportSize(size);
+    await openApp(page, query);
+    await button(page, 'Guarded').click();
+    const command = button(page, 'Unsupported loop');
+    for (let i = 0; i < 24 && !(await command.evaluate((el) => el.matches(':focus'))); i++) {
+      await page.keyboard.press('Tab');
+    }
+    await expect(command).toBeFocused();
+    await visibleControl(page);
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await expect(command).toBeFocused();
+    await visibleControl(page);
+  }
+});
+
+test('keeps both answers visible on keyboard traversal and Read beside the drawer', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 860, height: 500 });
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Branch Request');
+  const surface = page.getByRole('application');
+  await surface.press(']');
+  await surface.press('Shift+ArrowDown');
+  await visibleStep(page, 'guard');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await press(page, 'Controls');
+  await press(page, 'Read');
+  await visibleStep(page, 'guard');
+  expect(await frame(page)).toMatchObject({ focusedId: 'guard', selection: ['request'] });
+});
+
 test('keeps overview, reading, repeated visits and the address command usable on a phone', async ({
   page,
 }) => {
@@ -474,14 +534,7 @@ test('keeps overview, reading, repeated visits and the address command usable on
   await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
   for (let i = 0; i < 10; i++) {
     await page.keyboard.press('Shift+Tab');
-    const focused = page.locator(':focus');
-    await expect(focused).toBeInViewport({ ratio: 1 });
-    expect(
-      await focused.evaluate((el) => {
-        const r = el.getBoundingClientRect();
-        return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
-      }),
-    ).toBe(true);
+    await visibleControl(page);
   }
   expect(await changes()).toBe(count);
 });
