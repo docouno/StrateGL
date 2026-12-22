@@ -134,13 +134,8 @@ it.each([
   );
 });
 
-it.each([
-  [1 - 2 ** -53, true],
-  [1 - 2 ** -50, true],
-  [1 - 2 ** -49, false],
-  [1, false],
-] as const)('checks the world position of port %s near a chunk boundary', (offset, lost) => {
-  const layout = layoutGraph(
+function nearSeam(offset: number) {
+  return layoutGraph(
     {
       containers: [root, { id: 'a', parentId: 'r' }, { id: 'b', parentId: 'r' }],
       nodes: [
@@ -152,16 +147,39 @@ it.each([
     },
     { ...tight, origin: { u: -15, v: 0 }, padding: 14 },
   );
+}
+
+function acrossSeam(offset: number) {
+  return [
+    { u: offset, v: 15 },
+    { u: offset, v: 14.5 },
+    { u: 2.5, v: 14.5 },
+    { u: 2.5, v: 15 },
+  ];
+}
+
+it.each([
+  [1 - 2 ** -53, true],
+  [1 - 2 ** -50, true],
+  [1 - 10 * 2 ** -53, false],
+  [1 - 2 ** -49, false],
+  [1, false],
+] as const)('checks the world position of port %s near a chunk boundary', (offset, lost) => {
   // The chunk boundary is at 1. Subtracting the origin rounds the two
   // closest offsets up to 16, erasing a nonzero part of the path.
-  verify(
-    layout,
-    [
-      { u: offset, v: 15 },
-      { u: offset, v: 14.5 },
-      { u: 2.5, v: 14.5 },
-      { u: 2.5, v: 15 },
-    ],
-    lost ? 'lost port offset' : undefined,
-  );
+  verify(nearSeam(offset), acrossSeam(offset), lost ? 'lost port offset' : undefined);
+});
+
+it('rejects a cut that collapses only when interpolated from the opposite end', () => {
+  // Both offsets survive packing. In reverse the cut parameter rounds
+  // to a value that reconstructs the left endpoint instead of the seam.
+  const offset = 1 - 9 * 2 ** -53;
+  const layout = nearSeam(offset);
+  const path = acrossSeam(offset);
+  for (const [i, edge] of layout.scene.edges.entries()) {
+    expect(() => checkGeometry(layout, edge, i ? path.toReversed() : path)).toThrow(
+      'collapsed chunk span',
+    );
+    expect(reference(layout, edge)).toBeCloseTo(14.5);
+  }
 });

@@ -253,6 +253,18 @@ function direction(a: Point, b: Point): Port['side'] {
   return b.u < a.u ? 'uMin' : b.u > a.u ? 'uMax' : b.v < a.v ? 'vMin' : 'vMax';
 }
 
+// The GPU endpoints come from the rounded cut parameters. Reconstruct
+// each one from its nearer end in the current chunk, in both directions.
+function sample(from: number, to: number, t: number) {
+  const near = t <= 0.5 ? from : to;
+  const far = t <= 0.5 ? to : from;
+  return near + Math.min(t, 1 - t) * (far - near);
+}
+
+function distinct(a: number, b: number) {
+  return Math.fround(b - a) > 0 && packed(a) < packed(b);
+}
+
 // Walk every clipped interval independently of the production range and
 // cutter. A single chunk still has two packed endpoints to distinguish.
 function cutFailure(start: number, end: number, origin: number) {
@@ -261,14 +273,18 @@ function cutFailure(start: number, end: number, origin: number) {
   let forward = 0;
   let reverse = 1;
   for (let base = chunkStart(low, origin); base < high; base += 16) {
-    const left = Math.max(low, base);
     const right = Math.min(high, base + 16);
     const f = (right - low) / (high - low);
     const r = (high - right) / (high - low);
     if (f <= forward || r >= reverse || (right < high && (f === 1 || r === 0))) {
       return 'lost chunk cut';
     }
-    if (Math.fround(right - left) === 0 || packed(left - base) >= packed(right - base)) {
+    const a = low - base;
+    const b = high - base;
+    if (
+      !distinct(sample(a, b, forward), sample(a, b, f)) ||
+      !distinct(sample(b, a, reverse), sample(b, a, r))
+    ) {
       return 'collapsed chunk span';
     }
     forward = f;
