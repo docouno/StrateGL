@@ -255,26 +255,42 @@ export function unavailable(blocked: Set<Tile | LayoutContact>, face: Face): boo
   return blocked.has(face.to) || (!!face.contact && blocked.has(face.contact));
 }
 
+// The destination port can be thousands of intervals away from the
+// shared side. Probe the end of the overlap, independent of that port.
+function adjacent(tile: Tile, to: Tile) {
+  for (const side of sides) {
+    const axis = axisOf(side);
+    if (
+      sign(side) > 0 ? far(tile.box, axis) !== to.box[axis] : far(to.box, axis) !== tile.box[axis]
+    ) {
+      continue;
+    }
+    const other = across(axis);
+    const overlap = Math.min(far(tile.box, other), far(to.box, other));
+    if (overlap <= Math.max(tile.box[other], to.box[other])) {
+      continue;
+    }
+    const list = tile.sides[side];
+    const face = list[locate(list, overlap)];
+    if (face?.to === to) {
+      return face;
+    }
+  }
+}
+
 // Look at the projected interval first. Keep the remaining intervals lazy
 // so reaching a close neighbor does not enumerate a long, busy side.
-function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
-  // The destination port can be thousands of intervals away from the
-  // shared side. Probe the end of the overlap, independent of that port.
+function* exits(
+  tile: Tile,
+  goal: Point,
+  to: Tile | undefined,
+  first: Axis,
+  blocked?: Set<Tile | LayoutContact>,
+) {
   if (to) {
-    for (const side of sides) {
-      const axis = axisOf(side);
-      if (
-        sign(side) > 0 ? far(tile.box, axis) !== to.box[axis] : far(to.box, axis) !== tile.box[axis]
-      ) {
-        continue;
-      }
-      const other = across(axis);
-      const list = tile.sides[side];
-      const overlap = Math.min(far(tile.box, other), far(to.box, other));
-      const face = list[locate(list, overlap)];
-      if (face?.to === to) {
-        yield face;
-      }
+    const face = adjacent(tile, to);
+    if (face) {
+      yield face;
     }
   } else {
     // The projected interval may be an interior neighbor even when
@@ -298,6 +314,26 @@ function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
       return { list, index, score, preferred: (score >= 0 || !to) && key === first };
     })
     .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score);
+  // An addressed room can hide the destination on its far side.
+  // At the first step, check for a shared neighbor before walking away
+  // along the row. At a blocked interval try its two neighbors too.
+  if (to && !to.outer && !tile.outer && blocked?.size) {
+    for (const { list, index } of order) {
+      const near = list[index];
+      if (!near) {
+        continue;
+      }
+      for (const face of unavailable(blocked, near) ? [list[index - 1], list[index + 1]] : [near]) {
+        if (!face || unavailable(blocked, face)) {
+          continue;
+        }
+        const next = adjacent(face.to, to);
+        if (next && !unavailable(blocked, next)) {
+          yield face;
+        }
+      }
+    }
+  }
   for (let i = 0; ; i++) {
     let more = false;
     for (const { list, index } of order) {
@@ -330,7 +366,7 @@ function* walk(
 ): Generator<void, Step[] | undefined> {
   const seen = new Set<Tile>([from]);
   const path: Step[] = [];
-  const stack = [exits(from, goal, to, first)];
+  const stack = [exits(from, goal, to, first, blocked)];
   let tile = from;
   let started = false;
   while (to ? tile !== to : !tile.outer) {
