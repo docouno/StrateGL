@@ -22,62 +22,74 @@ function metric(page: Page, label: string) {
 async function panTo(page: Page, x: number, y: number) {
   const count = await page.evaluate(() => window.appTrace.frames.length);
   await page.mouse.move(x, y);
-  await page.waitForFunction((previous) => window.appTrace.frames.length > previous, count, {
-    polling: 5,
-  });
+  await page.clock.runFor(16);
+  expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(count + 1);
 }
 
 async function expectQuiet(page: Page) {
+  // Let the gesture go quiet, then check for polling over a second interval.
+  await page.clock.runFor(240);
   await expect(hud(page)).toContainText('IDLE 0 FPS');
-  const stable = await page.evaluate(async () => {
-    const trace = window.appTrace;
-    const before = [trace.frames.at(-1)!.stats.frameId, trace.requests];
-    // An interval longer than the gesture quiet timeout detects a polling HUD.
-    await new Promise((resolve) => setTimeout(resolve, 240));
-    return { before, after: [trace.frames.at(-1)!.stats.frameId, trace.requests] };
-  });
-  expect(stable.after).toEqual(stable.before);
+  const activity = () =>
+    page.evaluate(() => [window.appTrace.frames.at(-1)!.stats.frameId, window.appTrace.requests]);
+  const before = await activity();
+  await page.clock.runFor(240);
+  expect(await activity()).toEqual(before);
 }
 
-test('reports separately awakened drag frames, then sleeps with the mouse held or released', async ({
-  page,
-}) => {
-  await openApp(page, '?scene=prisms-100');
-  await hud(page).click();
-  await expect(hud(page)).toHaveAttribute('aria-expanded', 'true');
-  await expect(metric(page, 'Visible instances')).toHaveText('101');
-  await page.mouse.move(260, 440);
-  await page.mouse.down();
-  const start = await page.evaluate(() => ({
-    count: window.appTrace.frames.length,
-    origin: window.appTrace.frames.at(-1)!.origin,
-  }));
-  // Each command waits for its own submitted frame. They form one pointer
-  // gesture even when the demand-driven renderer has already gone to sleep.
-  for (const x of [272, 284, 296, 308, 320, 332]) {
-    await panTo(page, x, 440);
-  }
-  const moving = await page.evaluate((from) => window.appTrace.frames.slice(from), start.count);
-  expect(moving.filter((frame) => frame.stats.frameTimeMs === null).length).toBeGreaterThan(1);
-  expect(moving.at(-1)!.origin.x - start.origin.x).toBeCloseTo(72, 2);
-  expect(moving.at(-1)!.origin.y).toBeCloseTo(start.origin.y, 2);
-  expect(Number(await metric(page, 'FPS').textContent())).toBeGreaterThan(0);
-  const p95 = await metric(page, 'p95 frame').textContent();
-  expect(p95).toMatch(/^\d+(?:\.\d+)?\s*ms$/);
-  expect(parseFloat(p95!)).toBeGreaterThan(0);
-  await expectQuiet(page);
-  await page.mouse.up();
-  await expectQuiet(page);
-
-  await page.mouse.down();
-  await panTo(page, 346, 440);
-  // A new gesture's first submitted frame is only a timing anchor.
-  expect(await metric(page, 'p95 frame').textContent()).toBe('—');
-  await panTo(page, 360, 440);
-  await expect(metric(page, 'p95 frame')).toHaveText(/^\d+(?:\.\d+)?\s*ms$/);
-  await page.mouse.up();
-  await expectQuiet(page);
+// Install the clock before the page fixture wraps requestAnimationFrame.
+const dragTest = test.extend({
+  context: async ({ context }, use) => {
+    await context.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+    await use(context);
+  },
 });
+
+dragTest(
+  'reports separately awakened drag frames, then sleeps with the mouse held or released',
+  async ({ page }) => {
+    await openApp(page, '?scene=prisms-100');
+    await hud(page).click();
+    await expect(hud(page)).toHaveAttribute('aria-expanded', 'true');
+    await expect(metric(page, 'Visible instances')).toHaveText('101');
+    // Keep the gap between inputs shorter than the HUD's quiet period even
+    // when the browser takes longer to deliver a command on a busy machine.
+    await page.clock.pauseAt(new Date('2030-01-01T01:00:00Z'));
+    await page.mouse.move(260, 440);
+    await page.mouse.down();
+    const start = await page.evaluate(() => ({
+      count: window.appTrace.frames.length,
+      requests: window.appTrace.requests,
+      origin: window.appTrace.frames.at(-1)!.origin,
+    }));
+    // Each command waits for its own submitted frame. They form one pointer
+    // gesture even when the demand-driven renderer has already gone to sleep.
+    for (const x of [272, 284, 296, 308, 320, 332]) {
+      await panTo(page, x, 440);
+    }
+    expect(await page.evaluate(() => window.appTrace.requests)).toBeGreaterThan(start.requests);
+    const moving = await page.evaluate((from) => window.appTrace.frames.slice(from), start.count);
+    expect(moving.filter((frame) => frame.stats.frameTimeMs === null).length).toBeGreaterThan(1);
+    expect(moving.at(-1)!.origin.x - start.origin.x).toBeCloseTo(72, 2);
+    expect(moving.at(-1)!.origin.y).toBeCloseTo(start.origin.y, 2);
+    expect(Number(await metric(page, 'FPS').textContent())).toBeGreaterThan(0);
+    const p95 = await metric(page, 'p95 frame').textContent();
+    expect(p95).toMatch(/^\d+(?:\.\d+)?\s*ms$/);
+    expect(parseFloat(p95!)).toBeGreaterThan(0);
+    await expectQuiet(page);
+    await page.mouse.up();
+    await expectQuiet(page);
+
+    await page.mouse.down();
+    await panTo(page, 346, 440);
+    // A new gesture's first submitted frame is only a timing anchor.
+    expect(await metric(page, 'p95 frame').textContent()).toBe('—');
+    await panTo(page, 360, 440);
+    await expect(metric(page, 'p95 frame')).toHaveText(/^\d+(?:\.\d+)?\s*ms$/);
+    await page.mouse.up();
+    await expectQuiet(page);
+  },
+);
 
 test('exposes an unavailable WebGL 2 context as a startup error', async ({ page }) => {
   await page.addInitScript(() => {
