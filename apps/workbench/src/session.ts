@@ -56,7 +56,7 @@ export function openSession(
   onSource: (source: SourceState) => void,
 ) {
   let grant = 1;
-  let editing = false;
+  let editPhase: 'pending' | 'published' | null = null;
   let applied = initial;
   let sceneFrameId = 0;
   let backend: RenderBackendState = 'pending';
@@ -66,6 +66,7 @@ export function openSession(
     onMapAbort,
   );
   let source: SourceState = null;
+  let syncQueued = false;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   function publish(next: SourceState) {
     if (
@@ -102,15 +103,31 @@ export function openSession(
     }
     planWatch?.stop();
     const stop = owner.subscribe(() => {
-      if (currentPlan()) {
-        queueMicrotask(verifyPlan);
+      if (editPhase === 'pending' && source?.kind === 'diagram') {
+        if (!hasPlan(engine, source.plan)) {
+          editPhase = 'published';
+        }
+      } else if (!syncQueued && currentPlan()) {
+        syncQueued = true;
+        queueMicrotask(syncInteraction);
       }
     });
     planWatch = { owner, stop };
   }
 
+  function syncInteraction() {
+    syncQueued = false;
+    const current = verifyPlan();
+    // A listener can reinstall this same sheet, clearing its path. Repeating
+    // an unchanged request leaves the engine idle.
+    if (current && current.branch !== null) {
+      engine.setDiagramHighlight(current.plan.paths[current.branch]);
+    }
+  }
+
   function verifyPlan(current = currentPlan()) {
-    if (current && !hasPlan(engine, current.plan)) {
+    // Only an installation by this session can transfer commands to a new controller.
+    if (current && (planWatch?.owner !== engine.interaction || !hasPlan(engine, current.plan))) {
       withdrawPlan(current.plan, current.draft);
       return null;
     }
@@ -123,6 +140,7 @@ export function openSession(
   ) {
     if (prepared?.kind === 'diagram') {
       const plan = prepared;
+      watchPlan();
       sceneFrameId = engine.getStats().frameId;
       publish({
         kind: 'diagram',
@@ -373,7 +391,7 @@ export function openSession(
       source.plan === prepared &&
       applied.scene === source.plan.preset &&
       active &&
-      !editing &&
+      !editPhase &&
       !frameListener &&
       !stateListener &&
       backend === 'ready'
@@ -409,10 +427,17 @@ export function openSession(
     const installed = hasPlan(engine, next);
     const retained = edit && hasPlan(engine, previous.plan);
     if (!installed && retained && source?.kind === 'diagram') {
-      publish({
+      const rejected = {
         ...source,
         editError: 'Edit rejected. ' + (error ?? 'The previous revision is still active.'),
-      });
+      };
+      // A subscriber may have installed the old sheet again. Its path and
+      // frame are then gone, unlike a rejection before publication.
+      if (editPhase === 'published' || planWatch?.owner !== engine.interaction) {
+        publishInstalled(rejected);
+      } else {
+        publish(rejected);
+      }
       return;
     }
     if (!installed || retained) {
@@ -420,7 +445,6 @@ export function openSession(
       return;
     }
     prepared = next;
-    watchPlan();
     const width = edit ? readPlan(engine, host, next) : undefined;
     publishInstalled(
       edit ? null : previous,
@@ -435,7 +459,7 @@ export function openSession(
       return;
     }
     const { plan, draft } = current;
-    editing = true;
+    editPhase = 'pending';
     try {
       let next: Plan;
       try {
@@ -459,7 +483,7 @@ export function openSession(
         return installPlan(next, current);
       }
     } finally {
-      editing = false;
+      editPhase = null;
     }
   }
 
@@ -570,7 +594,7 @@ export function openSession(
     updateDraft(text: string) {
       if (
         active &&
-        !editing &&
+        !editPhase &&
         source?.kind === 'diagram' &&
         source.plan.preset === 'mermaid-flowchart'
       ) {

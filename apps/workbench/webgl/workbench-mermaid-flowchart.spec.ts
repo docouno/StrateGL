@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import type { PlanDiagram } from 'strategl';
 import {
   expect,
   frame,
@@ -354,12 +355,7 @@ test('finishes the step and leaves the document after a selection notification t
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('keeps the draft if a canvas selection revokes the sheet with Assets open', async ({
-  page,
-}) => {
-  await openApp(page, query);
-  // Subscribe before the edit so that replacing the watch on every Apply
-  // would let this listener remove it before it can observe the click.
+async function revokeOnD(page: Page) {
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const { interaction } = engine;
@@ -370,6 +366,113 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
       }
     });
   });
+}
+
+// Keep the sheet supplied by the app so an external listener can reinstall
+// exactly that document. Restore the original method before publication.
+async function installB(page: Page) {
+  await input(page).fill(b);
+  const sheet = await button(page, 'Apply').evaluate((apply: HTMLButtonElement) => {
+    const engine = window.appTrace.engine!;
+    const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
+    let diagram: PlanDiagram | undefined;
+    Object.defineProperty(engine, 'setScene', {
+      value(next: PlanDiagram) {
+        Object.defineProperty(engine, 'setScene', original);
+        diagram = next;
+        engine.setScene(next);
+      },
+    });
+    apply.click();
+    return diagram!;
+  });
+  await waitIdle(page);
+  return sheet;
+}
+
+for (const reset of [false, true]) {
+  test(`waits for the reinstalled sheet and watches its controller (reset = ${reset})`, async ({
+    page,
+  }) => {
+    await openApp(page, query);
+    const previous = await installB(page);
+    await page.evaluate(
+      ({ previous, reset }) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const stop = interaction.subscribe(() => {
+          if (interaction.getTarget('mermaid:3')) {
+            stop();
+            if (reset) {
+              engine.setScene(null);
+            }
+            engine.setScene(previous);
+            throw new Error('Reverted by a subscriber');
+          }
+        });
+      },
+      { previous, reset },
+    );
+    await press(page, 'No → X');
+    await input(page).fill(a);
+    const status = await button(page, 'Apply').evaluate(async (apply: HTMLButtonElement) => {
+      apply.click();
+      // Flush the discrete React update before the next animation frame.
+      await Promise.resolve();
+      return document.querySelector('.plan-notice')?.textContent;
+    });
+    expect(status).toBe('Draft rejected. Installed revision 2. Waiting for a frame.');
+    await waitIdle(page);
+    await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 2.');
+    await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(input(page)).toHaveValue(a);
+    await revokeOnD(page);
+    const point = projection(await frame(page)).project(3, 5);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+    await expect(input(page)).toHaveJSProperty('readOnly', true);
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+  });
+}
+
+test('keeps the active path when a step listener reloads the same document', async ({ page }) => {
+  await openApp(page, query);
+  const previous = await installB(page);
+  await press(page, 'No → X');
+  const reloaded = await button(page, 'Issue refund · C').evaluate(
+    (step: HTMLButtonElement, sheet) => {
+      const engine = window.appTrace.engine!;
+      const { interaction } = engine;
+      let done = false;
+      const stop = interaction.subscribe(() => {
+        if (interaction.selection.includes('C')) {
+          stop();
+          engine.setScene(sheet);
+          done = true;
+        }
+      });
+      step.click();
+      return done;
+    },
+    previous,
+  );
+  expect(reloaded).toBe(true);
+  await waitIdle(page);
+  await expect(button(page, 'No → X')).toHaveAttribute('aria-pressed', 'true');
+  const on = await page.screenshot({ clip: crop });
+  await press(page, 'Clear');
+  expect(await pixelDiff(page, on, await page.screenshot({ clip: crop }))).toBeGreaterThan(0);
+  await press(page, 'No → X');
+  expect(await pixelDiff(page, on, await page.screenshot({ clip: crop }))).toBe(0);
+});
+
+test('keeps the draft if a canvas selection revokes the sheet with Assets open', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  // Subscribe before the edit so that replacing the watch on every Apply
+  // would let this listener remove it before it can observe the click.
+  await revokeOnD(page);
   await apply(page, b);
   const draft = b + '\nBAD';
   await apply(page, draft);
