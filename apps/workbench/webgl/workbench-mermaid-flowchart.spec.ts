@@ -26,6 +26,19 @@ const crop = { x: 392, y: 100, width: 496, height: 520 };
 const input = (page: Page) => page.getByRole('textbox', { name: 'Mermaid source' });
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 
+async function trackEditor(page: Page) {
+  const field = await input(page).evaluateHandle((node) => new WeakRef(node));
+  return async () => {
+    // React can finish cleaning up a removed field after the first collection.
+    await expect
+      .poll(async () => {
+        await page.requestGC();
+        return field.evaluate((ref) => ref.deref() === undefined);
+      })
+      .toBe(true);
+  };
+}
+
 async function press(page: Page, name: string) {
   await button(page, name).press('Enter');
   await waitIdle(page);
@@ -282,6 +295,26 @@ test('marks rejected text across drawers and leaves the installed drawing and co
   expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
 });
 
+test('releases the focused editor when history hides Controls but keeps the draft', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=closed');
+  await page.evaluate(() => {
+    history.pushState(null, '', '?scene=mermaid-flowchart&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  const draft = a + '\nBAD';
+  await apply(page, draft);
+  await expect(input(page)).toBeFocused();
+  const expectReleased = await trackEditor(page);
+  await page.goBack();
+  await expect(input(page)).toHaveCount(0);
+  await expectReleased();
+  await page.goForward();
+  await expect(input(page)).toHaveValue(draft);
+  await expect(page.getByRole('alert')).toContainText('Line 7.');
+});
+
 test('retains the map projection across both sheets and starts a fresh visit after history navigation', async ({
   page,
 }) => {
@@ -311,9 +344,11 @@ test('retains the map projection across both sheets and starts a fresh visit aft
   expect(page.url()).toContain('mode=plan');
   await apply(page, b);
   await input(page).fill('draft');
+  const expectReleased = await trackEditor(page);
   await page.goBack();
   await waitIdle(page);
   expect(page.url()).toBe(map);
+  await expectReleased();
   await page.goForward();
   await waitIdle(page);
   await expect(input(page)).toHaveValue(a);
@@ -519,9 +554,11 @@ for (const action of ['Apply', 'click with Assets open']) {
       { apply: action === 'Apply', graph: otherGraph },
     );
     if (action === 'Apply') {
+      const expectReleased = await trackEditor(page);
       await press(page, 'Apply');
       await page.waitForFunction(() => !!window.appTrace.readTarget?.('Z'));
       await waitIdle(page);
+      await expectReleased();
     } else {
       await press(page, 'Assets');
       expect(await page.evaluate(() => window.appTrace.previews.length)).toBeGreaterThan(0);

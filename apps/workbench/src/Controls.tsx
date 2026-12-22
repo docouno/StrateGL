@@ -1,4 +1,5 @@
 import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { flushSync } from 'react-dom';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
@@ -83,7 +84,9 @@ function PlanControls({
   const errorId = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
   function apply() {
-    const width = session.editPlan();
+    // A withdrawn sheet replaces the editor with a read-only copy. Commit
+    // that change before deciding whether the old field can regain focus.
+    const width = flushSync(() => session.editPlan());
     if (width === undefined) {
       // Native focus alone can scroll just the caret into view.
       editor.current?.scrollIntoView({ block: 'nearest' });

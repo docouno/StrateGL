@@ -41,6 +41,15 @@ function flowchartNotice(source: SourceState, backend: RenderBackendState) {
     : null;
 }
 
+// Let React finish tracking the selection before a focused editor is removed.
+// A detached textarea can otherwise keep its entire draft alive.
+function blurEditor(panel: HTMLElement | null) {
+  const field = document.activeElement;
+  if (field instanceof HTMLTextAreaElement && panel?.contains(field)) {
+    field.blur();
+  }
+}
+
 function writeLocation(settings: Settings) {
   history.replaceState(
     history.state,
@@ -120,6 +129,9 @@ export function Workbench({
             }
           },
           (next) => {
+            if (next?.kind === 'unavailable') {
+              blurEditor(panel.current);
+            }
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
@@ -159,6 +171,14 @@ export function Workbench({
     [report],
   );
 
+  const updateSettings = useCallback((next: Settings) => {
+    if (next.drawer !== latest.current.drawer || next.scene !== latest.current.scene) {
+      blurEditor(panel.current);
+    }
+    latest.current = next;
+    setSettings(next);
+  }, []);
+
   const change = useCallback(
     (patch: Partial<Settings>) => {
       if (measurement.current) {
@@ -174,12 +194,11 @@ export function Workbench({
         }
         mapMode.current = next.mode;
       }
-      latest.current = next;
-      setSettings(next);
+      updateSettings(next);
       writeLocation(next);
       session?.apply(next);
     },
-    [session],
+    [session, updateSettings],
   );
 
   const returnFocus = useCallback(() => {
@@ -196,8 +215,7 @@ export function Workbench({
       } else {
         mapMode.current = next.mode;
       }
-      latest.current = next;
-      setSettings(next);
+      updateSettings(next);
       if (!measurement.current) {
         session?.apply(next, 'navigate');
       }
@@ -244,7 +262,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session]);
+  }, [change, failed, returnFocus, session, updateSettings]);
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -292,6 +310,7 @@ export function Workbench({
     let started = false;
     let nextReport: typeof report = null;
     measurement.current = controller;
+    blurEditor(panel.current);
     flushSync(() => {
       setRunning(true);
       setReport(null);
