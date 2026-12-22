@@ -13,7 +13,13 @@ vi.mock(import('strategl/layout'), async (original) => {
 
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
-  interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
+  interaction: {
+    clearSelection: vi.fn(),
+    setFocus: vi.fn(),
+    setHover: vi.fn(),
+    getTarget: vi.fn((id: string) => (id === 'root' ? { id } : null)),
+    subscribe: vi.fn(() => vi.fn()),
+  },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),
@@ -80,6 +86,24 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(engine.interaction.setHover.mock.calls).toEqual([[null], [null]]);
   expect(layoutGraph).toHaveBeenCalledTimes(2);
   expect(session.specimenSource).toEqual(scene);
+  session.dispose();
+});
+
+it('does not trust a shared root ID if a snapshot fails before publication', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  engine.setScene.mockImplementationOnce(() => {
+    throw new Error('Rejected snapshot');
+  });
+  expect(() => session.apply({ ...settings, scene: 'multi-footprint' })).toThrow(
+    'Rejected snapshot',
+  );
+  expect(onSource).toHaveBeenLastCalledWith(null);
+  expect(session.specimenSource).toBeNull();
+  expect(engine.interaction.subscribe.mock.results.at(-1)?.value).toHaveBeenCalledOnce();
   session.dispose();
 });
 

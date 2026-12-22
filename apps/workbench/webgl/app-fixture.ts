@@ -10,6 +10,7 @@ interface AppTrace {
   readStats?: () => EngineStats;
   flyTo?: Engine['flyTo'];
   readTarget?: Engine['interaction']['getTarget'];
+  subscribe?: Engine['interaction']['subscribe'];
   graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
   frames: Frame[];
   states: RenderBackendState[];
@@ -70,6 +71,7 @@ function observeApp(): void {
         trace.readStats = () => event.engine.getStats();
         trace.flyTo = (pose, ms) => event.engine.flyTo(pose, ms);
         trace.readTarget = (id) => event.engine.interaction.getTarget(id);
+        trace.subscribe = (listener) => event.engine.interaction.subscribe(listener);
         break;
       case 'graph':
         if (event.stage === 'loading' || event.stage === 'revoked') {

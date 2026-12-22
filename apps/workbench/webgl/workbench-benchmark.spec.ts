@@ -243,6 +243,30 @@ test('enters the same benchmark profile from an inspected graph and restores it 
 });
 
 for (const scene of ['routed-plan', 'drakon']) {
+  test('clears the path on ' + scene + ' when cancelled during import', async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&drawer=controls');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const review = scene === 'drakon';
+    await button(review ? 'Guarded' : 'Switch to B').press('Enter');
+    const step = button(review ? 'Address to Process' : 'Hold for review');
+    await step.press('Enter');
+    await button(review ? 'Late' : 'No').press('Enter');
+    await waitIdle(page);
+    const before = await frame(page);
+    expect(before.selection).toHaveLength(1);
+    // Cancel in the same task, before the import promise can resolve.
+    await button('Run benchmark').evaluate((run: HTMLButtonElement) => {
+      run.click();
+      document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+    });
+    await expect(button(review ? 'Off' : 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(step).toBeEnabled();
+    await waitIdle(page);
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+    await expect(button('Run benchmark')).toBeFocused();
+    await expect(page.getByRole('link', { name: 'Download report' })).toHaveCount(0);
+  });
+
   test('starts the unchanged benchmark and restores a revised ' + scene, async ({ page }) => {
     await openApp(page, 'scene=' + scene + '&drawer=controls');
     const button = (name: string) => page.getByRole('button', { name, exact: true });

@@ -637,3 +637,76 @@ test('keeps the overview command usable above expanded metrics with an address s
   await overview.click();
   await centered(page, 'retryAddr');
 });
+
+for (const [preset, phase, navigate] of [
+  ['multi-footprint', 'clear', null],
+  ['multi-footprint', 'install', 'routed-plan'],
+  ['multi-footprint', 'install', 'nested-graph'],
+  ['progressive-mixed', 'install', null],
+  ['progressive-mixed', 'install', 'routed-plan'],
+  ['progressive-mixed', 'install', 'nested-graph'],
+] as const) {
+  const destination = navigate ?? preset;
+  test(`reaches ${destination} after notification fails during ${phase} on ${preset}`, async ({
+    page,
+  }) => {
+    await openApp(page, query);
+    await press(page, 'Guarded');
+    await press(page, 'Address to Process');
+    await press(page, 'Late');
+    const picker = page.getByRole('combobox', { name: 'Scene preset' });
+    await page.evaluate(
+      ({ phase, navigate }) => {
+        const { subscribe, readTarget } = window.appTrace;
+        let next = navigate;
+        const stop = subscribe!(() => {
+          if (phase === 'install' && readTarget!('request')) {
+            return;
+          }
+          // Exercise a second failure on the queued map as well.
+          if (next !== 'nested-graph') {
+            stop();
+          }
+          if (next) {
+            history.replaceState(null, '', '?scene=' + next + '&night=0&drawer=controls');
+            next = null;
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }
+          throw new Error('test observer');
+        });
+      },
+      { phase, navigate },
+    );
+    await picker.selectOption(preset);
+    await expect(picker).toHaveValue(destination);
+    if (navigate) {
+      await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+    }
+    if (destination === 'routed-plan') {
+      await expect(button(page, 'Clear')).toBeEnabled();
+      await expect(page.getByRole('alert')).toHaveCount(0);
+    } else {
+      if (destination === 'progressive-mixed') {
+        await page.waitForFunction(() => window.appTrace.graph.at(-1)?.stage === 'ready');
+      }
+      await expect(page.getByRole('alert')).toContainText('Notification failed. test observer');
+    }
+    await waitIdle(page);
+    const id = {
+      'multi-footprint': 'node-1',
+      'progressive-mixed': 'tower',
+      'nested-graph': 'direct',
+      'routed-plan': 'check',
+    }[destination];
+    expect(await page.evaluate(() => window.appTrace.readTarget!('request'))).toBeNull();
+    expect(await page.evaluate((id) => window.appTrace.readTarget!(id), id)).toBeTruthy();
+    await picker.selectOption('drakon');
+    await waitIdle(page);
+    await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await press(page, 'Late');
+    await expect(page.getByText('Visible map A', { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => window.appTrace.readTarget!('request'))).toBeTruthy();
+    await expect(page.locator('canvas')).toHaveCount(1);
+  });
+}

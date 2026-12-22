@@ -49,9 +49,9 @@ function reducedMotion({ motion }: Settings) {
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
   | PlanState
-  | { kind: 'graph'; state: GraphState | null }
+  | { kind: 'graph'; state: GraphState | null; error?: string }
   | { kind: 'precomputed'; state: PyramidState['state'] }
-  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
+  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null; error?: string }
   | null;
 
 type Action = 'change' | 'navigate' | 'restore' | 'reopen';
@@ -98,9 +98,10 @@ export function openSession(
       publish({
         kind: 'placed',
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
+        ...(error && { error }),
       });
     } else if (prepared?.kind === 'graph') {
-      publish({ kind: 'graph', state: null });
+      publish({ kind: 'graph', state: null, ...(error && { error }) });
     }
   }
   let frameListener: ((time: number) => void) | null = null;
@@ -190,7 +191,7 @@ export function openSession(
         hud.clearFrame();
       }
       if (state.stage !== 'revoked' || source?.kind === 'graph') {
-        publish({ kind: 'graph', state });
+        publish(source?.kind === 'graph' ? { ...source, state } : { kind: 'graph', state });
       }
       window.__observeWorkbench?.({
         type: 'graph',
@@ -355,9 +356,6 @@ export function openSession(
         try {
           clear();
         } catch (reason) {
-          if (next.kind !== 'diagram') {
-            throw reason;
-          }
           notice ??= errorMessage(reason);
         }
         if (!live()) {
@@ -381,26 +379,58 @@ export function openSession(
       }
       return;
     }
+    const previous = prepared;
     prepared = next;
-    if (next.kind === 'graph') {
-      engine.setGraph(next.graph, next.options);
-      if (live()) {
-        hud.clearFrame();
-        publishInstalled();
-      }
-    } else if (next.kind === 'precomputed') {
+    if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(next.scene, next.options);
-    } else {
-      engine.setScene(next.snapshot, sceneOptions(next, settings));
+      return;
+    }
+    // Two snapshots can share every ID and neither has an installation
+    // token. Watch just the synchronous change, after clearing interaction.
+    const token = engine.interaction.installation;
+    let published = false;
+    const stop =
+      previous?.kind === 'placed' && next.kind === 'placed'
+        ? engine.interaction.subscribe(() => {
+            published = true;
+          })
+        : null;
+    try {
+      if (next.kind === 'graph') {
+        engine.setGraph(next.graph, next.options);
+      } else {
+        engine.setScene(next.snapshot, sceneOptions(next, settings));
+      }
+    } catch (reason) {
       if (!live() || prepared !== next) {
         return;
       }
-      if (wasPrecomputed) {
-        hud.clearFrame();
+      // A graph has its token before the first targets arrive.
+      const { installation, getTarget } = engine.interaction;
+      const installed =
+        next.kind === 'graph'
+          ? installation && installation !== token
+          : !installation && (!stop || published) && getTarget(next.snapshot.containers[0]!.id);
+      if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {
+        prepared = null;
+        throw reason;
       }
+      notice ??= errorMessage(reason);
+    } finally {
+      stop?.();
+    }
+    if (!live() || prepared !== next || (pending && pending.settings.scene !== settings.scene)) {
+      return;
+    }
+    if (next.kind === 'graph' || wasPrecomputed) {
+      hud.clearFrame();
+    }
+    if (next.kind === 'placed') {
       sceneFrameId = engine.getStats().frameId;
-      publishInstalled();
+    }
+    publishInstalled(notice && 'Notification failed. ' + notice);
+    if (next.kind === 'placed') {
       observeScene(settings, next);
     }
   }

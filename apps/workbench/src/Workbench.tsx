@@ -77,7 +77,7 @@ export function Workbench({
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
 
-  const notice = source?.kind === 'diagram' ? source.error : null;
+  const notice = source && 'error' in source ? source.error : null;
   useLayoutEffect(() => {
     // A longer alert shrinks the scroll area after the command already took focus.
     if (notice) {
@@ -317,7 +317,7 @@ export function Workbench({
       }
     } finally {
       if (measurement.current === controller) {
-        const restore = started || initial.scene === 'drakon';
+        const restore = started || isPlan(initial.scene);
         // Fit the restored sheet beside the real drawer. Its commands belong
         // to the new installation, so withdraw the old ones before it opens.
         flushSync(() => {
@@ -467,7 +467,7 @@ export function Workbench({
               </div>
             ))}
           {drawer === 'controls' && notice && (
-            <p className="plan-error" role="alert">
+            <p className="source-error" role="alert">
               {notice}
             </p>
           )}
