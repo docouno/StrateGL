@@ -745,6 +745,7 @@ function* approaches(
   lca: Region,
   visited: ReadonlySet<Region>,
   budget: Comparison,
+  farFirst: boolean,
 ) {
   const p = end.vertex.point;
   if (axisOf(end.side) === axis) {
@@ -770,14 +771,18 @@ function* approaches(
   ) {
     return;
   }
-  yield point(near);
-  if (edge === undefined || d * (edge - near) <= 0 || budget.exhausted) {
-    return;
+  if (!farFirst) {
+    yield point(near);
   }
-  const stop = obstruction(end, lca, visited, edge, budget) ?? edge;
-  const last = advance(stop, -d);
-  if (!budget.exhausted && d * (last - near) > 0) {
-    yield point(last);
+  if (edge !== undefined && d * (edge - near) > 0 && !budget.exhausted) {
+    const stop = obstruction(end, lca, visited, edge, budget) ?? edge;
+    const last = advance(stop, -d);
+    if (!budget.exhausted && d * (last - near) > 0) {
+      yield point(last);
+    }
+  }
+  if (farFirst) {
+    yield point(near);
   }
 }
 
@@ -821,11 +826,13 @@ function joinTurns(
   if (!shift && parallel && !facing) {
     return;
   }
+  // For blocked facing rays the last landings can clear overhanging
+  // shelves without adding length on the common axis.
+  const farFirst = facing && !!shift?.[normal];
   const bends = parallel ? 4 : 3;
   if (
     path &&
-    (a.container ||
-      b.container ||
+    ((!shift && (a.container || b.container)) ||
       path.bends < bends ||
       (path.bends === bends && !facing) ||
       path.score < Math.abs(p.u - q.u) + Math.abs(p.v - q.v) + bends)
@@ -841,8 +848,8 @@ function joinTurns(
     if (axisOf(a.side) === axis && axisOf(b.side) === axis) {
       continue;
     }
-    for (const start of approaches(a, axis, lca, visited, budget)) {
-      for (const end of approaches(b, axis, lca, visited, budget)) {
+    for (const start of approaches(a, axis, lca, visited, budget, farFirst)) {
+      for (const end of approaches(b, axis, lca, visited, budget, farFirst)) {
         if (budget.exhausted) {
           return;
         }
@@ -937,6 +944,7 @@ export function parallelPath(
   path: Cost | undefined,
   regions: number,
   shift: Point | undefined,
+  accept: (points: Point[] | undefined, crossings?: LayoutContact[]) => Point[] | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
   if (!lca.rows || (!lca.rows.length && !shift)) {
@@ -947,20 +955,37 @@ export function parallelPath(
       return;
     }
   }
+  // When half steps disappear, prove a connection before comparing
+  // shortcuts. Charge the additional work only to reached cells.
+  let backup: Point[] | undefined;
+  let crossings: LayoutContact[] | undefined;
+  if (!path && shift) {
+    const allowed = new Set(paths.flat());
+    const route = reach(a, b, lca, allowed);
+    if (route) {
+      crossings = doors && [];
+      backup = accept(checkLegs(route.points, a, b, lca, allowed, crossings), crossings);
+      if (backup) {
+        path = route;
+        regions += route.cells;
+      }
+    }
+  }
   const budget = new Comparison(path ? regions : 0);
-  const direct = directLane(a, b, paths, lca, path, budget, doors);
-  if (direct || budget.exhausted) {
+  const direct = accept(directLane(a, b, paths, lca, path, budget, doors));
+  if (direct) {
     return direct;
   }
-  const short = joinTurns(a, b, paths, lca, path, budget, shift, doors);
-  if (short || path || !shift) {
-    return short;
+  if (!budget.exhausted) {
+    const short = accept(joinTurns(a, b, paths, lca, path, budget, shift, doors));
+    if (short) {
+      return short;
+    }
   }
-  // A collapsed lane can disconnect the sparse graph even when nearby
-  // free intervals still connect. Only the indexed map can prove them.
-  const allowed = new Set(paths.flat());
-  const points = reach(a, b, lca, allowed, shift);
-  if (points) {
-    return checkLegs(points, a, b, lca, allowed, doors);
+  if (backup && doors && crossings) {
+    for (const door of crossings) {
+      doors.push(door);
+    }
   }
+  return backup;
 }

@@ -9,6 +9,7 @@ import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
 import {
   laneShift,
+  sameBox,
   prepareRouteIndex,
   type Endpoint,
   type Region,
@@ -74,6 +75,13 @@ function capture(anchor: Anchor, portId: string | undefined, origin: Point): End
   if (lost(box.u, u, origin.u) || lost(box.v, v, origin.v)) {
     return;
   }
+  let region = temporary ? anchor : anchor.region;
+  if (!temporary && anchor.container) {
+    // All coincident wrappers address the same physical obstacle.
+    while (region.parent && sameBox(region.box, region.parent.box)) {
+      region = region.parent;
+    }
+  }
   const point = { u: box.u + u, v: box.v + v };
   const side = port?.side ?? 'vMin';
   const key = across(axisOf(side));
@@ -86,7 +94,7 @@ function capture(anchor: Anchor, portId: string | undefined, origin: Point): End
     temporary,
     port,
     side,
-    region: temporary ? anchor : anchor.region,
+    region,
     container: temporary || anchor.container,
   };
 }
@@ -221,18 +229,18 @@ export function traceAnchors(
   if (!precise(p, q, origin)) {
     return;
   }
-  const accept = (candidate: Point[] | undefined) => {
+  const accept = (candidate: Point[] | undefined, crossings = doors) => {
     if (!candidate) {
       return;
     }
     if (drawable(candidate, origin)) {
       if (reverse) {
-        doors?.reverse();
+        crossings?.reverse();
       }
       return reverse ? candidate.reverse() : candidate;
     }
-    if (doors) {
-      doors.length = 0;
+    if (crossings) {
+      crossings.length = 0;
     }
   };
   const direct = accept(rowPath(a, b, paths) ?? rayPath(a, b, paths, lca, doors));
@@ -260,7 +268,7 @@ export function traceAnchors(
     ? solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined)
     : undefined;
   const regions = lanes.regionCount;
-  const alternative = accept(parallelPath(a, b, paths, lca, path, regions, shift, doors));
+  const alternative = parallelPath(a, b, paths, lca, path, regions, shift, accept, doors);
   if (alternative) {
     return alternative;
   }

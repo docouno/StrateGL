@@ -1003,3 +1003,136 @@ it('connects each chamber through its own pair of offset clearances', () => {
     checkDoors(layout, width - 1);
   }
 });
+
+it.each(['continuous', 'docked'] as const)(
+  'keeps both coincident %s rooms closed on a shifted turn',
+  (mode) => {
+    for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+      for (const a of [false, true]) {
+        for (const b of [false, true]) {
+          const graph: LayoutGraph = {
+            containers: [
+              root,
+              ...rooms(2).flatMap(({ id }, i): LayoutGraph['containers'] => {
+                const wrapped = i ? b : a;
+                const port: Port = i
+                  ? { id: 'port', side: 'uMax', u: 6, v: 5, z: 0 }
+                  : { id: 'port', side: 'uMin', u: 0, v: 4, z: 0 };
+                return [
+                  ...(wrapped ? [{ id: 'w' + id, parentId: 'root' }] : []),
+                  { id, parentId: wrapped ? 'w' + id : 'root', ports: [port] },
+                ];
+              }),
+            ],
+            nodes: [site(0, 'n0', 6, 7), site(1, 'n1', 4, 3)],
+            edges: connect('c0', 'c1'),
+            landmarks: [],
+          };
+          const layout = layoutGraph(graph, {
+            ...tight,
+            origin: { u, v: 0 },
+            padding: 2,
+            placementMode: () => mode,
+          });
+          // Crossing at v=10.5 would enter the bottom of c0 on the way back.
+          // Both addresses require a turn below the second room.
+          expect(metrics(route(layout, [21, 4]))).toEqual([21, 4]);
+        }
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'uses the same obstacle for both addresses of a %s middle room',
+  (mode) => {
+    const port: Port = {
+      id: 'port',
+      side: 'uMax',
+      u: 7,
+      v: mode === 'continuous' ? 3.5 : 4.5,
+      z: 0,
+    };
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        { id: 'c0', parentId: 'root' },
+        { id: 'outer', parentId: 'root', ports: [port] },
+        { id: 'c1', parentId: 'outer', ports: [port] },
+        { id: 'c2', parentId: 'root' },
+      ],
+      nodes: [
+        site(0, 'A', 3, 3, ['vMin', 2, 0]),
+        site(0, 'Ar', 5, 3),
+        site(1, 'Bt', 5, 3),
+        site(1, 'Bb', 5, 3),
+        site(2, 'Cl', 2, 1),
+        site(2, 'C', 2, 4),
+        site(2, 'Cb', 5, 2),
+      ],
+      edges: [
+        ...connect('c1', 'A'),
+        ...connect('outer', 'A').map((e) => ({ ...e, id: e.id + '-outer' })),
+      ],
+      landmarks: [],
+    };
+    for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+      for (const padding of [1, 2]) {
+        const layout = layoutGraph(graph, {
+          ...tight,
+          origin: { u, v: 0 },
+          padding,
+          placementMode: () => mode,
+        });
+        const router = createEdgeRouter(layout);
+        const paths = graph.edges.map((edge) => {
+          const result = router.route(edge.id);
+          expect(result.edge).toEqual(edge);
+          if (result.status === 'routed') {
+            checkGeometry(layout, edge, result.route.points, graph);
+            return result.route.points;
+          }
+        });
+        expect(!!paths[0]).toBe(padding === 2);
+        expect(paths[0]).toEqual(paths[1]?.toReversed());
+        expect(paths.slice(2)).toEqual(paths.slice(0, 2));
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'leaves a short %s shelf along a fractional port normal at either end of the gap',
+  (mode) => {
+    for (const v of [2 ** 52, -(2 ** 52) - 64]) {
+      for (const u of [0.25, 2.75]) {
+        const graph: LayoutGraph = {
+          containers: [
+            root,
+            ...rooms(4).map((child, i) =>
+              i === 1
+                ? { ...child, ports: [{ id: 'port', side: 'vMax' as const, u, v: 4, z: 0 }] }
+                : child,
+            ),
+          ],
+          nodes: [
+            site(0, 'n0', 1, 4, ['uMin', 0, 0]),
+            site(1, 'B', 1, 2),
+            site(2, 'C', 1, 2),
+            site(3, 'D', 1, 2),
+          ],
+          edges: connect('c1', 'n0'),
+          landmarks: [],
+        };
+        const layout = layoutGraph(graph, {
+          ...tight,
+          origin: { u: 0, v },
+          padding: 2,
+          placementMode: () => mode,
+        });
+        const points = route(layout, [12 + u, 5]);
+        expect(points[1]!.v).toBeGreaterThan(points[0]!.v);
+      }
+    }
+  },
+);

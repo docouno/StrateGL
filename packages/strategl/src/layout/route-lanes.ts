@@ -561,11 +561,11 @@ export class Lanes {
     if (!first) {
       return connected;
     }
-    let limit = 0;
     for (const path of paths) {
       this.include(parent, path);
-      limit = Math.max(limit, path.length);
     }
+    // A final step on a competing walk does not enlarge the exit probes.
+    const limit = first.length;
     if (limit > 1 && (this.shift || first.some((step) => step.face.contact?.portal))) {
       // A straight run along the rim can avoid two bends per door.
       // Bound both approaches by the length of an actual connection.

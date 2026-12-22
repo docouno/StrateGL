@@ -158,7 +158,9 @@ function partition(
             east && far(b, 'u') === east.u && far(east, 'v') > far(b, 'v')
               ? advance(east.u, -1)
               : far(b, 'u');
-          if (p.u < l || p.u > h) {
+          // The endpoint tie applies only on the boundary. A decimal
+          // port can project into the strip before its first half step.
+          if ((p.u === b.u && p.u < l) || (p.u === far(b, 'u') && p.u > h)) {
             continue;
           }
           left = Math.max(left, l);
@@ -261,8 +263,7 @@ export function reach(
   b: End,
   lca: Region,
   allowed: ReadonlySet<Region>,
-  shift: Point,
-): Point[] | undefined {
+): { points: Point[]; score: number; bends: number; cells: number } | undefined {
   const ends = [a, b];
   function enter(
     p: Point,
@@ -333,8 +334,9 @@ export function reach(
     return;
   }
   if (same(source.cell.low, target.cell.low)) {
-    return connect(a, b, source, target);
+    return connect(a, b, source, target, 1);
   }
+  let cells = 1;
   const seen = new Map<number, Set<number>>([[source.cell.low.u, new Set([source.cell.low.v])]]);
   type Border = { curr: Arrival; side: Side; low: number; high: number };
   let queue: Border[] = [];
@@ -345,15 +347,22 @@ export function reach(
     }
   }
   expand(source);
-  // Avoid sweeping a long row beyond both ends for a nearby usable
-  // coordinate. Widen only the axes that lost half steps. Defer clipped
-  // side intervals, never a complete prefix, and impose no search cap.
+  // Clip both axes even if only one lost precision. After the first
+  // pass include a full approach span where half steps are available.
+  // Near a precision boundary grow from the nearest usable coordinate.
+  const margin = (k: Axis) => {
+    const x = source.point[k],
+      y = target.point[k];
+    const span = Math.ceil(Math.abs(x - y));
+    return Math.max(Math.abs(x), Math.abs(y)) + span < 2 ** 52 ? span : 0;
+  };
+  const padding = { u: margin('u'), v: margin('v') };
+  // Defer only clipped intervals. Never repeat an entire prefix.
   for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
     const deferred: Border[] = [];
-    const low = (k: Axis) =>
-      !shift[k] ? -Infinity : Math.floor(Math.min(source.point[k], target.point[k])) - radius;
-    const high = (k: Axis) =>
-      !shift[k] ? Infinity : Math.ceil(Math.max(source.point[k], target.point[k])) + radius;
+    const slack = (k: Axis) => (radius ? radius + padding[k] : 0);
+    const low = (k: Axis) => Math.floor(Math.min(source.point[k], target.point[k])) - slack(k);
+    const high = (k: Axis) => Math.ceil(Math.max(source.point[k], target.point[k])) + slack(k);
     for (const border of queue) {
       const { curr, side } = border,
         { cell } = curr;
@@ -382,9 +391,10 @@ export function reach(
           }
           if (!rows.has(v)) {
             rows.add(v);
+            cells++;
             const arrival = { ...pass, point: aim(pass, curr.point), previous: curr };
             if (same(pass.cell.low, target.cell.low)) {
-              return connect(a, b, arrival, target);
+              return connect(a, b, arrival, target, cells);
             }
             expand(arrival);
           }
@@ -402,7 +412,7 @@ export function reach(
 // Project the crossings from both ends of this chain. Within an
 // empty rectangle both elbows are legal. Let the existing path solver
 // choose the shorter sequence, then check its exact spans and doors.
-function connect(a: End, b: End, last: Arrival, target: Passage) {
+function connect(a: End, b: End, last: Arrival, target: Passage, cells: number) {
   const start = { roundedToPortal: a.roundedToPortal, vertex: new Vertex(a.vertex.point) },
     finish = { roundedToPortal: b.roundedToPortal, vertex: new Vertex(b.vertex.point) };
   let vertex = finish.vertex;
@@ -464,6 +474,6 @@ function connect(a: End, b: End, last: Arrival, target: Passage) {
   }
   const path = solve(start, finish);
   if (path) {
-    return unfold(path);
+    return { points: unfold(path), score: path.score, bends: path.bends, cells };
   }
 }

@@ -457,7 +457,7 @@ function* outward(
 
 /** Give each walk one transition per turn. With a blocked approach,
  * one end may have a short path while both axis orders from the other
- * end lead away from the destination. Stop at the first connection. */
+ * end lead away from the destination. */
 export function strips(
   from: Tile,
   to: Tile | undefined,
@@ -486,7 +486,7 @@ export function strips(
       if (!result.value) {
         // Only the first, exhaustive walk proves that no connection
         // exists. An axial probe may just have hit a blocked tile.
-        if (search === walks[0]) {
+        if (search === walks[0] && !paths.length) {
           return [];
         }
         continue;
@@ -497,10 +497,12 @@ export function strips(
       paths.push(result.value);
     }
     if (paths.length) {
-      return paths;
+      // A blocked approach can hide a much shorter lane opposite a
+      // large tile. Give walks already at its far corner a final step.
+      budget = blocked.size && to ? Math.min(budget, 1) : 0;
     }
   }
-  return [];
+  return paths;
 }
 
 export function exit(

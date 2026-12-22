@@ -1213,8 +1213,12 @@ it.each(['continuous', 'docked'] as const)(
       expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
       // The optional docked exit can check the first neighboring face.
       expect(visits.size).toBeLessThanOrEqual(mode === 'docked' ? 1 + split.length : 0);
+      // Adjacent approaches can turn above the floor, saving two units.
+      const splitLength = split.length === 2 && !offset ? 101 : 103;
       const [length, bends] =
-        mode === 'continuous' ? ([39, 3] as const) : ([split.length ? 103 : 41, 5] as const);
+        mode === 'continuous'
+          ? ([39, 3] as const)
+          : ([split.length ? splitLength : 41, 5] as const);
       expect(metrics(points)).toEqual([length + 3 * offset, bends]);
       expect(result.doors).toHaveLength(mode === 'docked' ? (split.length ? 1 : 3) : 0);
       checkGeometry(layout, go, points, graph);
@@ -1297,8 +1301,9 @@ it.each(['continuous', 'docked'] as const)(
     function run(
       count: number,
       reverse: boolean,
-      shape: 'inside' | 'corner' | 'outside' | 'rim',
+      shape: 'inside' | 'corner' | 'outside' | 'rim' | 'staggered',
       offset = 0,
+      origin = { u: offset ? 2 ** 52 - 108 + offset : 0, v: 0 },
     ) {
       const source = reverse ? 'z' : 'a';
       const target = 'm';
@@ -1308,6 +1313,7 @@ it.each(['continuous', 'docked'] as const)(
       const rows = {
         inside: [[102, 3, 3], divided, [108]],
         rim: [[105, 3], divided, [108]],
+        staggered: [[105, 3], divided, [108]],
         outside: [widths, divided, widths],
         corner: [divided, [105, 3], [108]],
       }[shape];
@@ -1320,7 +1326,14 @@ it.each(['continuous', 'docked'] as const)(
             return { ...box, id, ports: [{ id: 'p', side, u, v, z: 0 }] };
           }
           let container: LayoutGraph['containers'][number] = box;
-          if (rim || shape === 'inside') {
+          if (shape === 'staggered') {
+            if (i === 0 && j === 1) {
+              container = end(source, 'vMax', 1, height);
+            }
+            if (i === 1 && j === count + 1) {
+              container = end(target, 'uMin', 0, height / 2);
+            }
+          } else if (rim || shape === 'inside') {
             if (i === 0 && !j) {
               container = end(source, 'vMax', width - (rim ? 1 : 1.5), height);
             }
@@ -1356,12 +1369,25 @@ it.each(['continuous', 'docked'] as const)(
         edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
         landmarks: [],
       };
-      const origin = { u: offset ? 2 ** 52 - 108 + offset : 0, v: 0 };
       const layout = layoutGraph(graph, { ...tight, origin, placementMode: () => mode });
       const index = prepareRouteIndex(layout);
       const visits = trackVisits(
         Array.from({ length: count }, (_, i) => ({ to: index.ends.get('s' + i)!.region.tile! })),
       );
+      let reads = 0;
+      // A ray or a clearance query can touch a room without following its contacts.
+      if (shape === 'staggered') {
+        for (let i = 0; i < count; i++) {
+          const r = index.ends.get('s' + i)!.region,
+            tile = r.tile!;
+          Object.defineProperty(r, 'tile', {
+            get() {
+              reads++;
+              return tile;
+            },
+          });
+        }
+      }
       // In the last case the bottom entrance opens directly into the
       // last fragment of the subdivided region. It can reach the rim
       // through the four small rooms on its right.
@@ -1369,6 +1395,12 @@ it.each(['continuous', 'docked'] as const)(
       expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
       expect(visits.size).toBeLessThanOrEqual(shape === 'outside' ? 6 : 1);
       checkGeometry(layout, go, points, graph);
+      if (shape === 'staggered') {
+        // The large room above both ports saves a trip to the floor.
+        // A shorter chain of contacts through the floor costs 105 + 5.
+        expect(reads).toBe(0);
+        expect(metrics(points)).toEqual([42, 5]);
+      }
       if (shape === 'inside') {
         expect(metrics(points)).toEqual(mode === 'continuous' ? [102.5, 5] : [106.5, 9]);
       }
@@ -1382,6 +1414,20 @@ it.each(['continuous', 'docked'] as const)(
       return points;
     }
     if (mode === 'continuous') {
+      // Move the precision boundary to the floor, beyond the ports or
+      // across both axes in the unrelated part of the row.
+      for (const origin of [
+        { u: 0, v: 0 },
+        { u: 0, v: 2 ** 52 - 131 },
+        { u: 0, v: 2 ** 52 - 70 },
+        { u: -(2 ** 52) - 95, v: 2 ** 52 - 131 },
+      ]) {
+        for (const reverse of [false, true]) {
+          expect(run(32, reverse, 'staggered', 0, origin)).toEqual(
+            run(17, reverse, 'staggered', 0, origin),
+          );
+        }
+      }
       // The port projects off the center of the common side. Move the
       // last representable half step across the neighboring rooms.
       for (const offset of [0, 4, 6, 9]) {
