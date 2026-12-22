@@ -625,7 +625,9 @@ function edgeMinusRay(base: number, extent: number, rayHi: number, rayLo: number
 
 // Each clockwise edge bounds a closed half-plane. Project the same
 // per-axis screen rounding error used for the spatial index onto its normal.
-function inContour({ vertices }: StepContour, ray: Float64Array, error: number): boolean {
+function inContour({ vertices }: StepContour, scratch: Scratch): boolean {
+  const ray = scratch.localRay;
+  const error = scratch.diagramError;
   let a = vertices[vertices.length - 1]!;
   for (let i = 0; i < vertices.length; i++) {
     const b = vertices[i]!;
@@ -1085,7 +1087,7 @@ function resolveObject(
     scratch.hitFace = undefined;
     const contour = scratch.contours?.[rank];
     if (contour) {
-      if (!inContour(contour, localRay, scratch.diagramError)) {
+      if (!inContour(contour, scratch)) {
         return MISS;
       }
     } else if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
