@@ -430,32 +430,87 @@ function* walk(
   return path;
 }
 
-/** Advance both axis orders together until one connects. Only optional
- * alternatives have a budget. Keep both strips on a simultaneous arrival. */
+// A straight walk crosses a different tile at every step. Reuse it for
+// both a bounded shortcut and a search for the nearest exposed side.
+function* outward(
+  tile: Tile,
+  side: Side,
+  point: Point,
+  blocked: Set<Tile | LayoutContact>,
+): Generator<void, Step[] | undefined> {
+  const steps: Step[] = [];
+  const key = across(axisOf(side));
+  while (!tile.outer) {
+    const list = tile.sides[side];
+    const face = list[Math.min(locate(list, point[key]), list.length - 1)];
+    if (!face || unavailable(blocked, face)) {
+      return;
+    }
+    steps.push({ tile, face });
+    tile = face.to;
+    if (!tile.outer) {
+      yield;
+    }
+  }
+  return steps;
+}
+
+/** Give each walk one transition per turn. With a blocked approach,
+ * one end may have a short path while both axis orders from the other
+ * end lead away from the destination. Stop at the first connection. */
 export function strips(
   from: Tile,
   to: Tile | undefined,
   goal: Point,
   blocked: Set<Tile | LayoutContact>,
   budget: number = Infinity,
+  back?: Point,
 ): Step[][] {
-  const u = walk(from, to, goal, blocked, 'u');
-  const v = walk(from, to, goal, blocked, 'v');
+  const walks = [walk(from, to, goal, blocked, 'u'), walk(from, to, goal, blocked, 'v')];
+  if (blocked.size) {
+    if (!to) {
+      for (const side of sides) {
+        walks.push(outward(from, side, goal, blocked));
+      }
+    } else if (back) {
+      walks.push(walk(to, from, back, blocked, 'u'), walk(to, from, back, blocked, 'v'));
+    }
+  }
+  const paths: Step[][] = [];
   while (budget-- > 0) {
-    const a = u.next();
-    if (a.done && (!a.value || a.value.length <= 1)) {
-      return a.value ? [a.value] : [];
+    for (const search of walks) {
+      const result = search.next();
+      if (!result.done) {
+        continue;
+      }
+      if (!result.value) {
+        // Only the first, exhaustive walk proves that no connection
+        // exists. An axial probe may just have hit a blocked tile.
+        if (search === walks[0]) {
+          return [];
+        }
+        continue;
+      }
+      if (result.value.length <= 1) {
+        return [result.value];
+      }
+      paths.push(result.value);
     }
-    const b = v.next();
-    if (a.value && b.value) {
-      return [a.value, b.value];
-    }
-    if (a.done || b.done) {
-      const path = a.value || b.value;
-      return path ? [path] : [];
+    if (paths.length) {
+      return paths;
     }
   }
   return [];
+}
+
+export function exit(
+  tile: Tile,
+  side: Side,
+  point: Point,
+  blocked: Set<Tile | LayoutContact>,
+  budget: number,
+): Step[] | undefined {
+  return bounded(outward(tile, side, point, blocked), budget);
 }
 
 export function diagonal(
@@ -465,7 +520,10 @@ export function diagonal(
   blocked: Set<Tile | LayoutContact>,
   budget: number,
 ): Step[] | undefined {
-  const steps = walk(from, to, goal, blocked, goal.v < from.box.v ? 'v' : 'u', true);
+  return bounded(walk(from, to, goal, blocked, goal.v < from.box.v ? 'v' : 'u', true), budget);
+}
+
+function bounded(steps: Generator<void, Step[] | undefined>, budget: number) {
   while (budget-- > 0) {
     const next = steps.next();
     if (next.done) {

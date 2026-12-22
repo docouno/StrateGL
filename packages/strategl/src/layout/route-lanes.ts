@@ -9,6 +9,7 @@ import {
   sides,
   strips,
   diagonal,
+  exit,
   type Axis,
   type Face,
   type Side,
@@ -545,12 +546,21 @@ export class Lanes {
       return paths.length > 0;
     }
 
-    // Only cap the interior alternative when both ends face the same
-    // free side. Opposite sides may have a much shorter through route.
+    // A common free side already connects the endpoints. When an
+    // addressed room blocks progress, different exposed sides also
+    // give a way around it without walking an unrelated row.
     // Charge each axis order to the two extreme probes per side per end.
-    const connected = !this.expanded && !!(left & right);
+    const connected =
+      !this.expanded && (this.blocked.size ? left !== 0 && right !== 0 : (left & right) !== 0);
     const budget = connected ? 2 * sides.length * 2 : Infinity;
-    const paths = strips(a, b, goal, this.blocked, budget);
+    const paths = strips(
+      a,
+      b,
+      goal,
+      this.blocked,
+      budget,
+      this.expanded ? undefined : this.goals[0],
+    );
     const first = paths[0];
     if (!first) {
       return connected;
@@ -579,11 +589,11 @@ export class Lanes {
         }
       }
       for (const side of sides) {
-        const start = this.exit(a, side, this.goals[0]!, limit);
+        const start = exit(a, side, this.goals[0]!, this.blocked, limit);
         if (!start) {
           continue;
         }
-        const end = this.exit(b, side, this.goals[1]!, limit);
+        const end = exit(b, side, this.goals[1]!, this.blocked, limit);
         if (end) {
           this.include(parent, start);
           this.include(parent, end);
@@ -611,24 +621,6 @@ export class Lanes {
       }
     }
     return mask;
-  }
-
-  private exit(tile: Tile, side: Side, point: Point, budget: number) {
-    const steps: Step[] = [];
-    const key = across(axisOf(side));
-    while (!tile.outer) {
-      if (!budget--) {
-        return;
-      }
-      const list = tile.sides[side];
-      const face = list[Math.min(locate(list, point[key]), list.length - 1)];
-      if (!face || unavailable(this.blocked, face)) {
-        return;
-      }
-      steps.push({ tile, face });
-      tile = face.to;
-    }
-    return steps;
   }
 
   private include(parent: Region, path: Step[]) {

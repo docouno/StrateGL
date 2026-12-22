@@ -825,7 +825,7 @@ it('turns where the two fractional container normals meet inside a continuous ne
   }
 });
 
-function trackVisits(row: Face[]) {
+function trackVisits(row: Pick<Face, 'to'>[]) {
   const visited = new Set<Face['to']>();
   for (const { to } of row) {
     const sides = to.sides;
@@ -1285,6 +1285,92 @@ it.each(['continuous', 'docked'] as const)(
     }
     for (const id of ['0', 'z']) {
       expect(run(32, id)).toEqual(run(4, id));
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'bounds a blocked %s approach from either end of the edge',
+  (mode) => {
+    // All rows have the same width. Only the subdivision of the left
+    // 96 units varies. Neither entrance nor its neighbors move.
+    function run(count: number, reverse: boolean, shape: 'inside' | 'corner' | 'outside') {
+      const source = reverse ? 'z' : 'a';
+      const target = 'm';
+      const widths = [96, 3, 3, 3, 3];
+      const divided = [...new Array<number>(count - 2).fill(90 / (count - 2)), 3, 3, 3, 3, 3, 3];
+      const rows =
+        shape === 'outside'
+          ? [widths, divided, widths]
+          : shape === 'inside'
+            ? [[102, 3, 3], divided, [108]]
+            : [divided, [105, 3], [108]];
+      const rooms = rows.flatMap((row, i) =>
+        row.map((width, j) => {
+          const height = 65 - i;
+          const id = row === divided && j < count ? 's' + j : 'room' + i + '-' + j;
+          const box = { id, parentId: 'r' };
+          function end(id: string, side: Port['side'], u: number, v: number) {
+            return { ...box, id, ports: [{ id: 'p', side, u, v, z: 0 }] };
+          }
+          let container: LayoutGraph['containers'][number] = box;
+          if (shape === 'inside') {
+            if (i === 0 && !j) {
+              container = end(source, 'vMax', width - 1.5, height);
+            }
+            if (i === 1 && j === count + 2) {
+              container = end(target, 'uMax', width, height / 2);
+            }
+          } else if (shape === 'corner') {
+            if (i === 0 && j === count + 3) {
+              container = end(source, 'uMin', 0, height / 2);
+            }
+            if (i === 1 && !j) {
+              container = end(target, 'uMax', width, height / 2);
+            }
+          } else if (i !== 1 && !j) {
+            container = end(i ? target : source, 'vMin', width - 1.5, 0);
+          }
+          const node = {
+            id: 'n' + id,
+            containerId: container.id,
+            footprint: [width - 2, height - 2] as const,
+          };
+          return { container, node };
+        }),
+      );
+      const go = {
+        ...edge('go', source, target, 'p'),
+        weight: 0,
+        target: { entityId: target, portId: 'p' },
+      };
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms.map((r) => r.container)],
+        nodes: rooms.map((r) => r.node),
+        edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
+        landmarks: [],
+      };
+      const layout = layoutGraph(graph, { ...tight, placementMode: () => mode });
+      const index = prepareRouteIndex(layout);
+      const visits = trackVisits(
+        Array.from({ length: count }, (_, i) => ({ to: index.ends.get('s' + i)!.region.tile! })),
+      );
+      // In the last case the bottom entrance opens directly into the
+      // last fragment of the subdivided region. It can reach the rim
+      // through the four small rooms on its right.
+      const points = routeEdgePath(index, 'go').route!.points;
+      expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
+      expect(visits.size).toBeLessThanOrEqual(shape === 'outside' ? 6 : 1);
+      checkGeometry(layout, go, points, graph);
+      if (shape === 'inside') {
+        expect(metrics(points)).toEqual(mode === 'continuous' ? [102.5, 5] : [106.5, 9]);
+      }
+      return points;
+    }
+    for (const shape of ['inside', 'corner', 'outside'] as const) {
+      for (const reverse of [false, true]) {
+        expect(run(32, reverse, shape)).toEqual(run(17, reverse, shape));
+      }
     }
   },
 );
