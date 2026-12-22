@@ -43,7 +43,9 @@ it('separates forward skips, false returns, true cycles and self returns', () =>
   );
   const skip = checkSheet({ title, branches: [alpha, charlie, bravo, done] });
   expect(skip.marked.size).toBe(0);
-  expect(skip.targets.get('AlphaDown')).toBe(bravo);
+  expect(skip.targets.get('AlphaDown')).toBe(skip.branches[2]);
+  expect(skip.branches[2]).toEqual(bravo);
+  expect(skip.branches[2]).not.toBe(bravo);
   const cycle = checkSheet({
     title,
     branches: [alpha, split('Bravo', 'Done', 'Charlie'), charlie, done],
@@ -71,6 +73,34 @@ it('accepts empty bodies, nonempty forks and independent split addresses with th
   const sheet = checkSheet({ title, branches: [first, done] });
   expect([...sheet.questions.keys()]).toEqual(['fork', 'startQuestion']);
   expect([...sheet.targets.keys()]).toEqual(['startDown', 'startRight']);
+});
+
+it('captures own data fields and reads dense, plain lists only', () => {
+  const input = { title, branches: [bravo, done] };
+  Object.defineProperty(input, 'title', { enumerable: false });
+  Object.defineProperty(input, 'branches', { enumerable: false });
+  expect(checkSheet(input)).toMatchObject({ title, branches: [bravo, done] });
+
+  const body = [fork];
+  Object.setPrototypeOf(body, { [Symbol.iterator]: () => [][Symbol.iterator]() });
+  expect(() => checkSheet({ title, branches: [{ ...bravo, body }, done] })).toThrow(
+    /Bravo.body.*plain list/,
+  );
+  const branches = [bravo, done];
+  Object.setPrototypeOf(branches, null);
+  expect(() => checkSheet({ title, branches })).toThrow(/branches.*plain list/);
+  const extra = Object.assign([action], { zoom: 1 });
+  expect(() => checkSheet({ title, branches: [{ ...bravo, body: extra }, done] })).toThrow(
+    /unsupported at Bravo.body.*zoom/,
+  );
+  const unreadable = Object.defineProperty({ ...action }, 'text', {
+    get: () => {
+      throw new Error('read accessor');
+    },
+  });
+  expect(() => checkSheet({ title, branches: [{ ...bravo, body: [unreadable] }, done] })).toThrow(
+    /Bravo.body\[0\].*data property text/,
+  );
 });
 
 it.each([

@@ -8,7 +8,13 @@ import {
   type LayoutStrategy,
   type Port,
 } from 'strategl/layout';
-import { checkSheet, type Address, type Algorithm, type Sheet } from './language.js';
+import {
+  checkSheet,
+  referenceLimit,
+  type Address,
+  type Algorithm,
+  type Sheet,
+} from './language.js';
 
 interface Figure {
   id: string;
@@ -58,7 +64,7 @@ function routes(
   ) {
     // The frame has growing prefixes. Stop before expanding an unbounded table.
     references += path.length;
-    if (references > 32_000) {
+    if (references > referenceLimit) {
       throw new RangeError('Diagram segment reference budget exceeded at ' + to.id);
     }
     connections.push({

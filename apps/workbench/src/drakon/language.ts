@@ -56,39 +56,75 @@ function fail(where: string, reason: string, category = 'invalid'): never {
   throw new RangeError(category + ' at ' + where + ': ' + reason);
 }
 
-function record(row: object, where: string, keys: string[]) {
+const actionKeys = ['kind', 'id', 'text'];
+const questionKeys = [...actionKeys, 'predicateKey', 'downWhen', 'down', 'right'];
+const addressKeys = ['kind', 'id', 'target'];
+
+// Capture only own data fields. Drawing and execution must use the same
+// values, even when the editor later changes the input in place.
+function record<T extends object>(
+  row: T,
+  where: string,
+  fields: string[] | Record<string, string[]>,
+): T {
   if (!row || typeof row !== 'object' || Object.getPrototypeOf(row) !== Object.prototype) {
-    fail(where, 'expected a plain record');
+    fail(
+      where,
+      Array.isArray(fields) ? 'expected a plain record' : 'expected a kind in a plain record',
+    );
   }
-  for (const key of Reflect.ownKeys(row)) {
+  const descriptors = Object.getOwnPropertyDescriptors(row);
+  let keys: string[];
+  if (Array.isArray(fields)) {
+    keys = fields;
+  } else {
+    const kind: unknown = descriptors.kind?.value;
+    if (typeof kind !== 'string') {
+      fail(where, 'expected a kind');
+    }
+    if (!Object.hasOwn(fields, kind)) {
+      fail(where, 'expected ' + Object.keys(fields).join(' or ') + ', got ' + kind, 'unsupported');
+    }
+    keys = fields[kind]!;
+  }
+  for (const key of Reflect.ownKeys(descriptors)) {
     if (typeof key !== 'string' || !keys.includes(key)) {
       fail(where, 'unexpected field ' + String(key), 'unsupported');
     }
-    if (!Object.hasOwn(Object.getOwnPropertyDescriptor(row, key)!, 'value')) {
-      fail(where, 'expected data property ' + key);
-    }
   }
+  const result: Record<string, unknown> = {};
   for (const key of keys) {
-    if (!Object.hasOwn(row, key)) {
+    const field = descriptors[key];
+    if (!field) {
       fail(where, 'missing ' + key);
     }
+    if (!Object.hasOwn(field, 'value')) {
+      fail(where, 'expected data property ' + key);
+    }
+    result[key] = field.value;
   }
+  return result as T;
 }
 
-function list<T>(values: readonly T[], where: string, visit: (item: T, at: string) => void) {
-  if (!Array.isArray(values)) {
-    fail(where, 'expected a list');
+function list<T, R>(values: readonly T[], where: string, read: (item: T, at: string) => R): R[] {
+  if (!Array.isArray(values) || Object.getPrototypeOf(values) !== Array.prototype) {
+    fail(where, 'expected a plain list');
   }
-  for (let i = 0; i < values.length; i++) {
+  const items: R[] = [];
+  const count = values.length;
+  for (let i = 0; i < count; i++) {
     const field = Object.getOwnPropertyDescriptor(values, i);
     if (!field || !Object.hasOwn(field, 'value')) {
       fail(where, 'missing item ' + i);
     }
-    visit(field.value as T, where + '[' + i + ']');
+    items.push(read(field.value as T, where + '[' + i + ']'));
   }
-  if (Reflect.ownKeys(values).length !== values.length + 1) {
-    fail(where, 'unexpected list field', 'unsupported');
+  // Dense array indices precede length and any additional keys.
+  const extra = Reflect.ownKeys(values)[count + 1];
+  if (extra !== undefined) {
+    fail(where, 'unexpected list field ' + String(extra), 'unsupported');
   }
+  return items;
 }
 
 function text(value: string, where: string) {
@@ -100,13 +136,7 @@ function text(value: string, where: string) {
   }
 }
 
-function kind(row: { kind: string }, where: string): string {
-  const descriptor = row && Object.getOwnPropertyDescriptor(row, 'kind');
-  if (!descriptor || typeof descriptor.value !== 'string') {
-    fail(where, 'expected a kind');
-  }
-  return descriptor.value;
-}
+export const referenceLimit = 32_000;
 
 function reachable(start: number, graph: number[][]) {
   const seen = new Set([start]);
@@ -132,6 +162,14 @@ function resolve(branches: readonly Branch[], addresses: Map<Address, number>) {
     targets.set(id, branches[to]!);
     forward[from]!.push(to);
     reverse[to]!.push(from);
+  }
+  // The upper rail has paths of length 2..B+1, the lower one 5..A+4.
+  // At least A addresses and one End also need incoming local links.
+  // Bound the return checks before walking the graph or measuring any labels.
+  const b = branches.length,
+    a = addresses.size;
+  if ((b * (b + 3)) / 2 + (a * (a + 9)) / 2 + a + 1 > referenceLimit) {
+    fail('branches', 'diagram segment reference budget exceeded by the frame', 'unsupported');
   }
   const entered = reachable(0, forward);
   const terminating = reachable(branches.length - 1, reverse);
@@ -177,19 +215,17 @@ export function checkSheet(sheet: Sheet): Algorithm {
     ids.add(id);
   }
 
-  function action(item: Action, where: string) {
-    if (kind(item, where) !== 'action') {
-      fail(where, 'expected an action, got ' + item.kind, 'unsupported');
-    }
-    record(item, where, ['kind', 'id', 'text']);
+  function named<T extends Named>(item: T, where: string): T {
     identify(item.id, where);
     text(item.text, item.id);
+    return item;
   }
 
-  function question(item: Fork | Split, where: string) {
-    record(item, where, ['kind', 'id', 'text', 'predicateKey', 'downWhen', 'down', 'right']);
-    identify(item.id, where);
-    text(item.text, item.id);
+  function action(input: Action, where: string) {
+    return named(record(input, where, { action: actionKeys }), where);
+  }
+
+  function question(item: Fork | Split) {
     if (typeof item.downWhen !== 'boolean') {
       fail(item.id, 'expected boolean downWhen');
     }
@@ -199,80 +235,88 @@ export function checkSheet(sheet: Sheet): Algorithm {
     if (!['retry', 'cancelled', 'current'].includes(item.predicateKey)) {
       fail(item.id, 'unknown predicate ' + item.predicateKey, 'unsupported');
     }
-    questions.set(item.id, item);
   }
 
-  record(sheet, 'sheet', ['title', 'branches']);
-  record(sheet.title, 'title', ['id', 'text']);
-  identify(sheet.title.id, 'title');
-  text(sheet.title.text, 'title');
-  if (sheet.title.text.trim().toLowerCase() === 'start') {
-    fail('title', 'replace Start with an algorithm name');
-  }
-  list(sheet.branches, 'branches', (branch, where) => {
-    record(branch, where, ['id', 'text', 'body', 'exit']);
-    identify(branch.id, where);
-    text(branch.text, branch.id);
-    if (branch.text !== branch.text.trim() || names.has(branch.text)) {
-      fail(branch.id, 'expected a unique, trimmed name, got ' + branch.text);
+  function bodyItem(input: Action | Fork, where: string): Action | Fork {
+    const item = named(record(input, where, { action: actionKeys, fork: questionKeys }), where);
+    if (item.kind === 'action') {
+      return item;
     }
-    const index = names.size;
-    names.add(branch.text);
-
-    list(branch.body, branch.id + '.body', (item, at) => {
-      kind(item, at);
-      if (item.kind === 'action') {
-        action(item, at);
-      } else if (item.kind === 'fork') {
-        question(item, at);
-        for (const side of ['down', 'right'] as const) {
-          list(item[side], item.id + '.' + side, action);
-          if (!item[side].length) {
-            fail(item.id, 'empty ' + side + ' arm of a fork', 'unsupported');
-          }
-        }
-      } else {
-        fail(at, 'body construct ' + kind(item, at), 'unsupported');
+    question(item);
+    const arm = (side: 'down' | 'right') => {
+      const actions = list(item[side], item.id + '.' + side, action);
+      if (!actions.length) {
+        fail(item.id, 'empty ' + side + ' arm of a fork', 'unsupported');
       }
-    });
+      return actions;
+    };
+    const fork = { ...item, down: arm('down'), right: arm('right') };
+    questions.set(fork.id, fork);
+    return fork;
+  }
 
-    function address(item: Address, at: string) {
-      if (kind(item, at) !== 'address') {
-        fail(at, 'expected an address, got ' + item.kind, 'unsupported');
-      }
-      record(item, at, ['kind', 'id', 'target']);
-      identify(item.id, at);
+  function readExit(input: Branch['exit'], at: string, index: number): Branch['exit'] {
+    function address(item: Address, where: string) {
+      identify(item.id, where);
       if (typeof item.target !== 'string' || !item.target.trim()) {
         fail(item.id, 'expected target branch ID');
       }
       addresses.set(item, index);
+      return item;
     }
 
-    const { exit } = branch;
-    const at = branch.id + '.exit';
-    kind(exit, at);
+    const exit = record(input, at, {
+      address: addressKeys,
+      end: ['kind', 'id'],
+      split: questionKeys,
+    });
+    if (exit.kind === 'address') {
+      return address(exit, at);
+    }
+    identify(exit.id, at);
     if (exit.kind === 'end') {
-      record(exit, at, ['kind', 'id']);
-      identify(exit.id, at);
-    } else if (exit.kind === 'address') {
-      address(exit, at);
-    } else if (exit.kind === 'split') {
-      question(exit, at);
-      for (const side of ['down', 'right'] as const) {
-        const path = exit.id + '.' + side;
-        record(exit[side], path, ['actions', 'address']);
-        list(exit[side].actions, path + '.actions', action);
-        address(exit[side].address, path + '.address');
-      }
-    } else {
-      fail(at, 'exit construct ' + kind(exit, at), 'unsupported');
+      return exit;
     }
-    if ((exit.kind === 'end') !== (index === sheet.branches.length - 1)) {
-      fail(at, 'only the last branch must end with End');
+    text(exit.text, exit.id);
+    question(exit);
+    const arm = (side: 'down' | 'right') => {
+      const path = exit.id + '.' + side;
+      const data = record(exit[side], path, ['actions', 'address']);
+      return {
+        actions: list(data.actions, path + '.actions', action),
+        address: address(
+          record(data.address, path + '.address', { address: addressKeys }),
+          path + '.address',
+        ),
+      };
+    };
+    const split = { ...exit, down: arm('down'), right: arm('right') };
+    questions.set(split.id, split);
+    return split;
+  }
+
+  const input = record(sheet, 'sheet', ['title', 'branches']);
+  const title = named(record(input.title, 'title', ['id', 'text']), 'title');
+  if (title.text.trim().toLowerCase() === 'start') {
+    fail('title', 'replace Start with an algorithm name');
+  }
+  const branches = list(input.branches, 'branches', (value, where): Branch => {
+    const branch = named(record(value, where, ['id', 'text', 'body', 'exit']), where);
+    const { id, text } = branch;
+    if (text !== text.trim() || names.has(text)) {
+      fail(id, 'expected a unique, trimmed name, got ' + text);
     }
+    const index = names.size;
+    names.add(text);
+    const body = list(branch.body, id + '.body', bodyItem);
+    const exit = readExit(branch.exit, id + '.exit', index);
+    if ((exit.kind === 'end') !== (index === input.branches.length - 1)) {
+      fail(id + '.exit', 'only the last branch must end with End');
+    }
+    return { id, text, body, exit };
   });
-  if (sheet.branches.length < 2) {
+  if (branches.length < 2) {
     fail('branches', 'a silhouette needs at least two branches');
   }
-  return { ...sheet, questions, ...resolve(sheet.branches, addresses) };
+  return { title, branches, questions, ...resolve(branches, addresses) };
 }

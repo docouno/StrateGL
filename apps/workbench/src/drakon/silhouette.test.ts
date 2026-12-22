@@ -46,9 +46,35 @@ function audit(d: PlanDiagram) {
     'pentagon-down',
     'capsule',
   ]);
-  expect(step('back').text).toBe(step('work').text);
-  expect(step('next').text).toBe(step('done').text);
-  expect(step('end').text).toBe('End');
+  expect(d.steps.map((s) => s.text)).toEqual([
+    'Deliver orders',
+    'Send',
+    'Publish?',
+    'send',
+    'skip',
+    'Another item?',
+    'Send',
+    'Finish',
+    'Finish',
+    'End',
+  ]);
+  for (const {
+    id,
+    footprint: [w, h],
+    ports,
+  } of d.steps) {
+    const expected = [];
+    if (id !== 'title') {
+      expected.push({ id: 'in', side: 'vMin', u: w / 2, v: 0, z: 0 });
+    }
+    if (id !== 'end') {
+      expected.push({ id: 'down', side: 'vMax', u: w / 2, v: h, z: 0 });
+    }
+    if (id === 'q' || id === 'more') {
+      expected.push({ id: 'right', side: 'uMax', u: w, v: h / 2, z: 0 });
+    }
+    expect(ports, id + ' ports').toEqual(expected);
+  }
   expect(step('done').v).toBe(step('work').v);
   expect(bottom(step('back'))).toBe(bottom(step('next')));
   const axis = center(step('work'));
@@ -61,6 +87,7 @@ function audit(d: PlanDiagram) {
     expect(center(step(id))).toBeLessThan(center(step('done')));
   }
   expect(d.connections).toHaveLength(12);
+  const directions = new Map<string, string>();
   for (const c of d.connections) {
     expect(c.directed).toBe(false);
     const from = c.source.entityId,
@@ -74,6 +101,17 @@ function audit(d: PlanDiagram) {
       owners.get(id)!.push(from + '>' + to);
     }
     const parts = c.segments.map((id) => d.segments.find((s) => s.id === id)!);
+    directions.set(
+      from + '>' + to,
+      parts
+        .map(({ from: a, to: b }) => {
+          if (a.u === b.u) {
+            return b.v > a.v ? 'down' : 'up';
+          }
+          return b.u > a.u ? 'right' : 'left';
+        })
+        .join(' '),
+    );
     const start = parts[0]!;
     if (right) {
       expect(start.to.u).toBeGreaterThan(start.from.u);
@@ -87,6 +125,20 @@ function audit(d: PlanDiagram) {
       expect(parts.every((s) => s.from.u >= axis && s.to.u <= center(step('done')))).toBe(true);
     }
   }
+  expect(Object.fromEntries(directions)).toEqual({
+    'work>q': 'down',
+    'q>send': 'down',
+    'q>skip': 'right down',
+    'send>more': 'down down',
+    'skip>more': 'down left down',
+    'more>back': 'down',
+    'more>next': 'right down',
+    'done>end': 'down',
+    'title>work': 'down down',
+    'title>done': 'down right down',
+    'title>back': 'down left down right up',
+    'title>next': 'down left down right right up',
+  });
   // Multiset, including every shared prefix, the merge and all private runs.
   expect([...owners.values()].map((group) => group.sort().join()).sort()).toEqual(
     [
@@ -233,4 +285,50 @@ it('rejects broken ownership and notation even where generic geometry could stil
   expect(
     damaged((d) => Object.assign(d.segments[2]!.to, { u: center(d.steps[8]!) + 1 })),
   ).toThrow();
+});
+
+it('distinguishes a legal rectangular side port from an allowed approach to an action', () => {
+  const { diagram } = drawSheet(source, 1);
+  const skip = diagram.steps.find((s) => s.id === 'skip')!;
+  const q = diagram.steps.find((s) => s.id === 'q')!;
+  const out = diagram.segments[2]!,
+    turn = diagram.segments[3]!;
+  const down = diagram.segments[6]!,
+    join = diagram.segments[7]!;
+  // Keep the action on the question row and turn the two runs into a straight line.
+  Object.assign(skip, { u: 3.125, v: q.v });
+  Object.assign(skip.ports[0]!, { u: 0, v: 0.5, side: 'uMin' });
+  Object.assign(out.to, { u: 2.75 });
+  Object.assign(turn.from, { u: 2.75 });
+  Object.assign(turn.to, { u: skip.u, v: out.from.v });
+  Object.assign(diagram.connections[2]!.exit!, { u: (out.from.u + out.to.u) / 2 });
+  Object.assign(down.from, { u: center(skip), v: bottom(skip) });
+  Object.assign(down.to, { u: center(skip) });
+  Object.assign(join.from, { u: center(skip) });
+  layoutDiagram(diagram, (d) => d);
+  expect(() => audit(diagram)).toThrow(/skip ports/);
+});
+
+it('bounds the frame before return searches and accepts the last linear sheet that fits', () => {
+  function sheet(count: number, repeat = false) {
+    const branches = Array.from({ length: count - 1 }, (_, i) => {
+      const id = 'b' + i;
+      const to = i === count - 2 ? 'done' : 'b' + (i + 1);
+      const next = address('a' + i, to);
+      const exit = repeat
+        ? {
+            ...loop,
+            id: 'q' + i,
+            down: { actions: [], address: next },
+            right: { actions: [], address: address('r' + i, 'b0') },
+          }
+        : next;
+      return { id, text: id, body: [], exit };
+    });
+    return { title, branches: [...branches, done] };
+  }
+  const { diagram } = drawSheet(sheet(175), 1);
+  expect(diagram.connections.reduce((sum, c) => sum + c.segments.length, 0)).toBe(31_671);
+  expect(() => drawSheet(sheet(176), 1)).toThrow(/branches.*reference budget.*frame/);
+  expect(() => drawSheet(sheet(2000, true), 1)).toThrow(/branches.*reference budget.*frame/);
 });

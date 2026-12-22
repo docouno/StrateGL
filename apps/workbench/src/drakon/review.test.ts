@@ -168,3 +168,42 @@ it('rejects invalid edits before tracing and fails closed on broken paths or mis
   Object.assign(release.target, { entityId: 'release' });
   expect(() => traceCase(plan, 'Current')).toThrow(/visit limit/);
 });
+
+it.each(['Guarded', 'Inverted'] as const)(
+  'reads %s predicates and polarity independently of the wording',
+  (edition) => {
+    const data = loadMap(edition);
+    const original = drawSheet(data, 1);
+    const retry = data.branches[0]!.exit;
+    const guard = data.branches[1]!.body[0]!;
+    const labels = new Map([
+      ['retry', 'Try again?'],
+      ['guard', edition === 'Guarded' ? 'Was the request cancelled?' : 'Is it still current?'],
+    ]);
+    Object.assign(retry, { text: labels.get('retry') });
+    Object.assign(guard, { text: labels.get('guard') });
+    const reworded = drawSheet(data, 2);
+    for (const scenario of ['Late', 'Current', 'Retry'] as const) {
+      const expected = traceCase(original, scenario);
+      const visits = expected.visits.map((v) => ({ ...v, text: labels.get(v.id) ?? v.text }));
+      expect(traceCase(reworded, scenario)).toEqual({ ...expected, visits });
+    }
+  },
+);
+
+it('keeps the installed sheet and trace independent of later edits to the source', () => {
+  const input = loadMap('Guarded');
+  const current = drawSheet(input, 1);
+  const trace = traceCase(current, 'Late');
+  expect(trace.visible).toBe('B');
+  Object.assign(input.branches[1]!.body[0]!, { predicateKey: 'current' });
+  Object.assign(input.branches[1]!, { text: 'New name' });
+  const { exit } = input.branches[0]!;
+  if (exit.kind !== 'split') {
+    throw new Error('Expected split');
+  }
+  Object.assign(exit.right.address, { target: 'removed' });
+  expect(() => drawSheet(input, 2)).toThrow(/missing-address at retryAddr/);
+  expect(current).toEqual(drawSheet(loadMap('Guarded'), 1));
+  expect(traceCase(current, 'Late')).toEqual(trace);
+});
