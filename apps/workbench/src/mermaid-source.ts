@@ -20,8 +20,10 @@ interface Edge {
   line: number;
 }
 
+type Exit = Edge & { label: string };
+
 interface Branch {
-  exit: Edge;
+  exit: Exit;
   steps: string[];
   path: string[];
 }
@@ -136,14 +138,14 @@ function decompose(steps: Map<string, Step>, edges: Edge[], header: number): Flo
   const decision = check.id;
   const incoming = new Set<string>();
   const next = new Map<string, Edge>();
-  const exits: Edge[] = [];
+  const exits: Exit[] = [];
   for (const edge of edges) {
     incoming.add(edge.to);
     if (edge.from === decision) {
       if (!edge.label || exits.length === 2) {
         reject(edge.line, decision + ' needs exactly two labeled exits.');
       }
-      exits.push(edge);
+      exits.push({ ...edge, label: edge.label });
     } else {
       if (edge.label || next.has(edge.from)) {
         reject(edge.line, edge.from + ' allows only one unlabeled outgoing arrow.');
@@ -165,10 +167,11 @@ function decompose(steps: Map<string, Step>, edges: Edge[], header: number): Flo
   // With one fork and at most one successor elsewhere, two complete walks
   // determine the common prefix, the private steps and any shared suffix.
   const used = new Set<string>();
-  function follow(exit: Edge): Branch {
+  const root = start.id;
+  function follow(exit: Exit): Branch {
     const visited = new Set<string>();
     const path: string[] = [];
-    let id = start!.id;
+    let id = root;
     for (;;) {
       if (visited.has(id)) {
         reject(steps.get(id)!.line, 'Cycle through ' + id + '.');
