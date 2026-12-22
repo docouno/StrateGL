@@ -1,4 +1,4 @@
-import { Fragment, useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import {
   revisions,
   scenarios,
@@ -46,9 +46,10 @@ export function ReviewControls({
   session: WorkbenchSession;
 }) {
   const { plan, trace } = source;
+  const [restoreFocus, setRestoreFocus] = useState(false);
   const { branches, targets } = plan.algorithm;
   return (
-    <div className="plan-actions review-actions">
+    <div key={plan.diagram.containerId} className="plan-actions review-actions">
       <fieldset>
         <legend>Source</legend>
         <div className="choices">
@@ -56,7 +57,11 @@ export function ReviewControls({
             <button
               key={revision}
               aria-pressed={revision === plan.revision}
-              onClick={() => session.editPlan(plan, revision)}
+              autoFocus={restoreFocus && revision === plan.revision}
+              onClick={(event) => {
+                session.editPlan(plan, revision);
+                setRestoreFocus(event.currentTarget.matches(':focus'));
+              }}
             >
               {revision}
             </button>
@@ -64,87 +69,83 @@ export function ReviewControls({
         </div>
         <p>{change[plan.revision]}</p>
       </fieldset>
-      {/* Keep the edition buttons focused, but never carry a pending press
-          on a document command across an installation. */}
-      <Fragment key={plan.diagram.containerId}>
-        <fieldset>
-          <legend>Trace case</legend>
-          <div className="choices">
-            <button aria-pressed={!trace} onClick={() => session.review(plan, null)}>
-              Off
+      <fieldset>
+        <legend>Trace case</legend>
+        <div className="choices">
+          <button aria-pressed={!trace} onClick={() => session.review(plan, null)}>
+            Off
+          </button>
+          {scenarios.map((scenario) => (
+            <button
+              key={scenario}
+              aria-pressed={trace?.scenario === scenario}
+              onClick={() => session.review(plan, scenario)}
+            >
+              {scenario}
             </button>
-            {scenarios.map((scenario) => (
-              <button
-                key={scenario}
-                aria-pressed={trace?.scenario === scenario}
-                onClick={() => session.review(plan, scenario)}
-              >
-                {scenario}
-              </button>
-            ))}
-          </div>
-          {trace && (
-            <p className="review-result" role="status">
-              {facts[trace.scenario]} <strong>Visible map {trace.visible}</strong>
-            </p>
-          )}
-        </fieldset>
-        <div className="choices" role="group" aria-label="Sheet view">
-          <button onClick={() => session.fitPlan(plan)}>Fit</button>
-          <button onClick={() => session.readPlan(plan)}>Read</button>
+          ))}
         </div>
         {trace && (
-          <ol key={trace.scenario} className="visits" aria-label="Visits">
-            {trace.visits.map(({ id, text, answer, target }, i) => (
-              <li key={i}>
-                <button onClick={() => session.readPlan(plan, id)}>
-                  {target ? 'Address to ' + text : text}
-                  {answer && <strong>{answer}</strong>}
-                </button>
-              </li>
-            ))}
-          </ol>
+          <p className="review-result" role="status">
+            {facts[trace.scenario]} <strong>Visible map {trace.visible}</strong>
+          </p>
         )}
-        <p>Branch names point down. Addresses point up. A crossbar marks a return.</p>
-        <fieldset>
-          <legend>Branch names</legend>
-          <div className="choices">
-            {branches.map(({ id, text }) => (
-              <button
-                key={id}
-                aria-label={'Branch ' + text}
-                onClick={() => session.readPlan(plan, id)}
-              >
-                {text}
+      </fieldset>
+      <div className="choices" role="group" aria-label="Sheet view">
+        <button onClick={() => session.fitPlan(plan)}>Fit</button>
+        <button onClick={() => session.readPlan(plan)}>Read</button>
+      </div>
+      {trace && (
+        <ol key={trace.scenario} className="visits" aria-label="Visits">
+          {trace.visits.map(({ id, text, answer, target }, i) => (
+            <li key={i}>
+              <button onClick={() => session.readPlan(plan, id)}>
+                {target ? 'Address to ' + text : text}
+                {answer && <strong>{answer}</strong>}
               </button>
-            ))}
-          </div>
-        </fieldset>
-        <fieldset>
-          <legend>Addresses</legend>
-          <div className="choices">
-            {[...targets].map(([id, target]) => (
-              <button
-                key={id}
-                aria-label={'Address to ' + target.text}
-                onClick={() => session.readPlan(plan, id)}
-              >
-                {target.text}
-              </button>
-            ))}
-          </div>
-        </fieldset>
-        <fieldset>
-          <legend>Try an invalid edit</legend>
-          <div className="choices">
-            {(['Missing address', 'Unsupported loop'] as const).map((probe) => (
-              <button key={probe} onClick={() => session.editPlan(plan, plan.revision, probe)}>
-                {probe}
-              </button>
-            ))}
-          </div>
-        </fieldset>
-      </Fragment>
+            </li>
+          ))}
+        </ol>
+      )}
+      <p>Branch names point down. Addresses point up. A crossbar marks a return.</p>
+      <fieldset>
+        <legend>Branch names</legend>
+        <div className="choices">
+          {branches.map(({ id, text }) => (
+            <button
+              key={id}
+              aria-label={'Branch ' + text}
+              onClick={() => session.readPlan(plan, id)}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Addresses</legend>
+        <div className="choices">
+          {[...targets].map(([id, target]) => (
+            <button
+              key={id}
+              aria-label={'Address to ' + target.text}
+              onClick={() => session.readPlan(plan, id)}
+            >
+              {target.text}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Try an invalid edit</legend>
+        <div className="choices">
+          {(['Missing address', 'Unsupported loop'] as const).map((probe) => (
+            <button key={probe} onClick={() => session.editPlan(plan, plan.revision, probe)}>
+              {probe}
+            </button>
+          ))}
+        </div>
+      </fieldset>
     </div>
   );
 }

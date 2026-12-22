@@ -331,6 +331,39 @@ test('keeps overview and the chosen step clear of expanded metrics', async ({ pa
   );
 });
 
+test('cancels the old switch press without losing the new trace or keyboard focus', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await button(page, 'Switch to B').hover();
+  await page.mouse.down();
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Switch to A')).toBeFocused();
+  await press(page, 'Yes');
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(button(page, 'Yes')).toBeFocused();
+  await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Switch to A')).toBeVisible();
+});
+
+test('keeps focus handed to the surface during a revision change', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await press(page, 'Skip');
+  await page.evaluate(() => {
+    const interaction = window.appTrace.interaction!();
+    const stop = interaction.subscribe(() => {
+      if (interaction.focusedId === null) {
+        stop();
+        document.querySelector<HTMLElement>('[role="application"]')!.focus();
+      }
+    });
+  });
+  await press(page, 'Switch to B');
+  await expect(button(page, 'Switch to A')).toBeVisible();
+  await expect(page.getByRole('application')).toBeFocused();
+});
+
 test('cancels presses on the previous revision when switching the plan', async ({ page }) => {
   await openApp(page, 'scene=routed-plan&drawer=controls');
   for (const [command, revision] of [

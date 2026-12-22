@@ -471,6 +471,20 @@ test('cancels the overview press when keyboard input installs another edition', 
   await centered(page, 'retryAddr');
 });
 
+test('keeps the keyboard edition when a source button is still held', async ({ page }) => {
+  await openApp(page, query);
+  await press(page, 'Late');
+  await button(page, 'Before').hover();
+  await page.mouse.down();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Guarded')).toBeFocused();
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('Visible map B')).toBeVisible();
+});
+
 test('keeps the incoming drawer when a step selection navigates to the review', async ({
   page,
 }) => {

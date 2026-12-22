@@ -1,4 +1,4 @@
-import { Fragment, useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
@@ -70,51 +70,56 @@ function EdgeControls({
 
 function PlanControls({ session, source }: { session: WorkbenchSession; source: ForkView }) {
   const { plan } = source;
+  // A new sheet cancels held presses, including the switch itself.
+  // Restore focus only if the button kept it through the edit.
+  const [restoreFocus, setRestoreFocus] = useState(false);
   return (
-    <div className="plan-actions">
+    <div key={plan.diagram.containerId} className="plan-actions">
       <fieldset>
         <legend>Revision {plan.revision}</legend>
         <div className="choices">
-          <button onClick={() => session.editPlan(plan)}>
+          <button
+            autoFocus={restoreFocus}
+            onClick={(event) => {
+              session.editPlan(plan);
+              setRestoreFocus(event.currentTarget.matches(':focus'));
+            }}
+          >
             Switch to {plan.revision === 'A' ? 'B' : 'A'}
           </button>
-          <button key={plan.diagram.containerId} onClick={() => session.readPlan(plan)}>
-            Read plan
+          <button onClick={() => session.readPlan(plan)}>Read plan</button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Trace path</legend>
+        <div className="choices">
+          {([0, 1] as const).map((index) => (
+            <button
+              key={index}
+              aria-pressed={source.branch === index}
+              onClick={() => session.tracePlan(plan, index)}
+            >
+              {plan.branches[index].exit}
+            </button>
+          ))}
+          <button
+            aria-pressed={source.branch === null}
+            onClick={() => session.tracePlan(plan, null)}
+          >
+            Clear
           </button>
         </div>
       </fieldset>
-      <Fragment key={plan.diagram.containerId}>
-        <fieldset>
-          <legend>Trace path</legend>
-          <div className="choices">
-            {([0, 1] as const).map((index) => (
-              <button
-                key={index}
-                aria-pressed={source.branch === index}
-                onClick={() => session.tracePlan(plan, index)}
-              >
-                {plan.branches[index].exit}
-              </button>
-            ))}
-            <button
-              aria-pressed={source.branch === null}
-              onClick={() => session.tracePlan(plan, null)}
-            >
-              Clear
+      <fieldset>
+        <legend>Go to step</legend>
+        <div className="choices plan-steps">
+          {plan.diagram.steps.map(({ id, text }) => (
+            <button key={id} onClick={() => session.readPlan(plan, id)}>
+              {text}
             </button>
-          </div>
-        </fieldset>
-        <fieldset>
-          <legend>Go to step</legend>
-          <div className="choices plan-steps">
-            {plan.diagram.steps.map(({ id, text }) => (
-              <button key={id} onClick={() => session.readPlan(plan, id)}>
-                {text}
-              </button>
-            ))}
-          </div>
-        </fieldset>
-      </Fragment>
+          ))}
+        </div>
+      </fieldset>
     </div>
   );
 }
