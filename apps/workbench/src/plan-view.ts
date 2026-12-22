@@ -1,30 +1,37 @@
-import type { Engine } from 'strategl';
+import type { Engine, RenderBackendState } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import type { Revision, RoutedPlan } from './routed-plan.js';
+import type { MermaidPlan } from './mermaid-plan.js';
+import type { RoutedPlan } from './routed-plan.js';
+
+export type Plan = RoutedPlan | MermaidPlan;
 
 export interface PlanState {
   kind: 'diagram';
-  plan: RoutedPlan;
+  plan: Plan;
+  shown: boolean;
+  draft: string | null;
   branch: 0 | 1 | null;
   overview: boolean;
   error: string | null;
 }
 
-// setScene can notify listeners before returning, even when a listener
-// throws. The installed targets identify which names and paths are live.
-export function installedRevision(engine: Engine): Revision | null {
-  const skip = engine.interaction.getTarget('skip');
-  const hold = engine.interaction.getTarget('hold');
-  if (skip && !hold) {
-    return 'A';
+export function planStatus({ plan, draft, error, shown }: PlanState, backend: RenderBackendState) {
+  const change = draft === null ? '' : error ? 'Draft rejected. ' : 'Unapplied draft. ';
+  const id = 'revision ' + plan.revision;
+  if (backend !== 'ready') {
+    return change + 'Image unavailable for ' + id + '.';
   }
-  if (hold && !skip) {
-    return 'B';
-  }
-  return null;
+  return change + (shown ? 'Showing ' + id + '.' : 'Installed ' + id + '. Waiting for a frame.');
 }
 
-export function readPlan(engine: Engine, host: HTMLElement, { diagram }: RoutedPlan, id?: string) {
+// A listener can throw after publication. Only the live targets identify
+// the installed document, even when an edit preserved every step ID.
+export function hasPlan(engine: Engine, plan: Plan) {
+  const id = plan.preset === 'mermaid-flowchart' ? plan.diagram.containerId : plan.branches[1].step;
+  return engine.interaction.getTarget(id) !== null;
+}
+
+export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, id?: string) {
   const { interaction } = engine;
   const root = interaction.getTarget(diagram.containerId)!.bounds;
   const zoom = diagramReadingZoom;

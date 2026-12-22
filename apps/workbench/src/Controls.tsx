@@ -2,7 +2,8 @@ import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
-import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
+import { planStatus } from './plan-view.js';
+import { isPlan, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
@@ -69,29 +70,68 @@ function EdgeControls({
 function PlanControls({
   session,
   source,
+  backend,
   onFocused,
 }: {
   session: WorkbenchSession;
+  backend: RenderBackendState;
   source: Extract<SourceState, { kind: 'diagram' }>;
   onFocused: ((widthCss: number) => void) | undefined;
 }) {
+  const { plan, draft, error } = source;
+  const editable = plan.preset === 'mermaid-flowchart';
+  const errorId = useId();
   function read(id?: string) {
     const width = session.readPlan(id);
     onFocused?.(width);
   }
   return (
     <div className="plan-actions">
-      <fieldset>
-        <legend>Revision {source.plan.revision}</legend>
+      {editable && (
+        <label>
+          Mermaid source
+          <textarea
+            spellCheck={false}
+            autoCapitalize="off"
+            autoComplete="off"
+            aria-invalid={draft !== null && !!error}
+            aria-describedby={error ? errorId : undefined}
+            rows={7}
+            value={draft ?? plan.text}
+            onChange={(event) => session.updateDraft(event.target.value)}
+          />
+        </label>
+      )}
+      {error && (
+        <p id={errorId} role="alert">
+          {error}
+        </p>
+      )}
+      {editable && <p className="draft-hint">Edits last until you leave this example or reload.</p>}
+      <fieldset disabled={backend !== 'ready'}>
+        <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
         <div className="choices">
-          <button onClick={() => session.editPlan()}>
-            Switch to {source.plan.revision === 'A' ? 'B' : 'A'}
-          </button>
+          {editable ? (
+            <button
+              disabled={draft === null}
+              onClick={() => {
+                const width = session.editPlan();
+                if (width !== undefined) {
+                  onFocused?.(width);
+                }
+              }}
+            >
+              Apply
+            </button>
+          ) : (
+            <button onClick={() => session.editPlan()}>
+              Switch to {plan.revision === 'A' ? 'B' : 'A'}
+            </button>
+          )}
           <button onClick={() => read()}>Read plan</button>
         </div>
       </fieldset>
-      {source.error && <p role="alert">{source.error}</p>}
-      <fieldset>
+      <fieldset disabled={backend !== 'ready'}>
         <legend>Trace path</legend>
         <div className="choices">
           {([0, 1] as const).map((index) => (
@@ -100,7 +140,8 @@ function PlanControls({
               aria-pressed={source.branch === index}
               onClick={() => session.tracePlan(index)}
             >
-              {source.plan.branches[index].exit}
+              {plan.branches[index].exit}
+              {editable && ' → ' + plan.branches[index].step}
             </button>
           ))}
           <button aria-pressed={source.branch === null} onClick={() => session.tracePlan(null)}>
@@ -108,12 +149,13 @@ function PlanControls({
           </button>
         </div>
       </fieldset>
-      <fieldset>
+      <fieldset disabled={backend !== 'ready'}>
         <legend>Go to step</legend>
         <div className="choices plan-steps">
-          {source.plan.diagram.steps.map(({ id, text }) => (
+          {plan.diagram.steps.map(({ id, text }) => (
             <button key={id} onClick={() => read(id)}>
               {text}
+              {editable && ' · ' + id}
             </button>
           ))}
         </div>
@@ -199,9 +241,22 @@ export function Controls({
             Labels
           </label>
         )}
-        {settings.scene === 'routed-plan' &&
+        {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
-            <PlanControls session={session} source={source} onFocused={onPlanFocused} />
+            <PlanControls
+              session={session}
+              source={source}
+              backend={backend}
+              onFocused={onPlanFocused}
+            />
+          ) : source?.kind === 'unavailable' ? (
+            <div className="plan-actions">
+              <p role="alert">Diagram unavailable.</p>
+              <label>
+                Mermaid source
+                <textarea rows={7} readOnly value={source.text} />
+              </label>
+            </div>
           ) : (
             <p role="status">Diagram unavailable.</p>
           ))}
@@ -226,7 +281,7 @@ export function Controls({
       </section>
       <section>
         <h2>Viewport</h2>
-        <fieldset disabled={failed || settings.scene === 'routed-plan'}>
+        <fieldset disabled={failed || isPlan(settings.scene)}>
           <legend>Projection</legend>
           <div className="choices">
             {(['isometric', 'plan'] as const).map((mode) => (

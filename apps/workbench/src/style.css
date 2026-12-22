@@ -73,6 +73,7 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 select:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
@@ -167,6 +168,7 @@ a:focus-visible {
   accent-color: var(--accent);
 }
 .map-jump input,
+.plan-actions textarea,
 .controls select {
   width: 100%;
   padding: 9px;
@@ -207,6 +209,66 @@ a:focus-visible {
 }
 .plan-actions {
   margin-top: 16px;
+}
+.plan-actions textarea {
+  min-width: 0;
+  resize: vertical;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  tab-size: 2;
+}
+.plan-actions fieldset,
+.plan-actions button {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.plan-actions p[role='alert'] {
+  color: #ffce99;
+  overflow-wrap: anywhere;
+}
+.plan-actions .draft-hint {
+  font-size: 12px;
+}
+.plan-notice,
+.asset-notice {
+  padding: 8px 12px;
+  color: #ffce99;
+  background: var(--panel);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.plan-notice {
+  position: absolute;
+  top: 16px;
+  left: 260px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  pointer-events: none;
+}
+.asset-notice {
+  display: none;
+}
+@media (max-width: 1080px) {
+  .brand:has(+ .plan-notice) {
+    display: none;
+  }
+  .plan-notice {
+    left: 16px;
+    max-width: calc(100vw - 395px);
+  }
+  .plan-notice:has(~ .panel.closed) {
+    max-width: calc(100vw - 210px);
+  }
+}
+@media (max-width: 760px) {
+  .plan-notice:has(~ .panel.open) {
+    display: none;
+  }
+  .asset-notice {
+    display: block;
+  }
 }
 .plan-steps {
   flex-wrap: wrap;
@@ -331,6 +393,17 @@ a:focus-visible {
   .panel,
   .run-state {
     top: 8px;
+  }
+  .plan-notice:has(~ .panel.closed) {
+    top: 8px;
+    left: 8px;
+    max-width: calc(100vw - 175px);
+    padding: 4px 8px;
+    font-size: 12px;
+    line-height: 1.25;
+  }
+  .plan-notice + .plan-overview {
+    top: 84px;
   }
   .plan-overview {
     top: 54px;

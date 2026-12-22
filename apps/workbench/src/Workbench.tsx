@@ -8,7 +8,8 @@ import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { parseSettings, serializeSettings, type Settings } from './settings.js';
+import { planStatus } from './plan-view.js';
+import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -82,7 +83,7 @@ export function Workbench({
       }
       try {
         const initial = latest.current;
-        if (initial.scene === 'routed-plan') {
+        if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
         owned = openSession(
@@ -143,10 +144,10 @@ export function Workbench({
       }
       const previous = latest.current;
       const next = { ...previous, ...patch };
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         next.mode = 'plan';
       } else {
-        if (previous.scene === 'routed-plan' && !patch.mode) {
+        if (isPlan(previous.scene) && !patch.mode) {
           next.mode = mapMode.current;
         }
         mapMode.current = next.mode;
@@ -168,7 +169,7 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         writeLocation(next);
       } else {
         mapMode.current = next.mode;
@@ -327,12 +328,20 @@ export function Workbench({
       }
     }
   }
-  const available =
-    settings.scene === 'routed-plan'
-      ? source?.kind === 'diagram'
-      : settings.scene !== 'precomputed' || mapState === 'ready';
+  const available = isPlan(settings.scene)
+    ? source?.kind === 'diagram'
+    : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+  const notice =
+    !running &&
+    settings.scene === 'mermaid-flowchart' &&
+    (source?.kind === 'unavailable'
+      ? 'Diagram unavailable.'
+      : source?.kind === 'diagram' &&
+          (source.draft !== null || !source.shown || backend !== 'ready')
+        ? planStatus(source, backend)
+        : null);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
@@ -344,7 +353,12 @@ export function Workbench({
         </span>
         StrateGL<span className="brand-product">Workbench</span>
       </h1>
-      {!running && !failed && source?.kind === 'diagram' && source.overview && (
+      {notice && (
+        <span className="plan-notice" role="status">
+          {notice}
+        </span>
+      )}
+      {!running && backend === 'ready' && source?.kind === 'diagram' && source.overview && (
         <button
           className="plan-overview"
           onClick={() => {
@@ -394,9 +408,10 @@ export function Workbench({
               </button>
             )}
           </nav>
+          {drawer === 'assets' && notice && <span className="asset-notice">{notice}</span>}
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' || settings.scene === 'routed-plan' ? (
+            (settings.scene === 'precomputed' || isPlan(settings.scene) ? (
               available ? (
                 <Assets
                   engine={session.engine}
@@ -409,7 +424,7 @@ export function Workbench({
               ) : (
                 <div className="controls-scroll">
                   <p className="assets-wait">
-                    {settings.scene === 'routed-plan'
+                    {isPlan(settings.scene)
                       ? 'Diagram unavailable.'
                       : mapLoading
                         ? 'Specimens will appear when the precomputed overview is ready.'

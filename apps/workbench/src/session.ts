@@ -6,11 +6,12 @@ import {
   type SceneSnapshot,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import { installedRevision, readPlan, type PlanState } from './plan-view.js';
-import { routedPlan, type RoutedPlan } from './routed-plan.js';
+import { hasPlan, readPlan, type Plan, type PlanState } from './plan-view.js';
+import { mermaidPlan } from './mermaid-plan.js';
+import { routedPlan } from './routed-plan.js';
 import { observeFrame, observePlan, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
-import type { Settings } from './settings.js';
+import { isPlan, type Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
 function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
@@ -25,6 +26,7 @@ function reducedMotion({ motion }: Settings) {
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
   | PlanState
+  | { kind: 'unavailable'; text: string }
   | { kind: 'graph'; state: GraphState | null }
   | { kind: 'precomputed'; state: PyramidState['state'] }
   | { kind: 'placed'; routes: SceneSnapshot['edges'] | null }
@@ -40,6 +42,10 @@ export function openSession(
   onSource: (source: SourceState) => void,
 ) {
   let grant = 1;
+  let editing = false;
+  let applied = initial;
+  let sceneFrameId = 0;
+  let backend: RenderBackendState = 'pending';
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
     initial.scene,
     grant,
@@ -57,10 +63,23 @@ export function openSession(
     source = next;
     onSource(next);
   }
-  function publishInstalled(error: string | null = null) {
+  function withdrawPlan(plan: Plan, draft: string | null) {
+    prepared = null;
+    publish(
+      plan.preset === 'mermaid-flowchart'
+        ? { kind: 'unavailable', text: draft ?? plan.text }
+        : null,
+    );
+  }
+
+  function publishInstalled(error: string | null = null, draft: string | null = null) {
     if (prepared?.kind === 'diagram') {
-      publish({ kind: 'diagram', plan: prepared, overview: false, branch: null, error });
-      observePlan(prepared);
+      const plan = prepared;
+      sceneFrameId = engine.getStats().frameId;
+      publish({ kind: 'diagram', plan, shown: false, draft, overview: false, branch: null, error });
+      if (active && prepared === plan) {
+        observePlan(plan);
+      }
     } else if (prepared?.kind === 'placed') {
       publish({
         kind: 'placed',
@@ -105,19 +124,24 @@ export function openSession(
     monochrome: initial.mono,
     labelsVisible: initial.labels,
     reducedMotion: reducedMotion(initial),
-    onFrame() {
+    onFrame(frameId) {
       const submittedAt = performance.now();
       if (active) {
+        const plan = currentPlan()?.plan;
         observeFrame(engine, submittedAt);
+        if (!active) {
+          return;
+        }
         frameListener?.(submittedAt);
-        // During the benchmark the engine presents its own maps.
-        if (source?.kind === 'diagram' && !frameListener) {
+        // An observer can replace the sheet or navigate before we return.
+        const current = plan && currentPlan();
+        if (current && current.plan === plan && frameId > sceneFrameId) {
           const start = engine.project(0, 0, 0, ruler).x;
           const pitch = engine.project(1, 0, 0, ruler).x - start;
           // Subtracting two projected positions can lose a fraction of a CSS pixel on pan.
           const overview = pitch + 1e-9 < diagramReadingZoom;
-          if (overview !== source.overview) {
-            publish({ ...source, overview });
+          if (!current.shown || overview !== current.overview) {
+            publish({ ...current, shown: true, overview });
           }
         }
         hud.frame(
@@ -153,6 +177,13 @@ export function openSession(
     },
     onStateChange(state) {
       if (active) {
+        backend = state;
+        if (source?.kind === 'diagram' && state !== 'failed') {
+          sceneFrameId = engine.getStats().frameId;
+          if (source.shown) {
+            publish({ ...source, shown: false });
+          }
+        }
         // Leaving the source can synchronously render its disabled controls.
         hud.state(
           state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
@@ -161,8 +192,9 @@ export function openSession(
           prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
-          if (
-            source?.kind === 'diagram' ||
+          if (source?.kind === 'diagram') {
+            withdrawPlan(source.plan, source.draft);
+          } else if (
             source?.kind === 'precomputed' ||
             (source?.kind === 'graph' && source.state?.stage !== 'failed')
           ) {
@@ -203,24 +235,27 @@ export function openSession(
 
   window.__observeWorkbench?.({ type: 'mount', engine });
   hud.attach(engine, host);
-  onState(engine.getStats().state);
+  backend = engine.getStats().state;
+  onState(backend);
   publishInstalled();
   if (prepared.kind === 'placed') {
     observeScene(initial, prepared);
   }
   resetView(initial);
-  let applied = initial;
-  let sceneFrameId = engine.getStats().frameId;
+  sceneFrameId = engine.getStats().frameId;
   let pending: { settings: Settings; action: Action } | null = null;
 
   function installSource(settings: Settings, replace: boolean) {
+    const restorePlan = !replace && source?.kind === 'diagram' ? source : null;
     const wasPrecomputed = prepared?.kind === 'precomputed';
-    publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    if (!restorePlan) {
+      publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    }
     if (replace) {
       const next = prepareSource(settings.scene, ++grant, onMapAbort);
       // Local presets have independent IDs. Switching sources or graphs already clears interaction.
       if (
-        (prepared?.kind === 'placed' || prepared?.kind === 'diagram') &&
+        (prepared?.kind === 'placed' || isPlan(applied.scene)) &&
         (next.kind === 'placed' || next.kind === 'diagram')
       ) {
         engine.interaction.clearSelection();
@@ -242,62 +277,106 @@ export function openSession(
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(prepared.scene, prepared.options);
     } else {
-      if (prepared.kind === 'diagram') {
-        engine.setScene(prepared.diagram);
-      } else {
-        engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
-      }
-      if (!prepared) {
-        return;
-      }
       if (wasPrecomputed) {
         hud.clearFrame();
       }
-      sceneFrameId = engine.getStats().frameId;
-      publishInstalled();
-      if (prepared.kind === 'placed') {
+      if (prepared.kind === 'diagram') {
+        installPlan(prepared, restorePlan);
+      } else {
+        engine.setScene(prepared.snapshot, sceneOptions(prepared, settings));
+        if (!prepared) {
+          return;
+        }
+        sceneFrameId = engine.getStats().frameId;
+        publishInstalled();
         observeScene(settings, prepared);
       }
     }
   }
 
-  let editing = false;
-  function editPlan() {
-    if (!active || editing || source?.kind !== 'diagram') {
-      return;
-    }
-    const previous = source;
-    let next: RoutedPlan | undefined;
+  // The benchmark owns the scene between frame subscriptions too.
+  function currentPlan() {
+    return source?.kind === 'diagram' &&
+      source.plan === prepared &&
+      applied.scene === source.plan.preset &&
+      active &&
+      !editing &&
+      !frameListener &&
+      !stateListener &&
+      backend === 'ready'
+      ? source
+      : null;
+  }
+
+  function installPlan(next: Plan, previous: PlanState | null) {
+    const expected = prepared;
+    const edit = previous !== null && previous.plan !== next;
     let error: string | null = null;
-    editing = true;
     try {
-      next = routedPlan(previous.plan.revision === 'A' ? 'B' : 'A', ++grant);
       engine.setScene(next.diagram);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : String(reason);
-    } finally {
-      editing = false;
     }
-    if (!active || prepared !== previous.plan || engine.getStats().state === 'failed') {
+    if (!active || prepared !== expected) {
       return;
     }
-    const installed = installedRevision(engine);
-    if (installed === previous.plan.revision) {
+    if (engine.getStats().state === 'failed') {
+      withdrawPlan(next, previous?.draft ?? null);
+      return;
+    }
+    const installed = hasPlan(engine, next);
+    const retained = edit && hasPlan(engine, previous.plan);
+    if (!installed && retained && source?.kind === 'diagram') {
       publish({
-        ...previous,
+        ...source,
         error: 'Edit rejected. ' + (error ?? 'The previous revision is still active.'),
       });
       return;
     }
-    if (!next || installed !== next.revision) {
-      prepared = null;
-      publish(null);
+    if (!installed || retained) {
+      withdrawPlan(next, previous?.draft ?? null);
       return;
     }
     prepared = next;
-    sceneFrameId = engine.getStats().frameId;
-    readPlan(engine, host, next);
-    publishInstalled(error === null ? null : 'Notification failed. ' + error);
+    const width = edit ? readPlan(engine, host, next) : undefined;
+    const restored = edit ? null : previous;
+    publishInstalled(
+      error === null ? restored?.error : 'Notification failed. ' + error,
+      restored?.draft,
+    );
+    return width;
+  }
+
+  function editPlan() {
+    const current = currentPlan();
+    if (!current) {
+      return;
+    }
+    const { plan, draft } = current;
+    editing = true;
+    try {
+      let next: Plan;
+      try {
+        if (plan.preset === 'mermaid-flowchart') {
+          if (draft === null) {
+            return;
+          }
+          next = mermaidPlan(draft, ++grant);
+        } else {
+          next = routedPlan(plan.revision === 'A' ? 'B' : 'A', ++grant);
+        }
+      } catch (reason) {
+        const message =
+          reason instanceof SyntaxError
+            ? reason.message
+            : 'Could not build the diagram. ' + String(reason);
+        publish({ ...current, error: 'Edit rejected. ' + message });
+        return;
+      }
+      return installPlan(next, current);
+    } finally {
+      editing = false;
+    }
   }
 
   function applySettings(settings: Settings, action: Action) {
@@ -334,6 +413,9 @@ export function openSession(
     } else if (renamed && prepared?.kind === 'placed') {
       engine.setLabels(dictionary[settings.names]);
       observeScene(settings, prepared);
+    }
+    if (!active || backend === 'failed') {
+      return;
     }
     if (toggled || restoreScene) {
       engine.setLabelsVisible(settings.labels);
@@ -384,18 +466,29 @@ export function openSession(
       return sceneFrameId;
     },
     editPlan,
-    tracePlan(branch: PlanState['branch']) {
-      if (!active || editing || source?.kind !== 'diagram') {
-        return;
+    updateDraft(text: string) {
+      if (
+        active &&
+        !editing &&
+        source?.kind === 'diagram' &&
+        source.plan.preset === 'mermaid-flowchart'
+      ) {
+        publish({ ...source, draft: text === source.plan.text ? null : text, error: null });
       }
-      engine.setDiagramHighlight(branch === null ? [] : source.plan.paths[branch]!);
-      publish({ ...source, branch });
+    },
+    tracePlan(branch: PlanState['branch']) {
+      const current = currentPlan();
+      if (current) {
+        engine.setDiagramHighlight(branch === null ? [] : current.plan.paths[branch]);
+        publish({ ...current, branch });
+      }
     },
     readPlan(id?: string) {
-      if (!active || editing || source?.kind !== 'diagram') {
+      const current = currentPlan();
+      if (!current) {
         return 0;
       }
-      const { plan } = source;
+      const { plan } = current;
       if (id !== undefined) {
         if (!plan.diagram.steps.some((step) => step.id === id)) {
           return 0;

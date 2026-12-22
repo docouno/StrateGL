@@ -163,5 +163,12 @@ export function routedPlan(revision: Revision, geometryRevision: number) {
     edge(step, input.join),
     edge(input.join, input.end),
   ]);
-  return { kind: 'diagram' as const, revision, diagram, branches: input.branches, paths };
+  return {
+    kind: 'diagram' as const,
+    preset: 'routed-plan' as const,
+    revision,
+    diagram,
+    branches: input.branches,
+    paths,
+  };
 }
