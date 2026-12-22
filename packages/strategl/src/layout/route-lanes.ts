@@ -262,7 +262,7 @@ export class Lanes {
     return last;
   }
 
-  private separated(parent: Region, child: Region) {
+  private separated(parent: Region, child: Region, end: End) {
     const field = this.room(parent);
     const { box } = child;
     shelf(field, parent.box, box);
@@ -271,12 +271,24 @@ export class Lanes {
         other = across(axis);
       const pos = wall(box, side),
         d = sign(side) * 0.5;
+      // Continue the endpoint lane across a narrow margin. As in gap(),
+      // a hidden sibling would need three units plus both clearances.
+      const rim = wall(parent.box, side) - d;
+      const edge = pos + d;
+      const width = Math.abs(rim - edge);
+      if (width > 0 && width < 4 && lane(rim) && lane(edge)) {
+        const at =
+          end.vertex.point[other] + (axisOf(end.side) === other ? sign(end.side) * 0.5 : 0);
+        if (at > box[other] && at < far(box, other)) {
+          field.lane(axis, at, Math.min(edge, rim), Math.max(edge, rim));
+        }
+      }
       this.doors.push({
         from: this.room(child),
         to: field,
         axis,
         start: pos - d,
-        end: pos + d,
+        end: edge,
         low: box[other],
         high: far(box, other),
       });
@@ -431,7 +443,7 @@ export class Lanes {
       if (t) {
         return t;
       }
-      this.separated(parent, r);
+      this.separated(parent, r, end);
       return r;
     }
     const side = end.side;
