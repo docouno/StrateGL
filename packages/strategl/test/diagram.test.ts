@@ -815,6 +815,26 @@ it('keeps the same outer margin when a distant step changes the local origin', (
   }
 });
 
+it('rejects a collapsed slice of the field outline even when its ground still fits', () => {
+  const x = 0.5 - 2 ** -49;
+  for (const vertical of [false, true]) {
+    const field = (size: number) =>
+      draw({
+        steps: [
+          {
+            ...step('I', vertical ? 0 : x, vertical ? x : 0),
+            footprint: vertical ? [1, size] : [size, 1],
+          },
+        ],
+        segments: [],
+        connections: [],
+      });
+    expect(packDiagram(checkDiagram(field(15))).chunks).toHaveLength(1);
+    expect(() => field(15 + 2 ** -48)).toThrow(/Collapsed field outline/);
+    expect(packDiagram(checkDiagram(field(15 + 2 ** -47))).chunks).toHaveLength(2);
+  }
+});
+
 it('bounds all potential rows before expanding a huge field', () => {
   function field(width: number, text = 'a') {
     return draw({

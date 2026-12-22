@@ -458,6 +458,8 @@ function fieldAxis(base: number, min: number, max: number, axis: 'u' | 'v') {
   const end = positiveEnd(start, span, 'diagram field');
   check(fitsWorldOrigin(start) && fitsWorldOrigin(end), 'Diagram field exceeds world range');
   const range = groundAxisRange(start, start, end);
+  // A positive ground slice can still collapse to [1, 1] on the outline.
+  check(representablePath(range), `Collapsed field outline on ${axis}`);
   const last = boundary(start, range.last);
   const tail = local(end, last);
   const low = start - base;
