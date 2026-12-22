@@ -326,10 +326,11 @@ function checkSpacing(
   lines: Box[],
   blocks: Box[],
   markers: Map<number, Region>,
-  wide: boolean,
+  field: { u: ReturnType<typeof fieldAxis>; v: ReturnType<typeof fieldAxis> },
   exits: Exit[],
   grid?: PackedGrid,
 ): number {
+  const wide = field.u.span >= field.v.span;
   const { links } = topology;
   const { steps, segments } = layout;
   const parts: Part[] = blocks.map(({ left, top }, index) => ({
@@ -358,6 +359,9 @@ function checkSpacing(
       parts.push({ kind: 'marker', index: i, ...arrow });
     }
   }
+
+  field.u.checkMargins(parts, exits, grid);
+  field.v.checkMargins(parts, exits, grid);
 
   function attached(a: Part, b: Part): boolean {
     if (a.kind === 'step') {
@@ -455,13 +459,27 @@ function fieldAxis(base: number, min: number, max: number, axis: 'u' | 'v') {
   check(fitsWorldOrigin(start) && fitsWorldOrigin(end), 'Diagram field exceeds world range');
   const range = groundAxisRange(start, start, end);
   const last = boundary(start, range.last);
-  const low = min - (start - base);
-  const high = last - base + local(end, last) - max;
-  check(
-    Math.min(low, high) >= fieldMargin - packingTolerance,
-    `Lost diagram field margin on ${axis}`,
-  );
-  return { start, span, count: range.last - range.first + 1 };
+  const tail = local(end, last);
+  const low = start - base;
+  const high = last - base + tail;
+  const minimum = fieldMargin - packingTolerance;
+  const lo = axis === 'u' ? 'left' : 'top';
+  const hi = axis === 'u' ? 'right' : 'bottom';
+
+  // An extremum may already have rounded away part of a step's width.
+  // Compare its components to the actual ground cells at the cutoff.
+  function checkMargins(parts: Part[], exits: Exit[], grid?: PackedGrid): void {
+    function fits(part: Part | Exit) {
+      return (
+        (part.bounds[lo] - low > minimum + uncertainty ||
+          edge(part, lo, grid) + units(base) - units(start) >= units(minimum)) &&
+        (high - part.bounds[hi] > minimum + uncertainty ||
+          units(last) + units(tail) - units(base) - edge(part, hi, grid) >= units(minimum))
+      );
+    }
+    check(parts.every(fits) && exits.every(fits), `Lost diagram field margin on ${axis}`);
+  }
+  return { start, span, count: range.last - range.first + 1, checkMargins };
 }
 
 // Count sections arithmetically before any cell or glyph is expanded.
@@ -546,8 +564,9 @@ export function checkDiagramGeometry(
   const spanU = horizontal.span,
     spanV = vertical.span;
   checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
+  const axes = { u: horizontal, v: vertical };
   const validate = (grid?: PackedGrid) =>
-    checkSpacing(layout, topology, lines, blocks, markers, spanU >= spanV, exits, grid);
+    checkSpacing(layout, topology, lines, blocks, markers, axes, exits, grid);
   let gap = validate();
 
   // Steps alone store a Float32 lower corner. Recheck tight clearances

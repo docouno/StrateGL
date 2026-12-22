@@ -791,6 +791,30 @@ it('preserves both outer margins after splitting the field at large origins', ()
   }
 });
 
+it('keeps the same outer margin when a distant step changes the local origin', () => {
+  for (const axis of ['u', 'v']) {
+    for (const x of [2 ** 47 + 0.5, -(2 ** 47) + 0.5]) {
+      const block = (id: string, start: number, size: number): DiagramStep =>
+        axis === 'u'
+          ? { ...step(id, start, 0), footprint: [size, 1] }
+          : { ...step(id, 0, start), footprint: [1, size] };
+      for (const [shift, excess] of [
+        [16, 2 ** -49],
+        [4096, 2 ** -42],
+      ] as const) {
+        const field = (extra: number) =>
+          draw({
+            steps: [block('a', x, 1.5), block('b', x + shift, 1.5 + 2 ** -16 + extra)],
+            segments: [],
+            connections: [],
+          });
+        expect(field(0).steps).toHaveLength(2);
+        expect(() => field(excess)).toThrow('Lost diagram field margin on ' + axis);
+      }
+    }
+  }
+});
+
 it('bounds all potential rows before expanding a huge field', () => {
   function field(width: number, text = 'a') {
     return draw({
