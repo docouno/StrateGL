@@ -288,6 +288,46 @@ test('follows a repeated pointer selection and keeps the trace through an invers
   await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
 });
 
+test.describe('selecting an address near the top edge', () => {
+  test.use({ viewport: { width: 320, height: 368 }, hasTouch: true });
+
+  for (const input of ['keyboard', 'mouse', 'touch']) {
+    test(`keeps Follow clear of the address selected by ${input}`, async ({ page }) => {
+      await openApp(page, query);
+      await press(page, 'Branch Request');
+      const surface = page.getByRole('application');
+      for (let i = 0; i < 3; i++) {
+        await surface.press('Shift+ArrowDown');
+      }
+      await waitIdle(page);
+      const from = await center(page, 'processAddr');
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(64, 88, { steps: 5 });
+      await page.mouse.up();
+      await visibleStep(page, 'processAddr');
+      const { x, y } = await center(page, 'processAddr');
+      expect(await frame(page)).toMatchObject({ selection: ['request'], focusedId: 'processAddr' });
+
+      if (input === 'touch') {
+        // A tap sends a click after pointerup has already selected the address.
+        await page.touchscreen.tap(x, y);
+      } else if (input === 'mouse') {
+        await page.mouse.click(x, y);
+        await waitIdle(page);
+        await page.mouse.click(x, y);
+      } else {
+        await surface.press('Enter');
+      }
+      await waitIdle(page);
+      expect((await frame(page)).selection).toEqual(['processAddr']);
+      await visibleStep(page, 'processAddr');
+      await button(page, 'Follow to Process').click();
+      await centered(page, 'process');
+    });
+  }
+});
+
 for (const stage of ['selection', 'focus'] as const) {
   test(`finishes Follow when the ${stage} notification throws`, async ({ page }) => {
     await openApp(page, query);
@@ -666,10 +706,23 @@ test('keeps the downward answer clear of the HUD in a short viewport', async ({ 
   expect(projection(await frame(page)).pitch).toBe(48);
 });
 
-test('allows for the second row of controls when reading a selected address', async ({ page }) => {
+test('reads the sheet below Follow and centers the address when space runs out', async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 720, height: 870 });
   await openApp(page, query);
   await press(page, 'Address to Request');
+  await press(page, 'Controls');
+  await press(page, 'Read');
+  await expect(page.getByRole('application')).toBeFocused();
+  await expect(button(page, 'Follow to Request')).toBeVisible();
+  expect(projection(await frame(page)).pitch).toBe(48);
+  expect(await frame(page)).toMatchObject({ selection: ['retryAddr'], focusedId: 'retryAddr' });
+  for (const step of (await sheet(page)).steps) {
+    await visibleStep(page, step.id);
+  }
+
+  await page.setViewportSize({ width: 720, height: 840 });
   await press(page, 'Controls');
   await press(page, 'Read');
   await centered(page, 'retryAddr');

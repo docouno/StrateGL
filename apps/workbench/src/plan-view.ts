@@ -21,9 +21,8 @@ export function fitPlan(engine: Engine, host: HTMLElement, plan: Plan, readingAn
   const b = engine.interaction.getTarget(plan.diagram.containerId)!.bounds;
   const panel = host.parentElement?.querySelector('.panel.open')?.getBoundingClientRect();
   const reserved = panel && panel.left >= 480 ? host.clientWidth - panel.left : 0;
-  // Include the overview shortcut and, on narrow screens, the separate
-  // row for a selected address. Keep the sheet centered when it fits.
-  const top = host.clientWidth <= 800 ? 144 : 110;
+  // The Follow command shares the header. Leave room for Overview below it.
+  const top = 110;
   const bottom = 64;
   const height = b.maxV - b.minV;
   const zoom = Math.min(
@@ -74,9 +73,8 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   let target = interaction.getTarget(diagram.containerId)!;
   const root = target.bounds;
   const zoom = diagramReadingZoom;
-  // At reading size the overview shortcut disappears. Leave the second
-  // row free so selecting an address cannot cover the title with Follow.
-  const margin = plan.preset === 'drakon' && host.clientWidth <= 800 ? 100 : 56;
+  // At reading size only the header remains above the sheet.
+  const margin = 56;
   if (
     id ||
     (root.maxU - root.minU) * zoom > host.clientWidth ||
@@ -117,7 +115,7 @@ export function stepVisible(
     return false;
   }
   const overlays = host.parentElement?.querySelectorAll(
-    '.panel, .brand, .follow-address button, .plan-overview, .perf-hud',
+    '.panel, .brand, .plan-overview, .perf-hud',
   );
   for (const node of overlays ?? []) {
     const rect = node.getBoundingClientRect();

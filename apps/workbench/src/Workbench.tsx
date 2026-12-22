@@ -355,19 +355,21 @@ export function Workbench({
   return (
     <main aria-label="StrateGL Workbench">
       <div className="graph-host" ref={host} inert={running || failed} />
-      {!running && !failed && session && source?.kind === 'diagram' && 'trace' in source && (
-        <FollowAddress
-          key={source.plan.diagram.geometryRevision}
-          session={session}
-          plan={source.plan}
-        />
-      )}
-      <h1 className="brand">
-        <span className="brand-symbol" aria-hidden="true">
-          ◇
-        </span>
-        StrateGL<span className="brand-product">Workbench</span>
-      </h1>
+      <header className="brand">
+        <h1>
+          <span className="brand-symbol" aria-hidden="true">
+            ◇
+          </span>
+          StrateGL<span className="brand-product">Workbench</span>
+        </h1>
+        {!running && !failed && session && source?.kind === 'diagram' && 'trace' in source && (
+          <FollowAddress
+            key={source.plan.diagram.geometryRevision}
+            session={session}
+            plan={source.plan}
+          />
+        )}
+      </header>
       {!running && !failed && source?.kind === 'diagram' && source.overview && (
         <button
           key={source.plan.diagram.containerId}
