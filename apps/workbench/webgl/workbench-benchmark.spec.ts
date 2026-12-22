@@ -242,16 +242,8 @@ test('enters the same benchmark profile from an inspected graph and restores it 
   ).toBe(true);
 });
 
-test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
-  page,
-}) => {
-  await openApp(page, 'scene=routed-plan&drawer=controls');
+async function cancelDiagramRun(page: Page) {
   const button = (name: string) => page.getByRole('button', { name, exact: true });
-  for (const name of ['Switch to B', 'Hold for review', 'No']) {
-    await button(name).press('Enter');
-  }
-  await waitIdle(page);
-  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
   const initialUrl = page.url();
   const start = await page.evaluate(() => window.appTrace.frames.length);
   await button('Run benchmark').press('Enter');
@@ -276,6 +268,20 @@ test('starts the unchanged benchmark on a revised diagram and restores its curre
   expect(report.profile).toMatchObject(profile);
   expect(report.warmInit.length).toBeGreaterThan(0);
   expect(page.url()).toBe(initialUrl);
+  return report;
+}
+
+test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  for (const name of ['Switch to B', 'Hold for review', 'No']) {
+    await button(name).press('Enter');
+  }
+  await waitIdle(page);
+  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
+  await cancelDiagramRun(page);
   await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
   await expect(button('Hold for review')).toBeEnabled();
   const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
@@ -290,4 +296,44 @@ test('starts the unchanged benchmark on a revised diagram and restores its curre
   expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
     restored.stats.submittedInstances + 12,
   );
+});
+
+test('restores a Mermaid sheet and its rejected draft separately after cancellation', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const field = page.getByRole('textbox', { name: 'Mermaid source' });
+  const edited = (await field.inputValue()).replace(
+    'C[Issue refund]',
+    'X[Check order]\n  X --> C[Issue refund]',
+  );
+  await field.fill(edited);
+  await button('Apply').press('Enter');
+  await waitIdle(page);
+  await button('No → X').press('Enter');
+  const draft = edited + '\nE -.-> F[Invalid]';
+  await field.fill(draft);
+  await button('Apply').press('Enter');
+  await expect(page.getByRole('alert')).toContainText('Line 8.');
+  const report = await cancelDiagramRun(page);
+  expect(JSON.stringify(report)).not.toContain('Check order');
+  await expect(field).toHaveValue(draft);
+  await expect(page.getByRole('alert')).toContainText('Line 8.');
+  await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 2.');
+  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button('No → X')).toBeEnabled();
+  expect(await page.evaluate(() => window.appTrace.scene)).toMatchObject({
+    preset: 'mermaid-flowchart',
+    revision: 2,
+    nodes: 6,
+    edges: 6,
+  });
+  const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
+  expect(restored).toMatchObject({
+    stats: { viewMode: 'plan', visibleInstances: 6 },
+    selection: [],
+    focusedId: null,
+  });
+  expect(restored.unit.x - restored.origin.x).toBe(48);
 });

@@ -4,6 +4,33 @@ Use a `PlanDiagram` when the application knows which steps connect, how to place
 
 [Try the fork in Workbench](workbench.md#read-a-routed-plan). The [example strategy](../apps/workbench/src/routed-plan.ts) places a decision, two branches, a merge and a continuation from ordered data. The two branches share a final approach to the merge. Changing the title of one step makes that step wider and moves its neighbor.
 
+## Build a sheet from Mermaid text
+
+[Try the editable example](workbench.md#edit-a-mermaid-flowchart). Workbench uses a [small parser](../apps/workbench/src/mermaid-source.ts) and a [layered layout strategy](../apps/workbench/src/mermaid-plan.ts). Both run in Node and in the browser. The application owns the source and passes only the checked sheet to StrateGL.
+
+```mermaid
+flowchart TD
+  A[Request refund] --> B{Expired?}
+  B -->|No| C[Issue refund]
+  B -->|Yes| D[Explain refusal]
+  C --> E[Notify buyer]
+  D --> E
+```
+
+The example accepts this subset of [Mermaid flowchart syntax](https://mermaid.js.org/syntax/flowchart.html).
+
+- Use up to 4096 UTF-16 code units, including line endings, and at most 16 distinct steps. Use LF or CRLF. Blank lines, indentation and trailing spaces or tabs are allowed.
+- Start with `flowchart TD`. Write one directed connection per subsequent nonblank line, either `term --> term` or `term -->|label| term`. Use one or more spaces or tabs between the header words and on each side of the complete arrow operator. Attach the pipes directly to the arrow.
+- A term is `ID`, `ID[text]` for a rectangle, or `ID{text}` for a decision. An ID is one or more uppercase letters A–Z. Define each ID with its shape and text exactly once, at either end of an arrow. Other occurrences use the bare ID. Forward references work.
+- Names and labels contain 1–32 characters from `A–Z`, `a–z`, `А–Я`, `а–я`, `Ёё`, `0–9` and `?`, with single spaces allowed between words. The limit includes spaces. The case-sensitive substrings `direction TB`, `direction BT`, `direction RL`, `direction LR` and `direction TD` are excluded even inside longer words to avoid [ambiguous directives](https://github.com/mermaid-js/mermaid/blob/mermaid%4013.0.0/packages/shared/src/parser/flow-lexer.ts#L572-L596).
+- Start at one step and follow zero or more rectangles to a single decision. Give it exactly two labeled arrows to distinct targets. Every other step has at most one outgoing arrow, always unlabeled. Each branch has at least one rectangle of its own. The branches may end separately or merge at one rectangle and continue along a common chain. Every step and arrow must belong to one or both paths. Cycles, duplicate arrows, extra components, standalone definitions, comments, styles, HTML and other Mermaid constructs are unsupported.
+
+The strategy puts each step one layer below its lowest predecessor. The first outgoing arrow in the text leads left, the second right. Neither wording nor branch length gives an outcome priority. The strategy measures the names and both exit labels before spacing the columns. Each branch reaches a separate port on the merge. A shared continuation is drawn once and traced on either path.
+
+Step IDs come from the source. A connection uses `from:to`. Inserting `X[Check order]` between B and C replaces `B:C` with `B:X` and `X:C`. Selection and focus stay on C if it moves. Removing X clears any selection or focus on X. A successful edit clears the path even when only a label changed.
+
+For example, adding `E -.-> F[Finish]` on line 7 rejects the whole edit because dotted arrows are unsupported. The field keeps the draft for correction. The previous sheet, camera, commands and requested path remain active. Replace that line with `E --> F[Finish]` to extend both paths.
+
 ## Draw two steps
 
 Run the [standalone example](../packages/strategl/examples/plan-diagram.mjs) in Node from the repository root after `make setup`.
@@ -79,4 +106,4 @@ Calling the command outside a diagram, passing a sparse array or including any i
 
 Run the strategy again after an edit and call `engine.setScene(next)`. The engine validates and copies the sheet again before installation. It never keeps the application input or calls the strategy on pan, zoom or highlight. A strategy exception propagates. Invalid geometry or text throws `RangeError` before replacing a live sheet. Keep the previous UI and path on rejection.
 
-Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) can distinguish its documents by checking the live targets for `skip` and `hold`. If the renderer has failed or the installed document cannot be identified, disable document actions.
+Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) checks the live targets for `skip` and `hold` in the routed example. The Mermaid example gives each candidate a unique container ID because every step ID can survive an edit. It checks which container is installed and waits for a new frame of that sheet before calling it visible. If the renderer has failed or the installed document cannot be identified, disable document actions.

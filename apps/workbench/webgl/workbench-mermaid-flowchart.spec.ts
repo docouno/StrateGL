@@ -1,0 +1,323 @@
+import type { Page } from '@playwright/test';
+import {
+  expect,
+  frame,
+  openApp,
+  pixelDiff,
+  projection,
+  test,
+  waitIdle,
+  zoomTo,
+} from './app-fixture.js';
+import { down, expectTraces, type Segment } from './plan-traces.js';
+
+const query = 'scene=mermaid-flowchart&drawer=controls';
+const a = `flowchart TD
+  A[Request refund] --> B{Expired?}
+  B -->|No| C[Issue refund]
+  B -->|Yes| D[Explain refusal]
+  C --> E[Notify buyer]
+  D --> E`;
+const b = a.replace('C[Issue refund]', 'X[Check order]\n  X --> C[Issue refund]');
+const crop = { x: 392, y: 100, width: 496, height: 520 };
+const input = (page: Page) => page.getByRole('textbox', { name: 'Mermaid source' });
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+
+async function press(page: Page, name: string) {
+  await button(page, name).press('Enter');
+  await waitIdle(page);
+}
+
+async function apply(page: Page, text: string) {
+  await input(page).fill(text);
+  await press(page, 'Apply');
+}
+
+function expectedPath(x: number, edited: boolean): Segment[] {
+  const end = edited ? 8.5 : 6.5;
+  const port = Math.sign(x) * 0.5;
+  const extra = edited && x < 0;
+  return [
+    ...down(0, 1, 2),
+    [Math.sign(x) * 1.625, 2.75, x, 2.75],
+    ...down(x, 2.75, 4.5),
+    ...(extra ? down(x, 5.5, 6.5) : []),
+    [x, extra ? 7.5 : 5.5, x, end - 0.5],
+    [x, end - 0.5, port, end - 0.5],
+    ...down(port, end - 0.5, end),
+  ];
+}
+
+for (const dpr of [1, 2]) {
+  test.describe('Mermaid at DPR ' + dpr, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test('reads both complete revisions before tracing either path @snapshot', async ({ page }) => {
+      const theme = dpr === 1 ? 'dark' : 'light';
+      await openApp(page, query + '&labels=0&night=' + (dpr === 1 ? 1 : 0));
+      await expect(input(page)).toHaveValue(a);
+      for (const edited of [false, true]) {
+        if (edited) {
+          await apply(page, b);
+        }
+        const base = await frame(page);
+        expect(projection(base).pitch).toBe(48);
+        expect(base.stats).toMatchObject({
+          viewMode: 'plan',
+          visibleInstances: edited ? 6 : 5,
+          edgeHighlight: null,
+        });
+        await expect(page).toHaveScreenshot(
+          'mermaid-' + (edited ? 'b' : 'a') + '-' + theme + '.png',
+          { clip: crop, scale: 'device' },
+        );
+      }
+    });
+    test('traces just the requested shafts and wings through the correct merge port', async ({
+      page,
+    }) => {
+      await openApp(page, query + '&night=' + (dpr === 1 ? 1 : 0));
+      const image = () => page.screenshot({ clip: crop });
+      for (const edited of [false, true]) {
+        if (edited) {
+          await apply(page, b);
+        }
+        const base = await frame(page);
+        const off = await image();
+        const active: Buffer[] = [];
+        for (const name of [edited ? 'No → X' : 'No → C', 'Yes → D']) {
+          await press(page, name);
+          await expect(button(page, name)).toHaveAttribute('aria-pressed', 'true');
+          active.push(await image());
+        }
+        await press(page, 'Clear');
+        expect(await pixelDiff(page, off, await image())).toBe(0);
+        await expectTraces(page, base.origin, crop, off, active, [
+          expectedPath(-3, edited),
+          expectedPath(3, edited),
+        ]);
+      }
+    });
+  });
+}
+
+test('retains the moved step, updates its accessible name and drops a removed selection', async ({
+  page,
+}) => {
+  await openApp(page, query + '&mode=isometric');
+  expect(page.url()).toContain('scene=mermaid-flowchart&mode=plan');
+  await expect(button(page, 'Isometric')).toBeDisabled();
+  await expect(button(page, 'Apply')).toBeDisabled();
+  const surface = page.getByRole('application');
+  const item = page.getByRole('treeitem');
+  const canvas = await page.locator('canvas').elementHandle();
+  const view = projection(await frame(page));
+  const c = view.project(-3, 5);
+  await page.mouse.click(c.x, c.y);
+  await expect.poll(async () => (await frame(page)).selection).toEqual(['C']);
+  await page.mouse.move(20, 300);
+  await press(page, 'Issue refund · C');
+  await expect(item).toHaveAttribute('aria-label', 'Issue refund');
+  await press(page, 'Yes → D');
+  await apply(page, b);
+  await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+  const revised = await frame(page);
+  expect(revised).toMatchObject({ selection: ['C'], focusedId: 'C' });
+  const moved = projection(revised).project(-3, 7);
+  expect(moved.y).toBeGreaterThan(c.y);
+  await page.mouse.click(moved.x, moved.y);
+  await expect.poll(() => page.evaluate(() => window.appTrace.lastHit?.id)).toBe('C');
+  await press(page, 'Issue refund · C');
+  await apply(page, b.replace('Issue refund', 'Send refund'));
+  await surface.focus();
+  await expect(item).toHaveAttribute('aria-label', 'Send refund');
+  await expect(item).toHaveAttribute('aria-selected', 'true');
+  await press(page, 'Check order · X');
+  await expect(item).toHaveAttribute('aria-label', 'Check order');
+  await press(page, 'No → X');
+  await apply(page, a);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await expect(surface).not.toHaveAttribute('aria-activedescendant');
+  await expect(button(page, 'Check order · X')).toHaveCount(0);
+  await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+  expect(await canvas.evaluate((el) => el === document.querySelector('canvas'))).toBe(true);
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+test('follows new exit labels and destinations even when all step IDs survive', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await press(page, 'No → C');
+  const swapped = a.replace('No|', 'Yes|').replace('Yes| D', 'No| D');
+  for (const [text, name, target] of [
+    [swapped, 'Yes → C', 'C'],
+    [
+      swapped
+        .replace('C[Issue refund]', 'D[Explain refusal]')
+        .replace('No| D[Explain refusal]', 'No| C[Issue refund]'),
+      'Yes → D',
+      'D',
+    ],
+  ] as const) {
+    await apply(page, text);
+    await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    const base = await frame(page);
+    const off = await page.screenshot({ clip: crop });
+    await press(page, name);
+    await expectTraces(
+      page,
+      base.origin,
+      crop,
+      off,
+      [await page.screenshot({ clip: crop })],
+      [expectedPath(-3, false)],
+    );
+    const point = projection(base).project(-3, 5);
+    await page.mouse.click(point.x, point.y);
+    await expect.poll(async () => (await frame(page)).selection).toEqual([target]);
+    await page.mouse.move(20, 300);
+    await waitIdle(page);
+  }
+});
+
+test('marks rejected text across drawers and leaves the installed drawing and commands intact', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  await apply(page, b);
+  await press(page, 'Check order · X');
+  await press(page, 'No → X');
+  const before = await frame(page);
+  const image = () => page.screenshot({ clip: crop });
+  const off = await image();
+  const counters = () =>
+    page.evaluate(() => {
+      const { requests, frames, writes, sceneChanges, scene } = window.appTrace;
+      return { requests, frames: frames.length, writes, sceneChanges, scene };
+    });
+  const stable = await counters();
+  expect(stable).toMatchObject({
+    sceneChanges: 2,
+    scene: { preset: 'mermaid-flowchart', revision: 2, nodes: 6, edges: 6 },
+  });
+  const bad = b + '\nE -.-> F[Invalid]';
+  await input(page).fill(bad);
+  await input(page).press('End');
+  await input(page).press('d');
+  await input(page).press('Backspace');
+  await input(page).press('Escape');
+  await expect(input(page)).toBeFocused();
+  await expect(input(page)).toHaveValue(bad);
+  const status = page.locator('.plan-notice');
+  await expect(status).toHaveText('Unapplied draft. Showing revision 2.');
+  await press(page, 'Apply');
+  await expect(page.getByRole('alert')).toContainText('Line 8.');
+  await expect(button(page, 'No → X')).toHaveAttribute('aria-pressed', 'true');
+  await press(page, 'Close panel');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText('Draft rejected. Showing revision 2.');
+  expect(await pixelDiff(page, off, await image())).toBe(0);
+  expect(await frame(page)).toMatchObject({
+    origin: before.origin,
+    selection: ['X'],
+    focusedId: 'X',
+  });
+  await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 220)));
+  expect(await counters()).toEqual(stable);
+  await press(page, 'Assets');
+  await expect(status).toBeVisible();
+  await expect(page.locator('.specimen-card').first()).toBeDisabled();
+  await press(page, 'Controls');
+  await press(page, 'Light');
+  await expect(input(page)).toHaveValue(bad);
+  expect(page.url()).not.toContain('Invalid');
+  await press(page, 'Yes → D');
+  await apply(page, a);
+  await expect(status).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button(page, 'No → C')).toBeEnabled();
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+});
+
+test('retains the map projection across both sheets and starts a fresh visit after history navigation', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=prisms-100&drawer=controls');
+  const scene = page.getByLabel('Scene preset');
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  await scene.selectOption('mermaid-flowchart');
+  await waitIdle(page);
+  await apply(page, b);
+  await press(page, 'Request refund · A');
+  await scene.selectOption('spatial-summaries');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    stats: { viewMode: 'isometric' },
+    selection: [],
+    focusedId: null,
+  });
+  const map = page.url();
+  await page.evaluate(() => {
+    history.pushState(null, '', '?scene=mermaid-flowchart&mode=isometric&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(input(page)).toHaveValue(a);
+  expect(page.url()).toContain('mode=plan');
+  await apply(page, b);
+  await input(page).fill('draft');
+  await page.goBack();
+  await waitIdle(page);
+  expect(page.url()).toBe(map);
+  await page.goForward();
+  await waitIdle(page);
+  await expect(input(page)).toHaveValue(a);
+  await apply(page, b);
+  await page.reload();
+  await waitIdle(page);
+  await expect(input(page)).toHaveValue(a);
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  await expect(button(page, 'Switch to B')).toBeEnabled();
+  await expect(input(page)).toHaveCount(0);
+});
+
+test('wraps long commands and returns from overview to a focused step on a small screen', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 520 });
+  await openApp(page, query);
+  const title = 'W'.repeat(32);
+  const target = 'Z'.repeat(48);
+  const long = a
+    .replace('D[Explain refusal]', target + '[' + title + ']')
+    .replace('D --> E', target + ' --> E')
+    .replace('Yes', title);
+  await apply(page, long);
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await press(page, 'Controls');
+  expect(
+    await page.locator('.controls-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
+  await press(page, title + ' → ' + target);
+  await press(page, title + ' · ' + target);
+  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', title);
+  const focused = await frame(page);
+  expect(focused).toMatchObject({ selection: [target], focusedId: target });
+  await press(page, 'Controls');
+  await input(page).fill(long + '\n');
+  await press(page, 'Close panel');
+  await zoomTo(page, 10);
+  const overview = button(page, 'Overview · Zoom in to read');
+  await expect(overview).toBeVisible();
+  const status = page.locator('.plan-notice');
+  await expect(status).toBeVisible();
+  const box = (await status.boundingBox())!;
+  expect(box.y + box.height).toBeLessThan((await overview.boundingBox())!.y);
+  await overview.click();
+  await waitIdle(page);
+  expect(projection(await frame(page)).pitch).toBe(48);
+  expect((await frame(page)).origin).toEqual(focused.origin);
+  await press(page, 'Controls');
+  await expect(input(page)).toHaveValue(long + '\n');
+});

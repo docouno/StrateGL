@@ -18,6 +18,25 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+## Edit a Mermaid flowchart
+
+Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the entire refund example fits beside the drawer at reading size. Follow **Expired?** to **Issue refund** or **Explain refusal**. Both routes end at **Notify buyer**.
+
+1. Choose **Issue refund · C** under **Go to step**. Trace **No → C**, then **Yes → D**. **Clear** removes the accent.
+2. In **Mermaid source**, replace `B -->|No| C[Issue refund]` with the following two lines and choose **Apply**.
+
+   ```text
+   B -->|No| X[Check order]
+   X --> C[Issue refund]
+   ```
+
+3. The path clears. The selection and focus move with C. Trace **No → X** through C to the merge. **Yes → D** still goes directly from D to the merge. To see the order change, swap the two lines leaving B. The first exit goes on the left.
+4. Append `E -.-> F[Finish]` and apply again. The error identifies the unsupported line. Close the drawer and check the rejection notice beside the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
+
+Typing keeps the installed sheet and its commands active. The notice distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. Each attempt reserves a new revision number, so numbers can skip. Use **Read plan** after zooming out, or choose a step to center it on a small screen. Pan to read text wider than the viewport. The usual drawer shortcuts leave text editing keys alone.
+
+Changing the theme or drawer preserves the source. After a benchmark run or cancellation, the last applied sheet and any draft return separately with the path cleared. The text stays in memory for this visit. Sharing the URL, leaving and returning to the preset, or reloading starts with the original example. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
+
 ## Read a routed plan
 
 Open `/?scene=routed-plan&mode=plan&drawer=controls`. At 1280 × 720, follow **Ready?** down to **Apply** or right to **Skip**. Both routes meet before **Record result** and continue to **Done**. Under **Trace path**, try **Yes**, **No** and **Clear**. Only the chosen branch and the common tail should light up.
@@ -86,8 +105,8 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
-| `mode` | `isometric`, `plan` | `plan` for `routed-plan`, `isometric` otherwise |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart` and `routed-plan`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |
