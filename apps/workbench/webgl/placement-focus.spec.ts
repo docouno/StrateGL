@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { draw, step as diagramStep } from './diagram-fixture.js';
 import { checkErrors, placementPage, slot, step } from './placement-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
@@ -132,6 +133,128 @@ for (const adaptive of [false, true]) {
     }
   });
 }
+
+for (const trigger of ['description', 'announcement'] as const) {
+  test(`binds the active step during replacement from the ${trigger} without recursive formatting`, async ({
+    page,
+  }) => {
+    const diagram = draw({
+      containerId: 'sheet',
+      steps: [{ ...diagramStep('n0', 2, 1), text: 'Restored' }],
+      segments: [],
+      connections: [],
+    });
+    await runtimePage(page, { manual: true });
+    const run = await page.evaluateHandle(
+      ({ diagram, trigger }) => {
+        const lab = window.runtimeLab;
+        const { layout, host } = lab;
+        let armed = false;
+        let replacing = false;
+        let recursive = false;
+        const read = () => {
+          const item = host.querySelector('[role="treeitem"][aria-label]');
+          return [
+            item?.getAttribute('aria-label'),
+            item?.getAttribute('aria-posinset'),
+            item?.getAttribute('aria-selected'),
+          ];
+        };
+        let during: ReturnType<typeof read> | undefined;
+        function replace(source: string) {
+          recursive ||= replacing;
+          if (armed && source === trigger) {
+            armed = false;
+            replacing = true;
+            lab.afterUpload = () => {
+              delete lab.afterUpload;
+              engine.interaction.setFocus('n0');
+              engine.interaction.select('n0');
+              during = read();
+            };
+            engine.setScene(diagram);
+            replacing = false;
+          }
+        }
+        const engine = lab.mount({
+          scene: layout.packScene(
+            layout.layoutGraph({
+              containers: [{ id: 'root', parentId: null }],
+              nodes: ['n0', 'n1', 'n2'].map((id) => ({ id, containerId: 'root' })),
+              landmarks: [],
+              edges: [],
+            }),
+          ),
+          viewMode: 'plan',
+          placement: { baseKey: 'map', canMove: () => true },
+          accessibility: {
+            describeTarget(target) {
+              replace('description');
+              return 'Custom ' + target.id;
+            },
+            formatAnnouncement() {
+              replace('announcement');
+              return '';
+            },
+          },
+        });
+        return () => {
+          engine.interaction.setFocus('n1');
+          armed = true;
+          engine.interaction.setFocus('n2');
+          return { recursive, during, after: read() };
+        };
+      },
+      { diagram, trigger },
+    );
+    await startFrames(page);
+    await page.getByRole('application').focus();
+    expect(await run.evaluate((command) => command())).toEqual({
+      recursive: false,
+      during: ['Restored', '1', 'true'],
+      after: ['Custom n0', '1', 'true'],
+    });
+  });
+}
+
+test('announces the final selection when a second installation keeps it off focus', async ({
+  page,
+}) => {
+  await placementPage(page);
+  await page.getByRole('application').focus();
+  const proof = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const { engine, host, step } = lab;
+    const { scene, options, selections } = window.placementLab;
+    const { interaction } = engine;
+    const live = () =>
+      Array.from(host.querySelectorAll('[role="status"]'), (item) => item.textContent).join('');
+    interaction.setFocus('n1');
+    interaction.select('n2');
+    step();
+    selections.length = 0;
+    const messages: string[] = [];
+    interaction.subscribe(() => messages.push(live()));
+    let during;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      interaction.select('n0');
+      engine.setScene(scene, { placement: { ...options, baseKey: 'final' } });
+      during = live();
+    };
+    engine.setScene(scene, { placement: { ...options, baseKey: 'intermediate' } });
+    step();
+    return { during, messages, live: live(), selections };
+  });
+  const selected = 'Selected Node n0, in root. 1 item selected.';
+  expect(proof).toMatchObject({
+    during: '',
+    messages: [selected],
+    live: selected,
+    selections: [{ previous: ['n2'], next: ['n0'], source: 'scene' }],
+  });
+  expect(await active(page)).toMatchObject({ id: 'n1', selected: 'false', selection: ['n0'] });
+});
 
 test('holding Escape after cancellation preserves the current active item and selection', async ({
   page,

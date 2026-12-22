@@ -470,7 +470,7 @@ export function attachRuntimeAccessibility(
   const entries = [createEntry(0), createEntry(1)] as const;
   const lives = [createLiveSlot(), createLiveSlot()] as const;
   let activeSlot: 0 | 1 = 1;
-  let activeSlotVisible = false;
+  let activeId: string | null = null;
   let activeDomDirty = false;
   let activeViewDirty = false;
   let pendingAnnouncement:
@@ -755,16 +755,16 @@ export function attachRuntimeAccessibility(
     renderActive(null, true, '');
   }
 
-  function renderActive(target: FocusTargetInfo | null, changed: boolean, name: string): void {
+  function renderActive(target: FocusTargetInfo | null, newView: boolean, name: string): void {
     if (!target) {
       surface.removeAttribute('aria-activedescendant');
       setAttribute(tree, 'aria-hidden', 'true');
       hideEntry(entries[0]);
       hideEntry(entries[1]);
-      activeSlotVisible = false;
+      activeId = null;
       return;
     }
-    const activate = changed || !activeSlotVisible;
+    const activate = newView || target.id !== activeId;
     // Publish the next ID while both slots are available to the browser.
     const slot = activate ? (activeSlot === 0 ? 1 : 0) : activeSlot;
     const entry = entries[slot];
@@ -779,7 +779,7 @@ export function attachRuntimeAccessibility(
       surface.setAttribute('aria-activedescendant', entry.id);
       hideEntry(entries[activeSlot]);
       activeSlot = slot;
-      activeSlotVisible = true;
+      activeId = target.id;
     }
   }
 
@@ -791,6 +791,12 @@ export function attachRuntimeAccessibility(
     // still in progress. Reconcile again after it completes.
     if (refreshing) {
       refreshPending = true;
+      if (awaitingScene(controller)) {
+        // A formatter may be installing another scene. Update its active
+        // item synchronously without entering either host formatter again.
+        revision++;
+        syncDom(notify, true);
+      }
       return;
     }
     let failure: { error: unknown } | undefined;
@@ -878,7 +884,7 @@ export function attachRuntimeAccessibility(
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
-    if (presentationChanged || focusChanged) {
+    if (presentationChanged || activeId !== nextFocus) {
       focusedTarget = null;
     }
     let previousIds: ReadonlySet<string> | null = null;
@@ -939,7 +945,18 @@ export function attachRuntimeAccessibility(
     if (target && descriptionFailure) {
       name = fallbackName(target);
     }
-    renderActive(target, focusUpdated, name);
+    const awaiting = awaitingScene(controller);
+    renderActive(target, !awaiting && activeViewDirty, name);
+    focusedTarget = target;
+    if (awaiting) {
+      // Only the active item is provisional. Compare the eventual catalog
+      // with the last confirmed focus and selection, even across a second
+      // replacement that keeps the same IDs but supplies different names.
+      if (descriptionFailure) {
+        throw descriptionFailure.error;
+      }
+      return;
+    }
     activeViewDirty = false;
     // Commit the selection delta only after the description is accepted.
     // A reentrant replacement must resolve pending announcements on its own index.
@@ -960,7 +977,6 @@ export function attachRuntimeAccessibility(
     if (selectionChanged || focusChanged) {
       resetIntent();
     }
-    focusedTarget = target;
     focusedId = nextFocus;
     const retry = pendingAnnouncement;
     pendingAnnouncement = undefined;
@@ -1002,12 +1018,6 @@ export function attachRuntimeAccessibility(
       : null;
     const announceFocus = focusUpdated || retry?.focus === true;
     const event = selectionEvent ?? retry?.selection ?? null;
-    if ((announceFocus || event) && awaitingScene(controller)) {
-      // The active item is synchronous. Announce it only if this catalog
-      // survives the upload. A later replacement clears this pending message.
-      pendingAnnouncement = { focus: announceFocus, selection: event, passes };
-      return;
-    }
     const messages: string[] = [];
     if (announceFocus && owner === revision && stillCurrent(nextFocus, nextSelection)) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });

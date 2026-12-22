@@ -971,7 +971,11 @@ export function installEngine(
     }
     mutate(() => {
       stateNotification = state;
-      if (state === 'failed') {
+      if (state === 'ready') {
+        // A replacement may have arrived before startup or during replay.
+        // A subscriber can issue fresh GPU writes only after this handoff.
+        presentation?.publishScene();
+      } else if (state === 'failed') {
         graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
       }
     });
@@ -2418,6 +2422,15 @@ export function installEngine(
       if (!targets) {
         nextHighlights.sync(controller.getHighlights());
       }
+      if (targets || replacingRegions) {
+        // Contours belong to the same upload. When the renderer is still
+        // starting, update the active item without waiting for a future task.
+        if (renderer.state === 'ready') {
+          presentation!.flushHighlights();
+        } else {
+          presentation!.flush();
+        }
+      }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
         applyFit();
       }
@@ -2602,45 +2615,23 @@ export function installEngine(
     }
   }
 
-  function install(binding: ExplicitSceneBinding | PyramidBinding): void {
+  function installPyramid(binding: PyramidBinding): void {
     const token = lifetime;
     const revision = generation;
     mutate(() => {
       try {
         scene = binding;
-        placement.install();
-        if (binding.kind === 'explicit' && binding.drawing) {
-          camera.setViewMode('plan');
-          resizeAnchor = null;
-        }
-        bindController(
-          binding.snapshot,
-          resetInteraction,
-          binding.kind === 'explicit' ? binding.targets : undefined,
-        );
-        if (binding.overview) {
-          presentation!.reset(true);
-        }
-        // Upload and accessibility callbacks can already move the camera.
-        if (binding.storage === 'snapshot' && scene === binding && !backendFailed()) {
-          fit = autoFit(binding.bounds);
-          if (confirmSurfaceSize()) {
-            applyFit();
-          }
-        }
+        bindController(binding.snapshot, resetInteraction);
+        presentation!.reset(true);
         if (token !== lifetime) {
           return;
         }
         connect(binding);
         invalidate();
       } catch (error) {
-        // Reinstalling the same snapshot keeps both the binding and the controller.
         if (!disposed && token === lifetime && revision === generation && scene === binding) {
-          if (binding.storage === 'pyramid') {
-            failSource(error);
-            return;
-          }
-          revoke();
+          failSource(error);
+          return;
         }
         throw error;
       }
@@ -2775,7 +2766,7 @@ export function installEngine(
             },
             invalidate,
           });
-          install(binding);
+          installPyramid(binding);
         }
       },
       fail(error: unknown) {
@@ -3160,8 +3151,22 @@ export function installEngine(
     }
     check(scene === null && !graphHost.active, 'Scene changed during preparation');
     check(!borrowed.has(next), 'Scene is already mounted');
-    borrowed.add(next);
-    install(prepared);
+    // Reopening after a clear or a pyramid uses the same publication
+    // boundary as replacing a live snapshot, including its first GL call.
+    const revision = generation;
+    try {
+      fit = autoFit(null);
+      bindController(null, resetInteraction);
+      connectSurface(controller!);
+    } catch (error) {
+      if (!disposed && id === lifetime && revision === generation) {
+        revoke();
+      }
+      throw error;
+    }
+    if (!disposed && id === lifetime && revision === generation && !backendFailed()) {
+      publishScene(null, prepared);
+    }
   }
 
   let terminalError: Error | null = null;

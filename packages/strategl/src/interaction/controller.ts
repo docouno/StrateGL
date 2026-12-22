@@ -480,6 +480,8 @@ export interface InteractionPresentation {
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
   /** Bind the new index now, or keep it when only visibility changes. */
   bindScene(targets: TargetIndex | undefined): void;
+  /** Stage the bound catalog's contours without calling host formatters. */
+  flushHighlights(): void;
   /** Notify observers once the renderer accepts the replacement. */
   publishScene(this: void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
@@ -677,6 +679,7 @@ export function createInteractionControllerWithLifetime(
   const accessibilityListeners = new Set<AccessibilityListener>();
   const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
+  let eventHead = 0;
   // Synchronous commands see the current catalog. Until its upload succeeds,
   // observers still need a transition from the last published catalog.
   let pendingScene: (() => void) | undefined;
@@ -750,6 +753,15 @@ export function createInteractionControllerWithLifetime(
   type UserEvent =
     SelectionChangeEvent | HoverChangeEvent | FocusChangeEvent | BackgroundClickEvent;
 
+  function resetEvents(): void {
+    generation++;
+    // Each event borrows its target index. Drop obsolete catalogs now,
+    // even inside a listener or while waiting for WebGL to recover.
+    eventQueue.length = 0;
+    eventHead = 0;
+    pendingHoverProposal = undefined;
+  }
+
   // A subscriber can move a node between queuing a change and delivering it.
   // Keep the original transition and resolve only the destination in the new rows.
   function afterPlacement<Event extends UserEvent>(event: Event): Event {
@@ -770,10 +782,9 @@ export function createInteractionControllerWithLifetime(
     onStale?: (event: Event, moved: boolean) => void,
   ): void {
     const targetIndex = index;
-    const scene = generation;
     const placement = placementRevision;
     eventQueue.push(() => {
-      if (scene !== generation || targetIndex !== index) {
+      if (targetIndex !== index) {
         return;
       }
       const current = !requiresPresentation || isHitCurrent();
@@ -808,13 +819,26 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function flushHighlights(): void {
+    if (highlightChanges !== undefined) {
+      const changes = highlightChanges;
+      highlightChanges = undefined;
+      for (const listener of overlayListeners) {
+        listener(changes);
+      }
+    }
+  }
+
   function drain(): void {
     if (pendingScene) {
-      // A command during upload must update the active DOM item together
-      // with the target lookup. Keep live messages and subscribers pending.
-      if (dirtySubscribe && isLive()) {
-        for (const refresh of accessibilityListeners) {
-          refresh();
+      // Include contours in the upload that owns this catalog. Commands
+      // can also arrive from the upload itself, before the final GL check.
+      if (isLive()) {
+        flushHighlights();
+        if (dirtySubscribe) {
+          for (const refresh of accessibilityListeners) {
+            refresh();
+          }
         }
       }
       return;
@@ -825,7 +849,6 @@ export function createInteractionControllerWithLifetime(
     draining = true;
     drainFailed = false;
     drainError = undefined;
-    let head = 0;
     let recoveryPasses = 0;
     try {
       // System observers see reentrant commits before the next queued user event.
@@ -834,16 +857,12 @@ export function createInteractionControllerWithLifetime(
       while (
         !pendingScene &&
         isLive() &&
-        ((!drainFailed && head < eventQueue.length) ||
+        ((!drainFailed && eventHead < eventQueue.length) ||
           ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
             (!drainFailed || recoveryPasses++ < 8)))
       ) {
         if (highlightChanges !== undefined) {
-          const changes = highlightChanges;
-          highlightChanges = undefined;
-          for (const listener of overlayListeners) {
-            runDrained(() => listener(changes));
-          }
+          runDrained(flushHighlights);
         } else if (dirtyInvalidate) {
           dirtyInvalidate = false;
           if (invalidate !== undefined) {
@@ -877,7 +896,7 @@ export function createInteractionControllerWithLifetime(
             }
           }
         } else {
-          runDrained(eventQueue[head++]!);
+          runDrained(eventQueue[eventHead++]!);
         }
       }
       if (drainFailed) {
@@ -890,11 +909,12 @@ export function createInteractionControllerWithLifetime(
       // A subscriber can replace the scene inside a draw or upload. Resume
       // undelivered changes when the renderer releases those bindings.
       if (pendingScene && !drainFailed) {
-        eventQueue.splice(0, head);
+        eventQueue.splice(0, eventHead);
       } else {
         eventQueue.length = 0;
         pendingHoverProposal = undefined;
       }
+      eventHead = 0;
       if (!pendingScene) {
         dirtyInvalidate = false;
         dirtySubscribe = false;
@@ -1408,12 +1428,11 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-          generation++;
+          resetEvents();
           prepared = undefined;
           preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
-          pendingHoverProposal = undefined;
           pendingScene = notify;
           notify();
           return;
@@ -1430,6 +1449,7 @@ export function createInteractionControllerWithLifetime(
         drain();
       }
     },
+    flushHighlights,
     stage(next) {
       check(installation !== null, 'No active installation');
       const before = revision;
@@ -1503,9 +1523,8 @@ export function createInteractionControllerWithLifetime(
     },
     reset(wait, restoreHover = !wait) {
       intent = { id: null, revision: intent.revision + 1 };
-      generation++;
+      resetEvents();
       revision++;
-      pendingHoverProposal = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;
       pendingReveal = false;
@@ -1814,6 +1833,10 @@ export function createInteractionControllerWithLifetime(
           pendingReveal ||
           (index.view && (id !== null || restoreId !== null || intent.id !== null));
         if (!changed && !explicit) {
+          // A retained ID can now name a different item in the new scene.
+          if (pendingScene) {
+            drain();
+          }
           return;
         }
         if (changed) {
@@ -1974,6 +1997,7 @@ export function createInteractionControllerWithLifetime(
     controller,
     presentation,
     clearListeners() {
+      resetEvents();
       pendingScene = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;

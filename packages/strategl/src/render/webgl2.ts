@@ -254,7 +254,9 @@ function createBackend(
         releaseContext();
       }
     }
-    if (publish && canUpdate()) {
+    // A replacement made during loss or replay is still CPU-only.
+    // Its controller publishes on ready, after replay has relinquished GL.
+    if (publish && state === 'ready' && !context.isContextLost() && renderer === active) {
       publish();
     }
   }
@@ -646,13 +648,10 @@ function createBackend(
   ): void {
     const active = renderer;
     if (bindingOwner || state !== 'ready' || !active) {
-      if (bindingOwner && publish) {
+      if (bindingOwner && state === 'ready' && publish) {
         publishCatalog = publish;
       }
       batchSceneChunks(update, onlyIfMutated);
-      if (!bindingOwner && publish && canUpdate()) {
-        publish();
-      }
       return;
     }
     // Even a context query can synchronously install another scene. Give
