@@ -193,8 +193,11 @@ export function checkSheet(sheet: Sheet): Algorithm {
     if (typeof item.downWhen !== 'boolean') {
       fail(item.id, 'expected boolean downWhen');
     }
+    if (typeof item.predicateKey !== 'string') {
+      fail(item.id, 'expected a predicateKey string');
+    }
     if (!['retry', 'cancelled', 'current'].includes(item.predicateKey)) {
-      fail(item.id, 'unknown predicate ' + String(item.predicateKey), 'unsupported');
+      fail(item.id, 'unknown predicate ' + item.predicateKey, 'unsupported');
     }
     questions.set(item.id, item);
   }

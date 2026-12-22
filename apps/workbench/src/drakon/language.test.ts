@@ -110,6 +110,10 @@ it.each([
   [{ branches: [{ ...bravo, body: [{ ...fork, right: [fork] }] }, done] }, /unsupported.*action/],
   [{ branches: [{ ...bravo, body: [{ ...fork, downWhen: 1 }] }, done] }, /boolean downWhen/],
   [
+    { branches: [{ ...bravo, body: [{ ...fork, predicateKey: { toString: 1 } }] }, done] },
+    /invalid at fork.*predicateKey string/,
+  ],
+  [
     { branches: [{ ...bravo, body: [{ ...fork, predicateKey: 'wait' }] }, done] },
     /unknown predicate wait/,
   ],
