@@ -33,10 +33,18 @@ function session() {
     zoom = pose.zoom;
   });
   const setTheme = vi.fn();
-  const select = vi.fn();
-  const focus = vi.fn();
+  let selection = ['retryAddr'];
+  let focusedId: string | null = 'retryAddr';
+  const select = vi.fn((id: string) => {
+    selection = [id];
+  });
+  const focus = vi.fn((id: string | null) => {
+    focusedId = id;
+  });
   const unsubscribe = vi.fn();
-  const clearSelection = vi.fn();
+  const clearSelection = vi.fn(() => {
+    selection = [];
+  });
   const settings = parseSettings('?scene=drakon');
   const getTarget = vi.fn((id: string) =>
     installed?.containerId === id || installed?.steps.some((s) => s.id === id)
@@ -50,8 +58,13 @@ function session() {
       getStats: () => ({ state, frameId: 0 }),
       interaction: {
         getTarget,
-        selection: ['retryAddr'],
-        focusedId: 'retryAddr',
+        get selection() {
+          return selection;
+        },
+        get focusedId() {
+          return focusedId;
+        },
+        hoveredId: null,
         select,
         setFocus: focus,
         clearSelection,
@@ -264,6 +277,43 @@ it('resolves the selected address in the renamed source and releases its subscri
   expect(onFocused).toHaveBeenCalledOnce();
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
+  commands.dispose();
+});
+
+it('leaves the camera and focus alone if a subscriber selects another address', () => {
+  const { commands, select, focus, flyTo, view } = session();
+  const replace = select.getMockImplementation()!;
+  select.mockImplementationOnce(() => replace('processAddr'));
+  flyTo.mockClear();
+  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  expect(focus).not.toHaveBeenCalled();
+  expect(flyTo).not.toHaveBeenCalled();
+  commands.dispose();
+});
+
+it('stops Follow on navigation even when the previous listener throws', () => {
+  const { commands, settings, select, focus, source, flyTo, view } = session();
+  select.mockImplementationOnce(() => {
+    commands.apply({ ...settings, scene: 'routed-plan' }, 'navigate');
+    throw new Error('previous document');
+  });
+  flyTo.mockClear();
+  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  expect(source()).toMatchObject({ plan: { preset: 'routed-plan' }, error: null });
+  expect(focus).not.toHaveBeenCalledWith('request');
+  expect(flyTo).toHaveBeenCalledOnce();
+  commands.dispose();
+});
+
+it('reports a rejected step change without moving to the requested target', () => {
+  const { commands, view, flyTo, focus } = session();
+  focus.mockImplementationOnce(() => {
+    throw new Error('focus rejected');
+  });
+  flyTo.mockClear();
+  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  expect(view().error).toMatch(/Could not focus.*focus rejected/);
+  expect(flyTo).not.toHaveBeenCalled();
   commands.dispose();
 });
 

@@ -43,6 +43,17 @@ export function errorMessage(reason: unknown) {
   }
 }
 
+// A listener can throw after committing a change. Check the live result
+// before deciding whether to continue a multi-step command.
+function interactionError(change: () => void) {
+  try {
+    change();
+    return null;
+  } catch (reason) {
+    return errorMessage(reason);
+  }
+}
+
 function sameGraphVersion(a: GraphVersion, b: GraphVersion) {
   return (
     a.source === b.source &&
@@ -378,11 +389,16 @@ export function openSession(
         () => engine.interaction.setFocus(null),
         () => engine.interaction.setHover(null),
       ]) {
-        try {
-          clear();
-        } catch (reason) {
-          notice ??= errorMessage(reason);
+        notice = interactionError(clear) ?? notice;
+        if (!live()) {
+          return;
         }
+      }
+      // A listener can restore an old ID while clearing. Detach that
+      // controller before a different document can reuse the same ID.
+      const { selection, focusedId, hoveredId } = engine.interaction;
+      if (selection.length || focusedId !== null || hoveredId !== null) {
+        engine.setScene(null);
         if (!live()) {
           return;
         }
@@ -593,11 +609,25 @@ export function openSession(
       if (!plan.diagram.steps.some((step) => step.id === id)) {
         return 0;
       }
-      engine.interaction.select(id);
+      const { interaction } = engine;
+      const selected = () => interaction.selection.length === 1 && interaction.selection[0] === id;
+      let notice = interactionError(() => interaction.select(id));
+      if (canRead(plan) && selected()) {
+        notice = interactionError(() => interaction.setFocus(id)) ?? notice;
+      }
       if (!canRead(plan)) {
         return 0;
       }
-      engine.interaction.setFocus(id);
+      const focused = selected() && interaction.focusedId === id;
+      if (notice && source?.kind === 'diagram') {
+        publish({
+          ...source,
+          error: (focused ? 'Notification failed. ' : 'Could not focus the step. ') + notice,
+        });
+      }
+      if (!focused) {
+        return 0;
+      }
     }
     return canRead(plan) ? readPlan(engine, host, plan, id) : 0;
   }

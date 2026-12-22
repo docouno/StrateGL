@@ -151,13 +151,13 @@ for (const mode of ['plan', 'isometric'] as const) {
 test('accepts a snapshot chosen from inside a selection notification', async ({ page }) => {
   await openApp(page, 'scene=nested-graph&drawer=controls');
   await page.evaluate(() => {
-    const { select, subscribe } = window.appTrace;
-    const stop = subscribe!(() => {
+    const interaction = window.appTrace.interaction!();
+    const stop = interaction.subscribe(() => {
       stop();
       history.replaceState(null, '', '?scene=shared-corridors&drawer=controls');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
-    select!('inside');
+    interaction.select('inside');
   });
   const edges = page.getByRole('group', { name: 'Highlight edge' });
   await expect(page.getByLabel('Scene preset')).toHaveValue('shared-corridors');

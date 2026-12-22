@@ -288,6 +288,29 @@ test('follows a repeated pointer selection and keeps the trace through an invers
   await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
 });
 
+for (const stage of ['selection', 'focus'] as const) {
+  test(`finishes Follow when the ${stage} notification throws`, async ({ page }) => {
+    await openApp(page, query);
+    await press(page, 'Late');
+    await press(page, 'Address to Request');
+    await page.evaluate((stage) => {
+      const interaction = window.appTrace.interaction!();
+      const stop = interaction.subscribe(() => {
+        const id = stage === 'selection' ? interaction.selection[0] : interaction.focusedId;
+        if (id === 'request') {
+          stop();
+          throw new Error('test observer');
+        }
+      });
+    }, stage);
+    await press(page, 'Follow to Request');
+    await centered(page, 'request');
+    await expect(page.getByRole('alert')).toContainText('Notification failed. test observer');
+    await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Visible map A', { exact: true })).toBeVisible();
+  });
+}
+
 test('follows an address from the virtual tree with Enter, Space and Tab', async ({ page }) => {
   await openApp(page, query);
   const surface = page.getByRole('application');
@@ -696,6 +719,37 @@ test('keeps Follow and Overview above expanded metrics on a short screen', async
   await centered(page, 'request');
 });
 
+for (const restored of ['selection', 'focus', 'hover'] as const) {
+  test(`drops ${restored} restored by a listener on the previous sheet`, async ({ page }) => {
+    await openApp(page, query);
+    await press(page, 'Late');
+    await press(page, 'End');
+    await page.evaluate((restored) => {
+      const interaction = window.appTrace.interaction!();
+      interaction.setHover('end');
+      const stop = interaction.subscribe(() => {
+        if (interaction.selection.length || interaction.focusedId || interaction.hoveredId) {
+          return;
+        }
+        stop();
+        if (restored === 'selection') {
+          interaction.select('end');
+        } else if (restored === 'focus') {
+          interaction.setFocus('end');
+        } else {
+          interaction.setHover('end');
+        }
+        throw new Error('test observer');
+      });
+    }, restored);
+    await page.getByLabel('Scene preset').selectOption('routed-plan');
+    await waitIdle(page);
+    await expect(button(page, 'Done')).toBeEnabled();
+    await expect(page.getByRole('alert')).toContainText('Notification failed. test observer');
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  });
+}
+
 test('drops the interaction of an unrecognized sheet before switching presets', async ({
   page,
 }) => {
@@ -704,9 +758,9 @@ test('drops the interaction of an unrecognized sheet before switching presets', 
   await press(page, 'End');
   expect(await frame(page)).toMatchObject({ selection: ['end'], focusedId: 'end' });
   await page.evaluate(() => {
-    const { subscribe, setScene, scene } = window.appTrace;
+    const { interaction, setScene, scene } = window.appTrace;
     const other = { ...scene!.diagram!, containerId: 'other' };
-    const stop = subscribe!(() => {
+    const stop = interaction!().subscribe(() => {
       stop();
       setScene!(other);
     });
@@ -741,9 +795,9 @@ for (const [preset, phase, navigate] of [
     const picker = page.getByRole('combobox', { name: 'Scene preset' });
     await page.evaluate(
       ({ phase, navigate }) => {
-        const { subscribe, readTarget, setScene } = window.appTrace;
+        const { interaction, readTarget, setScene } = window.appTrace;
         let next = navigate;
-        const stop = subscribe!(() => {
+        const stop = interaction!().subscribe(() => {
           if (phase !== 'clear' && readTarget!('request')) {
             return;
           }
@@ -818,8 +872,8 @@ test('rejects a second snapshot with the same root during a switch from a sheet'
   await press(page, 'Late');
   const probe = await page.evaluateHandle((replacement) => {
     const observed = { replaced: false };
-    const { subscribe, readTarget, setScene } = window.appTrace;
-    const stop = subscribe!(() => {
+    const { interaction, readTarget, setScene } = window.appTrace;
+    const stop = interaction!().subscribe(() => {
       if (readTarget!('tower')) {
         stop();
         setScene!(replacement);
@@ -839,8 +893,8 @@ test('withdraws map actions when the requested scene was not installed', async (
   await openApp(page, query);
   const picker = page.getByRole('combobox', { name: 'Scene preset' });
   await page.evaluate(() => {
-    const { subscribe, setScene } = window.appTrace;
-    const stop = subscribe!(() => {
+    const { interaction, setScene } = window.appTrace;
+    const stop = interaction!().subscribe(() => {
       stop();
       setScene!(null);
     });
