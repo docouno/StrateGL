@@ -8,6 +8,7 @@ import {
   type EdgeEnd,
   type LayoutGraph,
   type LayoutOptions,
+  type Port,
   type PyramidEdge,
   type PyramidEntry,
 } from '../src/layout.js';
@@ -21,7 +22,7 @@ import { preparePyramidHighlight } from '../src/runtime/routing.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { visibleGround } from '../src/runtime/visibility.js';
 import { nested } from './nested-fixture.js';
-import { metrics } from './route-oracle.js';
+import { checkGeometry, metrics } from './route-oracle.js';
 import { broad, summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -250,6 +251,75 @@ it.each([1, 5])(
     const full = frame();
     expect(full.show(edge('x', 'y'))).toEqual({ status: 'shown', points: result.route.points });
     expect(full.show(edge('y', 'x')).points).toEqual(result.route.points.toReversed());
+  },
+);
+
+it.each(['u', 'v'] as const)(
+  'uses the proven %s gap between branches when both insets disappear',
+  (axis) => {
+    const point = (normal: number, along: number) =>
+      axis === 'u' ? { u: normal, v: along } : { u: along, v: normal };
+    const port = (first: boolean, inset: number): Port => ({
+      id: 'out',
+      side: first ? `${axis}Max` : `${axis}Min`,
+      ...point(first ? 3 + 2 * inset : 0, inset + (first ? 0.5 : 2.5)),
+      z: 0,
+    });
+    const rooms = Array.from({ length: 4 }, (_, i) => ({
+      id: 'c' + i,
+      parentId: 'r',
+      ports: [port(!i, 1)],
+    }));
+    const rows = ['n', 'c'].map((k) => ({
+      id: k,
+      source: { entityId: k + '0', portId: 'out' },
+      target: { entityId: k + (axis === 'u' ? 1 : 2), portId: 'out' },
+      directed: false,
+    }));
+    const graph: LayoutGraph = {
+      containers: [{ id: 'r', parentId: null }, ...rooms],
+      nodes: rooms.map(({ id }, i) => ({
+        id: 'n' + i,
+        containerId: id,
+        footprint: [3, 3],
+        ports: [port(!i, 0)],
+      })),
+      landmarks: [],
+      edges: rows,
+    };
+    for (const gap of [1, 2, 3, 4]) {
+      for (const offset of [2 ** 52, -(2 ** 52) - 40]) {
+        const options = { origin: point(offset, 0), reserveRatio: 0, minFreeSlots: 0, gap };
+        const layout = layoutGraph(graph, options);
+        const router = createEdgeRouter(layout);
+        const { frame, end, trace, camera } = fixture(graph, options);
+        const full = frame();
+        for (const e of rows) {
+          const source = end(e.source.entityId, 'out'),
+            target = end(e.target.entityId, 'out');
+          const expected = router.route(e.id);
+          const forward = full.show({ ...e, source, target });
+          const reverse = full.show({ ...e, source: target, target: source });
+          if (gap === 1) {
+            expect(expected.status).toBe('blocked');
+            expect(forward.points).toBeUndefined();
+            expect(reverse.points).toBeUndefined();
+            expect(
+              preparePyramidHighlight(trace, full.snapshot, full.view, camera, 32000, undefined),
+            ).toBe('blocked');
+            continue;
+          }
+          if (expected.status !== 'routed') {
+            throw new Error('Unreachable gap ' + gap);
+          }
+          const { points } = expected.route;
+          checkGeometry(layout, e, points, graph);
+          expect(metrics(points)).toEqual([gap + (e.id === 'n' ? 4 : 2), 2]);
+          expect(forward).toEqual({ status: 'shown', points });
+          expect(reverse).toEqual({ status: 'shown', points: points.toReversed() });
+        }
+      }
+    }
   },
 );
 

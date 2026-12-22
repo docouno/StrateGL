@@ -389,8 +389,17 @@ export class Lanes {
         field.lane(axis, u, start, end);
       }
     }
-    const low = Math.max(a[other], b[other]),
+    let low = Math.max(a[other], b[other]),
       high = Math.min(far(a, other), far(b, other));
+    const offset = this.shift?.[axis];
+    if (offset && (start + offset - offset !== start || end + offset - offset !== end)) {
+      // The gap has room for an integer turn. Within a shelf its full
+      // height is clear. Between shelves only the upper box proves
+      // clearance down to the next row, even when the lower box is wider.
+      low = a[other];
+      high = axis === 'u' ? Math.max(far(a, other), far(b, other)) : far(a, other);
+      field.lane(other, start + 0.5, low - 0.5, high + 0.5);
+    }
     if (low >= high) {
       return;
     }
