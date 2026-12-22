@@ -257,6 +257,14 @@ it('supports arbitrary IDs and repeated labels without merging independent conne
   expect(new Set(d.connections.map((c) => c.id)).size).toBe(d.connections.length);
 });
 
+it('keeps frame keys independent of the length of the common title ID', () => {
+  const id = 'x'.repeat(4096);
+  const { diagram } = drawSheet({ ...source, title: { ...title, id } }, 1);
+  const frame = diagram.connections.filter((c) => c.source.entityId === id);
+  expect(frame).toHaveLength(4);
+  expect(frame.reduce((n, c) => n + c.id.length, 0)).toBeLessThan(id.length);
+});
+
 it('rejects broken ownership and notation even where generic geometry could still render', () => {
   function damaged(change: (d: PlanDiagram) => void) {
     const { diagram } = drawSheet(source, 1);

@@ -56,7 +56,9 @@ function routes(
     } = {},
   ) {
     connections.push({
-      id: JSON.stringify([from.id, to.id]),
+      // The frame has one source. Key it by destination alone so a long
+      // title ID is never copied into every branch and address link.
+      id: JSON.stringify(from === title ? [to.id] : [from.id, to.id]),
       source: { entityId: from.id, portId: source },
       target: { entityId: to.id, portId: target },
       segments: path,
