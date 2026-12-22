@@ -348,9 +348,34 @@ export function Workbench({
     : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+
+  function specimenMessage() {
+    if (isPlan(settings.scene)) {
+      return available ? null : 'Diagram unavailable.';
+    }
+    if (settings.scene === 'precomputed') {
+      if (available) {
+        return null;
+      }
+      return mapLoading
+        ? 'Specimens will appear when the precomputed overview is ready.'
+        : 'Precomputed overview is unavailable.';
+    }
+    if (session?.specimenSource && (source?.kind === 'placed' || graph?.stage === 'ready')) {
+      return null;
+    }
+    return (source?.kind === 'graph' && !graph) ||
+      graph?.stage === 'overview' ||
+      graph?.stage === 'loading'
+      ? 'Specimens will appear when the graph is ready.'
+      : 'Reopen the graph in Controls to inspect specimens.';
+  }
+
   const flowchart = !running && settings.scene === 'mermaid-flowchart';
   const notice = flowchart && flowchartNotice(source, backend);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  const waiting = drawer === 'assets' && specimenMessage();
+
   // Controls shows the failure beside the saved text so it remains selectable.
   const readingSource = flowchart && drawer === 'controls' && source?.kind === 'unavailable';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
@@ -421,47 +446,17 @@ export function Workbench({
           </nav>
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' || isPlan(settings.scene) ? (
-              available ? (
-                <Assets
-                  engine={session.engine}
-                  scene={null}
-                  surface={session.surface}
-                  settings={settings}
-                  onChange={change}
-                  onFocusEntity={focusEntity}
-                />
-              ) : (
-                <div className="controls-scroll">
-                  <p className="assets-wait">
-                    {isPlan(settings.scene)
-                      ? 'Diagram unavailable.'
-                      : mapLoading
-                        ? 'Specimens will appear when the precomputed overview is ready.'
-                        : 'Precomputed overview is unavailable.'}
-                  </p>
-                </div>
-              )
-            ) : session.specimenSource &&
-              (source?.kind === 'placed' || graph?.stage === 'ready') ? (
+            (waiting ? (
+              <div className="controls-scroll">
+                <p className="assets-wait">{waiting}</p>
+              </div>
+            ) : (
               <Assets
-                engine={session.engine}
-                scene={session.specimenSource}
-                surface={session.surface}
+                session={session}
                 settings={settings}
                 onChange={change}
                 onFocusEntity={focusEntity}
               />
-            ) : (
-              <div className="controls-scroll">
-                <p className="assets-wait">
-                  {(source?.kind === 'graph' && !graph) ||
-                  graph?.stage === 'overview' ||
-                  graph?.stage === 'loading'
-                    ? 'Specimens will appear when the graph is ready.'
-                    : 'Reopen the graph in Controls to inspect specimens.'}
-                </p>
-              </div>
             ))}
           {drawer === 'controls' && (
             <div className="controls-scroll">

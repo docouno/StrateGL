@@ -4,12 +4,13 @@ import {
   type PyramidState,
   type RenderBackendState,
   type SceneSnapshot,
+  type SpecimenPreview,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
 import { hasPlan, readPlan, type Plan, type PlanState } from './plan-view.js';
 import { mermaidPlan } from './mermaid-plan.js';
 import { routedPlan } from './routed-plan.js';
-import { observeFrame, observePlan, observeScene } from './observations.js';
+import { observeFrame, observePlan, observePreviews, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
@@ -63,6 +64,7 @@ export function openSession(
     onMapAbort,
   );
   let source: SourceState = null;
+  let stopWatchingPlan: (() => void) | undefined;
   function publish(next: SourceState) {
     if (
       next?.kind === 'precomputed' &&
@@ -70,6 +72,10 @@ export function openSession(
       source.state === next.state
     ) {
       return;
+    }
+    if (next?.kind !== 'diagram') {
+      stopWatchingPlan?.();
+      stopWatchingPlan = undefined;
     }
     source = next;
     onSource(next);
@@ -81,6 +87,24 @@ export function openSession(
         ? { kind: 'unavailable', text: draft ?? plan.text }
         : null,
     );
+  }
+
+  // A subscriber can revoke the sheet during a pointer or keyboard event.
+  // Wait for the whole notification to drain, even if it cancels the next frame.
+  function watchPlan() {
+    stopWatchingPlan ??= engine.interaction.subscribe(() => {
+      if (currentPlan()) {
+        queueMicrotask(verifyPlan);
+      }
+    });
+  }
+
+  function verifyPlan(current = currentPlan()) {
+    if (current && !hasPlan(engine, current.plan)) {
+      withdrawPlan(current.plan, current.draft);
+      return null;
+    }
+    return current;
   }
 
   function publishInstalled(
@@ -102,6 +126,9 @@ export function openSession(
       });
       if (active && prepared === plan) {
         observePlan(plan);
+      }
+      if (active && prepared === plan && source?.kind === 'diagram') {
+        verifyPlan(source);
       }
     } else if (prepared?.kind === 'placed') {
       publish({
@@ -151,6 +178,7 @@ export function openSession(
       const submittedAt = performance.now();
       if (active) {
         const plan = currentPlan()?.plan;
+        const controller = plan && engine.interaction;
         observeFrame(engine, submittedAt);
         if (!active) {
           return;
@@ -158,7 +186,12 @@ export function openSession(
         frameListener?.(submittedAt);
         // An observer can replace the sheet or navigate before we return.
         const current = plan && currentPlan();
-        if (current && current.plan === plan && frameId > sceneFrameId) {
+        if (
+          current &&
+          current.plan === plan &&
+          frameId > sceneFrameId &&
+          ((current.shown && engine.interaction === controller) || verifyPlan(current))
+        ) {
           const start = engine.project(0, 0, 0, ruler).x;
           const pitch = engine.project(1, 0, 0, ruler).x - start;
           // Subtracting two projected positions can lose a fraction of a CSS pixel on pan.
@@ -227,6 +260,7 @@ export function openSession(
         onState(state);
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
+        verifyPlan();
       }
     },
   });
@@ -256,12 +290,19 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
+  if (prepared.kind === 'diagram') {
+    watchPlan();
+  }
   window.__observeWorkbench?.({ type: 'mount', engine });
   hud.attach(engine, host);
   backend = engine.getStats().state;
   onState(backend);
-  publishInstalled();
-  if (prepared.kind === 'placed') {
+  if (prepared.kind === 'diagram' && !hasPlan(engine, prepared)) {
+    withdrawPlan(prepared, null);
+  } else {
+    publishInstalled();
+  }
+  if (prepared?.kind === 'placed') {
     observeScene(initial, prepared);
   }
   resetView(initial);
@@ -278,7 +319,7 @@ export function openSession(
       const next = prepareSource(settings.scene, ++grant, onMapAbort);
       // Unrelated presets may reuse IDs. Revoke the entire controller so
       // outgoing listeners cannot interrupt the switch between documents.
-      if (isPlan(applied.scene) || (prepared?.kind === 'placed' && next.kind === 'diagram')) {
+      if (isPlan(applied.scene) || next.kind === 'diagram') {
         engine.setScene(null);
       } else if (prepared?.kind === 'placed' && next.kind === 'placed') {
         engine.interaction.clearSelection();
@@ -335,12 +376,8 @@ export function openSession(
   function stepCommand(plan: Plan, id: string, command: 'select' | 'setFocus') {
     const { interaction } = engine;
     const error = runPlanCommand(() => interaction[command](id));
-    const current = currentPlan();
+    const current = verifyPlan();
     if (current?.plan !== plan) {
-      return false;
-    }
-    if (!hasPlan(engine, plan)) {
-      withdrawPlan(plan, current.draft);
       return false;
     }
     if (error !== null) {
@@ -374,6 +411,7 @@ export function openSession(
       return;
     }
     prepared = next;
+    watchPlan();
     const width = edit ? readPlan(engine, host, next) : undefined;
     publishInstalled(
       edit ? null : previous,
@@ -408,7 +446,9 @@ export function openSession(
         publish({ ...current, editError: 'Edit rejected. ' + message });
         return;
       }
-      return installPlan(next, current);
+      if (verifyPlan(current)) {
+        return installPlan(next, current);
+      }
     } finally {
       editing = false;
     }
@@ -500,6 +540,23 @@ export function openSession(
     get sceneFrameId() {
       return sceneFrameId;
     },
+    setPreviews(views: SpecimenPreview[]) {
+      // Revocation has already removed the previews. Drawer cleanup must
+      // not issue even an empty update against a missing scene.
+      if (!active || !prepared) {
+        return;
+      }
+      if (prepared.kind === 'diagram' && (source?.kind !== 'diagram' || !verifyPlan(source))) {
+        return;
+      }
+      const { state, pyramid } = engine.getStats();
+      if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
+        return;
+      }
+      engine.setPreviews(views);
+      observePreviews(views);
+      verifyPlan();
+    },
     editPlan,
     updateDraft(text: string) {
       if (
@@ -517,14 +574,14 @@ export function openSession(
       }
     },
     tracePlan(branch: PlanState['branch']) {
-      const current = currentPlan();
+      const current = verifyPlan();
       if (current) {
         engine.setDiagramHighlight(branch === null ? [] : current.plan.paths[branch]);
         publish({ ...current, branch });
       }
     },
     readPlan(id?: string) {
-      const current = currentPlan();
+      const current = verifyPlan();
       if (!current) {
         return;
       }
@@ -577,6 +634,7 @@ export function openSession(
     },
     dispose() {
       active = false;
+      stopWatchingPlan?.();
       frameListener = null;
       stateListener = null;
       hud.detach();

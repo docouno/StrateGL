@@ -37,9 +37,11 @@ function renderer() {
   const targets = new Set<string>();
   const scenes: Array<string | number | undefined> = [];
   const highlight = vi.fn();
+  const setPreviews = vi.fn();
   const flyTo = vi.fn();
   const setTheme = vi.fn();
   const interaction = {
+    subscribe: () => () => {},
     selection: ['A'],
     select: vi.fn<(id: string) => void>(),
     focusedId: 'A' as string | null,
@@ -96,6 +98,7 @@ function renderer() {
       flyTo,
       setScene,
       setDiagramHighlight: highlight,
+      setPreviews,
       fitBounds() {},
       setViewMode() {},
       setLabelsVisible() {},
@@ -111,6 +114,7 @@ function renderer() {
     interaction,
     targets,
     highlight,
+    setPreviews,
     flyTo,
     setTheme,
     state(next: RenderBackendState) {
@@ -424,6 +428,67 @@ function directSession() {
   );
   return { app, session, settings, changes };
 }
+
+it.each(['scene', 'frame', 'state', 'previews'] as const)(
+  'withdraws the document when the %s observer revokes the edited sheet',
+  (phase) => {
+    const { app, session, changes } = directSession();
+    try {
+      session.updateDraft(inserted);
+      window.__observeWorkbench = (event) => {
+        if (event.type === phase) {
+          app.install(null);
+        }
+      };
+      session.editPlan();
+      if (phase === 'frame') {
+        app.frame();
+      } else if (phase === 'state') {
+        app.state('lost');
+        app.state('ready');
+      } else if (phase === 'previews') {
+        session.setPreviews([]);
+      }
+      expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+      app.setPreviews.mockClear();
+      session.setPreviews([]);
+      expect(app.setPreviews).not.toHaveBeenCalled();
+      expect(changes).not.toContainEqual(expect.objectContaining({ shown: true }));
+      session.tracePlan(0);
+      expect(app.highlight).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  },
+);
+
+it('checks the live sheet before a trace can run inside an interaction callback', () => {
+  const { app, session, changes } = directSession();
+  try {
+    app.frame();
+    session.updateDraft(renamed);
+    app.install(null);
+    session.tracePlan(0);
+    expect(app.highlight).not.toHaveBeenCalled();
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: renamed });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('does not poll targets on ordinary frames after confirming the sheet', () => {
+  const { app, session, changes } = directSession();
+  try {
+    app.frame();
+    expect(changes.at(-1)).toMatchObject({ shown: true });
+    app.interaction.getTarget.mockClear();
+    app.frame();
+    app.frame();
+    expect(app.interaction.getTarget).not.toHaveBeenCalled();
+  } finally {
+    session.dispose();
+  }
+});
 
 it('never confirms a different document or a benchmark frame, including between samples', () => {
   const { app, session, settings, changes } = directSession();

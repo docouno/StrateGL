@@ -330,6 +330,55 @@ test('finishes the step and leaves the document after a selection notification t
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
+test('keeps the draft if a canvas selection revokes the sheet with Assets open', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  const draft = b + '\nBAD';
+  await apply(page, draft);
+  await press(page, 'Assets');
+  const point = projection(await frame(page)).project(3, 5);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const { interaction } = engine;
+    const stop = interaction.subscribe(() => {
+      if (interaction.selection.includes('D')) {
+        stop();
+        engine.setScene(null);
+      }
+    });
+  });
+  await page.mouse.click(point.x, point.y);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await expect(page.getByRole('region', { name: 'Specimen catalog' })).toHaveCount(0);
+  await button(page, 'Controls').click();
+  await expect(input(page)).toHaveValue(draft);
+  await expect(input(page)).toHaveJSProperty('readOnly', true);
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  await expect(button(page, 'No → C')).toHaveCount(0);
+  await page.getByLabel('Scene preset').selectOption('spatial-summaries');
+  await waitIdle(page);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget!('A'))).toBe(true);
+});
+
+test('retires graph listeners before opening a diagram', async ({ page }) => {
+  await openApp(page, 'scene=progressive-mixed&drawer=controls');
+  await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));
+  const graph = await page.evaluateHandle(() => {
+    const { interaction } = window.appTrace.engine!;
+    interaction.select('tower');
+    interaction.subscribe(() => {
+      throw new Error('Old graph listener');
+    });
+    return interaction;
+  });
+  await page.getByLabel('Scene preset').selectOption('mermaid-flowchart');
+  await press(page, 'Issue refund · C');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await graph.evaluate((old) => old.getTarget('C'))).toBeNull();
+  expect(await frame(page)).toMatchObject({ selection: ['C'], focusedId: 'C' });
+});
+
 test('keeps the rejected source readable and selectable after a rendering failure', async ({
   page,
 }) => {

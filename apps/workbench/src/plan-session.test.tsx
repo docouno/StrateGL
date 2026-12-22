@@ -28,6 +28,7 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
     let state: RenderBackendState = 'ready';
     let current = options.scene as PlanDiagram | null;
     const interaction = {
+      subscribe: () => () => {},
       getTarget(id: string) {
         return current &&
           (current.containerId === id || current.steps.some((step) => step.id === id))
