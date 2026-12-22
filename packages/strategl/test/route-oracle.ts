@@ -9,9 +9,14 @@ interface Box extends Point {
 const right = (box: Box) => box.u + box.spanU;
 const bottom = (box: Box) => box.v + box.spanV;
 
-function surrounds(box: Box, child: Box) {
+// An addressed container can itself be the common ancestor. Unary wrappers
+// occupy exactly the same bounds, so containment includes the boundary.
+function contains(box: Box, child: Box) {
   return (
-    child.u > box.u && child.v > box.v && right(child) < right(box) && bottom(child) < bottom(box)
+    child.u >= box.u &&
+    child.v >= box.v &&
+    right(child) <= right(box) &&
+    bottom(child) <= bottom(box)
   );
 }
 
@@ -110,12 +115,12 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       children.push(block);
     }
     for (const a of children) {
-      if (surrounds(a, source.box) && surrounds(a, target.box)) {
+      if (contains(a, source.box) && contains(a, target.box)) {
         ancestors.push(a);
       } else if (
         branch.mode === 'separated' &&
-        !surrounds(a, source.box) &&
-        !surrounds(a, target.box)
+        !contains(a, source.box) &&
+        !contains(a, target.box)
       ) {
         obstacles.push(a);
       }

@@ -5,9 +5,9 @@ import { checkGeometry, reference } from './route-oracle.js';
 const root = { id: 'r', parentId: null };
 const tight = { reserveRatio: 0, minFreeSlots: 0 };
 
-function pair(from: string, to: string): Edge[] {
+function pair(from: string, to: string, portId?: string): Edge[] {
   const source = { entityId: from, portId: 'p' };
-  const target = { entityId: to };
+  const target = portId ? { entityId: to, portId } : { entityId: to };
   return [
     { id: 'forward', source, target, directed: true, weight: 0 },
     { id: 'back', source: target, target: source, directed: true, weight: 0 },
@@ -26,6 +26,43 @@ function verify(layout: GraphLayout, path: Point[], failure?: string) {
     }
   }
 }
+
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'keeps an addressed container and its coincident child inside their common boundary in %s',
+  (mode) => {
+    const ports = [
+      { id: 'p', side: 'vMin', u: 1, v: 0, z: 0 },
+      { id: 'q', side: 'vMin', u: 2, v: 0, z: 0 },
+    ] as const;
+    for (const to of ['b', 'child']) {
+      const layout = layoutGraph(
+        {
+          containers: [
+            root,
+            { id: 'b', parentId: 'r', ports },
+            { id: 'child', parentId: 'b', ports },
+            { id: 'c', parentId: 'r' },
+          ],
+          nodes: [],
+          landmarks: [],
+          edges: pair('b', to, 'q'),
+        },
+        { ...tight, placementMode: () => mode },
+      );
+      const { u, v } = layout.scene.fragments.find((f) => f.logicalContainerId === 'b')!;
+      verify(
+        layout,
+        [
+          { u: u + 1, v },
+          { u: u + 1, v: v - 0.5 },
+          { u: u + 2, v: v - 0.5 },
+          { u: u + 2, v },
+        ],
+        'left common ancestor',
+      );
+    }
+  },
+);
 
 it.each(['continuous', 'docked'] as const)(
   'allows an outward corner normal only past both neighbors in %s',
