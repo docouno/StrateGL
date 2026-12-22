@@ -411,8 +411,10 @@ a:focus-visible {
 .flowchart .brand:has(+ .plan-notice) {
   display: none;
 }
-.flowchart .plan-overview {
-  top: 16px;
+@media (min-width: 561px) {
+  .flowchart .plan-overview {
+    top: 16px;
+  }
 }
 @media (max-width: 480px) {
   .flowchart {

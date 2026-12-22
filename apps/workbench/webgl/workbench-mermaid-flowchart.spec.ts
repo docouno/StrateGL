@@ -300,6 +300,66 @@ test('retains the map projection across both sheets and starts a fresh visit aft
   await expect(input(page)).toHaveCount(0);
 });
 
+test('finishes the step and leaves the document after a selection notification throws', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 520 });
+  await openApp(page, query);
+  await page.evaluate(() => {
+    const observe = window.__observeWorkbench;
+    window.__observeWorkbench = (event) => {
+      observe?.(event);
+      if (event.type === 'selection' && event.event.source === 'programmatic') {
+        throw new Error('test selection notification');
+      }
+    };
+  });
+  await press(page, 'Explain refusal · D');
+  const current = await frame(page);
+  expect(current).toMatchObject({ selection: ['D'], focusedId: 'D' });
+  expect(projection(current).project(3, 5)).toEqual({ x: 180, y: 260 });
+  await expect(page.locator('.plan-notice')).toHaveText('Notification failed. Showing revision 1.');
+  await press(page, 'Controls');
+  await expect(page.getByRole('alert')).toContainText('test selection notification');
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('spatial-summaries');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await preset.selectOption('mermaid-flowchart');
+  await expect(input(page)).toHaveValue(a);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('keeps the rejected source readable and selectable after a rendering failure', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 520 });
+  await openApp(page, query);
+  const draft = a + '\nBAD';
+  await apply(page, draft);
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'clear', {
+      value() {
+        throw new Error('Draw failed');
+      },
+    });
+  });
+  await button(page, 'No → C').press('Enter');
+  const field = input(page);
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await button(page, 'Close panel').click();
+  await expect(page.getByRole('alert')).toContainText('Rendering failed');
+  await button(page, 'Controls').click();
+  await expect(page.getByRole('alert')).toContainText('Rendering failed');
+  await expect(field).toHaveValue(draft);
+  await field.click();
+  await field.press('Control+a');
+  expect(
+    await field.evaluate((el: HTMLTextAreaElement) => el.selectionEnd - el.selectionStart),
+  ).toBe(draft.length);
+});
+
 test('keeps the rejected draft notice clear of the drawing when reading a branch', async ({
   page,
 }) => {
@@ -325,7 +385,7 @@ test('keeps the rejected draft notice clear of the drawing when reading a branch
 test('wraps long commands and returns from overview to a focused step on a small screen', async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 360, height: 520 });
+  await page.setViewportSize({ width: 320, height: 520 });
   await openApp(page, query);
   const title = 'W'.repeat(32);
   const target = 'Z'.repeat(48);
@@ -353,6 +413,8 @@ test('wraps long commands and returns from overview to a focused step on a small
   const status = page.locator('.plan-notice');
   await expect(status).toBeVisible();
   const box = (await overview.boundingBox())!;
+  const tools = (await page.getByRole('navigation', { name: 'Workbench tools' }).boundingBox())!;
+  expect(box.y).toBeGreaterThan(tools.y + tools.height);
   expect(box.y + box.height).toBeLessThan((await status.boundingBox())!.y);
   await overview.click();
   await waitIdle(page);

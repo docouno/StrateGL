@@ -245,7 +245,11 @@ export function Controls({
             />
           ) : source?.kind === 'unavailable' ? (
             <div className="plan-actions">
-              <p role="alert">Diagram unavailable.</p>
+              <p role="alert">
+                {failed
+                  ? 'Rendering failed. Copy the source before reloading.'
+                  : 'Diagram unavailable.'}
+              </p>
               <label>
                 Mermaid source
                 <textarea rows={7} readOnly value={source.text} />

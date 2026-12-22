@@ -37,7 +37,9 @@ Typing keeps the installed sheet and its commands active. The footer distinguish
 
 Use **Read plan** after zooming out. Choosing a step keeps both exits in view when the sheet fits. On smaller screens or wider sheets, the camera centers the chosen step at reading size. Pan to read text wider than the viewport.
 
-Changing the theme or drawer preserves the source. After a benchmark run or cancellation, the last applied sheet and any draft return separately with the path cleared. The text stays in memory for this visit. Sharing the URL, leaving and returning to the preset, or reloading starts with the original example. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
+Changing the theme or drawer preserves the source. The text stays in memory for this visit. Sharing the URL, leaving and returning to the preset, or reloading starts with the original example. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
+
+Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared.
 
 ## Read a routed plan
 

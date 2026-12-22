@@ -351,6 +351,8 @@ export function Workbench({
   const flowchart = !running && settings.scene === 'mermaid-flowchart';
   const notice = flowchart && flowchartNotice(source, backend);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  // Controls shows the failure beside the saved text so it remains selectable.
+  const readingSource = flowchart && drawer === 'controls' && source?.kind === 'unavailable';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
@@ -517,7 +519,7 @@ export function Workbench({
         expanded={metricsOpen}
         onExpandedChange={setMetricsOpen}
       />
-      {message && (
+      {message && !readingSource && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
           <span>{message}</span>
