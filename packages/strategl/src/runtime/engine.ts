@@ -2255,44 +2255,48 @@ export function installEngine(
           registerPack(renderer, next.world);
         }
         next.install(renderer);
-      });
-      if (!current()) {
-        return;
-      }
-      if (fit?.bounds && confirmSurfaceSize()) {
-        applyFit();
-      }
-      invalidate();
-      if (targets) {
-        let setSceneFailed = false;
-        try {
-          presentation!.setScene(targets, () => {
+        // Uploads can synchronously ask for a target or move focus. Commit
+        // the catalog with its pages before the backend drains its queue.
+        if (targets && current()) {
+          try {
+            presentation!.setScene(targets);
+          } catch (error) {
             if (current()) {
-              highlights = nextHighlights;
-              nextHighlights.setDebug(debug);
-            }
-          });
-        } catch (error) {
-          setSceneFailed = true;
-          throw error;
-        } finally {
-          if (current() && controller?.snapshot !== next.snapshot) {
-            if (setSceneFailed) {
               try {
                 revoke();
               } catch {
-                // Preserve the scene preparation error while rolling back the uncommitted binding.
+                // Preserve the cause of the failed catalog installation.
               }
-            } else {
-              revoke();
             }
+            throw error;
+          }
+          if (current()) {
+            if (controller?.snapshot !== next.snapshot) {
+              revoke();
+              return;
+            }
+            highlights = nextHighlights;
+            nextHighlights.setDebug(debug);
           }
         }
-      } else {
-        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
-        if (replacingRegions && current()) {
-          presentation!.flush();
+      });
+      if (current()) {
+        if (fit?.bounds && confirmSurfaceSize()) {
+          applyFit();
         }
+        invalidate();
+        if (!targets) {
+          batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+        }
+      }
+      // A pack change during upload replaces the page bindings but keeps
+      // this catalog. Its notifications are still due after the GPU check.
+      if (
+        (targets || replacingRegions) &&
+        controller?.snapshot === next.snapshot &&
+        renderer.state !== 'failed'
+      ) {
+        presentation!.flush();
       }
     });
   }

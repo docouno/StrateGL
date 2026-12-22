@@ -469,8 +469,8 @@ export interface InteractionPresentation {
   reset(waitForFrame: boolean, restoreHover?: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
-  /** Publish the explicit scene index validated before replacing the current source. */
-  setScene(targets: TargetIndex, onCommit?: () => void): void;
+  /** Publish the validated index now. The owner flushes observers after binding its pages. */
+  setScene(targets: TargetIndex): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
   discard(): void;
@@ -757,7 +757,12 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  // A GPU failure may withdraw the new scene before its queued events
+  // are delivered. Report removal from the last state seen by the host.
+  let pendingSceneChanges: (() => void) | undefined;
+
   function drain(): void {
+    pendingSceneChanges = undefined;
     if (draining) {
       return;
     }
@@ -1269,7 +1274,8 @@ export function createInteractionControllerWithLifetime(
       return staged?.selected ?? selectionSet;
     },
     clear(token, notifySceneRemoval = false) {
-      const notify = notifySceneRemoval ? sceneChanges() : undefined;
+      const notify = notifySceneRemoval ? (pendingSceneChanges ?? sceneChanges()) : undefined;
+      pendingSceneChanges = undefined;
       if (installation !== null || token === null) {
         initial = undefined;
       }
@@ -1285,17 +1291,9 @@ export function createInteractionControllerWithLifetime(
         refresh(true);
       }
     },
-    setScene(nextIndex, onCommit) {
+    setScene(nextIndex) {
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
-        const committed = generation;
-        onCommit?.();
-        if (isCurrent(committed)) {
-          if (onCommit && overlayListeners.size) {
-            highlightChanges = null;
-          }
-          drain();
-        }
         return;
       }
 
@@ -1304,7 +1302,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       for (let attempt = 0; attempt < 8; attempt++) {
-        const notify = sceneChanges();
+        const notify = pendingSceneChanges ?? sceneChanges();
         const nextSelection = selectionControlled
           ? selection
           : selection.every((id) => nextIndex.slots.has(id))
@@ -1314,17 +1312,14 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-          const committed = ++generation;
+          generation++;
           prepared = undefined;
           preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
           pendingHoverProposal = undefined;
-          onCommit?.();
-          if (isCurrent(committed)) {
-            notify();
-            drain();
-          }
+          pendingSceneChanges = notify;
+          notify();
           return;
         }
         if (!isCurrent(owner)) {
@@ -1800,6 +1795,7 @@ export function createInteractionControllerWithLifetime(
         snapshot === (index.source ?? index.snapshot) ? index : buildTargetIndex(snapshot);
       if (isCurrent(owner)) {
         presentation.setScene(next);
+        drain();
       }
     },
     subscribe(listener) {
@@ -1823,6 +1819,7 @@ export function createInteractionControllerWithLifetime(
     controller,
     presentation,
     clearListeners() {
+      pendingSceneChanges = undefined;
       restoreId = null;
       focusAncestors = EMPTY_SELECTION;
       reveal = null;

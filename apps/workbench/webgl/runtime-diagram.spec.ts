@@ -491,6 +491,70 @@ test('validates every supplied scene and allows unrelated map metadata', async (
   expect(proof).toEqual(Array(10).fill(true));
 });
 
+test('publishes the new targets and names together when an upload triggers focus', async ({
+  page,
+}) => {
+  const moved = draw({
+    containerId: 'sheet',
+    steps: [{ ...step('one', 100, 4), text: 'Moved' }],
+    segments: [],
+    connections: [],
+  });
+  await runtimePage(page, { manual: true });
+  await page.evaluate((scene) => {
+    const lab = window.runtimeLab;
+    lab.mount({
+      scene,
+      interaction: {
+        onFocusChange({ next }) {
+          if (next) {
+            lab.engine.flyToEntity(next.id, { durationMs: 0 });
+          }
+        },
+      },
+    });
+  }, draw(fork()));
+  await startFrames(page);
+  const proof = await page.evaluate((moved) => {
+    const lab = window.runtimeLab;
+    const { engine, host, step } = lab;
+    const { interaction } = engine;
+    const name = () =>
+      host.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label');
+    interaction.select('two');
+    step();
+    let during;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      interaction.setFocus('one');
+      during = {
+        left: interaction.getTarget('one')!.bounds.minU,
+        removed: interaction.getTarget('two'),
+        selection: interaction.selection,
+        name: name(),
+      };
+    };
+    engine.setScene(moved);
+    const frame = step();
+    const point = engine.project(100, 4.5, 0, { x: 0, y: 0 });
+    const renamed = structuredClone(moved);
+    Object.assign(renamed.steps[0]!, { text: 'Renamed' });
+    let changed = false;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      changed = true;
+      engine.setWorldPack(lab.api.Prisms);
+    };
+    engine.setScene(renamed);
+    return { during, visible: frame.visibleInstances, point, changed, renamed: name() };
+  }, moved);
+  expect(proof.during).toEqual({ left: 98.5, removed: null, selection: [], name: 'Moved' });
+  expect(proof.visible).toBe(1);
+  expect(proof.point.x).toBeCloseTo(320);
+  expect(proof.changed).toBe(true);
+  expect(proof.renamed).toBe('Renamed');
+});
+
 test('names steps from the installed sheet unless the host supplies a name', async ({ page }) => {
   const diagram = draw(fork());
   await runtimePage(page, { manual: true });
