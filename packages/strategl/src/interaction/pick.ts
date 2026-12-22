@@ -891,6 +891,66 @@ function scanOverview(
   }
 }
 
+// Keep the inner box tests separate from chunk setup and leaf decoding so they can be inlined.
+function pushBoxHits(
+  scratch: Scratch,
+  iso: boolean,
+  boxes: Float32Array,
+  nodeOffset: number,
+  start: number,
+  end: number,
+  level: number,
+  sp: number,
+  uLo: number,
+  uHi: number,
+  vLo: number,
+  vHi: number,
+): number {
+  // A depth-ordered stack can prune distant subtrees in isometric view.
+  // In plan every exit is at zero and the winner depends only on source rank.
+  const segment = sp;
+  for (let node = start; node < end; node++) {
+    const offset = (nodeOffset + node) * 6;
+    const minU = boxes[offset]!;
+    const minV = boxes[offset + 1]!;
+    const maxU = boxes[offset + 3]!;
+    const maxV = boxes[offset + 4]!;
+    const zExit = iso
+      ? sweptExit(
+          minU,
+          minV,
+          boxes[offset + 2]!,
+          maxU,
+          maxV,
+          boxes[offset + 5]!,
+          uLo,
+          uHi,
+          vLo,
+          vHi,
+        )
+      : includesPoint(minU, minV, maxU, maxV, uLo, uHi, vLo, vHi)
+        ? 0
+        : MISS;
+    if (zExit === MISS || zExit < scratch.bestZ) {
+      continue;
+    }
+    let pos = sp++;
+    while (
+      iso &&
+      pos > segment &&
+      frontOf(scratch.stackExits[pos - 1]!, scratch.stackNodes[pos - 1]!, zExit, node)
+    ) {
+      scratch.stackNodes[pos] = scratch.stackNodes[pos - 1]!;
+      scratch.stackExits[pos] = scratch.stackExits[pos - 1]!;
+      pos--;
+    }
+    scratch.stackNodes[pos] = node;
+    scratch.stackLevels[sp - 1] = level;
+    scratch.stackExits[pos] = zExit;
+  }
+  return sp;
+}
+
 function scanChunk(
   tree: DecodedSpatialIndex,
   world: CompiledWorldPack,
@@ -928,48 +988,7 @@ function scanChunk(
   let sp = 0;
 
   walk: for (;;) {
-    // A depth-ordered stack can prune distant subtrees in isometric view.
-    // In plan every exit is at zero and the winner depends only on source rank.
-    const segment = sp;
-    for (let node = start; node < end; node++) {
-      const offset = (nodeOffset + node) * 6;
-      const minU = boxes[offset]!;
-      const minV = boxes[offset + 1]!;
-      const maxU = boxes[offset + 3]!;
-      const maxV = boxes[offset + 4]!;
-      const zExit = iso
-        ? sweptExit(
-            minU,
-            minV,
-            boxes[offset + 2]!,
-            maxU,
-            maxV,
-            boxes[offset + 5]!,
-            uLo,
-            uHi,
-            vLo,
-            vHi,
-          )
-        : includesPoint(minU, minV, maxU, maxV, uLo, uHi, vLo, vHi)
-          ? 0
-          : MISS;
-      if (zExit === MISS || zExit < scratch.bestZ) {
-        continue;
-      }
-      let pos = sp++;
-      while (
-        iso &&
-        pos > segment &&
-        frontOf(scratch.stackExits[pos - 1]!, scratch.stackNodes[pos - 1]!, zExit, node)
-      ) {
-        scratch.stackNodes[pos] = scratch.stackNodes[pos - 1]!;
-        scratch.stackExits[pos] = scratch.stackExits[pos - 1]!;
-        pos--;
-      }
-      scratch.stackNodes[pos] = node;
-      scratch.stackLevels[sp - 1] = level;
-      scratch.stackExits[pos] = zExit;
-    }
+    sp = pushBoxHits(scratch, iso, boxes, nodeOffset, start, end, level, sp, uLo, uHi, vLo, vHi);
 
     while (sp > 0) {
       const node = scratch.stackNodes[--sp]!;
