@@ -108,7 +108,7 @@ Run the strategy again after an edit and call `engine.setScene(next)`. The engin
 
 Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps).
 
-Clear interaction state when opening an unrelated document. When leaving a diagram for a different preset, Workbench calls `engine.setScene(null)` to detach the old interaction handle and its subscriptions. Edits within a diagram keep that handle.
+Clear interaction state when opening an unrelated document. Workbench calls `engine.setScene(null)` when entering or leaving a diagram preset. A cancellation callback can install another scene before that call returns. Workbench starts each visit on a fresh controller to avoid inheriting the other scene's selection, focus or listeners. Edits within a diagram keep the same controller.
 
 A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) looks for the `skip` or `hold` step in the routed example's `review` container. In the Mermaid example, every step ID can survive an edit. Workbench gives each candidate a unique container ID and checks that the live target is a container. Reserve those IDs for the corresponding documents throughout the session. A target lookup cannot distinguish different content published under the same container ID.
 

@@ -511,6 +511,52 @@ test('clears the specimen windows if another sheet replaces the diagram', async 
   expect(await page.evaluate(() => window.appTrace.previews.length)).toBe(0);
 });
 
+test('starts a new visit even if the outgoing map installs another sheet on abort', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  const sheet = await installB(page);
+  const cancelled = await page.evaluateHandle((sheet) => {
+    const engine = window.appTrace.engine!;
+    const observe = window.__observeWorkbench!;
+    const state = { aborted: false };
+    window.__observeWorkbench = (event) => {
+      observe(event);
+      if (event.type === 'part') {
+        window.__observeWorkbench = observe;
+        event.signal.addEventListener('abort', () => {
+          state.aborted = true;
+          engine.setScene({ ...sheet, containerId: 'other' });
+          const early = engine.interaction;
+          early.select('A');
+          early.setFocus('A');
+          early.setHover('A');
+          early.subscribe(() => {
+            if (early.selection.includes('D')) {
+              engine.setScene(null);
+            }
+          });
+        });
+      }
+    };
+    return state;
+  }, sheet);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('precomputed');
+  await page.waitForFunction(() => !!window.appTrace.engine?.pyramid);
+  await waitIdle(page);
+  await preset.selectOption('mermaid-flowchart');
+  await waitIdle(page);
+  expect(await cancelled.evaluate((state) => state.aborted)).toBe(true);
+  const current = await frame(page);
+  expect.soft(current).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  const point = projection(current).project(3, 5);
+  await page.mouse.click(point.x, point.y);
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ selection: ['D'], stats: { visibleInstances: 5 } });
+  await expect(input(page)).toHaveValue(a);
+});
+
 test('retires graph listeners before opening a diagram', async ({ page }) => {
   await openApp(page, 'scene=progressive-mixed&drawer=controls');
   await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));

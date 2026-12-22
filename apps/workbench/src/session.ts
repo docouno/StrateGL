@@ -420,6 +420,7 @@ export function openSession(
   function installPlan(next: Plan, previous: PlanState | null) {
     const expected = prepared;
     const edit = previous !== null && previous.plan !== next;
+    const before = engine.interaction;
     const error = runPlanCommand(() => engine.setScene(next.diagram));
     if (!active || prepared !== expected) {
       return;
@@ -437,10 +438,12 @@ export function openSession(
       return;
     }
 
-    // A subscriber can replace the whole controller and subscribe to it before
-    // we get it back. Reinstall only an identified sheet on our own controller.
-    const replaced = planWatch !== undefined && planWatch.owner !== engine.interaction;
-    if (replaced) {
+    // Edits and restores keep our subscription. A new visit must instead get
+    // a fresh controller. An outgoing source can install its own during abort.
+    const needsController = planWatch
+      ? planWatch.owner !== engine.interaction
+      : before === engine.interaction;
+    if (needsController) {
       const confirmed = retained?.plan ?? next;
       const failure = runPlanCommand(() => {
         engine.setScene(null);
@@ -467,7 +470,7 @@ export function openSession(
       };
       // A subscriber may have installed the old sheet again. Its path and
       // frame are then gone, unlike a rejection before publication.
-      if (editPhase === 'published' || replaced) {
+      if (editPhase === 'published' || needsController) {
         publishInstalled(rejected);
       } else {
         publish(rejected);
