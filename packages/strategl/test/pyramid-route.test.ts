@@ -213,6 +213,41 @@ it('shares a temporary entrance then matches both full routes exactly, including
   expect(summary.show(edge('n1', 'n10')).status).toBe('hidden');
 });
 
+it('retains a straight approach across lost intermediate insets on temporary and exact traces', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'r', parentId: null },
+      { id: 'A', parentId: 'r' },
+      { id: 'B', parentId: 'r' },
+    ],
+    nodes: [
+      { id: 'x', containerId: 'A', footprint: [1, 9] },
+      { id: 'y', containerId: 'B', footprint: [1, 9] },
+    ],
+    landmarks: [],
+    edges: [{ id: 'x-y', source: { entityId: 'x' }, target: { entityId: 'y' }, directed: false }],
+  };
+  const v = 2 ** 52 - 1;
+  const options = { origin: { u: 0, v }, padding: 1, reserveRatio: 0, minFreeSlots: 0 };
+  const { frame, entry, edge } = fixture(graph, options);
+  const collapsed = frame([entry('B').ref.partId]);
+  const points = [
+    { u: 2.5, v: v + 2 },
+    { u: 2.5, v: v + 0.5 },
+    { u: 8.5, v: v + 0.5 },
+    { u: 8.5, v: v + 1 },
+  ];
+  expect(collapsed.show(edge('x', 'y'))).toEqual({ status: 'portal', points });
+  expect(collapsed.show(edge('y', 'x')).points).toEqual(points.toReversed());
+  const result = createEdgeRouter(layoutGraph(graph, options)).route('x-y');
+  if (result.status !== 'routed') {
+    throw new Error('Unroutable reference');
+  }
+  const full = frame();
+  expect(full.show(edge('x', 'y'))).toEqual({ status: 'shown', points: result.route.points });
+  expect(full.show(edge('y', 'x')).points).toEqual(result.route.points.toReversed());
+});
+
 it('ignores technical tiles and approaches the enclosing root from inside at the Float64 edge', () => {
   const graph = {
     containers: [{ id: 'R', parentId: null }],

@@ -343,6 +343,46 @@ it.each(['continuous', 'docked'] as const)(
   },
 );
 
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'checks the actual turns of a %s route when intermediate half steps round away',
+  (mode) => {
+    for (const side of ['uMin', 'uMax', 'vMin', 'vMax'] as const) {
+      const horizontal = side.startsWith('u');
+      const far = side.endsWith('Max');
+      const height = horizontal ? 1 : 9;
+      const size = horizontal ? 1 : height;
+      const at = (normal: number, along: number) =>
+        horizontal ? { u: normal, v: along } : { u: along, v: normal };
+      const port: Port = { id: 'exit', side, z: 0, ...at(far ? size : 0, 0.5) };
+      const graph: LayoutGraph = {
+        containers: [
+          root,
+          { id: 'A', parentId: 'r' },
+          { id: 'B', parentId: 'r', ports: [{ ...port, ...at(far ? size + 2 : 0, 0.5) }] },
+        ],
+        nodes: [
+          { id: 'x', containerId: 'A', ports: [port], footprint: [1, height] },
+          { id: 'y', containerId: 'B', footprint: [1, height] },
+        ],
+        landmarks: [],
+        edges: [{ ...edge('turn', 'x', 'B', 'exit'), target: { entityId: 'B', portId: 'exit' } }],
+      };
+      const base = far ? -(2 ** 52) - size - 3 : 2 ** 52 - 1;
+      const lane = base + (far ? size + 3.5 : 0.5);
+      const target = mode === 'separated' ? 8.5 : 4.5;
+      const paths = checkPaths(graph, mode, [], { origin: at(base, 0), padding: 1 });
+      expect(paths.get('turn')).toEqual([
+        at(base + (far ? 2 + size : 2), 2.5),
+        at(lane, 2.5),
+        at(lane, target),
+        at(base + (far ? 3 + size : 1), target),
+      ]);
+      // One more step out loses the only possible turn on the target side.
+      checkPaths(graph, mode, ['turn'], { origin: at(base + (far ? -1 : 1), 0), padding: 1 });
+    }
+  },
+);
+
 function expectClear(points: readonly Point[], left: number, top: number, bottom: number) {
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!;

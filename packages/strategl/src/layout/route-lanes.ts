@@ -17,8 +17,7 @@ import {
   through,
   type Tile,
 } from './route-contacts.js';
-import type { Vertex } from './route-network.js';
-import { Field, link } from './route-network.js';
+import { Field, link, Vertex } from './route-network.js';
 
 export interface End {
   readonly vertex: Vertex;
@@ -33,9 +32,6 @@ export interface End {
 type Space = Region | Tile;
 
 const keys = ['u', 'v'] as const;
-function lane(value: number) {
-  return !Number.isInteger(value);
-}
 function wall(box: Box, side: Side) {
   const axis = axisOf(side);
   return sign(side) > 0 ? far(box, axis) : box[axis];
@@ -46,35 +42,19 @@ function ring(field: Field, box: Box, inset: number) {
     const other = across(axis);
     const min = box[axis] + inset,
       max = far(box, axis) - inset;
-    const near = box[other] + inset,
-      end = far(box, other) - inset;
-    if (lane(near)) {
-      field.lane(axis, near, min, max);
-    }
-    if (lane(end)) {
-      field.lane(axis, end, min, max);
-    }
+    field.lane(axis, box[other] + inset, min, max);
+    field.lane(axis, far(box, other) - inset, min, max);
   }
 }
 
 function shelf(field: Field, parent: Box, item: Box) {
   ring(field, item, -0.5);
-  const above = item.v - 0.5;
-  if (lane(above)) {
-    field.lane('u', above, parent.u + 0.5, far(parent, 'u') - 0.5);
-  }
+  field.lane('u', item.v - 0.5, parent.u + 0.5, far(parent, 'u') - 0.5);
 }
 
-function grid(field: Field, region: Region, at: Point) {
-  const g = region.grid;
-  if (!g) {
-    return;
-  }
-  const rect = region.box;
+function grid(field: Field, rect: Box, g: NonNullable<Region['grid']>, at: Point) {
   const top = g.v - 0.5;
-  if (lane(top)) {
-    field.lane('u', top, rect.u + 0.5, far(rect, 'u') - 0.5);
-  }
+  field.lane('u', top, rect.u + 0.5, far(rect, 'u') - 0.5);
   for (const axis of keys) {
     const other = across(axis);
     const start = g[other] - 0.5;
@@ -82,9 +62,7 @@ function grid(field: Field, region: Region, at: Point) {
     const i = Math.max(0, Math.min(count, Math.floor((at[other] - start) / 2)));
     for (let n = i; n <= Math.min(count, i + 1); n++) {
       const fixed = start + 2 * n;
-      if (lane(fixed)) {
-        field.lane(axis, fixed, axis === 'u' ? rect.u + 0.5 : top, far(rect, axis) - 0.5);
-      }
+      field.lane(axis, fixed, axis === 'u' ? rect.u + 0.5 : top, far(rect, axis) - 0.5);
     }
   }
 }
@@ -99,9 +77,6 @@ function join(
   contact?: LayoutContact,
   outside = false,
 ) {
-  if (!lane(start) || !lane(end)) {
-    return;
-  }
   const first = a.land(axis, start, at);
   if (!first) {
     return;
@@ -113,9 +88,6 @@ function join(
 }
 
 function attach(end: End, field: Field, side: Side, at: number, contact?: LayoutContact) {
-  if (!lane(at)) {
-    return false;
-  }
   const axis = axisOf(side);
   const pos = end.vertex.point[across(axis)];
   const dest = field.land(axis, at, pos);
@@ -161,14 +133,34 @@ export class Lanes {
   private readonly opened = new Set<Face | LayoutContact>();
   private readonly blocked = new Set<Tile>();
   private readonly points: Point[];
+  private readonly goals: Point[];
+  readonly ends: readonly End[];
 
-  constructor(private readonly ends: readonly End[]) {
-    this.points = ends.map((end) => end.vertex.point);
+  // Keep the shared contact index and the goals of the walks in world
+  // coordinates. Shift only the queried lanes where half steps could
+  // otherwise disappear between two representable turns.
+  constructor(
+    ends: readonly End[],
+    private readonly shift: Point | undefined,
+  ) {
+    this.goals = ends.map((end) => end.vertex.point);
+    this.ends = shift
+      ? ends.map((end) => ({
+          ...end,
+          box: this.local(end.box),
+          vertex: new Vertex(this.local(end.vertex.point)),
+        }))
+      : ends;
+    this.points = shift ? this.ends.map((end) => end.vertex.point) : this.goals;
     for (const e of ends) {
       if (e.container && e.region.tile) {
         this.blocked.add(e.region.tile);
       }
     }
+  }
+
+  private local<T extends Point>(p: T): T {
+    return this.shift ? { ...p, u: p.u - this.shift.u, v: p.v - this.shift.v } : p;
   }
 
   private room(r: Space) {
@@ -177,13 +169,15 @@ export class Lanes {
       return field;
     }
     this.fields.set(r, (field = new Field()));
-    ring(field, r.box, 0.5);
+    const box = this.local(r.box);
+    ring(field, box, 0.5);
     if ('depth' in r && r.envelope) {
-      ring(field, r.envelope, -0.5);
+      ring(field, this.local(r.envelope), -0.5);
     }
-    if ('depth' in r) {
+    if ('depth' in r && r.grid) {
+      const slots = this.local(r.grid);
       for (const p of this.points) {
-        grid(field, r, p);
+        grid(field, box, slots, p);
       }
     }
     return field;
@@ -197,7 +191,7 @@ export class Lanes {
       return this.room(t);
     }
     const field = this.room(parent);
-    ring(field, t.box, 0.5);
+    ring(field, this.local(t.box), 0.5);
     return field;
   }
 
@@ -208,15 +202,19 @@ export class Lanes {
     this.opened.add(face.contact ?? face);
     const from = this.tile(t, parent),
       to = this.tile(face.to, parent);
-    const { contact, side, start: low, end: high } = face;
-    const pos = wall(t.box, side);
+    const { contact, side } = face;
+    const box = this.local(t.box);
+    const pos = wall(box, side);
     const axis = axisOf(side);
+    const other = across(axis);
+    const offset = this.shift?.[other] ?? 0;
     const d = sign(side) * 0.5;
     if (!contact) {
-      for (const at of [low, high]) {
-        if (through(t, face, at)) {
-          extend(from, t.box, across(axis), pos - d, at);
-          extend(to, face.to.box, across(axis), pos + d, at);
+      for (const cut of [face.start, face.end]) {
+        if (through(t, face, cut)) {
+          const at = cut - offset;
+          extend(from, box, other, pos - d, at);
+          extend(to, this.local(face.to.box), other, pos + d, at);
           join(from, to, axis, pos - d, pos + d, at, undefined, true);
         }
       }
@@ -227,8 +225,8 @@ export class Lanes {
       axis,
       start: pos - d,
       end: pos + d,
-      low,
-      high,
+      low: face.start - offset,
+      high: face.end - offset,
       contact,
       outside: !contact,
     });
@@ -266,6 +264,8 @@ export class Lanes {
       return start;
     }
     const outer = path[last]!;
+    const innerBox = this.local(first.box),
+      outerBox = this.local(outer.box);
     for (const side of clear) {
       const axis = axisOf(side),
         other = across(axis),
@@ -274,10 +274,10 @@ export class Lanes {
         from: this.room(first),
         to: this.room(outer),
         axis,
-        start: wall(first.box, side) - d,
-        end: wall(outer.box, side) - d,
-        low: first.box[other],
-        high: far(first.box, other),
+        start: wall(innerBox, side) - d,
+        end: wall(outerBox, side) - d,
+        low: innerBox[other],
+        high: far(innerBox, other),
       });
     }
     return last;
@@ -285,8 +285,9 @@ export class Lanes {
 
   private separated(parent: Region, child: Region, end: End) {
     const field = this.room(parent);
-    const { box } = child;
-    shelf(field, parent.box, box);
+    const box = this.local(child.box);
+    const outer = this.local(parent.box);
+    shelf(field, outer, box);
     for (const side of sides) {
       const axis = axisOf(side),
         other = across(axis);
@@ -294,10 +295,10 @@ export class Lanes {
         d = sign(side) * 0.5;
       // Continue the endpoint lane across a narrow margin. As in gap(),
       // a hidden sibling would need three units plus both clearances.
-      const rim = wall(parent.box, side) - d;
+      const rim = wall(outer, side) - d;
       const edge = pos + d;
       const width = Math.abs(rim - edge);
-      if (width > 0 && width < 4 && lane(rim) && lane(edge)) {
+      if (width > 0 && width < 4) {
         const at =
           end.vertex.point[other] + (axisOf(end.side) === other ? sign(end.side) * 0.5 : 0);
         if (at > box[other] && at < far(box, other)) {
@@ -330,16 +331,14 @@ export class Lanes {
     }
     const start = far(a, axis) + 0.5,
       end = b[axis] - 0.5;
-    if (!lane(start) || !lane(end) || start === end) {
+    if (start === end) {
       return;
     }
     if (axis === 'v') {
       // No intervening row fits in the gap. The lane above the next row
       // spans the whole parent, even for diagonally opposite endpoints.
       for (const u of [a.u + 0.5, far(a, 'u') - 0.5]) {
-        if (lane(u)) {
-          field.lane(axis, u, start, end);
-        }
+        field.lane(axis, u, start, end);
       }
     }
     const low = Math.max(a[other], b[other]),
@@ -382,17 +381,17 @@ export class Lanes {
             this.include(parent, forward);
           }
           if (path.length > 2) {
-            const back = diagonal(b, a, this.points[0]!, this.blocked, path.length);
+            const back = diagonal(b, a, this.goals[0]!, this.blocked, path.length);
             if (back) {
               this.include(parent, back);
             }
           }
           for (const side of sides) {
-            const left = this.exit(a, side, this.points[0]!, path.length);
+            const left = this.exit(a, side, this.goals[0]!, path.length);
             if (!left) {
               continue;
             }
-            const right = this.exit(b, side, this.points[1]!, path.length);
+            const right = this.exit(b, side, this.goals[1]!, path.length);
             if (right) {
               this.include(parent, left);
               this.include(parent, right);
@@ -460,10 +459,11 @@ export class Lanes {
       return r;
     }
     const side = end.side;
-    const pos = wall(r.box, side) + sign(side) * 0.5;
+    const box = this.local(r.box);
+    const pos = wall(box, side) + sign(side) * 0.5;
     if (!t) {
       const field = this.room(parent);
-      shelf(field, parent.box, r.box);
+      shelf(field, this.local(parent.box), box);
       if (!attach(end, field, side, pos)) {
         return;
       }
@@ -477,9 +477,10 @@ export class Lanes {
     const axis = axisOf(side);
     const key = across(axis);
     const along = end.vertex.point[key];
-    extend(f, face.to.box, key, pos, along);
-    const inset = Math.min(along - face.to.box[key], far(face.to.box, key) - along);
-    if (!face.contact?.portal && inset > 0 && inset < 1 && lane(pos)) {
+    const next = this.local(face.to.box);
+    extend(f, next, key, pos, along);
+    const inset = Math.min(along - next[key], far(next, key) - along);
+    if (!face.contact?.portal && inset > 0 && inset < 1) {
       // The first unit within the corner is clear. Let the two normals
       // meet there, even when the bend is short of the half-cell inset.
       const distance = sign(side) * (other[axis] - end.vertex.point[axis]);
@@ -499,12 +500,12 @@ export class Lanes {
       const path = paths[i]!;
       if (!end.container) {
         const field = this.room(path[0] ?? lca);
-        shelf(field, end.region.box, end.box);
+        shelf(field, this.local(end.region.box), end.box);
         if (!attach(end, field, end.side, wall(end.box, end.side) + sign(end.side) * 0.5)) {
           return false;
         }
       } else if (!path.length) {
-        if (!end.temporary || !attach(end, this.room(lca), 'vMin', lca.v + 0.5)) {
+        if (!end.temporary || !attach(end, this.room(lca), 'vMin', this.local(lca.box).v + 0.5)) {
           return false;
         }
       }
@@ -519,18 +520,18 @@ export class Lanes {
         }
         if (parent === lca) {
           incoming.push(item);
-        } else if ('sides' in item && !this.contact(parent, item, undefined, this.points[1 - i]!)) {
+        } else if ('sides' in item && !this.contact(parent, item, undefined, this.goals[1 - i]!)) {
           return false;
         }
       }
     }
     const [a, b] = incoming;
     if (a && 'sides' in a) {
-      if (!this.contact(lca, a, b as Tile | undefined, this.points[1]!)) {
+      if (!this.contact(lca, a, b as Tile | undefined, this.goals[1]!)) {
         return false;
       }
     } else if (a && b) {
-      this.bridge(lca, a.box, b.box, true);
+      this.bridge(lca, this.local(a.box), this.local(b.box), true);
     } else if (!a && !this.ends.some((e) => e.container)) {
       this.bridge(lca, this.ends[0]!.box, this.ends[1]!.box, false);
     }

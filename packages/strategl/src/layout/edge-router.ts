@@ -3,7 +3,7 @@ import { check } from '../guards.js';
 import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
-import type { Axis } from './route-contacts.js';
+import { far, type Axis } from './route-contacts.js';
 import { direct } from './route-ray.js';
 import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
@@ -166,6 +166,11 @@ function touches(point: Point, { box }: End) {
   );
 }
 
+function laneShift({ box }: Region, key: Axis) {
+  const limit = 2 ** 52;
+  return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
+}
+
 export function traceAnchors(
   origin: Point,
   source: Anchor,
@@ -222,25 +227,38 @@ export function traceAnchors(
   if (direct(a, b, paths, lca, doors)) {
     points = [p, q];
   } else {
-    const lanes = new Lanes([a, b]);
+    const u = laneShift(lca, 'u'),
+      v = laneShift(lca, 'v');
+    const shift = u || v ? { u, v } : undefined;
+    const lanes = new Lanes([a, b], shift);
     if (!lanes.build(paths, lca)) {
       return;
     }
     // A non-half-cell projection can lose the last sliver before a
     // chunk boundary. Exclude that extension while comparing alternatives.
-    const valid = (u: Point, v: Point, axis: Axis) => {
-      const x = u[axis],
-        y = v[axis];
+    const valid = (turn: Point, point: Point, axis: Axis) => {
+      if (shift && (turn.u + u - u !== turn.u || turn.v + v - v !== turn.v)) {
+        return false;
+      }
+      const x = turn[axis],
+        y = point[axis];
       if (Number.isInteger(2 * x) && Number.isInteger(2 * y)) {
         return true;
       }
       return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
     };
-    const path = solve(a.vertex, b.vertex, a.port || b.port ? valid : undefined);
+    const path = solve(
+      lanes.ends[0]!.vertex,
+      lanes.ends[1]!.vertex,
+      shift || a.port || b.port ? valid : undefined,
+    );
     if (!path) {
       return;
     }
     points = unfold(path, doors);
+    if (shift) {
+      points = points.map((p) => ({ u: p.u + u, v: p.v + v }));
+    }
   }
   if (!drawable(points, origin)) {
     return;

@@ -373,7 +373,13 @@ export function strips(
   }
 }
 
-export function diagonal(from: Tile, to: Tile, goal: Point, blocked: Set<Tile>, budget: number) {
+export function diagonal(
+  from: Tile,
+  to: Tile,
+  goal: Point,
+  blocked: Set<Tile>,
+  budget: number,
+): Step[] | undefined {
   const steps = walk(from, to, goal, blocked, goal.v < from.box.v ? 'v' : 'u', true);
   while (budget-- > 0) {
     const next = steps.next();
