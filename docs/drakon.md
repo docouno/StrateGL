@@ -1,6 +1,22 @@
 # Review a DRAKON algorithm
 
+[Open the Workbench controls](workbench.md#review-a-drakon-algorithm) at `/?scene=drakon&mode=plan&drawer=controls`. A starts loading. You open B. When A arrives late, should the application still show A?
+
 The [Workbench adapter](../apps/workbench/src/drakon/language.ts) accepts a small structured silhouette. The application supplies the steps, branch order and answers. [StrateGL](plan-diagrams.md) measures labels and checks, renders and picks the resulting geometry. Neither component evaluates user code.
+
+## Compare the three sources
+
+The [source and cases](../apps/workbench/src/drakon/review.ts) model a request, a decision to display the response and cleanup. The late case opens B while A is in flight. The current case keeps A active. The retry case supplies a temporary failure followed by a successful reply. No network or timer is involved.
+
+| Case | Retry? | Before | Guarded, Cancelled? | Inverted, Current? |
+| --- | --- | --- | --- | --- |
+| Late | No | Show A, visible A | Yes → Discard A, visible B | No → Discard A, visible B |
+| Current | No | Show A, visible A | No → Show A, visible A | Yes → Show A, visible A |
+| Retry | Yes, then No | Show A, visible A | No → Show A, visible A | Yes → Show A, visible A |
+
+**Guarded** inserts a question and a discard action in Process. Both outcomes join before the address for Finish. **Inverted** changes the question, its predicate and the answer that continues downward. The two effects keep their physical positions.
+
+Read a branch from its name down to an address or End. On the first attempt in **Retry**, take the right exit to Wait and the marked Request address. Continue at the matching name, then Load A again. The second answer leads down to the Process address. The numbered visits show both attempts. The renderer highlights the union of the local connections, so repeated visits and the common tail add no duplicate strokes. The address itself supplies the jump. The frame carries no execution traffic.
 
 ## Supported input
 
@@ -12,6 +28,47 @@ Use plain records and dense arrays. Each title, branch, action, question, addres
 - A fork or split carries a question with `predicateKey` and boolean `downWhen`. The example knows `retry`, `cancelled` and `current`. An answer equal to `downWhen` takes the downward exit. The other answer turns right. Neither wording nor object key order sets the priority.
 
 The adapter checks every branch before resolving addresses. It reports `invalid` for malformed or inconsistent input, `missing-address` for an unknown branch and `unsupported` for constructs outside the subset. Each diagnostic identifies the location or step. Additional fields, coordinates, nested questions, empty arms of a merging fork and loops drawn inside a branch are outside this subset. The host edits structured data. File import, free-form editing and general program execution are outside this example.
+
+## Build a sheet from data
+
+This smaller example uses two branches. It can repeat the request or finish directly. In the Workbench source directory, pass the structured input to the [silhouette strategy](../apps/workbench/src/drakon/silhouette.ts).
+
+```ts
+import type { Sheet } from './drakon/language.js';
+import { drawSheet } from './drakon/silhouette.js';
+
+const input: Sheet = {
+  title: { id: 'title', text: 'Load map' },
+  branches: [
+    {
+      id: 'request',
+      text: 'Request',
+      body: [{ kind: 'action', id: 'load', text: 'Load A' }],
+      exit: {
+        kind: 'split',
+        id: 'retry',
+        text: 'Retry?',
+        predicateKey: 'retry',
+        downWhen: false,
+        down: { actions: [], address: { kind: 'address', id: 'done', target: 'finish' } },
+        right: {
+          actions: [{ kind: 'action', id: 'wait', text: 'Wait' }],
+          address: { kind: 'address', id: 'again', target: 'request' },
+        },
+      },
+    },
+    { id: 'finish', text: 'Finish', body: [], exit: { kind: 'end', id: 'end' } },
+  ],
+};
+
+const { diagram } = drawSheet(input, 1);
+```
+
+[Mount the resulting diagram](engine.md#mounting-a-routed-plan). The strategy measures text at reading size, reserves space for both exit labels, packs each branch around its vertical stem and aligns the address row below the deepest path. Extending an action or adding a branch requires no input coordinates. The [plan diagram limits](plan-diagrams.md) also apply to the generated frame and its shared strokes.
+
+Use a new number on every edit attempt. The host checks a complete candidate before replacing the sheet. It resolves addresses by branch ID, so a renamed branch changes all corresponding address labels. The three review cases interpret only the actions of the full Load map example. For a different algorithm, supply its facts and action semantics in the application.
+
+To check the adapter and the rendered paths, run `make test app=workbench` and `make test-webgl WEBGL_OPTIONS='workbench-drakon'` after setup. The browser checks compare actual pixels against the unhighlighted sheet, including unvisited exits and the outer frame.
 
 ## Reading rules and checks
 

@@ -9,6 +9,8 @@ To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-g
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
 
+To [review a DRAKON algorithm](docs/drakon.md), open `/?scene=drakon&mode=plan&drawer=controls`. Choose **Late** and switch from **Before** to **Guarded** to see how a cancellation check keeps the newer map visible. **Retry** shows two visits to the same request.
+
 For a small diagram with explicit paths, try `/?scene=routed-plan&mode=plan&drawer=controls`. Read the fork, trace **Yes** and **No**, then select **Apply** and switch to revision B. The [plan diagram guide](docs/plan-diagrams.md) and [Node example](packages/strategl/examples/plan-diagram.mjs) show how to size the steps and supply a route.
 
 Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.

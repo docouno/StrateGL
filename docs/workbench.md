@@ -28,6 +28,17 @@ Drag to pan and scroll to zoom. Below 48 CSS pixels per unit, choose **Overview 
 
 This preset always uses plan. Map names and edge routing controls apply again when you return to their maps. Running and cancelling the benchmark restores the current diagram revision with no path selected. Reloading or visiting the preset again starts at A. See the [diagram API](plan-diagrams.md) for admission limits and editing behavior.
 
+## Review a DRAKON algorithm
+
+Open `/?scene=drakon&mode=plan&drawer=controls` or choose **DRAKON · Review an algorithm**. Start in **Before** with the trace **Off**. Read the names from left to right. At **Retry?**, go down for **No** or turn right for **Yes**. The first path leads to **Process**. The second runs through **Wait** and returns to **Request**. Matching triangular flags mark that return.
+
+1. Choose **Late**. A request for A completes after you open B. **Show A** replaces B. Switch to **Guarded** and follow **Cancelled?** to **Discard A**. B stays visible. With **Inverted**, the answer changes but the path stays the same.
+2. Try **Current** and **Retry**. Choose a numbered visit to center that step. A repeated action appears twice in the list. Its line lights up once. **Off** clears the list and the accent.
+3. Choose **Fit** for the whole sheet or **Read** for 48 CSS pixels per unit. **Branch names** and **Addresses** work even with the trace off. Pick an address on the sheet, then choose **Follow to** and the destination name. To do this by keyboard, choose **Request** under **Branch names**, press Shift + Down three times, then Space, Tab and Enter. This takes you to the **Process** heading. Tree order and [spatial focus](picking-and-focus.md) are independent of execution order.
+4. Try **Missing address** or **Unsupported loop**. Check the error and the name of the revision still on screen. Select a valid source to continue.
+
+The [structured input, rules and expected results](drakon.md) belong to the Workbench example. It uses local data and makes no map requests. Changing the source recomputes the current case. Switching presets or reloading starts a fresh visit at **Before** and **Off**. Returning from a benchmark keeps the edition and resets the trace and selection.
+
 ## Progressive opening
 
 Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
@@ -86,8 +97,8 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
-| `mode` | `isometric`, `plan` | `plan` for `routed-plan`, `isometric` otherwise |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `mode` | `isometric`, `plan` | `plan` for `routed-plan` and `drakon`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |

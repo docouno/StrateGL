@@ -6,6 +6,8 @@ Use a `PlanDiagram` when the application knows which steps connect, how to place
 
 ## Draw two steps
 
+The [DRAKON adapter](drakon.md) shows how an application can assign meaning to the shapes, follow branches by name and derive a path from questions and answers. The engine receives a flat sheet and a set of connection IDs.
+
 Run the [standalone example](../packages/strategl/examples/plan-diagram.mjs) in Node from the repository root after `make setup`.
 
 ```sh
@@ -42,7 +44,7 @@ Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` w
 
 Import `layoutDiagram`, `diagramReadingZoom` and the types from `strategl/layout`. The shared diagram types are also exported by `strategl`. A `LayoutStrategy<T>` takes the host's data and a context with `measure(text)`, and returns a `DiagramLayout`. `layoutDiagram(data, strategy, { geometryRevision: 1 })` calls the strategy once, copies its data and returns a checked `PlanDiagram` with `kind: 'diagram'`. The optional revision defaults to zero. Use a nonnegative safe integer and advance it when changing geometry. The result can be passed through `structuredClone`.
 
-The strategy owns placement and routing. Return the steps in the desired reading order. Give every table dense arrays and plain records with stable data properties. IDs are nonempty strings. Use finite world coordinates, increasing to the right and down. All heights above the sheet are zero.
+The strategy owns placement and routing. Return the steps in the application's reading order. Built-in [keyboard traversal](picking-and-focus.md#diagram-steps) uses spatial order. Give every table dense arrays and plain records with stable data properties. IDs are nonempty strings. Use finite world coordinates, increasing to the right and down. All heights above the sheet are zero.
 
 | Record | Required data and meaning |
 | --- | --- |
@@ -94,4 +96,4 @@ Calling the command outside a diagram, passing a sparse array or including any i
 
 Run the strategy again after an edit and call `engine.setScene(next)`. The engine validates and copies the sheet again before installation. It never keeps the application input or calls the strategy on pan, zoom or highlight. A strategy exception propagates. Invalid geometry or text throws `RangeError` before replacing a live sheet. Keep the previous UI and path on rejection.
 
-Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) can distinguish its documents by checking the live targets for `skip` and `hold`. If the renderer has failed or the installed document cannot be identified, disable document actions.
+Each successful installation clears the path and cancels pending taps, even with repeated IDs or an unchanged revision number. Engine-owned selection, hover and focus retain surviving IDs. Clear them explicitly when opening an unrelated document. For controlled state, [reconcile in the host](picking-and-focus.md#diagram-steps). A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) uses a unique container ID per sheet and checks the live targets of both sheets. If the renderer has failed or the installed document cannot be identified, disable document actions.
