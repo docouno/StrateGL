@@ -13,14 +13,14 @@ The [runner](../apps/workbench/benchmark/edges.mjs) writes a new `report.json`, 
 
 ## Separated routes on the current grid
 
-A repeat on clean tree `029d86dd09d09fd2da61c538f5aac85cdce98975` used build SHA-256 `218360a6befc2ea50a9338b4d351ca350c2f5754de2df7e1ca17e135bb1db486`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
+A repeat on clean tree `b2f6bb4e304c0b6036c44e23cb251181bce1aef1` used build SHA-256 `4b27b911eabd687b32e316bec639df376711b806188c3452d440e564dcdfb116`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
 
 The host and browser followed the same protocol as the earlier trial below. Each direct hit read one address, one price and one body. The missing ID read one address and zero bodies. Neither lookup nor highlight requested a detail packet. All [message totals](#message-costs) matched the earlier trial. Both plan scans matched the current builder's independent digests. The balanced digest stayed the same across trials. The star digest changed to `75c00953c016e468734ddf427c5c1a88c3ae14650c9828fe0763ff6d991a4ee9`. The digest includes the terminal addresses of both endpoints.
 
 | Case | Parts / bytes | Build s | Unique rows / pages | Scan s | Logical response bytes / records | Response body bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Balanced | 4,681 / 287,402,412 | 27.62 | 199,652 / 3,120 | 10.67 | 12,567,472 / 620,796 | 24,860,075 |
-| Star | 21,196 / 377,684,364 | 12.35 | 999,999 / 15,625 | 43.62 | 61,361,048 / 3,109,372 | 124,283,667 |
+| Balanced | 4,681 / 287,402,412 | 22.91 | 199,652 / 3,120 | 9.80 | 12,567,472 / 620,796 | 24,860,075 |
+| Star | 21,196 / 377,684,364 | 16.28 | 999,999 / 15,625 | 50.01 | 61,361,048 / 3,109,372 | 124,283,667 |
 
 The scan totals exclude three repeated pages per case. Those repeats returned another 164 and 191 rows respectively. In both projections `reveal` focused the exact target with one cold packet per level and zero `locate` calls.
 
@@ -31,7 +31,7 @@ The scan totals exclude three repeated pages per case. Those repeats returned an
 
 Balanced reached `n0` at row 24 of part 4. Star reached `n500000` at row 63 of part 5203. The other end still used a temporary entrance. The [exact-endpoint test](../packages/strategl/test/pyramid-route.test.ts) separately checks that adding and evicting an unrelated part cannot change an exact path, including a case where an unseen footprint prevents a shortcut.
 
-Builder high-water RSS reached 1,435.7 MiB on balanced and 1,244.6 MiB on star. The separate memory replays observed provider high-water RSS of 192.5 and 213.0 MiB, renderer high-water RSS of 204.6 and 379.9 MiB and sampled JS heap peaks of 14.4 and 33.4 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
+Builder high-water RSS reached 1,426.3 MiB on balanced and 1,178.0 MiB on star. The separate memory replays observed provider high-water RSS of 176.1 and 211.3 MiB, renderer high-water RSS of 204.7 and 375.0 MiB and sampled JS heap peaks of 13.9 and 33.6 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
 
 ## Earlier measurements
 
