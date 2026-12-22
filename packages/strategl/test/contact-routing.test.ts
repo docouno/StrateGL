@@ -6,6 +6,7 @@ import {
   packScene,
   type Edge,
   type LayoutGraph,
+  type LocalLayoutOptions,
   type PlacementMode,
   type Point,
   type Port,
@@ -32,7 +33,7 @@ function edge(id: string, from: string, to: string, portId?: string): Edge {
 
 function checkPaths(
   graph: LayoutGraph,
-  mode: PlacementMode,
+  mode: PlacementMode | NonNullable<LocalLayoutOptions['placementMode']>,
   blocked: readonly string[],
   options: { origin?: Point; padding?: number } = {},
 ) {
@@ -42,7 +43,7 @@ function checkPaths(
   ]);
   const layout = layoutGraph(
     { ...graph, edges },
-    { ...tight, ...options, placementMode: () => mode },
+    { ...tight, ...options, placementMode: typeof mode === 'function' ? mode : () => mode },
   );
   const router = createEdgeRouter(layout);
   const scene = prepareScene(packScene(layout), world, 'pair', { routing: true });
@@ -396,6 +397,74 @@ function expectClear(points: readonly Point[], left: number, top: number, bottom
   }
 }
 
+it('finds another strip when the first landing rounds onto an interior door', () => {
+  const rooms = Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, parentId: 'r' }));
+  const near = 0.5 + Number.EPSILON;
+  const graph: LayoutGraph = {
+    containers: [root, ...rooms],
+    landmarks: [],
+    nodes: rooms.map(({ id: containerId }, i) => ({
+      id: 'n' + i,
+      containerId,
+      ports: [{ id: 'p', side: i === 4 ? 'vMin' : 'vMax', u: near, v: i === 4 ? 0 : 1, z: 0 }],
+    })),
+    edges: [{ ...edge('go', 'n4', 'n1', 'p'), target: { entityId: 'n1', portId: 'p' } }],
+  };
+  const path = checkPaths(graph, 'docked', []).get('go')!;
+  expect(path.length).toBeGreaterThan(2);
+  const layout = layoutGraph(graph, { ...tight, placementMode: () => 'docked' });
+  expect(() => checkGeometry(layout, graph.edges[0]!, [path[0]!, path.at(-1)!])).toThrow(
+    'boundary crossing',
+  );
+});
+
+it('requires a turn before a rounded projection crosses a door beyond a separated inset', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      root,
+      ...['a', 'b'].flatMap((id) => [
+        { id: id + 'c', parentId: 'r' },
+        { id: id + '1', parentId: id + 'c' },
+        { id: id + '2', parentId: id + 'c' },
+      ]),
+    ],
+    nodes: ['a', 'b'].flatMap<LayoutGraph['nodes'][number]>((id, i) => [
+      {
+        id,
+        containerId: id + '1',
+        footprint: [1, 6],
+        ports: ['exact', 'near'].map((name, k) => ({
+          id: name,
+          side: i ? 'uMin' : 'uMax',
+          u: i ? 0 : 1,
+          v: 5.5 + k * 1e-8,
+          z: 0,
+        })),
+      },
+      { id: id + 'small', containerId: id + '2' },
+    ]),
+    landmarks: [],
+    edges: ['exact', 'near'].flatMap((from) =>
+      ['exact', 'near'].map((into) => ({
+        ...edge(from + into, 'a', 'b', from),
+        target: { entityId: 'b', portId: into },
+        weight: 0,
+      })),
+    ),
+  };
+  const paths = checkPaths(graph, (p) => (p.id === 'r' ? 'docked' : 'separated'), [], {
+    origin: { u: 0, v: 2 ** 30 },
+    padding: 1,
+  });
+  for (const [id, path] of paths) {
+    if (id === 'exactexact') {
+      expect(metrics(path)).toEqual([4, 0]);
+    } else {
+      expect(path.length).toBeGreaterThan(2);
+    }
+  }
+});
+
 it('keeps a fractional normal near an open corner and blocks the same port on a wall', () => {
   const graph = verticalWall();
   const open = checkPaths(graph, 'continuous', ['corner']);
@@ -419,6 +488,60 @@ it('keeps a fractional normal near an open corner and blocks the same port on a 
     { u: 3, v: 7.5 },
   ]);
 });
+
+it.each(['uMin', 'uMax', 'vMin', 'vMax'] as const)(
+  'uses the local port coordinate for a %s door even when world positions coincide',
+  (side) => {
+    const horizontal = side.startsWith('u');
+    const far = side.endsWith('Max');
+    const at = (normal: number, along: number) =>
+      horizontal ? { u: normal, v: along } : { u: along, v: normal };
+    const ports = (wall: boolean, end: boolean): Port[] => {
+      const normal = end ? (wall ? 3 : 1) : 0;
+      const middle = (horizontal ? 1.5 : 0.5) + Number(wall);
+      return ['exact', 'near'].map((id, i) => ({
+        id,
+        side: horizontal ? (end ? 'uMax' : 'uMin') : end ? 'vMax' : 'vMin',
+        ...at(normal, middle + i * 1e-8),
+        z: 0,
+      }));
+    };
+    const from = far ? 'A' : 'B',
+      into = far ? 'y' : 'x';
+    const node = far ? 'x' : 'y';
+    const footprint = [1, horizontal ? 3 : 1] as const;
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        { id: 'A', parentId: 'r', ports: ports(true, true) },
+        { id: 'B', parentId: 'r', ports: ports(true, false) },
+      ],
+      nodes: [
+        { id: 'x', containerId: 'A', footprint, ports: ports(false, true) },
+        { id: 'y', containerId: 'B', footprint, ports: ports(false, false) },
+      ],
+      landmarks: [],
+      edges: [
+        edge('wall', from, into, 'near'),
+        ...['near', 'exact'].flatMap((portId) =>
+          [from, node].map((id) => ({
+            ...edge(id + portId, id, into, portId),
+            target: { entityId: into, portId: 'exact' },
+            weight: 0,
+          })),
+        ),
+      ],
+    };
+    for (const shift of [0, 2 ** 30, -(2 ** 30), 2 ** 38]) {
+      const options = { origin: at(0, shift), padding: 1 };
+      const paths = checkPaths(graph, 'docked', ['wall', from + 'near'], options);
+      expect(paths.get(from + 'exact')).toHaveLength(2);
+      expect(paths.get(node + 'exact')).toHaveLength(2);
+      expect(paths.get(node + 'near')!.length).toBeGreaterThan(2);
+      checkPaths(graph, 'continuous', [], options);
+    }
+  },
+);
 
 it('preserves a normal on the chunk cut and rejects a rounded quarter before a promotion', () => {
   const graph = verticalWall();

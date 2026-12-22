@@ -124,6 +124,9 @@ function visible(
             if (!face || !through(r.tile, face, pos)) {
               return false;
             }
+            if (face.contact?.portal && (a.roundedToPortal || b.roundedToPortal)) {
+              return false;
+            }
             if ((incoming || at === end) && face.contact?.portal) {
               hits.push({ at, contact: face.contact });
             }

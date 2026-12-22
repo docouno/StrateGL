@@ -3,7 +3,7 @@ import { check } from '../guards.js';
 import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
-import { far, type Axis } from './route-contacts.js';
+import { across, axisOf, far, type Axis } from './route-contacts.js';
 import { direct } from './route-ray.js';
 import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
@@ -73,12 +73,18 @@ function capture(anchor: Anchor, portId: string | undefined, origin: Point): End
   if (lost(box.u, u, origin.u) || lost(box.v, v, origin.v)) {
     return;
   }
+  const point = { u: box.u + u, v: box.v + v };
+  const side = port?.side ?? 'vMin';
+  const key = across(axisOf(side));
   return {
-    vertex: new Vertex({ u: box.u + u, v: box.v + v }),
+    vertex: new Vertex(point),
+    // All door axes are integer or half-integer. A decimal projection
+    // rounded onto one of them must turn before it passes a door.
+    roundedToPortal: !!port && Number.isInteger(point[key] * 2) && !Number.isInteger(port[key] * 2),
     box,
     temporary,
     port,
-    side: port?.side ?? 'vMin',
+    side,
     region: temporary ? anchor : anchor.region,
     container: temporary || anchor.container,
   };
@@ -248,8 +254,8 @@ export function traceAnchors(
       return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
     };
     const path = solve(
-      lanes.ends[0]!.vertex,
-      lanes.ends[1]!.vertex,
+      lanes.ends[0]!,
+      lanes.ends[1]!,
       shift || a.port || b.port ? valid : undefined,
     );
     if (!path) {

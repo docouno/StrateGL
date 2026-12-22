@@ -15,12 +15,12 @@ import {
   type Step,
   locate,
   through,
+  unavailable,
   type Tile,
 } from './route-contacts.js';
-import { Field, link, Vertex } from './route-network.js';
+import { Field, link, type Terminal, Vertex } from './route-network.js';
 
-export interface End {
-  readonly vertex: Vertex;
+export interface End extends Terminal {
   readonly side: Side;
   readonly port: Port | undefined;
   readonly box: Box;
@@ -131,7 +131,7 @@ export class Lanes {
   private readonly fields = new Map<Space, Field>();
   private readonly doors: Passage[] = [];
   private readonly opened = new Set<Face | LayoutContact>();
-  private readonly blocked = new Set<Tile>();
+  private readonly blocked = new Set<Tile | LayoutContact>();
   private readonly points: Point[];
   private readonly goals: Point[];
   readonly ends: readonly End[];
@@ -153,8 +153,24 @@ export class Lanes {
       : ends;
     this.points = shift ? this.ends.map((end) => end.vertex.point) : this.goals;
     for (const e of ends) {
-      if (e.container && e.region.tile) {
-        this.blocked.add(e.region.tile);
+      const tile = e.region.tile;
+      if (!tile) {
+        continue;
+      }
+      if (e.container) {
+        this.blocked.add(tile);
+      } else if (
+        e.roundedToPortal &&
+        wall(tile.box, e.side) - wall(e.box, e.side) === sign(e.side)
+      ) {
+        // The only approach to this door would revisit the first
+        // landing. Look for another strip before committing to this one.
+        const pos = e.vertex.point[across(axisOf(e.side))];
+        const list = tile.sides[e.side];
+        const face = list[locate(list, pos)];
+        if (face?.contact?.portal && through(tile, face, pos)) {
+          this.blocked.add(face.contact);
+        }
       }
     }
   }
@@ -196,7 +212,7 @@ export class Lanes {
   }
 
   private passage(parent: Region, t: Tile, face: Face) {
-    if (this.blocked.has(face.to) || this.opened.has(face.contact ?? face)) {
+    if (unavailable(this.blocked, face) || this.opened.has(face.contact ?? face)) {
       return;
     }
     this.opened.add(face.contact ?? face);
@@ -427,7 +443,7 @@ export class Lanes {
       }
       const list = tile.sides[side];
       const face = list[Math.min(locate(list, point[key]), list.length - 1)];
-      if (!face || this.blocked.has(face.to)) {
+      if (!face || unavailable(this.blocked, face)) {
         return;
       }
       steps.push({ tile, face });
@@ -470,7 +486,7 @@ export class Lanes {
       return r;
     }
     const face = t.ports.get(end.port);
-    if (!face || this.blocked.has(face.to)) {
+    if (!face || unavailable(this.blocked, face)) {
       return;
     }
     const f = this.tile(face.to, parent);

@@ -6,6 +6,7 @@ interface Visit {
   readonly axis: Axis;
   readonly score: number;
   readonly turn: Point;
+  readonly throughDoor: boolean;
   readonly bends: number;
   readonly outside: number;
   readonly previous: Visit | undefined;
@@ -199,17 +200,25 @@ function key(axis: Axis) {
   return axis === 'u' ? 'horizontal' : 'vertical';
 }
 
+export interface Terminal {
+  readonly vertex: Vertex;
+  readonly roundedToPortal: boolean;
+}
+
 /** Settle one state per point and arrival axis. Run backwards so equal
  * suffixes can be resolved by their first different turn. */
 export function solve(
-  source: Vertex,
-  target: Vertex,
+  start: Terminal,
+  end: Terminal,
   valid?: (a: Point, b: Point, axis: Axis) => boolean,
 ): Visit | undefined {
+  const source = start.vertex,
+    target = end.vertex;
   const pending = new Queue();
   const first: Visit = {
     node: target,
     turn: target.point,
+    throughDoor: false,
     axis: 'u',
     score: 0,
     bends: 0,
@@ -232,6 +241,19 @@ export function solve(
         continue;
       }
       const bend = Number(current !== first && current.axis !== axis);
+      const throughDoor = !!contact?.portal || (!bend && current.throughDoor);
+      if (throughDoor && end.roundedToPortal && !bend && current.bends === 0) {
+        continue;
+      }
+      // Disallow the same projection at the first landing, before a
+      // straight arrival can suppress the legal perpendicular approach.
+      if (
+        throughDoor &&
+        start.roundedToPortal &&
+        dest.links.some((next) => next.dest === source && next.axis === axis)
+      ) {
+        continue;
+      }
       const score = current.score + Math.abs(node.point[axis] - dest.point[axis]) + bend;
       const k = key(axis);
       const old = dest[k];
@@ -251,6 +273,7 @@ export function solve(
         axis,
         score,
         turn,
+        throughDoor,
         bends: current.bends + bend,
         outside: current.outside + Number(outside),
         previous: current,

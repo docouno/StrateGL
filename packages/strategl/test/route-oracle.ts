@@ -49,7 +49,7 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       portId === undefined
         ? { side: 'vMin' as const, u: box.spanU / 2, v: 0 }
         : box.ports!.find((p) => p.id === portId)!;
-    return { box, side: port.side, point: { u: box.u + port.u, v: box.v + port.v } };
+    return { box, port, side: port.side, point: { u: box.u + port.u, v: box.v + port.v } };
   }
   const source = endpoint(edge.source);
   const target = endpoint(edge.target);
@@ -185,11 +185,18 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         continue;
       }
       const along = a[other];
+      const half = (end - start) / 2;
       if (
         a[axis] === b[axis] ||
         along <= start ||
         along >= end ||
-        (closed && along !== start + (end - start) / 2) ||
+        (closed && along - start !== half) ||
+        (closed &&
+          equal(a, source.point) &&
+          source.port[other] !== start - source.box[other] + half) ||
+        (closed &&
+          equal(b, target.point) &&
+          target.port[other] !== start - target.box[other] + half) ||
         (a[axis] === at && !equal(a, source.point)) ||
         (b[axis] === at && !equal(b, target.point))
       ) {

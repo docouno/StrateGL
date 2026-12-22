@@ -97,10 +97,16 @@ function clearCorner(tile: Tile, { side, to }: Face, at: number) {
 function indexPort(t: Tile, p: Port | undefined) {
   const side = p?.side ?? 'vMin';
   const key = across(axisOf(side));
-  const pos = t.box[key] + (p?.[key] ?? t.box.spanU / 2);
+  const offset = p?.[key] ?? t.box.spanU / 2;
+  const pos = t.box[key] + offset;
   const list = t.sides[side];
   const face = list[locate(list, pos)];
   if (!face) {
+    return;
+  }
+  // Compare in owner coordinates. Adding the world origin can round an
+  // off-center port onto the midpoint without losing its fractional part.
+  if (face.contact?.portal && offset !== face.start - t.box[key] + (face.end - face.start) / 2) {
     return;
   }
   const corner = pos === t.box[key] || pos === far(t.box, key);
@@ -245,6 +251,10 @@ export interface Step {
   readonly face: Face;
 }
 
+export function unavailable(blocked: Set<Tile | LayoutContact>, face: Face): boolean {
+  return blocked.has(face.to) || (!!face.contact && blocked.has(face.contact));
+}
+
 // Look at the projected interval first. Keep the remaining intervals lazy
 // so reaching a close neighbor does not enumerate a long, busy side.
 function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
@@ -264,7 +274,6 @@ function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
       const face = list[locate(list, overlap)];
       if (face?.to === to) {
         yield face;
-        return;
       }
     }
   } else {
@@ -315,7 +324,7 @@ function* walk(
   from: Tile,
   to: Tile | undefined,
   goal: Point,
-  blocked: Set<Tile>,
+  blocked: Set<Tile | LayoutContact>,
   first: Axis,
   alternate: boolean = false,
 ): Generator<void, Step[] | undefined> {
@@ -337,7 +346,7 @@ function* walk(
       }
       tile = path.pop()!.tile;
       stack.pop();
-    } else if (!seen.has(next.value.to) && !blocked.has(next.value.to)) {
+    } else if (!seen.has(next.value.to) && !unavailable(blocked, next.value)) {
       path.push({ tile, face: next.value });
       tile = next.value.to;
       seen.add(tile);
@@ -353,7 +362,7 @@ export function strips(
   from: Tile,
   to: Tile | undefined,
   goal: Point,
-  blocked: Set<Tile>,
+  blocked: Set<Tile | LayoutContact>,
 ): Step[][] {
   const u = walk(from, to, goal, blocked, 'u');
   const v = walk(from, to, goal, blocked, 'v');
@@ -377,7 +386,7 @@ export function diagonal(
   from: Tile,
   to: Tile,
   goal: Point,
-  blocked: Set<Tile>,
+  blocked: Set<Tile | LayoutContact>,
   budget: number,
 ): Step[] | undefined {
   const steps = walk(from, to, goal, blocked, goal.v < from.box.v ? 'v' : 'u', true);
