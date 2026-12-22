@@ -11,6 +11,7 @@ import {
   type Point,
   type Port,
 } from '../src/layout.js';
+import type { Face } from '../src/layout/route-contacts.js';
 import { routeEdgePath } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Region } from '../src/layout/route-index.js';
 import { checkGeometry, metrics } from './route-oracle.js';
@@ -741,6 +742,20 @@ it('turns where the two fractional container normals meet inside a continuous ne
   }
 });
 
+function trackVisits(row: Face[]) {
+  const visited = new Set<Face['to']>();
+  for (const { to } of row) {
+    const sides = to.sides;
+    Object.defineProperty(to, 'sides', {
+      get() {
+        visited.add(to);
+        return sides;
+      },
+    });
+  }
+  return visited;
+}
+
 it.each(['continuous', 'docked'] as const)(
   'reaches a distant %s port without scanning an unrelated long row',
   (mode) => {
@@ -773,16 +788,7 @@ it.each(['continuous', 'docked'] as const)(
         .get('w' + depth)!
         .region.tile!.sides.vMax.filter((face) => face.contact);
       expect(row.length).toBe(count);
-      const visits = new Set();
-      for (const { to } of row.slice(1)) {
-        const sides = to.sides;
-        Object.defineProperty(to, 'sides', {
-          get() {
-            visits.add(to);
-            return sides;
-          },
-        });
-      }
+      const visits = trackVisits(row.slice(1));
       const result = routeEdgePath(index, 'go');
       const back = routeEdgePath(index, 'back');
       expect(visits.size).toBeLessThanOrEqual(depth * 2);
@@ -809,3 +815,227 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it.each(['continuous', 'docked'] as const)(
+  'crosses an open subdivision in a %s row without retracing a wall normal',
+  (mode) => {
+    const footprints = [
+      [4, 4],
+      [1, 5],
+      [3, 2],
+      [3, 2],
+    ] as const;
+    for (const id of ['c0', 'z']) {
+      const containers = [id, 'c1', 'c2', 'c3'].map((name, i) => ({
+        id: name,
+        parentId: 'r',
+        ports: i === 0 ? [{ id: 'in', u: 6, v: 1, side: 'uMax' as const, z: 0 }] : [],
+      }));
+      const graph: LayoutGraph = {
+        containers: [root, ...containers],
+        nodes: containers.map(({ id: containerId }, i) => ({
+          id: 'n' + i,
+          containerId,
+          footprint: footprints[i]!,
+          ports: i === 1 ? [{ id: 'out', u: 1, v: 5, side: 'vMax', z: 0 }] : [],
+        })),
+        landmarks: [],
+        edges: [{ ...edge('go', 'n1', id, 'out'), target: { entityId: id, portId: 'in' } }],
+      };
+      for (const padding of [1, 2]) {
+        const points = checkPaths(graph, mode, [], { padding }).get('go')!;
+        expect(metrics(points)).toEqual([14, 3]);
+      }
+    }
+  },
+);
+
+it('shares a landing across two empty tiles while keeping the adjacent wall closed', () => {
+  const footprints = [
+    [1, 1],
+    [6, 7],
+    [1, 1],
+    [6, 5],
+    [5, 1],
+    [2, 6],
+  ] as const;
+  for (const id of ['z', '0']) {
+    const rooms = footprints.map((_, i) => ({
+      id: i === 1 ? id : 'c' + i,
+      parentId: 'r',
+      ports: i === 1 ? [{ id: 'p', side: 'vMax' as const, u: 4, v: 9, z: 0 }] : [],
+    }));
+    const graph: LayoutGraph = {
+      containers: [root, ...rooms],
+      landmarks: [],
+      nodes: rooms.map(({ id: containerId }, i) => ({
+        id: 'n' + i,
+        containerId,
+        footprint: footprints[i]!,
+        ports: i === 3 ? [{ id: 'p', side: 'vMax', u: 6, v: 5, z: 0 }] : [],
+      })),
+      edges: [{ ...edge('go', 'n3', id, 'p'), weight: 0, target: { entityId: id, portId: 'p' } }],
+    };
+    const points = checkPaths(graph, 'continuous', [], { padding: 1 }).get('go')!;
+    const [length, bends] = metrics(points);
+    expect(length + bends).toBeLessThanOrEqual(25);
+    checkPaths(graph, 'docked', ['go'], { padding: 1 });
+  }
+});
+
+it('keeps a representable continuous crossing at either precision boundary', () => {
+  const high = 2 ** 52 - 3;
+  const footprints = [
+    [4, 4],
+    [3, 5],
+    [3, 2],
+    [3, 2],
+    [1, 5],
+    [1, 5],
+  ] as const;
+  const rooms = footprints.map((_, i) => ({ id: 'c' + i, parentId: 'r' }));
+  for (const id of ['a', 'z']) {
+    const graph: LayoutGraph = {
+      containers: [root, ...rooms],
+      nodes: rooms.map(({ id: containerId }, i) => ({
+        id: i === 1 ? id : 'n' + i,
+        containerId,
+        footprint: footprints[i]!,
+        ports: [{ id: 'top', u: i === 1 ? 1 : 0, v: 0, side: 'vMin', z: 0 }],
+      })),
+      landmarks: [],
+      edges: [{ ...edge('go', id, 'n3', 'top'), target: { entityId: 'n3', portId: 'top' } }],
+    };
+    const corner: LayoutGraph = {
+      containers: [
+        root,
+        ...rooms.slice(0, 3),
+        { id, parentId: 'r', ports: [{ id: 'out', side: 'uMax', u: 3, v: 0, z: 0 }] },
+      ],
+      nodes: ['c0', 'c1', 'c2', id].map((containerId, i) => ({
+        id: 'n' + i,
+        containerId,
+        ports: [{ id: 'in', side: 'uMax', u: 1, v: 1, z: 0 }],
+      })),
+      landmarks: [],
+      edges: [{ ...edge('go', id, 'n2', 'out'), target: { entityId: 'n2', portId: 'in' } }],
+    };
+    const path = checkPaths(graph, 'continuous', [], { origin: { u: high, v: 0 }, padding: 2 }).get(
+      'go',
+    )!;
+    expect(metrics(path)).toEqual([22, 4]);
+    const across = checkPaths(corner, 'continuous', [], {
+      origin: { u: 0, v: high },
+      padding: 1,
+    }).get('go')!;
+    expect(metrics(across)).toEqual([12, 4]);
+  }
+});
+
+it.each(['continuous', 'docked'] as const)(
+  'finds the common %s rim independently of the size and direction of a row',
+  (mode) => {
+    function run(count: number, id: string, container: boolean, origin: Point) {
+      const rooms = Array.from({ length: count }, (_, i) => ({ id: 's' + i, parentId: 'r' }));
+      const span = 3 * 512;
+      const go = {
+        ...edge('go', 'a', id, 'down'),
+        weight: 0,
+        target: { entityId: container ? id : id + '-item', portId: 'end' },
+      };
+      const graph: LayoutGraph = {
+        containers: [
+          root,
+          { id: 'roof', parentId: 'r' },
+          { id: 'start', parentId: 'r' },
+          ...rooms,
+          { id, parentId: 'r', ports: [{ id: 'end', side: 'uMax', u: 3, v: 1.5, z: 0 }] },
+        ],
+        nodes: [
+          { id: 'top', containerId: 'roof', footprint: [span + 384 + 3 - 2, 2] },
+          {
+            id: 'a',
+            containerId: 'start',
+            footprint: [382, 1],
+            ports: [{ id: 'down', side: 'vMax', u: 1.5, v: 1, z: 0 }],
+          },
+          ...rooms.map(({ id: containerId }, i) => ({
+            id: 'f' + i,
+            containerId,
+            footprint: [span / count - 2, 1] as const,
+          })),
+          {
+            id: id + '-item',
+            containerId: id,
+            ports: [{ id: 'end', side: 'uMax', u: 1, v: 0.5, z: 0 }],
+          },
+        ],
+        landmarks: [],
+        edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
+      };
+      const layout = layoutGraph(graph, { ...tight, origin, placementMode: () => mode });
+      const index = prepareRouteIndex(layout);
+      const row = index.ends.get('roof')!.region.tile!.sides.vMax.filter((f) => f.contact);
+      expect(row).toHaveLength(count + 2);
+      const visited = trackVisits(row.slice(1, -1));
+      const result = routeEdgePath(index, 'go');
+      const points = result.route!.points;
+      expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
+      expect(visited.size).toBeLessThanOrEqual(container ? 0 : 16);
+      expect(result.doors).toHaveLength(0);
+      checkGeometry(layout, go, points, graph);
+      return points;
+    }
+    for (const container of [true, false]) {
+      for (const origin of [
+        { u: 0, v: 0 },
+        { u: 2 ** 52 - 1926, v: 0 },
+        { u: 0, v: 2 ** 52 - 10 },
+      ]) {
+        const points = run(32, '0', container, origin);
+        for (const id of ['z', '0']) {
+          expect(run(512, id, container, origin)).toEqual(points);
+        }
+      }
+    }
+  },
+);
+
+it('checks both approaches when one entrance needs a longer strip for its first turn', () => {
+  for (const id of ['a', 'z']) {
+    const footprints = [
+      [2, 1],
+      [2, 4],
+      [3, 4],
+      [3, 3],
+      [1, 3],
+      [4, 5],
+      [2, 4],
+      [1, 1],
+      [1, 1],
+    ] as const;
+    const rooms = footprints.map((_, i) => ({
+      id: i === 1 ? id : 'c' + i,
+      parentId: 'r',
+      ports: i === 1 ? [{ id: 'out', side: 'vMax' as const, u: 2, v: 6, z: 0 }] : [],
+    }));
+    const graph: LayoutGraph = {
+      containers: [root, ...rooms],
+      landmarks: [],
+      nodes: rooms.map(({ id: containerId }, i) => ({
+        id: 'n' + i,
+        containerId,
+        footprint: footprints[i]!,
+        ports: i === 5 ? [{ id: 'in', side: 'vMax', u: 2, v: 5, z: 0 }] : [],
+      })),
+      edges: [
+        { ...edge('go', id, 'n5', 'out'), weight: 0, target: { entityId: 'n5', portId: 'in' } },
+      ],
+    };
+    const paths = checkPaths(graph, 'continuous', [], {
+      origin: { u: 0, v: -(2 ** 52) - 8 },
+      padding: 1,
+    });
+    expect(metrics(paths.get('go')!)).toEqual([23, 6]);
+  }
+});

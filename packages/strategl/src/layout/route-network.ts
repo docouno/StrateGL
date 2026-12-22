@@ -54,6 +54,8 @@ export class Field {
   readonly v: Lane[] = [];
   private readonly landings: Vertex[] = [];
 
+  constructor(private readonly seams: Map<number, Map<number, Vertex>> | undefined) {}
+
   approach(axis: Axis, vertex: Vertex, normal: number): void {
     const start = vertex.point[axis];
     this[axis].push({
@@ -87,6 +89,19 @@ export class Field {
   }
 
   private at(u: number, v: number) {
+    // At an integral cut two empty tiles can reach the same landing.
+    // Share that vertex without intersecting the rest of their lanes.
+    if (this.seams && (Number.isInteger(u) || Number.isInteger(v))) {
+      let column = this.seams.get(u);
+      if (!column) {
+        this.seams.set(u, (column = new Map<number, Vertex>()));
+      }
+      let node = column.get(v);
+      if (!node) {
+        column.set(v, (node = new Vertex({ u, v })));
+      }
+      return node;
+    }
     for (const node of this.landings) {
       if (node.point.u === u && node.point.v === v) {
         return node;

@@ -356,17 +356,18 @@ function* walk(
   return path;
 }
 
-/** Advance both axis orders together until one connects. Neither walk
- * has a quota. Keep both strips when they arrive on the same step. */
+/** Advance both axis orders together until one connects. Only optional
+ * alternatives have a budget. Keep both strips on a simultaneous arrival. */
 export function strips(
   from: Tile,
   to: Tile | undefined,
   goal: Point,
   blocked: Set<Tile | LayoutContact>,
+  budget: number = Infinity,
 ): Step[][] {
   const u = walk(from, to, goal, blocked, 'u');
   const v = walk(from, to, goal, blocked, 'v');
-  for (;;) {
+  while (budget-- > 0) {
     const a = u.next();
     if (a.done && (!a.value || a.value.length <= 1)) {
       return a.value ? [a.value] : [];
@@ -380,6 +381,7 @@ export function strips(
       return path ? [path] : [];
     }
   }
+  return [];
 }
 
 export function diagonal(

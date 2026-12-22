@@ -240,10 +240,6 @@ export function traceAnchors(
   const u = laneShift(lca, 'u'),
     v = laneShift(lca, 'v');
   const shift = u || v ? { u, v } : undefined;
-  const lanes = new Lanes([a, b], shift);
-  if (!lanes.build(paths, lca)) {
-    return;
-  }
   // A non-half-cell projection can lose the last sliver before a
   // chunk boundary. Exclude that extension while comparing alternatives.
   const valid = (turn: Point, point: Point, axis: Axis) => {
@@ -257,7 +253,14 @@ export function traceAnchors(
     }
     return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
   };
-  const path = solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined);
+  const find = (expanded: boolean) => {
+    const lanes = new Lanes([a, b], shift, expanded);
+    if (lanes.build(paths, lca)) {
+      return solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined);
+    }
+  };
+  // Only a failed shifted contact path needs the additional approaches.
+  const path = find(false) ?? (shift && lca.rows ? find(true) : undefined);
   if (!path) {
     return;
   }

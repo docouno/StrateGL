@@ -129,6 +129,7 @@ interface Passage {
 
 export class Lanes {
   private readonly fields = new Map<Space, Field>();
+  private seams?: Map<number, Map<number, Vertex>>;
   private readonly doors: Passage[] = [];
   private readonly opened = new Set<Face | LayoutContact>();
   private readonly blocked = new Set<Tile | LayoutContact>();
@@ -142,6 +143,7 @@ export class Lanes {
   constructor(
     ends: readonly End[],
     private readonly shift: Point | undefined,
+    private readonly expanded: boolean = false,
   ) {
     this.goals = ends.map((end) => end.vertex.point);
     this.ends = shift
@@ -184,7 +186,10 @@ export class Lanes {
     if (field) {
       return field;
     }
-    this.fields.set(r, (field = new Field()));
+    // Only the empty shelf tiles and the parent margin share cuts.
+    const empty = !('depth' in r) || r.envelope;
+    field = new Field(empty ? (this.seams ??= new Map()) : undefined);
+    this.fields.set(r, field);
     const box = this.local(r.box);
     ring(field, box, 0.5);
     if ('depth' in r && r.envelope) {
@@ -377,61 +382,92 @@ export class Lanes {
   }
 
   private contact(parent: Region, a: Tile, b: Tile | undefined, goal: Point) {
-    const [path, alt] = strips(a, b, goal, this.blocked);
-    if (!path) {
-      return false;
-    }
     this.tile(a, parent);
-    this.include(parent, path);
-    if (alt) {
-      this.include(parent, alt);
-    }
+    const left = this.rim(parent, a);
     if (b) {
       this.tile(b, parent);
-      if (path.length > 1) {
-        // A straight run along the rim can avoid two bends per door.
-        // Bound both approaches by the length of the connected strip.
-        if (path.some((step) => step.face.contact?.portal)) {
-          const forward = diagonal(a, b, goal, this.blocked, path.length);
-          if (forward) {
-            this.include(parent, forward);
-          }
-          if (path.length > 2) {
-            const back = diagonal(b, a, this.goals[0]!, this.blocked, path.length);
-            if (back) {
-              this.include(parent, back);
-            }
-          }
-          for (const side of sides) {
-            const left = this.exit(a, side, this.goals[0]!, path.length);
-            if (!left) {
-              continue;
-            }
-            const right = this.exit(b, side, this.goals[1]!, path.length);
-            if (right) {
-              this.include(parent, left);
-              this.include(parent, right);
-            }
-          }
+    }
+    const right = b ? this.rim(parent, b) : 0;
+    // All exposed tiles share the parent inset. If a shifted turn
+    // failed the precision check, also try a specific internal strip.
+    if (!this.expanded && (!b || a.outer || b.outer)) {
+      if (left && (!b || right)) {
+        return true;
+      }
+      const toward = a.outer ? this.goals[0]! : goal;
+      const paths = strips(a.outer && b ? b : a, undefined, toward, this.blocked);
+      for (const path of paths) {
+        this.include(parent, path);
+      }
+      return paths.length > 0;
+    }
+
+    // Only cap the interior alternative when both ends face the same
+    // free side. Opposite sides may have a much shorter through route.
+    // Charge each axis order to the two extreme probes per side per end.
+    const connected = !this.expanded && !!(left & right);
+    const budget = connected ? 2 * sides.length * 2 : Infinity;
+    const paths = strips(a, b, goal, this.blocked, budget);
+    const first = paths[0];
+    if (!first) {
+      return connected;
+    }
+    if (this.expanded && b && first.length) {
+      // The first strip may require an unrepresentable turn. Approach
+      // from the opposite end with one attempt per side of each step.
+      paths.push(...strips(b, a, this.goals[0]!, this.blocked, sides.length * first.length));
+    }
+    let limit = 0;
+    for (const path of paths) {
+      this.include(parent, path);
+      limit = Math.max(limit, path.length);
+    }
+    if (b && limit > 1 && (this.expanded || first.some((step) => step.face.contact?.portal))) {
+      // A straight run along the rim can avoid two bends per door.
+      // Bound both approaches by the length of an actual connection.
+      const forward = diagonal(a, b, goal, this.blocked, limit);
+      if (forward) {
+        this.include(parent, forward);
+      }
+      if (limit > 2 || this.expanded) {
+        const back = diagonal(b, a, this.goals[0]!, this.blocked, limit);
+        if (back) {
+          this.include(parent, back);
         }
       }
-    }
-    // Compare leaving the shelf on an unshared boundary with travelling
-    // through it. Only intervals at the ends of the side can face the rim.
-    for (const t of b ? [a, b] : [a]) {
       for (const side of sides) {
-        const list = t.sides[side];
-        const first = list[0],
-          last = list.at(-1);
-        if (first?.to.outer) {
-          this.passage(parent, t, first);
+        const start = this.exit(a, side, this.goals[0]!, limit);
+        if (!start) {
+          continue;
         }
-        if (last !== first && last?.to.outer) {
-          this.passage(parent, t, last);
+        const end = this.exit(b, side, this.goals[1]!, limit);
+        if (end) {
+          this.include(parent, start);
+          this.include(parent, end);
         }
       }
     }
     return true;
+  }
+
+  // A short room can face the rim through the empty remainder of a
+  // shelf. Only open a pocket as an alternative if it really leads out.
+  private rim(parent: Region, tile: Tile, direct = false): number {
+    if (tile.outer) {
+      return (1 << sides.length) - 1;
+    }
+    let mask = 0;
+    for (let i = 0; i < sides.length; i++) {
+      const list = tile.sides[sides[i]!];
+      for (let j = 0; j < Math.min(2, list.length); j++) {
+        const face = (j === 0 ? list[0] : list.at(-1))!;
+        if (face.to.outer || (!direct && !face.to.region && this.rim(parent, face.to, true))) {
+          this.passage(parent, tile, face);
+          mask |= 1 << i;
+        }
+      }
+    }
+    return mask;
   }
 
   private exit(tile: Tile, side: Side, point: Point, budget: number) {

@@ -426,3 +426,21 @@ it('discards the doors of a clear ray whose reverse cut would disappear', () => 
   expect(go.doors.map((d) => d.beforeId)).toEqual(['p:c1', 'p:c0']);
   expect(routeEdgePath(index, 'back').doors).toEqual(go.doors.toReversed());
 });
+
+it('retains the through route across opposite sides of a large field', () => {
+  const size = 19;
+  const children = rooms(size * size);
+  const a = Math.floor(size / 2) * size;
+  const graph: LayoutGraph = {
+    containers: [root, ...children],
+    landmarks: [],
+    nodes: children.map(({ id: containerId }, i) => ({ id: 'n' + i, containerId })),
+    edges: connect('n' + a, 'n' + (a + 2 * size - 1)).map((e) => ({
+      ...e,
+      source: { entityId: e.source.entityId },
+      target: { entityId: e.target.entityId },
+    })),
+  };
+  const layout = layoutGraph(graph, { ...tight, placementMode: () => 'continuous' });
+  expect(metrics(route(layout, [3 * size + 1, 4]))).toEqual([3 * size + 1, 4]);
+});
