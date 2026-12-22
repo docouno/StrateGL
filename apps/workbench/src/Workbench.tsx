@@ -8,7 +8,8 @@ import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { parseSettings, serializeSettings, type Settings } from './settings.js';
+import { FollowAddress } from './ReviewControls.js';
+import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -82,7 +83,7 @@ export function Workbench({
       }
       try {
         const initial = latest.current;
-        if (initial.scene === 'routed-plan') {
+        if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
         owned = openSession(
@@ -143,10 +144,10 @@ export function Workbench({
       }
       const previous = latest.current;
       const next = { ...previous, ...patch };
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         next.mode = 'plan';
       } else {
-        if (previous.scene === 'routed-plan' && !patch.mode) {
+        if (isPlan(previous.scene) && !patch.mode) {
           next.mode = mapMode.current;
         }
         mapMode.current = next.mode;
@@ -168,7 +169,7 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         writeLocation(next);
       } else {
         mapMode.current = next.mode;
@@ -302,9 +303,18 @@ export function Workbench({
       }
     } finally {
       if (measurement.current === controller) {
+        const restore = started || initial.scene === 'drakon';
+        // Fit the restored sheet beside the real drawer. Its commands belong
+        // to the new installation, so withdraw the old ones before it opens.
+        flushSync(() => {
+          if (restore) {
+            setSource(null);
+          }
+          setRunning(false);
+        });
         measurement.current = null;
         try {
-          if (started) {
+          if (restore) {
             session.apply(latest.current, 'restore');
           } else if (latest.current !== initial) {
             session.apply(latest.current, 'navigate');
@@ -315,10 +325,7 @@ export function Workbench({
         if (started) {
           hud.setQuiet(false);
         }
-        flushSync(() => {
-          setReport(nextReport);
-          setRunning(false);
-        });
+        flushSync(() => setReport(nextReport));
         const run =
           session.engine.getStats().state === 'ready' && !runButton.current?.disabled
             ? runButton.current
@@ -327,10 +334,9 @@ export function Workbench({
       }
     }
   }
-  const available =
-    settings.scene === 'routed-plan'
-      ? source?.kind === 'diagram'
-      : settings.scene !== 'precomputed' || mapState === 'ready';
+  const available = isPlan(settings.scene)
+    ? source?.kind === 'diagram'
+    : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
@@ -338,6 +344,14 @@ export function Workbench({
   return (
     <main aria-label="StrateGL Workbench">
       <div className="graph-host" ref={host} inert={running || failed} />
+      {!running && !failed && session && source?.kind === 'diagram' && 'trace' in source && (
+        <FollowAddress
+          key={source.plan.diagram.geometryRevision}
+          session={session}
+          plan={source.plan}
+          onFocused={focusPlan}
+        />
+      )}
       <h1 className="brand">
         <span className="brand-symbol" aria-hidden="true">
           ◇
@@ -349,7 +363,7 @@ export function Workbench({
           className="plan-overview"
           onClick={() => {
             if (session) {
-              focusPlan(session.readPlan());
+              focusPlan(session.readPlan(source.plan));
             }
           }}
         >
@@ -396,7 +410,7 @@ export function Workbench({
           </nav>
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' || settings.scene === 'routed-plan' ? (
+            (settings.scene === 'precomputed' || isPlan(settings.scene) ? (
               available ? (
                 <Assets
                   engine={session.engine}
@@ -409,7 +423,7 @@ export function Workbench({
               ) : (
                 <div className="controls-scroll">
                   <p className="assets-wait">
-                    {settings.scene === 'routed-plan'
+                    {isPlan(settings.scene)
                       ? 'Diagram unavailable.'
                       : mapLoading
                         ? 'Specimens will appear when the precomputed overview is ready.'

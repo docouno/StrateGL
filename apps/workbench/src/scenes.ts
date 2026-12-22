@@ -18,6 +18,7 @@ import {
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
+import { drakonPlan } from './drakon/review.js';
 import { routedPlan } from './routed-plan.js';
 import { precomputedScene } from './precomputed.js';
 import type { PlacedPreset, ScenePreset } from './settings.js';
@@ -64,6 +65,9 @@ function mixedGraph(): LayoutGraph {
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
 export function prepareSource(scene: ScenePreset, access: number, onMapAbort: () => void) {
+  if (scene === 'drakon') {
+    return drakonPlan('Before', access);
+  }
   if (scene === 'routed-plan') {
     return routedPlan('A', access);
   }

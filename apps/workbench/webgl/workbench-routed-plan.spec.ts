@@ -243,8 +243,8 @@ test('hits only the diamond, follows a real pan and never repaints an idle sheet
   await openApp(page, 'scene=routed-plan');
   const view = projection(await frame(page));
   for (const [u, v, id] of [
-    [-1.25, 0.12, 'review'],
-    [1.25, 1.38, 'review'],
+    [-1.25, 0.12, 'sheet/1'],
+    [1.25, 1.38, 'sheet/1'],
     [0, 0.75, 'check'],
     [0, 4, 'apply'],
   ] as const) {

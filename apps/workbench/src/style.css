@@ -351,3 +351,62 @@ a:focus-visible {
     bottom: 8px;
   }
 }
+
+.review-actions .choices {
+  margin-bottom: 12px;
+}
+.review-actions fieldset {
+  margin-bottom: 10px;
+  min-width: 0;
+}
+.review-actions strong,
+.visits li::marker {
+  color: var(--accent);
+}
+.review-result strong {
+  display: block;
+}
+.review-actions [role='alert'] {
+  position: sticky;
+  top: 0;
+  padding: 8px 0;
+  background: var(--panel);
+  color: #ffce99;
+}
+.visits {
+  margin: 14px 0 18px;
+  padding-left: 32px;
+  font-variant-numeric: tabular-nums;
+}
+.visits button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: 5px;
+  text-align: left;
+}
+.visits button:hover {
+  background: var(--panel-raised);
+}
+.follow-address {
+  position: absolute;
+  top: 18px;
+  left: 260px;
+  z-index: 3;
+  font-size: 13px;
+}
+@media (max-width: 800px) {
+  .follow-address {
+    top: 60px;
+    left: 12px;
+  }
+  .follow-address:has(button) ~ .plan-overview {
+    top: 100px;
+  }
+  .follow-address:has(button) ~ .panel.open {
+    top: 102px;
+  }
+}

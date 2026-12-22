@@ -1,0 +1,490 @@
+import type { Page } from '@playwright/test';
+import { expect, frame, openApp, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
+
+const query = 'scene=drakon&mode=plan&drawer=controls';
+const viewport = { width: 1600, height: 1000 };
+const crop = { x: 48, y: 64, width: 1140, height: 872 };
+
+function button(page: Page, name: string) {
+  return page.getByRole('button', { name, exact: true });
+}
+async function press(page: Page, name: string) {
+  await button(page, name).press('Enter');
+  await waitIdle(page);
+}
+async function sheet(page: Page) {
+  return page.evaluate(() => window.appTrace.scene!.diagram!);
+}
+
+test.describe('reading at 48 CSS pixels per unit', () => {
+  test.use({ viewport });
+  test('reads all three sources with accents off @snapshot', async ({ page }) => {
+    await openApp(page, query);
+    for (const edition of ['Before', 'Guarded', 'Inverted']) {
+      if (edition !== 'Before') {
+        await press(page, edition);
+      }
+      await expect(button(page, 'Off')).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.getByRole('list', { name: 'Visits' })).toHaveCount(0);
+      expect(projection(await frame(page)).pitch).toBe(48);
+      await expect(page).toHaveScreenshot('drakon-' + edition.toLowerCase() + '.png', {
+        clip: crop,
+      });
+    }
+  });
+
+  test.describe('monochrome', () => {
+    test.use({ deviceScaleFactor: 2 });
+    test('keeps tips and answers distinct in the light theme @snapshot', async ({ page }) => {
+      await openApp(page, query + '&night=0&mono=1');
+      await press(page, 'Guarded');
+      expect(projection(await frame(page)).pitch).toBe(48);
+      await expect(page).toHaveScreenshot('drakon-light-mono.png', { clip: crop, scale: 'device' });
+    });
+  });
+});
+
+const p = 'request load retry processAddr process';
+const r = 'request load retry wait retryAddr ' + p;
+const f = 'finishAddr finish release end';
+const names: Record<string, string> = {
+  request: 'Request',
+  load: 'Load A',
+  retry: 'Retry?',
+  wait: 'Wait',
+  retryAddr: 'Address to Request',
+  processAddr: 'Address to Process',
+  process: 'Process',
+  show: 'Show A',
+  drop: 'Discard A',
+  finishAddr: 'Address to Finish',
+  finish: 'Finish',
+  release: 'Release request',
+  end: 'End',
+};
+const cases = {
+  Before: [
+    [p + ' show ' + f, 'No', 'A'],
+    [p + ' show ' + f, 'No', 'A'],
+    [r + ' show ' + f, 'Yes No', 'A'],
+  ],
+  Guarded: [
+    [p + ' guard drop ' + f, 'No Yes', 'B'],
+    [p + ' guard show ' + f, 'No No', 'A'],
+    [r + ' guard show ' + f, 'Yes No No', 'A'],
+  ],
+  Inverted: [
+    [p + ' guard drop ' + f, 'No No', 'B'],
+    [p + ' guard show ' + f, 'No Yes', 'A'],
+    [r + ' guard show ' + f, 'Yes No Yes', 'A'],
+  ],
+} as const;
+
+// Check every interior pixel of each expected shaft and forbid changes
+// anywhere else in the sheet, including the frame, unused arms and blank gaps.
+async function compare(page: Page, off: Buffer, on: Buffer, ids: string[]) {
+  const d = await sheet(page);
+  const links = new Set<string>();
+  for (let i = 1; i < ids.length; i++) {
+    const from = ids[i - 1]!,
+      to = ids[i]!;
+    const matches = d.connections.filter(
+      (c) => c.source.entityId === from && c.target.entityId === to,
+    );
+    if (from.endsWith('Addr')) {
+      expect(d.connections.some((c) => c.source.entityId === from)).toBe(false);
+      continue;
+    }
+    expect(matches, from + ' to ' + to).toHaveLength(1);
+    const link = matches[0]!;
+    expect(link.source.portId).toBe(to === 'wait' || to === 'drop' ? 'right' : 'down');
+    for (const id of link.segments) {
+      links.add(id);
+    }
+  }
+  const view = projection(await frame(page));
+  expect(view.pitch).toBe(48);
+  const segments = d.segments.map(({ from, to, id }) => {
+    const a = view.project(from.u, from.v),
+      b = view.project(to.u, to.v);
+    for (const point of [a, b]) {
+      expect(point.x).toBeGreaterThan(crop.x + 4);
+      expect(point.y).toBeGreaterThan(crop.y + 4);
+      expect(point.x).toBeLessThan(crop.x + crop.width - 4);
+      expect(point.y).toBeLessThan(crop.y + crop.height - 4);
+    }
+    return { id, a, b, active: links.has(id) };
+  });
+  const errors = await page.evaluate(
+    async ({ images, segments, crop }) => {
+      const [base, next] = await Promise.all(
+        images.map(async (image) => {
+          const bitmap = await createImageBitmap(
+            new Blob([Uint8Array.from(atob(image), (c) => c.charCodeAt(0))], { type: 'image/png' }),
+          );
+          const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+          return ctx.getImageData(0, 0, crop.width, crop.height).data;
+        }),
+      );
+      const errors: string[] = [];
+      const allowed = new Uint8Array(crop.width * crop.height);
+      function changed(p: number) {
+        return (
+          base![4 * p] !== next![4 * p] ||
+          base![4 * p + 1] !== next![4 * p + 1] ||
+          base![4 * p + 2] !== next![4 * p + 2]
+        );
+      }
+      for (const { a, b, id, active } of segments) {
+        const length = Math.hypot(b.x - a.x, b.y - a.y);
+        for (let j = 0; j <= length; j++) {
+          const x = Math.floor(a.x + ((b.x - a.x) * j) / length - crop.x);
+          const y = Math.floor(a.y + ((b.y - a.y) * j) / length - crop.y);
+          if (
+            j >= 4 &&
+            length - j >= 4 &&
+            changed(y * crop.width + x) !== active &&
+            errors.length < 5
+          ) {
+            errors.push(id + ' at ' + x + ',' + y);
+          }
+          if (active) {
+            for (let row = y - 3; row <= y + 3; row++) {
+              allowed.fill(1, row * crop.width + x - 3, row * crop.width + x + 4);
+            }
+          }
+        }
+      }
+      for (let p = 0; p < allowed.length; p++) {
+        if (!allowed[p] && changed(p)) {
+          errors.push(
+            'Unexpected highlight at ' + (p % crop.width) + ',' + Math.floor(p / crop.width),
+          );
+          break;
+        }
+      }
+      return errors;
+    },
+    { images: [off.toString('base64'), on.toString('base64')], segments, crop },
+  );
+  expect(errors).toEqual([]);
+}
+
+for (const edition of ['Before', 'Guarded', 'Inverted'] as const) {
+  test('traces all actual strokes, visits and answers for ' + edition, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await openApp(page, query);
+    if (edition !== 'Before') {
+      await press(page, edition);
+    }
+    const before = await frame(page);
+    const changes = await page.evaluate(() => window.appTrace.sceneChanges);
+    const image = () => page.screenshot({ clip: crop });
+    const off = await image();
+    for (const [index, scenario] of ['Late', 'Current', 'Retry'].entries()) {
+      const [path, answers, result] = cases[edition][index]!;
+      const ids = path.split(' '),
+        replies = answers.split(' ');
+      await press(page, scenario);
+      const visits = page.getByRole('list', { name: 'Visits' }).getByRole('button');
+      const labels = ids.map((id) => {
+        const text =
+          id === 'guard' ? (edition === 'Inverted' ? 'Current?' : 'Cancelled?') : names[id]!;
+        return text + (id === 'retry' || id === 'guard' ? replies.shift() : '');
+      });
+      await expect(visits).toHaveText(labels);
+      await expect(page.getByText('Visible map ' + result, { exact: true })).toBeVisible();
+      const after = await frame(page);
+      expect(after.origin).toEqual(before.origin);
+      expect(await page.evaluate(() => window.appTrace.readStats!().idle)).toBe(true);
+      await compare(page, off, await image(), ids);
+      await press(page, 'Off');
+      expect(await pixelDiff(page, off, await image())).toBe(0);
+    }
+    expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(changes);
+  });
+}
+
+async function center(page: Page, id: string) {
+  const node = (await sheet(page)).steps.find((s) => s.id === id)!;
+  return projection(await frame(page)).project(
+    node.u + node.footprint[0] / 2,
+    node.v + node.footprint[1] / 2,
+  );
+}
+async function centered(page: Page, id: string) {
+  await waitIdle(page);
+  const size = page.viewportSize()!;
+  const point = await center(page, id);
+  expect(point.x).toBeCloseTo(size.width / 2);
+  expect(point.y).toBeCloseTo(size.height / 2);
+  expect(projection(await frame(page)).pitch).toBe(48);
+  await expect(page.getByRole('application')).toBeFocused();
+  expect(await frame(page)).toMatchObject({ selection: [id], focusedId: id });
+}
+
+test('follows a repeated pointer selection and keeps the trace through an inversion', async ({
+  page,
+}) => {
+  await page.setViewportSize(viewport);
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Late');
+  const point = await center(page, 'retryAddr');
+  await page.mouse.move(point.x, point.y);
+  await expect(button(page, 'Follow to Request')).toHaveCount(0);
+  await page.mouse.click(point.x, point.y);
+  await expect(button(page, 'Follow to Request')).toBeVisible();
+  await page.mouse.click(point.x, point.y);
+  await press(page, 'Inverted');
+  await expect(button(page, 'Follow to Request')).toBeEnabled();
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('Visible map B')).toBeVisible();
+  await button(page, 'Follow to Request').click();
+  await centered(page, 'request');
+  await expect(button(page, 'Follow to Request')).toHaveCount(0);
+  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Request');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('follows an address from the virtual tree with Enter, Space and Tab', async ({ page }) => {
+  await openApp(page, query);
+  const surface = page.getByRole('application');
+  const item = page.getByRole('treeitem');
+  await press(page, 'Branch Request');
+  await surface.press(']');
+  await expect(item).toHaveAttribute('aria-label', 'Process');
+  await surface.press('[');
+  for (const name of ['Load A', 'Retry?', 'Process']) {
+    await surface.press('Shift+ArrowDown');
+    await expect(item).toHaveAttribute('aria-label', name);
+  }
+  await expect(button(page, 'Follow to Process')).toHaveCount(0);
+  await surface.press('Enter');
+  await expect(item).toHaveAttribute('aria-selected', 'true');
+  await expect(button(page, 'Follow to Process')).toBeVisible();
+  await surface.press('Space');
+  await surface.press('Tab');
+  await expect(button(page, 'Follow to Process')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await centered(page, 'process');
+  await surface.press('Shift+ArrowDown');
+  await surface.press('Shift+ArrowDown');
+  await expect(item).toHaveAttribute('aria-label', 'Finish');
+  await surface.press('Shift+Space');
+  await expect(button(page, 'Follow to Finish')).toHaveCount(0);
+  await surface.press('Space');
+  await expect(button(page, 'Follow to Finish')).toBeVisible();
+  await surface.press('Tab');
+  await page.keyboard.press('Enter');
+  await centered(page, 'finish');
+});
+
+test('replays the active case after real edits and drops removed steps', async ({ page }) => {
+  await page.setViewportSize(viewport);
+  await openApp(page, query);
+  const visits = page.getByRole('list', { name: 'Visits' });
+  await press(page, 'Late');
+  await expect(page.getByText('Visible map A')).toBeVisible();
+  for (const edition of ['Guarded', 'Inverted', 'Before'] as const) {
+    await press(page, edition);
+    const [path, , result] = cases[edition][0];
+    await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Visible map ' + result)).toBeVisible();
+    await expect(visits.getByRole('button')).toHaveCount(path.split(' ').length);
+    const active = await page.screenshot({ clip: crop });
+    await press(page, 'Off');
+    await compare(page, await page.screenshot({ clip: crop }), active, path.split(' '));
+    await press(page, 'Late');
+  }
+  await press(page, 'Guarded');
+  await visits.getByRole('button', { name: /Cancelled/ }).click();
+  await centered(page, 'guard');
+  await press(page, 'Inverted');
+  expect(await frame(page)).toMatchObject({ selection: ['guard'], focusedId: 'guard' });
+  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Current?');
+  await press(page, 'Before');
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  expect(await page.evaluate(() => window.appTrace.readTarget!('guard'))).toBeNull();
+  await expect(visits).not.toContainText('Current?');
+  expect(await center(page, 'request')).toEqual({ x: viewport.width / 2, y: viewport.height / 2 });
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('Visible map A')).toBeVisible();
+});
+
+test('rejects invalid sources in place and keeps a usable address and path', async ({ page }) => {
+  await page.setViewportSize(viewport);
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Address to Process');
+  await press(page, 'Current');
+  const previous = await frame(page);
+  const changes = await page.evaluate(() => window.appTrace.sceneChanges);
+  const before = await page.screenshot({ clip: crop });
+  for (const [probe, diagnostic] of [
+    ['Missing address', /missing-address at retryAddr.*removed/],
+    ['Unsupported loop', /unsupported at request.body\[0\].*loop/],
+  ] as const) {
+    await press(page, probe);
+    const error = page.getByRole('alert');
+    await expect(error).toContainText(diagnostic);
+    await expect(error).toContainText('Still showing Guarded');
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect(button(page, 'Follow to Process')).toBeEnabled();
+    await expect(button(page, 'Current')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Visible map A')).toBeVisible();
+    expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(changes);
+    expect(await frame(page)).toMatchObject({
+      selection: ['processAddr'],
+      focusedId: 'processAddr',
+      origin: previous.origin,
+      unit: previous.unit,
+    });
+    expect(await pixelDiff(page, before, await page.screenshot({ clip: crop }))).toBe(0);
+  }
+  await press(page, 'Inverted');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await sheet(page)).geometryRevision).toBe(5);
+  await press(page, 'Follow to Process');
+  await centered(page, 'process');
+  await expect(button(page, 'Current')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('does not deliver an old press to a new sheet or address command', async ({ page }) => {
+  await page.setViewportSize(viewport);
+  await openApp(page, query);
+  await button(page, 'Address to Request').hover();
+  await page.mouse.down();
+  await press(page, 'Guarded');
+  await page.mouse.up();
+  await waitIdle(page);
+  expect((await frame(page)).selection).toEqual([]);
+  const point = await center(page, 'retryAddr');
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down();
+  await press(page, 'Inverted');
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(button(page, 'Follow to Request')).toHaveCount(0);
+  await press(page, 'Address to Request');
+  const follow = button(page, 'Follow to Request');
+  await follow.hover();
+  await page.mouse.down();
+  await press(page, 'Guarded');
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(follow).toBeVisible();
+  expect(await frame(page)).toMatchObject({ selection: ['retryAddr'], focusedId: 'retryAddr' });
+  await follow.click();
+  await centered(page, 'request');
+});
+
+test('keeps overview, reading, repeated visits and the address command usable on a phone', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 710 });
+  await openApp(page, query);
+  const closed = () => expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  const overview = 'Overview · Zoom in to read';
+  const surface = page.getByRole('application');
+  const changes = () => page.evaluate(() => window.appTrace.sceneChanges);
+  expect(projection(await frame(page)).pitch).toBeLessThan(48);
+  await press(page, 'Fit');
+  await closed();
+  await expect(button(page, overview)).toBeVisible();
+  await press(page, overview);
+  expect(await center(page, 'request')).toEqual({ x: 195, y: 355 });
+  expect((await frame(page)).selection).toEqual([]);
+  await press(page, 'Controls');
+  await press(page, 'Guarded');
+  expect(projection(await frame(page)).pitch).toBe(48);
+  expect(await center(page, 'request')).toEqual({ x: 195, y: 355 });
+  const count = await changes();
+  await press(page, 'Address to Request');
+  await closed();
+  await centered(page, 'retryAddr');
+  expect((await center(page, 'request')).y).toBeLessThan(0);
+  await surface.press('ArrowLeft');
+  await surface.press('-');
+  await waitIdle(page);
+  await expect(button(page, overview)).toBeVisible();
+  expect((await frame(page)).selection).toEqual(['retryAddr']);
+  await press(page, 'Controls');
+  await button(page, 'Follow to Request').click();
+  await centered(page, 'request');
+  await closed();
+  await press(page, 'Controls');
+  await press(page, 'Retry');
+  const visits = page.getByRole('list', { name: 'Visits' });
+  await expect(visits.getByRole('button', { name: 'Load A' })).toHaveCount(2);
+  await visits.getByRole('button', { name: 'Load A' }).last().click();
+  await centered(page, 'load');
+  await closed();
+  await press(page, 'Controls');
+  await press(page, 'Fit');
+  await closed();
+  expect(projection(await frame(page)).pitch).toBeLessThan(48);
+  await press(page, 'Controls');
+  await press(page, 'Read');
+  await closed();
+  await centered(page, 'load');
+  await press(page, 'Controls');
+  await button(page, 'Missing address').click();
+  await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  expect(await changes()).toBe(count);
+});
+
+test('enters each preset afresh through history and the scene picker on a single surface', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=prisms-100&drawer=controls');
+  const original = page.url();
+  await page.evaluate(() => {
+    history.pushState(null, '', '?scene=drakon&mode=isometric&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await waitIdle(page);
+  expect(page.url()).toContain('mode=plan');
+  await expect(button(page, 'Isometric')).toBeDisabled();
+  await press(page, 'Inverted');
+  await press(page, 'Address to Finish');
+  await press(page, 'Late');
+  const previous = await button(page, 'Follow to Finish').elementHandle();
+  await page.goBack();
+  await waitIdle(page);
+  expect(page.url()).toBe(original);
+  await previous.evaluate((el) => (el as HTMLElement).click());
+  await expect(button(page, 'Follow to Finish')).toHaveCount(0);
+  expect(await frame(page)).toMatchObject({
+    stats: { viewMode: 'isometric', visibleInstances: 101 },
+    selection: [],
+  });
+  await page.goForward();
+  await waitIdle(page);
+  for (const name of ['Before', 'Off']) {
+    await expect(button(page, name)).toHaveAttribute('aria-pressed', 'true');
+  }
+  expect(await frame(page)).toMatchObject({
+    stats: { viewMode: 'plan' },
+    selection: [],
+    focusedId: null,
+  });
+  const picker = page.getByRole('combobox', { name: 'Scene preset' });
+  await press(page, 'Address to Request');
+  await picker.selectOption('routed-plan');
+  await waitIdle(page);
+  await expect(button(page, 'Follow to Request')).toHaveCount(0);
+  await expect(button(page, 'Skip')).toBeEnabled();
+  await press(page, 'Yes');
+  await picker.selectOption('prisms-100');
+  await waitIdle(page);
+  await expect(button(page, 'Isometric')).toBeEnabled();
+  expect(await frame(page)).toMatchObject({
+    stats: { viewMode: 'isometric', visibleInstances: 101 },
+    selection: [],
+  });
+  await expect(page.locator('canvas')).toHaveCount(1);
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});

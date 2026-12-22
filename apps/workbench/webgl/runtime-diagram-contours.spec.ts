@@ -159,3 +159,48 @@ test('revalidates copies before replacing the active sheet', async ({ page }) =>
   }, sheet);
   expect(proof).toEqual({ errors: [true, true, true, true], idle: true });
 });
+
+test('picks and highlights the far end of a capsule beyond its owner chunk', async ({ page }) => {
+  const offset = 2 ** 40;
+  const wide = draw({
+    containerId: 'field',
+    steps: [
+      {
+        id: 'cap',
+        u: offset,
+        v: -offset,
+        text: 'Start',
+        shape: 'capsule',
+        footprint: [34, 2],
+        ports: [],
+      },
+    ],
+    segments: [],
+    connections: [],
+  });
+  // Only the far end is visible. Its right port projects to the center.
+  await openDiagram(page, wide, offset + 34, -offset + 1);
+  const read = () =>
+    page.evaluate(() => {
+      const { engine, step, pixel } = window.runtimeLab;
+      const frame = step();
+      return {
+        visible: frame.visibleInstances,
+        hover: engine.interaction.hoveredId,
+        selection: engine.interaction.selection,
+        edge: pixel(319, 288),
+        corner: pixel(308, 252),
+      };
+    });
+  await page.mouse.move(308, 252);
+  const outside = await read();
+  expect(outside).toMatchObject({ visible: 1, hover: 'field' });
+  expect(outside.edge).not.toEqual(outside.corner);
+  await page.mouse.move(320, 288);
+  const tip = await read();
+  expect(tip.hover).toBe('cap');
+  expect(tip.edge).not.toEqual(outside.edge);
+  expect(tip.corner).toEqual(outside.corner);
+  await page.mouse.click(296, 252);
+  expect(await read()).toMatchObject({ hover: 'cap', selection: ['cap'], corner: outside.corner });
+});

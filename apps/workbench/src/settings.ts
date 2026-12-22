@@ -10,6 +10,7 @@ export const sceneLabels = {
   'nested-graph': 'Nested graph',
   'shared-corridors': 'Shared corridors',
   'routed-plan': 'Routed plan · Decision and merge',
+  drakon: 'DRAKON · Review an algorithm',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Load regions',
@@ -21,9 +22,15 @@ export const sceneLabels = {
   'far-coords': 'Far coordinates · ±1e6',
 };
 export type ScenePreset = keyof typeof sceneLabels;
+export type PlanPreset = 'routed-plan' | 'drakon';
+
+export function isPlan(scene: ScenePreset): scene is PlanPreset {
+  return scene === 'routed-plan' || scene === 'drakon';
+}
+
 export type PlacedPreset = Exclude<
   ScenePreset,
-  'routed-plan' | 'precomputed' | `progressive-${string}`
+  PlanPreset | 'precomputed' | `progressive-${string}`
 >;
 const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
@@ -93,10 +100,7 @@ export function parseSettings(search: string): Settings {
   const scene = choice('scene', scenes, defaultSettings.scene);
   return {
     scene,
-    mode:
-      scene === 'routed-plan'
-        ? 'plan'
-        : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
+    mode: isPlan(scene) ? 'plan' : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
     night: flag('night'),
@@ -129,9 +133,7 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
-    const value = encode(
-      key === 'mode' && settings.scene === 'routed-plan' ? 'plan' : settings[key],
-    );
+    const value = encode(key === 'mode' && isPlan(settings.scene) ? 'plan' : settings[key]);
     if (value !== encode(defaultSettings[key])) {
       params.set(key, value);
     }

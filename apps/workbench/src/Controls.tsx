@@ -2,7 +2,9 @@ import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
-import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
+import { ReviewControls } from './ReviewControls.js';
+import type { ForkView } from './plan-view.js';
+import { isPlan, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
@@ -72,11 +74,11 @@ function PlanControls({
   onFocused,
 }: {
   session: WorkbenchSession;
-  source: Extract<SourceState, { kind: 'diagram' }>;
+  source: ForkView;
   onFocused: ((widthCss: number) => void) | undefined;
 }) {
   function read(id?: string) {
-    const width = session.readPlan(id);
+    const width = session.readPlan(source.plan, id);
     onFocused?.(width);
   }
   return (
@@ -84,7 +86,7 @@ function PlanControls({
       <fieldset>
         <legend>Revision {source.plan.revision}</legend>
         <div className="choices">
-          <button onClick={() => session.editPlan()}>
+          <button onClick={() => session.editPlan(source.plan)}>
             Switch to {source.plan.revision === 'A' ? 'B' : 'A'}
           </button>
           <button onClick={() => read()}>Read plan</button>
@@ -98,12 +100,15 @@ function PlanControls({
             <button
               key={index}
               aria-pressed={source.branch === index}
-              onClick={() => session.tracePlan(index)}
+              onClick={() => session.tracePlan(source.plan, index)}
             >
               {source.plan.branches[index].exit}
             </button>
           ))}
-          <button aria-pressed={source.branch === null} onClick={() => session.tracePlan(null)}>
+          <button
+            aria-pressed={source.branch === null}
+            onClick={() => session.tracePlan(source.plan, null)}
+          >
             Clear
           </button>
         </div>
@@ -199,9 +204,13 @@ export function Controls({
             Labels
           </label>
         )}
-        {settings.scene === 'routed-plan' &&
+        {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
-            <PlanControls session={session} source={source} onFocused={onPlanFocused} />
+            'trace' in source ? (
+              <ReviewControls session={session} source={source} onFocused={onPlanFocused} />
+            ) : (
+              <PlanControls session={session} source={source} onFocused={onPlanFocused} />
+            )
           ) : (
             <p role="status">Diagram unavailable.</p>
           ))}
@@ -226,7 +235,7 @@ export function Controls({
       </section>
       <section>
         <h2>Viewport</h2>
-        <fieldset disabled={failed || settings.scene === 'routed-plan'}>
+        <fieldset disabled={failed || isPlan(settings.scene)}>
           <legend>Projection</legend>
           <div className="choices">
             {(['isometric', 'plan'] as const).map((mode) => (

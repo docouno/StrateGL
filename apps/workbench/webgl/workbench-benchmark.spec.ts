@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import { openBenchmarkFrame } from '../benchmark/driver.js';
 import type { BenchmarkReport } from '../src/benchmark-report.js';
-import { expect, openApp, test, waitIdle } from './app-fixture.js';
+import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
 
 // Creating the next software-rendered browser context can outlast the default
 // fixture budget after the 600-frame run. Apply the limit before page setup.
@@ -242,52 +242,73 @@ test('enters the same benchmark profile from an inspected graph and restores it 
   ).toBe(true);
 });
 
-test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
-  page,
-}) => {
-  await openApp(page, 'scene=routed-plan&drawer=controls');
-  const button = (name: string) => page.getByRole('button', { name, exact: true });
-  for (const name of ['Switch to B', 'Hold for review', 'No']) {
-    await button(name).press('Enter');
-  }
-  await waitIdle(page);
-  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
-  const initialUrl = page.url();
-  const start = await page.evaluate(() => window.appTrace.frames.length);
-  await button('Run benchmark').press('Enter');
-  await page.waitForFunction(
-    (offset) =>
-      window.appTrace.frames
-        .slice(offset)
-        .some(
-          ({ stats }) =>
-            stats.viewMode === 'isometric' &&
-            stats.visibleInstances === 10001 &&
-            stats.chunkUploads > 0,
-        ),
-    start,
-    { polling: 25, timeout: 90000 },
-  );
-  await button('Cancel benchmark').press('Enter');
-  await waitIdle(page);
-  const report = await downloadReport(page);
-  expect(report.status).toBe('invalid');
-  expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);
-  expect(report.profile).toMatchObject(profile);
-  expect(report.warmInit.length).toBeGreaterThan(0);
-  expect(page.url()).toBe(initialUrl);
-  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
-  await expect(button('Hold for review')).toBeEnabled();
-  const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
-  expect(restored).toMatchObject({
-    stats: { viewMode: 'plan', visibleInstances: 5 },
-    selection: [],
-    focusedId: null,
+for (const scene of ['routed-plan', 'drakon']) {
+  test('starts the unchanged benchmark and restores a revised ' + scene, async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&drawer=controls');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const review = scene === 'drakon';
+    const step = review ? 'Address to Process' : 'Hold for review';
+    const trace = review ? 'Late' : 'No';
+    await button(review ? 'Guarded' : 'Switch to B').press('Enter');
+    await waitIdle(page);
+    const revised = await frame(page);
+    await button(step).press('Enter');
+    await button(trace).press('Enter');
+    await waitIdle(page);
+    await expect(button(trace)).toHaveAttribute('aria-pressed', 'true');
+    if (review) {
+      await expect(button('Follow to Process')).toBeVisible();
+    }
+    const initialUrl = page.url();
+    const start = await page.evaluate(() => window.appTrace.frames.length);
+    await button('Run benchmark').press('Enter');
+    await page.waitForFunction(
+      (offset) =>
+        window.appTrace.frames
+          .slice(offset)
+          .some(
+            ({ stats }) =>
+              stats.viewMode === 'isometric' &&
+              stats.visibleInstances === 10001 &&
+              stats.chunkUploads > 0,
+          ),
+      start,
+      { polling: 25, timeout: 90000 },
+    );
+    await button('Cancel benchmark').press('Enter');
+    await waitIdle(page);
+    const report = await downloadReport(page);
+    expect(report.status).toBe('invalid');
+    expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);
+    expect(report.profile).toMatchObject(profile);
+    expect(report.warmInit.length).toBeGreaterThan(0);
+    expect(page.url()).toBe(initialUrl);
+    await expect(button(review ? 'Off' : 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(step)).toBeEnabled();
+    const restored = await frame(page);
+    expect(restored).toMatchObject({
+      stats: { viewMode: 'plan', visibleInstances: review ? 15 : 5 },
+      selection: [],
+      focusedId: null,
+    });
+    if (review) {
+      await expect(button('Guarded')).toHaveAttribute('aria-pressed', 'true');
+      await expect(button('Follow to Process')).toHaveCount(0);
+      expect(restored.origin).toEqual(revised.origin);
+      expect(restored.unit).toEqual(revised.unit);
+      await button('Late').press('Enter');
+      await waitIdle(page);
+      await expect(page.getByText('Visible map B')).toBeVisible();
+      expect((await frame(page)).stats.submittedInstances).toBeGreaterThan(
+        restored.stats.submittedInstances,
+      );
+      return;
+    }
+    expect(restored.unit.x - restored.origin.x).toBe(48);
+    await button('No').press('Enter');
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
+      restored.stats.submittedInstances + 12,
+    );
   });
-  expect(restored.unit.x - restored.origin.x).toBe(48);
-  await button('No').press('Enter');
-  await waitIdle(page);
-  expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
-    restored.stats.submittedInstances + 12,
-  );
-});
+}
