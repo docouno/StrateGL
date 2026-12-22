@@ -32,6 +32,8 @@ function equal(a: Point, b: Point) {
   return a.u === b.u && a.v === b.v;
 }
 
+const packed = (v: number) => Math.fround(v) + Math.fround(v - Math.fround(v));
+
 // Reconstruct the physical tree, including coincident wrappers and direct
 // blocks, without consulting the index, links or supplied contacts.
 function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: LayoutGraph) {
@@ -51,6 +53,15 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
   }
   const source = endpoint(edge.source);
   const target = endpoint(edge.target);
+  const collapsed =
+    !equal(source.point, target.point) &&
+    (['u', 'v'] as const).every((key) => {
+      const a = source.point[key];
+      const b = target.point[key];
+      const origin = scene.origin[key];
+      const base = origin + 16 * Math.floor((Math.min(a, b) - origin) / 16);
+      return packed(a - base) === packed(b - base);
+    });
   const obstacles: Box[] = [...objects];
   for (const { grid } of leaves) {
     if (!grid) {
@@ -123,6 +134,9 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
   ancestors.push(primary.get(input.containers.find((c) => c.parentId === null)!.id)!);
   const lca = ancestors.sort((a, b) => a.spanU - b.spanU)[0]!;
   function legal(a: Point, b: Point) {
+    if (collapsed) {
+      return 'collapsed chunk endpoints';
+    }
     if (
       Math.min(a.u, b.u) < lca.u ||
       Math.min(a.v, b.v) < lca.v ||
@@ -182,7 +196,8 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         return 'boundary crossing';
       }
     }
-    return '';
+    const axis = a.u === b.u ? 'v' : 'u';
+    return cutFailure(a[axis], b[axis], scene.origin[axis]);
   }
   return { source, target, legal, lca, walls };
 }
@@ -191,29 +206,28 @@ function direction(a: Point, b: Point): Port['side'] {
   return b.u < a.u ? 'uMin' : b.u > a.u ? 'uMax' : b.v < a.v ? 'vMin' : 'vMax';
 }
 
-// Check both orders independently of the production chunk range and cutter.
-function checkCuts(start: number, end: number, origin: number) {
-  const packed = (v: number) => Math.fround(v) + Math.fround(v - Math.fround(v));
-  for (const [a, b] of [
-    [start, end],
-    [end, start],
-  ] as const) {
-    let last = 0;
-    const low = Math.min(a, b),
-      high = Math.max(a, b);
-    for (let i = Math.floor((low - origin) / 16) + 1; origin + 16 * i < high; i++) {
-      const seam = origin + 16 * i;
-      const ratio = (seam - a) / (b - a);
-      if (
-        !(ratio > 0 && ratio < 1 && ratio !== last) ||
-        packed(low - (seam - 16)) === 16 ||
-        packed(high - seam) === 0
-      ) {
-        throw new Error('lost chunk cut');
-      }
-      last = ratio;
+// Walk every clipped interval independently of the production range and
+// cutter. A single chunk still has two packed endpoints to distinguish.
+function cutFailure(start: number, end: number, origin: number) {
+  const low = Math.min(start, end);
+  const high = Math.max(start, end);
+  let forward = 0;
+  let reverse = 1;
+  for (let base = origin + 16 * Math.floor((low - origin) / 16); base < high; base += 16) {
+    const left = Math.max(low, base);
+    const right = Math.min(high, base + 16);
+    const f = (right - low) / (high - low);
+    const r = (high - right) / (high - low);
+    if (f <= forward || r >= reverse || (right < high && (f === 1 || r === 0))) {
+      return 'lost chunk cut';
     }
+    if (Math.fround(right - left) === 0 || packed(left - base) >= packed(right - base)) {
+      return 'collapsed chunk span';
+    }
+    forward = f;
+    reverse = r;
   }
+  return '';
 }
 
 export function checkGeometry(
@@ -241,8 +255,6 @@ export function checkGeometry(
     if (i > 1 && (points[i - 2]!.u === a.u) === (a.u === b.u)) {
       throw new Error('repeated axis');
     }
-    const axis = a.u === b.u ? 'v' : 'u';
-    checkCuts(a[axis], b[axis], layout.scene.origin[axis]);
     for (let j = 1; j < i - 1; j++) {
       if (
         j === 1 &&
@@ -272,6 +284,12 @@ export function metrics(points: readonly Point[]) {
 // every port or door projection is a possible turn. An arc can span many doors.
 export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
   const { source, target, lca, legal, walls } = space(layout, edge, layout.scene);
+  if (
+    equal(source.point, target.point) &&
+    (source.side === target.side || !('entityId' in source.box) || !('entityId' in target.box))
+  ) {
+    return Infinity;
+  }
   const axes = (start: number, size: number, key: 'u' | 'v') => [
     ...new Set([
       source.point[key],
@@ -307,16 +325,18 @@ export function reference(layout: GraphLayout, edge: Edge, exhaustive = false) {
       open.sort((a, b) => b.length + b.bends - a.length - a.bends);
     }
     const { point: p, horizontal, length, bends, seen } = open.pop()!;
+    // At a corner loop the final arrival has the same state key as the
+    // seeded departure. Only an actual arrival can complete the route.
+    if (bends >= 0 && equal(p, target.point)) {
+      score = Math.min(score, length + bends);
+      continue;
+    }
     const key = [p.u, p.v, horizontal].join('/');
     if (
       length + bends >= score ||
       seen.has(key) ||
       (!exhaustive && (best.get(key) ?? Infinity) <= length + bends)
     ) {
-      continue;
-    }
-    if (equal(p, target.point)) {
-      score = length + bends;
       continue;
     }
     best.set(key, length + bends);

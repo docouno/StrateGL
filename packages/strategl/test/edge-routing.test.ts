@@ -10,7 +10,7 @@ import {
   type Port,
 } from '../src/layout.js';
 
-import { checkGeometry } from './route-oracle.js';
+import { checkGeometry, metrics, reference } from './route-oracle.js';
 
 const root = { id: 'r', parentId: null };
 const tight = { gap: 1, padding: 1, reserveRatio: 0, minFreeSlots: 0 };
@@ -80,8 +80,10 @@ it('leaves the named side at a corner and folds a loop without losing its entran
   const wrongSide = checkBothWays(layout, router, north);
   expect(() => checkGeometry(layout, west, wrongSide)).toThrow('port normal');
   checkBothWays(layout, router, loop);
+  expect(reference(layout, loop)).toBe(5);
   for (const e of blocked) {
     expect(router.route(e.id)).toStrictEqual({ status: 'blocked', edge: e });
+    expect(reference(layout, e)).toBe(Infinity);
   }
 });
 
@@ -419,6 +421,7 @@ it('blocks a loop whose distinct world endpoints coincide in their only chunk', 
   checkGeometry(layout, ordinary, routed(router, ordinary));
   for (const candidate of [loop, reverse(loop)]) {
     expect(router.route(candidate.id)).toStrictEqual({ status: 'blocked', edge: candidate });
+    expect(reference(layout, candidate)).toBe(Infinity);
   }
 });
 
@@ -499,6 +502,43 @@ it('distinguishes a loop only if the packed endpoint words differ', () => {
     [edge('collapsed', 'a', 'a', 'a', 'b')],
   );
 });
+
+it.each([0.1000000000000003, 0.1000000000000005])(
+  'checks a middle span inside a single chunk at port offset %s',
+  (u) => {
+    const e = { ...edge('near', 'a', 'd', 'out', 'in'), weight: 0 };
+    const layout = layoutGraph(
+      {
+        containers: [root],
+        nodes: [
+          { ...a, ports: [{ id: 'out', side: 'vMax', u: 0.1, v: 1, z: 0 }] },
+          b,
+          { ...b, id: 'c' },
+          { ...b, id: 'd', ports: [north('in', u)] },
+        ],
+        landmarks: [],
+        edges: [e, reverse(e)],
+      },
+      tight,
+    );
+    const points = checkBothWays(layout, createEdgeRouter(layout), e);
+    const candidate = [
+      { u: 1.1, v: 2 },
+      { u: 1.1, v: 2.5 },
+      { u: 1 + u, v: 2.5 },
+      { u: 1 + u, v: 3 },
+    ];
+    if (u === 0.1000000000000003) {
+      expect(() => checkGeometry(layout, e, candidate)).toThrow('collapsed chunk span');
+      expect(metrics(points)).toEqual([9, 6]);
+    } else {
+      expect(points).toEqual(candidate);
+    }
+    const [length, bends] = metrics(points);
+    expect(reference(layout, e)).toBe(length + bends);
+    expect(reference(layout, reverse(e))).toBe(length + bends);
+  },
+);
 
 it('blocks distinct high words whose low words restore the same endpoint', () => {
   const mid = 0.5 + 2 ** -24;
