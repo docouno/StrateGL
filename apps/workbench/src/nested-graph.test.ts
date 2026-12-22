@@ -13,14 +13,7 @@ vi.mock(import('strategl/layout'), async (original) => {
 
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
-  interaction: {
-    selection: ['direct'],
-    focusedId: 'inside',
-    hoveredId: 'peer',
-    clearSelection: vi.fn(),
-    setFocus: vi.fn(),
-    setHover: vi.fn(),
-  },
+  interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),

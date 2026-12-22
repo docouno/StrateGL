@@ -57,8 +57,17 @@ function renderer() {
       targets.has(id) ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } } : null,
     ),
   };
-  function install(scene: PlanDiagram | SceneSnapshot) {
+  interaction.select.mockImplementation((id) => {
+    interaction.selection = [id];
+  });
+  function install(scene: PlanDiagram | SceneSnapshot | null) {
     targets.clear();
+    if (!scene) {
+      interaction.selection = [];
+      interaction.focusedId = null;
+      interaction.hoveredId = null;
+      return;
+    }
     if ('steps' in scene) {
       targets.add(scene.containerId);
       for (const { id } of scene.steps) {
@@ -273,28 +282,29 @@ it.each(['neither', 'both', 'failed'] as const)(
   },
 );
 
-it('can leave an unknown installation even if the interaction controller was revoked', async () => {
-  const app = await editor();
-  app.input(renamed);
-  const { interaction } = app;
-  app.setScene.mockImplementationOnce(() => {
-    app.targets.clear();
-    interaction.selection = [];
-    interaction.focusedId = null;
-    interaction.hoveredId = null;
-  });
-  app.apply();
-  const clear = vi.spyOn(interaction, 'clearSelection');
-  const focus = vi.spyOn(interaction, 'setFocus');
-  const hover = vi.spyOn(interaction, 'setHover');
-  fireEvent.change(screen.getByLabelText('Scene preset'), {
-    target: { value: 'spatial-summaries' },
-  });
-  expect(app.targets.has('A')).toBe(true);
-  expect(clear).not.toHaveBeenCalled();
-  expect(focus).not.toHaveBeenCalled();
-  expect(hover).not.toHaveBeenCalled();
-});
+it.each(['installed', 'revoked'])(
+  'leaves the %s sheet without notifying its interaction listeners',
+  async (state) => {
+    const app = await editor();
+    if (state === 'revoked') {
+      app.input(renamed);
+      app.setScene.mockImplementationOnce(() => app.install(null));
+      app.apply();
+    }
+    const clear = vi.spyOn(app.interaction, 'clearSelection');
+    const focus = vi.spyOn(app.interaction, 'setFocus');
+    const hover = vi.spyOn(app.interaction, 'setHover');
+    fireEvent.change(screen.getByLabelText('Scene preset'), {
+      target: { value: 'spatial-summaries' },
+    });
+    expect(app.targets.has('A')).toBe(true);
+    expect(app.targets.has('mermaid:1')).toBe(false);
+    expect(clear).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(hover).not.toHaveBeenCalled();
+    expect(app.interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  },
+);
 
 it.each(['selection', 'focus'])(
   'stops a step command when %s opens a map with the same ID',
@@ -316,6 +326,54 @@ it.each(['selection', 'focus'])(
     expect(app.targets.has('A')).toBe(true);
     expect(app.interaction.focusedId).toBeNull();
     expect(app.flyTo).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(['selection', 'focus'])(
+  'withdraws commands and keeps the text when %s revokes the sheet',
+  async (event) => {
+    const app = await editor();
+    app.input(renamed);
+    const revoke = () => app.install(null);
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce(revoke);
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce(revoke);
+    }
+    fireEvent.click(button('Issue refund · C'));
+    expect(app.flyTo).toHaveBeenCalledOnce();
+    expect(app.notice()).toBe('Diagram unavailable.');
+    expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+    expect(button('Run benchmark').disabled).toBe(true);
+    const field = screen.getByRole<HTMLTextAreaElement>('textbox');
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe(renamed);
+  },
+);
+
+it.each(['selection', 'focus'])(
+  'finishes a step change when a listener throws after %s',
+  async (event) => {
+    const app = await editor();
+    act(() => app.frame());
+    app.input(renamed);
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce((id) => {
+        app.interaction.selection = [id];
+        throw new Error('test selection');
+      });
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce((id) => {
+        app.interaction.focusedId = id;
+        throw new Error('test focus');
+      });
+    }
+    fireEvent.click(button('Issue refund · C'));
+    expect(app.interaction).toMatchObject({ selection: ['C'], focusedId: 'C' });
+    expect(app.flyTo).toHaveBeenCalledTimes(2);
+    expect(app.notice()).toBe('Notification failed. Unapplied draft. Showing revision 1.');
+    expect(screen.getByRole('alert').textContent).toContain('test ' + event);
+    expect(app.field.getAttribute('aria-invalid')).toBe('false');
   },
 );
 

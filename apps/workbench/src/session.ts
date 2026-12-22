@@ -22,6 +22,17 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
+// A thrown notification does not say whether the command committed.
+// Callers check the live document and interaction before continuing.
+function runPlanCommand(command: () => void) {
+  try {
+    command();
+    return null;
+  } catch (reason) {
+    return reason instanceof Error ? reason.message : String(reason);
+  }
+}
+
 // Commands belong to the installed source. A prepared replacement may still
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
@@ -265,22 +276,14 @@ export function openSession(
     }
     if (replace) {
       const next = prepareSource(settings.scene, ++grant, onMapAbort);
-      // Local presets have independent IDs. Switching sources or graphs already clears interaction.
-      if (
-        (prepared?.kind === 'placed' || isPlan(applied.scene)) &&
-        (next.kind === 'placed' || next.kind === 'diagram')
-      ) {
-        // An unknown sheet can leave the interaction controller revoked.
-        const { interaction } = engine;
-        if (interaction.selection.length) {
-          interaction.clearSelection();
-        }
-        if (interaction.focusedId !== null) {
-          interaction.setFocus(null);
-        }
-        if (interaction.hoveredId !== null) {
-          interaction.setHover(null);
-        }
+      // Unrelated presets may reuse IDs. Revoke the entire controller so
+      // outgoing listeners cannot interrupt the switch between documents.
+      if (isPlan(applied.scene) || (prepared?.kind === 'placed' && next.kind === 'diagram')) {
+        engine.setScene(null);
+      } else if (prepared?.kind === 'placed' && next.kind === 'placed') {
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+        engine.interaction.setHover(null);
       }
       prepared = next;
     }
@@ -328,15 +331,28 @@ export function openSession(
       : null;
   }
 
+  // A subscriber may navigate, revoke the sheet or throw after either change.
+  function stepCommand(plan: Plan, id: string, command: 'select' | 'setFocus') {
+    const { interaction } = engine;
+    const error = runPlanCommand(() => interaction[command](id));
+    const current = currentPlan();
+    if (current?.plan !== plan) {
+      return false;
+    }
+    if (!hasPlan(engine, plan)) {
+      withdrawPlan(plan, current.draft);
+      return false;
+    }
+    if (error !== null) {
+      publish({ ...current, notificationError: 'Notification failed. ' + error });
+    }
+    return command === 'select' ? interaction.selection.includes(id) : interaction.focusedId === id;
+  }
+
   function installPlan(next: Plan, previous: PlanState | null) {
     const expected = prepared;
     const edit = previous !== null && previous.plan !== next;
-    let error: string | null = null;
-    try {
-      engine.setScene(next.diagram);
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : String(reason);
-    }
+    const error = runPlanCommand(() => engine.setScene(next.diagram));
     if (!active || prepared !== expected) {
       return;
     }
@@ -517,13 +533,7 @@ export function openSession(
         if (!plan.diagram.steps.some((step) => step.id === id)) {
           return;
         }
-        engine.interaction.select(id);
-        // Selection and focus listeners can synchronously navigate away.
-        if (currentPlan()?.plan !== plan || !hasPlan(engine, plan)) {
-          return;
-        }
-        engine.interaction.setFocus(id);
-        if (currentPlan()?.plan !== plan) {
+        if (!stepCommand(plan, id, 'select') || !stepCommand(plan, id, 'setFocus')) {
           return;
         }
       }
