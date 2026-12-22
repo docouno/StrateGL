@@ -485,6 +485,38 @@ test('keeps keyboard focus visible as a rejected edit changes the height of the 
   }
 });
 
+test('keeps the alert and commands accessible after a long notification error', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 600, height: 280 });
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Address to Request');
+  await press(page, 'Controls');
+  const message = 'A listener could not locate the previously selected step. '.repeat(9);
+  await page.evaluate((message) => {
+    const stop = window.appTrace.interaction!().subscribe(() => {
+      stop();
+      throw new Error(message);
+    });
+  }, message);
+  await press(page, 'Inverted');
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText(message);
+  await expect(button(page, 'Inverted')).toBeFocused();
+  await visibleControl(page);
+  await page.keyboard.press('Tab');
+  await expect(button(page, 'Off')).toBeFocused();
+  await visibleControl(page);
+  await page.getByLabel('Scene preset').press('Shift+Tab');
+  await expect(alert).toBeFocused();
+  await page.keyboard.press('End');
+  await expect.poll(() => alert.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('Scene preset')).toBeFocused();
+  await visibleControl(page);
+});
+
 test('keeps both answers visible on keyboard traversal and Read beside the drawer', async ({
   page,
 }) => {

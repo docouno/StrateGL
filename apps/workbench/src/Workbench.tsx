@@ -472,7 +472,7 @@ export function Workbench({
               </div>
             ))}
           {drawer === 'controls' && notice && (
-            <p className="source-error" role="alert">
+            <p key={notice} className="source-error" role="alert">
               {notice}
             </p>
           )}

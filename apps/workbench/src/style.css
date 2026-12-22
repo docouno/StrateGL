@@ -74,7 +74,8 @@ button:disabled {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-a:focus-visible {
+a:focus-visible,
+.source-error:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -378,6 +379,9 @@ a:focus-visible {
   display: block;
 }
 .source-error {
+  max-height: 40%;
+  overflow: auto;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 10px 18px;
   line-height: 1.5;
