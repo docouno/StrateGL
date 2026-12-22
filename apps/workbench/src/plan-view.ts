@@ -15,35 +15,47 @@ export type ForkView = View & { plan: RoutedPlan; branch: 0 | 1 | null };
 export type ReviewView = View & { plan: DrakonPlan; trace: Trace | null };
 export type PlanState = ForkView | ReviewView;
 
-// Leave room for the visible drawer on desktop, the top controls and the HUD.
-// On narrow screens the drawer covers the surface until the reader closes it.
+// Try the space below the shortcuts and the space alongside them.
+// A short window can still show the full sheet between the corner controls.
 export function fitPlan(engine: Engine, host: HTMLElement, plan: Plan, readingAnchor?: string) {
   const b = engine.interaction.getTarget(plan.diagram.containerId)!.bounds;
   const panel = host.parentElement?.querySelector('.panel.open')?.getBoundingClientRect();
-  const reserved = panel && panel.left >= 480 ? host.clientWidth - panel.left : 0;
-  // The Follow command shares the header. Leave room for Overview below it.
-  const top = 110;
-  const bottom = 64;
-  const height = b.maxV - b.minV;
-  const zoom = Math.min(
-    diagramReadingZoom,
-    Math.max(1, host.clientWidth - reserved - 32) / (b.maxU - b.minU),
-    Math.max(1, host.clientHeight - top - bottom) / height,
-  );
+  const besideDrawer = panel && panel.left >= 480;
+  const width = besideDrawer ? panel.left : host.clientWidth;
+  const height = host.clientHeight;
+  const spanU = b.maxU - b.minU;
+  const spanV = b.maxV - b.minV;
+  let zoom = 0;
+  let x = 0;
+  let y = 0;
+  function fit(left: number, top: number, right: number, bottom: number) {
+    const scale = Math.min(
+      diagramReadingZoom,
+      Math.max(1, width - left - right) / spanU,
+      Math.max(1, height - top - bottom) / spanV,
+    );
+    if (scale > zoom) {
+      zoom = scale;
+      // Keep the sheet centered unless the larger top or left margin needs room.
+      x = Math.max(left, (width - spanU * zoom) / 2);
+      y = Math.max(top, (height - spanV * zoom) / 2);
+    }
+  }
+  fit(16, 110, 16, 64); // Below Follow and Overview, above the HUD.
+  fit(216, 64, 16, 16); // Right of those controls, below the toolbar.
+  fit(216, 16, besideDrawer ? 16 : 176, 16); // Beside the toolbar or the open drawer.
   if (readingAnchor && zoom < diagramReadingZoom) {
     return readPlan(engine, host, plan, readingAnchor);
   }
-  const offset = Math.max(0, top - (host.clientHeight - height * zoom) / 2);
   engine.flyTo(
     {
-      centerU: (b.minU + b.maxU + reserved / zoom) / 2,
-      centerV: (b.minV + b.maxV) / 2 - offset / zoom,
+      centerU: b.minU + (host.clientWidth / 2 - x) / zoom,
+      centerV: b.minV + (height / 2 - y) / zoom,
       zoom,
     },
     0,
   );
-  // The drawer check is relative to the center of the whole viewport.
-  return Math.max(1, (b.maxU - b.minU) * zoom - reserved);
+  return x + spanU * zoom;
 }
 
 // Allow for the focus outline on both explicit and keyboard moves.
@@ -94,8 +106,7 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   const halfHeight = Math.max(host.clientHeight / zoom, area.maxV - area.minV) / 2;
   const centerV = Math.max((minV + maxV) / 2, area.maxV - halfHeight);
   engine.flyTo({ centerU, centerV, zoom }, 0);
-  const right = (area.maxU - centerU) * zoom;
-  return 2 * (right + focusPad);
+  return host.clientWidth / 2 + (area.maxU - centerU) * zoom + focusPad;
 }
 
 // Keyboard traversal includes the whole sheet. Check the focus outline

@@ -82,7 +82,7 @@ function session() {
       dispose() {},
     } as unknown as Engine;
   });
-  const reveal = vi.fn<(width: number) => void>();
+  const reveal = vi.fn<(rightEdge: number) => void>();
   const commands = openSession(
     document.createElement('div'),
     settings,
@@ -256,6 +256,8 @@ it.each(['navigate', 'dispose'] as const)(
 
 it('resolves the selected address in the renamed source and releases its subscription', () => {
   const { commands, reveal, view, select, focus, unsubscribe } = session();
+  const host = vi.mocked(mount).mock.calls[0]![0];
+  Object.defineProperty(host, 'clientWidth', { value: 800 });
   const old = view().plan;
   const button = () => <FollowAddress session={commands} plan={view().plan} />;
   const { rerender, unmount } = render(button());
@@ -278,7 +280,7 @@ it('resolves the selected address in the renamed source and releases its subscri
   expect(select).toHaveBeenCalledWith('request');
   expect(focus).toHaveBeenCalledWith('request');
   expect(reveal).toHaveBeenCalledOnce();
-  expect(reveal).toHaveBeenCalledWith(152); // Three units at 48 px plus 4 px on each side.
+  expect(reveal).toHaveBeenCalledWith(476); // View center + half of 3 units at 48 px + focus.
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
   commands.dispose();

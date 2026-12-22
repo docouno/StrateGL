@@ -436,21 +436,49 @@ a:focus-visible,
   }
 }
 
-/* Keep the side answer below the toolbar without shrinking the buttons. */
-@media (max-width: 600px) and (max-height: 220px) {
+/* Compact the controls around the sheet, leaving room for a focused
+   branch, both answers and a full row of commands below an alert. */
+@media (max-height: 220px) {
   .brand:has(.follow-address),
   .brand:has(.follow-address) ~ .panel.closed {
     top: 0;
   }
-  .brand:has(.follow-address) ~ .panel.closed nav {
+  .brand:has(.follow-address) h1 {
+    height: 32px;
+  }
+  .brand:has(.follow-address) ~ .plan-overview {
+    top: 40px;
+  }
+  .brand:has(.follow-address) ~ .panel nav {
     padding-block: 0;
+  }
+  .brand:has(.follow-address) ~ .panel .source-error {
+    max-height: 25%;
+    padding-block: 3px;
+  }
+  .brand:has(.follow-address) ~ .perf-hud {
+    bottom: max(6px, env(safe-area-inset-bottom));
+  }
+  .brand:has(.follow-address) ~ .perf-hud .perf-hud-toggle {
+    min-height: 28px;
+    padding-block: 4px;
+  }
+  .brand:has(.follow-address) ~ .perf-hud .perf-hud-metrics {
+    max-height: calc(100vh - 120px - max(6px, env(safe-area-inset-bottom)));
+    padding-block: 2px;
+  }
+}
+@media (max-width: 600px) and (max-height: 220px) {
+  .brand:has(.follow-address) ~ .panel.open {
+    top: 36px;
+    bottom: 4px;
   }
 }
 
-/* The downward answer sits to the left of the stem. Keep it clear of
-   the collapsed HUD when there is no room below a centered question. */
+/* At reading size keep the HUD clear of the lower answer on the left.
+   In overview it shares the column below the zoom shortcut. */
 @media (max-width: 400px) and (max-height: 400px) {
-  .brand:has(.follow-address) ~ .perf-hud {
+  .brand:has(.follow-address) + .panel ~ .perf-hud {
     left: auto;
     right: max(16px, env(safe-area-inset-right));
     justify-items: end;

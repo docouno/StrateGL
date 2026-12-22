@@ -141,13 +141,13 @@ export function Workbench({
     target?.focus({ preventScroll: true });
   }, [failed, session]);
 
-  const revealPlan = useEffectEvent((widthCss: number) => {
+  const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
-    // Close only if the drawer would obscure the centered sheet or step.
+    // Close only if the drawer would obscure the sheet or step.
     if (
       settings.drawer !== 'closed' &&
       panel.current &&
-      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
+      panel.current.getBoundingClientRect().left <= rightEdge
     ) {
       change({ drawer: 'closed' });
     }
@@ -186,7 +186,7 @@ export function Workbench({
               setSource(next);
             }
           },
-          (width) => revealPlan(width),
+          (rightEdge) => revealPlan(rightEdge),
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since

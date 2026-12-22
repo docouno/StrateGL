@@ -86,7 +86,7 @@ export function openSession(
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
-  onPlanReveal: (width: number) => void,
+  onPlanReveal: (rightEdge: number) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(

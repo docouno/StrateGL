@@ -691,6 +691,8 @@ test('keeps keyboard focus visible as a rejected edit changes the height of the 
   page,
 }) => {
   for (const size of [
+    { width: 320, height: 150 },
+    { width: 600, height: 174 },
     { width: 390, height: 710 },
     { width: 1280, height: 720 },
   ]) {
@@ -706,6 +708,9 @@ test('keeps keyboard focus visible as a rejected edit changes the height of the 
     await page.keyboard.press('Enter');
     await expect(page.getByRole('alert')).toBeInViewport({ ratio: 1 });
     await expect(command).toBeFocused();
+    await visibleControl(page);
+    await page.keyboard.press('Shift+Tab');
+    await expect(button(page, 'Missing address')).toBeFocused();
     await visibleControl(page);
   }
 });
@@ -771,6 +776,15 @@ test('leaves room for the focus outline between the selected step and drawer', a
     await visibleStep(page, 'retryAddr');
     await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', String(width === 860));
   }
+});
+
+test('keeps the address and branch outlines clear of the header and HUD', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 150 });
+  await openApp(page, query);
+  await press(page, 'Address to Request');
+  await visibleStep(page, 'retryAddr');
+  await press(page, 'Follow to Request');
+  await visibleStep(page, 'request');
 });
 
 test('keeps both answers visible on keyboard traversal and Read beside the drawer', async ({
@@ -954,6 +968,40 @@ test('enters each preset afresh through history and the scene picker on a single
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
 });
 
+test('fits a complete sheet beside the controls on short screens', async ({ page }) => {
+  for (const size of [
+    { width: 600, height: 174 },
+    { width: 320, height: 150 },
+    { width: 1280, height: 174 },
+  ]) {
+    await page.setViewportSize(size);
+    await openApp(page, query);
+    await press(page, 'Guarded');
+    await press(page, 'Fit');
+    const { project } = projection(await frame(page));
+    const bounds = await page.evaluate(
+      (id) => window.appTrace.readTarget!(id)!.bounds,
+      (await sheet(page)).containerId,
+    );
+    const a = project(bounds.minU, bounds.minV);
+    const b = project(bounds.maxU, bounds.maxV);
+    // There is room for a recognizable overview even with both shortcuts.
+    expect(b.y - a.y).toBeGreaterThan(size.height * 0.4);
+    expect(a.x).toBeGreaterThan(0);
+    expect(a.y).toBeGreaterThan(0);
+    expect(b.x).toBeLessThan(size.width);
+    expect(b.y).toBeLessThan(size.height);
+    const overlays = page.locator('.brand, .plan-overview, .panel, .perf-hud');
+    for (const overlay of await overlays.all()) {
+      const r = (await overlay.boundingBox())!;
+      expect(a.x < r.x + r.width && b.x > r.x && a.y < r.y + r.height && b.y > r.y).toBe(false);
+    }
+    await button(page, 'Overview · Zoom in to read').click();
+    await waitIdle(page);
+    expect(projection(await frame(page)).pitch).toBe(48);
+  }
+});
+
 test('keeps keyboard focus and the fitted title clear of controls on small screens', async ({
   page,
 }) => {
@@ -1004,34 +1052,41 @@ test('reveals keyboard focus and metrics over a narrow drawer', async ({ page })
   expect(await run.evaluate(exposed)).toBe(true);
 });
 
-test('keeps Follow and Overview above expanded metrics on a short screen', async ({ page }) => {
-  await page.setViewportSize({ width: 600, height: 280 });
-  await openApp(page, query);
-  await press(page, 'Address to Request');
-  await page.getByRole('application').press('-');
-  await waitIdle(page);
-  await button(page, 'Performance and state').click();
-  await expect(page.getByRole('region', { name: 'Renderer metrics' })).toBeVisible();
-  const overview = button(page, 'Overview · Zoom in to read');
-  const metrics = page.getByRole('region', { name: 'Renderer metrics' });
-  const rect = (await overview.boundingBox())!;
-  expect(rect.y + rect.height).toBeLessThan((await metrics.boundingBox())!.y);
-  await overview.click();
-  await centered(page, 'retryAddr');
+for (const [width, height] of [
+  [320, 150],
+  [600, 280],
+] as const) {
+  test(`keeps Follow and Overview above expanded metrics at ${width} × ${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await openApp(page, query);
+    await press(page, 'Address to Request');
+    await page.getByRole('application').press('-');
+    await waitIdle(page);
+    await button(page, 'Performance and state').click();
+    await expect(page.getByRole('region', { name: 'Renderer metrics' })).toBeVisible();
+    const overview = button(page, 'Overview · Zoom in to read');
+    const metrics = page.getByRole('region', { name: 'Renderer metrics' });
+    const rect = (await overview.boundingBox())!;
+    expect(rect.y + rect.height).toBeLessThan((await metrics.boundingBox())!.y);
+    await overview.click();
+    await centered(page, 'retryAddr');
 
-  await button(page, 'Performance and state').click();
-  const follow = button(page, 'Follow to Request');
-  const address = (await follow.boundingBox())!;
-  expect(address.y + address.height).toBeLessThan((await metrics.boundingBox())!.y);
-  await expect(metrics.getByText('Backend')).toBeInViewport();
-  await press(page, 'Controls');
-  await button(page, 'Run benchmark').press('Tab');
-  await expect(metrics).toBeFocused();
-  await page.keyboard.press('End');
-  await expect(metrics.getByText('p95 frame')).toBeInViewport();
-  await follow.click();
-  await centered(page, 'request');
-});
+    await button(page, 'Performance and state').click();
+    const follow = button(page, 'Follow to Request');
+    const address = (await follow.boundingBox())!;
+    expect(address.y + address.height).toBeLessThan((await metrics.boundingBox())!.y);
+    await expect(metrics.getByText('Backend')).toBeInViewport();
+    await press(page, 'Controls');
+    await button(page, 'Run benchmark').press('Tab');
+    await expect(metrics).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(metrics.getByText('p95 frame')).toBeInViewport();
+    await follow.click();
+    await centered(page, 'request');
+  });
+}
 
 for (const restored of ['selection', 'focus', 'hover'] as const) {
   test(`drops ${restored} restored by a listener on the previous sheet`, async ({ page }) => {
