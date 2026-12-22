@@ -41,7 +41,7 @@ Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. Th
 
 ## Diagram steps
 
-A mounted [plan diagram](plan-diagrams.md) exposes its steps and container through `engine.interaction`. A rectangle includes its boundary. A diamond with center `(cu, cv)` and size `[w, h]` includes points satisfying `abs(2 * (u - cu) / w) + abs(2 * (v - cv) / h) <= 1`. Its empty corners fall through to the underlying field. A label, stroke or arrow adds no hit target. The same geometry drives the visible outline and the dashed focus contour. Standalone `pick()` takes an ordinary snapshot.
+A mounted [plan diagram](plan-diagrams.md) exposes its steps and container through `engine.interaction`. A rectangle includes its boundary. A diamond with center `(cu, cv)` and size `[w, h]` includes points satisfying `abs(2 * (u - cu) / w) + abs(2 * (v - cv) / h) <= 1`. For every [step shape](plan-diagrams.md#step-shapes), the closed polygon includes its edges and vertices. A capsule uses the same chords for drawing and picking. The two pentagon orientations have different empty corners. A crossbar has no effect on picking. Empty corners fall through to the underlying field. A label, stroke or arrow adds no hit target. The same geometry drives the visible outline and the dashed focus contour. Standalone `pick()` takes an ordinary snapshot.
 
 Use `interaction.select(id)` and `interaction.setFocus(id)` to follow an application-defined order. Each step uses its installed text as its accessible name. To override this name, supply `accessibility.describeTarget` and resolve names against the installed revision during scene replacement. The built-in spatial traversal has no knowledge of the application's paths.
 

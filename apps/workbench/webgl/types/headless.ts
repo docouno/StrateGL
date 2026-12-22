@@ -33,6 +33,7 @@ import {
   type LayoutGraph,
   type LayoutStrategy,
   type PlanDiagram,
+  type DiagramStep,
   type LayoutLeaf,
   type LayoutOptions,
   type GraphLayout,
@@ -90,6 +91,7 @@ import {
   type PyramidVersion,
   getTransferList,
   diagramReadingZoom,
+  type DiagramStep as LayoutStep,
   layoutDiagram,
   layoutGraph,
   packScene,
@@ -117,6 +119,19 @@ void mountAsync;
 declare const strategy: LayoutStrategy<{ title: string }>;
 const diagram: PlanDiagram = layoutDiagram({ title: 'Entry' }, strategy, { geometryRevision: 7 });
 const zoom: number = diagramReadingZoom;
+const outlines: DiagramStep['shape'][] = [
+  'rectangle',
+  'diamond',
+  'hexagon',
+  'pentagon-up',
+  'pentagon-down',
+  'pentagon-up-marked',
+  'pentagon-down-marked',
+  'capsule',
+];
+const layoutShapes: LayoutStep['shape'][] = outlines;
+// @ts-expect-error The shape set is closed.
+layoutShapes.push('circle');
 void zoom;
 // @ts-expect-error The strategy defines the input shape.
 layoutDiagram({ title: 2 }, strategy);

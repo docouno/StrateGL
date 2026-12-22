@@ -1,6 +1,6 @@
 # Routed plan diagrams
 
-Use a `PlanDiagram` when the application knows which steps connect, how to place them and which connections to trace. A sheet has one container, two step shapes and orthogonal strokes in the `plan` projection. The application supplies a synchronous layout function. StrateGL measures the text, checks the result, draws the sheet and handles interaction.
+Use a `PlanDiagram` when the application knows which steps connect, how to place them and which connections to trace. A sheet has one container, eight step shapes and orthogonal strokes in the `plan` projection. The application supplies a synchronous layout function. StrateGL measures the text, checks the result, draws the sheet and handles interaction.
 
 [Try the fork in Workbench](workbench.md#read-a-routed-plan). The [example strategy](../apps/workbench/src/routed-plan.ts) places a decision, two branches, a merge and a continuation from ordered data. The two branches share a final approach to the merge. Changing the title of one step makes that step wider and moves its neighbor.
 
@@ -47,14 +47,29 @@ The strategy owns placement and routing. Return the steps in the desired reading
 | Record | Required data and meaning |
 | --- | --- |
 | `DiagramLayout` | `containerId`, one or more `steps`, `segments` and `connections`. The latter two arrays may be empty. |
-| `DiagramStep` | `id`, `text`, `shape` (`'rectangle'` or `'diamond'`), minimum corner `u, v`, positive `footprint: [width, height]` and `ports`. Fractional dimensions are allowed. The container and steps share an ID namespace. |
-| `Port` | A step-local `id`, offsets `u, v`, `z: 0` and `side` (`uMin`, `uMax`, `vMin` or `vMax`). The point must lie on that side. At a rectangle corner, the side determines the outward direction. A diamond uses only the midpoints of its bounding sides. |
+| `DiagramStep` | `id`, `text`, `shape` (see [Step shapes](#step-shapes)), minimum corner `u, v`, positive `footprint: [width, height]` and `ports`. Fractional dimensions are allowed. The container and steps share an ID namespace. |
+| `Port` | A step-local `id`, offsets `u, v`, `z: 0` and `side` (`uMin`, `uMax`, `vMin` or `vMax`). The point must lie on that side. At a rectangle corner, the side determines the outward direction. All other shapes accept only the midpoints of their bounding sides. |
 | `DiagramSegment` | Unique `id` and two absolute points `from` and `to`, each with `u, v`. Change exactly one coordinate. |
 | `DiagramConnection` | Unique `id`, `source` and `target` with both `entityId` and `portId`, boolean `directed` and an ordered, nonempty array of segment IDs in `segments`. An optional `exit: { text, u, v }` specifies a label and its absolute center. |
 
 Segment and connection IDs have separate namespaces. A connection starts at its source port, goes straight out of that side and enters the target against its outward normal. Even an undirected connection follows the specified segment order and orientation. Endpoints must match exactly. Compute shared coordinates once and reuse them.
 
 Split strokes at junctions. Share a run by reusing the **same segment ID** in each connection. At an interior junction, the consecutive pairs used by the connections must link every incident stroke into one group. Two paths touching or crossing independently are invalid, even if both are split at the meeting point. A shared endpoint uses one named port and one marker choice. Use every segment. A single connection cannot double back, revisit a point, cross itself or pass through a step.
+
+## Step shapes
+
+Coordinates below start at the upper left of a step of width `w` and height `h`. The center stays at `(w/2, h/2)` for every shape. Except for rectangles and diamonds, the width must be at least `1.5 * h`. The protected area must contain the entire padded label.
+
+| `shape` | Outline | Protected area | Maximum rows |
+| --- | --- | --- | --- |
+| `rectangle` | Four bounding sides | `w × h` | 8 |
+| `diamond` | The four side midpoints | Inside the diamond | 8 |
+| `hexagon` | Horizontal edges inset by `h/4` at each end, tips at the left and right midpoints | `(w − h/2) × h` | 12 |
+| `pentagon-up`, `pentagon-down` | Top or bottom tip at the side midpoint. The shoulders sit `h/4` from that side. The opposite side is flat. | `w × (h/2)` | 10 |
+| `pentagon-up-marked`, `pentagon-down-marked` | Same perimeter, with a crossbar between the shoulders | `w × (h/2)` | 11 |
+| `capsule` | Two horizontal edges and two semicircles of radius `h/2`, each drawn with eight equal-angle chords | `(w − h) × h` | 36 |
+
+The row count covers both the base outline and a highlighted perimeter, plus one base row for a crossbar. Text and connections have separate costs. All vertices are fixed by the shape and footprint. The [DRAKON example](drakon.md) uses these geometric primitives to distinguish steps with the same text.
 
 ## Reserve space for reading
 
@@ -67,7 +82,7 @@ At `diagramReadingZoom` (48 CSS pixels per world unit), the type size is 16 CSS 
 
 These reservations use world distances at the reading zoom. The minimum clearance on an axis or between corners is the JavaScript value `8 / diagramReadingZoom`. The same minimum applies after packing step positions into chunks. A sheet has a half-unit outer margin. At higher zoom, text stays at 16 CSS pixels per em while shapes and arrow geometry grow. At zooms from 24 to 48 the text scales with the drawing. Below 24, text and arrowheads disappear. If the shortest segment or the nearest independent stroke clearance projects to less than 4 CSS pixels, all connections and their highlights disappear together. The request returns with the lines. Panning clips text at the viewport edge.
 
-Use this API for a bounded local sheet. The engine allows up to 32,000 segment references across connections and a separate total of 32,000 drawing rows. That total includes field cells, perimeter sections, outlines, split strokes, arrow wings, non-space glyphs and the maximum simultaneous highlights. Preparation checks pairs of shapes and strokes. Very sparse sheets can exceed the limit even with few steps. Choose a compact layout and representable coordinates. Validation rejects a collapsed chunk section or a lost clearance. When packing the sheet, the engine allows at most 2⁻¹⁶ world units per axis for a port mismatch or a reduction in the outer margin.
+Use this API for a bounded local sheet. The engine allows up to 32,000 segment references across connections and a separate total of 32,000 drawing rows. That total includes field cells, perimeter sections, step outlines and crossbars, split strokes, arrow wings, non-space glyphs and the maximum simultaneous highlights. Preparation checks pairs of shapes and strokes. Very sparse sheets can exceed the limit even with few steps. Choose a compact layout and representable coordinates. Validation rejects a collapsed chunk section or a lost clearance. When packing the sheet, the engine allows at most 2⁻¹⁶ world units per axis for a port mismatch or a reduction in the outer margin.
 
 ## Trace a path
 

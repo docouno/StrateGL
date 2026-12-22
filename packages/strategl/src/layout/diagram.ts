@@ -1,12 +1,13 @@
 import { finite } from '../finite.js';
 import { check, hasPlainObject, isArrayObject } from '../guards.js';
 import { measureLabel, type BaseMetrics } from '../labels/font.js';
-import type {
-  DiagramEnd,
-  DiagramLayout,
-  DiagramStep,
-  LayoutStrategy,
-  PlanDiagram,
+import {
+  diagramShapes,
+  type DiagramEnd,
+  type DiagramLayout,
+  type DiagramStep,
+  type LayoutStrategy,
+  type PlanDiagram,
 } from './diagram-model.js';
 import {
   checkDiagramGeometry,
@@ -83,12 +84,16 @@ function step(row: DiagramStep, where: string): DiagramStep {
   check(hasPlainObject(row), `Invalid step at ${where}`);
   const id = readId(field(row, 'id', where), where);
   const shape = field(row, 'shape', id);
-  check(shape === 'diamond' || shape === 'rectangle', `Invalid shape of ${id}`);
+  check(diagramShapes.includes(shape), `Invalid shape of ${id}`);
   const size = field(row, 'footprint', id);
   check(isArrayObject(size) && size.length === 2, `Invalid footprint of ${id}`);
   const footprint: Footprint = [field(size, 0, id), field(size, 1, id)];
   readFootprint(footprint, id, { spanU: 0, spanV: 0 });
   const [w, h] = footprint;
+  check(
+    shape === 'rectangle' || shape === 'diamond' || w >= 1.5 * h,
+    `Invalid aspect ratio of ${id}`,
+  );
   const ids = new Set<string>();
   const ports = rows(field(row, 'ports', id), id + '.ports', (port, at): Port => {
     check(hasPlainObject(port), `Invalid port at ${at}`);
@@ -102,10 +107,10 @@ function step(row: DiagramStep, where: string): DiagramStep {
       id,
       0,
     );
-    if (shape === 'diamond') {
+    if (shape !== 'rectangle') {
       check(
         p.side === 'uMin' || p.side === 'uMax' ? p.v === h / 2 : p.u === w / 2,
-        `Expected vertex port ${id}/${name}`,
+        `Expected a side midpoint (diamond vertex) for port ${id}/${name}`,
       );
     }
     return p;

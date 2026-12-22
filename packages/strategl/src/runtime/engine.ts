@@ -2217,7 +2217,7 @@ export function installEngine(
       debug,
       !!next.lod,
       undefined,
-      next.drawing?.diagram.steps,
+      next.drawing?.contours,
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2741,7 +2741,7 @@ export function installEngine(
       debug,
       !!binding.lod,
       undefined,
-      binding.kind === 'explicit' ? binding.drawing?.diagram.steps : undefined,
+      binding.kind === 'explicit' ? binding.drawing?.contours : undefined,
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);

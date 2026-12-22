@@ -19,7 +19,7 @@ import type { CameraView } from '../viewport/camera.js';
 import type { DirectPages } from './scene.js';
 import { appendPaths } from './ground.js';
 import { createRouteOverlay, type RouteBackend } from './routing.js';
-import { addPolyline, stepPath } from './lines.js';
+import { addPolyline } from './lines.js';
 
 export function isDiagram(scene: unknown): scene is PlanDiagram {
   if (typeof scene !== 'object' || scene === null) {
@@ -151,7 +151,7 @@ export function prepareDiagramPages(
   namespace: string,
   register: (id: string, chunk: RenderChunk) => void,
 ): DirectPages & { diagram: DiagramPages } {
-  const { diagram, labels, gap } = drawing;
+  const { diagram, labels, gap, contours } = drawing;
   const batches = createBatches();
   batches.msdf = true;
   batches.screen = new Float32Array(labels.reduce((count, m) => count + m.count, 0) * LABEL_STRIDE);
@@ -165,22 +165,31 @@ export function prepareDiagramPages(
     const prefix = namespace + ':' + index;
     const runs: Run[] = [];
     const outlines: number[] = [];
+    const bars: number[] = [];
     for (let i = 0; i < nodes.u.length; i++) {
       const u = nodes.u[i]!,
         v = nodes.v[i]!,
         w = nodes.spanU[i]!,
         h = nodes.spanV[i]!;
       const rank = nodes.entityIndex[i]!;
-      addPolyline(outlines, stepPath(u, v, w, h, diagram.steps[rank]!.shape === 'diamond'), true);
+      const { vertices, bar } = contours[rank]!;
+      addPolyline(outlines, vertices, true);
+      if (bar) {
+        addPolyline(bars, bar);
+      }
       runs.push(run(originU, originV, u + w / 2, v + h / 2, labels[rank]!));
     }
     const x = ground.minU[0]!,
       y = ground.minV[0]!;
     const rectangles = new Float32Array([x, y, ground.maxU[0]! - x, ground.maxV[0]! - y]);
+    const polylines = outlines.length ? [stroke(outlines)] : [];
+    if (bars.length) {
+      polylines.push({ ...stroke(bars), width: 2.5 });
+    }
     register(prefix, {
       ...head,
       ground: [{ rectangles, color: 'field' }],
-      polylines: outlines.length ? [stroke(outlines)] : [],
+      polylines,
     });
     const lines: number[] = [];
     appendPaths(lines, originU, originV, chunk.corridors, snapshot.corridorSpans);
