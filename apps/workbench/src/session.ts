@@ -1,5 +1,6 @@
 import {
   mount,
+  type EngineInteraction,
   type GraphState,
   type PyramidState,
   type RenderBackendState,
@@ -64,7 +65,7 @@ export function openSession(
     onMapAbort,
   );
   let source: SourceState = null;
-  let stopWatchingPlan: (() => void) | undefined;
+  let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   function publish(next: SourceState) {
     if (
       next?.kind === 'precomputed' &&
@@ -74,8 +75,8 @@ export function openSession(
       return;
     }
     if (next?.kind !== 'diagram') {
-      stopWatchingPlan?.();
-      stopWatchingPlan = undefined;
+      planWatch?.stop();
+      planWatch = undefined;
     }
     source = next;
     onSource(next);
@@ -92,11 +93,19 @@ export function openSession(
   // A subscriber can revoke the sheet during a pointer or keyboard event.
   // Wait for the whole notification to drain, even if it cancels the next frame.
   function watchPlan() {
-    stopWatchingPlan ??= engine.interaction.subscribe(() => {
+    const owner = engine.interaction;
+    // A restore can replace the controller. On an edit keep our place
+    // ahead of listeners that can revoke it and discard later callbacks.
+    if (planWatch?.owner === owner) {
+      return;
+    }
+    planWatch?.stop();
+    const stop = owner.subscribe(() => {
       if (currentPlan()) {
         queueMicrotask(verifyPlan);
       }
     });
+    planWatch = { owner, stop };
   }
 
   function verifyPlan(current = currentPlan()) {
@@ -178,7 +187,6 @@ export function openSession(
       const submittedAt = performance.now();
       if (active) {
         const plan = currentPlan()?.plan;
-        const controller = plan && engine.interaction;
         observeFrame(engine, submittedAt);
         if (!active) {
           return;
@@ -190,7 +198,7 @@ export function openSession(
           current &&
           current.plan === plan &&
           frameId > sceneFrameId &&
-          ((current.shown && engine.interaction === controller) || verifyPlan(current))
+          ((current.shown && engine.interaction === planWatch?.owner) || verifyPlan(current))
         ) {
           const start = engine.project(0, 0, 0, ruler).x;
           const pitch = engine.project(1, 0, 0, ruler).x - start;
@@ -634,7 +642,7 @@ export function openSession(
     },
     dispose() {
       active = false;
-      stopWatchingPlan?.();
+      planWatch?.stop();
       frameListener = null;
       stateListener = null;
       hud.detach();

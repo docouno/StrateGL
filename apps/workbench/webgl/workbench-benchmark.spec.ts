@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import { openBenchmarkFrame } from '../benchmark/driver.js';
 import type { BenchmarkReport } from '../src/benchmark-report.js';
-import { expect, openApp, test, waitIdle } from './app-fixture.js';
+import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 
 // Creating the next software-rendered browser context can outlast the default
 // fixture budget after the 600-frame run. Apply the limit before page setup.
@@ -336,4 +336,43 @@ test('restores a Mermaid sheet and its rejected draft separately after cancellat
     focusedId: null,
   });
   expect(restored.unit.x - restored.origin.x).toBe(48);
+});
+
+test('watches the restored Mermaid sheet after a benchmark loses its controller', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const field = page.getByRole('textbox', { name: 'Mermaid source' });
+  const run = page.getByRole('button', { name: 'Run benchmark' });
+  const draft = (await field.inputValue()) + '\nBAD';
+  await field.fill(draft);
+  await page.getByRole('button', { name: 'Apply' }).press('Enter');
+  await page.getByRole('button', { name: 'Issue refund · C' }).press('Enter');
+  await waitIdle(page);
+
+  function revokeOnSelection(id: string | null) {
+    return page.evaluate((id) => {
+      const engine = window.appTrace.engine!;
+      const { interaction } = engine;
+      const stop = interaction.subscribe(() => {
+        if ((interaction.selection[0] ?? null) === id) {
+          stop();
+          engine.setScene(null);
+        }
+      });
+    }, id);
+  }
+
+  // Starting the measurement clears the selection and triggers the first revocation.
+  await revokeOnSelection(null);
+  await run.press('Enter');
+  await expect(page.getByText(/^Invalid run/)).toBeVisible();
+  await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 1.');
+  const point = projection(await frame(page)).project(3, 5);
+  await revokeOnSelection('D');
+  await page.mouse.click(point.x, point.y);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await expect(field).toHaveValue(draft);
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await expect(run).toBeDisabled();
 });

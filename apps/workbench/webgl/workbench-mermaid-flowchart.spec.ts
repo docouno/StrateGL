@@ -334,10 +334,8 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
   page,
 }) => {
   await openApp(page, query);
-  const draft = b + '\nBAD';
-  await apply(page, draft);
-  await press(page, 'Assets');
-  const point = projection(await frame(page)).project(3, 5);
+  // Subscribe before the edit so that replacing the watch on every Apply
+  // would let this listener remove it before it can observe the click.
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const { interaction } = engine;
@@ -348,6 +346,11 @@ test('keeps the draft if a canvas selection revokes the sheet with Assets open',
       }
     });
   });
+  await apply(page, b);
+  const draft = b + '\nBAD';
+  await apply(page, draft);
+  await press(page, 'Assets');
+  const point = projection(await frame(page)).project(3, 5);
   await page.mouse.click(point.x, point.y);
   await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
   await expect(page.getByRole('region', { name: 'Specimen catalog' })).toHaveCount(0);
