@@ -472,9 +472,7 @@ it('keeps a fractional normal near an open corner and blocks the same port on a 
   const docked = checkPaths(graph, 'docked', ['corner', 'quarter']);
   expect(open.get('quarter')).toEqual([
     { u: 5, v: 2.25 },
-    { u: 5.5, v: 2.25 },
-    { u: 5.5, v: 2.5 },
-    { u: 6.5, v: 2.5 },
+    { u: 6.5, v: 2.25 },
     { u: 6.5, v: 3 },
   ]);
   expect(docked.get('portal')).toEqual(open.get('portal'));

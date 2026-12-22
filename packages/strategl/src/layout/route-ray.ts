@@ -49,6 +49,8 @@ function hitsGrid(
   start: number,
   end: number,
   pos: number,
+  startTurn: boolean,
+  endTurn: boolean,
 ) {
   const key = across(axis);
   const n = key === 'u' ? grid.columns : grid.rows;
@@ -57,8 +59,13 @@ function hitsGrid(
     return false;
   }
   const limit = axis === 'u' ? grid.columns : grid.rows;
-  const cell = Math.max(0, Math.floor((start - grid[axis] + 1) / 2));
-  return cell < limit && grid[axis] + 2 * cell < end;
+  let cell = Math.max(0, Math.floor((start - grid[axis]) / 2));
+  const stop = grid[axis] + 2 * cell + 1;
+  if (stop < start || (!startTurn && stop === start)) {
+    cell++;
+  }
+  const next = grid[axis] + 2 * cell;
+  return cell < limit && (next < end || (endTurn && next === end));
 }
 
 /** A complete map with contacts can inspect the rows intersected by the
@@ -66,26 +73,29 @@ function hitsGrid(
 function visible(
   a: Point,
   b: Point,
-  roundedToPortal: boolean,
-  paths: Region[][],
+  from: End | undefined,
+  to: End | undefined,
   lca: Region,
-  axis: Axis,
+  visited?: ReadonlySet<Region>,
   doors?: LayoutContact[],
 ) {
+  const axis = a.u === b.u ? 'v' : 'u';
   const key = across(axis);
-  const start = a[axis],
-    end = b[axis],
+  const reverse = a[axis] > b[axis];
+  const startTurn = reverse ? !to : !from,
+    endTurn = reverse ? !from : !to;
+  const start = Math.min(a[axis], b[axis]),
+    end = Math.max(a[axis], b[axis]),
     pos = a[key];
   const minU = axis === 'u' ? start : pos,
     maxU = axis === 'u' ? end : pos;
   const minV = axis === 'v' ? start : pos,
     maxV = axis === 'v' ? end : pos;
-  const visited = new Set(paths.flat());
   const pending = [lca];
   const hits: { at: number; contact: LayoutContact }[] = [];
   while (pending.length) {
     const region = pending.pop()!;
-    if (region.grid && hitsGrid(region.grid, axis, start, end, pos)) {
+    if (region.grid && hitsGrid(region.grid, axis, start, end, pos, startTurn, endTurn)) {
       return false;
     }
     const shelves = region.rows;
@@ -102,13 +112,26 @@ function visible(
         if (box.u > maxU) {
           break;
         }
-        if (far(box, 'v') < minV || box[axis] >= end || far(box, axis) <= start) {
+        if (far(box, 'v') < minV) {
+          continue;
+        }
+        // Only a port may terminate a ray on a boundary. A turn must
+        // clear both incident sides, even at a third object's corner.
+        const low = box[axis],
+          high = far(box, axis);
+        if (
+          (startTurn && (low === start || high === start)) ||
+          (endTurn && (low === end || high === end))
+        ) {
+          return false;
+        }
+        if (low >= end || high <= start) {
           continue;
         }
         if (!r || pos <= box[key] || pos >= far(box, key)) {
           return false;
         }
-        if (!r.tile && !visited.has(r)) {
+        if (!r.tile && !visited?.has(r)) {
           return false;
         }
         if (r.tile) {
@@ -125,7 +148,7 @@ function visible(
             if (!face || !through(r.tile, face, pos)) {
               return false;
             }
-            if (face.contact?.portal && roundedToPortal) {
+            if (face.contact?.portal && (from?.roundedToPortal || to?.roundedToPortal)) {
               return false;
             }
             if ((incoming || at === end) && face.contact?.portal) {
@@ -138,7 +161,7 @@ function visible(
     }
   }
   if (doors) {
-    for (const { contact } of hits.sort((x, y) => x.at - y.at)) {
+    for (const { contact } of hits.sort((x, y) => (reverse ? y.at - x.at : x.at - y.at))) {
       doors.push(contact);
     }
   }
@@ -182,28 +205,32 @@ export function rayPath(
   const p = a.vertex.point,
     q = b.vertex.point;
   const key = axisOf(a.side);
-  let axis = key,
-    start = p,
-    end = q;
-  if (a.side === b.side) {
-    // Half a unit along either site normal is clear. Prove the span
-    // between those turns through just the shelves crossed by the ray.
-    if (!lca.rows || a.container || b.container || p[key] !== q[key]) {
+  const other = across(key);
+  let points: Point[];
+  if (axisOf(b.side) !== key) {
+    // Perpendicular normals have exactly one possible intersection.
+    if (
+      !lca.rows ||
+      sign(a.side) * (q[key] - p[key]) <= 0 ||
+      sign(b.side) * (p[other] - q[other]) <= 0
+    ) {
+      return;
+    }
+    points = [p, { ...p, [key]: q[key] }, q];
+  } else if (p[other] !== q[other]) {
+    // The first half-step from each site can lead to the same clear
+    // lane even when the ports are on opposite sides of it.
+    if (!lca.rows) {
       return;
     }
     const lane = p[key] + sign(a.side) * 0.5;
-    if (Number.isInteger(lane)) {
+    if (Number.isInteger(lane) || lane !== q[key] + sign(b.side) * 0.5) {
       return;
     }
-    start = { ...p, [key]: lane };
-    end = { ...q, [key]: lane };
-    axis = across(key);
+    points = [p, { ...p, [key]: lane }, { ...q, [key]: lane }, q];
   } else {
-    if (axisOf(b.side) !== key || p[across(key)] !== q[across(key)]) {
-      return;
-    }
     const distance = sign(a.side) * (q[key] - p[key]);
-    if (distance <= 0) {
+    if (a.side === b.side || distance <= 0) {
       return;
     }
     if (!paths[0]!.length && !paths[1]!.length && !a.container && !b.container && distance < 3) {
@@ -212,19 +239,28 @@ export function rayPath(
     if (!lca.rows) {
       return separated(a, b, paths, key) ? [p, q] : undefined;
     }
-    for (const e of [a, b]) {
-      if (e.container && e.region.tile && !e.region.tile.ports.has(e.port)) {
-        return;
-      }
+    points = [p, q];
+  }
+  for (const e of [a, b]) {
+    if (e.container && e.region.tile && !e.region.tile.ports.has(e.port)) {
+      return;
     }
   }
-  const rounded = axis === key && (a.roundedToPortal || b.roundedToPortal);
-  const reverse = start[axis] > end[axis];
-  if (!visible(reverse ? end : start, reverse ? start : end, rounded, paths, lca, axis, doors)) {
-    return;
+  const visited = new Set(paths.flat());
+  for (let i = 1; i < points.length; i++) {
+    const from = i === 1 ? a : undefined,
+      to = i === points.length - 1 ? b : undefined;
+    // The first half-unit outside a site is clear by construction.
+    const endpoint = from ?? to;
+    if (points.length === 4 && endpoint && !endpoint.container) {
+      continue;
+    }
+    if (!visible(points[i - 1]!, points[i]!, from, to, lca, visited, doors)) {
+      if (doors) {
+        doors.length = 0;
+      }
+      return;
+    }
   }
-  if (reverse) {
-    doors?.reverse();
-  }
-  return axis === key ? [p, q] : [p, start, end, q];
+  return points;
 }

@@ -306,38 +306,40 @@ it.each(['continuous', 'docked'] as const)(
     for (const horizontal of [false, true]) {
       const children = rooms(horizontal ? 3 : 9);
       const width = horizontal ? 3 : 1;
-      for (const outward of [true, false]) {
-        const ports: Port[] = horizontal
-          ? [{ id: 'port', side: outward ? 'vMax' : 'vMin', u: 2, v: outward ? 3 : 0, z: 0 }]
-          : [{ id: 'port', side: outward ? 'uMax' : 'uMin', u: outward ? 1 : 0, v: 2, z: 0 }];
-        const suffix = outward ? '-0' : '-1';
-        const graph: LayoutGraph = {
-          containers: [root, ...children],
-          landmarks: [],
-          nodes: children.flatMap(({ id: containerId }) =>
-            [0, 1].map((j) => ({
-              id: containerId + '-' + j,
-              containerId,
-              footprint: [width, 3] as const,
-              ports,
-            })),
-          ),
-          edges: connect('c0' + suffix, (horizontal ? 'c2' : 'c6') + suffix),
-        };
-        for (const offset of [0, 2 ** 52]) {
-          const origin = horizontal ? { u: offset, v: 0 } : { u: 0, v: offset };
-          const layout = layoutGraph(graph, { ...tight, placementMode: () => mode, origin });
-          expect(metrics(route(layout, [11, 2]))).toEqual([11, 2]);
-          const index = prepareRouteIndex(layout);
-          const doors = routeEdgePath(index, 'go').doors;
-          expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
-          expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+      const face = (outward: boolean): Port =>
+        horizontal
+          ? { id: 'port', side: outward ? 'vMax' : 'vMin', u: 2, v: outward ? 3 : 0, z: 0 }
+          : { id: 'port', side: outward ? 'uMax' : 'uMin', u: outward ? 1 : 0, v: 2, z: 0 };
+      for (const first of [0, 1]) {
+        for (const last of [0, 1]) {
+          const graph: LayoutGraph = {
+            containers: [root, ...children],
+            landmarks: [],
+            nodes: children.flatMap(({ id: containerId }) =>
+              [0, 1].map((j) => ({
+                id: containerId + '-' + j,
+                containerId,
+                footprint: [width, 3] as const,
+                ports: [face(j === 0)],
+              })),
+            ),
+            edges: connect('c0-' + first, (horizontal ? 'c2-' : 'c6-') + last),
+          };
+          for (const offset of [0, 2 ** 52]) {
+            const origin = horizontal ? { u: offset, v: 0 } : { u: 0, v: offset };
+            const layout = layoutGraph(graph, { ...tight, placementMode: () => mode, origin });
+            expect(metrics(route(layout, [11, 2]))).toEqual([11, 2]);
+            const index = prepareRouteIndex(layout);
+            const doors = routeEdgePath(index, 'go').doors;
+            expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
+            expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+          }
+          const middle = horizontal ? 'c1' : 'c3';
+          const nodes = graph.nodes.filter((n) => n.containerId !== middle);
+          nodes.push({ id: 'solid', containerId: middle, footprint: [3, horizontal ? 7 : 3] });
+          const solid = layoutGraph({ ...graph, nodes }, { ...tight, placementMode: () => mode });
+          expect(metrics(route(solid, [19, 6]))[0]).toBeGreaterThan(11);
         }
-        const middle = horizontal ? 'c1' : 'c3';
-        const nodes = graph.nodes.filter((n) => n.containerId !== middle);
-        nodes.push({ id: 'solid', containerId: middle, footprint: [3, horizontal ? 7 : 3] });
-        const solid = layoutGraph({ ...graph, nodes }, { ...tight, placementMode: () => mode });
-        expect(metrics(route(solid, [19, 6]))[0]).toBeGreaterThan(11);
       }
     }
   },
@@ -444,3 +446,74 @@ it('retains the through route across opposite sides of a large field', () => {
   const layout = layoutGraph(graph, { ...tight, placementMode: () => 'continuous' });
   expect(metrics(route(layout, [3 * size + 1, 4]))).toEqual([3 * size + 1, 4]);
 });
+
+it.each(['continuous', 'docked'] as const)(
+  'checks a single turn through two %s crossings from an object or a room',
+  (mode) => {
+    for (const horizontal of [true, false]) {
+      const children = rooms(horizontal ? 3 : 9);
+      const far = horizontal ? 'c2' : 'c6';
+      for (const reverse of [false, true]) {
+        const from = reverse ? far : 'c0',
+          to = reverse ? 'c0' : far;
+        const port = (room: boolean): Port =>
+          horizontal
+            ? {
+                id: 'port',
+                side: reverse ? 'uMin' : 'uMax',
+                u: reverse ? 0 : room ? 5 : 3,
+                v: room ? 4.5 : 3.5,
+                z: 0,
+              }
+            : {
+                id: 'port',
+                side: reverse ? 'vMin' : 'vMax',
+                v: reverse ? 0 : room ? 5 : 3,
+                u: room ? 2.5 : 1.5,
+                z: 0,
+              };
+        const target: Port = horizontal
+          ? { id: 'port', side: 'vMax', u: 2, v: 3, z: 0 }
+          : { id: 'port', side: 'uMax', u: 1, v: 2, z: 0 };
+        for (const room of [true, false]) {
+          const graph: LayoutGraph = {
+            containers: [root, ...children.map((c) => ({ ...c, ports: [port(true)] }))],
+            nodes: children.flatMap<LayoutGraph['nodes'][number]>(({ id: containerId }) =>
+              containerId === from
+                ? [
+                    {
+                      id: 'item',
+                      containerId,
+                      footprint: [3, horizontal ? 7 : 3],
+                      ports: [port(false)],
+                    },
+                  ]
+                : [0, 1].map((j) => ({
+                    id: containerId + '-' + j,
+                    containerId,
+                    footprint: [horizontal ? 3 : 1, 3],
+                    ports: [target],
+                  })),
+            ),
+            landmarks: [],
+            edges: connect(room ? from : 'item', to + '-0'),
+          };
+          for (const offset of [0, 2 ** 52]) {
+            const layout = layoutGraph(graph, {
+              ...tight,
+              origin: horizontal ? { u: offset, v: 0 } : { u: 0, v: offset },
+              placementMode: () => mode,
+            });
+            const limit: [number, number] = [9.5 - Number(room) + (reverse ? -1 : 0), 1];
+            const points = route(layout, limit);
+            expect(metrics(points)).toEqual(limit);
+            const index = prepareRouteIndex(layout);
+            const doors = routeEdgePath(index, 'go').doors;
+            expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
+            expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+          }
+        }
+      }
+    }
+  },
+);
