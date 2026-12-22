@@ -121,7 +121,7 @@ function visible(
             }
             const list = r.tile.sides[side];
             const face = list[locate(list, pos)];
-            if (!face || !through(face, pos)) {
+            if (!face || !through(r.tile, face, pos)) {
               return false;
             }
             if ((incoming || at === end) && face.contact?.portal) {

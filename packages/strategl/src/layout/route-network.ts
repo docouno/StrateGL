@@ -53,6 +53,16 @@ export class Field {
   readonly v: Lane[] = [];
   private readonly landings: Vertex[] = [];
 
+  approach(axis: Axis, vertex: Vertex, normal: number): void {
+    const start = vertex.point[axis];
+    this[axis].push({
+      fixed: vertex.point[across(axis)],
+      min: Math.min(start, normal),
+      max: Math.max(start, normal),
+      vertices: [vertex],
+    });
+  }
+
   lane(axis: Axis, fixed: number, min: number, max: number): void {
     if (min > max) {
       return;

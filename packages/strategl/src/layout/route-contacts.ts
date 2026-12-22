@@ -4,6 +4,7 @@ import type { Endpoint, Region } from './route-index.js';
 
 export const sides = ['uMin', 'uMax', 'vMin', 'vMax'] as const;
 export type Side = Port['side'];
+const opposite: Record<Side, Side> = { uMin: 'uMax', uMax: 'uMin', vMin: 'vMax', vMax: 'vMin' };
 export type Axis = 'u' | 'v';
 export const axisOf = (side: Side): Axis => (side === 'uMin' || side === 'uMax' ? 'u' : 'v');
 export const across = (axis: Axis): Axis => (axis === 'u' ? 'v' : 'u');
@@ -50,7 +51,24 @@ export function locate(list: Face[], at: number): number {
   return lo;
 }
 
-export function through(face: Face, at: number): boolean {
+// A continuous side can face several empty tiles. Their subdivision
+// introduces no corner, unlike a room ending at the same coordinate.
+function freeSplit(tile: Tile, side: Side, at: number): boolean {
+  const key = across(axisOf(side));
+  if (at <= tile.box[key] || at >= far(tile.box, key)) {
+    return false;
+  }
+  const list = tile.sides[side];
+  const i = locate(list, at);
+  const a = list[i],
+    b = list[i + 1];
+  return a?.end === at && b?.start === at && !a.to.region && !b.to.region;
+}
+
+export function through(tile: Tile, face: Face, at: number): boolean {
+  if (!face.contact && (at === face.start || at === face.end)) {
+    return freeSplit(tile, face.side, at) || freeSplit(face.to, opposite[face.side], at);
+  }
   if (!(at > face.start && at < face.end)) {
     return false;
   }
@@ -69,7 +87,7 @@ function indexPort(t: Tile, p: Port | undefined) {
   }
   // A corner pointing into open space can still leave on its declared
   // normal. A junction or the end of a shared interval cannot.
-  if (through(face, pos) || (!face.contact && (pos === t.box[key] || pos === far(t.box, key)))) {
+  if (through(t, face, pos) || (!face.contact && (pos === t.box[key] || pos === far(t.box, key)))) {
     t.ports.set(p, face);
   }
 }
@@ -212,7 +230,27 @@ export interface Step {
 
 // Look at the projected interval first. Keep the remaining intervals lazy
 // so reaching a close neighbor does not enumerate a long, busy side.
-function* exits(tile: Tile, goal: Point, outer: boolean, first: Axis) {
+function* exits(tile: Tile, goal: Point, to: Tile | undefined, first: Axis) {
+  // The destination port can be thousands of intervals away from the
+  // shared side. Probe the end of the overlap, independent of that port.
+  if (to) {
+    for (const side of sides) {
+      const axis = axisOf(side);
+      if (
+        sign(side) > 0 ? far(tile.box, axis) !== to.box[axis] : far(to.box, axis) !== tile.box[axis]
+      ) {
+        continue;
+      }
+      const other = across(axis);
+      const list = tile.sides[side];
+      const overlap = Math.min(far(tile.box, other), far(to.box, other));
+      const face = list[locate(list, overlap)];
+      if (face?.to === to) {
+        yield face;
+        return;
+      }
+    }
+  }
   const order = sides
     .map((side) => {
       const list = tile.sides[side];
@@ -224,7 +262,7 @@ function* exits(tile: Tile, goal: Point, outer: boolean, first: Axis) {
         list,
         index,
         score:
-          outer && list[index]?.to.outer
+          !to && list[index]?.to.outer
             ? Infinity
             : score >= 0 && key === first
               ? Number.MAX_SAFE_INTEGER
@@ -265,7 +303,7 @@ export function strip(
 ): Step[] | undefined {
   const seen = new Set<Tile>([from]);
   const path: Step[] = [];
-  const stack = [exits(from, goal, !to, first)];
+  const stack = [exits(from, goal, to, first)];
   let tile = from;
   while (to ? tile !== to : !tile.outer) {
     if (budget-- <= 0) {
@@ -283,7 +321,7 @@ export function strip(
       path.push({ tile, face: next.value });
       tile = next.value.to;
       seen.add(tile);
-      stack.push(exits(tile, goal, !to, alternate ? across(axisOf(next.value.side)) : first));
+      stack.push(exits(tile, goal, to, alternate ? across(axisOf(next.value.side)) : first));
     }
   }
   return path;

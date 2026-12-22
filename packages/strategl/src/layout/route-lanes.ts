@@ -13,6 +13,7 @@ import {
   type Side,
   type Step,
   locate,
+  through,
   type Tile,
 } from './route-contacts.js';
 import type { Vertex } from './route-network.js';
@@ -124,6 +125,16 @@ function attach(end: End, field: Field, side: Side, at: number, contact?: Layout
   return true;
 }
 
+// A port or open seam can project past the half-cell inset of a tile.
+// Extend the clear lane up to that projection on the same side.
+function extend(field: Field, box: Box, key: Axis, pos: number, along: number) {
+  const low = box[key] + 0.5,
+    high = far(box, key) - 0.5;
+  if (along < low || along > high) {
+    field.lane(key, pos, Math.min(along, low), Math.max(along, high));
+  }
+}
+
 /** Narrow gaps cannot conceal a third box with both of its clearances.
  * Use only dimensions guaranteed by both full and partial validation. */
 function gap(a: Box, b: Box, axis: Axis, children: boolean) {
@@ -200,6 +211,15 @@ export class Lanes {
     const pos = wall(t.box, side);
     const axis = axisOf(side);
     const d = sign(side) * 0.5;
+    if (!contact) {
+      for (const at of [low, high]) {
+        if (through(t, face, at)) {
+          extend(from, t.box, across(axis), pos - d, at);
+          extend(to, face.to.box, across(axis), pos + d, at);
+          join(from, to, axis, pos - d, pos + d, at, undefined, true);
+        }
+      }
+    }
     this.doors.push({
       from,
       to,
@@ -446,7 +466,7 @@ export class Lanes {
       this.passage(parent, tile, face);
     }
   }
-  private entrance(parent: Region, r: Region, end: End): Space | undefined {
+  private entrance(parent: Region, r: Region, end: End, other: Point): Space | undefined {
     const t = r.tile;
     if (!end.container || end.region.u !== r.u || end.region.v !== r.v) {
       if (t) {
@@ -473,11 +493,14 @@ export class Lanes {
     const axis = axisOf(side);
     const key = across(axis);
     const along = end.vertex.point[key];
-    // Extend the inner lane to a fractional port projection near a corner.
-    const low = face.to.box[key] + 0.5,
-      high = far(face.to.box, key) - 0.5;
-    if (along < low || along > high) {
-      f.lane(key, pos, Math.min(along, low), Math.max(along, high));
+    extend(f, face.to.box, key, pos, along);
+    const inset = Math.min(along - face.to.box[key], far(face.to.box, key) - along);
+    if (!face.contact?.portal && inset > 0 && inset < 1 && lane(pos)) {
+      // The first unit within the corner is clear. Let the two normals
+      // meet there, even when the bend is short of the half-cell inset.
+      const distance = sign(side) * (other[axis] - end.vertex.point[axis]);
+      f.approach(axis, end.vertex, distance > 0.5 && distance < 1 ? other[axis] : pos);
+      return face.to;
     }
     if (!attach(end, f, side, pos, face.contact)) {
       return;
@@ -506,7 +529,7 @@ export class Lanes {
           j = this.run(path, j);
         }
         const parent = path[j + 1] ?? lca;
-        const item = this.entrance(parent, path[j]!, end);
+        const item = this.entrance(parent, path[j]!, end, this.points[1 - i]!);
         if (!item) {
           return false;
         }

@@ -443,3 +443,141 @@ it('looks up only the two branches, independent of unrelated walls', () => {
     expect(count(1024, depth)).toEqual(baseline);
   }
 });
+
+it.each(['continuous', 'docked'] as const)(
+  'leaves the %s courtyard open at a split between empty tiles',
+  (mode) => {
+    // The short upper rooms stop at v=6. Only the tall one reaches the next row at v=7.
+    const footprints = [
+      [1, 3],
+      [1, 2],
+      [1, 2],
+      [10, 1],
+    ] as const;
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        { id: 'a', parentId: 'r' },
+        {
+          id: 'b',
+          parentId: 'r',
+          ports: [
+            { id: 'out', side: 'vMax', u: 1.5, v: 4, z: 0 },
+            { id: 'corner', side: 'vMax', u: 3, v: 4, z: 0 },
+          ],
+        },
+        { id: 'c', parentId: 'r' },
+        {
+          id: 'd',
+          parentId: 'r',
+          ports: [{ id: 'joint', side: 'vMin', u: 3, v: 0, z: 0 }],
+        },
+      ],
+      nodes: footprints.map((footprint, i) => ({
+        id: 'n' + i,
+        containerId: 'abcd'[i]!,
+        footprint,
+        ...(i === 3 && { ports: [{ id: 'in', side: 'vMin', u: 5, v: 0, z: 0 }] }),
+      })),
+      landmarks: [],
+      edges: [
+        edge('toRoom', 'b', 'd', 'out'),
+        edge('toNode', 'd', 'n2'),
+        { ...edge('ray', 'b', 'n3', 'corner'), target: { entityId: 'n3', portId: 'in' } },
+        edge('wall', 'd', 'n2', 'joint'),
+      ],
+    };
+    const routes = checkPaths(graph, mode, ['wall']);
+    expect(metrics(routes.get('toRoom')!)).toEqual([2.5, 2]);
+    expect(routes.get('toNode')![0]).toEqual({ u: 8, v: 7 });
+    expect(metrics(routes.get('ray')!)).toEqual([2, 0]);
+  },
+);
+
+it('turns where the two fractional container normals meet inside a continuous neighbor', () => {
+  // Approach each of the four rooms across both faces at the central junction.
+  const offsets = [0.125, 0.25, 0.5, 0.75, 1].flatMap((n) => [-n, n]);
+  for (const x of offsets) {
+    for (const y of offsets) {
+      const right = x > 0,
+        below = y > 0;
+      const ports: Port[] = [
+        { id: 'a', side: below ? 'vMax' : 'vMin', u: right ? x : 3 + x, v: below ? 3 : 0, z: 0 },
+        { id: 'b', side: right ? 'uMax' : 'uMin', u: right ? 3 : 0, v: below ? y : 3 + y, z: 0 },
+      ];
+      const rooms = Array.from({ length: 4 }, (_, i) => ({ id: 'c' + i, parentId: 'r', ports }));
+      const source = 'c' + (Number(right) + 2 * Number(!below));
+      const target = 'c' + (Number(!right) + 2 * Number(below));
+      const paths = checkPaths(
+        {
+          containers: [root, ...rooms],
+          nodes: rooms.map(({ id: containerId }, i) => ({ id: 'n' + i, containerId })),
+          landmarks: [],
+          edges: [
+            { ...edge('turn', source, target, 'a'), target: { entityId: target, portId: 'b' } },
+          ],
+        },
+        'continuous',
+        [],
+      );
+      const turn = { u: 5 + x, v: 5 + y };
+      if (Math.abs(x) === 1 && Math.abs(y) === 1) {
+        // This intersection is an occupied corner. Both normals must turn earlier.
+        expect(paths.get('turn')).not.toContainEqual(turn);
+      } else if (Math.abs(x) < 1 && Math.abs(y) < 1) {
+        expect(paths.get('turn')).toEqual([{ u: 5 + x, v: 5 }, turn, { u: 5, v: 5 + y }]);
+      }
+    }
+  }
+});
+
+it.each(['continuous', 'docked'] as const)(
+  'finds an adjacent %s room at the far end of a long wall locally',
+  (mode) => {
+    function run(count: number, id: string) {
+      const rooms = Array.from({ length: count }, (_, i) => ({ id: 's' + i, parentId: 'r' }));
+      const width = 3 * 2048 - 2;
+      const go = edge('go', id, 'a', 'last');
+      const graph: LayoutGraph = {
+        containers: [root, { id: 'wide', parentId: 'r' }, ...rooms],
+        nodes: [
+          {
+            id,
+            containerId: 'wide',
+            footprint: [width, 2],
+            ports: [{ id: 'last', side: 'vMax', u: width - 0.5, v: 2, z: 0 }],
+          },
+          { id: 'a', containerId: 's0' },
+        ],
+        landmarks: [],
+        edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
+      };
+      const index = prepareRouteIndex(layoutGraph(graph, { ...tight, placementMode: () => mode }));
+      const row = index.ends.get(id)!.region.tile!.sides.vMax.filter((face) => face.contact);
+      expect(row.length).toBe(count);
+      let visits = 0;
+      for (const { to } of row.slice(1)) {
+        const sides = to.sides;
+        Object.defineProperty(to, 'sides', {
+          get() {
+            visits++;
+            return sides;
+          },
+        });
+      }
+      const result = routeEdgePath(index, 'go');
+      const back = routeEdgePath(index, 'back');
+      expect(visits).toBe(0);
+      expect(result.doors).toHaveLength(Number(mode === 'docked'));
+      expect(back.doors).toEqual(result.doors);
+      expect(result.route).toBeDefined();
+      expect(back.route?.points).toEqual(result.route!.points.toReversed());
+      return result.route!.points;
+    }
+    const short = run(4, '0');
+    expect(metrics(short)).toEqual([6143, 2]);
+    for (const id of ['z', '0']) {
+      expect(run(2048, id)).toEqual(short);
+    }
+  },
+);
