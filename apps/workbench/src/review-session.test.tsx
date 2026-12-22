@@ -278,7 +278,7 @@ it('resolves the selected address in the renamed source and releases its subscri
   expect(select).toHaveBeenCalledWith('request');
   expect(focus).toHaveBeenCalledWith('request');
   expect(reveal).toHaveBeenCalledOnce();
-  expect(reveal).toHaveBeenCalledWith(144);
+  expect(reveal).toHaveBeenCalledWith(152); // Three units at 48 px plus 4 px on each side.
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
   commands.dispose();

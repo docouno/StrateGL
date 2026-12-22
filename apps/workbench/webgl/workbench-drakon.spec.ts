@@ -559,6 +559,37 @@ test('keeps the alert and commands accessible after a long notification error', 
   await visibleControl(page);
 });
 
+test('reveals only the final keyboard focus after a subscriber intervenes', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 300 });
+  await openApp(page, query);
+  await press(page, 'Branch Request');
+  await centered(page, 'request');
+  await page.evaluate(() => {
+    const interaction = window.appTrace.interaction!();
+    const stop = interaction.subscribe(() => {
+      if (interaction.focusedId === 'process') {
+        stop();
+        interaction.setFocus('request');
+      }
+    });
+  });
+  await page.keyboard.press(']');
+  await centered(page, 'request');
+  await page.keyboard.press(']');
+  await visibleStep(page, 'process');
+  expect((await frame(page)).focusedId).toBe('process');
+});
+
+test('leaves room for the focus outline between the selected step and drawer', async ({ page }) => {
+  for (const width of [841, 860]) {
+    await page.setViewportSize({ width, height: 500 });
+    await openApp(page, query);
+    await press(page, 'Address to Request');
+    await visibleStep(page, 'retryAddr');
+    await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', String(width === 860));
+  }
+});
+
 test('keeps both answers visible on keyboard traversal and Read beside the drawer', async ({
   page,
 }) => {

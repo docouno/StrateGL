@@ -179,6 +179,8 @@ export function openSession(
           prepared.preset === 'drakon' &&
           canRead(prepared) &&
           next.containerId === prepared.diagram.containerId &&
+          // A subscriber can replace focus before this event reaches us.
+          engine.interaction.focusedId === next.id &&
           !stepVisible(engine, host, prepared, next)
         ) {
           onPlanReveal(readPlan(engine, host, prepared, next.id));

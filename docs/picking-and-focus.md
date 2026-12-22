@@ -166,6 +166,8 @@ Use a wrapper such as a `<div>` in the document or inside the graph's shadow roo
 | Escape | Clear graph focus or cancel its pending return. Clear selection if neither applies |
 | Tab, Shift + Tab | Move browser focus normally |
 
-Tree navigation visits each container, its direct entities and then its child containers. Directional navigation uses the current camera projection and can descend from a container to its entities. The host can observe focus changes through `onFocusChange` (`previous`, `next`, `source`) and move the camera using `event.next.bounds` (for example `camera.fitBounds(event.next.bounds)`).
+Tree navigation visits each container, its direct entities and then its child containers. Directional navigation uses the current camera projection and can descend from a container to its entities. The host receives `previous`, `next` and `source` in `onFocusChange`. Clearing focus sets `next` to `null`.
+
+A subscriber can move focus again or replace a sheet before the callback runs. To frame a step with `engine.fitBounds(next.bounds)`, first check that `next` exists, the same sheet is still active and `engine.interaction.focusedId === next.id`.
 
 `make test package=strategl` runs the deterministic pruning checks and warmed CPU benchmark on sparse and overlapping 10,000-node scenes. `make test-webgl` compares hits with Chromium's rendered pixels and checks the accessibility adapter with viewport navigation.

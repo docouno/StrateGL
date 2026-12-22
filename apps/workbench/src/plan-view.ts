@@ -47,6 +47,9 @@ export function fitPlan(engine: Engine, host: HTMLElement, plan: Plan, readingAn
   return Math.max(1, (b.maxU - b.minU) * zoom - reserved);
 }
 
+// Allow for the focus outline on both explicit and keyboard moves.
+const focusPad = 4;
+
 // A question needs both answers. At reading size a one-unit square
 // around each exit covers either short caption, even with its padding.
 function readingArea(plan: Plan, { id, bounds }: InteractionTarget) {
@@ -90,7 +93,8 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   const centerU = (minU + maxU) / 2;
   engine.flyTo({ centerU, centerV: (minV + maxV) / 2, zoom }, 0);
   // Keep the step centered and the drawer clear of the rightmost answer.
-  return 2 * (readingArea(plan, target).maxU - centerU) * zoom;
+  const right = (readingArea(plan, target).maxU - centerU) * zoom;
+  return 2 * (right + focusPad);
 }
 
 // Keyboard traversal includes the whole sheet. Check the focus outline
@@ -104,8 +108,12 @@ export function stepVisible(
   const { minU, minV, maxU, maxV } = readingArea(plan, target);
   const a = engine.project(minU, minV, 0, { x: 0, y: 0 });
   const b = engine.project(maxU, maxV, 0, { x: 0, y: 0 });
-  const pad = 4;
-  if (a.x < pad || a.y < pad || b.x > host.clientWidth - pad || b.y > host.clientHeight - pad) {
+  if (
+    a.x < focusPad ||
+    a.y < focusPad ||
+    b.x > host.clientWidth - focusPad ||
+    b.y > host.clientHeight - focusPad
+  ) {
     return false;
   }
   const overlays = host.parentElement?.querySelectorAll(
@@ -114,10 +122,10 @@ export function stepVisible(
   for (const node of overlays ?? []) {
     const rect = node.getBoundingClientRect();
     if (
-      a.x < rect.right + pad &&
-      b.x > rect.left - pad &&
-      a.y < rect.bottom + pad &&
-      b.y > rect.top - pad
+      a.x < rect.right + focusPad &&
+      b.x > rect.left - focusPad &&
+      a.y < rect.bottom + focusPad &&
+      b.y > rect.top - focusPad
     ) {
       return false;
     }
