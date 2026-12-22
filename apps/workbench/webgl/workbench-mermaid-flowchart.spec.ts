@@ -553,6 +553,24 @@ test('keeps the rejected draft notice clear of the drawing when reading a branch
   expect(await pixelDiff(page, before, await page.screenshot({ clip }))).toBe(0);
 });
 
+test('keeps both exits visible at the exact reading height', async ({ page }) => {
+  await page.setViewportSize({ width: 384, height: 344 });
+  await openApp(page, query);
+  // The accent on Ё extends the sheet to 232 CSS px including its margins.
+  await apply(page, 'flowchart TD\nX{i} -->|i| Y[i]\nX -->|Ё| Z[i]');
+  await press(page, 'Controls');
+  await press(page, 'i · Z');
+  const view = projection(await frame(page));
+  expect(view.pitch).toBe(48);
+  expect(view.project(-2, 3).x).toBe(96);
+  expect(view.project(2, 3).x).toBe(288);
+
+  await page.setViewportSize({ width: 384, height: 343 });
+  await press(page, 'Controls');
+  await press(page, 'i · Z');
+  expect(projection(await frame(page)).project(2, 3).x).toBe(192);
+});
+
 test('keeps keyboard commands in view beside a long branch ID', async ({ page }) => {
   await page.setViewportSize({ width: 568, height: 320 });
   await openApp(page, query);

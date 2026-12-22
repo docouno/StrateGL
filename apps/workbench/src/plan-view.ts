@@ -50,10 +50,12 @@ export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, i
   }
   const zoom = diagramReadingZoom;
   let bounds = root;
+  // A fractional label bound can put an exact fit just over an integer CSS pixel.
+  const tolerance = 1e-9;
   if (
-    (root.maxU - root.minU) * zoom > host.clientWidth ||
+    (root.maxU - root.minU) * zoom > host.clientWidth + tolerance ||
     // Keep the centered sheet clear of the top bar and bottom HUD.
-    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56
+    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56 + tolerance
   ) {
     const focus = interaction.focusedId;
     const step =
