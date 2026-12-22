@@ -34,7 +34,7 @@ function renderer() {
   let options: Parameters<typeof mount>[1];
   let frameId = 0;
   let state: RenderBackendState = 'ready';
-  const targets = new Set<string>();
+  const targets = new Map<string, { kind: 'container' } | { kind: 'node'; containerId: string }>();
   const scenes: Array<string | number | undefined> = [];
   const highlight = vi.fn();
   const setPreviews = vi.fn();
@@ -56,7 +56,13 @@ function renderer() {
       this.hoveredId = id;
     },
     getTarget: vi.fn((id: string) =>
-      targets.has(id) ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } } : null,
+      targets.has(id)
+        ? {
+            ...targets.get(id),
+            storage: 'snapshot',
+            bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+          }
+        : null,
     ),
   };
   interaction.select.mockImplementation((id) => {
@@ -71,13 +77,13 @@ function renderer() {
       return;
     }
     if ('steps' in scene) {
-      targets.add(scene.containerId);
+      targets.set(scene.containerId, { kind: 'container' });
       for (const { id } of scene.steps) {
-        targets.add(id);
+        targets.set(id, { kind: 'node', containerId: scene.containerId });
       }
     } else {
       for (const { id } of scene.containers) {
-        targets.add(id);
+        targets.set(id, { kind: 'container' });
       }
     }
   }
@@ -270,7 +276,7 @@ it('keeps a rejected draft distinct from a pending frame across loss and restora
   expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
 });
 
-it.each(['neither', 'both', 'failed'] as const)(
+it.each(['neither', 'both', 'node', 'failed'] as const)(
   'withdraws commands and keeps the text when installation returns %s',
   async (outcome) => {
     const app = await editor();
@@ -281,7 +287,10 @@ it.each(['neither', 'both', 'failed'] as const)(
         app.state('failed');
       }
       if (outcome === 'both') {
-        app.targets.add('mermaid:1');
+        app.targets.set('mermaid:1', { kind: 'container' });
+      }
+      if (outcome === 'node') {
+        app.targets.set('mermaid:2', { kind: 'node', containerId: 'other' });
       }
       if (outcome === 'neither') {
         app.targets.delete('mermaid:2');

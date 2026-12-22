@@ -32,7 +32,13 @@ export function planStatus(
 // the installed document, even when an edit preserved every step ID.
 export function hasPlan(engine: Engine, plan: Plan) {
   const id = plan.preset === 'mermaid-flowchart' ? plan.diagram.containerId : plan.branches[1].step;
-  return engine.interaction.getTarget(id) !== null;
+  const target = engine.interaction.getTarget(id);
+  if (target?.storage !== 'snapshot') {
+    return false;
+  }
+  return plan.preset === 'mermaid-flowchart'
+    ? target.kind === 'container'
+    : target.kind === 'node' && target.containerId === plan.diagram.containerId;
 }
 
 export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, id?: string) {
