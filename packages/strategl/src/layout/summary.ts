@@ -96,6 +96,8 @@ export interface SummaryTree {
 
 export interface SummaryModel extends SummaryTree {
   preparePatch(id: string, height: number): SummaryPatch | null;
+  /** Highest port above the packed envelope, or zero in its absence. */
+  raisedPortZ?(this: void, rank: number): number;
   prepareMove?(
     rank: number,
     u: number,
@@ -467,7 +469,10 @@ export function buildSummaries(
     root,
     regionByFragment,
     regionByRank,
-    ...(parts && { prepareMove: prepareMoves(tree, parts, leaves, byId, grids) }),
+    ...(parts && {
+      prepareMove: prepareMoves(tree, parts, leaves, byId, grids),
+      raisedPortZ: (rank: number) => leaves[rank]!.maxPortZ ?? 0,
+    }),
     preparePatch(id, height) {
       const leaf = byId.get(id);
       check(leaf !== undefined, 'Unknown summary target');

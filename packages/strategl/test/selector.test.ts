@@ -151,6 +151,58 @@ it.each(['plan', 'isometric'] as const)(
   },
 );
 
+it.each([0, 100_000_003])('skips hidden ports at z=%i in a reserved grid region', (z) => {
+  const graph = layoutGraph(
+    {
+      ...flat(0),
+      nodes: [
+        { id: 'a', containerId: 'P', heightEnvelope: 12 },
+        {
+          id: 'b',
+          containerId: 'P',
+          heightEnvelope: z || 1,
+          ports: [{ id: 'p', side: 'uMax', u: 1, v: 0.5, z }],
+        },
+      ],
+    },
+    { minFreeSlots: 1022, reserveRatio: 0 },
+  );
+  // Moving a across the split leaves only b in the partially visible left half.
+  const placements = graph.scene.placements.map((row) =>
+    row.entityId === 'a' ? { ...row, u: 33, v: 1 } : { ...row, u: 1, v: 3 },
+  );
+  const snapshot = packScene({ ...graph, scene: { ...graph.scene, placements } });
+  const index = buildTargetIndex(snapshot);
+  const model = buildSummaries(snapshot, () => 1, true);
+  const { select } = createSelector(index, model);
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 352,
+    heightCss: 224,
+    centerU: 32,
+    centerV: 1.5,
+    zoom: 64,
+  });
+  let reads = 0;
+  Object.defineProperty(index.snapshot.nodes[1]!.ports[0]!, 'z', {
+    get() {
+      reads++;
+      return z;
+    },
+  });
+  const frame = select(camera, 250_000, automatic, equal);
+  expect(frame.level[model.regionByRank[0]!]).toBe(FULL);
+  expect(reads).toBe(0);
+  if (z) {
+    // At this zoom only the port rises above the rounded envelope into view.
+    const lift = Math.sqrt(1.5) * z;
+    camera.flyTo({ centerU: 2 - lift, centerV: 3.5 - lift, zoom: 400 }, 0);
+    expect(visibleRank(index, camera, 1)).toBe(false);
+    expect(select(camera, 250_000, automatic, equal).level[model.regionByRank[1]!]).toBe(FULL);
+    expect(reads).toBeGreaterThan(0);
+  }
+});
+
 it.each([1, 257])('admits a raised port without exposing the rounded volume for %i rows', (n) => {
   const height = 100_000_003;
   const { scene } = layoutGraph({

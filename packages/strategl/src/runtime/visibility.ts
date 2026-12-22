@@ -3,7 +3,7 @@ import type { TargetIndex } from '../interaction/target-index.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { COARSE, SUMMARY } from '../layout/detail.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryCell, SummaryRegion } from '../layout/summary.js';
+import type { SummaryCell, SummaryModel, SummaryRegion } from '../layout/summary.js';
 import { RUN_STRIDE } from '../layout/summary-grid.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -269,6 +269,7 @@ export function rowVisible(
   columns: ObjectColumns,
   row: number,
   marginCss = 0,
+  height?: number,
 ): boolean {
   // Both grid endpoints are validated safe integers. Subtract the center
   // once per endpoint, exactly as for page bounds. Adding local offsets to
@@ -303,7 +304,7 @@ export function rowVisible(
     z,
     u + spanU - centerU,
     v + spanV - centerV,
-    z + heightEnvelope,
+    z + (height ?? heightEnvelope),
   );
 }
 
@@ -477,6 +478,7 @@ export function visibleContent(
   camera: CameraView,
   rank: number,
   margin: number,
+  raisedPortZ?: SummaryModel['raisedPortZ'],
 ): boolean {
   if (visibleRank(index, camera, rank, margin)) {
     return true;
@@ -486,12 +488,24 @@ export function visibleContent(
   }
   const { snapshot, nodeCount } = index;
   const entity = rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
+  if (!entity.ports.length) {
+    return false;
+  }
+  // A reserved region can overlap the viewport even when all its rows are
+  // far outside. Only inspect individual ports if one could reach the view.
+  const top = raisedPortZ?.(rank);
+  if (top === 0) {
+    return false;
+  }
+  const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+  const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+  const row = index.entityRows[rank]!;
+  if (top !== undefined && !rowVisible(camera, chunk, columns, row, margin, top)) {
+    return false;
+  }
   for (let i = 0; i < entity.ports.length; i++) {
     const port = entity.ports[i]!;
     const portZ = port.z;
-    const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
-    const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
-    const row = index.entityRows[rank]!;
     const heightEnvelope = columns.heightEnvelope[row];
     check(heightEnvelope !== undefined, 'Invalid or detached snapshot chunk');
     if (portZ > heightEnvelope) {
