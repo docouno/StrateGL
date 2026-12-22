@@ -468,10 +468,10 @@ vec2 productError(vec2 a, float b, vec2 product) {
 // Even a half-ulp error in the length of a long diagonal can move the
 // pattern by several pixels. Recover the low word from the difference
 // between the squared displacement and the squared rounded length.
-float planPhase(vec2 delta, vec2 tail, float t) {
+vec2 planSteps(vec2 delta, vec2 tail, float t) {
   vec2 d = delta + tail;
   float span = length(d);
-  if (span == 0.0) return 0.0;
+  if (span == 0.0) return vec2(0.0);
   vec3 v = vec3(d, span);
   vec3 hi = uintBitsToFloat(floatBitsToUint(v) & uvec3(0xfffff000u));
   vec3 lo = v - hi;
@@ -481,17 +481,17 @@ float planPhase(vec2 delta, vec2 tail, float t) {
   diff += (error.x + error.y - error.z) + 2.0 * dot(d, sumError(delta, tail, d));
   float steps = span * t;
   float low = productError(vec2(span), t, vec2(steps)).x + t * (diff / (2.0 * span));
-  return prefixPhase(steps) + sign(low) * prefixPhase(abs(low));
+  return vec2(steps, low);
 }
 
-vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out float phase) {
+vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last, out vec2 steps) {
   vec2 projected = last - first;
   float t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
   t = clamp(t, 0.0, 1.0);
   vec2 delta = b.high - a.high;
   vec2 lowDelta = sumError(b.high, -a.high, delta)
     + (b.low - a.low);
-  phase = !u_iso && u_dashPeriod > 0.0 ? planPhase(delta, lowDelta, t) : 0.0;
+  steps = !u_iso && u_dashPeriod > 0.0 ? planSteps(delta, lowDelta, t) : vec2(0.0);
   vec2 shift = t * delta;
   vec2 local = a.high + shift;
   vec2 low = sumError(a.high, shift, local) + a.low
@@ -518,18 +518,7 @@ void main() {
   vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
   bool axial = (flags & 4) != 0;
-  // Both sides of a cut must use the same reference for plan dashes.
-  if (!axial && !u_iso && u_dashPeriod > 0.0) v_reference.xy = v_runStart;
-  float anchorPhase = 0.0;
-  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(v_reference.xy) > length(u_css)) {
-    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorPhase);
-  }
-  if (u_dashPeriod > 0.0) {
-    v_reference.z = prefixPhase(a_path.x) + sign(a_path.y) * prefixPhase(abs(a_path.y));
-    if (!axial) {
-      v_reference.z += u_iso ? dot(v_reference.xy - v_runStart, v_direction) : anchorPhase;
-    }
-  }
+  vec2 anchorSteps = vec2(0.0);
   if (axial) {
     // All pieces shift from the true start by whole path steps before projection.
     vec2 axis = sign(planDelta(a_spanDirection));
@@ -538,7 +527,23 @@ void main() {
     vec2 anchor = first.high + shift;
     vec2 residual = first.low + sumError(first.high, shift, anchor);
     v_reference.xy = projectPoint(LinePoint(anchor, residual));
-    if (u_dashPeriod > 0.0) v_reference.z += sign(steps) * prefixPhase(abs(steps));
+    anchorSteps.x = steps;
+  } else {
+    // Both sides of a cut must use the same reference for plan dashes.
+    if (!u_iso && u_dashPeriod > 0.0) v_reference.xy = v_runStart;
+    if (any(notEqual(v_runStart, v_runEnd)) && length(v_reference.xy) > length(u_css)) {
+      v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd, anchorSteps);
+    }
+  }
+  if (u_dashPeriod > 0.0) {
+    // Reduce both pairs of words with one copy of the integer phase math.
+    vec4 words = vec4(a_path.xy, anchorSteps);
+    vec4 phase = vec4(0.0);
+    for (int i = 0; i < 4; ++i) {
+      if (words[i] != 0.0) phase[i] = sign(words[i]) * prefixPhase(abs(words[i]));
+    }
+    float shift = u_iso && !axial ? dot(v_reference.xy - v_runStart, v_direction) : phase.z + phase.w;
+    v_reference.z = (phase.x + phase.y) + shift;
   }
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
