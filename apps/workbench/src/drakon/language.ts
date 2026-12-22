@@ -197,7 +197,8 @@ function resolve(branches: readonly Branch[], addresses: Map<Address, number>, l
 /** Check the whole document, including exits the selected case will never take. */
 export function checkSheet(sheet: Sheet): Algorithm {
   const ids = new Set<string>();
-  const names = new Map<string, number>();
+  const names = new Set<string>();
+  const glyphs = new Map<string, number>();
   const addresses = new Map<Address, number>();
   const questions = new Map<string, Question>();
 
@@ -213,6 +214,13 @@ export function checkSheet(sheet: Sheet): Algorithm {
   }
 
   function label(value: string, id: string) {
+    // A long run of spaces costs no glyphs. Scan it once per distinct
+    // caption, but reserve the visible characters at every occurrence.
+    const count = glyphs.get(value);
+    if (count !== undefined) {
+      reserve(id, count);
+      return;
+    }
     if (typeof value !== 'string' || !value.trim()) {
       fail(id, 'expected a nonblank label');
     }
@@ -225,7 +233,7 @@ export function checkSheet(sheet: Sheet): Algorithm {
         reserve(id, 1);
       }
     }
-    return before - remainingRows;
+    glyphs.set(value, before - remainingRows);
   }
 
   function identify(id: string, where: string, outline: number) {
@@ -332,12 +340,12 @@ export function checkSheet(sheet: Sheet): Algorithm {
     const branch = record(value, where, ['id', 'text', 'body', 'exit']);
     const { id, text } = branch;
     identify(id, where, outlineRows.pentagon);
-    const glyphs = label(text, id);
+    label(text, id);
     if (text !== text.trim() || names.has(text)) {
       fail(id, 'expected a unique, trimmed name, got ' + text);
     }
     const index = names.size;
-    names.set(text, glyphs);
+    names.add(text);
     const body = list(branch.body, id + '.body', bodyItem);
     const exit = readExit(branch.exit, id + '.exit', index);
     if ((exit.kind === 'end') !== (index === input.branches.length - 1)) {
@@ -357,7 +365,7 @@ export function checkSheet(sheet: Sheet): Algorithm {
   const frame = 2 * (branches.length + addresses.size + 1);
   reserve('branches', 5 + 2 * (frame + local - joins) + resolved.marked.size);
   for (const [id, branch] of resolved.targets) {
-    reserve(id, names.get(branch.text)!);
+    label(branch.text, id);
   }
   return { title, branches, questions, ...resolved };
 }

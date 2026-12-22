@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { checkSheet, type Sheet } from './language.js';
 
 const title = { id: 'title', text: 'Place an order' };
@@ -92,6 +92,26 @@ it('rejects unaffordable steps and labels by ID before measuring or reading the 
   const actions = Array.from({ length: 4_000 }, (_, i) => ({ ...action, id: 'a' + i, text: 'I' }));
   expect(() => read(actions)).toThrow(/unsupported at a\d+.*row budget/);
   expect(() => read([{ ...action, text: 'I' + ' '.repeat(32_000) + 'I' }])).not.toThrow();
+});
+
+it('scans a repeated sparse label once per sheet, even across branches', () => {
+  const text = 'I' + ' '.repeat(2_000) + 'I';
+  const actions = (prefix: string) =>
+    Array.from({ length: 10 }, (_, i) => ({ ...action, id: prefix + i, text }));
+  const sheet = {
+    title,
+    branches: [
+      { ...bravo, body: actions('a') },
+      { ...done, body: actions('b') },
+    ],
+  };
+  const scans = vi.spyOn(String.prototype, Symbol.iterator);
+  try {
+    checkSheet(sheet);
+    expect(scans.mock.contexts.filter((line) => line === text)).toHaveLength(1);
+  } finally {
+    scans.mockRestore();
+  }
 });
 
 it('charges a branch caption at every resolved address', () => {
