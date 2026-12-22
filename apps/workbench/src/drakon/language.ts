@@ -127,7 +127,9 @@ function list<T, R>(values: readonly T[], where: string, read: (item: T, at: str
   return items;
 }
 
-export const referenceLimit = 32_000;
+const referenceLimit = 32_000;
+// Two strokes per side (base and focus). Marked pentagons add a crossbar after resolution.
+const outlineRows = { action: 8, pentagon: 10, question: 12, capsule: 36 };
 
 function reachable(start: number, graph: number[][]) {
   const seen = new Set([start]);
@@ -139,7 +141,7 @@ function reachable(start: number, graph: number[][]) {
   return seen;
 }
 
-function resolve(branches: readonly Branch[], addresses: Map<Address, number>) {
+function resolve(branches: readonly Branch[], addresses: Map<Address, number>, local: number) {
   const indices = new Map(branches.map(({ id }, i) => [id, i]));
   const targets = new Map<string, Branch>();
   const marked = new Set<string>();
@@ -155,12 +157,15 @@ function resolve(branches: readonly Branch[], addresses: Map<Address, number>) {
     reverse[to]!.push(from);
   }
   // The upper rail has paths of length 2..B+1, the lower one 5..A+4.
-  // At least A addresses and one End also need incoming local links.
   // Bound the return checks before walking the graph or measuring any labels.
   const b = branches.length,
     a = addresses.size;
-  if ((b * (b + 3)) / 2 + (a * (a + 9)) / 2 + a + 1 > referenceLimit) {
-    fail('branches', 'diagram segment reference budget exceeded by the frame', 'unsupported');
+  if ((b * (b + 3)) / 2 + (a * (a + 9)) / 2 + local > referenceLimit) {
+    fail(
+      'branches',
+      'diagram segment reference budget exceeded by local paths and the frame',
+      'unsupported',
+    );
   }
   const entered = reachable(0, forward);
   const terminating = reachable(branches.length - 1, reverse);
@@ -192,25 +197,18 @@ function resolve(branches: readonly Branch[], addresses: Map<Address, number>) {
 /** Check the whole document, including exits the selected case will never take. */
 export function checkSheet(sheet: Sheet): Algorithm {
   const ids = new Set<string>();
-  const names = new Set<string>();
+  const names = new Map<string, number>();
   const addresses = new Map<Address, number>();
   const questions = new Map<string, Question>();
 
-  // Every ID becomes a step with at least four sides, drawn twice.
+  let joins = 0;
+
   // Bound the text work before measuring. Layout charges the full drawing.
   let remainingRows = 32_000;
   function reserve(id: string, rows: number) {
     remainingRows -= rows;
     if (remainingRows < 0) {
-      fail(id, 'diagram row budget exceeded by steps and labels', 'unsupported');
-    }
-  }
-
-  function reserveGlyphs(value: string, id: string) {
-    for (const char of value) {
-      if (char !== ' ') {
-        reserve(id, 1);
-      }
+      fail(id, 'diagram row budget exceeded', 'unsupported');
     }
   }
 
@@ -221,28 +219,34 @@ export function checkSheet(sheet: Sheet): Algorithm {
     if (/[^ -~\u0400-\u045F\u0490\u0491]/u.test(value)) {
       fail(id, 'expected one line in the embedded font', 'unsupported');
     }
-    reserveGlyphs(value, id);
+    const before = remainingRows;
+    for (const char of value) {
+      if (char !== ' ') {
+        reserve(id, 1);
+      }
+    }
+    return before - remainingRows;
   }
 
-  function identify(id: string, where: string) {
+  function identify(id: string, where: string, outline: number) {
     if (typeof id !== 'string' || !id.trim() || id.startsWith('sheet/')) {
       fail(where, 'expected a nonblank ID outside sheet/');
     }
     if (ids.has(id)) {
       fail(where, 'duplicate ID ' + id);
     }
-    reserve(id, 8);
+    reserve(id, outline);
     ids.add(id);
   }
 
-  function named<T extends Named>(item: T, where: string): T {
-    identify(item.id, where);
+  function named<T extends Named>(item: T, where: string, outline: number): T {
+    identify(item.id, where, outline);
     label(item.text, item.id);
     return item;
   }
 
   function action(input: Action, where: string) {
-    return named(record(input, where, { action: actionKeys }), where);
+    return named(record(input, where, { action: actionKeys }), where, outlineRows.action);
   }
 
   function question(item: Fork | Split) {
@@ -259,11 +263,13 @@ export function checkSheet(sheet: Sheet): Algorithm {
   }
 
   function bodyItem(input: Action | Fork, where: string): Action | Fork {
-    const item = named(record(input, where, { action: actionKeys, fork: questionKeys }), where);
+    const item = record(input, where, { action: actionKeys, fork: questionKeys });
     if (item.kind === 'action') {
-      return item;
+      return named(item, where, outlineRows.action);
     }
+    named(item, where, outlineRows.question);
     question(item);
+    joins++;
     const arm = (side: 'down' | 'right') => {
       const actions = list(item[side], item.id + '.' + side, action);
       if (!actions.length) {
@@ -278,7 +284,7 @@ export function checkSheet(sheet: Sheet): Algorithm {
 
   function readExit(input: Branch['exit'], at: string, index: number): Branch['exit'] {
     function address(item: Address, where: string) {
-      identify(item.id, where);
+      identify(item.id, where, outlineRows.pentagon);
       if (typeof item.target !== 'string' || !item.target.trim()) {
         fail(item.id, 'expected target branch ID');
       }
@@ -294,12 +300,12 @@ export function checkSheet(sheet: Sheet): Algorithm {
     if (exit.kind === 'address') {
       return address(exit, at);
     }
-    identify(exit.id, at);
     if (exit.kind === 'end') {
+      identify(exit.id, at, outlineRows.capsule);
       reserve(exit.id, 'End'.length);
       return exit;
     }
-    label(exit.text, exit.id);
+    named(exit, at, outlineRows.question);
     question(exit);
     const arm = (side: 'down' | 'right') => {
       const path = exit.id + '.' + side;
@@ -318,18 +324,20 @@ export function checkSheet(sheet: Sheet): Algorithm {
   }
 
   const input = record(sheet, 'sheet', ['title', 'branches']);
-  const title = named(record(input.title, 'title', ['id', 'text']), 'title');
+  const title = named(record(input.title, 'title', ['id', 'text']), 'title', outlineRows.capsule);
   if (title.text.trim().toLowerCase() === 'start') {
     fail('title', 'replace Start with an algorithm name');
   }
   const branches = list(input.branches, 'branches', (value, where): Branch => {
-    const branch = named(record(value, where, ['id', 'text', 'body', 'exit']), where);
+    const branch = record(value, where, ['id', 'text', 'body', 'exit']);
     const { id, text } = branch;
+    identify(id, where, outlineRows.pentagon);
+    const glyphs = label(text, id);
     if (text !== text.trim() || names.has(text)) {
       fail(id, 'expected a unique, trimmed name, got ' + text);
     }
     const index = names.size;
-    names.add(text);
+    names.set(text, glyphs);
     const body = list(branch.body, id + '.body', bodyItem);
     const exit = readExit(branch.exit, id + '.exit', index);
     if ((exit.kind === 'end') !== (index === input.branches.length - 1)) {
@@ -340,9 +348,16 @@ export function checkSheet(sheet: Sheet): Algorithm {
   if (branches.length < 2) {
     fail('branches', 'a silhouette needs at least two branches');
   }
-  const resolved = resolve(branches, addresses);
+  // One incoming segment per step below a branch name. Each right exit
+  // adds a turn. A fork's two approaches (2 + 3) replace one incoming run.
+  const local = ids.size - branches.length - 1 + questions.size + 4 * joins;
+  const resolved = resolve(branches, addresses, local);
+  // One cell and its rim, then two strokes per distinct segment. Each join
+  // shares one tail. Frame prefixes cost rows only once, regardless of reuse.
+  const frame = 2 * (branches.length + addresses.size + 1);
+  reserve('branches', 5 + 2 * (frame + local - joins) + resolved.marked.size);
   for (const [id, branch] of resolved.targets) {
-    reserveGlyphs(branch.text, id);
+    reserve(id, names.get(branch.text)!);
   }
   return { title, branches, questions, ...resolved };
 }

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
 import { layoutDiagram, type PlanDiagram, type DiagramStep } from 'strategl/layout';
-import type { Sheet } from './language.js';
+import { checkSheet, type Sheet } from './language.js';
 import { drawSheet } from './silhouette.js';
 
 const action = (id: string, text = id) => ({ id, kind: 'action' as const, text });
@@ -309,6 +309,19 @@ it('distinguishes a legal rectangular side port from an allowed approach to an a
   expect(() => audit(diagram)).toThrow(/skip ports/);
 });
 
+it('accounts for mandatory strokes and glyphs before measuring text', () => {
+  // 152 outline rows, two crossbars, 22 segments drawn twice, five field rows
+  // and 61 non-space glyphs outside the title, including both answers and addresses.
+  const read = (n: number) =>
+    checkSheet({
+      ...source,
+      title: { ...title, text: 'I'.repeat(n) },
+    });
+  const available = 32_000 - (152 + 2 + 44 + 5 + 61);
+  expect(() => read(available)).not.toThrow();
+  expect(() => read(available + 1)).toThrow(/unsupported at next.*row budget/);
+});
+
 it('bounds the frame before return searches and accepts the last linear sheet that fits', () => {
   function sheet(count: number, repeat = false) {
     const branches = Array.from({ length: count - 1 }, (_, i) => {
@@ -329,6 +342,17 @@ it('bounds the frame before return searches and accepts the last linear sheet th
   }
   const { diagram } = drawSheet(sheet(175), 1);
   expect(diagram.connections.reduce((sum, c) => sum + c.segments.length, 0)).toBe(31_671);
+  const repeated = sheet(111, true);
+  const actions = Array.from({ length: 34 }, (_, i) => action('x' + i));
+  const body = [fork, ...actions];
+  const input = {
+    title,
+    branches: [{ ...repeated.branches[0]!, body }, ...repeated.branches.slice(1)],
+  };
+  const full = drawSheet(input, 2).diagram;
+  expect(full.connections.reduce((sum, c) => sum + c.segments.length, 0)).toBe(32_000);
+  body.push(action('extra'));
+  expect(() => checkSheet(input)).toThrow(/branches.*reference budget.*frame/);
   expect(() => drawSheet(sheet(176), 1)).toThrow(/branches.*reference budget.*frame/);
   expect(() => drawSheet(sheet(352, true), 1)).toThrow(/branches.*reference budget.*frame/);
   expect(() => drawSheet(sheet(2000, true), 1)).toThrow(/unsupported at .*row budget/);

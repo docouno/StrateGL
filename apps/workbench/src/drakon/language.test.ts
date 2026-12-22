@@ -102,6 +102,15 @@ it('charges a branch caption at every resolved address', () => {
   );
 });
 
+it('charges every outline before expanding a name across many returns', () => {
+  const starts = Array.from({ length: 110 }, (_, i) => split('b' + i, 'b' + (i + 1), 'b0'));
+  starts[0]!.text = 'I'.repeat(227) + ' '.repeat(31_772) + 'I';
+  const branches = [...starts, { ...done, id: 'b110', text: 'b110' }];
+  expect(() => checkSheet({ title: { ...title, text: 'Ttl' }, branches })).toThrow(
+    /unsupported at b\d+Right.*row budget/,
+  );
+});
+
 it('captures own data fields and reads dense, plain lists only', () => {
   const input = { title, branches: [bravo, done] };
   Object.defineProperty(input, 'title', { enumerable: false });

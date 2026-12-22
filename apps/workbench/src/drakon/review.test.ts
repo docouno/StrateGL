@@ -108,6 +108,23 @@ it('swaps truth and both exit labels without moving the normal path to the side'
   }
 });
 
+it('preserves the answers when the guarded arms trade places', () => {
+  const source = loadMap('Guarded');
+  const original = drawSheet(source, 1);
+  const guard = source.branches[1]!.body[0]!;
+  if (guard.kind !== 'fork') {
+    throw new Error('Expected the guard');
+  }
+  Object.assign(guard, { down: guard.right, right: guard.down, downWhen: !guard.downWhen });
+  const swapped = drawSheet(source, 2);
+  expect(swapped.diagram.connections.find((c) => c.target.entityId === 'drop')!.source.portId).toBe(
+    'down',
+  );
+  for (const scenario of ['Late', 'Current', 'Retry'] as const) {
+    expect(traceCase(swapped, scenario)).toEqual(traceCase(original, scenario));
+  }
+});
+
 it('uses the edited target, including repeated visits to a newly inserted branch', () => {
   function build(target: string) {
     const source = loadMap('Guarded');

@@ -29,7 +29,7 @@ Use plain records and dense, plain arrays with their own data properties. The ad
 
 The adapter checks every branch before resolving addresses. It reports `invalid` for malformed or inconsistent input, `missing-address` for an unknown branch and `unsupported` for constructs or sizes outside the subset. These input diagnostics identify the location or step. Additional fields, coordinates, nested questions, empty arms of a merging fork and loops drawn inside a branch are outside this subset.
 
-Before measuring text, the adapter checks whether the minimum cost of the steps and non-space glyphs already exceeds the drawing budget. Each address counts its target's name again. The subsequent [geometry checks](plan-diagrams.md#reserve-space-for-reading) can reject a drawing that would exceed the full budget or lose precision when packed.
+Before measuring text, the adapter counts segment references, including shared paths along the frame and at joins. It also checks the minimum drawing cost of the field, distinct segments, outlines, crossbars and non-space glyphs. Each address counts its target's name again. Spaces affect width. The subsequent [geometry checks](plan-diagrams.md#reserve-space-for-reading) account for the field size, segments crossing cell boundaries and precision when packed.
 
 The host edits structured data. File import, free-form editing and general program execution are outside this example.
 
