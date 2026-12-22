@@ -393,6 +393,12 @@ a:focus-visible {
   align-items: center;
   gap: 12px;
 }
+/* Allow 300px for actions, 350px for Assets and three 16px gaps. */
+@media (max-width: 697px) {
+  .placement-panel:has(+ .panel.open) {
+    display: none;
+  }
+}
 @media (max-height: 480px) {
   .brand.editing .brand-product {
     display: none;

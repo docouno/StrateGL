@@ -372,6 +372,39 @@ test('keeps A accessible with Controls closed and reports an occupied destinatio
   await page.screenshot({ path: info.outputPath('occupied.png') });
 });
 
+test('skips placement actions covered by Assets in the tab order', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await openApp(page, plan);
+  await moveAcross(page);
+  const record = await raw(page);
+  const surface = page.getByRole('application');
+  const reset = named(page, 'Reset placement');
+  await select(page, points(await frame(page)).roof(5, 17));
+  await expect(surface).toBeFocused();
+  await page.keyboard.press('d');
+  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  expect(await raw(page)).toBe(record);
+  await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+  await expect(reset).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(surface).toBeFocused();
+
+  await reset.focus();
+  await page.keyboard.press('d');
+  await expect(surface).toBeFocused();
+  await expect(actions(page)).toBeHidden();
+  await page.setViewportSize({ width: 580, height: 740 });
+  await expect(actions(page)).toBeHidden();
+  await page.setViewportSize({ width: 1280, height: 740 });
+  await expect(reset).toBeVisible();
+  await reset.click();
+  await position(page, 1, 1, false);
+  expect(await raw(page)).toBeNull();
+});
+
 test('cancels the preview or pending release before giving Escape to Controls', async ({
   page,
 }) => {
