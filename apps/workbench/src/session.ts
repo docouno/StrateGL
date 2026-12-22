@@ -97,8 +97,8 @@ export function openSession(
   // Wait for the whole notification to drain, even if it cancels the next frame.
   function watchPlan() {
     const owner = engine.interaction;
-    // A restore can replace the controller. On an edit keep our place
-    // ahead of listeners that can revoke it and discard later callbacks.
+    // Keep our place ahead of listeners that can revoke the controller
+    // and discard later callbacks during the same notification.
     if (planWatch?.owner === owner) {
       return;
     }
@@ -325,7 +325,10 @@ export function openSession(
   hud.attach(engine, host);
   backend = engine.getStats().state;
   onState(backend);
-  if (prepared.kind === 'diagram' && !hasPlan(engine, prepared)) {
+  if (
+    prepared.kind === 'diagram' &&
+    (planWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
+  ) {
     withdrawPlan(prepared, null);
   } else {
     publishInstalled();
@@ -426,23 +429,49 @@ export function openSession(
       return;
     }
     const installed = hasPlan(engine, next);
-    const retained = edit && hasPlan(engine, previous.plan);
-    if (!installed && retained && source?.kind === 'diagram') {
+    const retained =
+      edit && source?.kind === 'diagram' && hasPlan(engine, previous.plan) ? source : null;
+    // Exactly one of the two documents must match.
+    if (installed === !!retained) {
+      withdrawPlan(next, previous?.draft ?? null);
+      return;
+    }
+
+    // A subscriber can replace the whole controller and subscribe to it before
+    // we get it back. Reinstall only an identified sheet on our own controller.
+    const replaced = planWatch !== undefined && planWatch.owner !== engine.interaction;
+    if (replaced) {
+      const confirmed = retained?.plan ?? next;
+      const failure = runPlanCommand(() => {
+        engine.setScene(null);
+        if (active && prepared === expected) {
+          engine.setScene(confirmed.diagram);
+        }
+      });
+      if (!active || prepared !== expected) {
+        return;
+      }
+      if (failure !== null || !hasPlan(engine, confirmed)) {
+        withdrawPlan(next, previous?.draft ?? null);
+        return;
+      }
+      if (retained) {
+        readPlan(engine, host, confirmed);
+      }
+    }
+
+    if (retained) {
       const rejected = {
-        ...source,
+        ...retained,
         editError: 'Edit rejected. ' + (error ?? 'The previous revision is still active.'),
       };
       // A subscriber may have installed the old sheet again. Its path and
       // frame are then gone, unlike a rejection before publication.
-      if (editPhase === 'published' || planWatch?.owner !== engine.interaction) {
+      if (editPhase === 'published' || replaced) {
         publishInstalled(rejected);
       } else {
         publish(rejected);
       }
-      return;
-    }
-    if (!installed || retained) {
-      withdrawPlan(next, previous?.draft ?? null);
       return;
     }
     prepared = next;

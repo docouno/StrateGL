@@ -390,6 +390,15 @@ for (const reset of [false, true]) {
               engine.setScene(null);
             }
             engine.setScene(previous);
+            if (reset) {
+              // This listener runs first if the app adopts the subscriber's controller.
+              const early = engine.interaction;
+              early.subscribe(() => {
+                if (early.selection.includes('D')) {
+                  engine.setScene(null);
+                }
+              });
+            }
             throw new Error('Reverted by a subscriber');
           }
         });
@@ -409,8 +418,10 @@ for (const reset of [false, true]) {
     await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 2.');
     await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
     await expect(input(page)).toHaveValue(a);
+    const view = projection(await frame(page));
+    expect.soft(view.pitch).toBe(48);
     await revokeOnD(page);
-    const point = projection(await frame(page)).project(3, 5);
+    const point = view.project(3, 5);
     await page.mouse.click(point.x, point.y);
     await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
     await expect(input(page)).toHaveJSProperty('readOnly', true);
