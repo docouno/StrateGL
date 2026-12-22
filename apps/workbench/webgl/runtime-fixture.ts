@@ -107,7 +107,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     await route.fulfill({
       contentType: 'text/html',
       body: `
-        <script type="importmap">{"imports":{"strategl":"/index.mjs","strategl/layout":"/layout.mjs"}}</script>
+        <script type="importmap">{"imports":{"strategl":"/index.mjs","strategl/layout":"/layout.mjs","strategl/start":"/start.mjs"}}</script>
         <style>body { margin: 0 } #host { width: 640px; height: 420px } #sentinel { position: absolute; left: 650px }</style>
         <div id="host"><button id="sentinel">Host button</button></div>
       `,

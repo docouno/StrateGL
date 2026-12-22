@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore } from 'react';
+import { useId, useSyncExternalStore } from 'react';
 import type { GraphState } from 'strategl';
 import type { Activity, PerfMonitor } from './perf-monitor.js';
 import './hud.css';
@@ -24,9 +24,18 @@ function graphStatus(graph: GraphState) {
   return `Graph ${graph.stage} · ${path}${graph.reason ? ' · ' + graph.reason : ''}`;
 }
 
-export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: GraphState | null }) {
+export function PerfHud({
+  monitor,
+  graph,
+  expanded,
+  onExpandedChange,
+}: {
+  monitor: PerfMonitor;
+  graph: GraphState | null;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
+}) {
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
-  const [expanded, setExpanded] = useState(false);
   const panel = useId();
   const statusId = useId();
   const { activity, maxInstances, frame, mapWarning, fps, p95 } = reading;
@@ -102,7 +111,7 @@ export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: Graph
         aria-expanded={expanded}
         aria-describedby={statusId}
         aria-controls={expanded ? panel : undefined}
-        onClick={() => setExpanded(!expanded)}
+        onClick={() => onExpandedChange(!expanded)}
       >
         <span className="perf-hud-indicator" aria-hidden="true" />
         <span id={statusId}>{status}</span>

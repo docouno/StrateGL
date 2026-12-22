@@ -205,6 +205,33 @@ a:focus-visible {
   flex: 1;
   padding-inline: 5px;
 }
+.plan-actions {
+  margin-top: 16px;
+}
+.plan-steps {
+  flex-wrap: wrap;
+}
+.plan-steps button {
+  flex: 1 0 auto;
+}
+.plan-overview {
+  position: absolute;
+  top: 66px;
+  left: 16px;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: 13px;
+  padding: 8px 12px;
+}
+/* Reserve the shortcut and its focus ring above the scrollable metrics. */
+.plan-overview ~ .perf-hud .perf-hud-metrics {
+  max-height: calc(100vh - 150px - max(16px, env(safe-area-inset-bottom)));
+}
+.plan-overview:hover {
+  background: var(--panel-raised);
+}
 .controls .map-actions {
   min-width: 0;
   margin-top: 16px;
@@ -305,12 +332,19 @@ a:focus-visible {
   .run-state {
     top: 8px;
   }
+  .plan-overview {
+    top: 54px;
+    left: 8px;
+  }
   .brand {
     left: 8px;
   }
   .panel,
   .run-state {
     right: 8px;
+  }
+  .plan-overview:has(+ .panel.open) {
+    display: none;
   }
   .panel.open {
     width: min(350px, calc(100vw - 16px));

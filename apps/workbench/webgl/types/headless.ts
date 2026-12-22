@@ -31,6 +31,8 @@ import {
   type GraphVersion,
   type HighlightTarget,
   type LayoutGraph,
+  type LayoutStrategy,
+  type PlanDiagram,
   type LayoutLeaf,
   type LayoutOptions,
   type GraphLayout,
@@ -87,6 +89,8 @@ import {
   type PyramidSource,
   type PyramidVersion,
   getTransferList,
+  diagramReadingZoom,
+  layoutDiagram,
   layoutGraph,
   packScene,
   type EdgeRouteResult as LayoutEdgeRouteResult,
@@ -110,6 +114,14 @@ declare const leakedLayoutVersion: LeakedLayoutSnapshotVersion;
 declare const input: LayoutGraph;
 declare const options: LayoutOptions;
 void mountAsync;
+declare const strategy: LayoutStrategy<{ title: string }>;
+const diagram: PlanDiagram = layoutDiagram({ title: 'Entry' }, strategy, { geometryRevision: 7 });
+const zoom: number = diagramReadingZoom;
+void zoom;
+// @ts-expect-error The strategy defines the input shape.
+layoutDiagram({ title: 2 }, strategy);
+// @ts-expect-error Output data is readonly.
+diagram.steps[0]!.ports[0]!.v = 1;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
 const router: EdgeRouter = createEdgeRouter(layout);
@@ -258,6 +270,11 @@ const source: PyramidSource = {
   },
 };
 declare const signal: AbortSignalLike;
+runtime.setScene(diagram);
+runtime.setDiagramHighlight(['one', 'two'] as const);
+runtime.setDiagramHighlight([]);
+// @ts-expect-error A diagram highlight is a collection of connection IDs.
+runtime.setDiagramHighlight('one');
 runtime.setScene({ source, limits, cache: limits }, { lod: { maxInstances: 32_000 } });
 const navigation: PyramidNavigation | null = runtime.pyramid;
 if (navigation) {
