@@ -517,3 +517,102 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+it.each(['continuous', 'docked'] as const)(
+  'uses an offset lane with longer approaches through %s rooms',
+  (mode) => {
+    const up = (u: number): Port => ({ id: 'port', side: 'vMin', u, v: 0, z: 0 });
+    const down: Port = { id: 'port', side: 'vMax', u: 2, v: 3, z: 0 };
+    for (const [w, h] of [
+      [4, 3],
+      [5, 3],
+      [5, 2],
+    ] as const) {
+      if (mode === 'docked' && h !== 3) {
+        continue;
+      }
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms(3)],
+        nodes: [
+          { id: 'a', containerId: 'c0', footprint: [1, 4] },
+          { id: 'source', containerId: 'c0', footprint: [w, 2], ports: [up(3)] },
+          { id: 'middle', containerId: 'c1', footprint: [w, h] },
+          { id: 'lower', containerId: 'c1', footprint: [w, 6 - h] },
+          ...(w === 4
+            ? [
+                { id: 'target', containerId: 'c2', footprint: [4, 3] as const, ports: [down] },
+                { id: 'bottom', containerId: 'c2', footprint: [4, 3] as const },
+              ]
+            : [
+                { id: 'x', containerId: 'c2', footprint: [2, 2] as const },
+                { id: 'y', containerId: 'c2', footprint: [2, 5] as const },
+                { id: 'target', containerId: 'c2', footprint: [5, 1] as const, ports: [up(1)] },
+              ]),
+        ],
+        landmarks: [],
+        edges: connect('source', 'target'),
+      };
+      for (const u of [0, 2 ** 52, -(2 ** 52) - 48]) {
+        const layout = layoutGraph(graph, {
+          ...tight,
+          origin: { u, v: 0 },
+          placementMode: () => mode,
+        });
+        const length = w === 4 ? 13 : 16 + 2 * (3 - h);
+        const points = route(layout, [length, 2]);
+        expect(metrics(points)).toEqual([length, 2]);
+        const index = prepareRouteIndex(layout);
+        const doors = routeEdgePath(index, 'go').doors;
+        expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
+        expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'uses an interior vertical lane through %s rooms from both sides',
+  (mode) => {
+    for (const right of [false, true]) {
+      for (const opposed of [false, true]) {
+        const children = rooms(9);
+        const graph: LayoutGraph = {
+          containers: [root, ...children],
+          landmarks: [],
+          edges: connect('start', 'end'),
+          nodes: children.flatMap(({ id: containerId }, i) =>
+            [0, 1].map((column) => {
+              // The short site leaves the approach clear below it.
+              const start = i === 0 && column === Number(!right);
+              const end = i === 6 && column === Number(right === opposed);
+              const width = i === 0 ? (start ? 2 : 4) : 3;
+              const outward = i === 0 ? right : right !== opposed;
+              const port: Port = {
+                id: 'port',
+                side: outward ? 'uMax' : 'uMin',
+                u: outward ? width : 0,
+                v: 6,
+                z: 0,
+              };
+              return {
+                id: start ? 'start' : end ? 'end' : containerId + '-' + column,
+                containerId,
+                footprint: [width, i === 0 && !start ? 2 : 13] as const,
+                ports: start || end ? [port] : [],
+              };
+            }),
+          ),
+        };
+        for (const v of [0, 2 ** 52, -(2 ** 52) - 128]) {
+          const layout = layoutGraph(graph, {
+            ...tight,
+            origin: { u: 0, v },
+            placementMode: () => mode,
+          });
+          const points = route(layout, [32, 2]);
+          expect(metrics(points)).toEqual([32, 2]);
+          expect(points[1]!.u).toBe(6.5);
+        }
+      }
+    }
+  },
+);

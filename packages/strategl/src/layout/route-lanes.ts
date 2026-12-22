@@ -178,6 +178,10 @@ export class Lanes {
     }
   }
 
+  get regionCount(): number {
+    return this.fields.size;
+  }
+
   private local<T extends Point>(p: T): T {
     return this.shift ? { ...p, u: p.u - this.shift.u, v: p.v - this.shift.v } : p;
   }

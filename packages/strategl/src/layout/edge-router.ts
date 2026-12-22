@@ -4,7 +4,7 @@ import { axisRange, boundary, cellAt } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
 import { across, axisOf, type Axis } from './route-contacts.js';
-import { rayPath } from './route-ray.js';
+import { parallelPath, rayPath } from './route-ray.js';
 import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
 import {
@@ -221,8 +221,10 @@ export function traceAnchors(
   if (!precise(p, q, origin)) {
     return;
   }
-  const candidate = rowPath(a, b, paths) ?? rayPath(a, b, paths, lca, doors);
-  if (candidate) {
+  const accept = (candidate: Point[] | undefined) => {
+    if (!candidate) {
+      return;
+    }
     if (drawable(candidate, origin)) {
       if (reverse) {
         doors?.reverse();
@@ -232,6 +234,10 @@ export function traceAnchors(
     if (doors) {
       doors.length = 0;
     }
+  };
+  const direct = accept(rowPath(a, b, paths) ?? rayPath(a, b, paths, lca, doors));
+  if (direct) {
+    return direct;
   }
   const u = laneShift(lca, 'u'),
     v = laneShift(lca, 'v');
@@ -249,14 +255,20 @@ export function traceAnchors(
     }
     return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
   };
+  let regions = 0;
   const find = (expanded: boolean) => {
     const lanes = new Lanes([a, b], shift, expanded);
     if (lanes.build(paths, lca)) {
+      regions = lanes.regionCount;
       return solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined);
     }
   };
   // Only a failed shifted contact path needs the additional approaches.
   const path = find(false) ?? (shift && lca.rows ? find(true) : undefined);
+  const alternative = accept(parallelPath(a, b, paths, lca, path, regions, doors));
+  if (alternative) {
+    return alternative;
+  }
   if (!path) {
     return;
   }

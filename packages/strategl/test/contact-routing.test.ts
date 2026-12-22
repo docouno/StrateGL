@@ -1084,7 +1084,34 @@ it.each(['continuous', 'docked'] as const)(
   },
 );
 
-it('checks both approaches when one entrance needs a longer strip for its first turn', () => {
+it.each(['u', 'v'] as const)('keeps a longer %s normal out of the addressed room', (axis) => {
+  for (const first of ['a', 'z']) {
+    const ids = [first, ...Array.from({ length: 8 }, (_, i) => 'c' + (i + 1))];
+    const last = axis === 'v' ? 'c6' : 'c2';
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        ...ids.map((id, i) => {
+          const offset = i === 0 ? 2 : 0.5;
+          const port: Port =
+            axis === 'v'
+              ? { id: 'p', side: 'vMin', u: offset, v: 0, z: 0 }
+              : { id: 'p', side: 'uMin', v: offset, u: 0, z: 0 };
+          return { id, parentId: 'r', ports: [port] };
+        }),
+      ],
+      nodes: ids.map((containerId) => ({ id: 'n' + containerId, containerId })),
+      landmarks: [],
+      edges: [
+        { ...edge('go', last, first, 'p'), target: { entityId: first, portId: 'p' }, weight: 0 },
+      ],
+    };
+    const points = checkPaths(graph, 'continuous', []).get('go')!;
+    expect(metrics(points)).toEqual([10.5, 4]);
+  }
+});
+
+it('continues past the end of a room before turning at a representable coordinate', () => {
   for (const id of ['a', 'z']) {
     const footprints = [
       [2, 1],
@@ -1119,7 +1146,7 @@ it('checks both approaches when one entrance needs a longer strip for its first 
       origin: { u: 0, v: -(2 ** 52) - 8 },
       padding: 1,
     });
-    expect(metrics(paths.get('go')!)).toEqual([23, 6]);
+    expect(metrics(paths.get('go')!)).toEqual([13, 2]);
   }
 });
 
