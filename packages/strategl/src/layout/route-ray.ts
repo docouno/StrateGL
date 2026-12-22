@@ -292,19 +292,11 @@ function visible(
 
 // Obstacles have integer bounds. Clearance along the full face at
 // distance one proves the half-unit extensions at both ends too.
-export function clearSiteLane(end: End, shift: Point, next: number): boolean {
-  const { region, side, box } = end;
+export function clearSiteLane(end: End, shift: Point, next: number, side: End['side']): boolean {
+  const { region, box } = end;
   const axis = axisOf(side),
     other = across(axis);
   const at = next + shift[axis];
-  const distance = sign(side) > 0 ? far(region.box, axis) - at : at - region.box[axis];
-  if (distance <= 0) {
-    return false;
-  }
-  // A second site needs a unit for itself and one for the wall inset.
-  if (distance === 1) {
-    return true;
-  }
   if (!region.rows) {
     return false;
   }

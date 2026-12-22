@@ -323,6 +323,143 @@ it.each(['u', 'v'] as const)(
   },
 );
 
+it.each(['u', 'v'] as const)(
+  'continues either normal through a free strip after losing %s half steps',
+  (axis) => {
+    const point = (along: number, normal: number) =>
+      axis === 'u' ? { u: along, v: normal } : { u: normal, v: along };
+    const normal = axis === 'u' ? 'v' : 'u';
+    const ports = (size: number): Port[] => [
+      { id: 'min', side: `${normal}Min`, ...point((size + 1) / 2, 0), z: 0 },
+      { id: 'max', side: `${normal}Max`, ...point((size + 1) / 2, size), z: 0 },
+    ];
+    const rooms = Array.from({ length: 4 }, (_, i) => ({
+      id: 'c' + i,
+      parentId: 'r',
+      ports: ports(5),
+    }));
+    const across = axis === 'u' ? 1 : 2;
+    const edges = (['cc', 'nc', 'cn', 'nn'] as const).map(([a, b]) => ({
+      id: a + b,
+      source: { entityId: a + '0', portId: 'max' },
+      target: { entityId: b + across, portId: 'max' },
+      directed: false,
+    }));
+    const diagonal = {
+      id: 'diagonal',
+      source: { entityId: 'n0', portId: 'max' },
+      target: { entityId: 'n3', portId: 'min' },
+      directed: false,
+    };
+    const outside = [0, across].map((i) => ({
+      id: 'margin' + i,
+      source: { entityId: 'n' + i, portId: 'min' },
+      target: { entityId: 'n' + (i + 3 - across), portId: 'min' },
+      directed: false,
+    }));
+    const graph: LayoutGraph = {
+      containers: [{ id: 'r', parentId: null }, ...rooms],
+      nodes: rooms.map(({ id }, i) => ({
+        id: 'n' + i,
+        containerId: id,
+        footprint: [3, 3],
+        ports: ports(3),
+      })),
+      edges: [...outside, diagonal, ...edges],
+      landmarks: [],
+    };
+    for (const [gap, padding, offset] of [
+      [2, 2, 2 ** 52],
+      [3, 4, -(2 ** 52) - 48],
+      [4, 3, 2 ** 52 - 2],
+    ] as const) {
+      const options = { origin: point(offset, 0), reserveRatio: 0, minFreeSlots: 0, gap, padding };
+      for (const mode of ['separated', 'continuous', 'docked'] as const) {
+        const layout = layoutGraph(graph, { ...options, placementMode: () => mode });
+        const router = createEdgeRouter(layout);
+        const pyramid = mode === 'separated' ? fixture(graph, options) : undefined;
+        const frame = pyramid?.frame();
+        for (const edge of pyramid ? graph.edges : outside) {
+          const result = router.route(edge.id);
+          if (result.status !== 'routed') {
+            throw new Error('Unreachable strip ' + edge.id);
+          }
+          const { points } = result.route;
+          checkGeometry(layout, edge, points, graph);
+          const [length, bends] = metrics(points);
+          if (edge.id.startsWith('margin')) {
+            expect(length + bends).toBeLessThanOrEqual(18 + (pyramid ? gap : 0));
+          } else if (edge === diagonal) {
+            // A horizontal cut immediately above a shelf is clear across its
+            // entire width. Its transpose can hit an unknown sibling.
+            if (axis === 'u') {
+              expect([length, bends]).toEqual([7 + 2 * gap, 2]);
+            } else {
+              expect(length + bends).toBeLessThanOrEqual(27 + 3 * gap);
+            }
+          } else {
+            const approach =
+              1 +
+              Number(edge.source.entityId.startsWith('n')) +
+              Number(edge.target.entityId.startsWith('n'));
+            expect(length + bends).toBeLessThanOrEqual(7 + gap + approach);
+          }
+          if (pyramid && frame) {
+            const source = pyramid.end(edge.source.entityId, edge.source.portId);
+            const target = pyramid.end(edge.target.entityId, edge.target.portId);
+            expect(frame.show({ ...edge, source, target }).points).toEqual(points);
+            expect(frame.show({ ...edge, source: target, target: source }).points).toEqual(
+              points.toReversed(),
+            );
+          }
+        }
+      }
+    }
+  },
+);
+
+it('turns beyond the full width of a partly reserved grid', () => {
+  const graph: LayoutGraph = {
+    containers: [{ id: 'r', parentId: null }],
+    landmarks: [],
+    nodes: [
+      { id: 'wide', containerId: 'r', footprint: [10, 2] },
+      ...Array.from({ length: 3 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'r',
+        ports: [{ id: 'out', side: 'vMin' as const, u: 1, v: 0, z: 0 }],
+      })),
+    ],
+    edges: [
+      {
+        id: 'margin',
+        source: { entityId: 'n0', portId: 'out' },
+        target: { entityId: 'n2', portId: 'out' },
+        directed: false,
+        weight: 0,
+      },
+    ],
+  };
+  const options = { origin: { u: 2 ** 52, v: 0 }, reserveRatio: 0, minFreeSlots: 1 };
+  const layout = layoutGraph(graph, options);
+  const result = createEdgeRouter(layout).route('margin');
+  if (result.status !== 'routed') {
+    throw new Error('Unreachable grid turn');
+  }
+  const { points } = result.route;
+  checkGeometry(layout, graph.edges[0]!, points, graph);
+  expect(metrics(points)).toEqual([7, 4]);
+  const { frame, end } = fixture(graph, options);
+  expect(
+    frame().show({
+      id: 'margin',
+      source: end('n0', 'out'),
+      target: end('n2', 'out'),
+      directed: false,
+    }).points,
+  ).toEqual(points);
+});
+
 it('uses resident child hulls for wide margins and drops them on eviction', () => {
   const rooms = Array.from({ length: 17 }, (_, i) => ({ id: 'c' + i, parentId: 'A' }));
   const graph: LayoutGraph = {

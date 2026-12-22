@@ -128,7 +128,18 @@ interface Passage {
   readonly outside?: boolean;
 }
 
+interface Strip {
+  readonly field: Field;
+  readonly axis: Axis;
+  readonly min: number;
+  readonly max: number;
+  readonly low: number;
+  readonly high: number;
+}
+
 export class Lanes {
+  private strips?: Strip[];
+
   private readonly fields = new Map<Space, Field>();
   private seams?: Map<number, Map<number, Vertex>>;
   private readonly doors: Passage[] = [];
@@ -186,25 +197,56 @@ export class Lanes {
     return this.shift ? { ...p, u: p.u - this.shift.u, v: p.v - this.shift.v } : p;
   }
 
-  // The rectangle outside the hull of all children is free. Continue
-  // both projected approaches past a lost inset and add the nearest
-  // integer lane strictly between the children and their parent.
-  private margin(field: Field, outer: Box, inner: Box) {
-    for (const { side, vertex } of this.ends) {
-      const axis = axisOf(side),
-        other = across(axis);
-      const shift = this.shift![axis],
-        d = sign(side) * 0.5;
-      const start = wall(inner, side) + d,
-        end = wall(outer, side) - d;
-      if ((end - start) * d <= 0 || start + shift - shift === start) {
+  // Keep the entire proven strip, not just its half-unit edges. Any
+  // entering lane or landing can continue to a representable turn.
+  private strip(field: Field, axis: Axis, start: number, end: number, low: number, high: number) {
+    if (!this.shift || start === end) {
+      return;
+    }
+    const min = Math.min(start, end),
+      max = Math.max(start, end);
+    (this.strips ??= []).push({ field, axis, min, max, low, high });
+    const offset = this.shift[axis];
+    if (min + offset - offset !== min) {
+      field.lane(across(axis), min + 0.5, low, high);
+    }
+    if (max + offset - offset !== max) {
+      field.lane(across(axis), max - 0.5, low, high);
+    }
+  }
+
+  private extendStrip({ field, axis, min, max, low, high }: Strip) {
+    for (const line of field[across(axis)]) {
+      if (line.fixed < min || line.fixed > max) {
         continue;
       }
-      field.lane(other, start + d, outer[other] + 0.5, far(outer, other) - 0.5);
-      const at = vertex.point[other];
-      if (at >= inner[other] - 0.5 && at <= far(inner, other) + 0.5) {
-        field.lane(axis, at, Math.min(start, end), Math.max(start, end));
+      for (const vertex of line.vertices) {
+        const at = vertex.point[across(axis)];
+        if (at >= low && at <= high) {
+          field.lane(axis, at, min, max);
+        }
       }
+    }
+    for (const line of field[axis].slice()) {
+      if (line.fixed >= low && line.fixed <= high && line.min <= max && line.max >= min) {
+        field.lane(axis, line.fixed, min, max);
+      }
+    }
+  }
+
+  private margin(field: Field, outer: Box, inner: Box) {
+    for (const side of sides) {
+      const axis = axisOf(side),
+        other = across(axis),
+        d = sign(side) * 0.5;
+      this.strip(
+        field,
+        axis,
+        wall(inner, side) + d,
+        wall(outer, side) - d,
+        outer[other] + 0.5,
+        far(outer, other) - 0.5,
+      );
     }
   }
 
@@ -226,13 +268,40 @@ export class Lanes {
         this.margin(field, box, inner);
       }
     }
+    if (this.shift && !('depth' in r)) {
+      this.empty(field, box);
+    }
     if ('depth' in r && r.grid) {
       const slots = this.local(r.grid);
+      if (this.shift) {
+        // All large sites lie above the grid. Include the reserved
+        // tail in its hull even when only part of the leaf is loaded.
+        const top = slots.v - 1;
+        this.margin(
+          field,
+          { ...box, v: top, spanV: far(box, 'v') - top },
+          { u: slots.u, v: slots.v, spanU: slots.columns * 2 - 1, spanV: slots.rows * 2 - 1 },
+        );
+      }
       for (const p of this.points) {
         grid(field, box, slots, p);
       }
     }
     return field;
+  }
+
+  private empty(field: Field, box: Box) {
+    for (const axis of keys) {
+      const other = across(axis);
+      this.strip(
+        field,
+        axis,
+        box[axis] + 0.5,
+        far(box, axis) - 0.5,
+        box[other] + 0.5,
+        far(box, other) - 0.5,
+      );
+    }
   }
 
   private tile(t: Tile, parent: Region) {
@@ -243,7 +312,11 @@ export class Lanes {
       return this.room(t);
     }
     const field = this.room(parent);
-    ring(field, this.local(t.box), 0.5);
+    const box = this.local(t.box);
+    ring(field, box, 0.5);
+    if (this.shift) {
+      this.empty(field, box);
+    }
     return field;
   }
 
@@ -335,11 +408,40 @@ export class Lanes {
     return last;
   }
 
+  private shelf(field: Field, parent: Box, box: Box, end?: End) {
+    shelf(field, parent, box);
+    if (!this.shift) {
+      return;
+    }
+    for (const side of sides) {
+      const axis = axisOf(side),
+        other = across(axis);
+      const delta = sign(side) * 0.5,
+        at = wall(box, side) + delta;
+      let rim = wall(parent, side) - delta;
+      const span = Math.abs(rim - at);
+      // A third child needs three units plus both clearances. A
+      // site needs one unit. Beyond that only a full index can prove
+      // clearance immediately outside a site.
+      if (span >= (end ? 2 : 4)) {
+        if (
+          !end ||
+          at + this.shift[axis] - this.shift[axis] === at ||
+          !clearSiteLane(end, this.shift, at + delta, side)
+        ) {
+          continue;
+        }
+        rim = at + 2 * delta;
+      }
+      this.strip(field, axis, at, rim, box[other] - 0.5, far(box, other) + 0.5);
+    }
+  }
+
   private separated(parent: Region, child: Region, end: End) {
     const field = this.room(parent);
     const box = this.local(child.box);
     const outer = this.local(parent.box);
-    shelf(field, outer, box);
+    this.shelf(field, outer, box);
     for (const side of sides) {
       const axis = axisOf(side),
         other = across(axis);
@@ -393,17 +495,18 @@ export class Lanes {
         field.lane(axis, u, start, end);
       }
     }
-    let low = Math.max(a[other], b[other]),
+    const low = Math.max(a[other], b[other]),
       high = Math.min(far(a, other), far(b, other));
-    const offset = this.shift?.[axis];
-    if (offset && (start + offset - offset !== start || end + offset - offset !== end)) {
-      // The gap has room for an integer turn. Within a shelf its full
-      // height is clear. Between shelves only the upper box proves
-      // clearance down to the next row, even when the lower box is wider.
-      low = a[other];
-      high = axis === 'u' ? Math.max(far(a, other), far(b, other)) : far(a, other);
-      field.lane(other, start + 0.5, low - 0.5, high + 0.5);
-    }
+    // Between shelves only the upper box proves clearance down to
+    // the next row. Within a shelf no other box can enter the gap.
+    this.strip(
+      field,
+      axis,
+      start,
+      end,
+      a[other] - 0.5,
+      (axis === 'u' ? Math.max(far(a, other), far(b, other)) : far(a, other)) + 0.5,
+    );
     if (low >= high) {
       return;
     }
@@ -462,14 +565,14 @@ export class Lanes {
       this.include(parent, path);
       limit = Math.max(limit, path.length);
     }
-    if (b && limit > 1 && (this.expanded || first.some((step) => step.face.contact?.portal))) {
+    if (b && limit > 1 && (this.shift || first.some((step) => step.face.contact?.portal))) {
       // A straight run along the rim can avoid two bends per door.
       // Bound both approaches by the length of an actual connection.
       const forward = diagonal(a, b, goal, this.blocked, limit);
       if (forward) {
         this.include(parent, forward);
       }
-      if (limit > 2 || this.expanded) {
+      if (limit > 2 || this.shift) {
         const back = diagonal(b, a, this.goals[0]!, this.blocked, limit);
         if (back) {
           this.include(parent, back);
@@ -555,7 +658,7 @@ export class Lanes {
     const pos = wall(box, side) + sign(side) * 0.5;
     if (!t) {
       const field = this.room(parent);
-      shelf(field, this.local(parent.box), box);
+      this.shelf(field, this.local(parent.box), box);
       if (!attach(end, field, side, pos)) {
         return;
       }
@@ -592,20 +695,10 @@ export class Lanes {
       const path = paths[i]!;
       if (!end.container) {
         const field = this.room(path[0] ?? lca);
-        shelf(field, this.local(end.region.box), end.box);
+        this.shelf(field, this.local(end.region.box), end.box, end);
         const at = wall(end.box, end.side) + sign(end.side) * 0.5;
         if (!attach(end, field, end.side, at)) {
           return false;
-        }
-        if (this.shift) {
-          const axis = axisOf(end.side),
-            other = across(axis);
-          const offset = this.shift[axis];
-          const next = at + sign(end.side) * 0.5;
-          if (at + offset - offset !== at && clearSiteLane(end, this.shift, next)) {
-            field.lane(other, next, end.box[other] - 0.5, far(end.box, other) + 0.5);
-            field.lane(axis, end.vertex.point[other], Math.min(at, next), Math.max(at, next));
-          }
         }
       } else if (!path.length) {
         if (!end.temporary || !attach(end, this.room(lca), 'vMin', this.local(lca.box).v + 0.5)) {
@@ -642,6 +735,11 @@ export class Lanes {
       this.open(d);
     }
 
+    if (this.strips) {
+      for (const strip of this.strips) {
+        this.extendStrip(strip);
+      }
+    }
     for (const f of this.fields.values()) {
       f.compile();
     }
