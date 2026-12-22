@@ -4,8 +4,8 @@ import {
   type Footprint,
   type LayoutStrategy,
   type Point,
-  type Port,
 } from 'strategl/layout';
+import { paddedMeasure, port, roundUp } from './plan-geometry.js';
 
 export interface Fork {
   readonly titles: Readonly<Record<string, string>>;
@@ -42,14 +42,6 @@ export function fork(revision: Revision): Fork {
   };
 }
 
-function roundUp(n: number) {
-  return Math.ceil(n * 8) / 8;
-}
-
-function port(id: string, side: Port['side'], u: number, v: number): Port {
-  return { id, side, u, v, z: 0 };
-}
-
 function edge(a: string, b: string) {
   return a + '-' + b;
 }
@@ -59,10 +51,7 @@ export const placeFork: LayoutStrategy<Fork> = (
   { titles, check, branches: [main, side], join, end },
   { measure },
 ) => {
-  function padded(text: string): Footprint {
-    const [w, h] = measure(text);
-    return [roundUp(w + 0.25), roundUp(h + 0.25)];
-  }
+  const padded = paddedMeasure(measure);
   function size(id: string): Footprint {
     const [w, h] = padded(titles[id]!);
     return [Math.max(3, w), Math.max(1, h)];
@@ -174,5 +163,12 @@ export function routedPlan(revision: Revision, geometryRevision: number) {
     edge(step, input.join),
     edge(input.join, input.end),
   ]);
-  return { kind: 'diagram' as const, revision, diagram, branches: input.branches, paths };
+  return {
+    kind: 'diagram' as const,
+    preset: 'routed-plan' as const,
+    revision,
+    diagram,
+    branches: input.branches,
+    paths,
+  };
 }
