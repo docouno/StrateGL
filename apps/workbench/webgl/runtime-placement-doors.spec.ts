@@ -51,6 +51,59 @@ function rooms(
 for (const dpr of [1, 2]) {
   test.describe('Doors at DPR ' + dpr, () => {
     test.use({ deviceScaleFactor: dpr });
+    test('keeps grid guides under both walls at chunk cuts', async ({ page }) => {
+      await runtimePage(page, { manual: true });
+      const probe = await page.evaluateHandle(
+        (graph) => {
+          const { layout, mount, step, pixel, submissions } = window.runtimeLab;
+          const scene = layout.packScene(
+            layout.layoutGraph(graph, {
+              minFreeSlots: 0,
+              reserveRatio: 0,
+              placementMode: () => 'docked',
+            }),
+          );
+          const engine = mount({ scene, viewMode: 'isometric', theme: 'dark' });
+          return (adaptive: boolean) => {
+            if (adaptive) {
+              engine.setScene(scene, { lod: { maxInstances: 4096 } });
+            }
+            return [true, false].map((vertical) => {
+              const centerU = vertical ? 7 : 16;
+              const centerV = vertical ? 16 : 7;
+              engine.flyTo({ centerU, centerV, zoom: 64 }, 0);
+              const { dpr, idle, submittedInstances } = step();
+              // Probe the two backing pixels nearest the projected wall axis.
+              const { x, y } = engine.project(centerU, centerV, 0, { x: 0, y: 0 });
+              const wall = [-0.5, 0.5].map(
+                (d) => pixel(x + d / dpr, y + (vertical ? -d : d) / dpr)[0]!,
+              );
+              const guide = engine.project(vertical ? 6.5 : 16, vertical ? 16 : 6.5, 0, { x, y });
+              return {
+                wall,
+                guide: pixel(guide.x, guide.y)[0]!,
+                submittedInstances,
+                actual: submissions.at(-1)!.instances,
+                idle,
+              };
+            });
+          };
+        },
+        rooms(3, 3, 0, 2),
+      );
+      await startFrames(page);
+      for (const adaptive of [false, true]) {
+        for (const frame of await probe.evaluate((draw, adaptive) => draw(adaptive), adaptive)) {
+          expect(frame.idle).toBe(true);
+          expect(frame.submittedInstances).toBe(frame.actual);
+          expect(frame.guide).toBeGreaterThan(70);
+          expect(frame.guide).toBeLessThan(155);
+          expect(Math.min(...frame.wall)).toBeGreaterThan(220);
+        }
+      }
+      await page.evaluate(() => window.runtimeLab.engine.dispose());
+    });
+
     for (const viewMode of ['plan', 'isometric'] as const) {
       test(
         'keeps the opening distinct under the complete outline in ' + viewMode,

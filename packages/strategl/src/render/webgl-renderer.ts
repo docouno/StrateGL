@@ -280,6 +280,10 @@ function lineColor(mesh: LineMesh, palette?: RenderPalette): SrgbColor | null {
   return mesh.count === 0 || color[3] === 0 ? null : color;
 }
 
+function isGuide(mesh: LineMesh): boolean {
+  return mesh.linearColor === 'hairline';
+}
+
 function lineInstances(lines: readonly LineMesh[], palette?: RenderPalette): number {
   let count = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -351,7 +355,7 @@ export class WebGLRenderer {
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
-    private readonly assemblyDepth: boolean,
+    private readonly ownsContext: boolean,
     experimentalLod = false,
     prepareTarget = false,
   ) {
@@ -362,11 +366,11 @@ export class WebGLRenderer {
       }
       this.ground = new GLProgram(this.resources, createGroundShaders());
       this.lines = new GLProgram(this.resources, createLineShaders());
-      this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
+      this.volumes = new GLProgram(this.resources, createVolumeShaders(ownsContext));
       if (experimentalLod) {
         this.lod = new LodPass(gl);
         this.bayer = new GLProgram(this.resources, createVolumeShaders(false, true));
-      } else if (assemblyDepth) {
+      } else if (ownsContext) {
         this.blend = new GLProgram(this.resources, createBlendShaders());
         this.outlines = new GLProgram(this.resources, createLineShaders(true));
       }
@@ -415,7 +419,7 @@ export class WebGLRenderer {
     }
     // A fresh engine canvas already has the defaults. Enabling optional
     // state extensions here would synchronize with the driver at startup.
-    if (!this.assemblyDepth) {
+    if (!this.ownsContext) {
       const polygon = gl.getExtension('WEBGL_polygon_mode') as {
         polygonModeWEBGL(face: number, mode: number): void;
         FILL_WEBGL: number;
@@ -1400,12 +1404,18 @@ export class WebGLRenderer {
     const u = ground.locations;
     let submitted = 0;
     let active = false;
+    // The standalone backend preserves caller order for every palette role.
+    const showGrid = this.ownsContext && this.linearPalette.hairline[3] > 0;
+    let splitGrid = false;
     for (let i = 0; i < ids.length && !this.drawInterrupted; i++) {
       const id = ids[i]!;
-      const meshes = this.chunks.get(id)!.ground;
+      const { ground: meshes, lines } = this.chunks.get(id)!;
       if (meshes.length === 0) {
         continue;
       }
+      // Direct pages group guides with the field. Adaptive views already
+      // prepend separate guide pages without any rectangles.
+      splitGrid ||= showGrid && lines.some(isGuide);
       const { source } = chunks.get(id)!;
       let originSent = false;
       for (let j = 0; j < meshes.length && !this.drawInterrupted; j++) {
@@ -1432,7 +1442,12 @@ export class WebGLRenderer {
         submitted += mesh.count;
       }
     }
-    return submitted;
+    // A guide can cover a wall in a neighboring chunk.
+    if (splitGrid) {
+      submitted += this.linePass(ids, chunks, centerU, centerV, w, h, zoom, iso, 'grid');
+    }
+    const layer = splitGrid ? 'aboveGrid' : 'ground';
+    return submitted + this.linePass(ids, chunks, centerU, centerV, w, h, zoom, iso, layer);
   }
 
   private linePass(
@@ -1444,11 +1459,14 @@ export class WebGLRenderer {
     h: number,
     zoom: number,
     iso: boolean,
-    overlay: boolean,
+    layer: 'grid' | 'aboveGrid' | 'ground' | 'overlay',
   ): number {
+    const overlay = layer === 'overlay';
     if (overlay && this.overlays.size === 0) {
       return 0;
     }
+    const grid = layer === 'grid';
+    const splitGrid = grid || layer === 'aboveGrid';
     const { gl, lines, outlines } = this;
     let submitted = 0;
     const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
@@ -1463,6 +1481,9 @@ export class WebGLRenderer {
       let originSent = false;
       for (let j = 0; j < meshes.length && !this.drawInterrupted; j++) {
         const mesh = meshes[j]!;
+        if (splitGrid && isGuide(mesh) !== grid) {
+          continue;
+        }
         const c = lineColor(mesh, this.linearPalette);
         if (!c) {
           continue;
@@ -1527,7 +1548,7 @@ export class WebGLRenderer {
       return;
     }
     this.setPalette(view.palette);
-    const nativeIso = view.camera.mode === 'isometric' && !this.assemblyDepth;
+    const nativeIso = view.camera.mode === 'isometric' && !this.ownsContext;
     const range = this.depthRange;
     let far = Infinity;
     let near = -Infinity;
@@ -1572,7 +1593,7 @@ export class WebGLRenderer {
     const dither = this.lod?.dithering ? this.lod : undefined;
     const volumes = dither ? this.bayer! : this.volumes;
     const u = volumes.locations;
-    const nativeIso = iso && !this.assemblyDepth;
+    const nativeIso = iso && !this.ownsContext;
     const center = 0.5 * (far + near);
     // Keep an interior margin so a rounded extreme never clips an outer face.
     const depthScale = 1.98 / Math.max(near - far, 1);
@@ -1583,7 +1604,7 @@ export class WebGLRenderer {
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
     gl.uniform1f(u.u_depthScale, depthScale);
-    if (this.assemblyDepth && iso) {
+    if (this.ownsContext && iso) {
       const target = this.viewTarget;
       gl.uniform4f(
         u.u_assemblyRay,
@@ -1890,12 +1911,11 @@ export class WebGLRenderer {
 
     // All ground comes before any corridor, including across chunk boundaries.
     let submitted = this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
-    submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
     if (labels?.groundCount && !this.drawInterrupted) {
       submitted += this.labelPass(labels, 'ground', w, h);
     }
     submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
-    submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
+    submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, 'overlay');
     return submitted;
   }
 
@@ -1980,7 +2000,7 @@ export class WebGLRenderer {
         heightCss,
         iso ? zoom / 2 : zoom,
         iso,
-        true,
+        'overlay',
       );
     } else if (
       this.lod &&
