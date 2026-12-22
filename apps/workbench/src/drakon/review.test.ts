@@ -125,6 +125,23 @@ it('preserves the answers when the guarded arms trade places', () => {
   }
 });
 
+it('derives the visible map from the actions even when the guard is wired backwards', () => {
+  const source = loadMap('Guarded');
+  const guard = source.branches[1]!.body[0]!;
+  if (guard.kind !== 'fork') {
+    throw new Error('Expected the guard');
+  }
+  Object.assign(source.branches[0]!.body[0]!, { text: 'Fetch A' });
+  Object.assign(guard.down[0]!, { text: 'Publish A' });
+  Object.assign(guard, { downWhen: true });
+  const changed = drawSheet(source, 1);
+  const late = traceCase(changed, 'Late');
+  expect(late.visits.map((v) => v.id)).toEqual((p + ' guard show ' + f).split(' '));
+  expect(late.visible).toBe('A');
+  // Discarding a current response cannot reveal B. Nobody opened it.
+  expect(() => traceCase(changed, 'Current')).toThrow(/No map displayed at End/);
+});
+
 it('uses the edited target, including repeated visits to a newly inserted branch', () => {
   function build(target: string) {
     const source = loadMap('Guarded');
