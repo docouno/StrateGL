@@ -789,6 +789,41 @@ for (const [preset, phase, navigate] of [
   });
 }
 
+test('rejects a second snapshot with the same root during a switch from a sheet', async ({
+  page,
+}) => {
+  const { layoutGraph, packScene } = await import('strategl/layout');
+  const other = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'other', containerId: 'root' }],
+      edges: [],
+      landmarks: [],
+    }),
+  );
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Address to Process');
+  await press(page, 'Late');
+  const probe = await page.evaluateHandle((replacement) => {
+    const observed = { replaced: false };
+    const { subscribe, readTarget, setScene } = window.appTrace;
+    const stop = subscribe!(() => {
+      if (readTarget!('tower')) {
+        stop();
+        setScene!(replacement);
+        observed.replaced = !!readTarget!('other');
+      }
+    });
+    return observed;
+  }, other);
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  expect(await probe.jsonValue()).toEqual({ replaced: true });
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('group', { name: 'Highlight edge' })).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.readTarget!('root'))).toBeNull();
+});
+
 test('withdraws map actions when the requested scene was not installed', async ({ page }) => {
   await openApp(page, query);
   const picker = page.getByRole('combobox', { name: 'Scene preset' });

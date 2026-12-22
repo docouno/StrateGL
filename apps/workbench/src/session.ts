@@ -388,18 +388,8 @@ export function openSession(
       engine.setScene(next.scene, next.options);
       return;
     }
-    // Two snapshots can share every ID and neither has an installation
-    // token. Watch just the synchronous change, after clearing interaction.
     const token = engine.interaction.installation;
-    const root = next.kind === 'placed' ? next.snapshot.containers[0]!.id : null;
     let graph: GraphInstallation | undefined;
-    let published = false;
-    const stop =
-      previous?.kind === 'placed' && root && engine.interaction.getTarget(root)
-        ? engine.interaction.subscribe(() => {
-            published = true;
-          })
-        : null;
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
@@ -408,17 +398,20 @@ export function openSession(
       }
     } catch (reason) {
       notice = errorMessage(reason);
-    } finally {
-      stop?.();
     }
     if (!live() || prepared !== next) {
       return;
     }
-    // A listener can revoke or replace the source even on a normal return.
+    // Use the live fragment even on a normal return. A listener can replace
+    // the map, notifications can be deferred and a restore can be a no-op.
     // A graph has its token before the first targets arrive.
     const { installation, getTarget } = engine.interaction;
-    const installed = root
-      ? !installation && (!stop || published) && getTarget(root)
+    const fragment = next.kind === 'placed' ? next.snapshot.fragments.at(-1)! : null;
+    const target = fragment && getTarget(fragment.logicalContainerId);
+    const installed = fragment
+      ? !installation &&
+        target?.kind === 'container' &&
+        target.fragmentIds[0] === fragment.fragmentId
       : installation && installation !== token && (!graph || graph === installation);
     const superseded = pending && pending.settings.scene !== settings.scene;
     if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {

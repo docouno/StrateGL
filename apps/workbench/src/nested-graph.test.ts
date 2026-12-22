@@ -18,8 +18,7 @@ const engine = vi.hoisted(() => ({
     setFocus: vi.fn(),
     setHover: vi.fn(),
     installation: null as object | null,
-    getTarget: vi.fn<(id: string) => { id: string } | null>(),
-    subscribe: vi.fn<(listener: () => void) => () => void>(),
+    getTarget: vi.fn<(id: string) => { kind: 'container'; fragmentIds: string[] } | null>(),
   },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
@@ -34,30 +33,27 @@ const engine = vi.hoisted(() => ({
   dispose: vi.fn(),
 }));
 
+function present(snapshot?: runtime.SceneSnapshot | null) {
+  engine.interaction.installation = null;
+  engine.interaction.getTarget.mockImplementation((id) => {
+    const fragment = snapshot?.fragments?.find((item) => item.logicalContainerId === id);
+    return fragment ? { kind: 'container', fragmentIds: [fragment.fragmentId] } : null;
+  });
+}
+
 vi.mock('strategl', async (original) => ({
   ...(await original<typeof runtime>()),
-  mount: vi.fn(() => engine),
+  mount: vi.fn((_: HTMLElement, options: { scene?: runtime.SceneSnapshot }) => {
+    present(options.scene);
+    return engine;
+  }),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
-  let root: string | undefined = 'root';
-  let notify: (() => void) | undefined;
-  engine.interaction.installation = null;
-  engine.interaction.getTarget.mockImplementation((id) => (id === root ? { id } : null));
-  engine.interaction.subscribe.mockImplementation((listener) => {
-    notify = listener;
-    return vi.fn(() => {
-      notify = undefined;
-    });
-  });
-  engine.setScene.mockImplementation((scene: runtime.SceneSnapshot | null) => {
-    engine.interaction.installation = null;
-    root = scene?.containers?.[0]?.id;
-    notify?.();
-  });
+  engine.setScene.mockImplementation(present);
   engine.setGraph.mockImplementation(() => {
-    root = undefined;
+    present(null);
     engine.interaction.installation = {};
     return engine.interaction.installation;
   });
@@ -80,10 +76,13 @@ it('prepares the nested preset once and reuses the same scene on projection chan
     throw new Error('Expected a snapshot');
   }
   const snapshot = source.scene;
-  expect(snapshot).toBe(vi.mocked(packScene).mock.results[0]!.value);
   if (!('schemaVersion' in snapshot)) {
     throw new Error('Expected local snapshot');
   }
+  const packed = vi.mocked(packScene).mock.results[0]!.value as runtime.SceneSnapshot;
+  expect(snapshot.chunks).toBe(packed.chunks);
+  expect(snapshot.fragments.at(-1)!.fragmentId).toBe('map/1/p:other');
+  expect(packed.fragments.at(-1)!.fragmentId).toBe('p:other');
   expect(snapshot.edges).toEqual(scene.edges);
   expect(snapshot.nodes[0]).toMatchObject({ id: 'direct', containerId: 'root' });
   const before = structuredClone(scene.placements);
@@ -113,7 +112,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
 it('does not trust a shared root ID if a snapshot fails before publication', () => {
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));
-  const settings = parseSettings('?scene=nested-graph');
+  const settings = parseSettings('?scene=prisms-100');
   const onSource = vi.fn();
   const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
   engine.setScene.mockImplementationOnce(() => {
@@ -126,9 +125,28 @@ it('does not trust a shared root ID if a snapshot fails before publication', () 
     error: 'Scene unavailable. Rejected snapshot',
   });
   expect(session.specimenSource).toBeNull();
-  expect(engine.interaction.subscribe.mock.results.at(-1)?.value).toHaveBeenCalledOnce();
   session.dispose();
 });
+
+it.each(['shared-corridors', 'prisms-100'] as const)(
+  'recognizes an older installation of the same %s preset',
+  (scene) => {
+    const host = document.createElement('div');
+    host.append(document.createElement('canvas'));
+    const settings = parseSettings('?scene=nested-graph');
+    const onSource = vi.fn<(state: SourceState) => void>();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    session.apply({ ...settings, scene });
+    const first = engine.setScene.mock.lastCall![0] as runtime.SceneSnapshot;
+    expect(onSource.mock.lastCall![0]?.kind).toBe('placed');
+    session.apply(settings);
+    engine.setScene.mockImplementationOnce(() => present(first));
+    session.apply({ ...settings, scene });
+    expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+    expect(engine.setScene).toHaveBeenLastCalledWith(null);
+    session.dispose();
+  },
+);
 
 it('still applies a queued navigation after a rejected snapshot', () => {
   const host = document.createElement('div');

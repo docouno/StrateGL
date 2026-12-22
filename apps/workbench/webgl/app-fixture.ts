@@ -10,6 +10,7 @@ interface AppTrace {
   readStats?: () => EngineStats;
   flyTo?: Engine['flyTo'];
   readTarget?: Engine['interaction']['getTarget'];
+  select?: Engine['interaction']['select'];
   subscribe?: Engine['interaction']['subscribe'];
   setScene?: Engine['setScene'];
   graph: Extract<WorkbenchObservation, { type: 'graph' }>[];
@@ -72,6 +73,7 @@ function observeApp(): void {
         trace.readStats = () => event.engine.getStats();
         trace.flyTo = (pose, ms) => event.engine.flyTo(pose, ms);
         trace.readTarget = (id) => event.engine.interaction.getTarget(id);
+        trace.select = event.engine.interaction.select;
         trace.subscribe = (listener) => event.engine.interaction.subscribe(listener);
         trace.setScene = event.engine.setScene.bind(event.engine);
         break;

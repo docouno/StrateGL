@@ -255,6 +255,24 @@ async function expectRunFocus(page: Page) {
   ).toBe(true);
 }
 
+test('keeps the original snapshot when a benchmark ends before the first replacement', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  // Lose focus during import, before the benchmark can install its first map.
+  await page.getByRole('button', { name: 'Run benchmark' }).evaluate((run: HTMLButtonElement) => {
+    run.click();
+    document.hasFocus = () => false;
+  });
+  await expect(page.getByText(/Benchmark tab is not active/)).toBeVisible();
+  await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectRunFocus(page);
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  await edges.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(edges.getByRole('status')).toContainText('shown');
+});
+
 for (const scene of ['routed-plan', 'drakon']) {
   test('clears the path on ' + scene + ' when cancelled during import', async ({ page }) => {
     await openApp(page, 'scene=' + scene + '&drawer=controls');

@@ -75,7 +75,7 @@ export function prepareSource(scene: ScenePreset, access: number, onMapAbort: ()
     return precomputedScene(onMapAbort);
   }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
-    return { kind: 'placed' as const, ...preparePreset(scene) };
+    return { kind: 'placed' as const, ...preparePreset(scene, access) };
   }
   const large = scene === 'progressive-100k';
   const graph: GraphSource = {
@@ -140,14 +140,16 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-function sharedCorridors(): GraphLayout {
+function sharedCorridors(access: number): GraphLayout {
+  // The router requires p:<container ID>. Scope the last primary before layout.
+  const lower = `map/${access}/lower`;
   const source = { entityId: 'tower', portId: 'west' };
   return layoutGraph(
     {
       containers: [
         { id: 'root', parentId: null },
         { id: 'upper', parentId: 'root' },
-        { id: 'lower', parentId: 'root' },
+        { id: lower, parentId: 'root' },
       ],
       nodes: [
         { id: 'block', containerId: 'upper', footprint: [6, 4], heightEnvelope: 2 },
@@ -161,16 +163,16 @@ function sharedCorridors(): GraphLayout {
           ports: [{ id: 'west', side: 'uMin', u: 0, v: 1.5, z: 0 }],
         },
         { id: 'annex', containerId: 'upper', footprint: [4, 3] },
-        { id: 'gate', containerId: 'lower', footprint: [4, 2] },
+        { id: 'gate', containerId: lower, footprint: [4, 2] },
         {
           id: 'hall',
-          containerId: 'lower',
+          containerId: lower,
           footprint: [2, 2],
           ports: [{ id: 'west', side: 'uMin', u: 0, v: 1, z: 0 }],
         },
         {
           id: 'depot',
-          containerId: 'lower',
+          containerId: lower,
           footprint: [2, 2],
           ports: [{ id: 'corner', side: 'uMax', u: 2, v: 0, z: 0 }],
         },
@@ -186,7 +188,10 @@ function sharedCorridors(): GraphLayout {
   );
 }
 
-export function buildPreset(scene: PlacedPreset): {
+export function buildPreset(
+  scene: PlacedPreset,
+  access = 1,
+): {
   readonly input: PlacedScene | GraphLayout;
   readonly placed: PlacedScene;
   readonly options: SceneOptions;
@@ -197,7 +202,7 @@ export function buildPreset(scene: PlacedPreset): {
     return { input: placed, placed, options: {}, labels };
   }
   if (scene === 'shared-corridors') {
-    const layout = sharedCorridors();
+    const layout = sharedCorridors(access);
     return {
       input: layout,
       placed: layout.scene,
@@ -256,17 +261,29 @@ export function buildPreset(scene: PlacedPreset): {
   return { input: placed, placed, options: {} };
 }
 
-export function preparePreset(scene: PlacedPreset): {
+export function preparePreset(
+  scene: PlacedPreset,
+  access = 1,
+): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
   options: SceneOptions;
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
 } {
-  const { input, ...preset } = buildPreset(scene);
+  const { input, ...preset } = buildPreset(scene, access);
   const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
-  return { ...preset, snapshot: packScene(input), specimenSource };
+  const snapshot = packScene(input);
+  if (preset.options.routing) {
+    return { ...preset, snapshot, specimenSource };
+  }
+  // Local presets can share all logical IDs. Scope one physical fragment
+  // to this installation. The packed columns refer to fragments by index.
+  const fragments = snapshot.fragments.slice();
+  const last = fragments.at(-1)!;
+  fragments[fragments.length - 1] = { ...last, fragmentId: `map/${access}/${last.fragmentId}` };
+  return { ...preset, snapshot: { ...snapshot, fragments }, specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {
