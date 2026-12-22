@@ -61,8 +61,21 @@ declare global {
   }
 }
 
+// A harness failure must remain visible without rejecting a scene the
+// engine has already installed or interrupting its remaining notifications.
+export function observe(event: WorkbenchObservation) {
+  try {
+    window.__observeWorkbench?.(event);
+  } catch (error) {
+    reportError(error);
+  }
+}
+
 export function observeFrame(engine: Engine, submittedAtMs: number) {
-  window.__observeWorkbench?.({
+  if (!window.__observeWorkbench) {
+    return;
+  }
+  observe({
     type: 'frame',
     submittedAtMs,
     stats: engine.getStats(),
@@ -79,7 +92,7 @@ export function observeScene(
   { placed: scene, snapshot, options, labels }: ReturnType<typeof preparePreset>,
 ) {
   const first = scene.placements[0]!;
-  window.__observeWorkbench?.({
+  observe({
     type: 'scene',
     preset,
     ...(preset === 'placement-modes' && { placement, geometryRevision: snapshot.geometryRevision }),
@@ -95,7 +108,7 @@ export function observeScene(
 }
 
 export function observePlan({ diagram, revision }: RoutedPlan) {
-  window.__observeWorkbench?.({
+  observe({
     type: 'scene',
     preset: 'routed-plan',
     revision,
@@ -107,5 +120,5 @@ export function observePlan({ diagram, revision }: RoutedPlan) {
 }
 
 export function observePreviews(views: readonly SpecimenPreview[]) {
-  window.__observeWorkbench?.({ type: 'previews', views });
+  observe({ type: 'previews', views });
 }

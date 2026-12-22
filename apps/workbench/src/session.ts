@@ -8,7 +8,7 @@ import {
 import { diagramReadingZoom } from 'strategl/layout';
 import { installedRevision, readPlan, type PlanState } from './plan-view.js';
 import { routedPlan, type RoutedPlan } from './routed-plan.js';
-import { observeFrame, observePlan, observeScene } from './observations.js';
+import { observe, observeFrame, observePlan, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
@@ -98,7 +98,7 @@ export function openSession(
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
-          window.__observeWorkbench?.({ type: 'selection', event });
+          observe({ type: 'selection', event });
         },
       },
     }),
@@ -136,7 +136,7 @@ export function openSession(
       if (state.stage !== 'revoked' || source?.kind === 'graph') {
         publish({ kind: 'graph', state });
       }
-      window.__observeWorkbench?.({
+      observe({
         type: 'graph',
         stage: state.stage,
         execution: state.stage === 'revoked' ? null : state.execution,
@@ -171,7 +171,7 @@ export function openSession(
           }
         }
         onState(state);
-        window.__observeWorkbench?.({ type: 'state', state });
+        observe({ type: 'state', state });
         stateListener?.(state);
       }
     },
@@ -202,7 +202,7 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
-  window.__observeWorkbench?.({ type: 'mount', engine });
+  observe({ type: 'mount', engine });
   hud.attach(engine, host);
   onState(engine.getStats().state);
   publishInstalled();

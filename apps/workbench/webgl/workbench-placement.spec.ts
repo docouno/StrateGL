@@ -132,6 +132,41 @@ test('changes view in place and clears shared IDs only when switching graphs', a
   expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
 });
 
+test('keeps installed commands if a scene notification fails', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const errors = await page.evaluateHandle(() => {
+    const observed: string[] = [];
+    const failure = new Error('Selection observer failed');
+    window.addEventListener('error', (event) => {
+      if (event.error === failure) {
+        observed.push(failure.message);
+        event.preventDefault();
+      }
+    });
+    const observe = window.__observeWorkbench;
+    window.__observeWorkbench = (event) => {
+      observe?.(event);
+      if (event.type === 'selection' && event.event.source === 'scene') {
+        throw failure;
+      }
+    };
+    return observed;
+  });
+  const scene = page.getByLabel('Scene preset');
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('routed-plan');
+  expect(await errors.jsonValue()).toEqual(['Selection observer failed']);
+  await errors.dispose();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button(page, 'Inner')).toHaveCount(0);
+  await button(page, 'Yes').click();
+  await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('keeps map routes and authored paths separate on one surface', async ({ page }) => {
   await openApp(page, preset + '&placement=docked');
   const scene = page.getByLabel('Scene preset');
