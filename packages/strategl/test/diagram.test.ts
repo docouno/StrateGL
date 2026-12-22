@@ -219,8 +219,56 @@ it('checks lengths in either step order, down to the last representable bit', ()
   }
 });
 
+it('rejects a short stroke even when subtracting its endpoints rounds up to the minimum', () => {
+  const minimum = 8 / diagramReadingZoom;
+  const left = -1.5 - minimum;
+  const from = left + 1.5;
+  const end = from + minimum;
+  function across(v: number, to: number) {
+    return draw({
+      steps: [
+        { ...step('a', left, v, port('uMax', 1.5, 0.9)), footprint: [1.5, 0.9] },
+        { ...step('b', to, v + 0.9, port('uMin', 0, 0)), footprint: [1, 1] },
+      ],
+      segments: [line('s', from, v + 0.9, to, v + 0.9)],
+      connections: [{ ...link('ab', 'a', 'b', 's'), directed: false }],
+    });
+  }
+  const short = end - 2 ** -70;
+  expect(short - from).toBe(minimum);
+  for (const v of [0, 1e6]) {
+    expect(() => across(v, short)).toThrow(RangeError);
+    expect(across(v, end).steps).toHaveLength(2);
+  }
+});
+
+it('keeps the arrow clear of the source step or preceding stroke', () => {
+  function approach(px: number, bend: boolean, directed = true) {
+    const end = px / diagramReadingZoom;
+    const source = bend
+      ? step('a', 0, -0.5, port('uMax', 1, 0.5))
+      : step('a', 2.5, -1, port('vMax', 0.5, 1));
+    const last = line('s', 3, 0, 3, end);
+    const path = bend ? [line('i', 1, 0, 3, 0), last] : [last];
+    return draw({
+      steps: [
+        { ...source, footprint: [1, 1] },
+        { ...step('b', 2.5, end, port('vMin', 0.5, 0)), footprint: [1, 1] },
+      ],
+      segments: path,
+      connections: [{ ...link('ab', 'a', 'b', ...path.map((s) => s.id)), directed }],
+    });
+  }
+  for (const bend of [false, true]) {
+    expect(approach(12, bend, false).steps).toHaveLength(2);
+    expect(() => approach(11, bend)).toThrow(/Short segment/);
+    expect(() => approach(12, bend)).toThrow(/clearance/);
+    expect(approach(16, bend).steps).toHaveLength(2);
+  }
+});
+
 it('rejects equal exit distances to a parallel stroke or its endpoint regardless of order', () => {
-  function exits(offset: number, bottom: number, u: number, v: number) {
+  function exits(offset: number, bottom: number, u: number, v: number, tie = true) {
     const a = step('a', -1.3, 0, port('vMax', 1.3, 1));
     const b = step('b', offset - 1.5, bottom - 1, port('vMax', 1.5, 1));
     const c = step('c', -1.5, 9, port('vMin', 1.5, 0));
@@ -238,12 +286,19 @@ it('rejects equal exit distances to a parallel stroke or its endpoint regardless
             link('y', 'b', 'd', 'y'),
           ],
         });
-      expect(() => plan(u)).toThrow(/Ambiguous exit/);
+      if (tie) {
+        expect(() => plan(u)).toThrow(/Ambiguous exit/);
+      } else {
+        expect(plan(u).connections[0]!.exit?.text).toBe('Yes');
+      }
       expect(() => plan(u + 1e-6)).toThrow(/Ambiguous exit/);
       expect(plan(u - 1e-6).connections[0]!.exit?.text).toBe('Yes');
     }
   }
   exits(4, 1, 2, 3);
+  // The competing endpoint moves away, but 4 + 2^-60 still rounds to 4.
+  exits(4, 3, 2, 3);
+  exits(4, 3 + 2 ** -30, 2, 3, false);
   // 21² + 220² = 221². Both distances are exactly 221/64.
   exits(242 / 64, 540 / 64, 221 / 64, 5);
 });
@@ -661,7 +716,7 @@ it('protects the exit from the arrow at a corner port independently of its targe
       steps: [step('a', -1.5, 0, port('vMax', 1.5, 1)), step('c', 0, 5, port('vMin', 0, 0))],
       segments: [line('x', 0, 1, 0, 5)],
       connections: [
-        { ...link('x', 'a', 'c', 'x'), directed, exit: { text: 'Yes', u: -0.46, v: 4.8 } },
+        { ...link('x', 'a', 'c', 'x'), directed, exit: { text: 'Yes', u: -0.43, v: 4.52 } },
       ],
     });
   expect(corner(false).connections).toHaveLength(1);
@@ -697,18 +752,22 @@ it('rejects a collapsed reverse section before packing', () => {
 });
 
 it('checks physical port precision after packing at large positive and negative origins', () => {
-  function shifted(u: number, v: number, width = 1.5) {
+  function shifted(u: number, v: number, width = 1.5, reverse = false) {
+    const start = v + 1.375,
+      end = v + 3;
     return draw({
       steps: [
         { ...step('a', u, v, port('vMax', width, 1.375)), footprint: [3, 1.375] },
         step('b', u, v + 3, port('vMin', width, 0)),
       ],
-      segments: [line('s', u + width, v + 1.375, u + width, v + 3)],
-      connections: [link('edge', 'a', 'b', 's')],
+      segments: [line('s', u + width, reverse ? end : start, u + width, reverse ? start : end)],
+      connections: [reverse ? link('edge', 'b', 'a', 's') : link('edge', 'a', 'b', 's')],
     });
   }
-  expect(shifted(-1e6, 1e6).steps[1]!.v).toBe(1e6 + 3);
-  expect(() => shifted(0, 2 ** 50)).toThrow(/Packed port/);
+  for (const reverse of [false, true]) {
+    expect(shifted(-1e6, 1e6, 1.5, reverse).steps[1]!.v).toBe(1e6 + 3);
+    expect(() => shifted(0, 2 ** 50, 1.5, reverse)).toThrow(/Packed port/);
+  }
   expect(() => shifted(2 ** 50, 0, 1.375)).toThrow(/Packed port/);
 });
 

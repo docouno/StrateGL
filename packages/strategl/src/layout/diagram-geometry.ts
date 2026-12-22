@@ -343,9 +343,13 @@ function checkSpacing(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const arrow = markers.get(i);
-    const length = line.right - line.left + (line.bottom - line.top);
+    const vertical = line.left === line.right;
+    const start = vertical ? line.top : line.left;
+    const end = vertical ? line.bottom : line.right;
+    const length = end - start;
+    const minimum = arrow ? 12 / diagramReadingZoom : clearance;
     check(
-      length >= (arrow ? 12 / diagramReadingZoom : clearance),
+      length > minimum || (length === minimum && fast2SumErr(end, -start, length) >= 0),
       `Short segment ${segments[i]!.id}`,
     );
     gap = Math.min(gap, length);
