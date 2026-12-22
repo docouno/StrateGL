@@ -451,6 +451,48 @@ test('does not deliver an old press to a new sheet or address command', async ({
   await centered(page, 'request');
 });
 
+test('cancels the overview press when keyboard input installs another edition', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await openApp(page, query);
+  await press(page, 'Address to Request');
+  await press(page, 'Fit');
+  await button(page, 'Overview · Zoom in to read').hover();
+  await page.mouse.down();
+  await press(page, 'Guarded');
+  const pitch = projection(await frame(page)).pitch;
+  expect(pitch).toBeLessThan(48);
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(button(page, 'Guarded')).toBeFocused();
+  expect(projection(await frame(page)).pitch).toBe(pitch);
+  await button(page, 'Overview · Zoom in to read').click();
+  await centered(page, 'retryAddr');
+});
+
+test('keeps the incoming drawer when a step selection navigates to the review', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 720 });
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await page.evaluate(() => {
+    const interaction = window.appTrace.interaction!();
+    const stop = interaction.subscribe(() => {
+      if (interaction.selection[0] === 'apply') {
+        stop();
+        history.pushState(null, '', '?scene=drakon&drawer=controls&night=0');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
+    });
+  });
+  await press(page, 'Apply');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+  await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('application')).not.toBeFocused();
+  expect(new URL(page.url()).searchParams.get('drawer')).toBe('controls');
+});
+
 async function visibleControl(page: Page) {
   const focused = page.locator(':focus');
   await expect(focused).toBeInViewport({ ratio: 1 });

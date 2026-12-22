@@ -82,6 +82,7 @@ function session() {
       dispose() {},
     } as unknown as Engine;
   });
+  const reveal = vi.fn<(width: number) => void>();
   const commands = openSession(
     document.createElement('div'),
     settings,
@@ -91,7 +92,7 @@ function session() {
       latest = s;
       published.push(s);
     },
-    vi.fn(),
+    reveal,
   );
   function view() {
     if (latest?.kind !== 'diagram' || !('trace' in latest)) {
@@ -106,6 +107,7 @@ function session() {
   commands.review(view().plan, 'Late');
   return {
     commands,
+    reveal,
     published,
     settings,
     view,
@@ -150,7 +152,7 @@ it('keeps the active source, address and exact trace through invalid edits or a 
 });
 
 it('identifies equal step sets by the live sheet after a notification throws', () => {
-  const { commands, view, setScene, highlight, select, focus } = session();
+  const { commands, reveal, view, setScene, highlight, select, focus } = session();
   commands.editPlan(view().plan, 'Guarded');
   const old = view().plan;
   const install = setScene.getMockImplementation()!;
@@ -164,8 +166,10 @@ it('identifies equal step sets by the live sheet after a notification throws', (
   expect(current.error).toMatch(/Notification failed.*observer/);
   expect(current.trace!.visits.find((v) => v.id === 'guard')?.answer).toBe('No');
   expect(highlight).toHaveBeenLastCalledWith(current.trace!.highlight);
-  expect(commands.follow(old, 'retryAddr')).toBe(0);
-  expect(commands.readPlan(old, 'request')).toBe(0);
+  commands.follow(old, 'retryAddr');
+  commands.readPlan(old, 'request');
+  commands.fitPlan(old);
+  expect(reveal).not.toHaveBeenCalled();
   commands.editPlan(old, 'Before');
   commands.review(old, 'Retry');
   expect(view()).toBe(current);
@@ -196,7 +200,7 @@ it('clears a failed accent on the new document without reporting success', () =>
 it.each(['neither', 'both', 'failed', 'clear'] as const)(
   'withdraws commands on uncertain publication (%s)',
   (failure) => {
-    const { commands, view, source, getTarget, setScene, highlight, fail } = session();
+    const { commands, reveal, view, source, getTarget, setScene, highlight, fail } = session();
     const old = view().plan;
     if (failure === 'clear') {
       highlight.mockImplementation(() => {
@@ -218,7 +222,8 @@ it.each(['neither', 'both', 'failed', 'clear'] as const)(
     if (failure !== 'failed') {
       expect(setScene).toHaveBeenLastCalledWith(null);
     }
-    expect(commands.follow(old, 'retryAddr')).toBe(0);
+    commands.follow(old, 'retryAddr');
+    expect(reveal).not.toHaveBeenCalled();
     commands.dispose();
   },
 );
@@ -226,7 +231,7 @@ it.each(['neither', 'both', 'failed', 'clear'] as const)(
 it.each(['navigate', 'dispose'] as const)(
   'does not republish a sheet after nested %s',
   (action) => {
-    const { commands, view, source, setScene, highlight, settings } = session();
+    const { commands, reveal, view, source, setScene, highlight, settings } = session();
     const old = view().plan;
     setScene.mockImplementationOnce(() => {
       if (action === 'navigate') {
@@ -244,17 +249,15 @@ it.each(['navigate', 'dispose'] as const)(
       expect(view().plan).toBe(old);
     }
     expect(highlight).toHaveBeenCalledOnce();
-    expect(commands.follow(old, 'retryAddr')).toBe(0);
+    commands.follow(old, 'retryAddr');
+    expect(reveal).not.toHaveBeenCalled();
   },
 );
 
 it('resolves the selected address in the renamed source and releases its subscription', () => {
-  const { commands, view, select, focus, unsubscribe } = session();
+  const { commands, reveal, view, select, focus, unsubscribe } = session();
   const old = view().plan;
-  const onFocused = vi.fn();
-  const button = () => (
-    <FollowAddress session={commands} plan={view().plan} onFocused={onFocused} />
-  );
+  const button = () => <FollowAddress session={commands} plan={view().plan} />;
   const { rerender, unmount } = render(button());
   const previous = screen.getByRole('button', { name: 'Follow to Request' });
   const data = review.loadMap('Guarded');
@@ -268,37 +271,40 @@ it('resolves the selected address in the renamed source and releases its subscri
   commands.editPlan(old, 'Guarded');
   fireEvent.click(previous);
   expect(select).not.toHaveBeenCalled();
-  expect(onFocused).not.toHaveBeenCalled();
+  expect(reveal).not.toHaveBeenCalled();
   rerender(button());
   expect(screen.queryByRole('button', { name: 'Follow to Request' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Follow to Fetch' }));
   expect(select).toHaveBeenCalledWith('request');
   expect(focus).toHaveBeenCalledWith('request');
-  expect(onFocused).toHaveBeenCalledOnce();
+  expect(reveal).toHaveBeenCalledOnce();
+  expect(reveal).toHaveBeenCalledWith(144);
   unmount();
   expect(unsubscribe).toHaveBeenCalledOnce();
   commands.dispose();
 });
 
 it('leaves the camera and focus alone if a subscriber selects another address', () => {
-  const { commands, select, focus, flyTo, view } = session();
+  const { commands, reveal, select, focus, flyTo, view } = session();
   const replace = select.getMockImplementation()!;
   select.mockImplementationOnce(() => replace('processAddr'));
   flyTo.mockClear();
-  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  commands.follow(view().plan, 'retryAddr');
+  expect(reveal).not.toHaveBeenCalled();
   expect(focus).not.toHaveBeenCalled();
   expect(flyTo).not.toHaveBeenCalled();
   commands.dispose();
 });
 
 it('stops Follow on navigation even when the previous listener throws', () => {
-  const { commands, settings, select, focus, source, flyTo, view } = session();
+  const { commands, reveal, settings, select, focus, source, flyTo, view } = session();
   select.mockImplementationOnce(() => {
     commands.apply({ ...settings, scene: 'routed-plan' }, 'navigate');
     throw new Error('previous document');
   });
   flyTo.mockClear();
-  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  commands.follow(view().plan, 'retryAddr');
+  expect(reveal).not.toHaveBeenCalled();
   expect(source()).toMatchObject({ plan: { preset: 'routed-plan' }, error: null });
   expect(focus).not.toHaveBeenCalledWith('request');
   expect(flyTo).toHaveBeenCalledOnce();
@@ -306,30 +312,33 @@ it('stops Follow on navigation even when the previous listener throws', () => {
 });
 
 it('reports a rejected step change without moving to the requested target', () => {
-  const { commands, view, flyTo, focus } = session();
+  const { commands, reveal, view, flyTo, focus } = session();
   focus.mockImplementationOnce(() => {
     throw new Error('focus rejected');
   });
   flyTo.mockClear();
-  expect(commands.follow(view().plan, 'retryAddr')).toBe(0);
+  commands.follow(view().plan, 'retryAddr');
+  expect(reveal).not.toHaveBeenCalled();
   expect(view().error).toMatch(/Could not focus.*focus rejected/);
   expect(flyTo).not.toHaveBeenCalled();
   commands.dispose();
 });
 
 it('restores a fresh copy of the active edition with no pending commands after a benchmark', () => {
-  const { commands, view, settings, select, clearSelection } = session();
+  const { commands, reveal, view, settings, select, clearSelection } = session();
   commands.editPlan(view().plan, 'Inverted');
   const previous = view().plan;
   const stop = commands.subscribeFrame(() => {});
-  expect(commands.follow(previous, 'retryAddr')).toBe(0);
+  commands.follow(previous, 'retryAddr');
+  expect(reveal).not.toHaveBeenCalled();
   stop();
   commands.apply(settings, 'restore');
   expect(view()).toMatchObject({ plan: { revision: 'Inverted' }, trace: null, error: null });
   expect(view().plan).not.toBe(previous);
   expect(view().plan.diagram.containerId).not.toBe(previous.diagram.containerId);
   expect(clearSelection).toHaveBeenCalledOnce();
-  expect(commands.follow(previous, 'retryAddr')).toBe(0);
+  commands.follow(previous, 'retryAddr');
+  expect(reveal).not.toHaveBeenCalled();
   expect(select).not.toHaveBeenCalled();
   commands.dispose();
 });

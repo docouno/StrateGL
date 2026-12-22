@@ -85,7 +85,46 @@ export function Workbench({
     }
   }, [notice]);
 
-  const revealStep = useEffectEvent((width: number) => focusPlan(width));
+  const change = useCallback(
+    (patch: Partial<Settings>) => {
+      if (measurement.current) {
+        return;
+      }
+      const previous = latest.current;
+      const next = { ...previous, ...patch };
+      if (isPlan(next.scene)) {
+        next.mode = 'plan';
+      } else {
+        if (isPlan(previous.scene) && !patch.mode) {
+          next.mode = mapMode.current;
+        }
+        mapMode.current = next.mode;
+      }
+      latest.current = next;
+      setSettings(next);
+      writeLocation(next);
+      session?.apply(next);
+    },
+    [session],
+  );
+
+  const returnFocus = useCallback(() => {
+    const target = failed ? controlsButton.current : session?.surface;
+    target?.focus({ preventScroll: true });
+  }, [failed, session]);
+
+  const revealPlan = useEffectEvent((widthCss: number) => {
+    setMetricsOpen(false);
+    // Close only if the drawer would obscure the centered sheet or step.
+    if (
+      settings.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
+    ) {
+      change({ drawer: 'closed' });
+    }
+    returnFocus();
+  });
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
@@ -119,7 +158,7 @@ export function Workbench({
               setSource(next);
             }
           },
-          (width) => revealStep(width),
+          (width) => revealPlan(width),
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since
@@ -150,34 +189,6 @@ export function Workbench({
     },
     [report],
   );
-
-  const change = useCallback(
-    (patch: Partial<Settings>) => {
-      if (measurement.current) {
-        return;
-      }
-      const previous = latest.current;
-      const next = { ...previous, ...patch };
-      if (isPlan(next.scene)) {
-        next.mode = 'plan';
-      } else {
-        if (isPlan(previous.scene) && !patch.mode) {
-          next.mode = mapMode.current;
-        }
-        mapMode.current = next.mode;
-      }
-      latest.current = next;
-      setSettings(next);
-      writeLocation(next);
-      session?.apply(next);
-    },
-    [session],
-  );
-
-  const returnFocus = useCallback(() => {
-    const target = failed ? controlsButton.current : session?.surface;
-    target?.focus({ preventScroll: true });
-  }, [failed, session]);
 
   useEffect(() => {
     function restoreLocation() {
@@ -260,19 +271,6 @@ export function Workbench({
       change({ drawer: 'closed' });
       session.surface.focus({ preventScroll: true });
     }
-  }
-
-  function focusPlan(widthCss: number) {
-    setMetricsOpen(false);
-    // Close only if the drawer would obscure the centered sheet or step.
-    if (
-      settings.drawer !== 'closed' &&
-      panel.current &&
-      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
-    ) {
-      change({ drawer: 'closed' });
-    }
-    returnFocus();
   }
 
   async function benchmark() {
@@ -366,7 +364,6 @@ export function Workbench({
           key={source.plan.diagram.geometryRevision}
           session={session}
           plan={source.plan}
-          onFocused={focusPlan}
         />
       )}
       <h1 className="brand">
@@ -377,12 +374,9 @@ export function Workbench({
       </h1>
       {!running && !failed && source?.kind === 'diagram' && source.overview && (
         <button
+          key={source.plan.diagram.containerId}
           className="plan-overview"
-          onClick={() => {
-            if (session) {
-              focusPlan(session.readPlan(source.plan));
-            }
-          }}
+          onClick={() => session?.readPlan(source.plan)}
         >
           Overview · Zoom in to read
         </button>
@@ -512,7 +506,6 @@ export function Workbench({
                   )
                 }
                 source={source}
-                onPlanFocused={focusPlan}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}

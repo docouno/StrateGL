@@ -86,7 +86,7 @@ export function openSession(
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
-  onKeyboardReveal: (width: number) => void,
+  onPlanReveal: (width: number) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
@@ -181,8 +181,7 @@ export function openSession(
           next.containerId === prepared.diagram.containerId &&
           !stepVisible(engine, host, prepared, next)
         ) {
-          const width = readPlan(engine, host, prepared, next.id);
-          onKeyboardReveal(width);
+          onPlanReveal(readPlan(engine, host, prepared, next.id));
         }
       },
     },
@@ -603,11 +602,11 @@ export function openSession(
 
   function read(plan: Plan, id?: string) {
     if (!canRead(plan)) {
-      return 0;
+      return;
     }
     if (id !== undefined) {
       if (!plan.diagram.steps.some((step) => step.id === id)) {
-        return 0;
+        return;
       }
       const { interaction } = engine;
       const selected = () => interaction.selection.length === 1 && interaction.selection[0] === id;
@@ -616,7 +615,7 @@ export function openSession(
         notice = interactionError(() => interaction.setFocus(id)) ?? notice;
       }
       if (!canRead(plan)) {
-        return 0;
+        return;
       }
       const focused = selected() && interaction.focusedId === id;
       if (notice && source?.kind === 'diagram') {
@@ -626,10 +625,12 @@ export function openSession(
         });
       }
       if (!focused) {
-        return 0;
+        return;
       }
     }
-    return canRead(plan) ? readPlan(engine, host, plan, id) : 0;
+    if (canRead(plan)) {
+      onPlanReveal(readPlan(engine, host, plan, id));
+    }
   }
 
   function applySettings(settings: Settings, action: Action) {
@@ -739,16 +740,20 @@ export function openSession(
       }
     },
     fitPlan(plan: Plan) {
-      return canRead(plan) ? fitPlan(engine, host, plan) : 0;
+      if (canRead(plan)) {
+        onPlanReveal(fitPlan(engine, host, plan));
+      }
     },
     readPlan: read,
     follow(plan: DrakonPlan, id: string) {
       if (!canRead(plan)) {
-        return 0;
+        return;
       }
       const { selection } = engine.interaction;
       const target = plan.algorithm.targets.get(id);
-      return target && selection.length === 1 && selection[0] === id ? read(plan, target.id) : 0;
+      if (target && selection.length === 1 && selection[0] === id) {
+        read(plan, target.id);
+      }
     },
     revoke() {
       if (prepared?.kind === 'graph') {

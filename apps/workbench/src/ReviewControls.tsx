@@ -20,15 +20,7 @@ const facts: Record<Scenario, string> = {
   Retry: 'The first load fails. Wait, then try A again.',
 };
 
-export function FollowAddress({
-  session,
-  plan,
-  onFocused,
-}: {
-  session: WorkbenchSession;
-  plan: DrakonPlan;
-  onFocused: (width: number) => void;
-}) {
+export function FollowAddress({ session, plan }: { session: WorkbenchSession; plan: DrakonPlan }) {
   const { interaction } = session.engine;
   const id = useSyncExternalStore(interaction.subscribe, () => {
     const ids = interaction.selection;
@@ -38,16 +30,7 @@ export function FollowAddress({
   return (
     <div className="follow-address" role="status">
       {id && target && (
-        <button
-          key={id}
-          className="primary"
-          onClick={() => {
-            const width = session.follow(plan, id);
-            if (width) {
-              onFocused(width);
-            }
-          }}
-        >
+        <button key={id} className="primary" onClick={() => session.follow(plan, id)}>
           Follow to {target.text}
         </button>
       )}
@@ -58,20 +41,12 @@ export function FollowAddress({
 export function ReviewControls({
   source,
   session,
-  onFocused,
 }: {
   source: ReviewView;
   session: WorkbenchSession;
-  onFocused: ((width: number) => void) | undefined;
 }) {
   const { plan, trace } = source;
   const { branches, targets } = plan.algorithm;
-  function read(id?: string) {
-    const width = session.readPlan(plan, id);
-    if (width) {
-      onFocused?.(width);
-    }
-  }
   return (
     <div className="plan-actions review-actions">
       <fieldset>
@@ -115,23 +90,14 @@ export function ReviewControls({
           )}
         </fieldset>
         <div className="choices" role="group" aria-label="Sheet view">
-          <button
-            onClick={() => {
-              const width = session.fitPlan(plan);
-              if (width) {
-                onFocused?.(width);
-              }
-            }}
-          >
-            Fit
-          </button>
-          <button onClick={() => read()}>Read</button>
+          <button onClick={() => session.fitPlan(plan)}>Fit</button>
+          <button onClick={() => session.readPlan(plan)}>Read</button>
         </div>
         {trace && (
           <ol key={trace.scenario} className="visits" aria-label="Visits">
             {trace.visits.map(({ id, text, answer, target }, i) => (
               <li key={i}>
-                <button onClick={() => read(id)}>
+                <button onClick={() => session.readPlan(plan, id)}>
                   {target ? 'Address to ' + text : text}
                   {answer && <strong>{answer}</strong>}
                 </button>
@@ -144,7 +110,11 @@ export function ReviewControls({
           <legend>Branch names</legend>
           <div className="choices">
             {branches.map(({ id, text }) => (
-              <button key={id} aria-label={'Branch ' + text} onClick={() => read(id)}>
+              <button
+                key={id}
+                aria-label={'Branch ' + text}
+                onClick={() => session.readPlan(plan, id)}
+              >
                 {text}
               </button>
             ))}
@@ -154,7 +124,11 @@ export function ReviewControls({
           <legend>Addresses</legend>
           <div className="choices">
             {[...targets].map(([id, target]) => (
-              <button key={id} aria-label={'Address to ' + target.text} onClick={() => read(id)}>
+              <button
+                key={id}
+                aria-label={'Address to ' + target.text}
+                onClick={() => session.readPlan(plan, id)}
+              >
                 {target.text}
               </button>
             ))}

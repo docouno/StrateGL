@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { Fragment, useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
@@ -68,60 +68,53 @@ function EdgeControls({
   );
 }
 
-function PlanControls({
-  session,
-  source,
-  onFocused,
-}: {
-  session: WorkbenchSession;
-  source: ForkView;
-  onFocused: ((widthCss: number) => void) | undefined;
-}) {
-  function read(id?: string) {
-    const width = session.readPlan(source.plan, id);
-    onFocused?.(width);
-  }
+function PlanControls({ session, source }: { session: WorkbenchSession; source: ForkView }) {
+  const { plan } = source;
   return (
     <div className="plan-actions">
       <fieldset>
-        <legend>Revision {source.plan.revision}</legend>
+        <legend>Revision {plan.revision}</legend>
         <div className="choices">
-          <button onClick={() => session.editPlan(source.plan)}>
-            Switch to {source.plan.revision === 'A' ? 'B' : 'A'}
+          <button onClick={() => session.editPlan(plan)}>
+            Switch to {plan.revision === 'A' ? 'B' : 'A'}
           </button>
-          <button onClick={() => read()}>Read plan</button>
+          <button key={plan.diagram.containerId} onClick={() => session.readPlan(plan)}>
+            Read plan
+          </button>
         </div>
       </fieldset>
-      <fieldset>
-        <legend>Trace path</legend>
-        <div className="choices">
-          {([0, 1] as const).map((index) => (
+      <Fragment key={plan.diagram.containerId}>
+        <fieldset>
+          <legend>Trace path</legend>
+          <div className="choices">
+            {([0, 1] as const).map((index) => (
+              <button
+                key={index}
+                aria-pressed={source.branch === index}
+                onClick={() => session.tracePlan(plan, index)}
+              >
+                {plan.branches[index].exit}
+              </button>
+            ))}
             <button
-              key={index}
-              aria-pressed={source.branch === index}
-              onClick={() => session.tracePlan(source.plan, index)}
+              aria-pressed={source.branch === null}
+              onClick={() => session.tracePlan(plan, null)}
             >
-              {source.plan.branches[index].exit}
+              Clear
             </button>
-          ))}
-          <button
-            aria-pressed={source.branch === null}
-            onClick={() => session.tracePlan(source.plan, null)}
-          >
-            Clear
-          </button>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Go to step</legend>
-        <div className="choices plan-steps">
-          {source.plan.diagram.steps.map(({ id, text }) => (
-            <button key={id} onClick={() => read(id)}>
-              {text}
-            </button>
-          ))}
-        </div>
-      </fieldset>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Go to step</legend>
+          <div className="choices plan-steps">
+            {plan.diagram.steps.map(({ id, text }) => (
+              <button key={id} onClick={() => session.readPlan(plan, id)}>
+                {text}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      </Fragment>
     </div>
   );
 }
@@ -142,7 +135,6 @@ export function Controls({
   source,
   onRevoke,
   onReopen,
-  onPlanFocused,
 }: {
   settings: Settings;
   session: WorkbenchSession | null;
@@ -156,7 +148,6 @@ export function Controls({
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
-  onPlanFocused?: (widthCss: number) => void;
   onRun: () => void;
   download: string | null;
   status: string | null;
@@ -206,9 +197,9 @@ export function Controls({
         {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
             'trace' in source ? (
-              <ReviewControls session={session} source={source} onFocused={onPlanFocused} />
+              <ReviewControls session={session} source={source} />
             ) : (
-              <PlanControls session={session} source={source} onFocused={onPlanFocused} />
+              <PlanControls session={session} source={source} />
             )
           ) : (
             <p role="status">Diagram unavailable.</p>

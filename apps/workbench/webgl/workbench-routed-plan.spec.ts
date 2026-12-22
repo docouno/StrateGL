@@ -331,6 +331,24 @@ test('keeps overview and the chosen step clear of expanded metrics', async ({ pa
   );
 });
 
+test('cancels presses on the previous revision when switching the plan', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  for (const [command, revision] of [
+    ['No', 'B'],
+    ['Read plan', 'A'],
+    ['Ready?', 'B'],
+  ] as const) {
+    await button(page, command).hover();
+    await page.mouse.down();
+    await press(page, 'Switch to ' + revision);
+    await page.mouse.up();
+    await waitIdle(page);
+    await expect(button(page, 'Switch to ' + (revision === 'A' ? 'B' : 'A'))).toBeFocused();
+    await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    expect((await frame(page)).selection).toEqual([]);
+  }
+});
+
 test('uses the reading scale around each step in a narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 420 });
   await openApp(page, 'scene=routed-plan');
