@@ -645,6 +645,28 @@ test('keeps keyboard focus and the fitted title clear of controls on small scree
   expect(await frame(page)).toMatchObject({ selection: ['request'], focusedId: 'process' });
 });
 
+test('reveals keyboard focus and metrics over a narrow drawer', async ({ page }) => {
+  await page.setViewportSize({ width: 400, height: 400 });
+  await openApp(page, query);
+  const run = button(page, 'Run benchmark');
+  const hud = button(page, 'Performance and state');
+  const metrics = page.getByRole('region', { name: 'Renderer metrics' });
+  const exposed = (element: Element) => {
+    const { left, top, width, height } = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+  };
+  await run.press('Tab');
+  await expect(hud).toBeFocused();
+  await expect(hud).toHaveCSS('outline-style', 'solid');
+  expect(await hud.evaluate(exposed)).toBe(true);
+  await page.keyboard.press('Enter');
+  expect(await metrics.evaluate(exposed)).toBe(true);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Shift+Tab');
+  await expect(run).toBeFocused();
+  expect(await run.evaluate(exposed)).toBe(true);
+});
+
 test('keeps the overview command usable above expanded metrics with an address selected', async ({
   page,
 }) => {

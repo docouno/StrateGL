@@ -96,6 +96,11 @@ a:focus-visible {
   width: min(350px, calc(100vw - 32px));
   bottom: 16px;
 }
+/* The HUD follows the drawer in the tab order. On small screens they
+   can overlap. Keep the focused control and its metrics visible. */
+.panel.open ~ .perf-hud:focus-within {
+  z-index: 3;
+}
 .panel nav {
   display: flex;
   flex: none;
