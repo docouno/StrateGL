@@ -2349,9 +2349,10 @@ export function installEngine(
   function publishScene(
     previous: ExplicitSceneBinding | null,
     next: ExplicitSceneBinding,
-    changingPack = false,
+    action: 'open' | 'replace' | 'worldPack',
     expectedPatch = patchGeneration,
   ): void {
+    const changingPack = action === 'worldPack';
     const token = lifetime;
     const revision = generation;
     const labelRev = labelRevision;
@@ -2439,6 +2440,14 @@ export function installEngine(
       }
     }
 
+    function rejectInitial(): void {
+      // A nested installation, even of the same snapshot, owns the surface
+      // now. Changing labels alone leaves this installation responsible.
+      if (!disposed && token === lifetime && generation === revision && current()) {
+        revoke();
+      }
+    }
+
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.source);
@@ -2486,6 +2495,7 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
+      const publish = presentation!.publishScene;
       renderer.commitSceneChunks(
         () => {
           if (replacingPlacement || changingPack) {
@@ -2515,7 +2525,7 @@ export function installEngine(
           }
         },
         false,
-        presentation!.publishScene,
+        action === 'open' ? () => publish(rejectInitial) : publish,
       );
     });
   }
@@ -2807,6 +2817,7 @@ export function installEngine(
         ...(accessibilityOptions?.label !== undefined && { label: accessibilityOptions.label }),
         ...(accessibilityOptions?.describeTarget !== undefined && {
           describeTarget: accessibilityOptions.describeTarget,
+          deferDescription: () => backend!.hasBindings(),
         }),
         ...(accessibilityOptions?.formatAnnouncement !== undefined && {
           formatAnnouncement: accessibilityOptions.formatAnnouncement,
@@ -3117,7 +3128,7 @@ export function installEngine(
           'Scene changed during preparation',
         );
         check(!borrowed.has(next), 'Scene is already mounted');
-        publishScene(null, prepared, false);
+        publishScene(null, prepared, 'replace');
       } finally {
         if (detached && !scene && !graphHost.active) {
           presentation?.flush();
@@ -3126,7 +3137,7 @@ export function installEngine(
       return;
     }
     if (current?.kind === 'explicit') {
-      publishScene(current, prepared, false, expectedPatch);
+      publishScene(current, prepared, 'replace', expectedPatch);
       return;
     }
     if (controller !== null && pyramid === null && current === null) {
@@ -3134,7 +3145,7 @@ export function installEngine(
         scene === null && !graphHost.active && world === currentWorld,
         'Scene changed during preparation',
       );
-      publishScene(null, prepared, false);
+      publishScene(null, prepared, 'replace');
       return;
     }
     check(
@@ -3165,7 +3176,7 @@ export function installEngine(
       throw error;
     }
     if (!disposed && id === lifetime && revision === generation && !backendFailed()) {
-      publishScene(null, prepared);
+      publishScene(null, prepared, 'open');
     }
   }
 
@@ -3372,7 +3383,7 @@ export function installEngine(
       }
       check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
       generation++;
-      publishScene(current, prepared, true, expectedPatch);
+      publishScene(current, prepared, 'worldPack', expectedPatch);
     },
     setViewMode(mode) {
       alive();

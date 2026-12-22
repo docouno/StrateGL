@@ -87,6 +87,7 @@ it('keeps frame interruption and resolve tracking on the engine-owned backend', 
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = create(canvas as unknown as HTMLCanvasElement);
     expect(backend).not.toHaveProperty('interruptDraw');
+    expect(backend).not.toHaveProperty('hasBindings');
     expect(backend).not.toHaveProperty('enteredResolve');
     expect(backend).not.toHaveProperty('didEnterResolve');
     backend.dispose();
@@ -511,6 +512,7 @@ function graphSurface() {
     resizeDrawingBuffer() {
       return false;
     },
+    hasBindings: () => false,
     didEnterResolve: () => false,
     interruptDraw() {},
     dispose() {},

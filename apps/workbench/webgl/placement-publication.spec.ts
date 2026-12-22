@@ -224,3 +224,115 @@ test('a subscriber can reopen a different placement during WebGL restoration', a
   expect(proof.updates).toEqual([{ state: 'ready', v: 19, minV: 19 }]);
   expect(proof.after).toEqual({ state: 'ready', v: 1, minV: 1 });
 });
+
+test('reports an initial description error outside WebGL and can reopen the editor', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const reopen = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    lab.engine.dispose();
+    const failure = new Error('Description failed');
+    let uploading = false;
+    const calls: boolean[] = [];
+    const engine = lab.mount({
+      scene,
+      placement: options,
+      accessibility: {
+        describeTarget(target) {
+          calls.push(uploading);
+          if (target.id === 'n0') {
+            throw failure;
+          }
+          return 'Custom ' + target.id;
+        },
+      },
+    });
+    const name = () =>
+      lab.host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
+    return () => {
+      engine.setScene(null);
+      let during;
+      lab.afterUpload = () => {
+        delete lab.afterUpload;
+        uploading = true;
+        try {
+          engine.interaction.setFocus('n0');
+          during = name();
+        } finally {
+          uploading = false;
+        }
+      };
+      let reported = false;
+      try {
+        engine.setScene(scene, { placement: options });
+      } catch (error) {
+        if (error !== failure) {
+          throw error;
+        }
+        reported = true;
+      }
+      const failed = {
+        state: engine.getStats().state,
+        editor: !!engine.placement,
+        trees: lab.host.querySelectorAll('[role=tree]').length,
+      };
+      engine.setScene(scene, { placement: options });
+      lab.step();
+      engine.interaction.setFocus('n1');
+      return { reported, during, failed, name: name(), editor: !!engine.placement, calls };
+    };
+  });
+  await startFrames(page);
+  expect(await reopen.evaluate((run) => run())).toEqual({
+    reported: true,
+    during: 'Node n0, in root',
+    failed: { state: 'ready', editor: false, trees: 0 },
+    name: 'Custom n1',
+    editor: true,
+    calls: [false, false],
+  });
+});
+
+test('a subscriber error after reopening leaves the committed placement undoable', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate((target) => {
+    const lab = window.runtimeLab;
+    const { engine } = lab;
+    const { scene, options } = window.placementLab;
+    const change = engine.placement!.move('n0', target);
+    if (!change.ok) {
+      throw new Error('Expected to move n0');
+    }
+    const initial = engine.placement!.save();
+    lab.step();
+    engine.setScene(null);
+    const failure = new Error('Subscription failed');
+    let reported = false;
+    let observed;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      const stop = engine.interaction.subscribe(() => {
+        stop();
+        observed = engine.placement!.get('n0')?.slot.localV;
+        throw failure;
+      });
+      engine.interaction.setFocus('n0');
+    };
+    try {
+      engine.setScene(scene, { placement: { ...options, initial } });
+    } catch (error) {
+      if (error !== failure) {
+        throw error;
+      }
+      reported = true;
+    }
+    lab.step();
+    const restored = engine.placement!.undo(change.transaction).ok;
+    return { reported, observed, restored, v: engine.placement!.get('n0')?.slot.localV };
+  }, destination);
+  expect(result).toEqual({ reported: true, observed: 19, restored: true, v: 1 });
+});

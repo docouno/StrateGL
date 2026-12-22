@@ -51,6 +51,7 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
+  hasBindings(): boolean;
   didEnterResolve(): boolean;
   interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
@@ -725,6 +726,9 @@ function createBackend(
   };
 
   const scene = {
+    hasBindings() {
+      return bindingOwner !== null;
+    },
     didEnterResolve() {
       return enteredResolve;
     },

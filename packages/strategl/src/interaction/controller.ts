@@ -483,7 +483,7 @@ export interface InteractionPresentation {
   /** Stage the bound catalog's contours without calling host formatters. */
   flushHighlights(): void;
   /** Notify observers once the renderer accepts the replacement. */
-  publishScene(this: void): void;
+  publishScene(this: void, rejectInitial?: () => void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
   /** Stage address changes before publishing the replacement object rows. */
@@ -797,7 +797,7 @@ export function createInteractionControllerWithLifetime(
     });
   }
 
-  function runDrained(fn: () => void): void {
+  function runDrained(fn: () => void, onError?: () => void): void {
     if (pendingScene || !isLive()) {
       return;
     }
@@ -807,6 +807,7 @@ export function createInteractionControllerWithLifetime(
       if (!drainFailed) {
         drainFailed = true;
         drainError = error;
+        onError?.();
       }
     }
   }
@@ -829,7 +830,7 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
-  function drain(): void {
+  function drain(rejectInitial?: () => void): void {
     if (pendingScene) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
@@ -872,9 +873,11 @@ export function createInteractionControllerWithLifetime(
           dirtySubscribe = false;
           refreshingAccessibility = true;
           for (const refresh of accessibilityListeners) {
-            runDrained(refresh);
+            runDrained(refresh, rejectInitial);
           }
           refreshingAccessibility = false;
+          // Subscriber exceptions cannot undo an accepted installation.
+          rejectInitial = undefined;
           releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
@@ -1443,10 +1446,10 @@ export function createInteractionControllerWithLifetime(
       }
       throw new RangeError('Scene changed during preparation');
     },
-    publishScene() {
+    publishScene(rejectInitial) {
       if (pendingScene) {
         pendingScene = undefined;
-        drain();
+        drain(rejectInitial);
       }
     },
     flushHighlights,

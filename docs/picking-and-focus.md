@@ -135,7 +135,9 @@ Omit `selection` or `hover` to let the controller own that field. Use `defaultSe
 
 When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. This prevents a stale hit from reaching the application.
 
-Use `subscribe()` to observe committed state, including scene replacement. Synchronous lookups and the placement editor switch to the new coordinates together. If a command changes focus or selection during upload, the active ARIA item updates immediately. When the application is already formatting a description or announcement, the item uses its built-in name until the formatter returns.
+Use `subscribe()` to observe committed state, including scene replacement. Synchronous lookups and the placement editor switch to the new coordinates together. If a command changes focus or selection during upload, the active ARIA item updates immediately. It uses its built-in name until the renderer releases its WebGL bindings and any running formatter for that controller returns. The engine can then call `describeTarget` for the final name.
+
+If `describeTarget` throws while `setScene` is reopening a cleared surface or leaving a pyramid, the call propagates the error and removes the failed installation. A newer scene opened by the formatter stays active, even if it uses the same snapshot. Once the scene reaches subscribers, a subscriber error leaves it installed.
 
 Subscribers and live announcements wait for the renderer to accept the replacement, including its highlights. During WebGL startup or recovery, this can take until the backend reaches `ready`. A later replacement supersedes the pending one. A terminal upload failure clears the targets without announcing an intermediate scene.
 

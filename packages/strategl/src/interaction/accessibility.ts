@@ -149,6 +149,7 @@ export interface PreparedAccessibilityOptions {
 
 type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
   readonly controller: BaseController;
+  readonly deferDescription?: () => boolean;
 };
 
 export function validateAccessibilityOptions(
@@ -443,6 +444,7 @@ export function attachRuntimeAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
+  const deferDescription = onAttach && options.deferDescription;
   const fallbackName = (target: FocusTargetInfo) =>
     (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target);
   const displayName = (target: FocusTargetInfo): string => {
@@ -928,7 +930,10 @@ export function attachRuntimeAccessibility(
         return;
       }
       try {
-        name = fallback ? fallbackName(target) : displayName(target);
+        // Commands during an upload still need the new active item. Call the
+        // host after upload so its exception reaches the application.
+        const provisional = deferDescription?.() && awaitingScene(controller);
+        name = fallback || provisional ? fallbackName(target) : displayName(target);
       } catch (error) {
         descriptionFailure = { error };
       }
