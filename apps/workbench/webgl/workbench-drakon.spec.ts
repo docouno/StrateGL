@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { expect, frame, openApp, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
 
 const query = 'scene=drakon&mode=plan&drawer=controls';
@@ -326,6 +326,77 @@ test.describe('selecting an address near the top edge', () => {
       await centered(page, 'process');
     });
   }
+});
+
+test.describe('held touch on a sheet command', () => {
+  test.use({ viewport, hasTouch: true });
+
+  async function midpoint(target: Locator) {
+    await expect(target).toBeInViewport({ ratio: 1 });
+    const { x, y, width, height } = (await target.boundingBox())!;
+    return { x: x + width / 2, y: y + height / 2 };
+  }
+
+  async function touchAcrossKey(
+    page: Page,
+    point: { x: number; y: number },
+    command: string,
+    end: 'touchEnd' | 'touchCancel' = 'touchEnd',
+  ) {
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await press(page, command);
+      await cdp.send('Input.dispatchTouchEvent', { type: end, touchPoints: [] });
+      await waitIdle(page);
+    } finally {
+      await cdp.detach();
+    }
+  }
+
+  test('does not follow a different address selected during the touch', async ({ page }) => {
+    await openApp(page, query);
+    const header = await midpoint(page.locator('.follow-address'));
+    await touchAcrossKey(page, header, 'Address to Request');
+    await centered(page, 'retryAddr');
+    await touchAcrossKey(page, header, 'Address to Process');
+    await centered(page, 'processAddr');
+    await button(page, 'Follow to Process').tap();
+    await centered(page, 'process');
+  });
+
+  test('allows a fresh tap after cancellation on the heading', async ({ page }) => {
+    await openApp(page, query);
+    const header = await midpoint(page.locator('.follow-address'));
+    await touchAcrossKey(page, header, 'Address to Request', 'touchCancel');
+    await button(page, 'Follow to Request').tap();
+    await centered(page, 'request');
+  });
+
+  test('does not activate a visit that moved under the finger', async ({ page }) => {
+    await openApp(page, query);
+    await touchAcrossKey(page, await midpoint(button(page, 'Branch Request')), 'Late');
+    await expect(button(page, 'Late')).toBeFocused();
+    expect((await frame(page)).selection).toEqual([]);
+    await page.getByRole('list', { name: 'Visits' }).getByRole('button', { name: 'Load A' }).tap();
+    await centered(page, 'load');
+  });
+
+  test('does not press a button revealed over the sheet', async ({ page }) => {
+    await openApp(page, query);
+    const point = await midpoint(button(page, 'Guarded'));
+    await press(page, 'Close panel');
+    await touchAcrossKey(page, point, 'Controls');
+    await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('does not reverse a revision switch on the other sheet', async ({ page }) => {
+    await openApp(page, 'scene=routed-plan&drawer=controls');
+    await touchAcrossKey(page, await midpoint(button(page, 'Switch to B')), 'Switch to B');
+    await expect(button(page, 'Switch to A')).toBeFocused();
+    await button(page, 'Switch to A').tap();
+    await expect(button(page, 'Switch to B')).toBeVisible();
+  });
 });
 
 for (const stage of ['selection', 'focus'] as const) {

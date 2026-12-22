@@ -1,4 +1,5 @@
 import {
+  type TouchEvent as ReactTouchEvent,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -29,6 +30,32 @@ function writeLocation(settings: Settings) {
     '',
     location.pathname + serializeSettings(settings) + location.hash,
   );
+}
+
+// A keyboard command can move or replace a sheet button under a finger.
+// The original node receives touchend even after removal. Cancel there
+// before the browser sends a mouse press and click to the new button.
+function finishSheetTouch(event: TouchEvent) {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || target !== event.target) {
+    return;
+  }
+  target.removeEventListener('touchend', finishSheetTouch);
+  target.removeEventListener('touchcancel', finishSheetTouch);
+  if (event.type === 'touchend' && event.cancelable) {
+    const end = event.changedTouches[0]!;
+    const hit = document.elementFromPoint(end.clientX, end.clientY);
+    if (!target.isConnected || target.closest('button') !== hit?.closest('button')) {
+      event.preventDefault();
+    }
+  }
+}
+
+function guardSheetTouch({ target }: ReactTouchEvent) {
+  if (target instanceof HTMLElement) {
+    target.addEventListener('touchend', finishSheetTouch);
+    target.addEventListener('touchcancel', finishSheetTouch);
+  }
 }
 
 const importBenchmark = () => import('./benchmark.js');
@@ -353,7 +380,10 @@ export function Workbench({
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
-    <main aria-label="StrateGL Workbench">
+    <main
+      aria-label="StrateGL Workbench"
+      onTouchStart={isPlan(settings.scene) ? guardSheetTouch : undefined}
+    >
       <div className="graph-host" ref={host} inert={running || failed} />
       <header className="brand">
         <h1>
