@@ -684,3 +684,192 @@ it.each([5, 64])(
     }
   },
 );
+
+it.each(['u', 'v'] as const)(
+  'reaches a free margin through another room after losing half steps on %s',
+  (axis) => {
+    for (const size of [3, 5]) {
+      const children = rooms(size * size);
+      for (const high of [false, true]) {
+        const v = high ? 3 : 0;
+        const port: Port =
+          axis === 'u'
+            ? { id: 'port', side: high ? 'vMax' : 'vMin', u: 2, v, z: 0 }
+            : { id: 'port', side: high ? 'uMax' : 'uMin', u: v, v: 2, z: 0 };
+        const graph: LayoutGraph = {
+          containers: [root, ...children],
+          nodes: children.map(({ id: containerId }, i) => ({
+            id: 's' + i,
+            containerId,
+            footprint: [3, 3],
+            ports: [port],
+          })),
+          edges: connect('s' + (axis === 'u' ? 1 : size), 's' + (size + 1)),
+          landmarks: [],
+        };
+        for (const offset of [2 ** 52, -(2 ** 52) - 64]) {
+          const layout = layoutGraph(graph, {
+            ...tight,
+            padding: size - 1,
+            origin: { u: 0, v: 0, [axis]: offset },
+            placementMode: () => 'continuous',
+          });
+          // A turn one unit beyond the row reaches both ports in at most
+          // nine units on either side, five across and two half steps.
+          const points = route(layout, [24, 4]);
+          expect(
+            points.some(
+              (p) => p[axis] - offset < size - 1 || p[axis] - offset > size - 1 + size * 5,
+            ),
+          ).toBe(true);
+        }
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'turns onto a lane between two shelves across %s rooms',
+  (mode) => {
+    const side = (left: boolean): Port => ({
+      id: 'port',
+      side: left ? 'uMax' : 'uMin',
+      u: left ? 1 : 0,
+      v: 2.5,
+      z: 0,
+    });
+    const top = (u: number): Port => ({ id: 'port', side: 'vMin', u, v: 0, z: 0 });
+    function site(
+      containerId: string,
+      id: string,
+      width: number,
+      height: number,
+      port?: Port,
+    ): LayoutGraph['nodes'][number] {
+      return { id, containerId, footprint: [width, height], ports: port ? [port] : [] };
+    }
+    for (const left of [false, true]) {
+      for (const right of [false, true]) {
+        const turns = Number(left) + Number(right);
+        if (!turns) {
+          continue;
+        }
+        for (const name of ['A', 'Z']) {
+          const graph: LayoutGraph = {
+            containers: [root, ...rooms(3)],
+            nodes: [
+              site('c0', left ? name : 'al', 1, 4, side(true)),
+              site('c0', 'ar', 2, 1),
+              site('c0', left ? 'ab' : name, 4, 2, top(3)),
+              site('c1', 'bt', 4, 3),
+              site('c1', 'bb', 4, 3),
+              site('c2', 'cl', 2, 1),
+              site('c2', right ? 'C' : 'cr', 1, 4, side(false)),
+              site('c2', right ? 'cb' : 'C', 4, 2, top(1)),
+            ],
+            edges: connect(name, 'C'),
+            landmarks: [],
+          };
+          for (const u of [2 ** 52, -(2 ** 52) - 64, 2 ** 52 - 8, ...(turns === 1 ? [0] : [])]) {
+            const layout = layoutGraph(graph, {
+              ...tight,
+              origin: { u, v: 0 },
+              placementMode: () => mode,
+            });
+            const limit: [number, number] = [13 + 1.5 * turns, 2 + turns];
+            const points = route(layout, limit);
+            expect(metrics(points)).toEqual(limit);
+            const index = prepareRouteIndex(layout);
+            const doors = routeEdgePath(index, 'go').doors;
+            expect(doors).toHaveLength(mode === 'docked' ? 2 : 0);
+            expect(routeEdgePath(index, 'back').doors).toEqual(doors.toReversed());
+          }
+        }
+      }
+    }
+  },
+);
+
+it('extends both approaches past overhanging shelves before turning onto a lower crossing', () => {
+  const node = (
+    room: number,
+    id: string,
+    width: number,
+    height: number,
+    side?: 'uMin' | 'uMax',
+  ): LayoutGraph['nodes'][number] => ({
+    id,
+    containerId: 'c' + room,
+    footprint: [width, height],
+    ports: side ? [{ id: 'port', side, u: side === 'uMin' ? 0 : width, v: 5.5, z: 0 }] : [],
+  });
+  const graph: LayoutGraph = {
+    containers: [root, ...rooms(3)],
+    nodes: [
+      node(0, 'A', 1, 6, 'uMax'),
+      node(0, 'a1', 2, 4),
+      node(0, 'a2', 2, 1),
+      node(0, 'a3', 7, 4),
+      node(1, 'b1', 7, 3),
+      node(1, 'b2', 7, 7),
+      node(2, 'c1x', 2, 1),
+      node(2, 'c2x', 2, 4),
+      node(2, 'C', 1, 6, 'uMin'),
+      node(2, 'c3', 7, 4),
+    ],
+    edges: connect('A', 'C'),
+    landmarks: [],
+  };
+  for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+    const layout = layoutGraph(graph, {
+      ...tight,
+      origin: { u, v: 0 },
+      placementMode: () => 'continuous',
+    });
+    const points = route(layout, [27, 4]);
+    expect(metrics(points)).toEqual([27, 4]);
+  }
+});
+
+it('excludes the addressed room before choosing the nearest crossing', () => {
+  const sizes = [
+    [2, 1],
+    [1, 5],
+    [2, 5],
+    [3, 5],
+    [3, 5],
+    [1, 5],
+    [3, 2],
+    [4, 5],
+    [2, 5],
+  ] as const;
+  for (const name of ['A', 'Z']) {
+    const graph: LayoutGraph = {
+      containers: [
+        root,
+        ...rooms(9).map((child, i) =>
+          i === 6
+            ? { ...child, ports: [{ id: 'port', side: 'vMax' as const, u: 2.5, v: 4, z: 0 }] }
+            : child,
+        ),
+      ],
+      nodes: sizes.map((footprint, i) => ({
+        id: i === 5 ? name : 'n' + i,
+        containerId: 'c' + i,
+        footprint,
+        ports: i === 5 ? [{ id: 'port', side: 'vMin', u: 0, v: 0, z: 0 }] : [],
+      })),
+      edges: connect(name, 'c6'),
+      landmarks: [],
+    };
+    const layout = layoutGraph(graph, {
+      ...tight,
+      padding: 1,
+      origin: { u: 0, v: 2 ** 52 - 8 },
+      placementMode: () => 'continuous',
+    });
+    // At u=11.5 the ray would run inside the addressed room. The
+    // parallel lane at u=10.5 stays on the near side of its wall.
+    route(layout, [12.5, 4]);
+  }
+});

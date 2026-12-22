@@ -285,7 +285,17 @@ export function rayPath(
       return;
     }
   }
-  const visited = new Set(paths.flat());
+  return checkLegs(points, a, b, lca, new Set(paths.flat()), doors);
+}
+
+function checkLegs(
+  points: Point[],
+  a: End,
+  b: End,
+  lca: Region,
+  visited: ReadonlySet<Region>,
+  doors?: LayoutContact[],
+) {
   for (let i = 1; i < points.length; i++) {
     const from = i === 1 ? a : undefined,
       to = i === points.length - 1 ? b : undefined;
@@ -318,10 +328,19 @@ function confined(end: End, axis: Axis) {
   return sign(end.side) > 0 ? box[axis] < grid[axis] + 2 * (n - 1) : box[axis] > grid[axis];
 }
 
+interface Ray {
+  readonly vertex: { readonly point: Point };
+  readonly side: End['side'];
+  readonly roundedToPortal: boolean;
+  readonly container: boolean;
+  readonly region: Region;
+  readonly pivoted?: boolean;
+}
+
 // Find the first obstruction on the fixed normal. Crossing a wall
 // and turning on it are separate checks. The sweep excludes turns.
 function obstruction(
-  end: End,
+  end: Ray,
   root: Region,
   visited: ReadonlySet<Region>,
   until: number,
@@ -400,8 +419,8 @@ interface Exclusion {
 // each rejected lane. Each obstacle excludes a closed interval.
 // Measure distances in the sweep direction, relative to the first port.
 function clearLane(
-  a: End,
-  b: End,
+  a: Ray,
+  b: Ray,
   root: Region,
   visited: ReadonlySet<Region>,
   start: number,
@@ -413,23 +432,24 @@ function clearLane(
     d = sign(a.side);
   const p = a.vertex.point,
     q = b.vertex.point;
-  const at = (world: number) => d * (world - p[axis]);
+  const origin = Math.trunc(p[axis]);
+  const at = (world: number) => d * (world - origin);
   const low = Math.min(p[other], q[other]),
     high = Math.max(p[other], q[other]);
   const intervals: Exclusion[] = [];
   let min = at(start),
     max = Math.min(
-      limit,
-      at(a.side !== b.side ? q[axis] : d > 0 ? far(root.box, axis) : root.box[axis]),
+      limit + at(p[axis]),
+      at(!b.pivoted && a.side !== b.side ? q[axis] : d > 0 ? far(root.box, axis) : root.box[axis]),
     );
   if (min >= max) {
     return;
   }
-  // The two available lengths bound the transverse sweep. Approaches
-  // in the opposite direction get shorter as the lane advances.
-  for (const end of [a, b]) {
+  // A pivoted approach is free to turn either way. Cover both
+  // directions in one sweep and exclude a turn of zero length.
+  const clip = (end: Ray) => {
     const outward = sign(end.side) === d;
-    const edge = obstruction(end, root, visited, p[axis] + d * (outward ? max : min), budget);
+    const edge = obstruction(end, root, visited, origin + d * (outward ? max : min), budget);
     if (edge !== undefined) {
       if (outward) {
         max = Math.min(max, at(edge));
@@ -437,12 +457,28 @@ function clearLane(
         min = Math.max(min, at(edge) + 0.5);
       }
     }
-    if (min >= max || budget.exhausted) {
-      return;
-    }
+  };
+  clip(a);
+  if (min >= max || budget.exhausted) {
+    return;
   }
-  const left = p[axis] + d * min,
-    right = p[axis] + d * max;
+  if (b.pivoted) {
+    const hinge = at(q[axis]);
+    intervals.push({ lo: hinge, hi: hinge });
+    if (hinge < max) {
+      clip(b);
+    }
+    if (hinge > min) {
+      clip({ ...b, side: walls[axis][d > 0 ? 0 : 1] });
+    }
+  } else {
+    clip(b);
+  }
+  if (min >= max || budget.exhausted) {
+    return;
+  }
+  const left = origin + d * min,
+    right = origin + d * max;
   const pending = [root];
   while (pending.length) {
     if (!budget.inspect()) {
@@ -461,6 +497,8 @@ function clearLane(
       if (
         !r ||
         (!r.tile && !visited.has(r)) ||
+        (a.container && r === a.region) ||
+        (b.container && r === b.region) ||
         box[other] === low ||
         box[other] === high ||
         far(box, other) === low ||
@@ -509,8 +547,8 @@ function clearLane(
     return;
   }
   const pos = nearest(intervals, min, max, at(-d * 2 ** 52), at(d * 2 ** 52));
-  if (pos !== undefined && at(p[axis] + d * pos) === pos) {
-    return p[axis] + d * pos;
+  if (pos !== undefined && at(origin + d * pos) === pos) {
+    return origin + d * pos;
   }
 }
 
@@ -585,20 +623,20 @@ function* intersect(
 
 // A longer approach to a clear lane can beat a perimeter route. Compare
 // complete paths before committing the crossings of this alternative.
-export function parallelPath(
+function directLane(
   a: End,
   b: End,
   paths: Region[][],
   lca: Region,
-  path: { score: number; bends: number } | undefined,
-  regions: number,
+  path: Cost | undefined,
+  budget: Comparison,
   doors?: LayoutContact[],
 ): Point[] | undefined {
   const axis = axisOf(a.side),
     other = across(axis);
   const p = a.vertex.point,
     q = b.vertex.point;
-  if (!lca.rows?.length || axis !== axisOf(b.side) || p[other] === q[other]) {
+  if (axis !== axisOf(b.side) || p[other] === q[other]) {
     return;
   }
   const dir = sign(a.side),
@@ -614,11 +652,6 @@ export function parallelPath(
     const ahead = delta > 0 ? b : a;
     const at = delta > 0 ? p[other] : q[other];
     if (at >= ahead.box[other] && at <= far(ahead.box, other)) {
-      return;
-    }
-  }
-  for (const e of [a, b]) {
-    if (e.container && e.region.tile && !e.region.tile.ports.has(e.port)) {
       return;
     }
   }
@@ -639,7 +672,7 @@ export function parallelPath(
   if (path && (minimum > path.score || (minimum === path.score && path.bends <= 2))) {
     return;
   }
-  const budget = new Comparison(path ? regions : 0);
+
   const visited = new Set(paths.flat());
   const tested =
     !Number.isInteger(next) &&
@@ -707,4 +740,224 @@ export function parallelPath(
     }
     return [p, x, y, q];
   }
+}
+
+// Find the next representable grid line even when a half-step
+// would round back onto the point or the port uses a decimal offset.
+function advance(value: number, dir: number) {
+  const base = Math.floor(2 * dir * value) / 2;
+  return dir * (base + 0.5 > base ? base + 0.5 : base + 1);
+}
+
+// A normal may need to turn before reaching a common lane. The first
+// and last landings inside the room see different sides of its shelves.
+// Clip the latter at the first obstruction, including reserved cells.
+function* approaches(
+  end: End,
+  axis: Axis,
+  lca: Region,
+  visited: ReadonlySet<Region>,
+  budget: Comparison,
+) {
+  const p = end.vertex.point;
+  if (axisOf(end.side) === axis) {
+    yield p;
+    return;
+  }
+  const other = across(axis),
+    d = sign(end.side);
+  const entered = end.container ? end.region.tile?.ports.get(end.port)?.to : undefined;
+  const box = end.container ? entered?.box : end.region.box;
+  const edge = box && (d > 0 ? far(box, other) : box[other]);
+  const point = (at: number) => ({ ...p, [other]: at });
+  let near = advance(p[other], d);
+  // An open seam can be crossed, but a turn on it is forbidden.
+  if (edge === near && (!end.container || entered?.region)) {
+    near = advance(near, d);
+  }
+  if (
+    near <= lca.box[other] ||
+    near >= far(lca.box, other) ||
+    ((end.container || Math.abs(near - p[other]) > 0.5) &&
+      !visible(p, point(near), end, undefined, lca, visited, undefined, budget))
+  ) {
+    return;
+  }
+  yield point(near);
+  if (edge === undefined || d * (edge - near) <= 0 || budget.exhausted) {
+    return;
+  }
+  const stop = obstruction(end, lca, visited, edge, budget) ?? edge;
+  const last = advance(stop, -d);
+  if (!budget.exhausted && d * (last - near) > 0) {
+    yield point(last);
+  }
+}
+
+function pivot(end: End, point: Point, side: End['side']): Ray {
+  return { ...end, vertex: { point }, side, roundedToPortal: false, pivoted: true };
+}
+
+// Aim toward the other turn. On a shared projection, facing
+// ports favor the interior. Parallel exits favor the nearer rim.
+function turnOrder(a: End, b: End, axis: Axis, box: Box) {
+  const x = a.vertex.point[axis],
+    y = b.vertex.point[axis];
+  const nearLow = x - box[axis] <= far(box, axis) - x;
+  const lowFirst = x === y ? nearLow === (a.side === b.side) : x > y;
+  const sides = walls[axis];
+  return lowFirst ? sides : [sides[1], sides[0]];
+}
+
+function joinTurns(
+  a: End,
+  b: End,
+  paths: Region[][],
+  lca: Region,
+  path: Cost | undefined,
+  budget: Comparison,
+  shift: Point | undefined,
+  doors?: LayoutContact[],
+) {
+  const p = a.vertex.point,
+    q = b.vertex.point;
+  // Equal axes already have their half-step lanes at ordinary scale.
+  // An addressed room opens onto the contact network directly.
+  // Limit optional interior approaches to sites where a pivot can
+  // save a bend. A missing route must always get the full sweep.
+  const parallel = axisOf(a.side) === axisOf(b.side);
+  if (!shift && parallel) {
+    return;
+  }
+  const bends = parallel ? 4 : 3;
+  if (
+    path &&
+    (a.container ||
+      b.container ||
+      path.bends <= bends ||
+      path.score < Math.abs(p.u - q.u) + Math.abs(p.v - q.v) + bends)
+  ) {
+    return;
+  }
+  const visited = new Set(paths.flat());
+  // Favor the axis with half steps, then the shorter sweep.
+  const vFirst = shift ? !!shift.u : Math.abs(p.u - q.u) > Math.abs(p.v - q.v);
+  const axes: Axis[] = vFirst ? ['v', 'u'] : ['u', 'v'];
+  for (const axis of axes) {
+    const other = across(axis);
+    if (axisOf(a.side) === axis && axisOf(b.side) === axis) {
+      continue;
+    }
+    for (const start of approaches(a, axis, lca, visited, budget)) {
+      for (const end of approaches(b, axis, lca, visited, budget)) {
+        if (budget.exhausted) {
+          return;
+        }
+        if (start[other] === end[other]) {
+          continue;
+        }
+        const directions =
+          start === p ? [a.side] : end === q ? [b.side] : turnOrder(a, b, axis, lca.box);
+        const base =
+          Math.abs(start[other] - p[other]) +
+          Math.abs(end[other] - q[other]) +
+          Math.abs(end[other] - start[other]);
+
+        const improves = (pos: number) => {
+          const cost = base + bends + Math.abs(pos - start[axis]) + Math.abs(pos - end[axis]);
+          return !path || cost <= path.score;
+        };
+        for (const side of directions) {
+          const left = start === p ? a : pivot(a, start, side),
+            right = end === q ? b : pivot(b, end, side);
+          const [from, to] = end === q ? ([right, left] as const) : ([left, right] as const);
+          const origin = from.vertex.point[axis],
+            d = sign(side);
+          const first = advance(origin, d);
+          if (!improves(first)) {
+            continue;
+          }
+          const limit = path
+            ? (path.score - base - bends + d * (to.vertex.point[axis] - origin)) * 0.5 + 0.5
+            : Infinity;
+          const lane = clearLane(from, to, lca, visited, first, limit, budget);
+          if (lane === undefined || !improves(lane)) {
+            continue;
+          }
+          const points = [p];
+          if (start !== p) {
+            points.push(start);
+          }
+          points.push({ ...start, [axis]: lane }, { ...end, [axis]: lane });
+          if (end !== q) {
+            points.push(end);
+          }
+          points.push(q);
+          if (reenters(points, a, 0, 1) || reenters(points, b, points.length - 1, -1)) {
+            continue;
+          }
+          if (checkLegs(points, a, b, lca, visited, doors)) {
+            return points;
+          }
+        }
+      }
+    }
+  }
+}
+
+// The central three legs form a simple path. Only an added port leg
+// can meet a nonadjacent leg. Check both ends, including the closed
+// rectangle of an addressed room even where it has a door.
+function reenters(points: Point[], end: End, index: number, step: number) {
+  const p = points[index]!,
+    tip = points[index + step]!;
+  const { box } = end;
+  for (let i = index + 2 * step; points[i + step]; i += step) {
+    const x = points[i]!,
+      y = points[i + step]!;
+    const hit = (u: number, v: number, right: number, bottom: number) =>
+      Math.max(x.u, y.u) >= u &&
+      Math.min(x.u, y.u) <= right &&
+      Math.max(x.v, y.v) >= v &&
+      Math.min(x.v, y.v) <= bottom;
+    if (end.container && hit(box.u, box.v, far(box, 'u'), far(box, 'v'))) {
+      return true;
+    }
+    if (
+      hit(Math.min(p.u, tip.u), Math.min(p.v, tip.v), Math.max(p.u, tip.u), Math.max(p.v, tip.v))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface Cost {
+  readonly score: number;
+  readonly bends: number;
+}
+export function parallelPath(
+  a: End,
+  b: End,
+  paths: Region[][],
+  lca: Region,
+  path: Cost | undefined,
+  regions: number,
+  shift: Point | undefined,
+  doors?: LayoutContact[],
+): Point[] | undefined {
+  if (!lca.rows?.length) {
+    return;
+  }
+  for (const end of [a, b]) {
+    if (end.container && end.region.tile && !end.region.tile.ports.has(end.port)) {
+      return;
+    }
+  }
+  const budget = new Comparison(path ? regions : 0);
+  const direct = directLane(a, b, paths, lca, path, budget, doors);
+  if (direct || budget.exhausted) {
+    return direct;
+  }
+  return joinTurns(a, b, paths, lca, path, budget, shift, doors);
 }

@@ -265,7 +265,7 @@ export function traceAnchors(
   };
   // Only a failed shifted contact path needs the additional approaches.
   const path = find(false) ?? (shift && lca.rows ? find(true) : undefined);
-  const alternative = accept(parallelPath(a, b, paths, lca, path, regions, doors));
+  const alternative = accept(parallelPath(a, b, paths, lca, path, regions, shift, doors));
   if (alternative) {
     return alternative;
   }
