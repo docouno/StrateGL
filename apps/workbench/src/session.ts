@@ -718,6 +718,29 @@ export function openSession(
     get specimenSource(): SpecimenSource | null {
       return prepared?.kind === 'diagram' ? null : (prepared?.specimenSource ?? null);
     },
+    focusSpecimen(id: string) {
+      const owner = prepared;
+      if (
+        (source?.kind !== 'placed' && source?.kind !== 'graph') ||
+        !live() ||
+        !engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })
+      ) {
+        return false;
+      }
+      // Cancel any pending return to a hidden graph target. A focus
+      // subscriber may navigate while the card is still handling the click.
+      const { interaction } = engine;
+      if (interaction.focusedId !== id) {
+        const notice = interactionError(() => interaction.setFocus(null));
+        if (!live() || prepared !== owner) {
+          return false;
+        }
+        if (notice) {
+          publish({ ...source, error: 'Notification failed. ' + notice });
+        }
+      }
+      return interaction.focusedId === null || interaction.focusedId === id;
+    },
     get sceneFrameId() {
       return sceneFrameId;
     },

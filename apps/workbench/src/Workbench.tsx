@@ -250,12 +250,8 @@ export function Workbench({
   }, [change, failed, returnFocus, session]);
 
   function focusEntity(id: string) {
-    if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
+    if (!session?.focusSpecimen(id) || latest.current !== settings) {
       return;
-    }
-    // Choosing another specimen cancels any pending return to a hidden graph target.
-    if (session.engine.interaction.focusedId !== id) {
-      session.engine.interaction.setFocus(null);
     }
     const rect = session.surface.getBoundingClientRect();
     const cardPanel = panel.current?.getBoundingClientRect();

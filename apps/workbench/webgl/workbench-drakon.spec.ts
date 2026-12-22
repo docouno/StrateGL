@@ -501,11 +501,41 @@ test('keeps the incoming drawer when a step selection navigates to the review', 
     });
   });
   await press(page, 'Apply');
+  await expectReviewDrawer(page);
+});
+
+test('keeps the incoming drawer when an asset loses focus and opens the review', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 720 });
+  for (const fail of [true, false]) {
+    await openApp(page, 'scene=multi-footprint&drawer=assets&motion=reduce');
+    await page.evaluate((fail) => {
+      const interaction = window.appTrace.interaction!();
+      interaction.setFocus('root');
+      const stop = interaction.subscribe(() => {
+        if (interaction.focusedId === null) {
+          stop();
+          history.pushState(null, '', '?scene=drakon&drawer=controls&night=0');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+          if (fail) {
+            throw new Error('outgoing asset listener');
+          }
+        }
+      });
+    }, fail);
+    await page.locator('.specimen-card:enabled').first().press('Enter');
+    await waitIdle(page);
+    await expectReviewDrawer(page);
+  }
+});
+
+async function expectReviewDrawer(page: Page) {
   await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
   await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('application')).not.toBeFocused();
   expect(new URL(page.url()).searchParams.get('drawer')).toBe('controls');
-});
+}
 
 async function visibleControl(page: Page) {
   const focused = page.locator(':focus');
