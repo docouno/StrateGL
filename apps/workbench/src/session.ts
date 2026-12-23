@@ -386,6 +386,45 @@ export function openSession(
   resetView(initial);
   sceneFrameId = engine.getStats().frameId;
 
+  function replacePlacement(install: () => void, sameGraph: boolean) {
+    // Both snapshots share the controller. It publishes the new targets
+    // before propagating a subscriber error, even with identical IDs and
+    // bounds. Later selection and focus changes can notify separately.
+    const { interaction } = engine;
+    const edgeId = sameGraph ? engine.highlightedEdgeId : null;
+    let published = false;
+    function change(command: () => void) {
+      try {
+        command();
+      } catch (error) {
+        if (!published || engine.interaction !== interaction) {
+          throw error;
+        }
+        reportError(error);
+      }
+    }
+
+    const stop = interaction.subscribe(() => {
+      published = true;
+    });
+    try {
+      change(install);
+    } finally {
+      stop();
+    }
+    if (!active || engine.getStats().state === 'failed') {
+      return;
+    }
+    if (!sameGraph) {
+      change(() => interaction.clearSelection());
+      change(() => interaction.setFocus(null));
+    }
+    change(() => interaction.setHover(null));
+    if (edgeId !== null) {
+      engine.setEdgeHighlight(edgeId);
+    }
+  }
+
   function installSource(settings: Settings, replace: boolean, restoring: boolean) {
     const next = replace ? prepareSource(settings, ++grant, onMapAbort) : prepared;
     if (!next) {
@@ -433,9 +472,13 @@ export function openSession(
       installPlan(next, restorePlan, restoring);
       return;
     }
-    const edgeId = sameGraph ? engine.highlightedEdgeId : null;
     if (next.kind === 'placed') {
-      engine.setScene(next.snapshot, sceneOptions(next, settings));
+      const install = () => engine.setScene(next.snapshot, sceneOptions(next, settings));
+      if (localChange) {
+        replacePlacement(install, sameGraph);
+      } else {
+        install();
+      }
     } else {
       // The outgoing map still owns its abort callbacks during setGraph.
       // The new graph starts asynchronously after the handoff.
@@ -447,17 +490,6 @@ export function openSession(
     if (leavingMap && source?.kind === 'precomputed') {
       // A map without pending reads has no abort callback.
       publish(null);
-    }
-    if (localChange) {
-      // setScene cancels gestures and retains known IDs across placements.
-      if (!sameGraph) {
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-      }
-      engine.interaction.setHover(null);
-      if (edgeId !== null) {
-        engine.setEdgeHighlight(edgeId);
-      }
     }
     if (leavingMap || next.kind === 'graph') {
       hud.clearFrame();
@@ -473,6 +505,8 @@ export function openSession(
   }
 
   // The benchmark owns the scene between frame subscriptions too.
+  // A lost context pauses drawing, but the live sheet can still
+  // receive its selection, camera and path before the next frame.
   function currentPlan() {
     return source?.kind === 'diagram' &&
       source.plan === prepared &&
@@ -481,7 +515,7 @@ export function openSession(
       !editPhase &&
       !frameListener &&
       !stateListener &&
-      backend === 'ready'
+      backend !== 'failed'
       ? source
       : null;
   }
@@ -517,7 +551,6 @@ export function openSession(
     if (verifyPlan()?.plan !== sheet.plan) {
       return;
     }
-    readPlan(engine, host, sheet.plan, focus ?? undefined);
     if (sheet.branch !== null) {
       tracePlan(sheet.branch);
     }
@@ -526,9 +559,10 @@ export function openSession(
         return;
       }
     }
-    if (focus !== null) {
-      stepCommand(sheet.plan, focus, 'setFocus');
+    if (focus !== null && !stepCommand(sheet.plan, focus, 'setFocus')) {
+      return;
     }
+    readPlan(engine, host, sheet.plan);
   }
 
   function installPlan(next: Plan, previous: PlanState | null, restoring = false) {
@@ -604,7 +638,7 @@ export function openSession(
 
   function editPlan() {
     const current = currentPlan();
-    if (!current) {
+    if (!current || backend !== 'ready') {
       return;
     }
     const { plan, draft } = current;

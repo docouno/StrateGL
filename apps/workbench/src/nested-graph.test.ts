@@ -14,7 +14,12 @@ vi.mock(import('strategl/layout'), async (original) => {
 
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
-  interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
+  interaction: {
+    clearSelection: vi.fn(),
+    setFocus: vi.fn(),
+    setHover: vi.fn(),
+    subscribe: () => () => {},
+  },
   fitBounds: vi.fn(),
   highlightedEdgeId: null as string | null,
   setEdgeHighlight: vi.fn<(id: string | null) => void>(),

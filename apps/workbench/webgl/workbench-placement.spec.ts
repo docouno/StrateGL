@@ -132,6 +132,68 @@ test('changes view in place and clears shared IDs only when switching graphs', a
   expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
 });
 
+test('follows the published map when an interaction subscriber throws', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const errors = await page.evaluateHandle(() => {
+    const observed: string[] = [];
+    const failure = new Error('Interaction subscriber failed');
+    window.addEventListener('error', (event) => {
+      if (event.error === failure) {
+        observed.push(failure.message);
+        event.preventDefault();
+      }
+    });
+    const { interaction } = window.appTrace.engine!;
+    let replaced = false;
+    const stop = interaction.subscribe(() => {
+      if (!replaced && interaction.getTarget('bar')?.bounds.minU === 16) {
+        replaced = true;
+        throw failure;
+      }
+      if (
+        interaction.getTarget('direct') &&
+        !interaction.selection.length &&
+        interaction.focusedId === 'marker'
+      ) {
+        throw failure;
+      }
+      if (interaction.getTarget('hall')) {
+        stop();
+        throw failure;
+      }
+    });
+    return observed;
+  });
+  await button(page, 'Separated').click();
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  // The next preset also contains marker. Clearing selection notifies
+  // the subscriber after installation and before focus is reset.
+  const scene = page.getByLabel('Scene preset');
+  await scene.selectOption('nested-graph');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('nested-graph');
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await scene.selectOption('shared-corridors');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('shared-corridors');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button(page, 'Inner')).toHaveCount(0);
+  await button(page, 'A').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('A');
+  expect(await errors.jsonValue()).toEqual(Array(3).fill('Interaction subscriber failed'));
+  await errors.dispose();
+});
+
 test('keeps installed commands if a scene notification fails', async ({ page }) => {
   await openApp(page, preset + '&placement=docked');
   await selectMarker(page);
@@ -250,16 +312,7 @@ test('keeps edited flowcharts and map placements independent', async ({ page }) 
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
 });
 
-test('keeps the edited sheet usable when installing a placed map fails', async ({ page }) => {
-  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
-  const scene = page.getByLabel('Scene preset');
-  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
-  await button(page, 'Issue refund · C').click();
-  await button(page, 'No → C').click();
-  const draft = (await editor.inputValue()).replace('Issue refund', 'Send refund');
-  await editor.fill(draft);
-  await waitIdle(page);
-  const before = await frame(page);
+async function rejectPlacedMap(page: Page) {
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
@@ -272,9 +325,21 @@ test('keeps the edited sheet usable when installing a placed map fails', async (
       Reflect.apply(install, engine, args);
     };
   });
-  await scene.selectOption('placement-modes');
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
   await expect(page.getByRole('alert')).toBeVisible();
-  await expect(scene).toHaveValue('mermaid-flowchart');
+  await expect(page.getByLabel('Scene preset')).toHaveValue('mermaid-flowchart');
+}
+
+test('keeps the edited sheet usable when installing a placed map fails', async ({ page }) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  await button(page, 'Issue refund · C').click();
+  await button(page, 'No → C').click();
+  const draft = (await editor.inputValue()).replace('Issue refund', 'Send refund');
+  await editor.fill(draft);
+  await waitIdle(page);
+  const before = await frame(page);
+  await rejectPlacedMap(page);
   await expect(editor).toHaveValue(draft);
   await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
   await waitIdle(page);
@@ -288,6 +353,61 @@ test('keeps the edited sheet usable when installing a placed map fails', async (
   await button(page, 'Apply').click();
   await waitIdle(page);
   await expect(button(page, 'Send refund · C')).toBeVisible();
+});
+
+test('resumes reading at the selection without keyboard focus after a rejected map', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 700 });
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls&motion=reduce');
+  await button(page, 'Issue refund · C').press('Enter');
+  await page.getByRole('application').press('Escape');
+  await button(page, 'Controls').press('Enter');
+  await waitIdle(page);
+  const before = await frame(page);
+  expect(before).toMatchObject({ selection: ['C'], focusedId: null });
+  await rejectPlacedMap(page);
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: null,
+    origin: before.origin,
+  });
+});
+
+test('recovers the reading state when a map is rejected during context loss', async ({ page }) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls&motion=reduce');
+  await button(page, 'Issue refund · C').click();
+  await button(page, 'No → C').click();
+  await waitIdle(page);
+  const before = await frame(page);
+  const extension = await page.evaluateHandle(() => {
+    const [context] = window.appTrace.contexts;
+    return context!.getExtension('WEBGL_lose_context')!;
+  });
+  await extension.evaluate((ext) => ext.loseContext());
+  await page.waitForFunction(() => window.appTrace.states.at(-1) === 'lost');
+  await rejectPlacedMap(page);
+  await extension.evaluate((ext) => ext.restoreContext());
+  await page.waitForFunction(() => window.appTrace.states.at(-1) === 'ready');
+  const loss = await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    const unexpected = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+    const count = trace.losses;
+    trace.losses = 0;
+    trace.errors.length = 0;
+    return { count, unexpected };
+  });
+  expect(loss).toEqual({ count: 1, unexpected: [] });
+  await waitIdle(page);
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: 'C',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
 });
 
 for (const mode of ['plan', 'isometric'] as const) {
