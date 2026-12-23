@@ -82,6 +82,19 @@ function writeLocation(settings: Settings) {
   );
 }
 
+function updateSettings(previous: Settings, patch: Partial<Settings>, mapMode: Settings['mode']) {
+  const next = { ...previous, ...patch };
+  if (isPlan(next.scene)) {
+    next.mode = 'plan';
+  } else if (isPlan(previous.scene) && !patch.mode) {
+    next.mode = mapMode;
+  }
+  if (next.scene !== 'placement-modes') {
+    next.placement = defaultSettings.placement;
+  }
+  return next;
+}
+
 // Changing presets can put a new control under a finger, even when
 // the touch started on the map or on a different kind of control.
 // The original node receives touchend even after removal. Cancel there
@@ -156,8 +169,8 @@ export function Workbench({
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
-  const pending = useRef<{ settings: Settings; action: SettingsAction } | null>(null);
-  const applying = useRef<Settings | null>(null);
+  const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction } | null>(null);
+  const applying = useRef(false);
 
   // Root reads and cancellations can synchronously navigate again. Compare
   // each request against the last installed scene, including on failure.
@@ -167,11 +180,15 @@ export function Workbench({
     if (applying.current || !pending.current || target.editing) {
       return;
     }
+    applying.current = true;
+    setError(null);
     try {
       while (pending.current) {
-        const { settings: next, action } = pending.current;
-        applying.current = next;
+        // A control triggered during rollback must not retry the rejected
+        // preset. Resolve its changes only once the previous request settles.
+        const { patch, action } = pending.current;
         pending.current = null;
+        const next = updateSettings(latest.current, patch, mapMode.current);
         try {
           // A sheet fits beside the incoming drawer. Commit its width first.
           if (next.drawer !== latest.current.drawer) {
@@ -185,10 +202,9 @@ export function Workbench({
           if (!pending.current && (action === 'change' || isPlan(next.scene))) {
             writeLocation(next);
           }
-          setError(null);
         } catch (failure) {
           let message = errorMessage(failure);
-          if (action === 'restore' && next !== latest.current) {
+          if (action === 'restore' && patch !== latest.current) {
             // The benchmark replaced the live scene. Try the accepted
             // settings if the deferred navigation was rejected.
             try {
@@ -209,7 +225,7 @@ export function Workbench({
         }
       }
     } finally {
-      applying.current = null;
+      applying.current = false;
       setSettings(latest.current);
     }
   }, []);
@@ -230,18 +246,9 @@ export function Workbench({
       if (measurement.current && action !== 'navigate') {
         return;
       }
-      const previous = pending.current?.settings ?? applying.current ?? latest.current;
-      const next = { ...previous, ...patch };
-      if (isPlan(next.scene)) {
-        next.mode = 'plan';
-      } else if (isPlan(previous.scene) && !patch.mode) {
-        next.mode = mapMode.current;
-      }
-      if (next.scene !== 'placement-modes') {
-        next.placement = defaultSettings.placement;
-      }
       // Keep the panel usable while a failed restore is awaiting a retry.
       if (failed || (restoreFailed && action === 'change' && patch.drawer !== undefined)) {
+        const next = updateSettings(latest.current, patch, mapMode.current);
         if (failed && action === 'navigate') {
           session?.apply(next, action);
         }
@@ -252,9 +259,14 @@ export function Workbench({
         }
         return;
       }
-      const incoming = { settings: next, action };
+      const previous = pending.current?.patch;
+      const incoming = { patch: { ...previous, ...patch }, action };
       pending.current = incoming;
-      if (next.drawer !== previous.drawer || next.scene !== previous.scene) {
+      if (
+        (patch.drawer !== undefined &&
+          patch.drawer !== (previous?.drawer ?? latest.current.drawer)) ||
+        (patch.scene !== undefined && patch.scene !== (previous?.scene ?? latest.current.scene))
+      ) {
         blurEditor(panel.current);
       }
       if (pending.current === incoming && session && !measurement.current) {
@@ -320,17 +332,15 @@ export function Workbench({
           },
           (rightEdge) => revealPlan(rightEdge),
           {
-            incoming: () => pending.current?.settings,
+            incomingScene: () =>
+              pending.current ? (pending.current.patch.scene ?? latest.current.scene) : undefined,
             flush() {
               const request = pending.current;
               if (!owned || !request || measurement.current) {
                 return;
               }
               // The edit has already positioned this revision.
-              if (
-                request.action === 'navigate' &&
-                request.settings.scene === latest.current.scene
-              ) {
+              if (request.action === 'navigate' && request.patch.scene === latest.current.scene) {
                 request.action = 'change';
               }
               applyPending(owned);
@@ -490,7 +500,7 @@ export function Workbench({
         measurement.current = null;
         if (restore) {
           pending.current = {
-            settings: pending.current?.settings ?? latest.current,
+            patch: pending.current?.patch ?? latest.current,
             action: 'restore',
           };
         }

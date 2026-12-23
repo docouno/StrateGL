@@ -253,10 +253,21 @@ it('keeps the placement control, history and active session in sync across failu
       expect(location.search).toBe('?scene=placement-modes&placement=continuous&drawer=controls');
       expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
     }
-    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+    // Both commands arrive before the first request reports its failure.
+    // Only the two explicitly changed fields should survive it.
+    apply.mockImplementationOnce(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
+      reject();
+    });
+    fireEvent.click(dock);
     expect(apply).toHaveBeenLastCalledWith(
-      expect.objectContaining({ placement: 'continuous' }),
+      expect.objectContaining({ placement: 'continuous', night: false, mode: 'plan' }),
       'change',
+    );
+    expect(screen.getByRole('alert').textContent).toContain('Placement failed');
+    expect(location.search).toBe(
+      '?scene=placement-modes&placement=continuous&mode=plan&drawer=controls&night=0',
     );
     history.replaceState(null, '', base + '&placement=continuous&mode=plan');
     fireEvent.popState(window);

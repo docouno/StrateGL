@@ -538,7 +538,9 @@ test('returns to the selected DRAKON visit after a rejected map and clears it on
   expect((await frame(page)).stats.edgeHighlight).toBeNull();
 });
 
-test('keeps the edited sheet usable when installing a placed map fails', async ({ page }) => {
+test('keeps the edited sheet usable when a theme change follows a rejected map', async ({
+  page,
+}) => {
   await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
   const editor = page.getByRole('textbox', { name: 'Mermaid source' });
   await button(page, 'Issue refund · C').click();
@@ -547,7 +549,29 @@ test('keeps the edited sheet usable when installing a placed map fails', async (
   await editor.fill(draft);
   await waitIdle(page);
   const before = await frame(page);
+  await button(page, 'Light').evaluate((light: HTMLButtonElement) => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      Reflect.apply(install, engine, args);
+      // The restored sheet gets its own interaction controller.
+      const scene = args[0];
+      if (scene && typeof scene === 'object' && 'kind' in scene && scene.kind === 'diagram') {
+        engine.setScene = install;
+        const stop = engine.interaction.subscribe(() => {
+          if (engine.interaction.selection.includes('C')) {
+            stop();
+            light.click();
+          }
+        });
+      }
+    };
+  });
   await rejectPlacedMap(page);
+  await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+  const url = new URL(page.url());
+  expect(url.searchParams.get('scene')).toBe('mermaid-flowchart');
+  expect(url.searchParams.get('night')).toBe('0');
   await expect(editor).toHaveValue(draft);
   await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
   await waitIdle(page);
