@@ -147,7 +147,8 @@ test('follows the published map when an interaction subscriber throws', async ({
         throw failure;
       }
       if (
-        interaction.getTarget('bar') &&
+        interaction.getTarget('marker') &&
+        !interaction.getTarget('bar') &&
         !interaction.selection.length &&
         interaction.focusedId === 'marker'
       ) {
@@ -170,8 +171,8 @@ test('follows the published map when an interaction subscriber throws', async ({
   await expect(page.getByRole('alert')).toContainText(
     'Notification failed. Interaction subscriber failed',
   );
-  // The next preset also contains marker. Clearing selection notifies
-  // the subscriber before installation and before focus is reset.
+  // Both maps contain marker. A subscriber can throw while clearing
+  // the retained selection after installation, before focus is reset.
   const scene = page.getByLabel('Scene preset');
   await scene.selectOption('nested-graph');
   await waitIdle(page);
@@ -385,13 +386,28 @@ test('retains the selection and focus only on the confirmed map after a rejected
   const picker = page.getByLabel('Scene preset');
   const current = () => page.evaluate(() => window.appTrace.scene!.geometryRevision);
   const revision = await current();
+  // A subscriber may keep a selection on the live map. Rejecting a
+  // different map must never tell it the selection has been cleared.
+  const unsubscribe = await page.evaluateHandle(() => {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      if (!interaction.selection.length) {
+        stop();
+        interaction.select('marker');
+      }
+    });
+    return stop;
+  });
   await refuseNextMap(page);
   await picker.selectOption('nested-graph');
   await expect(page.getByRole('alert')).toBeVisible();
-  await waitIdle(page);
   expect(page.url()).toBe(old);
+  await waitIdle(page);
+  await unsubscribe.evaluate((stop) => stop());
+  await unsubscribe.dispose();
   await expect(picker).toHaveValue('placement-modes');
   expect(await current()).toBe(revision);
+  expect(await page.evaluate(() => window.appTrace.selectionChanges)).toBe(1);
   expect(await frame(page)).toMatchObject({
     selection: ['marker'],
     focusedId: 'marker',
@@ -626,12 +642,22 @@ for (const mode of ['plan', 'isometric'] as const) {
       await expect(button(page, 'Inner')).toHaveAttribute('aria-pressed', 'true');
       await expect(status).toHaveText(label + 'hidden');
     }
-    await collapse();
-    expect(await zoomTo(page, 12)).toMatchObject({
-      selection: ['marker'],
-      focusedId: 'marker',
-      stats: { detail: 'full', edgeHighlight: { edgeId: 'Inner', status: 'shown' } },
-    });
+    for (const reject of [false, true]) {
+      await collapse();
+      if (reject) {
+        await refuseNextMap(page);
+        await page.getByLabel('Scene preset').selectOption('nested-graph');
+        await expect(page.getByRole('alert')).toBeVisible();
+        await waitIdle(page);
+      }
+      expect(await zoomTo(page, 12)).toMatchObject({
+        selection: ['marker'],
+        focusedId: 'marker',
+        stats: { detail: 'full', edgeHighlight: { edgeId: 'Inner', status: 'shown' } },
+      });
+      await page.getByRole('application').press('Enter');
+      await expect.poll(async () => (await frame(page)).selection).toEqual(['marker']);
+    }
     await collapse();
     await button(page, 'Separated').click();
     await expect(status).toHaveText(label + 'shown');

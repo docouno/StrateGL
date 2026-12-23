@@ -677,7 +677,6 @@ export function openSession(
     if (!live()) {
       return;
     }
-    let notice: string | null = null;
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
       // An abort listener can reopen a map or install a sheet. Cancel
       // active reads first, then detach any controller the listener left.
@@ -697,34 +696,6 @@ export function openSession(
       if (!live()) {
         return;
       }
-    } else if (
-      !keep &&
-      next !== prepared &&
-      (prepared?.kind === 'placed' || prepared?.kind === 'diagram') &&
-      (next.kind === 'placed' || next.kind === 'diagram')
-    ) {
-      // A benchmark or a selection listener can leave the controller
-      // revoked. Its state is empty and no longer accepts commands.
-      const { interaction } = engine;
-      for (const clear of [
-        () => interaction.selection.length && interaction.clearSelection(),
-        () => interaction.focusedId !== null && interaction.setFocus(null),
-        () => interaction.hoveredId !== null && interaction.setHover(null),
-      ]) {
-        notice = interactionError(clear) ?? notice;
-        if (!live()) {
-          return;
-        }
-      }
-      // A listener can restore an old ID while clearing. Detach that
-      // controller before a different document can reuse the same ID.
-      const { selection, focusedId, hoveredId } = engine.interaction;
-      if (selection.length || focusedId !== null || hoveredId !== null) {
-        engine.setScene(null);
-        if (!live()) {
-          return;
-        }
-      }
     }
     if (next.kind === 'diagram') {
       const result = installPlan(next, undefined, restoring);
@@ -732,7 +703,7 @@ export function openSession(
         if (wasPrecomputed) {
           hud.clearFrame();
         }
-        publishInstalled(result.error ?? (notice && 'Notification failed. ' + notice));
+        publishInstalled(result.error);
       }
       return;
     }
@@ -745,6 +716,7 @@ export function openSession(
     }
     const token = engine.interaction.installation;
     let graph: GraphInstallation | undefined;
+    let notice: string | null = null;
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
@@ -770,6 +742,40 @@ export function openSession(
       notice = interactionError(() => engine.interaction.setHover(null)) ?? notice;
       if (edge !== null && live() && installed()) {
         notice = interactionError(() => engine.setEdgeHighlight(edge)) ?? notice;
+      }
+    } else if (
+      !keep &&
+      previous?.kind === 'placed' &&
+      next.kind === 'placed' &&
+      previous !== next
+    ) {
+      // Only a confirmed replacement can discard the old map's focus
+      // return. Clear retained IDs before publishing this preset. Each
+      // command can notify a subscriber that installs another scene.
+      const { interaction } = engine;
+      const current = () =>
+        live() && prepared === next && engine.interaction === interaction && installed();
+      for (const clear of [
+        () => interaction.selection.length && interaction.clearSelection(),
+        () => interaction.focusedId !== null && interaction.setFocus(null),
+        () => interaction.hoveredId !== null && interaction.setHover(null),
+      ]) {
+        if (!current()) {
+          break;
+        }
+        notice = interactionError(clear) ?? notice;
+      }
+      // If an outgoing listener put an ID back, retire its controller.
+      // Reuse the accepted snapshot without laying out the map again.
+      const { selection, focusedId, hoveredId } = interaction;
+      if ((selection.length || focusedId !== null || hoveredId !== null) && current()) {
+        notice =
+          interactionError(() => {
+            engine.setScene(null);
+            if (live() && prepared === next) {
+              engine.setScene(next.snapshot, sceneOptions(next, settings));
+            }
+          }) ?? notice;
       }
     }
     if (!live() || prepared !== next) {
@@ -1039,25 +1045,6 @@ export function openSession(
     }
   }
 
-  // Each command can notify a listener that installs another scene.
-  function restoreInteraction(
-    selection: readonly string[],
-    focus: string | null,
-    valid: () => boolean,
-  ) {
-    let notice: string | null = null;
-    for (const id of selection) {
-      if (!valid()) {
-        return notice;
-      }
-      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
-    }
-    if (focus !== null && valid()) {
-      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
-    }
-    return notice;
-  }
-
   // A map can fail after detaching a sheet. Restore the reading state
   // even if drawing is suspended until the WebGL context returns.
   function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
@@ -1071,7 +1058,16 @@ export function openSession(
     }
     const owner = engine.interaction;
     const valid = () => current(sheet.plan) && verifyPlan(view, owner) !== null;
-    const notice = restoreInteraction(selection, focus, valid);
+    let notice: string | null = null;
+    for (const id of selection) {
+      if (!valid()) {
+        return;
+      }
+      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
+    }
+    if (focus !== null && valid()) {
+      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
+    }
     if (valid()) {
       readPlan(engine, host, sheet.plan);
     }
@@ -1109,9 +1105,16 @@ export function openSession(
     if (replace || restoreSource) {
       const previous = source;
       const saved = prepared;
-      // Different presets may reuse IDs. Keep the outgoing reading
-      // position until the replacement has been accepted.
-      const { selection, focusedId } = engine.interaction;
+      // Leaving a sheet revokes its controller before a map can reuse
+      // its IDs. Keep the reading position in case the map is rejected.
+      const sheet =
+        !restoreScene && previous?.kind === 'diagram'
+          ? {
+              state: previous,
+              selection: engine.interaction.selection,
+              focus: engine.interaction.focusedId,
+            }
+          : null;
       try {
         installSource(settings, replace, restoreScene);
       } catch (error) {
@@ -1126,20 +1129,8 @@ export function openSession(
             publish({ kind: 'restore-failed', saved: savedPlan(previous) });
             engine.setScene(null);
             hud.clearFrame();
-          } else if (source !== previous && previous?.kind === 'diagram') {
-            resumeSheet(previous, selection, focusedId);
-          } else if (
-            source !== previous &&
-            previous?.kind === 'placed' &&
-            saved?.kind === 'placed'
-          ) {
-            const valid = () => live() && installedSnapshot(saved.snapshot);
-            const notice = restoreInteraction(selection, focusedId, valid);
-            if (valid()) {
-              publish(notice ? { ...previous, error: 'Notification failed. ' + notice } : previous);
-            } else if (live()) {
-              unavailable();
-            }
+          } else if (sheet && source !== previous) {
+            resumeSheet(sheet.state, sheet.selection, sheet.focus);
           } else if (source !== previous) {
             publish(previous);
           }
