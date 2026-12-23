@@ -1,7 +1,7 @@
 import { check } from '../guards.js';
 import { REF_RECORDS, refBytes } from '../layout/pyramid-format.js';
 import type { PyramidEntry, PyramidLimits, PyramidObject, PyramidPart } from '../layout/pyramid.js';
-import { captureMargin } from '../layout/route-index.js';
+import { captureShelves } from '../layout/route-index.js';
 import { physicalRegion, type PhysicalRegion } from './pyramid-region.js';
 
 /** The packet validator proves contiguous, sorted terminal intervals. */
@@ -143,7 +143,7 @@ export class PyramidResidency {
     if (part.summary.kind === 'primary' && !part.summary.leaf && part.childCount > 1) {
       // A technical group bounds all its children. The direct block
       // occupies its full leaf, including its own routing inset.
-      captureMargin(
+      captureShelves(
         this.regions.get(partId)!,
         part.children,
         ({ summary: { leaf, bounds } }) => {
@@ -153,7 +153,7 @@ export class PyramidResidency {
           const { minU: u, minV: v, maxU, maxV } = bounds;
           return { u, v, spanU: maxU - u, spanV: maxV - v };
         },
-        part.children.length === 2 && part.children.every((c) => c.summary.kind !== 'group'),
+        part.children.every((c) => c.summary.kind !== 'group'),
       );
     }
     this.parts.set(partId, part);
@@ -198,7 +198,7 @@ export class PyramidResidency {
     if (part.summary.kind === 'primary') {
       const region = this.regions.get(partId)!;
       delete region.envelope;
-      delete region.pair;
+      delete region.obstacles;
     }
     this.parts.delete(partId);
     this.revisions.delete(partId);

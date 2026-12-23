@@ -271,7 +271,7 @@ export function rayPath(
         return [p, q];
       }
       // A wide interval can still be clear beyond the last grid
-      // column or when both child rectangles are accounted for.
+      // column or across known shelves.
       const view = separatedView(a, b, paths, lca);
       if (!view) {
         return;
@@ -1015,6 +1015,27 @@ function siteRows(a: End, b?: End) {
     : maskedRows(items, interior(a.region), 1);
 }
 
+// The parent already holds a bounded shelf index when its children
+// fit in one part. Open only the two endpoint paths. Every other
+// rectangle, including an addressed room, stays opaque.
+function branchRows(parent: Region, path: Item[]): Row[] {
+  if (!parent.obstacles) {
+    return maskedRows(path, parent.envelope ?? interior(parent), 3);
+  }
+  const view = parent.obstacles.slice();
+  for (const item of path) {
+    if (!item.region) {
+      continue;
+    }
+    const i = first(view, (row) => row.top < item.box.v);
+    const row = view[i]!;
+    const items = row.items.slice();
+    items[first(items, (child) => child.box.u < item.box.u)] = item;
+    view[i] = { ...row, items };
+  }
+  return view;
+}
+
 // Reuse the same interval search on the two physical paths available
 // to both a complete separated map and the exact pyramid anchors.
 function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
@@ -1050,7 +1071,7 @@ function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
       if (parent === room) {
         items.push(item);
       } else {
-        parent.rows = maskedRows([item], parent.envelope ?? interior(parent), 3);
+        parent.rows = branchRows(parent, [item]);
       }
       if (item.region) {
         parent = item.region;
@@ -1058,7 +1079,7 @@ function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
     }
     return branch.reverse();
   });
-  room.rows = lca.pair ? rows(items) : maskedRows(items, lca.envelope ?? interior(lca), 3);
+  room.rows = branchRows(lca, items);
   return { room, paths: branches };
 }
 
@@ -1077,8 +1098,7 @@ export function parallelPath(
   accept: (points: Point[] | undefined, crossings?: LayoutContact[]) => Point[] | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  const boundedRows = !lca.rows;
-  if (boundedRows) {
+  if (!lca.rows) {
     if (!shift || path) {
       return;
     }
@@ -1092,7 +1112,7 @@ export function parallelPath(
     if (ray) {
       return ray;
     }
-  } else if (!lca.rows?.length && !shift) {
+  } else if (!lca.rows.length && !shift) {
     return;
   }
   for (const end of [a, b]) {
@@ -1106,7 +1126,7 @@ export function parallelPath(
   let crossings: LayoutContact[] | undefined;
   if (!path && shift) {
     const allowed = new Set(paths.flat());
-    const route = reach(a, b, lca, allowed, paths, boundedRows);
+    const route = reach(a, b, lca, allowed, paths);
     if (route) {
       crossings = doors && [];
       backup = accept(checkLegs(route.points, a, b, lca, allowed, crossings), crossings);

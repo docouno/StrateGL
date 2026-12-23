@@ -21,6 +21,7 @@ import { far, prepareRouteContacts, type Axis, type Tile } from './route-contact
 import { rows, type Row } from './route-ray.js';
 import { drain } from './steps.js';
 import { SLOT_PITCH } from './shelves.js';
+import { MAX_PRIMARY_CHILDREN } from './summary-partition.js';
 import {
   checkId,
   checkPort,
@@ -38,9 +39,8 @@ export interface Region extends Point {
   readonly box: Box;
   tile?: Tile;
   envelope?: Box;
-  // The two endpoint paths can account for a whole parent or all
-  // multi-cell sites in a leaf, including on an unshifted map.
-  pair?: boolean;
+  // A complete set of physical child bounds, with no child interiors.
+  obstacles?: Row[];
   siteCount?: number;
   rows?: Row[];
   grid?: LayoutLeaf['grid'];
@@ -54,27 +54,30 @@ export function laneShift({ box }: Region, key: Axis): number {
   return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
 }
 
-// Capture the outer shelf limits once for straight crossings and
-// turns in the margin, including children outside either path.
-export function captureMargin<T>(
+// Always capture the shelf envelope for turns in the margin. When
+// both sources expose every child, retain its bounds independently
+// of the child record so a query never has to read sibling data.
+export function captureShelves<T>(
   parent: Region,
   children: readonly T[],
   boxOf: (child: T) => Box,
-  pair: boolean = children.length === 2,
+  complete: boolean,
 ): void {
-  if (pair) {
-    parent.pair = true;
-  }
+  const obstacles: { box: Box }[] | undefined = complete ? [] : undefined;
   let u = Infinity,
     v = Infinity,
     right = -Infinity,
     bottom = -Infinity;
   for (const item of children) {
     const box = boxOf(item);
+    obstacles?.push({ box: { u: box.u, v: box.v, spanU: box.spanU, spanV: box.spanV } });
     u = Math.min(u, box.u);
     v = Math.min(v, box.v);
     right = Math.max(right, far(box, 'u'));
     bottom = Math.max(bottom, far(box, 'v'));
+  }
+  if (obstacles) {
+    parent.obstacles = rows(obstacles);
   }
   // With the ordinary unit inset, the outer lanes and the lanes
   // around the children coincide. The inset already proves this gap.
@@ -459,7 +462,14 @@ export function buildRouteEnds(
         check(branch.contacts.length === 0, 'Unexpected contact on separated shelf');
         shelves(primary, boxes);
         if (ends) {
-          captureMargin(ends.get(id)!.region, boxes, (box) => box);
+          // Only ungrouped parents expose all their children in the
+          // corresponding pyramid part. The direct block has its own slot.
+          captureShelves(
+            ends.get(id)!.region,
+            boxes,
+            (box) => box,
+            !regions && childIds.length <= MAX_PRIMARY_CHILDREN,
+          );
         }
       } else {
         const local: PhysicalChild[] = boxes.map((box) => ({

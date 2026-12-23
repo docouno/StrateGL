@@ -356,7 +356,6 @@ export function reach(
   lca: Region,
   allowed: ReadonlySet<Region>,
   paths: Region[][],
-  boundedRows: boolean,
 ): { points: Point[]; score: number; bends: number; cells: number } | undefined {
   const ends = [a, b];
   const collapsed = wallRuns(paths, ends);
@@ -477,15 +476,7 @@ export function reach(
     // Defer only clipped intervals. Never repeat an entire prefix.
     for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
       const deferred: Border[] = [];
-      // Only a view restricted to the two branches can sweep a
-      // complete face without reading unrelated rows. Keep the
-      // expanding window when an actual shelf can have many siblings.
-      const slack = (k: Axis) => {
-        if (boundedRows && collapsed.size) {
-          return Infinity;
-        }
-        return radius ? radius + range[k].margin : 0;
-      };
+      const slack = (k: Axis) => (radius ? radius + range[k].margin : 0);
       const low = (k: Axis) => range[k].low - slack(k);
       const high = (k: Axis) => range[k].high + slack(k);
       for (const border of queue) {

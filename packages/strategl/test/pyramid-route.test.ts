@@ -604,6 +604,72 @@ it('checks a straight crossing past a grid and between the only two children', (
   );
 });
 
+it('distinguishes an empty shelf end from a third child outside the two loaded paths', () => {
+  const parent = [
+    { id: 'r', parentId: null },
+    { id: 'A', parentId: 'r' },
+    { id: 'B', parentId: 'r' },
+    { id: 'C', parentId: 'A' },
+  ];
+  const neighbors = [
+    { id: 'wide', containerId: 'C', footprint: [6, 1] as const },
+    site('b', 'B', [1, 7], 'uMin', 0, 5.5),
+  ];
+  const pair = [...parent, { id: 'D', parentId: 'A' }];
+  const nodes = [...neighbors, site('a', 'D', [1, 1], 'uMax', 1, 0.5)];
+  for (const u of [0, 2 ** 52, -(2 ** 52) - 128]) {
+    const options = { origin: { u, v: 0 }, padding: 1, gap: 1, reserveRatio: 0, minFreeSlots: 0 };
+    // The upper shelf spans eight units. The lower shelf holds a
+    // three-unit child and can fit another immediately to its right.
+    shiftedEdge(pair, nodes, options, 9);
+    shiftedEdge(
+      [...pair, { id: 'E', parentId: 'A' }],
+      [...nodes, { id: 'extra', containerId: 'E' }],
+      options,
+      u ? undefined : 17,
+    );
+    // Address the same physical child by its own port instead of its object.
+    shiftedEdge(
+      [
+        ...parent,
+        { id: 'a', parentId: 'A', ports: [{ id: 'p', side: 'uMax', u: 3, v: 1.5, z: 0 }] },
+      ],
+      [...neighbors, { id: 'inside', containerId: 'a' }],
+      options,
+      8,
+    );
+  }
+});
+
+it('uses all eight child rectangles and the separate direct block on each branch', () => {
+  const rooms = ['A', 'B'].flatMap((parentId) =>
+    Array.from({ length: 7 }, (_, i) => ({ id: parentId + i, parentId })),
+  );
+  for (const v of [0, 2 ** 52, -(2 ** 52) - 128]) {
+    shiftedEdge(
+      [
+        { id: 'r', parentId: null },
+        { id: 'A', parentId: 'r' },
+        { id: 'B', parentId: 'r' },
+        { id: 'C', parentId: 'A' },
+        { id: 'D', parentId: 'B' },
+        ...rooms,
+      ],
+      [
+        site('a', 'C', [4, 7], 'vMax', 3.5, 7),
+        site('b', 'D', [4, 7], 'vMin', 3.5, 0),
+        ...['A', 'B', ...rooms.map(({ id }) => id)].map((containerId) => ({
+          id: 'item' + containerId,
+          containerId,
+          footprint: [2, 4] as const,
+        })),
+      ],
+      { origin: { u: 0, v }, padding: 1, gap: 1, reserveRatio: 0, minFreeSlots: 0 },
+      12,
+    );
+  }
+});
+
 it('checks the full child bounds before turning in a wide parent margin', () => {
   const rooms = [
     { id: 'r', parentId: null },

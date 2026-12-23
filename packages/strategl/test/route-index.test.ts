@@ -399,7 +399,7 @@ describe('deep separated paths at a large origin', () => {
         const value = box[key];
         Object.defineProperty(box, key, {
           get() {
-            if (external.has(id)) {
+            if (external.has(id) || (!outside && id.startsWith('side'))) {
               throw new Error('Unrelated shelf');
             }
             reads++;
