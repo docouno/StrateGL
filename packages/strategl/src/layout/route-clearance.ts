@@ -1,3 +1,4 @@
+import { drain } from './steps.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
 import type { End } from './route-lanes.js';
@@ -35,15 +36,19 @@ export function advance(value: number, dir: number): number {
   return dir * (base + 0.5 > base ? base + 0.5 : base + 1);
 }
 
-// Restrict the arithmetic progression to the open half-step range.
+// Every point strictly between two slots is clear. Preserve the exact
+// tangent of an incoming port, using the next center only to skip a slot.
 function pitch(low: number, base: number) {
+  if (slotGap(low - base)) {
+    return low;
+  }
   const floor = Math.max(low, -(2 ** 52) + 0.5);
   const next = base + Math.max(0, 2 * Math.ceil((floor - base - 1.5) / 2)) + 1.5;
   return Number.isInteger(next) ? Infinity : next;
 }
 
-function gap(pos: number, start: number) {
-  return (pos - start) % 2 === 1.5;
+export function slotGap(offset: number): boolean {
+  return offset % 2 > 1;
 }
 
 export function first<T>(list: T[], before: (item: T) => boolean): number {
@@ -104,7 +109,7 @@ function partition(
           const along = pitch(grid[other], grid[other]) <= high[other],
             cross = pitch(grid[axis], grid[axis]) <= high[axis];
           // A port between slots may already lie in a transverse gap.
-          if (entry && gap(p[axis], grid[axis])) {
+          if (entry && slotGap(p[axis] - grid[axis])) {
             if (!along) {
               return { stop, cell: { low: at(low, axis, p[axis]), high: at(high, axis, p[axis]) } };
             }
@@ -248,7 +253,7 @@ function same(a: Point, b: Point) {
 function aim(curr: Passage, origin: Point) {
   const key = across(curr.axis);
   let pos = Math.max(curr.lo, Math.min(curr.hi, origin[key]));
-  if (curr.pitch !== undefined && !gap(pos, curr.pitch)) {
+  if (curr.pitch !== undefined && !slotGap(pos - curr.pitch)) {
     pos = curr.lo;
   }
   return at(curr.point, key, pos);
@@ -265,7 +270,7 @@ export function reach(
   allowed: ReadonlySet<Region>,
 ): { points: Point[]; score: number; bends: number; cells: number } | undefined {
   const ends = [a, b];
-  function enter(
+  function* enter(
     p: Point,
     axis: Axis,
     d: number,
@@ -280,6 +285,7 @@ export function reach(
     while (lo <= hi) {
       next = advance(next, d);
       const point = at(at(p, axis, next), other, lo);
+      yield;
       const cut = partition(lca, allowed, ends, point, axis, d, !goal);
       // A cut classifies the exact probe. Its last lattice coordinate
       // can precede a fractional port inside the same open interval.
@@ -325,30 +331,19 @@ export function reach(
     }
     return { hi };
   }
-  function start(e: End) {
+  function terminal(e: End) {
     const p = e.vertex.point,
       axis = axisOf(e.side);
-    return enter(p, axis, sign(e.side), p[across(axis)], undefined).pass;
+    return drain(enter(p, axis, sign(e.side), p[across(axis)], undefined)).pass;
   }
-  const source = start(a),
-    target = start(b);
+  const source = terminal(a),
+    target = terminal(b);
   if (!source || !target) {
     return;
   }
   if (same(source.cell.low, target.cell.low)) {
     return connect(a, b, source, target, 1);
   }
-  let cells = 1;
-  const seen = new Map<number, Set<number>>([[source.cell.low.u, new Set([source.cell.low.v])]]);
-  type Border = { curr: Arrival; side: Side; low: number; high: number };
-  let queue: Border[] = [];
-  function expand(curr: Arrival) {
-    for (const side of sides) {
-      const key = across(axisOf(side));
-      queue.push({ curr, side, low: curr.cell.low[key], high: curr.cell.high[key] });
-    }
-  }
-  expand(source);
   // First clip to the approaches. The next expansion may need the far
   // end of a long clear corridor. Use the nearest interior exit of the
   // two known cells on each axis, without opening a whole row just
@@ -374,55 +369,84 @@ export function reach(
     return { low, high, margin: precise ? margin : 0 };
   };
   const range = { u: bounds('u'), v: bounds('v') };
-  // Defer only clipped intervals. Never repeat an entire prefix.
-  for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
-    const deferred: Border[] = [];
-    const slack = (k: Axis) => (radius ? radius + range[k].margin : 0);
-    const low = (k: Axis) => range[k].low - slack(k);
-    const high = (k: Axis) => range[k].high + slack(k);
-    for (const border of queue) {
-      const { curr, side } = border,
-        { cell } = curr;
-      const axis = axisOf(side),
-        other = across(axis),
-        d = sign(side);
-      const from = extent(cell, axis, d),
-        next = advance(from, d);
-      let cursor = Math.max(border.low, low(other));
-      const limit = Math.min(border.high, high(other));
-      if (next < low(axis) || next > high(axis) || cursor > limit) {
-        deferred.push(border);
-        continue;
-      }
-      if (cursor > border.low) {
-        deferred.push({ ...border, high: advance(cursor, -1) });
-      }
-      while (cursor <= limit) {
-        const p = at(at(cell.low, axis, from), other, cursor);
-        const { pass, hi } = enter(p, axis, d, limit, cell.grid?.[other], target);
-        if (pass) {
-          const { u, v } = pass.cell.low;
-          let rows = seen.get(u);
-          if (!rows) {
-            seen.set(u, (rows = new Set()));
-          }
-          if (!rows.has(v)) {
-            rows.add(v);
-            cells++;
-            const arrival = { ...pass, point: aim(pass, curr.point), previous: curr };
-            if (same(pass.cell.low, target.cell.low)) {
-              return connect(a, b, arrival, target, cells);
-            }
-            expand(arrival);
-          }
-        }
-        cursor = advance(hi, 1);
-      }
-      if (cursor <= border.high) {
-        deferred.push({ ...border, low: cursor });
+  function* search(start: End, finish: End, entry: Passage, goal: Passage) {
+    let cells = 1;
+    const seen = new Map<number, Set<number>>([[entry.cell.low.u, new Set([entry.cell.low.v])]]);
+    type Border = { curr: Arrival; side: Side; low: number; high: number };
+    let queue: Border[] = [];
+    function expand(curr: Arrival) {
+      for (const side of sides) {
+        const key = across(axisOf(side));
+        queue.push({ curr, side, low: curr.cell.low[key], high: curr.cell.high[key] });
       }
     }
-    queue = deferred;
+    expand(entry);
+    // Defer only clipped intervals. Never repeat an entire prefix.
+    for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
+      const deferred: Border[] = [];
+      const slack = (k: Axis) => (radius ? radius + range[k].margin : 0);
+      const low = (k: Axis) => range[k].low - slack(k);
+      const high = (k: Axis) => range[k].high + slack(k);
+      for (const border of queue) {
+        const { curr, side } = border,
+          { cell } = curr;
+        const axis = axisOf(side),
+          other = across(axis),
+          d = sign(side);
+        const from = extent(cell, axis, d),
+          next = advance(from, d);
+        let cursor = Math.max(border.low, low(other));
+        const limit = Math.min(border.high, high(other));
+        if (next < low(axis) || next > high(axis) || cursor > limit) {
+          deferred.push(border);
+          continue;
+        }
+        if (cursor > border.low) {
+          deferred.push({ ...border, high: advance(cursor, -1) });
+        }
+        while (cursor <= limit) {
+          const p = at(at(cell.low, axis, from), other, cursor);
+          const { pass, hi } = yield* enter(p, axis, d, limit, cell.grid?.[other], goal);
+          if (pass) {
+            const { u, v } = pass.cell.low;
+            let rows = seen.get(u);
+            if (!rows) {
+              seen.set(u, (rows = new Set()));
+            }
+            if (!rows.has(v)) {
+              rows.add(v);
+              cells++;
+              const arrival = { ...pass, point: aim(pass, curr.point), previous: curr };
+              if (same(pass.cell.low, goal.cell.low)) {
+                return connect(start, finish, arrival, goal, cells);
+              }
+              expand(arrival);
+            }
+          }
+          cursor = advance(hi, 1);
+        }
+        if (cursor <= border.high) {
+          deferred.push({ ...border, low: cursor });
+        }
+      }
+      queue = deferred;
+    }
+  }
+
+  // A single border can face an arbitrarily fine subdivision. Alternate
+  // individual cuts, including blocked cuts, until either end connects.
+  const forward = search(a, b, source, target),
+    reverse = search(b, a, target, source);
+  for (;;) {
+    const f = forward.next();
+    if (f.done) {
+      return f.value;
+    }
+    const r = reverse.next();
+    if (r.done) {
+      r.value?.points.reverse();
+      return r.value;
+    }
   }
 }
 
@@ -447,8 +471,8 @@ function connect(a: End, b: End, last: Arrival, target: Passage, cells: number) 
       return;
     }
     if (grid) {
-      const row = gap(p.v, grid.v),
-        line = gap(q.v, grid.v);
+      const row = slotGap(p.v - grid.v),
+        line = slotGap(q.v - grid.v);
       if (row !== line) {
         add(row ? { u: q.u, v: p.v } : { u: p.u, v: q.v });
       } else {

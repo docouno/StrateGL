@@ -1,4 +1,4 @@
-import { first, advance, reach } from './route-clearance.js';
+import { first, advance, reach, slotGap } from './route-clearance.js';
 import type { Box } from './graph.js';
 import type { LayoutContact, LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
@@ -44,7 +44,7 @@ function hitsGrid(
   const key = across(axis);
   const n = key === 'u' ? grid.columns : grid.rows;
   const offset = pos - grid[key];
-  if (offset < 0 || offset > 2 * n - 1 || offset % 2 > 1) {
+  if (offset < 0 || offset > 2 * n - 1 || slotGap(offset)) {
     return false;
   }
   const limit = axis === 'u' ? grid.columns : grid.rows;

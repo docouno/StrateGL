@@ -1459,13 +1459,13 @@ it.each(['continuous', 'docked'] as const)(
 it('compares approaches to the outside without opening an unrelated row of rooms', () => {
   const height = 384;
   const width = 640;
-  function run(id: string, count: number, right: number, v: number) {
+  function run(id: string, count: number, right: number, v: number, step = 3) {
     const narrow = Array.from({ length: count }, (_, i) => 's' + i);
     const add = (id: string, w: number, h: number, port?: Port) => ({
       room: { id, parentId: 'r', ports: port ? [port] : [] },
       node: { id: 'n' + id, containerId: id, footprint: [w - 2, h - 2] as const },
     });
-    const middle = width - height - 3 * right;
+    const middle = width - height - step * right;
     const boxes = [
       add('left', height, height + 1),
       add(id, width - height - 4, height + 1, { id: 'p', side: 'vMin', u: 1, v: 0, z: 0 }),
@@ -1473,7 +1473,7 @@ it('compares approaches to the outside without opening an unrelated row of rooms
       add('corner', height / 2, height),
       ...narrow.map((name) => add(name, height / (2 * count), height)),
       add('b', middle, height - 1, { id: 'p', side: 'uMax', u: middle, v: 1, z: 0 }),
-      ...Array.from({ length: right }, (_, i) => add('c' + i, 3, height - 1)),
+      ...Array.from({ length: right }, (_, i) => add('c' + i, step, height - 1)),
       add('floor', width, height - 2),
     ];
     const go = { ...edge('go', 'b', id, 'p'), weight: 0, target: { entityId: id, portId: 'p' } };
@@ -1507,18 +1507,22 @@ it('compares approaches to the outside without opening an unrelated row of rooms
     // A chain longer than the optional inward walk requires widening
     // the clearance search. Its extent follows the approach on the
     // right, even when the ports are hundreds of units apart.
-    expect(seen.size).toBeLessThanOrEqual(right > 16 ? 2 * right : 0);
+    const throughCap = right <= 16 && step === 3;
+    expect(seen.size).toBeLessThanOrEqual(throughCap ? 0 : 2 * right);
     const [length, bends] = metrics(p);
-    if (right <= 16) {
+    if (throughCap) {
       // The short way through the cap avoids a full trip to the floor.
       expect([length, bends]).toEqual([width + 3 * right - 5, 5]);
     } else {
-      expect(length + bends).toBeLessThanOrEqual(width + 3 * right + 12);
+      expect(length + bends).toBeLessThanOrEqual(width + step * right + 12);
     }
     return p;
   }
   const shift = 2 ** 52 - height - 4;
   for (const id of ['a', 'z']) {
+    // A wide approach forces the clearance window past the entire
+    // subdivision to the left. One border can face every room in it.
+    expect(run(id, 64, 16, shift, 12)).toEqual(run(id, 32, 16, shift, 12));
     for (const right of [4, 6, 18]) {
       for (const v of right > 16 ? [shift] : [0, shift]) {
         expect(run(id, 64, right, v)).toEqual(run(id, 16, right, v));

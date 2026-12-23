@@ -1,3 +1,4 @@
+import { slotGap } from './route-clearance.js';
 import type { Box } from './graph.js';
 import type { LayoutContact, Point, Port } from './model.js';
 import type { Region } from './route-index.js';
@@ -62,9 +63,15 @@ function grid(field: Field, rect: Box, g: NonNullable<Region['grid']>, at: Point
     const start = g[other] - 0.5;
     const count = other === 'u' ? g.columns : g.rows;
     const i = Math.max(0, Math.min(count, Math.floor((at[other] - start) / 2)));
+    const low = axis === 'u' ? rect.u + 0.5 : top,
+      high = far(rect, axis) - 0.5;
     for (let n = i; n <= Math.min(count, i + 1); n++) {
-      const fixed = start + 2 * n;
-      field.lane(axis, fixed, axis === 'u' ? rect.u + 0.5 : top, far(rect, axis) - 0.5);
+      field.lane(axis, start + 2 * n, low, high);
+    }
+    // A port can line up with a gap without lying on its center.
+    const offset = at[other] - g[other];
+    if (offset < 2 * count - 1 && slotGap(offset)) {
+      field.lane(axis, at[other], low, high);
     }
   }
 }

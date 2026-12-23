@@ -1185,3 +1185,84 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+function expectBlocked(layout: GraphLayout) {
+  const router = createEdgeRouter(layout);
+  for (const { id } of layout.scene.edges) {
+    expect(router.route(id).status).toBe('blocked');
+  }
+}
+
+it.each(['u', 'v'] as const)(
+  'keeps the normal along %s through the open gap in a transit grid',
+  (axis) => {
+    // Before the last row of the grid there is no representable turn.
+    // Both edges of the gap touch occupied slots.
+    const vertical = axis === 'v';
+    const origin = { u: 0, v: 0, [axis]: -(2 ** 52) - 10 };
+    const side = vertical ? 'vMax' : 'uMax';
+    const port: Port = { id: 'port', side, u: vertical ? 1 : 5, v: vertical ? 5 : 1, z: 0 };
+    const count = vertical ? 3 : 9;
+    const children = rooms(count).map((child, i) =>
+      i === 2 ? { ...child, ports: [port] } : child,
+    );
+    // Addressing the room closes its interior, forcing a search
+    // through the free margin to its far side.
+    for (const target of ['C', 'c2']) {
+      for (const x of [1, 1.125, 1.5, 1.875, 2]) {
+        const graph: LayoutGraph = {
+          containers: [root, ...children],
+          nodes: [
+            site(0, 'A', 3, 3, vertical ? ['vMax', x, 3] : ['uMax', 3, x]),
+            ...Array.from({ length: 4 }, (_, j) => site(1, 'slot' + j, 1, 1)),
+            site(2, 'C', 3, 3, vertical ? ['vMax', 1, 3] : ['uMax', 3, 1]),
+            ...Array.from({ length: count - 3 }, (_, j) => site(j + 3, 'fill' + j, 3, 3)),
+          ],
+          edges: connect('A', target),
+          landmarks: [],
+        };
+        const layout = layoutGraph(graph, {
+          ...tight,
+          origin,
+          padding: 1,
+          placementMode: () => 'continuous',
+        });
+        if (Number.isInteger(x)) {
+          expectBlocked(layout);
+        } else {
+          const points = route(layout, [(target === 'C' ? 13 : 15) + x, 4]);
+          expect(points[1]![axis] - origin[axis]).toBeGreaterThan(10);
+        }
+      }
+    }
+  },
+);
+
+it.each(['continuous', 'docked'] as const)(
+  'crosses a row of reserved %s slots only between their closed footprints',
+  (mode) => {
+    for (const v of [2 ** 52, -(2 ** 52) - 64]) {
+      for (const u of [1, 1.25, 1.75, 2]) {
+        const graph: LayoutGraph = {
+          containers: [root, ...rooms(2)],
+          nodes: [site(0, 'A', 2, 1, ['vMin', 0, 0]), site(1, 'B', 2, 1, ['vMax', u, 1])],
+          edges: connect('B', 'A'),
+          landmarks: [],
+        };
+        const layout = layoutGraph(graph, {
+          ...tight,
+          minFreeSlots: 2,
+          padding: 2,
+          origin: { u: 0, v },
+          placementMode: () => mode,
+        });
+        if (Number.isInteger(u)) {
+          expectBlocked(layout);
+        } else {
+          const points = route(layout, [(mode === 'continuous' ? 19 : 21) + u, 4]);
+          expect(points[1]).toEqual({ u: 3 + u, v: v + 13 });
+        }
+      }
+    }
+  },
+);
