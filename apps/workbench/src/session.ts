@@ -46,7 +46,7 @@ function runPlanCommand(command: () => void) {
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
   | PlanState
-  | { kind: 'restore-failed' }
+  | { kind: 'restore-failed'; saved: PlanState | null }
   | { kind: 'unavailable'; text: string }
   | { kind: 'graph'; state: GraphState | null }
   | { kind: 'precomputed'; state: PyramidState['state'] }
@@ -54,6 +54,13 @@ export type SourceState =
   | null;
 
 export type SettingsAction = 'change' | 'navigate' | 'restore' | 'reopen';
+
+function savedPlan(source: SourceState) {
+  if (source?.kind === 'restore-failed') {
+    return source.saved;
+  }
+  return source?.kind === 'diagram' ? source : null;
+}
 
 export function openSession(
   host: HTMLElement,
@@ -315,8 +322,9 @@ export function openSession(
           prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
-          if (source?.kind === 'diagram') {
-            withdrawPlan(source.plan, source.draft);
+          const sheet = savedPlan(source);
+          if (sheet) {
+            withdrawPlan(sheet.plan, sheet.draft);
           } else if (
             source?.kind === 'precomputed' ||
             (source?.kind === 'graph' && source.state?.stage !== 'failed')
@@ -378,7 +386,7 @@ export function openSession(
   resetView(initial);
   sceneFrameId = engine.getStats().frameId;
 
-  function installSource(settings: Settings, replace: boolean) {
+  function installSource(settings: Settings, replace: boolean, restoring: boolean) {
     const next = replace ? prepareSource(settings, ++grant, onMapAbort) : prepared;
     if (!next) {
       return;
@@ -386,7 +394,7 @@ export function openSession(
     const leavingMap = source?.kind === 'precomputed';
     const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
     const sameGraph = localChange && applied.scene === settings.scene;
-    const restorePlan = !replace && source?.kind === 'diagram' ? source : null;
+    const restorePlan = replace ? null : savedPlan(source);
     // Keep the installed controls until a new placement is accepted or
     // the outgoing map withdraws them before its first cancellation.
     if (next.kind === 'precomputed') {
@@ -422,7 +430,7 @@ export function openSession(
         hud.clearFrame();
       }
       prepared = next;
-      installPlan(next, restorePlan, !replace);
+      installPlan(next, restorePlan, restoring);
       return;
     }
     const edgeId = sameGraph ? engine.highlightedEdgeId : null;
@@ -493,6 +501,14 @@ export function openSession(
   }
 
   function installPlan(next: Plan, previous: PlanState | null, restoring = false) {
+    function rejected(message: string | null) {
+      if (restoring) {
+        // Let the session clear the benchmark and offer the same revision again.
+        throw new Error(message ?? 'Could not restore the diagram.');
+      }
+      withdrawPlan(next, previous?.draft ?? null);
+    }
+
     const expected = prepared;
     const edit = previous !== null && previous.plan !== next;
     const error = runPlanCommand(() => engine.setScene(next.diagram));
@@ -508,13 +524,7 @@ export function openSession(
       edit && source?.kind === 'diagram' && hasPlan(engine, previous.plan) ? source : null;
     // Exactly one of the two documents must match.
     if (installed === !!retained) {
-      if (restoring && next.preset === 'routed-plan') {
-        // The example can retry the exact saved revision. Editable sheets
-        // instead expose their draft for recovery if the install fails.
-        throw new Error(error ?? 'Could not restore the diagram.');
-      }
-      withdrawPlan(next, previous?.draft ?? null);
-      return;
+      return rejected(error);
     }
 
     // A listener can replace our controller during an edit or restore.
@@ -531,8 +541,7 @@ export function openSession(
         return;
       }
       if (failure !== null || !hasPlan(engine, confirmed)) {
-        withdrawPlan(next, previous?.draft ?? null);
-        return;
+        return rejected(failure);
       }
       if (retained) {
         readPlan(engine, host, confirmed);
@@ -623,7 +632,7 @@ export function openSession(
       const previous = source;
       const saved = prepared;
       try {
-        installSource(settings, replace);
+        installSource(settings, replace, restoreScene);
       } catch (error) {
         if (!active || engine.getStats().state === 'failed') {
           return;
@@ -631,9 +640,9 @@ export function openSession(
         if (settings.scene !== 'precomputed') {
           prepared = saved;
           if (restoreScene) {
-            // The benchmark replaced the live source. Keep its saved
-            // settings for a retry, but expose no commands for that scene.
-            publish({ kind: 'restore-failed' });
+            // A rejected history change may be followed by another restore.
+            // Keep the draft with its sheet, without exposing live commands.
+            publish({ kind: 'restore-failed', saved: savedPlan(previous) });
             engine.setScene(null);
             hud.clearFrame();
           } else if (previous?.kind === 'diagram' && source !== previous) {

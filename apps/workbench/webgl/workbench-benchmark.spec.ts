@@ -288,21 +288,31 @@ async function showRevisedPlan(page: Page) {
   await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
 }
 
-test('retries the saved diagram revision after a failed benchmark restore', async ({ page }) => {
-  await showRevisedPlan(page);
-  const { button, initialUrl } = await startDiagramRun(page);
-  await page.evaluate(() => {
+async function rejectNextScene(page: Page, target: 'diagram' | 'placement') {
+  await page.evaluate((target) => {
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
     engine.setScene = (...args: unknown[]) => {
       const scene = args[0];
-      if (scene && typeof scene === 'object' && 'kind' in scene && scene.kind === 'diagram') {
+      if (
+        scene &&
+        typeof scene === 'object' &&
+        (target === 'diagram'
+          ? 'kind' in scene && scene.kind === 'diagram'
+          : 'branches' in scene && Array.isArray(scene.branches) && scene.branches.length > 0)
+      ) {
         engine.setScene = install;
         args[0] = { ...scene, geometryRevision: -1 };
       }
       Reflect.apply(install, engine, args);
     };
-  });
+  }, target);
+}
+
+test('retries the saved diagram revision after a failed benchmark restore', async ({ page }) => {
+  await showRevisedPlan(page);
+  const { button, initialUrl } = await startDiagramRun(page);
+  await rejectNextScene(page, 'diagram');
   await button('Cancel benchmark').press('Enter');
   await expect(button('Restore scene')).toBeVisible();
   await expect(button('No')).toHaveCount(0);
@@ -314,6 +324,44 @@ test('retries the saved diagram revision after a failed benchmark restore', asyn
   expect(page.url()).toBe(initialUrl);
   expect(await page.evaluate(() => !!window.appTrace.readTarget?.('hold'))).toBe(true);
 });
+
+for (const target of ['placement', 'diagram'] as const) {
+  test(`keeps the Mermaid draft when the benchmark return to a ${target} is rejected`, async ({
+    page,
+  }) => {
+    await openApp(page, 'scene=placement-modes&placement=docked&drawer=controls');
+    await page.evaluate(() => history.pushState(null, '', location.href));
+    await page.getByLabel('Scene preset').selectOption('mermaid-flowchart');
+    const field = page.getByRole('textbox', { name: 'Mermaid source' });
+    const edited = (await field.inputValue()).replace('Issue refund', 'Confirm order');
+    const sheet = await applyMermaid(page, edited);
+    await sheet.dispose();
+    const draft = edited + '\nBAD';
+    await field.fill(draft);
+    await page.getByRole('button', { name: 'Apply', exact: true }).press('Enter');
+    await expect(page.locator('.plan-notice')).toContainText('Draft rejected.');
+    const { button, initialUrl } = await startDiagramRun(page);
+    await rejectNextScene(page, target);
+    if (target === 'placement') {
+      await page.goBack();
+      await expect(page.getByText('Could not apply settings')).toBeVisible();
+    } else {
+      await button('Cancel benchmark').press('Enter');
+      await expect(button('Restore scene')).toBeVisible();
+      await expect(field).toHaveValue(draft);
+      await expect(field).not.toBeEditable();
+      await expect(button('Run benchmark')).toBeDisabled();
+      await expect(page.getByRole('application')).toHaveCount(0);
+      expect(await page.evaluate(() => !!window.appTrace.readTarget?.('node-0'))).toBe(false);
+      await button('Restore scene').press('Enter');
+    }
+    await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 3.');
+    await expect(field).toBeEditable();
+    await expect(field).toHaveValue(draft);
+    await expect(button('Confirm order · C')).toBeEnabled();
+    expect(page.url()).toBe(initialUrl);
+  });
+}
 
 test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
   page,

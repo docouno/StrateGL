@@ -566,7 +566,7 @@ it('never confirms a different document or a benchmark frame, including between 
   }
 });
 
-it.each(['refused', 'failed'] as const)(
+it.each(['refused', 'failed', 'failed after refusal'] as const)(
   'keeps the draft readable when restoring the sheet is %s',
   (outcome) => {
     const { app, session, settings, changes } = directSession();
@@ -579,11 +579,36 @@ it.each(['refused', 'failed'] as const)(
         }
         throw new Error('test restore');
       });
-      session.apply(settings, 'restore');
-      expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+      if (outcome === 'failed') {
+        session.apply(settings, 'restore');
+      } else {
+        expect(() => session.apply(settings, 'restore')).toThrow('test restore');
+        expect(changes.at(-1)).toMatchObject({
+          kind: 'restore-failed',
+          saved: { draft: inserted },
+        });
+        expect(app.setScene).toHaveBeenLastCalledWith(null);
+      }
       session.tracePlan(0);
       expect(app.highlight).not.toHaveBeenCalled();
       expect(app.scenes).toEqual([1]);
+      if (outcome === 'refused') {
+        app.setScene.mockImplementationOnce(() => {
+          throw new Error('test retry');
+        });
+        expect(() => session.apply(settings, 'reopen')).toThrow('test retry');
+        session.apply(settings, 'reopen');
+        expect(changes.at(-1)).toMatchObject({
+          kind: 'diagram',
+          draft: inserted,
+          plan: { revision: 1 },
+        });
+      } else {
+        if (outcome === 'failed after refusal') {
+          app.state('failed');
+        }
+        expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+      }
     } finally {
       session.dispose();
     }

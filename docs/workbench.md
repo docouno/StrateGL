@@ -47,7 +47,7 @@ Use **Read plan** after zooming out. Choosing a step keeps both exits in view wh
 
 Changing the theme or drawer preserves the source. If rendering fails or Workbench loses track of the installed sheet, copy your text from the read-only field in **Controls** before leaving. Leaving the preset discards the text, even when you use browser history. Each visit starts with the original example. The URL never includes your edits. After a rendering failure, reload the page to restart Workbench. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
 
-Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared.
+Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared. If the sheet cannot be restored, you can still copy the draft in **Controls**. Choose **Restore scene** to retry with the same revision and draft.
 
 ## Read a routed plan
 

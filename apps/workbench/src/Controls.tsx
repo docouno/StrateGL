@@ -213,6 +213,13 @@ export function Controls({
   const graph = isGraph ? source.state : null;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
+  const saved = source?.kind === 'restore-failed' ? source.saved : null;
+  const recoveryText =
+    saved?.plan.preset === 'mermaid-flowchart'
+      ? (saved.draft ?? saved.plan.text)
+      : source?.kind === 'unavailable'
+        ? source.text
+        : null;
   const preparing =
     backend === 'ready' &&
     (mapLoading ||
@@ -275,16 +282,18 @@ export function Controls({
               backend={backend}
               onFocused={onPlanFocused}
             />
-          ) : source?.kind === 'unavailable' ? (
+          ) : recoveryText !== null ? (
             <div className="plan-actions">
-              <p role="alert">
-                {failed
-                  ? 'Rendering failed. Copy the source before reloading.'
-                  : 'Diagram unavailable.'}
-              </p>
+              {!saved && (
+                <p role="alert">
+                  {failed
+                    ? 'Rendering failed. Copy the source before reloading.'
+                    : 'Diagram unavailable.'}
+                </p>
+              )}
               <label>
                 Mermaid source
-                <textarea rows={7} readOnly value={source.text} />
+                <textarea rows={7} readOnly value={recoveryText} />
               </label>
             </div>
           ) : (
