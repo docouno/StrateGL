@@ -139,6 +139,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
+    pin.toggleAttribute('data-lower', y > heightCss / 2);
     pin.toggleAttribute('data-left', left);
     pin.toggleAttribute('data-reverse', left !== up);
     pin.style.setProperty('--shift-x', across + 'px');

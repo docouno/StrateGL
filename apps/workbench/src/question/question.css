@@ -194,18 +194,28 @@
 main > .question-message:not(:empty) {
   position: absolute;
   bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2;
+  right: 16px;
   pointer-events: none;
-  max-width: min(90vw, 420px);
+  max-width: min(calc(100vw - 164px), 420px);
   border-radius: 8px;
   border: 1px solid var(--stroke);
 }
-@media (max-width: 720px) {
+/* Keep feedback opposite the pin and behind any interactive content.
+   On short maps leave the center clear by sharing the HUD's row. */
+@media (min-height: 360px) {
+  main:has(.question-pin[data-lower]) > .question-message:not(:empty) {
+    top: 64px;
+    bottom: auto;
+  }
+}
+@media (max-height: 359px) {
   main > .question-message:not(:empty) {
-    bottom: 60px;
-    width: max-content;
+    bottom: 8px;
+    right: 8px;
+    max-width: min(calc(50vw - 20px), 420px);
+    padding: 4px 8px;
+    font-size: 12px;
+    line-height: 1.2;
   }
 }
 .question-details {

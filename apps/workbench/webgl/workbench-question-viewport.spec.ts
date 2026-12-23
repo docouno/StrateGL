@@ -5,6 +5,15 @@ import { button, center, drag, enable } from './question-fixture.js';
 
 const details = (page: Page) => button(page, 'Check deadlines · Details');
 
+async function resize(page: Page, width: number, height: number) {
+  await page.setViewportSize({ width, height });
+  // The HUD can still be idle on the frame from before the resize.
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.heightCss))
+    .toBe(height);
+  await waitIdle(page);
+}
+
 async function linkHall(page: Page) {
   const hall = projection(await frame(page)).project(4, 26);
   await page.mouse.click(hall.x, hall.y);
@@ -120,6 +129,82 @@ test.describe('fractional display scale', () => {
   });
 });
 
+async function checkStatus(
+  page: Page,
+  target: { x: number; y: number; width: number; height: number },
+) {
+  const message = page.locator('.question-message');
+  await expect(message).toBeInViewport({ ratio: 0.99 });
+  const rect = (await message.boundingBox())!;
+  expect(
+    rect.x >= target.x + target.width ||
+      rect.x + rect.width <= target.x ||
+      rect.y >= target.y + target.height ||
+      rect.y + rect.height <= target.y,
+  ).toBe(true);
+}
+
+async function denyWrites(page: Page) {
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new Error('Full');
+    };
+  });
+}
+
+test('keeps the active link clear of placement and storage messages', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await enable(page);
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  for (const y of [642, 625]) {
+    if (y === 625) {
+      await denyWrites(page);
+    }
+    await drag(page, await center(page), { x: 140, y });
+    await waitIdle(page);
+    await expect(page.locator('.question-message')).toContainText('Placed on the map');
+    await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+  }
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await button(page, 'Controls').click();
+  await button(page, 'Column').click();
+  await button(page, 'Close panel').click();
+  await resize(page, 320, 150);
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+});
+
+for (const denied of [true, false]) {
+  test(
+    'keeps the reached point clear of feedback on short maps ' +
+      (denied ? 'with a storage warning' : 'without a warning'),
+    async ({ page }) => {
+      await enable(page);
+      if (denied) {
+        await denyWrites(page);
+      }
+      await linkHall(page);
+      for (const [width, height] of [
+        [320, 150],
+        [600, 174],
+      ] as const) {
+        await resize(page, width, height);
+        await expect(button(page, 'Focus hall')).toBeEnabled();
+        await button(page, 'Focus hall').press('Enter');
+        await waitIdle(page);
+        await expect(page.getByRole('application')).toBeFocused();
+        await expect(page.locator('.question-message')).toContainText('Focused hall.');
+        await expect(page.getByRole('alert')).toHaveCount(denied ? 1 : 0);
+        const { x, y } = projection(await frame(page)).project(4, 26);
+        await checkStatus(page, { x: x - 8, y: y - 8, width: 16, height: 16 });
+        await button(page, 'Controls').click();
+      }
+    },
+  );
+}
+
 test('exposes the icon above the HUD on a short surface', async ({ page }) => {
   await enable(page);
   await button(page, 'Column').click();
@@ -129,8 +214,7 @@ test('exposes the icon above the HUD on a short surface', async ({ page }) => {
     [600, 174],
     [320, 150],
   ] as const) {
-    await page.setViewportSize({ width, height });
-    await waitIdle(page);
+    await resize(page, width, height);
     await expect(details(page)).toBeInViewport({ ratio: 0.99 });
     await details(page).click();
     await expect(page.getByRole('dialog')).toBeVisible();
