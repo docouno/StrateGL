@@ -709,17 +709,14 @@ for (const mode of ['plan', 'isometric'] as const) {
   });
 }
 
-test('returns from Assets to a placed graph while map parts are still loading', async ({
-  page,
-}) => {
-  await openApp(page, preset + '&placement=docked');
-  const held = await page.evaluateHandle(() => {
-    history.pushState(null, '', location.href);
+function holdRequests(page: Page, kind: 'part' | 'edge') {
+  return page.evaluateHandle((kind) => {
     const read = window.fetch.bind(window);
     const pending: AbortSignal[] = [];
+    const match = kind === 'edge' ? /\/held\.json$/ : /\/precomputed\/[1-9]\d*\.bin$/;
     window.fetch = (url, init) => {
-      if (typeof url === 'string' && /\/precomputed\/[1-9]\d*\.bin$/.test(url)) {
-        const signal = init!.signal!;
+      if (typeof url === 'string' && match.test(url) && init?.signal) {
+        const signal = init.signal;
         pending.push(signal);
         return new Promise<Response>((_, reject) => {
           signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
@@ -728,7 +725,51 @@ test('returns from Assets to a placed graph while map parts are still loading', 
       return read(url, init);
     };
     return pending;
-  });
+  }, kind);
+}
+
+test('keeps the active map and its lookup when Back rejects a different drawer and scene', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=placement-modes&placement=docked&drawer=assets&motion=reduce');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Controls').click();
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  const field = page.getByLabel('Edge ID');
+  await field.fill('e13');
+  await field.press('Enter');
+  const row = button(page, 'e13 · n1.door1 → n13.door13');
+  await row.click();
+  await expect(page.getByText('Last frame · e13 · shown')).toBeVisible();
+  const original = page.url();
+  const held = await holdRequests(page, 'edge');
+  await field.fill('held');
+  await field.press('Enter');
+  await expect(page.getByText('Loading edges…')).toBeVisible();
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await waitIdle(page);
+  expect(page.url()).toBe(original);
+  expect(await held.evaluate((signals) => signals.map((s) => s.aborted))).toEqual([false]);
+  await expect(field).toHaveValue('held');
+  await expect(row).toBeVisible();
+  await expect(button(page, 'Go to n13')).toBeEnabled();
+  await button(page, 'Off').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(button(page, 'Separated')).toBeVisible();
+  expect(await held.evaluate((signals) => signals.map((s) => s.aborted))).toEqual([true]);
+  await held.dispose();
+});
+
+test('returns from Assets to a placed graph while map parts are still loading', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  const held = await holdRequests(page, 'part');
   await page.getByLabel('Scene preset').selectOption('precomputed');
   await button(page, 'Assets').click();
   await page.waitForFunction(() => window.appTrace.previews.length > 0);

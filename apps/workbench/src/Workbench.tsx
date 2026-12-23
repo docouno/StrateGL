@@ -154,6 +154,7 @@ export function Workbench({
   const graph = source?.kind === 'graph' ? source.state : null;
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
+  const [fitDrawer, setFitDrawer] = useState<Settings['drawer'] | null>(null);
   const latest = useRef(settings);
   const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -190,9 +191,13 @@ export function Workbench({
         const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
         try {
-          // A sheet fits beside the incoming drawer. Commit its width first.
-          if (next.drawer !== latest.current.drawer) {
-            flushSync(() => setSettings(next));
+          // Only the overview measures the incoming panel. Keep its contents
+          // and the live map's commands mounted until installation succeeds.
+          if (
+            next.scene === 'drakon' &&
+            (action !== 'change' || latest.current.scene !== 'drakon')
+          ) {
+            flushSync(() => setFitDrawer(next.drawer));
           }
           target.apply(next, action);
           latest.current = next;
@@ -226,6 +231,7 @@ export function Workbench({
       }
     } finally {
       applying.current = false;
+      setFitDrawer(null);
       setSettings(latest.current);
     }
   }, []);
@@ -286,7 +292,7 @@ export function Workbench({
     setMetricsOpen(false);
     // Close only if the drawer would obscure the sheet or step.
     if (
-      settings.drawer !== 'closed' &&
+      latest.current.drawer !== 'closed' &&
       panel.current &&
       panel.current.getBoundingClientRect().left <= rightEdge
     ) {
@@ -647,7 +653,7 @@ export function Workbench({
         </div>
       ) : (
         <aside
-          className={'panel ' + (drawer === 'closed' ? 'closed' : 'open')}
+          className={'panel ' + ((fitDrawer ?? drawer) === 'closed' ? 'closed' : 'open')}
           ref={panel}
           aria-label="Workbench panel"
         >

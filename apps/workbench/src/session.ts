@@ -5,6 +5,7 @@ import {
   type GraphInstallation,
   type GraphState,
   type GraphVersion,
+  type PyramidNavigation,
   type PyramidState,
   type RenderBackendState,
   type SceneSnapshot,
@@ -119,7 +120,7 @@ export function openSession(
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
-  let diagramPreviewOwner: EngineInteraction | undefined;
+  let previewOwner: EngineInteraction | PyramidNavigation | undefined;
   let syncQueued = false;
   let replacedSheet = false;
   // Scheduling a frame can run another command on the same document.
@@ -293,8 +294,8 @@ export function openSession(
     onPlanChange();
     // Opening a map or revoking a graph already cleared the previews.
     // The controller can survive a revocation with no scene to write to.
-    if (diagramPreviewOwner && (!graph || event.stage === 'revoked')) {
-      diagramPreviewOwner = undefined;
+    if (previewOwner && (!graph || event.stage === 'revoked')) {
+      previewOwner = undefined;
       observePreviews([]);
     }
     return false;
@@ -1256,9 +1257,9 @@ export function openSession(
       return sceneFrameId;
     },
     setPreviews(views: SpecimenPreview[]) {
-      // Replacing a sheet retains its previews. Revoking the controller
-      // removes them even before the drawer unmounts.
-      const clearingOwner = views.length === 0 ? diagramPreviewOwner : undefined;
+      // Replacing a sheet retains its previews. Revoking a sheet or map
+      // removes them before the drawer unmounts, even during a read abort.
+      const clearingOwner = views.length === 0 ? previewOwner : undefined;
       if (!active || (!clearingOwner && !prepared)) {
         return;
       }
@@ -1269,15 +1270,20 @@ export function openSession(
       ) {
         return;
       }
-      if (!clearingOwner || clearingOwner === engine.interaction) {
+      if (
+        !clearingOwner ||
+        clearingOwner === engine.interaction ||
+        clearingOwner === engine.pyramid
+      ) {
         const { state, pyramid } = engine.getStats();
         if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
           return;
         }
         engine.setPreviews(views);
       }
-      diagramPreviewOwner =
-        views.length > 0 && prepared?.kind === 'diagram' ? engine.interaction : undefined;
+      previewOwner = views.length
+        ? (engine.pyramid ?? (prepared?.kind === 'diagram' ? engine.interaction : undefined))
+        : undefined;
       observePreviews(views);
       verifyPlan();
     },
