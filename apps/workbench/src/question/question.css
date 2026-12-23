@@ -198,22 +198,60 @@ main > .question-message:not(:empty) {
   border-radius: 8px;
   border: 1px solid var(--stroke);
 }
-/* Keep feedback opposite the pin and behind any interactive content.
-   On short maps leave the center clear by sharing the HUD's row. */
-@media (min-height: 360px) {
+/* Keep feedback opposite the card and out of the center of the map. */
+@media (min-height: 480px) {
   main:has(.question-pin[data-lower]) > .question-message:not(:empty) {
     top: 64px;
     bottom: auto;
   }
 }
-@media (max-height: 359px) {
-  main > .question-message:not(:empty) {
-    bottom: 8px;
-    right: 8px;
-    max-width: min(calc(50vw - 20px), 420px);
+@media (height < 480px) {
+  .question-card:has(small) {
+    font-size: 12px;
+  }
+  .question-card:has(small) :is(button, a) {
+    padding-block: 6px;
+    gap: 4px;
+  }
+  .question-column {
+    max-width: 230px;
+  }
+  main > .question-message:not(:empty):not([data-armed]) {
+    top: 50%;
+    bottom: auto;
+    translate: 0 -50%;
+    right: 3px;
+    max-width: min(calc(50vw - 96px), 420px);
+    padding: 1px 2px;
+    font-size: 11px;
+    line-height: 12px;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  main:has(.question-pin[data-right]) > .question-message:not(:empty):not([data-armed]) {
+    left: 3px;
+    right: auto;
+  }
+  /* Keep the live update available to assistive technology while the
+     visible space goes to the warning about losing the edit. */
+  .question-message [role='alert'] > span,
+  main > .question-message:has([role='alert']):not([data-armed]) > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .panel .question-message:not(:empty),
+  main > .question-message[data-armed] {
     padding: 4px 8px;
     font-size: 12px;
-    line-height: 1.2;
+  }
+  main > .question-message[data-armed] {
+    z-index: 2;
+    bottom: 4px;
+    right: 4px;
+    max-width: calc(100vw - 152px);
   }
 }
 .question-details {

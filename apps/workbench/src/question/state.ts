@@ -21,7 +21,6 @@ const initial: Question = {
 };
 
 const key = 'strategl.workbench.shared-corridors.question';
-const unavailable = 'Storage unavailable. Changes may be lost on reload.';
 
 function validPlacement(value: unknown): value is Placement {
   if (!value || typeof value !== 'object' || !('kind' in value)) {
@@ -67,7 +66,7 @@ function decode(raw: string, hasNode: (id: string) => boolean): Question | null 
 
 interface RecordState {
   question: Question;
-  warning: string | null;
+  warning: 'unavailable' | 'invalid' | null;
 }
 
 // Keep the page's accepted edits across panel changes and visits, even when storage is denied.
@@ -78,7 +77,7 @@ export function questionStore() {
     try {
       raw = localStorage.getItem(key);
     } catch {
-      return { question: initial, warning: unavailable };
+      return { question: initial, warning: 'unavailable' };
     }
     if (raw === null) {
       return { question: initial, warning: null };
@@ -91,18 +90,18 @@ export function questionStore() {
     } catch {
       // Invalid JSON and an invalid record are both rejected as a whole.
     }
-    return { question: initial, warning: 'Invalid saved question. Edit to replace it.' };
+    return { question: initial, warning: 'invalid' };
   }
   return {
     read(hasNode: (id: string) => boolean) {
       return (current ??= load(hasNode));
     },
     save(question: Question) {
-      let warning = null;
+      let warning: RecordState['warning'] = null;
       try {
         localStorage.setItem(key, JSON.stringify(question));
       } catch {
-        warning = unavailable;
+        warning = 'unavailable';
       }
       return (current = { question, warning });
     },

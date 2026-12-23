@@ -316,12 +316,12 @@ export function connectQuestion(
       if (targets) {
         if (targets.length) {
           save({ targets });
+          notify(
+            targets.length === 1 ? 'Linked one target.' : 'Linked ' + targets.length + ' targets.',
+          );
+        } else {
+          notify('No visible centers.');
         }
-        notify(
-          targets.length
-            ? 'Linked ' + targets.length + ' targets.'
-            : 'No visible centers in the box.',
-        );
       } else {
         save({ placement: ground(frame.camera, anchor), column: false });
         notify('Placed on the map.');

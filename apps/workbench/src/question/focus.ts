@@ -35,7 +35,7 @@ export function targetFocus(
   function fail(attempt: Attempt) {
     if (pending === attempt) {
       pending = shown = null;
-      notify('Cannot focus ' + attempt.id + ' in this view.');
+      notify('Cannot focus ' + attempt.id + ' here.');
     }
   }
 

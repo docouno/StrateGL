@@ -98,7 +98,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   function positionCard(
     { camera }: Frame,
-    { placement, column, orientation }: Question,
+    { placement, column, orientation, size }: Question,
     drag: ScreenPoint | null,
     visible: Area,
   ) {
@@ -125,6 +125,10 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       if (origin.y < visible.top && origin.y >= visible.top - error) {
         origin.y = visible.top;
       }
+    } else if (orientation === 'isometric' && size === 'card' && heightCss < 236) {
+      // Let the caption run between the bottom-left HUD and top-right drawer.
+      origin.x = 88;
+      origin.y = heightCss / 2 - 24;
     } else {
       origin.x = 54;
       origin.y = Math.min(column ? 148 : 100, Math.max(66, heightCss - 88));
@@ -157,6 +161,10 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       hostStyle.scale !== 'none';
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
+    // On a short map reserve the opposite side for feedback. The handle
+    // is 18px from the end of the card, including when it turns left.
+    const reach = (width / 2 - 18) * (orientation === 'isometric' ? 2 / Math.sqrt(5) : 1);
+    pin.toggleAttribute('data-right', x + (left ? -reach : reach) > widthCss / 2);
     pin.toggleAttribute('data-lower', y > heightCss / 2);
     pin.toggleAttribute('data-left', left);
     pin.toggleAttribute('data-reverse', left !== up);

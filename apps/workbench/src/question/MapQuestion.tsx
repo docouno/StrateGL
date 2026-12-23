@@ -229,9 +229,14 @@ export function MapQuestion({ session, visit, store, tools, footer, revealMap }:
   );
 
   const status = (
-    <div className="question-message" role="status">
-      {message}
-      {warning && <div role="alert">{warning}</div>}
+    <div className="question-message" role="status" data-armed={available.mode ?? undefined}>
+      {message && (!footer || tools) && <span>{message}</span>}
+      {warning === 'invalid' && <div role="alert">Invalid saved question. Edit to replace it.</div>}
+      {warning === 'unavailable' && (
+        <div role="alert">
+          <span>Storage unavailable. </span>Edits may be lost on reload.
+        </div>
+      )}
     </div>
   );
   return (

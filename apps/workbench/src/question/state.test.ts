@@ -69,7 +69,7 @@ it.each([
   localStorage.setItem(key, raw);
   const { question, warning } = questionStore().read(has);
   expect(question).toMatchObject({ enabled: false, targets: [], placement: { kind: 'auto' } });
-  expect(warning).toContain('Invalid');
+  expect(warning).toBe('invalid');
   expect(localStorage.getItem(key)).toBe(raw);
 });
 
@@ -78,9 +78,9 @@ it('keeps unsaved edits for the page and reports storage recovery on the next ch
   vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
     throw new Error('Denied');
   });
-  expect(store.read(has).warning).toContain('reload');
+  expect(store.read(has).warning).toBe('unavailable');
   const edit = store.save(saved);
-  expect(edit.warning).toContain('reload');
+  expect(edit.warning).toBe('unavailable');
   expect(store.read(has).question).toEqual(saved);
   vi.restoreAllMocks();
   expect(store.save({ ...saved, column: false }).warning).toBeNull();

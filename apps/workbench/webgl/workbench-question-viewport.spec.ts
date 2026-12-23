@@ -152,6 +152,37 @@ async function denyWrites(page: Page) {
   });
 }
 
+test('leaves the storage warning readable beside a card on a short map', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 150 });
+  await enable(page);
+  await button(page, 'Close panel').click();
+  await denyWrites(page);
+  for (const [x, y] of [
+    [150, 110],
+    [300, 116],
+  ] as const) {
+    await drag(page, await center(page), { x, y });
+    const alert = page.getByRole('alert');
+    await expect(alert).toContainText('lost on reload');
+    await checkStatus(page, (await details(page).boundingBox())!);
+    const clip = (await alert.boundingBox())!;
+    const shown = await page.screenshot({ clip });
+    const uncovered = await page.screenshot({
+      clip,
+      style: '.question-card {visibility:hidden!important}',
+    });
+    expect(await pixelDiff(page, shown, uncovered)).toBe(0);
+  }
+  await button(page, 'Controls').click();
+  await button(page, 'Place').click();
+  const prompt = page.locator('.question-message > span');
+  await expect(prompt).toContainText('Choose a point');
+  await expect(prompt).toBeInViewport({ ratio: 0.99 });
+  await expect(page.getByRole('alert')).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.question-field')).toBeHidden();
+});
+
 test('keeps the active link clear of placement and storage messages', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await enable(page);
@@ -220,6 +251,27 @@ test('exposes the icon above the HUD on a short surface', async ({ page }) => {
     await expect(page.getByRole('dialog')).toBeVisible();
     await page.keyboard.press('Escape');
   }
+});
+
+test('keeps the tilted card text clear of the HUD in a short column', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 150 });
+  await enable(page);
+  await button(page, 'Column').click();
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  const caption = page.locator('.question-card small');
+  await expect(caption).toBeInViewport({ ratio: 0.99 });
+  await expect(caption).toContainText('Open docs');
+  // The bounding box of rotated text includes empty space on either side.
+  const countVisible = await caption.evaluate((label) => {
+    const range = document.createRange();
+    range.setStart(label.firstChild!, 0);
+    range.setEnd(label.firstChild!, 1);
+    const { x, y, width, height } = range.getBoundingClientRect();
+    return document.elementFromPoint(x + width / 2, y + height / 2) === label;
+  });
+  expect(countVisible).toBe(true);
 });
 
 test('tracks the specimen boundary on a static transformed host and after collapse', async ({
@@ -351,6 +403,31 @@ test('excludes a clipped action from keyboard navigation until Assets closes', a
   await button(page, 'Close panel').click();
   await details(page).click();
   await expect(page.getByRole('dialog')).toBeVisible();
+});
+
+test('keeps a short specimen list usable after placement feedback', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 200 });
+  await enable(page);
+  for (const denied of [false, true]) {
+    if (denied) {
+      await denyWrites(page);
+    }
+    await button(page, 'Center').click();
+    await button(page, 'Assets').click();
+    const list = page.getByRole('region', { name: 'Specimen catalog' });
+    await list.focus();
+    await list.evaluate((el) => {
+      el.scrollTop = 117;
+    });
+    expect((await list.boundingBox())!.height).toBeGreaterThan(0);
+    await expect
+      .poll(() => page.evaluate(() => window.appTrace.previews.length))
+      .toBeGreaterThan(0);
+    if (denied) {
+      await expect(page.getByRole('alert')).toBeInViewport();
+    }
+    await button(page, 'Controls').click();
+  }
 });
 
 test('keeps specimen windows clear of cards, columns, messages and lines', async ({ page }) => {
