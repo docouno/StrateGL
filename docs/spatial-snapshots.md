@@ -23,7 +23,7 @@ World coordinates use binary64 numbers. The global plan axes `u` and `v` have eq
 
 For [editable grid scenes](engine.md#move-and-restore-a-node), keep the complete input snapshot as the base. Assign a nonempty `baseKey` to that exact layout, including ordering, geometry and layout settings. Use a new key if the base changes. The engine relies on this identity and performs no reconciliation across different inputs.
 
-Import `NodeSlot`, `NodePlace`, `NodePin`, `LayoutPatch`, `PlacementState`, `PlacementStep` and `LayoutTransaction` as types from `strategl/layout`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
+Import `NodeSlot`, `NodePlace`, `NodePin`, `LayoutPatch`, `PlacementState`, `PlacementStep` and `LayoutTransaction` as types from `strategl/layout` or directly alongside `PlacementEditor` from `strategl`. A slot records the lower corner in integer world units relative to the primary fragment of `explicitContainerId`. For an owner with child containers this offset includes the position of its direct field. Projection, screen size, chunk addresses and row order play no part in the slot.
 
 The host saves one JSON record containing the state from `engine.placement.save()` and the last accepted move transaction, or `null` after undo. Keep them together in one write.
 

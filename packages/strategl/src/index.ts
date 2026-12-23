@@ -5,6 +5,15 @@ export const version: string = metadata.version;
 export type * from './layout/model.js';
 export type * from './layout/diagram-model.js';
 export type {
+  LayoutPatch,
+  LayoutTransaction,
+  NodePin,
+  NodePlace,
+  NodeSlot,
+  PlacementState,
+  PlacementStep,
+} from './layout/placement.js';
+export type {
   Bounds,
   Chunk,
   PackedAttributes,

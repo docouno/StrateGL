@@ -53,8 +53,10 @@ test-webgl update-workbench-snapshots:
 					echo "Checking WebGL declarations and browser types"; \
 					emit_declarations() { node node_modules/typescript/bin/tsc --noEmit false --declaration --emitDeclarationOnly "$$@"; }; \
 					emit_declarations -p webgl/types --outDir /test-results/declarations; \
-					emit_declarations -p webgl/types/tsconfig.worker.json --outDir /test-results/declarations/bundler; \
-					emit_declarations -p webgl/types/tsconfig.worker.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext; \
+					for entry in worker root; do \
+						emit_declarations -p webgl/types/tsconfig.$$entry.json --outDir /test-results/declarations/bundler; \
+						emit_declarations -p webgl/types/tsconfig.$$entry.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext; \
+					done; \
 					node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json; \
 				fi; \
 				if [ -n "$$CI" ]; then exec node webgl/ci.mjs; fi; \
