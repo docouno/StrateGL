@@ -284,6 +284,49 @@ it('keeps input from the mounted field when Apply returns focus to the surface',
   expect(button('Check order · X')).toBeTruthy();
 });
 
+it('withdraws an applied sheet revoked as the surface receives focus', async () => {
+  const app = await editor();
+  const surface = document.querySelector('canvas')!.parentElement!;
+  surface.tabIndex = -1;
+  app.input(renamed);
+  surface.addEventListener('focus', () => app.install(null), { once: true });
+  app.apply();
+  expect(app.notice()).toBe('Diagram unavailable.');
+  expect(button('Run benchmark').disabled).toBe(true);
+  const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+  expect(copy.readOnly).toBe(true);
+  expect(copy.value).toBe(renamed);
+});
+
+it.each(['theme', 'navigation'])(
+  'keeps a %s change from blur on the incoming visit',
+  async (action) => {
+    const app = await editor();
+    function navigate(scene: string) {
+      history.replaceState(null, '', '?scene=' + scene + '&drawer=controls');
+      fireEvent.popState(window);
+    }
+    app.field.focus();
+    app.field.addEventListener(
+      'blur',
+      () => {
+        if (action === 'theme') {
+          fireEvent.click(button('Light'));
+        } else {
+          navigate('routed-plan');
+        }
+      },
+      { once: true },
+    );
+    navigate('drakon');
+    const { scene, night } = parseSettings(location.search);
+    expect(scene).toBe(action === 'theme' ? 'drakon' : 'routed-plan');
+    expect(app.scenes).toEqual([1, action === 'theme' ? 'Before' : 'A']);
+    expect(night).toBe(action !== 'theme');
+    expect(button('Light').getAttribute('aria-pressed')).toBe(String(!night));
+  },
+);
+
 it('applies a draft on the current document during a display change', async () => {
   const app = await editor();
   app.input(renamed);

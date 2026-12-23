@@ -155,13 +155,33 @@ export function Workbench({
     }
   }, [notice]);
 
-  const updateSettings = useCallback((next: Settings) => {
-    if (next.drawer !== latest.current.drawer || next.scene !== latest.current.scene) {
-      blurEditor(panel.current);
-    }
-    latest.current = next;
-    setSettings(next);
-  }, []);
+  const updateSettings = useCallback(
+    (next: Settings, action: 'change' | 'navigate') => {
+      const previous = latest.current;
+      // A blur listener can navigate or change the incoming visit's theme.
+      latest.current = next;
+      if (action === 'change' || isPlan(next.scene)) {
+        writeLocation(next);
+      }
+      if (next.drawer !== previous.drawer || next.scene !== previous.scene) {
+        blurEditor(panel.current);
+        if (latest.current !== next) {
+          return;
+        }
+      }
+      // Both the automatic fit and a step command can measure the drawer
+      // synchronously while applying the incoming settings.
+      if (next.drawer !== previous.drawer) {
+        flushSync(() => setSettings(next));
+      } else {
+        setSettings(next);
+      }
+      if (latest.current === next && !measurement.current) {
+        session?.apply(next, action);
+      }
+    },
+    [session],
+  );
 
   const change = useCallback(
     (patch: Partial<Settings>) => {
@@ -178,11 +198,9 @@ export function Workbench({
         }
         mapMode.current = next.mode;
       }
-      updateSettings(next);
-      writeLocation(next);
-      session?.apply(next);
+      updateSettings(next, 'change');
     },
-    [session, updateSettings],
+    [updateSettings],
   );
 
   const returnFocus = useCallback(() => {
@@ -274,15 +292,10 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
-      if (isPlan(next.scene)) {
-        writeLocation(next);
-      } else {
+      if (!isPlan(next.scene)) {
         mapMode.current = next.mode;
       }
-      updateSettings(next);
-      if (!measurement.current) {
-        session?.apply(next, 'navigate');
-      }
+      updateSettings(next, 'navigate');
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -326,7 +339,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session, updateSettings]);
+  }, [change, failed, returnFocus, updateSettings]);
 
   function focusEntity(id: string) {
     if (!session?.focusSpecimen(id) || latest.current !== settings) {

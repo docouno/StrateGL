@@ -890,6 +890,12 @@ export function openSession(
     }
   }
 
+  function finishReveal(plan: Plan, rightEdge: number) {
+    // Returning DOM focus can synchronously revoke the displayed sheet.
+    onPlanReveal(rightEdge);
+    return canRead(plan);
+  }
+
   function reveal(plan: Plan, action: 'fit' | 'read' | 'keyboard', id?: string) {
     if (!canRead(plan)) {
       return;
@@ -941,7 +947,7 @@ export function openSession(
     const edge =
       action === 'fit' ? fitPlan(engine, host, plan) : readPlan(engine, host, plan, command.step);
     if (ownsCamera()) {
-      onPlanReveal(edge);
+      finishReveal(plan, edge);
     }
   }
 
@@ -1116,7 +1122,7 @@ export function openSession(
       if (request === revealRequest) {
         ++revealRequest;
         if (result.rightEdge !== undefined) {
-          onPlanReveal(result.rightEdge);
+          return finishReveal(result.plan, result.rightEdge);
         }
       }
       return true;

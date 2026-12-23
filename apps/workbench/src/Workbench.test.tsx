@@ -86,7 +86,7 @@ describe('loading the benchmark', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
-    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }));
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }), 'change');
   });
 
   it('applies deferred history navigation once and ignores a late import failure', async () => {

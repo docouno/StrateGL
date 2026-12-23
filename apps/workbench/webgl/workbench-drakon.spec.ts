@@ -668,6 +668,53 @@ test('keeps the keyboard edition when a source button is still held', async ({ p
   await expect(page.getByText('Visible map B')).toBeVisible();
 });
 
+test('fits the same sheet beside the drawer restored by Back', async ({ page }) => {
+  await page.setViewportSize({ width: 980, height: 600 });
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Fit');
+  const fitted = await center(page, 'finish');
+  await page.evaluate(() => {
+    location.hash = 'review';
+  });
+  await press(page, 'Close panel');
+  await page.goBack();
+  await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+  await visibleStep(page, 'finish');
+  expect(await center(page, 'finish')).toEqual(fitted);
+});
+
+test('uncovers the destination of Follow during a drawer change', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 650 });
+  await openApp(page, query);
+  await press(page, 'Address to Process');
+  await button(page, 'Follow to Process').evaluate((follow: HTMLButtonElement) => {
+    history.pushState(null, '', '?scene=drakon&drawer=controls&night=0');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    follow.click();
+  });
+  await centered(page, 'process');
+  await visibleStep(page, 'process');
+  expect(new URL(page.url()).searchParams.has('drawer')).toBe(false);
+});
+
+test('withdraws review commands when focus revokes the sheet', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 920 });
+  await openApp(page, query);
+  await press(page, 'Guarded');
+  await press(page, 'Address to Process');
+  await expect(button(page, 'Follow to Process')).toBeVisible();
+  await button(page, 'Read').focus();
+  await page.getByRole('application').evaluate((surface) => {
+    surface.addEventListener('focus', () => window.appTrace.engine!.setScene(null), { once: true });
+  });
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Follow to Process')).toHaveCount(0);
+  await button(page, 'Controls').click();
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  await expect(button(page, 'Read')).toHaveCount(0);
+});
+
 test('keeps the incoming drawer when a step selection navigates to the review', async ({
   page,
 }) => {
