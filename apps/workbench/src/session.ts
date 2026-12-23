@@ -643,6 +643,39 @@ export function openSession(
     );
   }
 
+  // A listener can install another scene or put a cleared ID back.
+  // In the latter case retire its controller. Only a map has already
+  // been installed, so reuse that snapshot without repeating layout.
+  function clearInteraction(settings: Settings, map?: ReturnType<typeof preparePreset>) {
+    const { interaction } = engine;
+    const current = () =>
+      live() &&
+      engine.interaction === interaction &&
+      (!map || (prepared === map && installedSnapshot(map.snapshot)));
+    let notice: string | null = null;
+    for (const clear of [
+      () => interaction.selection.length && interaction.clearSelection(),
+      () => interaction.focusedId !== null && interaction.setFocus(null),
+      () => interaction.hoveredId !== null && interaction.setHover(null),
+    ]) {
+      if (!current()) {
+        return notice;
+      }
+      notice = interactionError(clear) ?? notice;
+    }
+    const { selection, focusedId, hoveredId } = interaction;
+    if ((selection.length || focusedId !== null || hoveredId !== null) && current()) {
+      notice =
+        interactionError(() => {
+          engine.setScene(null);
+          if (map && live() && prepared === map) {
+            engine.setScene(map.snapshot, sceneOptions(map, settings));
+          }
+        }) ?? notice;
+    }
+    return notice;
+  }
+
   function installSource(settings: Settings, replace: boolean, restoring: boolean) {
     const wasPrecomputed = prepared?.kind === 'precomputed';
     let next = prepared;
@@ -698,12 +731,18 @@ export function openSession(
       }
     }
     if (next.kind === 'diagram') {
+      // A benchmark ends the old reading session even when returning
+      // to the same edition. A different sheet was detached above.
+      const notice = replace ? null : clearInteraction(settings);
+      if (!live()) {
+        return;
+      }
       const result = installPlan(next, undefined, restoring);
       if (result) {
         if (wasPrecomputed) {
           hud.clearFrame();
         }
-        publishInstalled(result.error);
+        publishInstalled(result.error ?? (notice && 'Notification failed. ' + notice));
       }
       return;
     }
@@ -749,34 +788,9 @@ export function openSession(
       next.kind === 'placed' &&
       previous !== next
     ) {
-      // Only a confirmed replacement can discard the old map's focus
-      // return. Clear retained IDs before publishing this preset. Each
-      // command can notify a subscriber that installs another scene.
-      const { interaction } = engine;
-      const current = () =>
-        live() && prepared === next && engine.interaction === interaction && installed();
-      for (const clear of [
-        () => interaction.selection.length && interaction.clearSelection(),
-        () => interaction.focusedId !== null && interaction.setFocus(null),
-        () => interaction.hoveredId !== null && interaction.setHover(null),
-      ]) {
-        if (!current()) {
-          break;
-        }
-        notice = interactionError(clear) ?? notice;
-      }
-      // If an outgoing listener put an ID back, retire its controller.
-      // Reuse the accepted snapshot without laying out the map again.
-      const { selection, focusedId, hoveredId } = interaction;
-      if ((selection.length || focusedId !== null || hoveredId !== null) && current()) {
-        notice =
-          interactionError(() => {
-            engine.setScene(null);
-            if (live() && prepared === next) {
-              engine.setScene(next.snapshot, sceneOptions(next, settings));
-            }
-          }) ?? notice;
-      }
+      // Preserve the old controller's focus return until the new map
+      // is accepted. Clear shared IDs before publishing this preset.
+      notice = clearInteraction(settings, next) ?? notice;
     }
     if (!live() || prepared !== next) {
       return;
