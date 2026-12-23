@@ -1,6 +1,6 @@
 import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import { flushSync } from 'react-dom';
-import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
+import type { EdgeEnd, RenderBackendState } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
@@ -14,12 +14,13 @@ function endpoint({ entityId, portId }: EdgeEnd) {
 function EdgeControls({
   session,
   monitor,
-  edges,
+  source,
 }: {
   session: WorkbenchSession;
   monitor: PerfMonitor;
-  edges: SceneSnapshot['edges'];
+  source: Extract<SourceState, { kind: 'placed' }>;
 }) {
+  const { routes, question } = source;
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [, setRevision] = useState(0);
   const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
@@ -27,8 +28,11 @@ function EdgeControls({
   const currentFrame =
     reading.frame && reading.frame.frameId > session.sceneFrameId ? reading.frame : null;
   const highlight = currentFrame?.edgeHighlight;
-  const current = edges.find((edge) => edge.id === highlight?.edgeId);
+  const current = routes?.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {
+    if (question && !question.ownsScene()) {
+      return;
+    }
     session.engine.setEdgeHighlight(edgeId);
     setRevision((value) => value + 1);
   }
@@ -44,7 +48,7 @@ function EdgeControls({
         >
           Off
         </button>
-        {edges.map(({ id }) => (
+        {routes?.map(({ id }) => (
           <button
             key={id}
             type="button"
@@ -279,7 +283,7 @@ export function Controls({
             <p role="status">Diagram unavailable.</p>
           ))}
         {session && source?.kind === 'placed' && source.routes && (
-          <EdgeControls session={session} monitor={monitor} edges={source.routes} />
+          <EdgeControls session={session} monitor={monitor} source={source} />
         )}
         {source?.kind === 'placed' && source.question && <div ref={questionTools} />}
         <dl className="pack-name">

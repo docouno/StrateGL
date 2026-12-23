@@ -342,7 +342,7 @@ export function connectQuestion(
   observer.observe(surface);
   observer.observe(layer);
   observer.observe(view.card);
-  const stop = session.watchPresentation(() => {
+  const stop = session.watchPresentation(visit, () => {
     clearedHover = false;
     refresh();
     focus.presented();

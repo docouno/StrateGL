@@ -36,7 +36,7 @@ export function MapQuestion({ session, visit, store, tools, footer, revealMap }:
 
   useLayoutEffect(() => {
     if (!enabled) {
-      return;
+      return session.watchPresentation(visit);
     }
     const connection = connectQuestion(
       session,

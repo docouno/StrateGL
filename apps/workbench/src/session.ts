@@ -247,6 +247,15 @@ export function openSession(
     }
   }
 
+  function hasSnapshot(snapshot: SceneSnapshot) {
+    const fragment = snapshot.fragments.at(-1)!;
+    const { installation, getTarget } = engine.interaction;
+    const target = getTarget(fragment.logicalContainerId);
+    return (
+      !installation && target?.kind === 'container' && target.fragmentIds[0] === fragment.fragmentId
+    );
+  }
+
   function publishInstalled(error: string | null = null) {
     if (prepared?.kind === 'diagram') {
       const plan = prepared;
@@ -270,25 +279,16 @@ export function openSession(
     } else if (prepared?.kind === 'placed') {
       const owner = prepared;
       const { anchors } = owner;
-      const fragment = owner.snapshot.fragments.at(-1)!;
       const question: QuestionVisit | undefined = anchors && {
         id: grant,
         anchors,
         ownsScene() {
-          if (
-            !active ||
-            prepared !== owner ||
-            source?.kind !== 'placed' ||
-            source.question !== question
-          ) {
-            return false;
-          }
-          const { installation, getTarget } = engine.interaction;
-          const target = getTarget(fragment.logicalContainerId);
           return (
-            !installation &&
-            target?.kind === 'container' &&
-            target.fragmentIds[0] === fragment.fragmentId
+            active &&
+            prepared === owner &&
+            source?.kind === 'placed' &&
+            source.question === question &&
+            hasSnapshot(owner.snapshot)
           );
         },
       };
@@ -737,6 +737,9 @@ export function openSession(
       return;
     }
     const previous = prepared;
+    // A cancelled preflight can temporarily resize the host without
+    // replacing the snapshot. Its original frame can become valid again.
+    const retained = next === previous && next.kind === 'placed' && hasSnapshot(next.snapshot);
     prepared = next;
     if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
@@ -761,13 +764,10 @@ export function openSession(
     // the map, notifications can be deferred and a restore can be a no-op.
     // A graph has its token before the first targets arrive.
     const { installation, getTarget } = engine.interaction;
-    const fragment = next.kind === 'placed' ? next.snapshot.fragments.at(-1)! : null;
-    const target = fragment && getTarget(fragment.logicalContainerId);
-    const installed = fragment
-      ? !installation &&
-        target?.kind === 'container' &&
-        target.fragmentIds[0] === fragment.fragmentId
-      : installation && installation !== token && (!graph || graph === installation);
+    const installed =
+      next.kind === 'placed'
+        ? hasSnapshot(next.snapshot)
+        : installation && installation !== token && (!graph || graph === installation);
     const superseded = pending && pending.settings.scene !== settings.scene;
     if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {
       unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
@@ -779,9 +779,7 @@ export function openSession(
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
     }
-    // Cancelling a benchmark before it changes the scene can leave the
-    // original frame on screen, with no new submission to wait for.
-    if (next.kind === 'placed' && (next !== previous || !engine.getPresentedCamera())) {
+    if (next.kind === 'placed' && !retained) {
       sceneFrameId = engine.getStats().frameId;
     }
     publishInstalled(notice && 'Notification failed. ' + notice);
@@ -1154,6 +1152,9 @@ export function openSession(
       if (!active || (!clearingOwner && !prepared)) {
         return;
       }
+      if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
+        return;
+      }
       if (
         !clearingOwner &&
         prepared?.kind === 'diagram' &&
@@ -1281,16 +1282,24 @@ export function openSession(
       pending = { settings, action, request: revealRequest };
       applyPending();
     },
-    watchPresentation(listener: () => void) {
-      presentationListener = listener;
-      // Clearing a scene hides the canvas and revokes its subscribers.
-      // There may be no replacement frame to signal that withdrawal.
-      const visibility = new MutationObserver(() => {
-        if (canvas.style.visibility === 'hidden') {
-          listener();
+    watchPresentation(visit: QuestionVisit, listener?: () => void) {
+      presentationListener = listener ?? null;
+      // Clearing a scene hides the canvas and revokes its subscribers
+      // without another frame. Routes and specimens also belong to this
+      // installation, even when the question is switched off.
+      function verify() {
+        if (source?.kind !== 'placed' || source.question !== visit || !live()) {
+          return;
         }
-      });
+        if (!visit.ownsScene()) {
+          unavailable('Choose another scene preset.');
+        } else if (canvas.style.visibility === 'hidden') {
+          listener?.();
+        }
+      }
+      const visibility = new MutationObserver(verify);
       visibility.observe(canvas, { attributeFilter: ['style'] });
+      verify();
       return () => {
         visibility.disconnect();
         if (presentationListener === listener) {

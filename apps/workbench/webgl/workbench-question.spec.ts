@@ -177,6 +177,25 @@ test('withdraws the field across import cancellation and restores it after a ben
   expect(await links(page)).toEqual(before.targets);
 });
 
+test('keeps the original frame when a benchmark preflight temporarily resizes the map', async ({
+  page,
+}) => {
+  await enable(page);
+  const before = (await frame(page)).stats.frameId;
+  await page.addStyleTag({
+    content: `
+    main:has(.run-state) .graph-host { transform: scale(0.9) }
+    main:has(.panel):not(:focus-within) .graph-host { right: 90px !important }
+  `,
+  });
+  await button(page, 'Run benchmark').click();
+  await expect(page.getByText(/Viewport, renderer or display changed/)).toBeVisible();
+  await waitIdle(page);
+  await expect(marker(page)).toBeVisible();
+  await expect(button(page, 'Box select')).toBeEnabled();
+  expect((await frame(page)).stats.frameId).toBe(before);
+});
+
 test('cancels a box on same-scene history and withdraws input without another frame', async ({
   page,
 }) => {
@@ -201,13 +220,56 @@ test('cancels a box on same-scene history and withdraws input without another fr
   await expect(page.locator('.question-field')).toBeVisible();
   await page.evaluate(() => window.appTrace.engine!.setScene(null));
   await expect(page.locator('.question-layer')).toBeHidden();
-  await expect(button(page, 'Focus hall')).toBeDisabled();
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(show(page)).toHaveCount(0);
   expect(await links(page)).toEqual([]);
-  await show(page).uncheck();
-  await show(page).check();
-  await expect(button(page, 'Box select')).toBeDisabled();
-  await expect(marker(page)).toBeHidden();
+  expect((await saved(page)).targets).toEqual(['hall']);
 });
+
+for (const enabled of [true, false]) {
+  test(
+    'withdraws shared commands and previews after focus revocation with question ' +
+      (enabled ? 'on' : 'off'),
+    async ({ page }) => {
+      if (enabled) {
+        await enable(page);
+        await page.mouse.click(562, 606);
+        await button(page, '+ hall').click();
+      } else {
+        await openApp(page, query);
+      }
+      await page.getByRole('application').evaluate((surface) => {
+        surface.addEventListener(
+          'focus',
+          () => {
+            window.appTrace.engine!.setScene(null);
+            // A listener can still reach the old controls before React unmounts them.
+            Array.from(document.querySelectorAll('button'))
+              .find((el) => el.textContent === 'A')
+              ?.click();
+          },
+          { once: true },
+        );
+      });
+      await button(page, enabled ? 'Focus hall' : 'Close panel').press('Enter');
+      await button(page, 'Assets').click();
+      await expect(page.getByText(/Scene unavailable. Choose another preset/)).toBeVisible();
+      await button(page, 'Controls').click();
+      await expect(button(page, 'A')).toHaveCount(0);
+      await expect(button(page, 'Run benchmark')).toBeDisabled();
+      const preset = page.getByLabel('Scene preset');
+      await preset.selectOption('prisms-100');
+      await waitIdle(page);
+      await preset.selectOption('shared-corridors');
+      await waitIdle(page);
+      await expect(button(page, 'A')).toBeEnabled();
+      await expect(show(page)).toBeChecked({ checked: enabled });
+      if (enabled) {
+        await expect(button(page, 'Focus hall')).toBeEnabled();
+      }
+    },
+  );
+}
 
 test('removes the question switch on terminal disposal', async ({ page }) => {
   await openApp(page, query);
