@@ -703,6 +703,65 @@ for (const [drawer, width, height, scroll] of [
   });
 }
 
+for (const drawer of ['Assets', 'Controls']) {
+  test(`keeps the conflict and focused Reset visible with ${drawer} open`, async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 240 });
+    await openApp(page, plan);
+    await moveAcross(page);
+    await page.evaluate((name) => localStorage.removeItem(name), key);
+    await named(page, 'Performance and state').click();
+    await named(page, drawer).click();
+
+    const reset = named(page, 'Reset placement');
+    const warning = actions(page).getByRole('alert');
+    await reset.press('Enter');
+    await expect(warning).toContainText('Reload');
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    await expect(reset).toBeFocused();
+    await expect(reset).toBeInViewport({ ratio: 1 });
+
+    await named(page, 'Undo').click();
+    await position(page, 1, 1, false);
+    await expect(status(page)).toBeInViewport({ ratio: 1 });
+    await expect(warning).toContainText('Unsaved changes.');
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    // The failed reset repeats the same warning after the panel has scrolled.
+    await reset.click();
+    await expect(reset).toBeFocused();
+    await expect(reset).toBeInViewport({ ratio: 1 });
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    expect(await raw(page)).toBeNull();
+  });
+}
+
+test('keeps the offscreen hint and save warning next to the focused command', async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 240 });
+  await openApp(page, plan);
+  await moveAcross(page);
+  await select(page, points(await frame(page)).floor(5, 17));
+  await page.evaluate((name) => localStorage.removeItem(name), key);
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.getByRole('application').focus();
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press('ArrowDown');
+  }
+  await waitIdle(page);
+  await named(page, 'Performance and state').click();
+  const reset = named(page, 'Reset placement');
+  const warning = actions(page).getByRole('alert');
+  await reset.click();
+  await expect(warning).toContainText('Reload');
+  for (const command of [named(page, 'Choose destination'), reset]) {
+    await command.press('Enter');
+    await expect(command).toBeFocused();
+    await expect(command).toBeInViewport({ ratio: 1 });
+    await expect(status(page)).toBeInViewport({ ratio: 1 });
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    await expect(status(page)).toContainText('Show the node and target slot.');
+  }
+  expect(await raw(page)).toBeNull();
+});
+
 test('preserves a newer layout from another tab across local undo, move and reset', async ({
   page,
   context,

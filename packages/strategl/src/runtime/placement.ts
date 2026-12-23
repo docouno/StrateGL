@@ -34,7 +34,7 @@ export interface PlacementOptions {
   readonly initial?: PlacementState;
   /** Called again immediately before accepting a move or an undo. */
   readonly canMove: (nodeId: string) => boolean;
-  /** Receives null when the gesture ends. No location changes during preview. */
+  /** Receives the latest preview, or null when it clears. A preview never moves a node. */
   readonly onPreview?: (preview: PlacementPreview | null) => void;
   /** Called once per accepted step, with the new state available to save before preview cleanup. */
   readonly onChange?: (change: PlacementChange) => void;

@@ -42,17 +42,28 @@ test('keeps controlled placement IDs out of the next graph after a clear', async
   expect(result).toEqual({ before: active, cleared: empty, loaded: empty, confirmed: active });
 });
 
-for (const phase of ['cancelled', 'end'] as const) {
-  test(`retires the graph token when onPreview throws at ${phase}`, async ({ page }) => {
+for (const [phase, gestures] of [
+  ['cancelled', 1],
+  ['end', 1],
+  ['cancelled', 2],
+  ['end', 2],
+] as const) {
+  test(`retires the graph token after a preview error at ${phase} (gestures=${gestures})`, async ({
+    page,
+  }) => {
     await placementPage(page, { controlled: true, controlledHover: true });
     const result = await page.evaluate(
-      async ({ source, phase }) => {
+      async ({ source, phase, gestures }) => {
         const { engine, step, ticks } = window.runtimeLab;
         const { scene, options, selections } = window.placementLab;
+        const endings: (string | null)[] = [];
         engine.setScene(scene, {
           placement: {
             ...options,
             onPreview(preview) {
+              if (!preview || preview.reason === 'cancelled') {
+                endings.push(preview?.nodeId ?? null);
+              }
               if ((preview ? preview.reason : 'end') === phase) {
                 throw new Error('Preview cleanup');
               }
@@ -60,11 +71,20 @@ for (const phase of ['cancelled', 'end'] as const) {
           },
         });
         step();
-        const start = engine.placement!.begin('n0');
+        const starts = [engine.placement!.begin('n0')];
         step();
+        const containerAccents = new Map<string, string>();
+        if (gestures === 2) {
+          // Both cancellations happen within the same graph installation.
+          containerAccents[Symbol.iterator] = () => {
+            engine.panBy(1, 0);
+            starts.push(engine.placement!.begin('n1'));
+            return containerAccents.entries();
+          };
+        }
         let error;
         try {
-          engine.setGraph(source, { lod: { maxInstances: 4096 } });
+          engine.setGraph(source, { lod: { maxInstances: 4096 }, containerAccents });
         } catch (failure) {
           error = (failure as Error).message;
         }
@@ -90,7 +110,8 @@ for (const phase of ['cancelled', 'end'] as const) {
           rejected = failure instanceof RangeError;
         }
         return {
-          start,
+          starts,
+          endings,
           error,
           rejected,
           loaded,
@@ -101,10 +122,11 @@ for (const phase of ['cancelled', 'end'] as const) {
           hover: interaction.hoveredId,
         };
       },
-      { source: graph, phase },
+      { source: graph, phase, gestures },
     );
     expect(result).toMatchObject({
-      start: null,
+      starts: gestures === 1 ? [null] : [null, null],
+      endings: [gestures === 1 ? 'n0' : 'n1', null],
       error: 'Preview cleanup',
       installed: true,
       loaded: phase === 'cancelled',
@@ -117,6 +139,50 @@ for (const phase of ['cancelled', 'end'] as const) {
     expect(result.event?.installation).toBeUndefined();
   });
 }
+
+test('frees the surface if ending a second gesture throws during disposal', async ({ page }) => {
+  await placementPage(page);
+  const result = await page.evaluate((source) => {
+    const { engine, step, host, api, trace } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onPreview(preview) {
+          if (!preview) {
+            throw new Error('Gesture ended');
+          }
+        },
+      },
+    });
+    step();
+    const starts = [engine.placement!.begin('n0')];
+    step();
+    const containerAccents = new Map<string, string>();
+    containerAccents[Symbol.iterator] = () => {
+      engine.panBy(1, 0);
+      starts.push(engine.placement!.begin('n1'));
+      engine.dispose();
+      return containerAccents.entries();
+    };
+    let error;
+    try {
+      engine.setGraph(source, { lod: { maxInstances: 4096 }, containerAccents });
+    } catch (failure) {
+      error = (failure as Error).message;
+    }
+    const buffers = trace.createdBuffers - trace.deletedBuffers;
+    const removed = !host.querySelector('canvas');
+    api.mount(host, { scene }).dispose();
+    return { starts, error, buffers, removed };
+  }, graph);
+  expect(result).toEqual({
+    starts: [null, null],
+    error: 'Gesture ended',
+    buffers: 0,
+    removed: true,
+  });
+});
 
 for (const fail of [false, true]) {
   test(`reopening after a clear keeps the editor, targets and active item together, fail=${fail}`, async ({

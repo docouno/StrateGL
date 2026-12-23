@@ -911,20 +911,32 @@ export function installEngine(
     input?.reset();
   }
 
-  // Retire contact state now. Both capture release and preview callbacks
-  // can synchronously replace the scene or dispose this engine.
-  let endInput: (() => void) | undefined;
+  // A host can start another gesture before a mutation returns. Retire
+  // every contact immediately, deferring only the calls back into the host.
+  let endInput: (() => void)[] = [];
   function detachInput(resetPress = false): void {
-    endInput ??= input?.detach(resetPress);
+    input?.detach(resetPress, endInput);
   }
 
   function flushInput(): void {
-    if (mutationDepth) {
+    if (mutationDepth || !endInput.length) {
       return;
     }
-    const finish = endInput;
-    endInput = undefined;
-    finish?.();
+    // Capture release and preview callbacks can replace the scene, dispose
+    // the engine or throw. Finish the whole batch even if one call fails.
+    const pending = endInput;
+    endInput = [];
+    let failure: { error: unknown } | undefined;
+    for (const finish of pending) {
+      try {
+        finish();
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure) {
+      throw failure.error;
+    }
   }
 
   // An onPreview cancellation can install a new scene or request another

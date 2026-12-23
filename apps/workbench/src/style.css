@@ -307,17 +307,18 @@ a:focus-visible {
 }
 /* Share the available height when actions and metrics occupy the same side. */
 main:has(> .placement-panel) {
+  --hud-gap: 12px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--hud-gap);
   padding: 66px 16px max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 .placement-panel {
   position: relative;
   align-self: flex-end;
   flex: none;
-  /* Reserve the 34px HUD toggle, 30px of metrics and both gaps. */
-  max-height: calc(100% - 82px);
+  /* Reserve the 34px HUD toggle, 30px of metrics and their 6px gap. */
+  max-height: calc(100% - var(--hud-gap) - 70px);
   overflow: auto;
   width: min(300px, calc(100vw - 32px));
   padding: 12px;
@@ -483,13 +484,21 @@ main:has(> .placement-panel) {
     display: none;
   }
   main:has(> .placement-panel) {
-    padding-block: 60px max(8px, env(safe-area-inset-bottom));
+    --hud-gap: 4px;
+    padding-block: 52px max(8px, env(safe-area-inset-bottom));
   }
+  main:has(> .placement-panel) > :is(.brand, .panel.closed) {
+    top: 8px;
+  }
+  /* Keep a focused command, its result and a two-line warning together. */
   .placement-panel {
     padding-block: 6px;
+    font-size: 12px;
+    line-height: 1.25;
   }
-  .placement-panel .placement-actions {
-    gap: 4px;
+  .placement-panel .placement-actions,
+  .placement-panel .placement-feedback [role='status'] {
+    gap: 2px;
   }
   .placement-panel ~ .perf-hud .perf-hud-metrics {
     padding-block: 4px;

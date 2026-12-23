@@ -65,15 +65,15 @@ export function PlacementActions({
       fieldset.querySelector('.placement-feedback')!.scrollIntoView({ block: 'nearest' });
     }
     const focused = document.activeElement;
-    if (focused && fieldset.contains(focused)) {
+    if (focused && fieldset.contains(focused) && !focused.matches(':disabled')) {
       focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   });
-  // The map stays interactive beside a scrolled drawer. A new destination
-  // can replace the last one without resizing the panel or ending the move.
+  // Follow each published result, even if a repeated action produced the
+  // same warning after the user scrolled the panel.
   useLayoutEffect(() => {
     reveal();
-  }, [active, message, error]);
+  }, [actions]);
   useLayoutEffect(() => {
     const fieldset = group.current!;
     const resize = new ResizeObserver(reveal);
