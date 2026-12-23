@@ -487,9 +487,11 @@ export function openSession(
   }
 
   // A subscriber may navigate, revoke the sheet or throw after either change.
-  function stepCommand(plan: Plan, id: string, command: 'select' | 'setFocus') {
+  function stepCommand(plan: Plan, id: string, command: 'replace' | 'add' | 'setFocus') {
     const { interaction } = engine;
-    const error = runPlanCommand(() => interaction[command](id));
+    const error = runPlanCommand(() =>
+      command === 'setFocus' ? interaction.setFocus(id) : interaction.select(id, command),
+    );
     const current = verifyPlan();
     if (current?.plan !== plan) {
       return false;
@@ -497,7 +499,36 @@ export function openSession(
     if (error !== null) {
       publish({ ...current, notificationError: 'Notification failed. ' + error });
     }
-    return command === 'select' ? interaction.selection.includes(id) : interaction.focusedId === id;
+    return command === 'setFocus'
+      ? interaction.focusedId === id
+      : interaction.selection.includes(id);
+  }
+
+  function tracePlan(branch: PlanState['branch']) {
+    const current = verifyPlan();
+    if (current) {
+      engine.setDiagramHighlight(branch === null ? [] : current.plan.paths[branch]);
+      publish({ ...current, branch });
+    }
+  }
+
+  function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
+    installPlan(sheet.plan, sheet);
+    if (verifyPlan()?.plan !== sheet.plan) {
+      return;
+    }
+    readPlan(engine, host, sheet.plan, focus ?? undefined);
+    if (sheet.branch !== null) {
+      tracePlan(sheet.branch);
+    }
+    for (const id of selection) {
+      if (!stepCommand(sheet.plan, id, 'add')) {
+        return;
+      }
+    }
+    if (focus !== null) {
+      stepCommand(sheet.plan, focus, 'setFocus');
+    }
   }
 
   function installPlan(next: Plan, previous: PlanState | null, restoring = false) {
@@ -631,6 +662,16 @@ export function openSession(
     if (replace || restoreSource) {
       const previous = source;
       const saved = prepared;
+      // Leaving a sheet revokes its controller before a map can reuse
+      // its IDs. Keep the reading position in case the map is rejected.
+      const sheet =
+        !restoreScene && previous?.kind === 'diagram'
+          ? {
+              state: previous,
+              selection: engine.interaction.selection,
+              focus: engine.interaction.focusedId,
+            }
+          : null;
       try {
         installSource(settings, replace, restoreScene);
       } catch (error) {
@@ -645,11 +686,8 @@ export function openSession(
             publish({ kind: 'restore-failed', saved: savedPlan(previous) });
             engine.setScene(null);
             hud.clearFrame();
-          } else if (previous?.kind === 'diagram' && source !== previous) {
-            // Leaving a sheet revokes its controller before the new map
-            // installs. The old controls need a live document to point to.
-            installPlan(previous.plan, previous);
-            resetView(applied);
+          } else if (sheet && source !== previous) {
+            resumeSheet(sheet.state, sheet.selection, sheet.focus);
           } else if (source !== previous) {
             publish(previous);
           }
@@ -767,13 +805,7 @@ export function openSession(
         });
       }
     },
-    tracePlan(branch: PlanState['branch']) {
-      const current = verifyPlan();
-      if (current) {
-        engine.setDiagramHighlight(branch === null ? [] : current.plan.paths[branch]);
-        publish({ ...current, branch });
-      }
-    },
+    tracePlan,
     readPlan(id?: string) {
       const current = verifyPlan();
       if (!current) {
@@ -784,7 +816,7 @@ export function openSession(
         if (!plan.diagram.steps.some((step) => step.id === id)) {
           return;
         }
-        if (!stepCommand(plan, id, 'select') || !stepCommand(plan, id, 'setFocus')) {
+        if (!stepCommand(plan, id, 'replace') || !stepCommand(plan, id, 'setFocus')) {
           return;
         }
       }

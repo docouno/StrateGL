@@ -254,8 +254,12 @@ test('keeps the edited sheet usable when installing a placed map fails', async (
   await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
   const scene = page.getByLabel('Scene preset');
   const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  await button(page, 'Issue refund · C').click();
+  await button(page, 'No → C').click();
   const draft = (await editor.inputValue()).replace('Issue refund', 'Send refund');
   await editor.fill(draft);
+  await waitIdle(page);
+  const before = await frame(page);
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
@@ -272,6 +276,14 @@ test('keeps the edited sheet usable when installing a placed map fails', async (
   await expect(page.getByRole('alert')).toBeVisible();
   await expect(scene).toHaveValue('mermaid-flowchart');
   await expect(editor).toHaveValue(draft);
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: 'C',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
   expect(await page.evaluate(() => !!window.appTrace.readTarget?.('C'))).toBe(true);
   await button(page, 'Apply').click();
   await waitIdle(page);
