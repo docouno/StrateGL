@@ -232,17 +232,27 @@ it('keeps the placement control, history and active session in sync across failu
     fireEvent.popState(window);
     expect(location.search).toBe(docked);
     expect(dock.getAttribute('aria-pressed')).toBe('true');
-    // A source observer can navigate again before the accepted change returns.
-    apply
-      .mockImplementationOnce(() => {
-        history.replaceState(null, '', base);
-        fireEvent.popState(window);
-      })
-      .mockImplementationOnce(reject);
-    fireEvent.click(screen.getByRole('button', { name: 'Continuous' }));
-    expect(screen.getByRole('alert').textContent).toContain('Placement failed');
-    expect(location.search).toBe('?scene=placement-modes&placement=continuous&drawer=controls');
-    expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
+    // A subscriber can trigger another control or history visit before
+    // the accepted change writes its URL. Reject that second request.
+    for (const navigate of [false, true]) {
+      if (navigate) {
+        fireEvent.click(dock);
+      }
+      apply
+        .mockImplementationOnce(() => {
+          if (navigate) {
+            history.replaceState(null, '', base);
+            fireEvent.popState(window);
+          } else {
+            fireEvent.click(screen.getByRole('button', { name: 'Separated' }));
+          }
+        })
+        .mockImplementationOnce(reject);
+      fireEvent.click(screen.getByRole('button', { name: 'Continuous' }));
+      expect(screen.getByRole('alert').textContent).toContain('Placement failed');
+      expect(location.search).toBe('?scene=placement-modes&placement=continuous&drawer=controls');
+      expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Light' }));
     expect(apply).toHaveBeenLastCalledWith(
       expect.objectContaining({ placement: 'continuous' }),

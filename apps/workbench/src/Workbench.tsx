@@ -197,7 +197,12 @@ export function Workbench({
               message = errorMessage(restoreFailure);
             }
           }
-          if (!pending.current && (action === 'navigate' || action === 'restore')) {
+          // A nested control can replace a history visit or defer the
+          // previous write. Preserve an already matching URL verbatim.
+          if (
+            !pending.current &&
+            serializeSettings(parseSettings(location.search)) !== serializeSettings(latest.current)
+          ) {
             writeLocation(latest.current);
           }
           setError(message);
