@@ -273,6 +273,39 @@ test.describe('live size measurement', () => {
   });
 
   for (const read of ['camera', 'pick']) {
+    test(`withdraws the ${read} when the final device check changes layout`, async ({ page }) => {
+      const result = await page.evaluate((read) => {
+        const { engine, gl, host, canvas } = window.runtimeLab;
+        const { frameId } = engine.getPresentedCamera()!;
+        const before = engine.pickPresented(frameId, 320, 210);
+        const sensor = host.querySelector('svg')!;
+        const check = sensor.checkVisibility.bind(sensor);
+        const native = gl.isContextLost.bind(gl);
+        sensor.checkVisibility = (options) => {
+          sensor.checkVisibility = check;
+          gl.isContextLost = () => {
+            gl.isContextLost = native;
+            host.style.width = read === 'camera' ? '640.25px' : '140px';
+            if (read === 'camera') {
+              engine.flyToEntity('test-1', { durationMs: 0 });
+            }
+            return native();
+          };
+          return check(options);
+        };
+        const value =
+          read === 'camera' ? engine.getPresentedCamera() : engine.pickPresented(frameId, 320, 210);
+        return { before, value, width: canvas.getBoundingClientRect().width, frameId };
+      }, read);
+      expect(result.before).toMatchObject({ kind: 'node', id: 'test-0' });
+      expect(result.width).toBe(read === 'camera' ? 640.25 : 140);
+      expect(result.value).toBeNull();
+      await startFrames(page, result.frameId);
+      expect(
+        await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera()?.widthCss),
+      ).toBe(result.width);
+    });
+
     test(`withdraws the ${read} when the context is lost before the event`, async ({ page }) => {
       const result = await page.evaluate((read) => {
         const { engine, gl, host } = window.runtimeLab;
@@ -299,28 +332,46 @@ test.describe('live size measurement', () => {
     });
   }
 
-  test('does not rearm the sensor after disposal during a read', async ({ page }) => {
-    const result = await page.evaluate(async () => {
-      const { engine, host, ticks } = window.runtimeLab;
-      const sensor = host.querySelector('svg')!;
-      const check = sensor.checkVisibility.bind(sensor);
-      let observations = 0;
-      let lateChecks = 0;
-      sensor.checkVisibility = (options) => {
-        sensor.checkVisibility = (options) => {
-          lateChecks++;
-          return check(options);
-        };
-        engine.dispose();
-        ResizeObserver.prototype.observe = () => {
-          observations++;
-        };
-        return check(options);
-      };
-      const value = engine.getPresentedCamera();
-      await ticks(2);
-      return { value, state: engine.getStats().state, observations, lateChecks };
+  for (const boundary of ['measurement', 'unobserve']) {
+    test(`does not rearm the sensor after disposal during ${boundary}`, async ({ page }) => {
+      const result = await page.evaluate(async (boundary) => {
+        const { engine, host, ticks } = window.runtimeLab;
+        const sensor = host.querySelector('svg')!;
+        const check = sensor.checkVisibility.bind(sensor);
+        let observations = 0;
+        let lateChecks = 0;
+        function dispose() {
+          sensor.checkVisibility = (options) => {
+            lateChecks++;
+            return check(options);
+          };
+          engine.dispose();
+          ResizeObserver.prototype.observe = () => {
+            observations++;
+          };
+        }
+        if (boundary === 'measurement') {
+          sensor.checkVisibility = (options) => {
+            dispose();
+            return check(options);
+          };
+        } else {
+          const prototype = ResizeObserver.prototype;
+          const original = Object.getOwnPropertyDescriptor(prototype, 'unobserve')!;
+          prototype.unobserve = function (element) {
+            Object.defineProperty(prototype, 'unobserve', original);
+            this.unobserve(element);
+            if (element === sensor) {
+              dispose();
+            }
+          };
+          host.style.width = '620px';
+        }
+        const value = engine.getPresentedCamera();
+        await ticks(2);
+        return { value, state: engine.getStats().state, observations, lateChecks };
+      }, boundary);
+      expect(result).toEqual({ value: null, state: 'disposed', observations: 0, lateChecks: 0 });
     });
-    expect(result).toEqual({ value: null, state: 'disposed', observations: 0, lateChecks: 0 });
-  });
+  }
 });

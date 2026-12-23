@@ -42,6 +42,7 @@ export function observeRuntimeSurface(
   readSize(this: void): Readonly<SurfaceSize>;
   readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
   sizeIsCurrent(this: void): boolean;
+  measurementUnchanged(this: void): boolean;
   writeBackingSize(this: void, dpr: number, out: SurfaceSize): void;
 } {
   const document = surface.ownerDocument;
@@ -85,6 +86,7 @@ export function observeRuntimeSurface(
 
   const localWidth = sensor.width.baseVal;
   const localHeight = sensor.height.baseVal;
+  const hasLayoutBox = sensor.checkVisibility.bind(sensor, layoutVisibility);
   // A percentage of a unit viewport exposes the coordinate basis, including
   // engines that return SVG lengths in zoomed units.
   const basis = unit.width.baseVal;
@@ -92,7 +94,7 @@ export function observeRuntimeSurface(
   function readSize(): Readonly<SurfaceSize> {
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
-    hasLayout = sensor.checkVisibility(layoutVisibility);
+    hasLayout = sensor.checkVisibility(layoutVisibility) && sensor.isConnected;
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
@@ -140,17 +142,17 @@ export function observeRuntimeSurface(
 
   function publish(): void {
     task = null;
-    if ((awaitingObservation && sensor.checkVisibility(layoutVisibility)) || signal.aborted) {
+    if (signal.aborted || (awaitingObservation && sensor.checkVisibility(layoutVisibility))) {
       return;
     }
     const measured = readSize();
-    if (signal.aborted) {
-      return;
-    }
-    if (!hasLayout && !awaitingObservation && observedNonempty) {
+    if (!signal.aborted && !hasLayout && !awaitingObservation && observedNonempty) {
       // The last delivery was visible. A reveal at that same size must be
       // observable again even if the browser skipped the intervening layout.
       observe();
+    }
+    if (signal.aborted) {
+      return;
     }
     Object.assign(publishedLayout, layout);
     width = measured.width;
@@ -173,7 +175,13 @@ export function observeRuntimeSurface(
   function observe(): void {
     awaitingObservation = true;
     observer.unobserve(sensor);
+    if (signal.aborted) {
+      return;
+    }
     observer.observe(sensor, { box: 'border-box' });
+    if (signal.aborted) {
+      observer.disconnect();
+    }
   }
 
   function sizeIsCurrent(): boolean {
@@ -194,8 +202,28 @@ export function observeRuntimeSurface(
     observe();
     // A later RAF can hide the surface before the rearmed observer delivers.
     // The task publishes zero for skipped layout and otherwise waits for RO.
-    task = view.setTimeout(publish, 0);
+    if (!signal.aborted) {
+      task = view.setTimeout(publish, 0);
+    }
     return false;
+  }
+
+  // A device query can change layout after sizeIsCurrent. Use the handles
+  // captured at setup for the final check. Skipped content can retain its
+  // old SVG lengths even though it no longer participates in layout.
+  function measurementUnchanged(): boolean {
+    void surface.offsetWidth;
+    return (
+      task === null &&
+      !awaitingObservation &&
+      size.width === width &&
+      size.height === height &&
+      hasLayoutBox() &&
+      localWidth.value === measuredWidth &&
+      localHeight.value === measuredHeight &&
+      (surface.currentCSSZoom ?? 0) === measuredZoom &&
+      !signal.aborted
+    );
   }
 
   function writeBackingSize(dpr: number, out: SurfaceSize): void {
@@ -215,5 +243,5 @@ export function observeRuntimeSurface(
     { once: true },
   );
   observe();
-  return { readSize, readInputScale, sizeIsCurrent, writeBackingSize };
+  return { readSize, readInputScale, sizeIsCurrent, measurementUnchanged, writeBackingSize };
 }

@@ -1900,8 +1900,10 @@ export function installEngine(
       return null;
     }
     // The device can be lost during layout, before the loss event. The
-    // context query itself can also reenter and replace the scene.
+    // final context query can itself resize the host or replace the scene.
     return canResolve() &&
+      surfaceSize?.measurementUnchanged() &&
+      !awaitingSurfaceSize &&
       scene === binding &&
       frameId === sample.frameId &&
       !regions?.targets.unsupported
