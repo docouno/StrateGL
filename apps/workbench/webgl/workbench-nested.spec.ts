@@ -151,7 +151,7 @@ for (const mode of ['plan', 'isometric'] as const) {
 test('accepts a snapshot chosen from inside a selection notification', async ({ page }) => {
   await openApp(page, 'scene=nested-graph&drawer=controls');
   await page.evaluate(() => {
-    const interaction = window.appTrace.interaction!();
+    const interaction = window.appTrace.engine!.interaction;
     const stop = interaction.subscribe(() => {
       stop();
       history.replaceState(null, '', '?scene=shared-corridors&drawer=controls');

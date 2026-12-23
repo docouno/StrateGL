@@ -1,19 +1,45 @@
-import type { Engine, InteractionTarget } from 'strategl';
+import type { Engine, InteractionTarget, RenderBackendState } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import type { RoutedPlan } from './routed-plan.js';
 import type { DrakonPlan, Trace } from './drakon/review.js';
+import type { MermaidPlan } from './mermaid-plan.js';
+import type { RoutedPlan } from './routed-plan.js';
 
-export type Plan = RoutedPlan | DrakonPlan;
+export type Plan = RoutedPlan | MermaidPlan | DrakonPlan;
 
 interface View {
   kind: 'diagram';
+  shown: boolean;
   overview: boolean;
   error: string | null;
 }
 
-export type ForkView = View & { plan: RoutedPlan; branch: 0 | 1 | null };
+export type ForkView = View & {
+  plan: RoutedPlan | MermaidPlan;
+  branch: 0 | 1 | null;
+  draft: string | null;
+  editError: string | null;
+};
 export type ReviewView = View & { plan: DrakonPlan; trace: Trace | null };
 export type PlanState = ForkView | ReviewView;
+
+export function planStatus(
+  { plan, draft, editError, shown }: ForkView,
+  backend: RenderBackendState,
+) {
+  const change = draft === null ? '' : editError ? 'Draft rejected. ' : 'Unapplied draft. ';
+  const id = 'revision ' + plan.revision;
+  if (backend !== 'ready') {
+    return change + 'Image unavailable for ' + id + '.';
+  }
+  return change + (shown ? 'Showing ' + id + '.' : 'Installed ' + id + '. Waiting for a frame.');
+}
+
+// Each installation has its own container, even if the step IDs are identical.
+export function hasPlan(engine: Engine, { diagram }: Plan) {
+  const { interaction } = engine;
+  const target = interaction.getTarget(diagram.containerId);
+  return !interaction.installation && target?.storage === 'snapshot' && target.kind === 'container';
+}
 
 // Try the space below the shortcuts and the space alongside them.
 // A short window can still show the full sheet between the corner controls.
@@ -84,12 +110,14 @@ export function readPlan(engine: Engine, host: HTMLElement, plan: Plan, id?: str
   let target = interaction.getTarget(diagram.containerId)!;
   const root = target.bounds;
   const zoom = diagramReadingZoom;
-  // At reading size only the header remains above the sheet.
+  // Keep the entire fork in view when it fits. A numbered visit on a
+  // silhouette goes straight to the requested step, even on a large display.
+  const tolerance = 1e-9;
   const margin = 56;
   if (
-    id ||
-    (root.maxU - root.minU) * zoom > host.clientWidth ||
-    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * margin
+    (id && plan.preset === 'drakon') ||
+    (root.maxU - root.minU) * zoom > host.clientWidth + tolerance ||
+    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * margin + tolerance
   ) {
     const focus = interaction.focusedId;
     const step =

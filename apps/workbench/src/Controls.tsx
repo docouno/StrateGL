@@ -1,9 +1,10 @@
-import { useId, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { flushSync } from 'react-dom';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
-import type { ForkView } from './plan-view.js';
+import { planStatus, type ForkView } from './plan-view.js';
 import { isPlan, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
@@ -68,58 +69,112 @@ function EdgeControls({
   );
 }
 
-function PlanControls({ session, source }: { session: WorkbenchSession; source: ForkView }) {
-  const { plan } = source;
+function PlanControls({
+  session,
+  source,
+  backend,
+}: {
+  session: WorkbenchSession;
+  backend: RenderBackendState;
+  source: ForkView;
+}) {
+  const { plan, draft, editError, error } = source;
+  const editable = plan.preset === 'mermaid-flowchart';
   // A new sheet cancels held presses, including the switch itself.
   // Restore focus only if the button kept it through the edit.
   const [restoreFocus, setRestoreFocus] = useState(false);
+  const errorId = useId();
+  const editor = useRef<HTMLTextAreaElement>(null);
+  function apply() {
+    // A withdrawn sheet replaces the editor with a read-only copy. Commit
+    // that change before deciding whether the old field can regain focus.
+    const accepted = flushSync(() => session.editPlan(plan));
+    if (!accepted) {
+      // Native focus alone can scroll just the caret into view.
+      editor.current?.scrollIntoView({ block: 'nearest' });
+      editor.current?.focus();
+    }
+  }
   return (
-    <div key={plan.diagram.containerId} className="plan-actions">
-      <fieldset>
-        <legend>Revision {plan.revision}</legend>
-        <div className="choices">
-          <button
-            autoFocus={restoreFocus}
-            onClick={(event) => {
-              session.editPlan(plan);
-              setRestoreFocus(event.currentTarget.matches(':focus'));
-            }}
-          >
-            Switch to {plan.revision === 'A' ? 'B' : 'A'}
-          </button>
-          <button onClick={() => session.readPlan(plan)}>Read plan</button>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Trace path</legend>
-        <div className="choices">
-          {([0, 1] as const).map((index) => (
+    <div className="plan-actions">
+      {editable && (
+        <label>
+          Mermaid source
+          <textarea
+            ref={editor}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoComplete="off"
+            aria-invalid={draft !== null && !!editError}
+            aria-describedby={editError ? errorId : undefined}
+            rows={7}
+            value={draft ?? plan.text}
+            onChange={(event) => session.updateDraft(plan, event.target.value)}
+          />
+        </label>
+      )}
+      {editError && (
+        <p id={errorId} role="alert">
+          {editError}
+        </p>
+      )}
+      {error && <p role="alert">{error}</p>}
+      {editable && <p className="draft-hint">Edits last until you leave this example or reload.</p>}
+      <div key={plan.diagram.containerId}>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
+          <div className="choices">
+            {editable ? (
+              <button disabled={draft === null} onClick={apply}>
+                Apply
+              </button>
+            ) : (
+              <button
+                autoFocus={restoreFocus}
+                onClick={(event) => {
+                  session.editPlan(plan);
+                  setRestoreFocus(event.currentTarget.matches(':focus'));
+                }}
+              >
+                Switch to {plan.revision === 'A' ? 'B' : 'A'}
+              </button>
+            )}
+            <button onClick={() => session.readPlan(plan)}>Read plan</button>
+          </div>
+        </fieldset>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>Trace path</legend>
+          <div className="choices plan-choices">
+            {([0, 1] as const).map((index) => (
+              <button
+                key={index}
+                aria-pressed={source.branch === index}
+                onClick={() => session.tracePlan(plan, index)}
+              >
+                {plan.branches[index].exit}
+                {editable && ' → ' + plan.branches[index].step}
+              </button>
+            ))}
             <button
-              key={index}
-              aria-pressed={source.branch === index}
-              onClick={() => session.tracePlan(plan, index)}
+              aria-pressed={source.branch === null}
+              onClick={() => session.tracePlan(plan, null)}
             >
-              {plan.branches[index].exit}
+              Clear
             </button>
-          ))}
-          <button
-            aria-pressed={source.branch === null}
-            onClick={() => session.tracePlan(plan, null)}
-          >
-            Clear
-          </button>
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Go to step</legend>
-        <div className="choices plan-steps">
-          {plan.diagram.steps.map(({ id, text }) => (
-            <button key={id} onClick={() => session.readPlan(plan, id)}>
-              {text}
-            </button>
-          ))}
-        </div>
-      </fieldset>
+          </div>
+        </fieldset>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>Go to step</legend>
+          <div className="choices plan-choices">
+            {plan.diagram.steps.map(({ id, text }) => (
+              <button key={id} onClick={() => session.readPlan(plan, id)}>
+                {text}
+                {editable && ' · ' + id}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      </div>
     </div>
   );
 }
@@ -204,8 +259,20 @@ export function Controls({
             'trace' in source ? (
               <ReviewControls session={session} source={source} />
             ) : (
-              <PlanControls session={session} source={source} />
+              <PlanControls session={session} source={source} backend={backend} />
             )
+          ) : source?.kind === 'unavailable' && 'text' in source ? (
+            <div className="plan-actions">
+              <p role="alert">
+                {failed
+                  ? 'Rendering failed. Copy the source before reloading.'
+                  : 'Diagram unavailable.'}
+              </p>
+              <label>
+                Mermaid source
+                <textarea rows={7} readOnly value={source.text} />
+              </label>
+            </div>
           ) : (
             <p role="status">Diagram unavailable.</p>
           ))}

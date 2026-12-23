@@ -48,7 +48,11 @@ function session() {
   const settings = parseSettings('?scene=drakon');
   const getTarget = vi.fn((id: string) =>
     installed?.containerId === id || installed?.steps.some((s) => s.id === id)
-      ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } }
+      ? {
+          kind: installed?.containerId === id ? 'container' : 'node',
+          storage: 'snapshot',
+          bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+        }
       : null,
   );
   vi.mocked(mount).mockImplementation((host, options) => {
@@ -129,7 +133,7 @@ it('keeps the active source, address and exact trace through invalid edits or a 
   const { commands, view, setScene, highlight, flyTo, select } = session();
   const original = view();
   for (const probe of ['Missing address', 'Unsupported loop'] as const) {
-    commands.editPlan(original.plan, 'Guarded', probe);
+    expect(commands.editPlan(original.plan, 'Guarded', probe)).toBe(false);
     expect(view().error).toMatch(/Edit rejected.*Still showing Before/);
     expect(view().trace).toBe(original.trace);
   }
@@ -160,7 +164,7 @@ it('identifies equal step sets by the live sheet after a notification throws', (
     install(next);
     throw new Error('observer');
   });
-  commands.editPlan(old, 'Inverted');
+  expect(commands.editPlan(old, 'Inverted')).toBe(true);
   const current = view();
   expect(current.plan.revision).toBe('Inverted');
   expect(current.error).toMatch(/Notification failed.*observer/);
@@ -170,7 +174,7 @@ it('identifies equal step sets by the live sheet after a notification throws', (
   commands.readPlan(old, 'request');
   commands.fitPlan(old);
   expect(reveal).not.toHaveBeenCalled();
-  commands.editPlan(old, 'Before');
+  expect(commands.editPlan(old, 'Before')).toBe(false);
   commands.review(old, 'Retry');
   expect(view()).toBe(current);
   expect(select).not.toHaveBeenCalled();
@@ -212,7 +216,13 @@ it.each(['neither', 'both', 'failed', 'clear'] as const)(
           fail();
         } else {
           getTarget.mockReturnValue(
-            failure === 'both' ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } } : null,
+            failure === 'both'
+              ? {
+                  kind: 'container',
+                  storage: 'snapshot',
+                  bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+                }
+              : null,
           );
         }
       });
@@ -387,7 +397,7 @@ it('still reconciles a committed change when the thrown value cannot be formatte
   expect(view()).toMatchObject({
     plan: { revision: 'Guarded' },
     trace: { visible: 'B' },
-    error: 'Notification failed. Unknown error.',
+    error: 'Notification failed. No details available.',
   });
   commands.dispose();
 });
@@ -398,9 +408,11 @@ it.each(['restore', 'navigate'] as const)(
     const { commands, view, setScene, source, settings, highlight } = session();
     commands.editPlan(view().plan, 'Guarded');
     const install = setScene.getMockImplementation()!;
-    setScene.mockImplementationOnce((next) => {
+    setScene.mockImplementation((next) => {
       install(next);
-      throw new Error('observer');
+      if (next) {
+        throw new Error('observer');
+      }
     });
     const scene = action === 'restore' ? 'drakon' : 'routed-plan';
     commands.apply({ ...settings, scene }, action);

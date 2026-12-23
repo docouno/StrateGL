@@ -1,5 +1,4 @@
 import {
-  diagramReadingZoom,
   layoutDiagram,
   type DiagramConnection,
   type DiagramSegment,
@@ -8,6 +7,7 @@ import {
   type LayoutStrategy,
   type Port,
 } from 'strategl/layout';
+import { paddedMeasure, port, roundUp } from '../plan-geometry.js';
 import { checkSheet, type Address, type Algorithm, type Sheet } from './language.js';
 
 interface Figure {
@@ -21,7 +21,6 @@ interface Figure {
 }
 
 const bottom = (f: Figure) => f.top + f.h;
-const up = (value: number) => Math.ceil(value * 8) / 8;
 const answerMargin = 0.5;
 
 type Approach = { from: Figure; side?: Figure; to: Figure };
@@ -129,12 +128,12 @@ const placeSilhouette: LayoutStrategy<Algorithm & { containerId: string }> = (
   { measure },
 ) => {
   // Every address repeats a branch name, sometimes across many columns.
+  const measureLabel = paddedMeasure(measure);
   const sizes = new Map<string, Footprint>();
   function padded(text: string): Footprint {
     let size = sizes.get(text);
     if (!size) {
-      const [w, h] = measure(text);
-      size = [up(w + 12 / diagramReadingZoom), up(h + 12 / diagramReadingZoom)];
+      size = measureLabel(text);
       sizes.set(text, size);
     }
     return size;
@@ -143,7 +142,7 @@ const placeSilhouette: LayoutStrategy<Algorithm & { containerId: string }> = (
     const [a, b] = padded(text);
     const h = Math.max(1, shape.startsWith('pentagon') ? 2 * b : b);
     const inset = shape === 'hexagon' ? h / 2 : shape === 'capsule' ? h : 0;
-    return { id, text, shape, w: up(Math.max(1.5 * h, a + inset)), h, x: 0, top: 0 };
+    return { id, text, shape, w: roundUp(Math.max(1.5 * h, a + inset)), h, x: 0, top: 0 };
   }
   const action = (item: { id: string; text: string }) => size(item, 'rectangle');
   function address(item: Address) {
@@ -258,13 +257,13 @@ const placeSilhouette: LayoutStrategy<Algorithm & { containerId: string }> = (
     const { id, text, shape, x, top, w, h } = f;
     const ports: Port[] = [];
     if (f !== heading) {
-      ports.push({ id: 'in', u: w / 2, v: 0, z: 0, side: 'vMin' });
+      ports.push(port('in', 'vMin', w / 2, 0));
     }
     if (f !== end) {
-      ports.push({ id: 'down', u: w / 2, v: h, z: 0, side: 'vMax' });
+      ports.push(port('down', 'vMax', w / 2, h));
     }
     if (questions.has(id)) {
-      ports.push({ id: 'right', u: w, v: h / 2, z: 0, side: 'uMax' });
+      ports.push(port('right', 'uMax', w, h / 2));
     }
     return { id, text, shape, u: x - w / 2, v: top, footprint: [w, h], ports };
   });

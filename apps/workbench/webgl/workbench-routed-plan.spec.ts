@@ -1,3 +1,4 @@
+import { down, expectTraces, type Segment } from './plan-traces.js';
 import type { Page } from '@playwright/test';
 import {
   expect,
@@ -72,84 +73,20 @@ for (const dpr of [1, 2]) {
         }
         await press(page, 'Clear');
         expect(await pixelDiff(page, off, await image())).toBe(0);
-        const issues = await page.evaluate(
-          async ({ images, x, y, right }) => {
-            const decoded = await Promise.all(
-              images.map(async (image) => {
-                const bytes = Uint8Array.from(atob(image), (c) => c.charCodeAt(0));
-                const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-                const { width, height } = bitmap;
-                const ctx = new OffscreenCanvas(width, height).getContext('2d')!;
-                ctx.drawImage(bitmap, 0, 0);
-                bitmap.close();
-                return ctx.getImageData(0, 0, width, height);
-              }),
-            );
-            const failures: string[] = [];
-            // Compare the entire crop, including labels, unused branches and
-            // blank shortcuts. Only a selected shaft or wing may change.
-            type Segment = [number, number, number, number];
-            function down(u: number, from: number, to: number): Segment[] {
-              return [
-                [u, from, u, to],
-                [u, to, u - 4 / 48, to - 8 / 48],
-                [u, to, u + 4 / 48, to - 8 / 48],
-              ];
-            }
-            const left: Segment[] = [...down(0, 1.5, 3.5), [0, 4.5, 0, 5.5]];
-            const side: Segment[] = [
-              [1.5, 0.75, right, 0.75],
-              ...down(right, 0.75, 3.5),
-              [right, 4.5, right, 5.5],
-              [right, 5.5, 0, 5.5],
-            ];
-            const shared = [...down(0, 5.5, 6.5), ...down(0, 7.5, 8.5)];
-            const dpr = devicePixelRatio;
-            const original = decoded[0]!;
-            for (const [i, branch] of [left, side].entries()) {
-              const current = decoded[i + 1]!;
-              const { width, height } = original;
-              const allowed = new Uint8Array(width * height);
-              const changed = (p: number) =>
-                [0, 1, 2].some((c) => current.data[4 * p + c] !== original.data[4 * p + c]);
-              for (const [a, b, c, d] of [...branch, ...shared]) {
-                const length = Math.hypot(c - a, d - b) * 48 * dpr;
-                for (let j = 0; j <= length; j++) {
-                  const px = Math.floor((x + 48 * (a + ((c - a) * j) / length)) * dpr);
-                  const py = Math.floor((y + 48 * (b + ((d - b) * j) / length)) * dpr);
-                  if (
-                    j >= 2 * dpr &&
-                    j <= length - 2 * dpr &&
-                    !changed(px + width * py) &&
-                    failures.length < 5
-                  ) {
-                    failures.push('Missing accent at ' + px + ',' + py);
-                  }
-                  const r = 3 * dpr;
-                  for (let row = py - r; row <= py + r; row++) {
-                    allowed.fill(1, row * width + px - r, row * width + px + r + 1);
-                  }
-                }
-              }
-              for (let p = 0; p < allowed.length; p++) {
-                if (!allowed[p] && changed(p)) {
-                  failures.push(
-                    'Unexpected change at ' + (p % width) + ',' + Math.floor(p / width),
-                  );
-                  break;
-                }
-              }
-            }
-            return failures;
-          },
-          {
-            images: [off, ...active].map((buffer) => buffer.toString('base64')),
-            x: base.origin.x - crop.x,
-            y: base.origin.y - crop.y,
-            right: revision === 'a' ? 4 : 4.875,
-          },
-        );
-        expect(issues).toEqual([]);
+        const right = revision === 'a' ? 4 : 4.875;
+        const left: Segment[] = [...down(0, 1.5, 3.5), [0, 4.5, 0, 5.5]];
+        const side: Segment[] = [
+          [1.5, 0.75, right, 0.75],
+          ...down(right, 0.75, 3.5),
+          [right, 4.5, right, 5.5],
+          [right, 5.5, 0, 5.5],
+        ];
+        const shared = [...down(0, 5.5, 6.5), ...down(0, 7.5, 8.5)];
+
+        await expectTraces(page, base.origin, crop, off, active, [
+          [...left, ...shared],
+          [...side, ...shared],
+        ]);
       }
     });
   });
@@ -351,7 +288,7 @@ test('keeps focus handed to the surface during a revision change', async ({ page
   await openApp(page, 'scene=routed-plan&drawer=controls');
   await press(page, 'Skip');
   await page.evaluate(() => {
-    const interaction = window.appTrace.interaction!();
+    const interaction = window.appTrace.engine!.interaction;
     const stop = interaction.subscribe(() => {
       if (interaction.focusedId === null) {
         stop();

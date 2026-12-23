@@ -9,6 +9,7 @@ export const sceneLabels = {
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
   'shared-corridors': 'Shared corridors',
+  'mermaid-flowchart': 'Mermaid · Flowchart',
   'routed-plan': 'Routed plan · Decision and merge',
   drakon: 'DRAKON · Review an algorithm',
   'progressive-mixed': 'Progressive · Mixed tree',
@@ -22,10 +23,10 @@ export const sceneLabels = {
   'far-coords': 'Far coordinates · ±1e6',
 };
 export type ScenePreset = keyof typeof sceneLabels;
-export type PlanPreset = 'routed-plan' | 'drakon';
+type PlanPreset = 'routed-plan' | 'mermaid-flowchart' | 'drakon';
 
 export function isPlan(scene: ScenePreset): scene is PlanPreset {
-  return scene === 'routed-plan' || scene === 'drakon';
+  return scene === 'routed-plan' || scene === 'mermaid-flowchart' || scene === 'drakon';
 }
 
 export type PlacedPreset = Exclude<

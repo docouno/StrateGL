@@ -391,6 +391,50 @@ test.describe('held touch on a sheet command', () => {
     await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
   });
 
+  test('ends address and editor commands on history navigation between sheets', async ({
+    page,
+  }) => {
+    await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+    const field = page.getByRole('textbox', { name: 'Mermaid source' });
+    const first = await field.inputValue();
+    const edit = first.replace('Issue refund', 'Send refund');
+    await field.fill(edit);
+    await press(page, 'Apply');
+    await press(page, 'Send refund · C');
+    await field.fill(edit + '\nBAD');
+    await press(page, 'Apply');
+    await expect(page.getByRole('alert')).toContainText('Edit rejected');
+    const apply = await button(page, 'Apply').elementHandle();
+    await page.evaluate(() => {
+      history.pushState(null, '', '?scene=drakon&drawer=controls');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitIdle(page);
+    await apply.evaluate((el) => (el as HTMLElement).click());
+    await expect(field).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+    await press(page, 'Guarded');
+    await press(page, 'Address to Process');
+    await press(page, 'Late');
+    const held = await midpoint(button(page, 'Follow to Process'));
+    await touchAcrossKey(page, held, async () => {
+      await page.goBack();
+      await waitIdle(page);
+    });
+    await expect(field).toHaveValue(first);
+    await expect(button(page, 'Apply')).toBeDisabled();
+    await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(page, 'Follow to Process')).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+    await page.goForward();
+    await waitIdle(page);
+    await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(page, 'Off')).toHaveAttribute('aria-pressed', 'true');
+    expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+  });
+
   test('does not reverse a revision switch on the other sheet', async ({ page }) => {
     await openApp(page, 'scene=routed-plan&drawer=controls');
     const point = await midpoint(button(page, 'Switch to B'));
@@ -433,7 +477,7 @@ for (const stage of ['selection', 'focus'] as const) {
     await press(page, 'Late');
     await press(page, 'Address to Request');
     await page.evaluate((stage) => {
-      const interaction = window.appTrace.interaction!();
+      const interaction = window.appTrace.engine!.interaction;
       const stop = interaction.subscribe(() => {
         const id = stage === 'selection' ? interaction.selection[0] : interaction.focusedId;
         if (id === 'request') {
@@ -630,7 +674,7 @@ test('keeps the incoming drawer when a step selection navigates to the review', 
   await page.setViewportSize({ width: 390, height: 720 });
   await openApp(page, 'scene=routed-plan&drawer=controls');
   await page.evaluate(() => {
-    const interaction = window.appTrace.interaction!();
+    const interaction = window.appTrace.engine!.interaction;
     const stop = interaction.subscribe(() => {
       if (interaction.selection[0] === 'apply') {
         stop();
@@ -650,7 +694,7 @@ test('keeps the incoming drawer when an asset loses focus and opens the review',
   for (const fail of [true, false]) {
     await openApp(page, 'scene=multi-footprint&drawer=assets&motion=reduce');
     await page.evaluate((fail) => {
-      const interaction = window.appTrace.interaction!();
+      const interaction = window.appTrace.engine!.interaction;
       interaction.setFocus('root');
       const stop = interaction.subscribe(() => {
         if (interaction.focusedId === null) {
@@ -725,7 +769,7 @@ test('keeps the alert and commands accessible after a long notification error', 
   await press(page, 'Controls');
   const message = 'A listener could not locate the previously selected step. '.repeat(9);
   await page.evaluate((message) => {
-    const stop = window.appTrace.interaction!().subscribe(() => {
+    const stop = window.appTrace.engine!.interaction.subscribe(() => {
       stop();
       throw new Error(message);
     });
@@ -753,7 +797,7 @@ test('reveals only the final keyboard focus after a subscriber intervenes', asyn
   await press(page, 'Branch Request');
   await centered(page, 'request');
   await page.evaluate(() => {
-    const interaction = window.appTrace.interaction!();
+    const interaction = window.appTrace.engine!.interaction;
     const stop = interaction.subscribe(() => {
       if (interaction.focusedId === 'process') {
         stop();
@@ -1088,32 +1132,57 @@ for (const [width, height] of [
   });
 }
 
-for (const restored of ['selection', 'focus', 'hover'] as const) {
-  test(`drops ${restored} restored by a listener on the previous sheet`, async ({ page }) => {
+for (const preset of ['routed-plan', 'mermaid-flowchart', 'multi-footprint'] as const) {
+  test(`retires the sheet and its listeners before opening ${preset}`, async ({ page }) => {
     await openApp(page, query);
     await press(page, 'Late');
     await press(page, 'End');
-    await page.evaluate((restored) => {
-      const interaction = window.appTrace.interaction!();
+    const previous = await page.evaluateHandle(() => {
+      const interaction = window.appTrace.engine!.interaction;
       interaction.setHover('end');
+      interaction.subscribe(() => {
+        throw new Error('Retired sheet listener');
+      });
+      return interaction;
+    });
+    await page.getByLabel('Scene preset').selectOption(preset);
+    await waitIdle(page);
+    expect(await previous.evaluate((old) => old === window.appTrace.engine!.interaction)).toBe(
+      false,
+    );
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    if (preset === 'routed-plan') {
+      await press(page, 'Done');
+      expect(await frame(page)).toMatchObject({ selection: ['end'], focusedId: 'end' });
+    }
+  });
+}
+
+for (const restored of ['selection', 'focus', 'hover'] as const) {
+  test(`drops ${restored} restored by a listener on the previous map`, async ({ page }) => {
+    await openApp(page, 'scene=prisms-100&drawer=controls');
+    await page.evaluate((restored) => {
+      const interaction = window.appTrace.engine!.interaction;
+      interaction.setHover('node-1');
       const stop = interaction.subscribe(() => {
         if (interaction.selection.length || interaction.focusedId || interaction.hoveredId) {
           return;
         }
         stop();
         if (restored === 'selection') {
-          interaction.select('end');
+          interaction.select('node-1');
         } else if (restored === 'focus') {
-          interaction.setFocus('end');
+          interaction.setFocus('node-1');
         } else {
-          interaction.setHover('end');
+          interaction.setHover('node-1');
         }
         throw new Error('test observer');
       });
     }, restored);
-    await page.getByLabel('Scene preset').selectOption('routed-plan');
+    await page.getByLabel('Scene preset').selectOption('multi-footprint');
     await waitIdle(page);
-    await expect(button(page, 'Done')).toBeEnabled();
+    expect(await page.evaluate(() => window.appTrace.readTarget!('node-1'))).toBeTruthy();
     await expect(page.getByRole('alert')).toContainText('Notification failed. test observer');
     expect(await frame(page)).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
   });
@@ -1127,11 +1196,11 @@ test('drops the interaction of an unrecognized sheet before switching presets', 
   await press(page, 'End');
   expect(await frame(page)).toMatchObject({ selection: ['end'], focusedId: 'end' });
   await page.evaluate(() => {
-    const { interaction, setScene, scene } = window.appTrace;
+    const { engine, scene } = window.appTrace;
     const other = { ...scene!.diagram!, containerId: 'other' };
-    const stop = interaction!().subscribe(() => {
+    const stop = engine!.interaction.subscribe(() => {
       stop();
-      setScene!(other);
+      engine!.setScene(other);
     });
   });
   await button(page, 'Guarded').click();
@@ -1148,6 +1217,7 @@ for (const [preset, phase, navigate] of [
   ['multi-footprint', 'withdraw', 'routed-plan'],
   ['multi-footprint', 'withdraw-throw', 'routed-plan'],
   ['multi-footprint', 'install', 'routed-plan'],
+  ['multi-footprint', 'install', 'mermaid-flowchart'],
   ['multi-footprint', 'install', 'nested-graph'],
   ['progressive-mixed', 'install', null],
   ['progressive-mixed', 'install', 'routed-plan'],
@@ -1157,17 +1227,15 @@ for (const [preset, phase, navigate] of [
   test(`reaches ${destination} after a subscriber intervenes during ${phase} on ${preset}`, async ({
     page,
   }) => {
-    await openApp(page, query);
-    await press(page, 'Guarded');
-    await press(page, 'Address to Process');
-    await press(page, 'Late');
+    await openApp(page, 'scene=prisms-100&drawer=controls');
     const picker = page.getByRole('combobox', { name: 'Scene preset' });
     await page.evaluate(
       ({ phase, navigate }) => {
-        const { interaction, readTarget, setScene } = window.appTrace;
+        window.appTrace.engine!.interaction.select('node-0');
+        const { engine, readTarget } = window.appTrace;
         let next = navigate;
-        const stop = interaction!().subscribe(() => {
-          if (phase !== 'clear' && readTarget!('request')) {
+        const stop = engine!.interaction.subscribe(() => {
+          if (phase !== 'clear' && readTarget!('node-0')) {
             return;
           }
           // Exercise a second failure on the queued map as well.
@@ -1175,7 +1243,7 @@ for (const [preset, phase, navigate] of [
             stop();
           }
           if (phase === 'withdraw' || phase === 'withdraw-throw') {
-            setScene!(null);
+            engine!.setScene(null);
           }
           if (next) {
             history.replaceState(null, '', '?scene=' + next + '&night=0&drawer=controls');
@@ -1194,7 +1262,7 @@ for (const [preset, phase, navigate] of [
     if (navigate) {
       await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
     }
-    if (destination === 'routed-plan') {
+    if (destination === 'routed-plan' || destination === 'mermaid-flowchart') {
       await expect(button(page, 'Clear')).toBeEnabled();
       await expect(page.getByRole('alert')).toHaveCount(0);
     } else {
@@ -1209,8 +1277,9 @@ for (const [preset, phase, navigate] of [
       'progressive-mixed': 'tower',
       'nested-graph': 'direct',
       'routed-plan': 'check',
+      'mermaid-flowchart': 'A',
     }[destination];
-    expect(await page.evaluate(() => window.appTrace.readTarget!('request'))).toBeNull();
+    expect(await page.evaluate(() => window.appTrace.readTarget!('node-0'))).toBeNull();
     expect(await page.evaluate((id) => window.appTrace.readTarget!(id), id)).toBeTruthy();
     await picker.selectOption('drakon');
     await waitIdle(page);
@@ -1223,9 +1292,7 @@ for (const [preset, phase, navigate] of [
   });
 }
 
-test('rejects a second snapshot with the same root during a switch from a sheet', async ({
-  page,
-}) => {
+test('rejects a second snapshot with the same root during a preset switch', async ({ page }) => {
   const { layoutGraph, packScene } = await import('strategl/layout');
   const other = packScene(
     layoutGraph({
@@ -1235,17 +1302,14 @@ test('rejects a second snapshot with the same root during a switch from a sheet'
       landmarks: [],
     }),
   );
-  await openApp(page, query);
-  await press(page, 'Guarded');
-  await press(page, 'Address to Process');
-  await press(page, 'Late');
+  await openApp(page, 'scene=prisms-100&drawer=controls');
   const probe = await page.evaluateHandle((replacement) => {
     const observed = { replaced: false };
-    const { interaction, readTarget, setScene } = window.appTrace;
-    const stop = interaction!().subscribe(() => {
+    const { engine, readTarget } = window.appTrace;
+    const stop = engine!.interaction.subscribe(() => {
       if (readTarget!('tower')) {
         stop();
-        setScene!(replacement);
+        engine!.setScene(replacement);
         observed.replaced = !!readTarget!('other');
       }
     });
@@ -1259,13 +1323,13 @@ test('rejects a second snapshot with the same root during a switch from a sheet'
 });
 
 test('withdraws map actions when the requested scene was not installed', async ({ page }) => {
-  await openApp(page, query);
+  await openApp(page, 'scene=prisms-100&drawer=controls');
   const picker = page.getByRole('combobox', { name: 'Scene preset' });
   await page.evaluate(() => {
-    const { interaction, setScene } = window.appTrace;
-    const stop = interaction!().subscribe(() => {
+    const { engine } = window.appTrace;
+    const stop = engine!.interaction.subscribe(() => {
       stop();
-      setScene!(null);
+      engine!.setScene(null);
     });
   });
   await picker.selectOption('multi-footprint');

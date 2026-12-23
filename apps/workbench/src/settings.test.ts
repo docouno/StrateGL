@@ -83,16 +83,19 @@ it.each([
   expect(serializeSettings(parseSettings(query))).toBe(query);
 });
 
-it('canonicalizes a routed sheet in plan and retains map preferences', () => {
-  const plan = parseSettings('?scene=routed-plan&mode=isometric&labels=0&names=multilingual');
-  expect(plan).toMatchObject({
-    scene: 'routed-plan',
-    mode: 'plan',
-    labels: false,
-    names: 'multilingual',
-  });
-  const search = '?scene=routed-plan&mode=plan&labels=0&names=multilingual';
-  expect(serializeSettings({ ...plan, mode: 'isometric' })).toBe(search);
-  expect(parseSettings(search)).toEqual(plan);
-  expect(parseSettings('?scene=routed-plan').mode).toBe('plan');
-});
+it.each(['routed-plan', 'mermaid-flowchart', 'drakon'])(
+  'canonicalizes %s in plan and retains map preferences',
+  (name) => {
+    const plan = parseSettings('?scene=' + name + '&mode=isometric&labels=0&names=multilingual');
+    expect(plan).toMatchObject({
+      scene: name,
+      mode: 'plan',
+      labels: false,
+      names: 'multilingual',
+    });
+    const search = '?scene=' + name + '&mode=plan&labels=0&names=multilingual';
+    expect(serializeSettings({ ...plan, mode: 'isometric' })).toBe(search);
+    expect(parseSettings(search)).toEqual(plan);
+    expect(parseSettings('?scene=' + name).mode).toBe('plan');
+  },
+);

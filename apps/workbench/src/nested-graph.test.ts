@@ -14,12 +14,18 @@ vi.mock(import('strategl/layout'), async (original) => {
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: {
-    selection: [],
-    focusedId: null,
-    hoveredId: null,
-    clearSelection: vi.fn(),
-    setFocus: vi.fn(),
-    setHover: vi.fn(),
+    selection: [] as string[],
+    focusedId: null as string | null,
+    hoveredId: null as string | null,
+    clearSelection: vi.fn(() => {
+      engine.interaction.selection = [];
+    }),
+    setFocus: vi.fn((id: string | null) => {
+      engine.interaction.focusedId = id;
+    }),
+    setHover: vi.fn((id: string | null) => {
+      engine.interaction.hoveredId = id;
+    }),
     installation: null as object | null,
     getTarget: vi.fn<(id: string) => { kind: 'container'; fragmentIds: string[] } | null>(),
   },
@@ -88,6 +94,13 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(packed.fragments.at(-1)!.fragmentId).toBe('p:other');
   expect(snapshot.edges).toEqual(scene.edges);
   expect(snapshot.nodes[0]).toMatchObject({ id: 'direct', containerId: 'root' });
+  const { interaction } = engine;
+  function select(id: string) {
+    interaction.selection = [id];
+    interaction.focusedId = id;
+    interaction.hoveredId = id;
+  }
+  select('direct');
   const before = structuredClone(scene.placements);
   session.apply({ ...settings, mode: 'plan' });
   session.apply(settings);
@@ -101,8 +114,16 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(layoutGraph).toHaveBeenCalledTimes(1);
   expect(packScene).toHaveBeenCalledTimes(1);
   expect(runtime.mount).toHaveBeenCalledTimes(1);
+  expect(interaction).toMatchObject({
+    selection: ['direct'],
+    focusedId: 'direct',
+    hoveredId: 'direct',
+  });
   session.apply({ ...defaultSettings, scene: 'prisms-100' });
+  expect(interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  select('node-0');
   session.apply(settings);
+  expect(interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
   expect(engine.setScene).toHaveBeenCalledTimes(2);
   expect(engine.interaction.clearSelection).toHaveBeenCalledTimes(2);
   expect(engine.interaction.setFocus.mock.calls).toEqual([[null], [null]]);
