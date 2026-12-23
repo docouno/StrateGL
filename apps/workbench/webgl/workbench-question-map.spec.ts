@@ -132,14 +132,18 @@ for (const dpr of [1, 2]) {
         expect(routes(after.scene.nested!)).toEqual(paths);
         await page.getByRole('button', { name: 'Auto', exact: true }).click();
 
-        // Take an actual painted dash away from the marker and prove the
-        // sampled patch changes when only the application lines disappear.
-        const dash = await line.evaluate((el: SVGLineElement) => {
-          const at = el.getPointAtLength(Math.floor(el.getTotalLength() / 20) * 10 + 3);
+        // Verify that the hit probe lands on a painted part of the link.
+        const midpoint = await line.evaluate((el: SVGLineElement) => {
+          const at = el.getPointAtLength(el.getTotalLength() / 2);
           const { x, y } = at.matrixTransform(el.getScreenCTM()!);
           return { x, y };
         });
-        const clip = { x: Math.floor(dash.x) - 1, y: Math.floor(dash.y) - 1, width: 3, height: 3 };
+        const clip = {
+          x: Math.floor(midpoint.x) - 1,
+          y: Math.floor(midpoint.y) - 1,
+          width: 3,
+          height: 3,
+        };
         const ink = await page.screenshot({ clip });
         await lines.uncheck();
         expect(await pixelDiff(page, ink, await page.screenshot({ clip }))).toBeGreaterThan(0);
@@ -156,7 +160,7 @@ for (const dpr of [1, 2]) {
           return [start, read()];
         });
         expect(idle[0]).toEqual(idle[1]);
-        const points = [dash, { x: 340, y: 660 }, project(0.5, 16), hall];
+        const points = [midpoint, { x: 340, y: 660 }, project(0.5, 16), hall];
         const withLines = await probe(page, points);
         expect(withLines.slice(1)).toMatchObject([
           { hoveredId: null, selection: [] },

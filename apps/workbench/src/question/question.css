@@ -63,10 +63,8 @@
   z-index: 1;
   width: 100%;
   height: 100%;
-  stroke: #f9ae3a;
+  stroke: #e47b1a;
   stroke-width: 2;
-  stroke-dasharray: 6 4;
-  filter: drop-shadow(0 1px 1px #32190070);
 }
 .question-pin {
   z-index: 2;
