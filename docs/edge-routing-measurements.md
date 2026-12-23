@@ -14,7 +14,7 @@ The three Node commands print JSON Lines.
 
 ## Routes with leaf-local placement
 
-The current control used clean tree `e5f8c6bede32bd99888f40baaecad21e0c93bfe8`, Node 24.22.1 and Linux x86-64 with eight CPU equivalents and 16 GiB. The previous router ran on tree `ce8dd997c292b305bde692d5939319ec7fab124b` with the **same placements** for each input and mode. The ADR column uses the original study router. Only its 1,024-object control is aligned to the package placements. The 10k ADR input differs in all 73 primary rectangles and 9,996 object positions.
+The current control used clean tree `edf39888a2b11d95a9d028e93e8f1ed6877b42b6`, Node 24.22.1 and Linux x86-64 with eight CPU equivalents and 16 GiB. The previous router ran on tree `ce8dd997c292b305bde692d5939319ec7fab124b` with the **same placements** for each input and mode. The ADR column uses the original study router. Only its 1,024-object control is aligned to the package placements. The 10k ADR input differs in all 73 primary rectangles and 9,996 object positions.
 
 The quality probe found zero blocked requests across the two balanced inputs. Each pair below gives **total Manhattan length / total segments** after folding, before chunk splitting. Each generator uses seed 9 and three edges per node.
 
@@ -73,21 +73,21 @@ The [cost probe](../packages/strategl/examples/route-cost.mjs) repeats a **singl
 
 | Series | Points before → after | Previous median µs | Current median / p95 µs | Live index MiB | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| depth 1 | 8 → 4 | 1.41 | 72.97 / 96.94 | 0.05 | 94.0 |
-| depth 8 | 38 → 6 | 6.78 | 97.39 / 370.22 | 0.11 | 81.9 |
-| depth 64 | 262 → 6 | 46.13 | 122.07 / 189.61 | 0.18 | 74.2 |
-| depth 512 | 2054 → 6 | 305.67 | 211.17 / 361.47 | 0.83 | 85.5 |
-| unary 20,000 | 8 → 4 | 155.72 | 476.77 / 688.98 | 10.10 | 209.2 |
-| unrelated 0 | 10 → 6 | 1.69 | 75.47 / 130.82 | 0.05 | 96.9 |
-| unrelated 1,000 | 10 → 6 | 1.70 | 54.14 / 118.98 | 0.49 | 94.6 |
-| unrelated 10,000 | 10 → 6 | 1.55 | 54.00 / 82.79 | 3.98 | 108.4 |
-| unrelated 100,000 | 10 → 6 | 1.71 | 60.41 / 82.16 | 23.86 | 322.1 |
-| siblings 100,000 | 8 → 4 | 1.39 | 59.19 / 121.40 | 34.12 | 398.9 |
-| degree 100,000 | 8 → 4 | 1.31 | 73.17 / 141.34 | 9.65 | 173.6 |
+| depth 1 | 8 → 4 | 1.41 | 59.35 / 74.16 | 0.05 | 96.7 |
+| depth 8 | 38 → 6 | 6.78 | 93.12 / 151.21 | 0.11 | 79.9 |
+| depth 64 | 262 → 6 | 46.13 | 116.95 / 211.78 | 0.18 | 74.1 |
+| depth 512 | 2054 → 6 | 305.67 | 185.32 / 228.48 | 1.05 | 89.2 |
+| unary 20,000 | 8 → 4 | 155.72 | 423.30 / 526.07 | 10.10 | 209.3 |
+| unrelated 0 | 10 → 6 | 1.69 | 59.30 / 129.90 | 0.05 | 94.0 |
+| unrelated 1,000 | 10 → 6 | 1.70 | 53.11 / 73.00 | 0.49 | 95.4 |
+| unrelated 10,000 | 10 → 6 | 1.55 | 51.85 / 57.39 | 3.99 | 110.2 |
+| unrelated 100,000 | 10 → 6 | 1.71 | 51.37 / 74.01 | 23.87 | 319.6 |
+| siblings 100,000 | 8 → 4 | 1.39 | 55.01 / 65.85 | 34.11 | 385.6 |
+| degree 100,000 | 8 → 4 | 1.31 | 88.10 / 180.43 | 9.65 | 356.5 |
 
 Building and searching the local lane graph increases the fixed cost of short cross-leaf requests. The unrelated series keeps the same six points as unrelated nodes grow from zero to 100,000. A separate [access test](../packages/strategl/test/route-index.test.ts) checks which records the query reads. At depth 512, shared clearances near a common corner collapse many successive transitions. Other deeply nested arrangements can still require work at each level.
 
-In the [long-wall test](../packages/strategl/test/contact-routing.test.ts), the first of 2,048 small rooms connects to a port at the far end of a wide room. The largest visited set held two tiles for adjacent rooms and three with one intervening wide room. With the wide endpoint last and then first in ID order, median times for adjacent rooms were 121 and 120 µs in continuous mode, 56 and 72 µs in docked mode. With one intervening room they were 958 and 248 µs, 123 and 103 µs respectively (21 calls per order after four warmups, alternating directions in the second test). A separate route to an exposed port at the other end of the row visited none of the 2,048 intervening rooms in either order or mode.
+In the [long-wall test](../packages/strategl/test/contact-routing.test.ts), the first of 2,048 small rooms connects to a port at the far end of a wide room. The largest visited set held two tiles for adjacent rooms and three with one intervening wide room. With the wide endpoint last and then first in ID order, median times for adjacent rooms were 82 and 135 µs in continuous mode, 186 and 115 µs in docked mode. With one intervening room they were 213 and 224 µs, 103 and 98 µs respectively (21 calls per order after four warmups, alternating directions in the second test). A separate route to an exposed port at the other end of the row visited none of the 2,048 intervening rooms in either order or mode.
 
 Across all walks, tile insertions (`Set.add`) count the same tile again in different sets. With 0, 1, 2, 3, 4, 7, 8 or 15 intervening wide rooms, counts stayed constant as the row grew from 32 to 256 to 2,048 small rooms in both ID orders. One intervening room took 6 insertions in continuous mode and 9 in docked mode. With 15 the totals were 34 and 68.
 
@@ -99,64 +99,66 @@ Around a blocked crossing, a competing walk can finish one more step after the f
 
 With an outer connection, each walk gets 16 attempts in total for an interior shortcut, matching two intervals per side at each end. Across 83,760 pairs at shifted origins, budgets of 8, 16 and unlimited attempts each routed 34,988 in the original ID order. Reversing the ID order exposed no missed paths. Halving the budget added two units to 12 of the 96 wide-room routes. Removing the limit saved two units in continuous mode with 16, 32, 63 or 127 intervening rooms. Turn counts stayed the same. At 127 rooms, insertions rose from 34 in either mode to 258 in continuous and 516 in docked.
 
-All 96 [three-room crossings](../packages/strategl/test/route-transit.test.ts) succeeded, including 64 at shifted origins. When half steps disappeared in a one-unit margin, [searching free intervals](graph-layout.md#route-one-edge) found paths of 20.5 units and five turns or 27 units and six turns. With a two-unit margin the docked search could settle on an outer path of 33 units and four turns despite the cheaper six-turn crossing. On 2,112 shifted pairs in small contact maps, all 1,203 returned paths passed geometry checks. A separate grid search found no path for any of the 909 blocked pairs. On a shifted [fractional crossing](../packages/strategl/test/route-transit.test.ts), the first leg kept `u = 14.75` past two open sides ending at 15. Both touching modes took 17 units and four turns.
+All 96 [three-room crossings](../packages/strategl/test/route-transit.test.ts) succeeded, including 64 at shifted origins. When half steps disappeared in a one-unit margin, [searching free intervals](graph-layout.md#route-one-edge) found paths of 20.5 units and five turns or 27 units and six turns. With a two-unit margin the docked search could settle on an outer path of 33 units and four turns despite the cheaper six-turn crossing. On 2,112 shifted pairs in small contact maps, all 1,203 returned paths passed geometry checks. A separate grid search found no path for any of the 909 blocked pairs. On a shifted [fractional crossing](../packages/strategl/test/route-transit.test.ts), the first leg kept `u = 14.75` past two open sides ending at 15. Both touching modes took 17 units and four turns. All 28 cases with port normals aimed between occupied or reserved slots connected in both directions, including offsets on either side of the gap center.
 
-Across 81,000 requests on 750 maps, choosing a room or its coincident wrapper as the port owner gave identical routes and refusals. All 20,988 returned paths passed geometry checks. In 6,000 more comparisons at large origins, switching wrappers could reverse the endpoint ID order. Reachability always agreed. The paths differed in 53 pairs and their scores differed in 21, by up to 38 points.
+Across 81,000 requests on 750 maps, choosing a room or its coincident wrapper as the port owner gave identical routes and refusals. All 20,988 returned paths passed geometry checks. In 6,000 more comparisons at large origins, switching wrappers could reverse the endpoint ID order. Reachability always agreed. The paths differed in 17 pairs and their scores differed in three, by up to 19 points.
 
-In a continuous map with 2,048 small neighbors, shifting the origin from zero to `u = 2⁵² − 6,152` raised median query times from 0.09–0.34 to 0.70–1.42 ms across two trials and both ID orders (five calls after two warmups). The shifted paths took 6,156 units with five or seven turns. Neither order read any neighbor's contact data. Another 36 units of shift raised the maximum to 1,946 reads of tile and side references across 19 neighbors. Tile insertions stayed at seven.
+In a continuous map with 2,048 small neighbors, shifting the origin from zero to `u = 2⁵² − 6,152` raised median query times from 0.14–0.31 to 0.43–1.34 ms across two trials and both ID orders (five calls after two warmups). Both shifted paths took 6,156 units and five turns without reading any neighboring contacts. Shifting another 36 units exposed 19 neighbors. Searching from both ends increased peak reads of tile and side references from 1,946 to 3,128 compared with the one-ended search. Tile insertions stayed at seven.
 
 In a second layout, the extra step shortened a 6,153-unit route to 2,058 with the same five turns. At `v = 2⁵² − 8,195` the router kept the shorter path. Neither ID order read a tile reference from the 2,048 unrelated rooms. The earlier search, restricted along just the shifted axis, read all 2,048. A further 252 verified crossings, including shifts on both axes, required no such reads.
 
-The [inward shortcut](../packages/strategl/test/contact-routing.test.ts) from an exterior port also skipped the 2,048 unrelated rooms in a third layout. With four narrow rooms on the right, the route took 20,487 units and five turns at both zero and `v = 2⁵² − 12,292`. The 16-attempt limit can leave a detour. In a smaller layout with 18 rooms on the right, ordinary coordinates gave 2,872 units and five turns. At `v = 2⁵² − 772` the free-interval search found 1,337 units and nine turns, reading at most 22 of 128 unrelated rooms.
+The [inward shortcut](../packages/strategl/test/contact-routing.test.ts) from an exterior port also skipped the 2,048 unrelated rooms in a third layout. With four narrow rooms on the right, the route took 20,487 units and five turns at both zero and `v = 2⁵² − 12,292`. With 16 rooms of width 384 on the right, the shifted search alternated one crossing interval at a time from each end. It read 22 rooms on the left as their count grew from 32 to 256 to 2,048. At 2,048, tile reads changed from 0 to 568 in one ID order and from 87,361 to 570 in the other. Both orders returned the same 26,627-unit path with nine turns.
 
-When half steps disappear and the local lanes fail, the router now searches reachable free intervals before comparing shortcuts. Once it verifies a path, the [sweep](../packages/strategl/test/route-transit.test.ts) for a cheaper shared lane gets 18 checks per explored region or free cell, accounting for three record types at entry and exit on each of three legs. Without a verified path this limit does not apply. Of 687 crossings, 640 matched the cost of a verified two-turn path and 47 cost less. Doubling or removing this limit gave the same results. At 12 checks, 416 routes cost more than the reference. At six, 632 cost more. All settings connected every pair.
+The 16-attempt limit can leave a detour. In a smaller layout with 18 rooms on the right, ordinary coordinates gave 2,872 units and five turns. At `v = 2⁵² − 772` the free-interval search found 1,337 units and nine turns, reading at most 22 of 128 unrelated rooms.
+
+When half steps disappear and the local lanes fail, the router searches reachable free intervals before comparing shortcuts. Once it verifies a path, the [sweep](../packages/strategl/test/route-transit.test.ts) for a cheaper shared lane gets 18 checks per explored region or free cell, accounting for three record types at entry and exit on each of three legs. Without a verified path this limit does not apply. Of 687 crossings, 640 matched the cost of a verified two-turn path and 47 cost less. Doubling or removing this limit gave the same results. At 12 checks, 416 routes cost more than the reference. At six, 632 cost more. All settings connected every pair.
 
 In a line of four continuous rooms with no usable outer turn, the search found a path through free intervals first. With five staggered rows in each middle room, the subsequent sweep used 58 checks to find a route of 51 units and two turns. At 512 rows it used 2,086 checks for 5,121 units and two turns. Counts exclude the initial search and the final check of the selected path.
 
-The following samples time **individual calls**. The first call uses `e2`. For M edges, take k = min(M, 12,000) calls at indices floor(i × M / k), warming up with the last 2,000 first. Values are medians across three fresh processes per cell, except the last column, which shows the slowest warm call across all three. Scheduling and collection pauses affect the tails. For 10,000 balanced objects in docked mode the three cold calls took 8.0, 7.0 and 19.5 ms. The longest warm call was 51.88 ms on the 10k balanced separated map (edge `e4790`). The other two processes peaked at 33.77 and 1.04 ms on different edges.
+The following samples time **individual calls**. The first call uses `e2`. For M edges, take k = min(M, 12,000) calls at indices floor(i × M / k), warming up with the last 2,000 first. Values are medians across three fresh processes per cell, except the last column, which shows the slowest warm call across all three. Scheduling and collection pauses affect the tails. For 10,000 balanced objects in docked mode the three cold calls took 7.1, 10.0 and 7.2 ms. The longest warm call was 31.68 ms on the same map (edge `e25475`). The other two processes peaked at 2.41 and 1.70 ms on different edges.
 
 | Shape / mode | Previous p95 µs | Current p50 / p95 / p99 µs | First ms | Slowest warm ms |
 | --- | ---: | ---: | ---: | ---: |
-| balanced 1,024 separated | 4.4 | 3.1/176.4/297.1 | 7.66 | 33.67 |
-| balanced 1,024 continuous | 7.5 | 4.1/247.2/430.1 | 8.16 | 31.05 |
-| balanced 1,024 docked | 5.4 | 3.2/250.1/404.0 | 9.18 | 44.51 |
-| balanced 10,000 separated | 6.6 | 3.8/272.7/437.3 | 4.65 | 51.88 |
-| balanced 10,000 continuous | 8.9 | 3.8/202.5/318.5 | 7.81 | 39.70 |
-| balanced 10,000 docked | 8.9 | 3.4/218.0/318.8 | 8.04 | 33.74 |
-| balanced 100,000 separated | 8.2 | 5.2/302.1/445.9 | 5.37 | 48.75 |
-| balanced 100,000 continuous | 9.1 | 5.3/274.4/391.4 | 1.87 | 49.69 |
-| balanced 100,000 docked | 9.8 | 5.3/283.6/415.2 | 5.94 | 26.90 |
-| deep 10,000 separated | 7.7 | 3.8/209.4/325.2 | 4.94 | 20.48 |
-| deep 10,000 continuous | 10.3 | 4.1/376.1/552.2 | 5.67 | 25.69 |
-| deep 10,000 docked | 10.3 | 4.1/351.9/561.2 | 5.78 | 17.26 |
-| zipf 10,000 separated | 5.9 | 3.9/166.3/247.1 | 6.14 | 14.64 |
-| zipf 10,000 continuous | 5.8 | 4.3/157.0/222.1 | 6.89 | 37.86 |
-| zipf 10,000 docked | 5.4 | 3.6/122.3/184.6 | 6.17 | 18.27 |
-| flat 10,000 separated | 8.3 | 3.6/12.2/112.7 | 1.11 | 33.47 |
+| balanced 1,024 separated | 4.4 | 3.2/192.9/334.8 | 5.13 | 3.81 |
+| balanced 1,024 continuous | 7.5 | 3.1/212.9/318.8 | 7.29 | 2.11 |
+| balanced 1,024 docked | 5.4 | 3.4/245.9/407.1 | 8.03 | 3.65 |
+| balanced 10,000 separated | 6.6 | 3.2/236.8/326.3 | 4.61 | 12.73 |
+| balanced 10,000 continuous | 8.9 | 3.3/172.9/247.5 | 6.86 | 18.78 |
+| balanced 10,000 docked | 8.9 | 3.6/220.6/324.9 | 7.20 | 31.68 |
+| balanced 100,000 separated | 8.2 | 5.2/296.9/415.0 | 4.82 | 3.48 |
+| balanced 100,000 continuous | 9.1 | 4.8/216.3/297.6 | 1.64 | 2.52 |
+| balanced 100,000 docked | 9.8 | 5.2/251.0/353.3 | 5.79 | 4.39 |
+| deep 10,000 separated | 7.7 | 3.7/223.4/313.9 | 5.36 | 19.89 |
+| deep 10,000 continuous | 10.3 | 3.8/324.2/414.9 | 5.53 | 20.92 |
+| deep 10,000 docked | 10.3 | 3.8/350.6/468.9 | 5.41 | 4.35 |
+| zipf 10,000 separated | 5.9 | 4.0/150.0/205.7 | 5.07 | 1.55 |
+| zipf 10,000 continuous | 5.8 | 3.9/133.0/205.4 | 5.67 | 4.88 |
+| zipf 10,000 docked | 5.4 | 3.9/121.7/187.7 | 5.21 | 1.98 |
+| flat 10,000 separated | 8.3 | 2.7/10.9/81.9 | 0.88 | 2.35 |
 
-On the 10k balanced separated map, warm p95 rose from 6.6 to 272.7 µs. The three current processes gave 272.7, 224.4 and 289.8 µs. Cross-leaf requests can build a lane graph and compare complete paths. The index retains no per-edge routes. The engine reuses the active path on camera changes and need not repeat the search on each frame.
+On the 10k balanced separated map, warm p95 rose from 6.6 to 236.8 µs. The three current processes gave 243.8, 236.8 and 221.3 µs. Cross-leaf requests can build a lane graph and compare complete paths. The index retains no per-edge routes. The engine reuses the active path on camera changes and need not repeat the search on each frame.
 
 The following balanced inputs include phase timing in milliseconds. Post-collection samples come from a separate process holding the input graph, layout and router. The index column in MiB estimates retained heap growth at construction. Array buffers are included in external memory. Timing-run RSS includes packing and opening the snapshot for edits.
 
 | Objects / mode | Input / layout / index / pack ms | Index heap MiB | External / buffers after queries MiB | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: |
-| 1,024 separated | 6.0/22.7/20.0/11.9 | 0.69 | 2.0/0.2 | 81.9 |
-| 1,024 continuous | 5.5/20.9/13.5/14.3 | 0.57 | 2.0/0.2 | 84.7 |
-| 1,024 docked | 6.0/24.8/17.6/14.2 | 0.75 | 2.0/0.2 | 82.5 |
-| 10,000 separated | 34.6/103.1/111.2/52.7 | 6.50 | 2.0/0.2 | 153.5 |
-| 10,000 continuous | 53.2/103.3/106.3/62.2 | 4.63 | 2.0/0.2 | 157.9 |
-| 10,000 docked | 30.0/88.1/86.9/53.3 | 3.86 | 2.0/0.2 | 157.7 |
-| 100,000 separated | 274.0/778.9/840.2/700.4 | 46.77 | 2.0/0.2 | 564.7 |
-| 100,000 continuous | 307.0/539.7/825.2/760.0 | 48.56 | 2.0/0.2 | 576.4 |
-| 100,000 docked | 226.5/574.6/946.7/688.9 | 48.59 | 2.0/0.2 | 575.0 |
+| 1,024 separated | 4.5/18.2/12.5/12.0 | 0.77 | 2.0/0.2 | 83.4 |
+| 1,024 continuous | 4.9/18.0/16.1/13.2 | 0.83 | 2.0/0.2 | 84.6 |
+| 1,024 docked | 4.9/18.1/13.5/13.7 | 0.76 | 2.0/0.2 | 83.5 |
+| 10,000 separated | 30.0/64.9/80.9/50.7 | 4.37 | 2.0/0.2 | 154.5 |
+| 10,000 continuous | 27.6/77.5/81.9/46.3 | 4.63 | 2.0/0.2 | 157.9 |
+| 10,000 docked | 29.2/83.4/97.5/54.8 | 4.63 | 2.0/0.2 | 156.7 |
+| 100,000 separated | 217.5/492.3/682.7/531.9 | 46.77 | 2.0/0.2 | 563.1 |
+| 100,000 continuous | 227.6/508.4/704.5/528.7 | 48.56 | 2.0/0.2 | 593.5 |
+| 100,000 docked | 224.7/486.5/643.7/541.2 | 48.57 | 2.0/0.2 | 590.6 |
 
 The following observations time the synchronous `setScene` call on the 10k balanced graph in Chromium 156 with SwiftShader. Each of three browser runs uses five installations per mode and routing setting, at 960×600 CSS px, DPR 1.5, Plan, reduced motion and a 4,096-instance cap. A fresh snapshot is packed before each measurement. Each installation reaches idle before the next. The table shows medians of 15 observations in milliseconds. These software measurements include CPU validation and page preparation and cannot establish a hardware frame rate.
 
 | Mode | Previous off / on | Current off / on |
 | --- | ---: | ---: |
-| separated | 353.4/394.8 | 395.5/328.5 |
-| continuous | 308.8/322.2 | 248.2/265.8 |
-| docked | 342.7/346.9 | 265.1/275.5 |
+| separated | 353.4/394.8 | 262.6/243.2 |
+| continuous | 308.8/322.2 | 206.4/205.5 |
+| docked | 342.7/346.9 | 223.9/245.1 |
 
 ### Highlighting in Chromium
 
@@ -164,13 +166,13 @@ The table reports synchronous `setEdgeHighlight` times from one run per build wi
 
 | Mode | Individual median ms, previous → current | Current individual max ms | Batch median / p95 µs, previous → current |
 | --- | ---: | ---: | ---: |
-| separated | 0.20 → 1.00 | 43.6 | 24.5/77 → 384.5/843 |
-| continuous | 0.20 → 0.75 | 4.2 | 33/380 → 231/590 |
-| docked | 0.10 → 0.65 | 1.9 | 69/523 → 230.5/664 |
+| separated | 0.20 → 0.90 | 29.2 | 24.5/77 → 194/716 |
+| continuous | 0.20 → 0.50 | 4.2 | 33/380 → 149/468 |
+| docked | 0.10 → 0.50 | 1.2 | 69/523 → 225.5/581 |
 
-Across the main run and two repeats in the same order, individual-call medians ranged from 0.50 to 1.00 ms. The slowest calls took 51.3 ms in separated, 11.8 ms in continuous and 2.9 ms in docked. Running docked first gave a peak of 57.2 ms on its first call.
+Across the main run and two repeats in the same order, individual-call medians ranged from 0.40 to 0.95 ms. The slowest calls took 29.2 ms in separated, 18.2 ms in continuous and 3.1 ms in docked. Running docked first gave a peak of 7.8 ms in that mode.
 
-[Frame preparation](../packages/strategl/src/runtime/engine.ts) is measured separately. The `cpuFramePrepMs` timer stops before `renderer.draw`. In separated → continuous → docked order, 0, 16 and 46 of 48 frames per mode exceeded 100 ms across the three runs. The maximum was 1,712.1 ms in docked mode. The previous build also had long frames in this order (0, 9 and 16 of 16). Reversing the order on the current build gave 0 of 16 in docked, 6 in continuous and 14 in separated, with a peak of 1,266.6 ms in separated. Delays were most frequent in the last group in either order. The measurements do not identify their cause.
+[Frame preparation](../packages/strategl/src/runtime/engine.ts) is measured separately. The `cpuFramePrepMs` timer stops before `renderer.draw`. In separated → continuous → docked order, 0, 17 and 48 of 48 frames per mode exceeded 100 ms across the three runs. The maximum was 602.1 ms in docked mode. The previous build also had long frames in this order (0, 9 and 16 of 16), peaking at 961.5 ms. Reversing the order on the current build gave 0 of 16 in docked, 7 in continuous and 16 in separated, with a peak of 614.7 ms in separated. Delays were most frequent in the last group in either order. The measurements do not identify their cause.
 
 ## Historical study
 
