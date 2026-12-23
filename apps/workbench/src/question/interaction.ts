@@ -37,15 +37,13 @@ export function connectQuestion(
   setAvailable: (state: Availability) => void,
   notify: (message: string) => void,
 ) {
-  const { engine, surface } = session;
+  const { engine, surface, pointers } = session;
   const { anchors } = visit;
   const view = presentation(session, visit, layer);
   const focus = targetFocus(session, visit, view, revealMap, notify);
   const { field, marker, box } = view;
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
-  const contacts = new Set<number>();
-  const rejected = new Set<number>();
   let question: Question;
   let lines = false;
   let assets: HTMLElement | null = null;
@@ -173,22 +171,13 @@ export function connectQuestion(
     if (gesture?.pending) {
       cancel();
     }
-    const busy = contacts.size > 0;
-    // A release may never produce a click. Retire completed contacts at
-    // the next press, but keep the other pointers that are still down.
-    for (const id of rejected) {
-      if (id === pointerId || !contacts.has(id)) {
-        rejected.delete(id);
-      }
-    }
-    contacts.add(pointerId);
+    const busy = pointers.count > 1;
     if (
       gesture?.contact ||
       (busy && target instanceof Element && target.closest('.question-layer, .question-tools'))
     ) {
-      event.preventDefault();
+      pointers.consume(event);
       event.stopPropagation();
-      rejected.add(pointerId);
       cancel();
       return;
     }
@@ -197,8 +186,7 @@ export function connectQuestion(
       return;
     }
     // Capture can move to another control before the synthesized click.
-    rejected.add(pointerId);
-    event.preventDefault();
+    pointers.consume(event);
     if (busy || !event.isPrimary || event.button !== 0) {
       return;
     }
@@ -284,7 +272,6 @@ export function connectQuestion(
   }
 
   function up(event: PointerEvent) {
-    contacts.delete(event.pointerId);
     const action = gesture;
     if (action?.contact?.pointer !== event.pointerId) {
       return;
@@ -333,21 +320,9 @@ export function connectQuestion(
   window.addEventListener('popstate', cancel, options);
   window.addEventListener('pointermove', move, options);
   window.addEventListener('pointerup', up, options);
-  // Cancelling pointerdown does not suppress link activation or a
-  // synthesized touch click on the original control.
-  function rejectClick(event: MouseEvent) {
-    if (event instanceof PointerEvent && rejected.delete(event.pointerId)) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
-  }
-  window.addEventListener('click', rejectClick, options);
-  window.addEventListener('auxclick', rejectClick, options);
   window.addEventListener(
     'pointercancel',
     (event) => {
-      contacts.delete(event.pointerId);
-      rejected.delete(event.pointerId);
       if (gesture?.contact?.pointer === event.pointerId) {
         cancel();
       }
@@ -366,14 +341,7 @@ export function connectQuestion(
     },
     options,
   );
-  window.addEventListener(
-    'blur',
-    () => {
-      contacts.clear();
-      cancel();
-    },
-    { signal: abort.signal },
-  );
+  window.addEventListener('blur', cancel, { signal: abort.signal });
   window.addEventListener(
     'keydown',
     (event) => {
@@ -495,7 +463,7 @@ export function connectQuestion(
       const close = gesture?.kind === next && !gesture.pending;
       cancel();
       const frame = stable();
-      if (close || contacts.size || !frame) {
+      if (close || pointers.count || !frame) {
         return;
       }
       gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
@@ -512,7 +480,7 @@ export function connectQuestion(
     center() {
       cancel();
       const frame = stable();
-      if (!frame || contacts.size) {
+      if (!frame || pointers.count) {
         return;
       }
       if (view.read() !== frame) {

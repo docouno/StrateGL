@@ -34,6 +34,7 @@ import {
 import { observeFrame, observePlan, observePreviews, observeScene } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
+import { observePointers } from './pointers.js';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { Anchors } from './question/anchors.js';
 
@@ -1121,11 +1122,13 @@ export function openSession(
     }
   }
 
+  const pointers = observePointers();
   return {
     engine,
     host,
     canvas,
     surface,
+    pointers,
     // A native focus listener can withdraw the sheet without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
@@ -1347,6 +1350,7 @@ export function openSession(
     },
     dispose() {
       active = false;
+      pointers.dispose();
       planWatch?.stop();
       presentationListener = null;
       frameListener = null;

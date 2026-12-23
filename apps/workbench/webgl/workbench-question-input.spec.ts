@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, projection, test, waitIdle } from './app-fixture.js';
-import { key, button, marker, saved, center, drag, enable } from './question-fixture.js';
+import { key, button, show, marker, saved, center, drag, enable } from './question-fixture.js';
 
 test('accepts only explicit edits and commits once after a successful release', async ({
   page,
@@ -154,6 +154,59 @@ test('rejects the interrupting pointer click but accepts the next independent co
     expect((await saved(page)).targets).toEqual([]);
     await button(page, 'Column').click();
     expect((await saved(page)).column).toBe(true);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('keeps the rejected release out of the controls when the question is turned off', async ({
+  page,
+}) => {
+  await enable(page);
+  const toggle = show(page);
+  await toggle.focus();
+  const hit = (await toggle.boundingBox())!;
+  const at = await center(page);
+  const { touch, cdp } = await touches(page);
+  try {
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await page.mouse.move(320, 230);
+    await touch('touchStart', { x: hit.x + hit.width / 2, y: hit.y + hit.height / 2 });
+    await page.keyboard.press('Space');
+    await expect(toggle).not.toBeChecked();
+    await touch('touchEnd');
+    await page.mouse.up();
+    expect((await saved(page)).enabled).toBe(false);
+    await toggle.click();
+    await expect(marker(page)).toBeVisible();
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('rejects every button click until the interrupting pointer is released', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+  const clear = button(page, 'Clear');
+  await clear.scrollIntoViewIfNeeded();
+  const hit = (await clear.boundingBox())!;
+  const { touch, cdp } = await touches(page);
+  try {
+    await touch('touchStart', await center(page));
+    await touch('touchMove', { x: 420, y: 205 });
+    await page.mouse.move(hit.x + hit.width / 2, hit.y + hit.height / 2);
+    await page.mouse.down({ button: 'middle' });
+    for (let i = 0; i < 2; i++) {
+      await page.mouse.down();
+      await page.mouse.up();
+    }
+    await page.mouse.up({ button: 'middle' });
+    await touch('touchEnd');
+    expect((await saved(page)).targets).toHaveLength(7);
+    await clear.click();
+    expect((await saved(page)).targets).toEqual([]);
   } finally {
     await cdp.detach();
   }
