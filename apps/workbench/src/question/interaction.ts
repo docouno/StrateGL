@@ -1,0 +1,349 @@
+import type { CameraView, ScreenPoint } from 'strategl';
+import type { QuestionVisit, WorkbenchSession } from '../session.js';
+import { ground, inside, type Frame } from './anchors.js';
+import { targetFocus } from './focus.js';
+import { presentation, samePose } from './presentation.js';
+import type { Question } from './state.js';
+
+type Mode = 'box' | 'place';
+export interface Availability {
+  ready: boolean;
+  add: string | null;
+  mode: Mode | null;
+}
+
+interface Gesture {
+  kind: Mode | 'drag';
+  start: ScreenPoint;
+  offset: ScreenPoint;
+  pointer: number;
+  capture: HTMLElement;
+  pose: CameraView;
+}
+
+export function connectQuestion(
+  session: WorkbenchSession,
+  visit: QuestionVisit,
+  layer: HTMLElement,
+  save: (patch: Partial<Question>) => void,
+  revealMap: () => void,
+  setAvailable: (state: Availability) => void,
+  notify: (message: string) => void,
+) {
+  const { engine, surface } = session;
+  const { anchors } = visit;
+  const view = presentation(session, visit, layer);
+  const focus = targetFocus(session, visit, view, revealMap, notify);
+  const { field, marker, box } = view;
+  const abort = new AbortController();
+  const options = { signal: abort.signal, capture: true };
+  const contacts = new Set<number>();
+  let question: Question;
+  let lines = false;
+  let available: Availability | undefined;
+  let mode: Mode | null = null;
+  let gesture: Gesture | null = null;
+  let drag: ScreenPoint | null = null;
+
+  function selected(frame: Frame) {
+    const ids = engine.interaction.selection;
+    const id = ids.length === 1 ? ids[0] : undefined;
+    return id && anchors.exact(frame, id) ? id : null;
+  }
+
+  function end() {
+    const held = gesture;
+    mode = gesture = drag = null;
+    field.hidden = box.hidden = true;
+    if (held?.capture.hasPointerCapture(held.pointer)) {
+      held.capture.releasePointerCapture(held.pointer);
+    }
+  }
+
+  function draw(frame: Frame) {
+    const id = focus.marker(frame.camera);
+    const target = id && anchors.exact(frame, id);
+    view.draw(frame, question, lines, drag, target || null);
+  }
+
+  function refresh() {
+    if (abort.signal.aborted || !question) {
+      return;
+    }
+    const frame = view.read();
+    let add = null;
+    if (!frame) {
+      end();
+      focus.cancel();
+      view.hide();
+    } else {
+      if (
+        gesture &&
+        (!samePose(frame.camera, gesture.pose) || engine.getStats().detailTransition)
+      ) {
+        end();
+        notify('Map changed. Try again.');
+      }
+      add = selected(frame);
+      if (abort.signal.aborted) {
+        return;
+      }
+      draw(frame);
+    }
+    const ready = !!frame;
+    if (
+      !available ||
+      available.ready !== ready ||
+      available.add !== add ||
+      available.mode !== mode
+    ) {
+      available = { ready, add, mode };
+      setAvailable(available);
+    }
+  }
+
+  function cancel() {
+    focus.cancel();
+    if (gesture || mode) {
+      end();
+      notify('Cancelled.');
+    }
+    refresh();
+  }
+
+  function stable() {
+    const frame = view.read();
+    const stats = engine.getStats();
+    if (!frame || !stats.idle || stats.detailTransition) {
+      notify('Wait for a stable map.');
+      return null;
+    }
+    return frame;
+  }
+
+  function down(event: PointerEvent) {
+    const { pointerId, target } = event;
+    focus.cancel();
+    const busy = contacts.size > 0;
+    contacts.add(pointerId);
+    if (gesture) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+      return;
+    }
+    const kind =
+      target === marker && !question.column
+        ? 'drag'
+        : target === field || target === box
+          ? mode
+          : null;
+    if (!kind) {
+      return;
+    }
+    event.preventDefault();
+    if (busy || !event.isPrimary || event.button !== 0) {
+      return;
+    }
+    const frame = stable();
+    if (!frame) {
+      return;
+    }
+    const capture = kind === 'drag' ? marker : field;
+    const start = view.local(frame, event.clientX, event.clientY);
+    const anchor = kind === 'drag' ? view.origin(frame) : start;
+    gesture = {
+      kind,
+      start,
+      pose: frame.camera,
+      pointer: pointerId,
+      capture,
+      offset: { x: anchor.x - start.x, y: anchor.y - start.y },
+    };
+    capture.setPointerCapture(pointerId);
+  }
+
+  function move(event: PointerEvent) {
+    const action = gesture;
+    if (!action || action.pointer !== event.pointerId) {
+      return;
+    }
+    const frame = view.read();
+    if (!frame || !samePose(frame.camera, action.pose)) {
+      return cancel();
+    }
+    const at = view.local(frame, event.clientX, event.clientY);
+    if (action.kind === 'box') {
+      view.outline(frame, action.start, at);
+    } else if (action.kind === 'drag') {
+      drag = { x: at.x + action.offset.x, y: at.y + action.offset.y };
+      draw(frame);
+    }
+  }
+
+  function up(event: PointerEvent) {
+    contacts.delete(event.pointerId);
+    const action = gesture;
+    if (!action || action.pointer !== event.pointerId) {
+      return;
+    }
+    const frame = view.read();
+    if (!frame || !samePose(frame.camera, action.pose) || engine.getStats().detailTransition) {
+      return cancel();
+    }
+    const at = view.local(frame, event.clientX, event.clientY);
+    if (!inside(frame.camera, at)) {
+      return cancel();
+    }
+    const { kind, start, offset } = action;
+    const anchor = { x: at.x + offset.x, y: at.y + offset.y };
+    if (!inside(frame.camera, anchor)) {
+      return cancel();
+    }
+    const targets = kind === 'box' ? anchors.inBox(frame, start, at) : null;
+    if (view.read() !== frame || action !== gesture) {
+      return cancel();
+    }
+    end();
+    if (targets) {
+      if (targets.length) {
+        save({ targets });
+      }
+      notify(
+        targets.length
+          ? 'Linked ' + targets.length + ' targets.'
+          : 'No visible centers in the box.',
+      );
+    } else if (kind === 'place' || start.x !== at.x || start.y !== at.y) {
+      save({ placement: ground(frame.camera, anchor), column: false });
+      notify('Placed on the map.');
+    }
+    refresh();
+  }
+
+  window.addEventListener('pointerdown', down, options);
+  window.addEventListener('pointermove', move, options);
+  window.addEventListener('pointerup', up, options);
+  window.addEventListener(
+    'pointercancel',
+    (event) => {
+      contacts.delete(event.pointerId);
+      if (gesture?.pointer === event.pointerId) {
+        cancel();
+      }
+    },
+    options,
+  );
+  window.addEventListener(
+    'lostpointercapture',
+    (event) => {
+      if (gesture?.pointer === event.pointerId && gesture.capture === event.target) {
+        cancel();
+      }
+    },
+    options,
+  );
+  window.addEventListener(
+    'blur',
+    () => {
+      contacts.clear();
+      cancel();
+    },
+    { signal: abort.signal },
+  );
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key === 'Escape' && (gesture || mode)) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      } else {
+        focus.cancel();
+      }
+    },
+    options,
+  );
+  window.addEventListener('wheel', () => focus.cancel(), { ...options, passive: true });
+  window.addEventListener(
+    'focusin',
+    (event) => {
+      if (event.target !== surface) {
+        focus.cancel();
+      }
+    },
+    options,
+  );
+  const observer = new ResizeObserver(refresh);
+  observer.observe(surface);
+  observer.observe(marker);
+  const stop = session.watchPresentation(() => {
+    refresh();
+    focus.presented();
+  });
+  const unsubscribe = engine.interaction.subscribe(refresh);
+  return {
+    display(next: Question, showLines: boolean) {
+      question = next;
+      lines = showLines;
+      refresh();
+    },
+    cancel,
+    add() {
+      const frame = view.read();
+      const id = frame && selected(frame);
+      if (!id || view.read() !== frame) {
+        return;
+      }
+      if (!question.targets.includes(id)) {
+        save({ targets: [...question.targets, id].sort() });
+      }
+      notify('Linked ' + id + '.');
+    },
+    arm(next: Mode) {
+      const close = mode === next;
+      cancel();
+      if (close || contacts.size || !stable()) {
+        return;
+      }
+      mode = next;
+      field.hidden = false;
+      notify(
+        next === 'box'
+          ? 'Drag a box around node centers. Esc cancels.'
+          : 'Choose a point on the map. Esc cancels.',
+      );
+      revealMap();
+      refresh();
+    },
+    center() {
+      const frame = stable();
+      if (!frame || contacts.size) {
+        return;
+      }
+      cancel();
+      if (view.read() !== frame) {
+        return;
+      }
+      const { centerU: u, centerV: v } = frame.camera;
+      save({ placement: { kind: 'map', u, v }, column: false });
+      notify('Placed at the center.');
+    },
+    focus(id: string) {
+      if (!question.targets.includes(id)) {
+        return;
+      }
+      cancel();
+      focus.request(id);
+      refresh();
+    },
+    dispose() {
+      abort.abort();
+      view.dispose();
+      stop();
+      unsubscribe();
+      observer.disconnect();
+      end();
+    },
+  };
+}

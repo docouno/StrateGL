@@ -17,6 +17,8 @@ import { MapActions } from './MapActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
+import { MapQuestion } from './question/MapQuestion.js';
+import { questionStore } from './question/state.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
 import { FollowAddress } from './ReviewControls.js';
 import { planStatus, type Plan } from './plan-view.js';
@@ -131,6 +133,8 @@ export function Workbench({
   const latest = useRef(settings);
   const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
+  const [questions] = useState(questionStore);
+  const [questionTools, setQuestionTools] = useState<HTMLDivElement | null>(null);
   const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
       ? (session?.engine.pyramid ?? null)
@@ -207,6 +211,16 @@ export function Workbench({
     const target = failed ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
   }, [failed, session]);
+
+  const revealMap = useCallback(() => {
+    setMetricsOpen(false);
+    if (
+      latest.current.drawer !== 'closed' &&
+      (panel.current?.getBoundingClientRect().left ?? Infinity) <= window.innerWidth / 2
+    ) {
+      change({ drawer: 'closed' });
+    }
+  }, [change]);
 
   const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
@@ -506,6 +520,21 @@ export function Workbench({
       className={flowchart ? 'flowchart' : undefined}
     >
       <div className="graph-host" ref={host} inert={running || failed} />
+      {!running &&
+        !failed &&
+        settings.scene === 'shared-corridors' &&
+        session &&
+        source?.kind === 'placed' &&
+        source.question && (
+          <MapQuestion
+            key={source.question.id}
+            store={questions}
+            session={session}
+            visit={source.question}
+            tools={questionTools}
+            revealMap={revealMap}
+          />
+        )}
       <header className="brand">
         <h1>
           <span className="brand-symbol" aria-hidden="true">
@@ -608,6 +637,7 @@ export function Workbench({
                 backend={backend}
                 available={available}
                 mapLoading={mapLoading}
+                questionTools={setQuestionTools}
                 mapActions={
                   settings.scene === 'precomputed' &&
                   session &&

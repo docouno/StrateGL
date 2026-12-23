@@ -17,6 +17,7 @@ import {
   type SceneSnapshot,
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
+import { prepareAnchors, type Anchors } from './question/anchors.js';
 import { regionNames, streetMap } from './label-presets.js';
 import { drakonPlan } from './drakon/review.js';
 import { mermaidPlan } from './mermaid-plan.js';
@@ -272,6 +273,7 @@ export function preparePreset(
 ): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
+  anchors?: Anchors;
   options: SceneOptions;
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
@@ -281,7 +283,12 @@ export function preparePreset(
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
   const snapshot = packScene(input);
   if (preset.options.routing) {
-    return { ...preset, snapshot, specimenSource };
+    return {
+      ...preset,
+      snapshot,
+      specimenSource,
+      ...(scene === 'shared-corridors' && { anchors: prepareAnchors(placed, snapshot, prisms) }),
+    };
   }
   // Local presets can share all logical IDs. Scope one physical fragment
   // to this installation. The packed columns refer to fragments by index.
@@ -296,6 +303,9 @@ export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnaps
 }
 
 let compiled: ReturnType<typeof compileWorldPack> | undefined;
+function prisms() {
+  return (compiled ??= compileWorldPack(Prisms));
+}
 export type SpecimenSource = Pick<LayoutGraph, 'nodes' | 'landmarks'> &
   Partial<Pick<PlacedScene, 'placements'>>;
 const targetCache = new WeakMap<SpecimenSource, ReadonlyMap<string, string>>();
@@ -306,7 +316,7 @@ export function specimenTargets(scene: SpecimenSource): ReadonlyMap<string, stri
   if (cached) {
     return cached;
   }
-  const world = (compiled ??= compileWorldPack(Prisms));
+  const world = prisms();
   const result = new Map<string, string>();
   const heights = scene.placements
     ? new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]))

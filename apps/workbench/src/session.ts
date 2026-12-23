@@ -35,6 +35,7 @@ import { observeFrame, observePlan, observePreviews, observeScene } from './obse
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
+import type { Anchors } from './question/anchors.js';
 
 function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
   return labels ? { ...options, labels: labels[settings.names] } : options;
@@ -65,6 +66,12 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
+export interface QuestionVisit {
+  readonly id: number;
+  readonly anchors: Anchors;
+  current(frameId: number): boolean;
+}
+
 // Commands belong to the installed source. A prepared replacement may still
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
@@ -73,7 +80,12 @@ export type SourceState =
   | { kind: 'unavailable'; text: string }
   | { kind: 'graph'; state: GraphState | null; error?: string }
   | { kind: 'precomputed'; state: PyramidState['state'] }
-  | { kind: 'placed'; routes: SceneSnapshot['edges'] | null; error?: string }
+  | {
+      kind: 'placed';
+      routes: SceneSnapshot['edges'] | null;
+      question?: QuestionVisit;
+      error?: string;
+    }
   | null;
 
 type Action = 'change' | 'navigate' | 'restore' | 'reopen';
@@ -97,6 +109,7 @@ export function openSession(
   let cancellingSource = false;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
+  let presentationListener: (() => void) | null = null;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
     initial.scene,
     grant,
@@ -255,8 +268,35 @@ export function openSession(
         });
       }
     } else if (prepared?.kind === 'placed') {
+      const owner = prepared;
+      const { anchors } = owner;
+      const fragment = owner.snapshot.fragments.at(-1)!;
+      const question: QuestionVisit | undefined = anchors && {
+        id: grant,
+        anchors,
+        current(frameId) {
+          if (
+            !active ||
+            backend !== 'ready' ||
+            prepared !== owner ||
+            source?.kind !== 'placed' ||
+            source.question !== question ||
+            frameId <= sceneFrameId
+          ) {
+            return false;
+          }
+          const { installation, getTarget } = engine.interaction;
+          const target = getTarget(fragment.logicalContainerId);
+          return (
+            !installation &&
+            target?.kind === 'container' &&
+            target.fragmentIds[0] === fragment.fragmentId
+          );
+        },
+      };
       publish({
         kind: 'placed',
+        ...(question && { question }),
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
         ...(error && { error }),
       });
@@ -355,6 +395,7 @@ export function openSession(
           return;
         }
         frameListener?.(submittedAt);
+        presentationListener?.();
         // An observer can replace the sheet or navigate before we return.
         const current = plan && currentPlan();
         if (
@@ -421,6 +462,7 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         backend = state;
+        presentationListener?.();
         if (source?.kind === 'diagram' && state !== 'failed') {
           sceneFrameId = engine.getStats().frameId;
           publish(source.shown ? { ...source, shown: false } : source);
@@ -1238,6 +1280,14 @@ export function openSession(
       pending = { settings, action, request: revealRequest };
       applyPending();
     },
+    watchPresentation(listener: () => void) {
+      presentationListener = listener;
+      return () => {
+        if (presentationListener === listener) {
+          presentationListener = null;
+        }
+      };
+    },
     subscribeFrame(listener: (time: number) => void) {
       frameListener = listener;
       return () => {
@@ -1253,6 +1303,7 @@ export function openSession(
     dispose() {
       active = false;
       planWatch?.stop();
+      presentationListener = null;
       frameListener = null;
       stateListener = null;
       hud.detach();

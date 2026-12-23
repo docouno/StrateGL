@@ -192,6 +192,7 @@ export function Controls({
   available = true,
   mapLoading = false,
   mapActions,
+  questionTools,
   source,
   onRevoke,
   onReopen,
@@ -205,6 +206,7 @@ export function Controls({
   available?: boolean;
   mapLoading?: boolean;
   mapActions?: ReactNode;
+  questionTools?: Ref<HTMLDivElement>;
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
@@ -279,6 +281,7 @@ export function Controls({
         {session && source?.kind === 'placed' && source.routes && (
           <EdgeControls session={session} monitor={monitor} edges={source.routes} />
         )}
+        {source?.kind === 'placed' && source.question && <div ref={questionTools} />}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>
