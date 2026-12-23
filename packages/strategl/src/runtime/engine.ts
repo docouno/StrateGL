@@ -3268,7 +3268,9 @@ export function installEngine(
       invalidate();
     },
     setGraph(source, graphOptions) {
-      return graphHost.install(source, graphOptions);
+      // The outgoing preview observer can throw or replace the graph. Finish
+      // installing the job that owns the new interaction token before calling it.
+      return mutate(() => graphHost.install(source, graphOptions));
     },
     revokeGraph() {
       alive();

@@ -156,15 +156,19 @@ export function createPlacementDemo(
     get controls() {
       return {
         active,
-        message: message || (editing ? 'Gate and Pier stay fixed.' : 'Editing is off.'),
+        message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
         hasChanges: !!current || blocked,
         canUndo: current !== null && current.transaction !== null,
         begin(id: string) {
+          // A successful begin already reported its first preview. That
+          // reason can be the final one if the pointer never enters a slot.
           const reason = editor().begin(id);
-          message = reason ? reasonText[reason] : id + ' · Click an open slot.';
-          refresh();
+          if (reason) {
+            message = reasonText[reason];
+            refresh();
+          }
           return !reason;
         },
         cancel() {

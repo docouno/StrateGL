@@ -604,6 +604,64 @@ test('cancels the preview or pending release before giving Escape to Controls', 
   await moveAcross(page);
 });
 
+test('reflects the current edit mode before the first move', async ({ page }) => {
+  await page.setViewportSize({ width: 680, height: 640 });
+  await openApp(page, plan + '&edit=0');
+  const edit = page.getByLabel('Edit placement');
+  await expect(status(page)).toContainText('Editing is off.');
+  await edit.focus();
+  await page.keyboard.press('Space');
+  await expect(edit).toBeChecked();
+  await expect(status(page)).toContainText('Gate and Pier stay fixed.');
+  await named(page, 'Assets').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Gate and Pier' })).toBeVisible();
+  await named(page, 'Assets').click();
+  await edit.uncheck();
+  await expect(status(page)).toContainText('Editing is off.');
+});
+
+test('explains a lane refusal on the first destination click', async ({ page }) => {
+  await openApp(page, plan);
+  const { floor } = points(await frame(page));
+  await select(page, floor(1, 1));
+  await named(page, 'Choose destination').click();
+  const lane = floor(4, 17);
+  await page.mouse.click(lane.x, lane.y);
+  await expect(named(page, 'Cancel')).toBeDisabled();
+  await expect(status(page)).toContainText('Point inside a grid slot.');
+  const open = floor(5, 17);
+  await page.mouse.click(open.x, open.y);
+  await expect.poll(async () => (await frame(page)).selection).toEqual(['Harbor']);
+  await position(page, 1, 1, false);
+  expect(await raw(page)).toBeNull();
+});
+
+test('keeps the first successful move visible when Reset appears', async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 280 });
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  await expect(status(page)).toBeInViewport({ ratio: 1 });
+  expect((await saved(page)).state.revision).toBe(1);
+});
+
+test('reveals a new destination after scrolling during a move', async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 320 });
+  await openApp(page, plan + controls);
+  const { floor } = points(await frame(page));
+  await select(page, floor(1, 1));
+  await named(page, 'Choose destination').click();
+  await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
+  await expect(status(page)).not.toBeInViewport();
+  const slot = floor(5, 17);
+  await page.mouse.move(slot.x, slot.y);
+  await expect(status(page)).toContainText('Free slot');
+  await expect(status(page)).toBeInViewport({ ratio: 1 });
+  await page.mouse.click(slot.x, slot.y);
+  await position(page, 5, 17, true);
+  await expect(status(page)).toContainText('Moved A to (5, 17).');
+  await expect(status(page)).toBeInViewport({ ratio: 1 });
+});
+
 for (const [drawer, width, height, scroll] of [
   ['assets', 697, 640, false],
   ['controls', 760, 320, false],

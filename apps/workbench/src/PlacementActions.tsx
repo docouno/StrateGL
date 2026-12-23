@@ -1,4 +1,10 @@
-import { type TouchEvent, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import {
+  type TouchEvent,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import type { Engine } from 'strategl';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
 
@@ -12,20 +18,23 @@ function preventRetargetedTap(event: TouchEvent) {
 
 export function PlacementFeedback({
   actions,
+  editing,
   summary,
 }: {
   actions: PlacementControls;
+  editing: boolean;
   summary?: string;
 }) {
+  const { blocked, error, message } = actions;
   return (
     <div className="placement-feedback">
-      {!actions.blocked && (
+      {!blocked && (
         <div role="status">
           {summary && <strong>{summary}</strong>}
-          <span>{actions.message}</span>
+          <span>{message || (editing ? 'Gate and Pier stay fixed.' : 'Editing is off.')}</span>
         </div>
       )}
-      {actions.error && <span role="alert">{actions.error}</span>}
+      {error && <span role="alert">{error}</span>}
     </div>
   );
 }
@@ -48,26 +57,30 @@ export function PlacementActions({
   onReset: () => void;
 }) {
   const { interaction, placement } = engine;
-  const { active, blocked, canUndo, error, hasChanges } = actions;
+  const { active, blocked, canUndo, error, hasChanges, message } = actions;
   const group = useRef<HTMLFieldSetElement>(null);
+  const reveal = useEffectEvent(() => {
+    const fieldset = group.current!;
+    if (message || error) {
+      fieldset.querySelector('.placement-feedback')!.scrollIntoView({ block: 'nearest' });
+    }
+    const focused = document.activeElement;
+    if (focused && fieldset.contains(focused)) {
+      focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  });
+  // The map stays interactive beside a scrolled drawer. A new destination
+  // can replace the last one without resizing the panel or ending the move.
+  useLayoutEffect(() => {
+    reveal();
+  }, [active, message, error]);
   useLayoutEffect(() => {
     const fieldset = group.current!;
-    const feedback = fieldset.querySelector('.placement-feedback')!;
-    const resize = new ResizeObserver(() => {
-      // The map stays interactive beside a scrolled drawer. Reveal a new
-      // destination or warning and keep an already focused action in view.
-      if (active || error) {
-        feedback.scrollIntoView({ block: 'nearest' });
-      }
-      const focused = document.activeElement;
-      if (focused && fieldset.contains(focused)) {
-        focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-    });
+    const resize = new ResizeObserver(reveal);
     resize.observe(fieldset);
     resize.observe(fieldset.closest('.placement-panel, .controls-scroll')!);
     return () => resize.disconnect();
-  }, [active, error]);
+  }, []);
   const selection = useSyncExternalStore(interaction.subscribe, () => interaction.selection);
   const id = selection.length === 1 ? selection[0] : undefined;
   const place = id ? placement?.get(id) : null;
@@ -108,7 +121,7 @@ export function PlacementActions({
           </button>
         )}
       </div>
-      <PlacementFeedback actions={actions} summary={summary} />
+      <PlacementFeedback actions={actions} editing={editing} summary={summary} />
       {!blocked && editing && (
         <div className="choices" onTouchEnd={preventRetargetedTap}>
           <button

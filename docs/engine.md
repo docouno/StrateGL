@@ -202,7 +202,7 @@ Wait for the first successful frame before calling a command. Drag a permitted n
 
 A successful `move` or `undo` returns `{ ok: true, kind, transaction }`. Each accepted command or gesture calls `onChange` once, before the final `onPreview(null)` and before the GPU upload. Save the accepted state in `onChange`, even if a later callback replaces the scene. The new `revision`, `get`, `save` and target bounds are available synchronously. Picking and further moves wait for the next successful draw. The camera, selection and requested edge ID stay in place. The engine updates the active route when an endpoint moves. Undo restores the previous slot **and** pin status, including a previous manual position.
 
-A refusal returns `{ ok: false, reason }` from a command or the reason itself from `begin`. During a gesture, `onPreview` reports the source, target when known and any reason, then receives `null` when the preview ends. A refusal leaves the arrangement and last accepted move intact.
+A refusal returns `{ ok: false, reason }` from a command or the reason itself from `begin`. During a gesture, `onPreview` reports the source, target when known and any reason, then receives `null` when the preview ends. The first preview can arrive inside `begin`. Keep its reason until the next preview or accepted move. The engine can skip repeated reports of the same destination and reason. A refusal leaves the arrangement and last accepted move intact.
 
 | Reason | Meaning |
 | --- | --- |
@@ -216,6 +216,8 @@ A refusal returns `{ ok: false, reason }` from a command or the reason itself fr
 See [saving an arrangement](spatial-snapshots.md#save-an-arrangement) for base identity and validation. If a write fails, keep the accepted pair for retry and show an unsaved state. Exceptions from notifications cannot reverse a committed change. The host owns storage and the last transaction. The engine keeps no history stack.
 
 Changing the view, theme or WorldPack and restoring a WebGL context retain the accepted arrangement. Each successful scene replacement retires the editor, even for the same snapshot. Pass `initial` again to keep a saved arrangement. Clearing the scene and disposing the engine also retire the handle. On a retired handle commands return `stale`, `get` returns `null`, `cancel` returns `false`, and `save` and reading `revision` throw a `RangeError`. If validation rejects the proposed scene or saved state, the current editor stays usable. A terminal backend failure retires it.
+
+When `setGraph` cancels a placement gesture, the new graph owns the interaction token before the outgoing `onPreview` runs. If that observer throws, the exception propagates and the graph can still load. Check `engine.interaction.installation` for the current token. Call `revokeGraph()` to withdraw the graph.
 
 ## Map labels
 

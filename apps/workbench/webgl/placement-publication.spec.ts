@@ -5,10 +5,19 @@ import { startFrames } from './runtime-fixture.js';
 test.afterEach(checkErrors);
 
 const destination = slot(1, 19);
+const graph = {
+  input: {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  },
+  version: { source: 'other', view: 'v', data: 'd', access: 'other', layout: 'l' },
+};
 
 test('keeps controlled placement IDs out of the next graph after a clear', async ({ page }) => {
   await placementPage(page, { controlled: true, controlledHover: true });
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async (source) => {
     const { engine, step, ticks } = window.runtimeLab;
     const { scene, options } = window.placementLab;
     engine.setScene(null);
@@ -18,18 +27,7 @@ test('keeps controlled placement IDs out of the next graph after a clear', async
     const ids = { selection: ['n0'], hover: 'n0' };
     interaction.sync(ids);
     const before = read();
-    const installation = engine.setGraph(
-      {
-        input: {
-          containers: [{ id: 'root', parentId: null }],
-          nodes: [{ id: 'n0', containerId: 'root' }],
-          landmarks: [],
-          edges: [],
-        },
-        version: { source: 'other', view: 'v', data: 'd', access: 'other', layout: 'l' },
-      },
-      { lod: { maxInstances: 4096 } },
-    );
+    const installation = engine.setGraph(source, { lod: { maxInstances: 4096 } });
     const cleared = read();
     for (let i = 0; i < 100 && !interaction.getTarget('n0'); i++) {
       await ticks(1);
@@ -38,11 +36,87 @@ test('keeps controlled placement IDs out of the next graph after a clear', async
     const loaded = read();
     interaction.sync({ installation, ...ids });
     return { before, cleared, loaded, confirmed: read() };
-  });
+  }, graph);
   const empty = { selection: [], hover: null };
   const active = { selection: ['n0'], hover: 'n0' };
   expect(result).toEqual({ before: active, cleared: empty, loaded: empty, confirmed: active });
 });
+
+for (const phase of ['cancelled', 'end'] as const) {
+  test(`retires the graph token when onPreview throws at ${phase}`, async ({ page }) => {
+    await placementPage(page, { controlled: true, controlledHover: true });
+    const result = await page.evaluate(
+      async ({ source, phase }) => {
+        const { engine, step, ticks } = window.runtimeLab;
+        const { scene, options, selections } = window.placementLab;
+        engine.setScene(scene, {
+          placement: {
+            ...options,
+            onPreview(preview) {
+              if ((preview ? preview.reason : 'end') === phase) {
+                throw new Error('Preview cleanup');
+              }
+            },
+          },
+        });
+        step();
+        const start = engine.placement!.begin('n0');
+        step();
+        let error;
+        try {
+          engine.setGraph(source, { lod: { maxInstances: 4096 } });
+        } catch (failure) {
+          error = (failure as Error).message;
+        }
+        const installation = engine.interaction.installation;
+        if (phase === 'end') {
+          engine.revokeGraph();
+        } else {
+          for (let i = 0; i < 100 && !engine.interaction.getTarget('n0'); i++) {
+            await ticks(1);
+            step();
+          }
+        }
+        const loaded = !!engine.interaction.getTarget('n0');
+        engine.setScene(scene, { placement: options });
+        step();
+        const { interaction } = engine;
+        interaction.select('n0');
+        interaction.sync({ selection: ['n0'], hover: 'n0' });
+        let rejected = false;
+        try {
+          interaction.sync({ installation: installation!, selection: ['n2'], hover: 'n2' });
+        } catch (failure) {
+          rejected = failure instanceof RangeError;
+        }
+        return {
+          start,
+          error,
+          rejected,
+          loaded,
+          installed: !!installation,
+          owner: interaction.installation,
+          event: selections.at(-1),
+          selected: interaction.selection,
+          hover: interaction.hoveredId,
+        };
+      },
+      { source: graph, phase },
+    );
+    expect(result).toMatchObject({
+      start: null,
+      error: 'Preview cleanup',
+      installed: true,
+      loaded: phase === 'cancelled',
+      rejected: true,
+      owner: null,
+      event: { next: ['n0'] },
+      selected: ['n0'],
+      hover: 'n0',
+    });
+    expect(result.event?.installation).toBeUndefined();
+  });
+}
 
 for (const fail of [false, true]) {
   test(`reopening after a clear keeps the editor, targets and active item together, fail=${fail}`, async ({

@@ -532,7 +532,9 @@ export function Workbench({
               </button>
             )}
           </nav>
-          {drawer === 'assets' && placement && <PlacementFeedback actions={placement} />}
+          {drawer === 'assets' && placement && (
+            <PlacementFeedback actions={placement} editing={settings.edit} />
+          )}
           {drawer === 'assets' &&
             session &&
             (waiting ? (
