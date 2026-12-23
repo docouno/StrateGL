@@ -233,6 +233,7 @@ export function connectQuestion(
   }
 
   window.addEventListener('pointerdown', down, options);
+  window.addEventListener('popstate', cancel, options);
   window.addEventListener('pointermove', move, options);
   window.addEventListener('pointerup', up, options);
   window.addEventListener(
@@ -305,14 +306,15 @@ export function connectQuestion(
     refresh();
     focus.presented();
   });
-  const unsubscribe = engine.interaction.subscribe(() => {
+  function onInteraction() {
     const current = engine.interaction.hoveredId;
     if (hover !== current) {
       clearedHover = current === null;
       hover = current;
     }
     refresh();
-  });
+  }
+  const unsubscribe = visit.ownsScene() ? engine.interaction.subscribe(onInteraction) : null;
   return {
     display(next: Question, showLines: boolean) {
       question = next;
@@ -373,7 +375,7 @@ export function connectQuestion(
       focus.cancel(false);
       view.dispose();
       stop();
-      unsubscribe();
+      unsubscribe?.();
       observer.disconnect();
       window.clearTimeout(afterResize);
       end();

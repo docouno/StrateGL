@@ -46,6 +46,21 @@ async function enable(page: Page) {
   await expect(marker(page)).toBeVisible();
 }
 
+async function expectContextLoss(page: Page) {
+  await page.waitForFunction(() => window.appTrace.losses > 0);
+  expect(
+    await page.evaluate(() => {
+      const trace = window.appTrace;
+      const gl = [...trace.contexts][0]!;
+      gl.getError();
+      const failed = trace.errors.filter((code) => code !== gl.CONTEXT_LOST_WEBGL);
+      const losses = trace.losses;
+      trace.errors.length = trace.losses = 0;
+      return { losses, failed };
+    }),
+  ).toEqual({ losses: 1, failed: [] });
+}
+
 test('keeps one question across reload, presentation changes and both target actions', async ({
   page,
 }, info) => {
@@ -608,17 +623,7 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
   await ext.evaluate((gl) => gl.restoreContext());
   await expect(marker(page)).toBeVisible();
   await expect.poll(() => links(page)).toEqual(['hall']);
-  expect(
-    await page.evaluate(() => {
-      const trace = window.appTrace;
-      const failed = trace.errors.filter(
-        (code) => code !== [...trace.contexts][0]!.CONTEXT_LOST_WEBGL,
-      );
-      const losses = trace.losses;
-      trace.errors.length = trace.losses = 0;
-      return { losses, failed };
-    }),
-  ).toEqual({ losses: 1, failed: [] });
+  await expectContextLoss(page);
   await waitIdle(page);
   await page.evaluate(() => window.appTrace.engine!.panBy(-350, 0));
   await waitIdle(page);
@@ -804,6 +809,47 @@ test('cancels the box when a camera move precedes release, the surface resizes o
     expect(await saved(page)).toEqual(before);
     expect((await frame(page)).selection).toEqual([]);
   }
+});
+
+test('cancels a box on same-scene history and withdraws input without another frame', async ({
+  page,
+}) => {
+  await enable(page);
+  const hall = projection(await frame(page)).project(4, 26);
+  await page.mouse.click(hall.x, hall.y);
+  await button(page, '+ hall').click();
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['hall']);
+  await page.evaluate(() => history.pushState(null, '', '#other'));
+  await button(page, 'Box select').click();
+  await page.mouse.move(485, 80);
+  await page.mouse.down();
+  await page.mouse.move(795, 630);
+  await expect(page.locator('.question-box')).toBeVisible();
+  await page.goBack();
+  await page.mouse.up();
+  await expect(page.locator('.question-field')).toBeHidden();
+  expect((await saved(page)).targets).toEqual(['hall']);
+
+  await button(page, 'Box select').click();
+  await expect(page.locator('.question-field')).toBeVisible();
+  await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  await expect(page.locator('.question-layer')).toBeHidden();
+  await expect(button(page, 'Focus hall')).toBeDisabled();
+  expect(await links(page)).toEqual([]);
+  await show(page).uncheck();
+  await show(page).check();
+  await expect(button(page, 'Box select')).toBeDisabled();
+  await expect(marker(page)).toBeHidden();
+});
+
+test('removes the question switch on terminal disposal', async ({ page }) => {
+  await openApp(page, query);
+  await expect(show(page)).not.toBeChecked();
+  await page.evaluate(() => window.appTrace.engine!.dispose());
+  await expectContextLoss(page);
+  await expect(show(page)).toHaveCount(0);
+  await expect(page.getByRole('main')).toBeVisible();
 });
 
 test('checks the live destination and accessible item after synchronous focus listeners', async ({

@@ -35,7 +35,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       return null;
     }
     const view = engine.getPresentedCamera();
-    if (!alive || !view || !visit.current(view.frameId)) {
+    if (!alive || !view || view.frameId <= session.sceneFrameId || !visit.ownsScene()) {
       return null;
     }
     if (last?.id !== view.frameId) {

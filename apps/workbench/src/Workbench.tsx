@@ -125,7 +125,7 @@ export function Workbench({
   const runButton = useRef<HTMLButtonElement>(null);
   const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
-  const failed = backend === 'failed';
+  const failed = backend === 'failed' || backend === 'disposed';
   const [source, setSource] = useState<SourceState>(null);
   const graph = source?.kind === 'graph' ? source.state : null;
   const mapState = source?.kind === 'precomputed' ? source.state : null;
@@ -252,7 +252,7 @@ export function Workbench({
           initial,
           hud,
           (state) => {
-            if (state === 'failed') {
+            if (state === 'failed' || state === 'disposed') {
               flushSync(() => setBackend(state));
             } else {
               setBackend(state);

@@ -69,7 +69,7 @@ function reducedMotion({ motion }: Settings) {
 export interface QuestionVisit {
   readonly id: number;
   readonly anchors: Anchors;
-  current(frameId: number): boolean;
+  ownsScene(): boolean;
 }
 
 // Commands belong to the installed source. A prepared replacement may still
@@ -274,14 +274,12 @@ export function openSession(
       const question: QuestionVisit | undefined = anchors && {
         id: grant,
         anchors,
-        current(frameId) {
+        ownsScene() {
           if (
             !active ||
-            backend !== 'ready' ||
             prepared !== owner ||
             source?.kind !== 'placed' ||
-            source.question !== question ||
-            frameId <= sceneFrameId
+            source.question !== question
           ) {
             return false;
           }
@@ -1285,7 +1283,16 @@ export function openSession(
     },
     watchPresentation(listener: () => void) {
       presentationListener = listener;
+      // Clearing a scene hides the canvas and revokes its subscribers.
+      // There may be no replacement frame to signal that withdrawal.
+      const visibility = new MutationObserver(() => {
+        if (canvas.style.visibility === 'hidden') {
+          listener();
+        }
+      });
+      visibility.observe(canvas, { attributeFilter: ['style'] });
       return () => {
+        visibility.disconnect();
         if (presentationListener === listener) {
           presentationListener = null;
         }
