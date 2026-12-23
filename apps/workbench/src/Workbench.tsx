@@ -314,10 +314,22 @@ export function Workbench({
             }
           },
           (rightEdge) => revealPlan(rightEdge),
-          () => {
-            if (owned && !measurement.current) {
+          {
+            incoming: () => pending.current?.settings,
+            flush() {
+              const request = pending.current;
+              if (!owned || !request || measurement.current) {
+                return;
+              }
+              // The edit has already positioned this revision.
+              if (
+                request.action === 'navigate' &&
+                request.settings.scene === latest.current.scene
+              ) {
+                request.action = 'change';
+              }
               applyPending(owned);
-            }
+            },
           },
         );
         // The first root read can navigate before openSession returns.
