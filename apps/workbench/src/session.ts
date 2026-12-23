@@ -386,12 +386,12 @@ export function openSession(
   resetView(initial);
   sceneFrameId = engine.getStats().frameId;
 
-  function replacePlacement(install: () => void, sameGraph: boolean) {
-    // Both snapshots share the controller. It publishes the new targets
-    // before propagating a subscriber error, even with identical IDs and
-    // bounds. Later selection and focus changes can notify separately.
+  function replaceOnController(install: () => void, selection: 'keep' | 'clear' | null) {
+    // Snapshots and progressive graphs share a controller. It publishes
+    // even identical targets before propagating a subscriber error.
+    // Later selection and focus changes can notify separately.
     const { interaction } = engine;
-    const edgeId = sameGraph ? engine.highlightedEdgeId : null;
+    const edgeId = selection === 'keep' ? engine.highlightedEdgeId : null;
     let published = false;
     function change(command: () => void) {
       try {
@@ -412,10 +412,10 @@ export function openSession(
     } finally {
       stop();
     }
-    if (!active || engine.getStats().state === 'failed') {
+    if (!selection || !active || engine.getStats().state === 'failed') {
       return;
     }
-    if (!sameGraph) {
+    if (selection === 'clear') {
       change(() => interaction.clearSelection());
       change(() => interaction.setFocus(null));
     }
@@ -430,15 +430,18 @@ export function openSession(
     if (!next) {
       return;
     }
-    const leavingMap = source?.kind === 'precomputed';
-    const localChange = replace && prepared?.kind === 'placed' && next.kind === 'placed';
-    const sameGraph = localChange && applied.scene === settings.scene;
+    // A failed benchmark restore retains the prepared scene for a retry
+    // but leaves the surface without a controller.
+    const previous = source?.kind;
+    const leavingMap = previous === 'precomputed';
+    const localChange = replace && previous === 'placed' && next.kind === 'placed';
+    const selection = localChange ? (applied.scene === settings.scene ? 'keep' : 'clear') : null;
     const restorePlan = replace ? null : savedPlan(source);
     // Keep the installed controls until a new placement is accepted or
     // the outgoing map withdraws them before its first cancellation.
     if (next.kind === 'precomputed') {
       publish({ kind: 'precomputed', state: 'loading' });
-    } else if (!sameGraph && !restorePlan && !leavingMap) {
+    } else if (selection !== 'keep' && !restorePlan && !leavingMap) {
       publish(null);
     }
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
@@ -472,17 +475,16 @@ export function openSession(
       installPlan(next, restorePlan, restoring);
       return;
     }
-    if (next.kind === 'placed') {
-      const install = () => engine.setScene(next.snapshot, sceneOptions(next, settings));
-      if (localChange) {
-        replacePlacement(install, sameGraph);
-      } else {
-        install();
-      }
+    // Keep an outgoing pyramid's abort callbacks active through the
+    // handoff. A new graph starts asynchronously after setGraph.
+    const install =
+      next.kind === 'placed'
+        ? () => engine.setScene(next.snapshot, sceneOptions(next, settings))
+        : () => engine.setGraph(next.graph, next.options);
+    if (previous === 'placed' || previous === 'graph') {
+      replaceOnController(install, selection);
     } else {
-      // The outgoing map still owns its abort callbacks during setGraph.
-      // The new graph starts asynchronously after the handoff.
-      engine.setGraph(next.graph, next.options);
+      install();
     }
     if (!active || engine.getStats().state === 'failed') {
       return;

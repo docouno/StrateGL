@@ -309,6 +309,28 @@ async function rejectNextScene(page: Page, target: 'diagram' | 'placement') {
   }, target);
 }
 
+for (const target of ['Separated', 'nested-graph']) {
+  test(`opens ${target} after a failed map restore`, async ({ page }) => {
+    await openApp(page, 'scene=placement-modes&placement=docked&drawer=controls');
+    const { button } = await startDiagramRun(page);
+    await rejectNextScene(page, 'placement');
+    await button('Cancel benchmark').press('Enter');
+    await expect(button('Restore scene')).toBeVisible();
+    if (target === 'Separated') {
+      await button('Separated').press('Enter');
+    } else {
+      await page.getByLabel('Scene preset').selectOption(target);
+    }
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await waitIdle(page);
+    const params = new URL(page.url()).searchParams;
+    expect(params.has('placement')).toBe(false);
+    expect(params.get('scene')).toBe(target === 'Separated' ? 'placement-modes' : target);
+    expect(await page.evaluate(() => !!window.appTrace.readTarget?.('marker'))).toBe(true);
+    await expect(button('Run benchmark')).toBeEnabled();
+  });
+}
+
 test('retries the saved diagram revision after a failed benchmark restore', async ({ page }) => {
   await showRevisedPlan(page);
   const { button, initialUrl } = await startDiagramRun(page);

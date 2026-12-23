@@ -194,6 +194,59 @@ test('follows the published map when an interaction subscriber throws', async ({
   await errors.dispose();
 });
 
+for (const fromMap of [true, false]) {
+  const graph = 'progressive-mixed';
+  const target = fromMap ? graph : 'placement-modes';
+  test(`keeps the published ${target} when a subscriber throws during handoff`, async ({
+    page,
+  }) => {
+    await openApp(page, fromMap ? preset : `scene=${graph}&drawer=controls&motion=reduce`);
+    if (fromMap) {
+      await button(page, 'Cross').click();
+    } else {
+      await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
+    }
+    await waitIdle(page);
+    const errors = await page.evaluateHandle((fromMap) => {
+      const { interaction } = window.appTrace.engine!;
+      const observed: string[] = [];
+      const failure = new Error('Handoff notification failed');
+      window.addEventListener('error', (event) => {
+        if (event.error === failure) {
+          observed.push(failure.message);
+          event.preventDefault();
+        }
+      });
+      const stop = interaction.subscribe(() => {
+        if (fromMap ? interaction.installation : interaction.getTarget('bar')) {
+          stop();
+          throw failure;
+        }
+      });
+      return observed;
+    }, fromMap);
+    const scene = page.getByLabel('Scene preset');
+    await scene.selectOption(target);
+    await waitIdle(page);
+    expect(new URL(page.url()).searchParams.get('scene')).toBe(target);
+    await expect(scene).toHaveValue(target);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await errors.jsonValue()).toEqual(['Handoff notification failed']);
+    await errors.dispose();
+    if (fromMap) {
+      await expect(button(page, 'Inner')).toHaveCount(0);
+      await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
+      await button(page, 'Revoke access').click();
+      await expect(page.getByText('Access revoked')).toBeVisible();
+    } else {
+      await expect(button(page, 'Revoke access')).toHaveCount(0);
+      await button(page, 'Inner').click();
+      await waitIdle(page);
+      expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
+    }
+  });
+}
+
 test('keeps installed commands if a scene notification fails', async ({ page }) => {
   await openApp(page, preset + '&placement=docked');
   await selectMarker(page);
