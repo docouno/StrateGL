@@ -343,7 +343,7 @@ function* exits(
   // An addressed room can obstruct any step. Turn toward the goal
   // while it lies beyond the side. When it projects onto the side,
   // let the two walks try opposite ends of the obstruction.
-  if (to && !to.outer && !tile.outer && blocked.size) {
+  if (to && !to.outer && blocked.size) {
     const { side, list, index, score } = order[0]!;
     const near = list[index];
     if (
@@ -419,6 +419,11 @@ function* walk(
       tile = path.pop()!.tile;
       stack.pop();
     } else if (!seen.has(next.value.to) && !unavailable(blocked, next.value)) {
+      // The inward shortcut starts on an already connected rim.
+      // Returning to it would only retrace the exterior approach.
+      if (alternate && from.outer && next.value.to.outer) {
+        return;
+      }
       path.push({ tile, face: next.value });
       tile = next.value.to;
       seen.add(tile);

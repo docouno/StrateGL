@@ -1136,3 +1136,52 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it.each(['continuous', 'docked'] as const)(
+  'preserves an exact %s projection past the last half step on an open side',
+  (mode) => {
+    for (const v of [2 ** 52, 2 ** 52 - 4, -(2 ** 52) - 64]) {
+      const options = { ...tight, origin: { u: 0, v }, placementMode: () => mode };
+      // The first leg crosses u in (8.5, 9) where the upper and lower
+      // shelves meet. It cannot turn at a half step along v.
+      const shelf: LayoutGraph = {
+        containers: [
+          root,
+          ...rooms(4).map((child, i) =>
+            i === 2
+              ? { ...child, ports: [{ id: 'port', side: 'vMax' as const, u: 1.5, v: 4, z: 0 }] }
+              : child,
+          ),
+        ],
+        nodes: [
+          site(0, 'a', 1, 4),
+          site(1, 'b', 2, 3),
+          site(2, 'c', 1, 2),
+          site(3, 'd', 3, 1, ['vMin', 2.75, 0]),
+        ],
+        edges: connect('d', 'c2'),
+        landmarks: [],
+      };
+      route(layoutGraph(shelf, { ...options, padding: 2 }), [18, 6]);
+
+      // Two successive open sides end at u = 15. The same normal
+      // crosses both before the first bend in the room above.
+      for (const u of [1.5, 1.75, 1.875]) {
+        const pair: LayoutGraph = {
+          containers: [root, ...rooms(4)],
+          nodes: [
+            site(0, 'a', 2, 1, ['vMin', u, 0]),
+            site(1, 'b', 3, 6),
+            site(2, 'c', 7, 5),
+            site(3, 'd', 1, 2),
+            site(3, 'e', 9, 1, ['vMin', 4.75, 0]),
+          ],
+          edges: connect('a', 'e'),
+          landmarks: [],
+        };
+        const layout = layoutGraph(pair, { ...options, padding: 1, minFreeSlots: 1 });
+        route(layout, [15.25 + u, 4]);
+      }
+    }
+  },
+);

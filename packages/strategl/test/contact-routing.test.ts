@@ -1443,3 +1443,74 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it('compares approaches to the outside without opening an unrelated row of rooms', () => {
+  const height = 384;
+  const width = 640;
+  function run(id: string, count: number, right: number, v: number) {
+    const narrow = Array.from({ length: count }, (_, i) => 's' + i);
+    const add = (id: string, w: number, h: number, port?: Port) => ({
+      room: { id, parentId: 'r', ports: port ? [port] : [] },
+      node: { id: 'n' + id, containerId: id, footprint: [w - 2, h - 2] as const },
+    });
+    const middle = width - height - 3 * right;
+    const boxes = [
+      add('left', height, height + 1),
+      add(id, width - height - 4, height + 1, { id: 'p', side: 'vMin', u: 1, v: 0, z: 0 }),
+      add('cap', 4, height + 1),
+      add('corner', height / 2, height),
+      ...narrow.map((name) => add(name, height / (2 * count), height)),
+      add('b', middle, height - 1, { id: 'p', side: 'uMax', u: middle, v: 1, z: 0 }),
+      ...Array.from({ length: right }, (_, i) => add('c' + i, 3, height - 1)),
+      add('floor', width, height - 2),
+    ];
+    const go = { ...edge('go', 'b', id, 'p'), weight: 0, target: { entityId: id, portId: 'p' } };
+    const graph: LayoutGraph = {
+      containers: [root, ...boxes.map(({ room }) => room)],
+      nodes: boxes.map(({ node }) => node),
+      edges: [go, { ...go, id: 'back', source: go.target, target: go.source }],
+      landmarks: [],
+    };
+    const layout = layoutGraph(graph, {
+      ...tight,
+      origin: { u: 0, v },
+      placementMode: () => 'continuous',
+    });
+    const index = prepareRouteIndex(layout);
+    const seen = new Set<number>();
+    for (const [i, name] of narrow.entries()) {
+      const room = index.ends.get(name)!.region;
+      const tile = room.tile!;
+      Object.defineProperty(room, 'tile', {
+        get() {
+          seen.add(i);
+          return tile;
+        },
+      });
+    }
+    const p = routeEdgePath(index, 'go').route!.points;
+    expect(routeEdgePath(index, 'back').route!.points).toEqual(p.toReversed());
+    checkGeometry(layout, go, p, graph);
+    expect(p.every(({ u }) => u > height + 2)).toBe(true);
+    // A chain longer than the optional inward walk requires widening
+    // the clearance search. Its extent follows the approach on the
+    // right, even when the ports are hundreds of units apart.
+    expect(seen.size).toBeLessThanOrEqual(right > 16 ? 2 * right : 0);
+    const [length, bends] = metrics(p);
+    if (right <= 16) {
+      // The short way through the cap avoids a full trip to the floor.
+      expect([length, bends]).toEqual([width + 3 * right - 5, 5]);
+    } else {
+      expect(length + bends).toBeLessThanOrEqual(width + 3 * right + 12);
+    }
+    return p;
+  }
+  const shift = 2 ** 52 - height - 4;
+  for (const id of ['a', 'z']) {
+    for (const right of [4, 6, 18]) {
+      for (const v of right > 16 ? [shift] : [0, shift]) {
+        expect(run(id, 64, right, v)).toEqual(run(id, 16, right, v));
+      }
+    }
+  }
+});

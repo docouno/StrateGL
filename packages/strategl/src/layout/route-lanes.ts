@@ -531,6 +531,9 @@ export class Lanes {
       this.tile(b, parent);
     }
     const right = b ? this.rim(parent, b) : 0;
+    // A known exterior connection pays for a shortcut search with the
+    // same budget as the two extreme probes per side per end.
+    const probes = 2 * sides.length * 2;
     // All exposed tiles share the parent inset.
     if (!b || a.outer || b.outer) {
       if (left && (!b || right)) {
@@ -547,15 +550,24 @@ export class Lanes {
           this.rim(parent, last.tile, true);
         }
       }
+      // The first exit can be on the far side of a large obstacle.
+      // Compare an inward walk from the actual exterior entrance.
+      if (paths.length && b && this.blocked.size) {
+        const back = a.outer
+          ? diagonal(a, b, goal, this.blocked, probes)
+          : diagonal(b, a, this.goals[0]!, this.blocked, probes);
+        if (back) {
+          this.include(parent, back);
+        }
+      }
       return paths.length > 0;
     }
 
     // A common free side already connects the endpoints. When an
     // addressed room blocks progress, different exposed sides also
     // give a way around it without walking an unrelated row.
-    // Charge each axis order to the two extreme probes per side per end.
     const connected = this.blocked.size ? left !== 0 && right !== 0 : (left & right) !== 0;
-    const budget = connected ? 2 * sides.length * 2 : Infinity;
+    const budget = connected ? probes : Infinity;
     const paths = strips(a, b, goal, this.blocked, budget, this.goals[0]);
     const first = paths[0];
     if (!first) {

@@ -281,7 +281,9 @@ export function reach(
       next = advance(next, d);
       const point = at(at(p, axis, next), other, lo);
       const cut = partition(lca, allowed, ends, point, axis, d, !goal);
-      hi = Math.min(hi, cut.stop);
+      // A cut classifies the exact probe. Its last lattice coordinate
+      // can precede a fractional port inside the same open interval.
+      hi = Math.min(hi, Math.max(lo, cut.stop));
       if (cut.pitch !== undefined) {
         if (slot !== undefined && (slot - cut.pitch) % 2) {
           return { hi };
@@ -347,22 +349,37 @@ export function reach(
     }
   }
   expand(source);
-  // Clip both axes even if only one lost precision. After the first
-  // pass include a full approach span where half steps are available.
-  // Near a precision boundary grow from the nearest usable coordinate.
-  const margin = (k: Axis) => {
-    const x = source.point[k],
-      y = target.point[k];
-    const span = Math.ceil(Math.abs(x - y));
-    return Math.max(Math.abs(x), Math.abs(y)) + span < 2 ** 52 ? span : 0;
+  // First clip to the approaches. The next expansion may need the far
+  // end of a long clear corridor. Use the nearest interior exit of the
+  // two known cells on each axis, without opening a whole row just
+  // because the ports are far apart.
+  const bounds = (key: Axis) => {
+    const low = Math.floor(Math.min(source.point[key], target.point[key])),
+      high = Math.ceil(Math.max(source.point[key], target.point[key]));
+    let distance = Infinity;
+    for (const { cell } of [source, target]) {
+      const before = advance(cell.low[key], -1),
+        after = advance(cell.high[key], 1);
+      if (before < low && before > lca.box[key]) {
+        distance = Math.min(distance, low - before);
+      }
+      if (after > high && after < far(lca.box, key)) {
+        distance = Math.min(distance, after - high);
+      }
+    }
+    const margin = distance === Infinity ? 0 : Math.min(Math.ceil(distance), high - low);
+    // If even one half step disappears, grow from the nearest
+    // representable coordinate.
+    const precise = Math.max(Math.abs(low), Math.abs(high)) + margin < 2 ** 52;
+    return { low, high, margin: precise ? margin : 0 };
   };
-  const padding = { u: margin('u'), v: margin('v') };
+  const range = { u: bounds('u'), v: bounds('v') };
   // Defer only clipped intervals. Never repeat an entire prefix.
   for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
     const deferred: Border[] = [];
-    const slack = (k: Axis) => (radius ? radius + padding[k] : 0);
-    const low = (k: Axis) => Math.floor(Math.min(source.point[k], target.point[k])) - slack(k);
-    const high = (k: Axis) => Math.ceil(Math.max(source.point[k], target.point[k])) + slack(k);
+    const slack = (k: Axis) => (radius ? radius + range[k].margin : 0);
+    const low = (k: Axis) => range[k].low - slack(k);
+    const high = (k: Axis) => range[k].high + slack(k);
     for (const border of queue) {
       const { curr, side } = border,
         { cell } = curr;
