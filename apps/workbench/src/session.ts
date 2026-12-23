@@ -278,6 +278,7 @@ export function openSession(
       }
     } else if (prepared?.kind === 'placed') {
       const owner = prepared;
+      const { interaction } = engine;
       const { anchors } = owner;
       const question: QuestionVisit | undefined = anchors && {
         id: grant,
@@ -288,6 +289,7 @@ export function openSession(
             prepared === owner &&
             source?.kind === 'placed' &&
             source.question === question &&
+            engine.interaction === interaction &&
             hasSnapshot(owner.snapshot)
           );
         },
@@ -832,6 +834,16 @@ export function openSession(
     }
   }
 
+  function verifyVisit(visit: QuestionVisit) {
+    if (visit.ownsScene()) {
+      return true;
+    }
+    if (source?.kind === 'placed' && source.question === visit && live()) {
+      unavailable('Choose another scene preset.');
+    }
+    return false;
+  }
+
   // Keep the command and its visible path together, including after a
   // failure to accent a newly installed document.
   function highlight(view: PlanState): PlanState | null {
@@ -1030,6 +1042,11 @@ export function openSession(
     const changed = applied.scene !== settings.scene;
     const replace = changed || action === 'reopen';
     changing = replace || restoreScene ? 'source' : 'settings';
+    // A native listener can run another command before the replacement
+    // notification reaches us. A benchmark restores its own installation.
+    if (!restoreScene && source?.kind === 'placed' && source.question) {
+      verifyVisit(source.question);
+    }
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;
@@ -1282,27 +1299,36 @@ export function openSession(
       pending = { settings, action, request: revealRequest };
       applyPending();
     },
-    watchPresentation(visit: QuestionVisit, listener?: () => void) {
-      presentationListener = listener ?? null;
-      // Clearing a scene hides the canvas and revokes its subscribers
-      // without another frame. Routes and specimens also belong to this
-      // installation, even when the question is switched off.
-      function verify() {
-        if (source?.kind !== 'placed' || source.question !== visit || !live()) {
-          return;
-        }
-        if (!visit.ownsScene()) {
-          unavailable('Choose another scene preset.');
-        } else if (canvas.style.visibility === 'hidden') {
-          listener?.();
+    watchPresentation(
+      visit: QuestionVisit,
+      events?: { frame(this: void): void; interaction(this: void): void },
+    ) {
+      presentationListener = events?.frame ?? null;
+      // Replacement can reuse a controller without hiding the canvas.
+      // Wait until its subscribers have finished before clearing the scene.
+      const unsubscribe = verifyVisit(visit)
+        ? engine.interaction.subscribe(() => {
+            if (visit.ownsScene()) {
+              events?.interaction();
+            } else {
+              queueMicrotask(() => verifyVisit(visit));
+            }
+          })
+        : null;
+      // Revocation drops the controller's subscribers and removes its
+      // accessibility tree even if the canvas was already hidden.
+      function visibilityChanged() {
+        if (verifyVisit(visit) && canvas.style.visibility === 'hidden') {
+          events?.frame();
         }
       }
-      const visibility = new MutationObserver(verify);
+      const visibility = new MutationObserver(visibilityChanged);
       visibility.observe(canvas, { attributeFilter: ['style'] });
-      verify();
+      visibility.observe(surface, { childList: true });
       return () => {
+        unsubscribe?.();
         visibility.disconnect();
-        if (presentationListener === listener) {
+        if (presentationListener === events?.frame) {
           presentationListener = null;
         }
       };

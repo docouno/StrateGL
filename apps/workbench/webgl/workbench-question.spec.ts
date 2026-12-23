@@ -271,6 +271,63 @@ for (const enabled of [true, false]) {
   );
 }
 
+test('withdraws a hidden installation removed before its first frame', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+  const removed = await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    return new Promise<boolean>((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (document.querySelector('.question-tools')) {
+          observer.disconnect();
+          const waiting = !engine.getPresentedCamera() && !!engine.interaction.getTarget('hall');
+          engine.setScene(null);
+          resolve(waiting);
+        }
+      });
+      observer.observe(document.querySelector('main')!, { childList: true, subtree: true });
+      const preset = document.querySelector<HTMLSelectElement>('.controls select')!;
+      preset.value = 'shared-corridors';
+      preset.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+  expect(removed).toBe(true);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(show(page)).toHaveCount(0);
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+});
+
+test('rejects shared commands from a focus listener that replaces the map', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+  const plan = await page.evaluateHandle(() => window.appTrace.scene!.diagram!);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await show(page).check();
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  const started = await plan.evaluate((diagram) => {
+    const surface = document.querySelector<HTMLElement>('[role=application]')!;
+    surface.addEventListener(
+      'focus',
+      () => {
+        window.appTrace.engine!.setScene(diagram);
+        const buttons = Array.from(document.querySelectorAll('button'));
+        buttons.find((button) => button.textContent === 'Clear')!.click();
+        buttons.find((button) => button.textContent === 'Run benchmark')!.click();
+      },
+      { once: true },
+    );
+    surface.focus();
+    return !!document.querySelector('.run-state');
+  });
+  expect(started).toBe(false);
+  expect((await saved(page)).targets).toEqual(['hall']);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  await expect(button(page, 'A')).toHaveCount(0);
+  await expect(show(page)).toHaveCount(0);
+});
+
 test('removes the question switch on terminal disposal', async ({ page }) => {
   await openApp(page, query);
   await expect(show(page)).not.toBeChecked();

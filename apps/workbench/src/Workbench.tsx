@@ -381,7 +381,8 @@ export function Workbench({
   }
 
   async function benchmark() {
-    if (!session || measurement.current) {
+    const visit = source?.kind === 'placed' ? source.question : null;
+    if (!session || measurement.current || (visit && !visit.ownsScene())) {
       return;
     }
     const controller = new AbortController();
@@ -397,7 +398,7 @@ export function Workbench({
     cancel.current?.focus({ preventScroll: true });
     try {
       const module = await waitForBenchmark(loadBenchmark, controller.signal);
-      if (!module || controller.signal.aborted) {
+      if (!module || controller.signal.aborted || (visit && !visit.ownsScene())) {
         return;
       }
       started = true;

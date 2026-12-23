@@ -28,6 +28,9 @@ export function MapQuestion({ session, visit, store, tools, footer, revealMap }:
   const commands = useRef<ReturnType<typeof connectQuestion> | null>(null);
   const save = useCallback(
     (patch: Partial<Question>) => {
+      if (!visit.ownsScene()) {
+        return;
+      }
       const current = store.read(visit.anchors.has).question;
       setRecord(store.save({ ...current, ...patch }));
     },
@@ -244,7 +247,15 @@ export function MapQuestion({ session, visit, store, tools, footer, revealMap }:
                 Questions
               </div>
               <div className="question-pin" data-orientation={orientation}>
-                <div className="question-card">
+                <div
+                  className="question-card"
+                  onClickCapture={(event) => {
+                    if (!visit.ownsScene()) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }
+                  }}
+                >
                   <span
                     className="question-marker"
                     aria-hidden="true"

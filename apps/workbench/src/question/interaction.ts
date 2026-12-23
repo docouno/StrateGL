@@ -366,20 +366,21 @@ export function connectQuestion(
   // changing any layout size or submitting a new frame.
   const transform = new MutationObserver(refresh);
   transform.observe(session.host, { attributeFilter: ['class', 'style'] });
-  const stop = session.watchPresentation(visit, () => {
-    clearedHover = false;
-    refresh();
-    focus.presented();
+  const stop = session.watchPresentation(visit, {
+    frame() {
+      clearedHover = false;
+      refresh();
+      focus.presented();
+    },
+    interaction() {
+      const current = engine.interaction.hoveredId;
+      if (hover !== current) {
+        clearedHover = current === null;
+        hover = current;
+      }
+      refresh();
+    },
   });
-  function onInteraction() {
-    const current = engine.interaction.hoveredId;
-    if (hover !== current) {
-      clearedHover = current === null;
-      hover = current;
-    }
-    refresh();
-  }
-  const unsubscribe = visit.ownsScene() ? engine.interaction.subscribe(onInteraction) : null;
   return {
     display(next: Question, showLines: boolean, panel: HTMLElement | null) {
       question = next;
@@ -455,7 +456,6 @@ export function connectQuestion(
       focus.cancel(false);
       view.dispose();
       stop();
-      unsubscribe?.();
       observer.disconnect();
       transform.disconnect();
       window.clearTimeout(afterResize);
