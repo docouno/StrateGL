@@ -60,6 +60,47 @@ it('keeps reference turns off room boundaries when an inset rounds to an integer
   }
 });
 
+it('cannot replace a lost outside lane by following an exposed edge between two turns', () => {
+  for (const u of [0, 2 ** 52, -(2 ** 52) - 128]) {
+    const layout = layoutGraph(
+      {
+        containers: [
+          root,
+          { id: 'a', parentId: 'r' },
+          { id: 'b', parentId: 'r', ports: [{ id: 'p', side: 'vMin', u: 4, v: 0, z: 0 }] },
+          { id: 'c', parentId: 'r' },
+        ],
+        nodes: [
+          { id: 'x', containerId: 'a', footprint: [2, 3] },
+          { id: 'y', containerId: 'b', footprint: [2, 4] },
+          {
+            id: 'z',
+            containerId: 'c',
+            footprint: [1, 2],
+            ports: [{ id: 'p', side: 'vMax', u: 0, v: 2, z: 0 }],
+          },
+        ],
+        landmarks: [],
+        edges: pair('z', 'b', 'p'),
+      },
+      { ...tight, padding: 1, origin: { u, v: 0 }, placementMode: () => 'continuous' },
+    );
+    const lane = u + 12.5;
+    verify(
+      layout,
+      [
+        { u: u + 10, v: 4 },
+        { u: u + 10, v: 5.5 },
+        { u: lane, v: 5.5 },
+        { u: lane, v: 0.5 },
+        { u: u + 5, v: 0.5 },
+        { u: u + 5, v: 1 },
+      ],
+      u === 0 ? undefined : 'along boundary',
+    );
+  }
+});
+
 it('requires the same clearance around a direct block and a child of the same size', () => {
   for (const owner of ['r', 'b']) {
     const containers = [root, { id: 'a', parentId: 'r' }];

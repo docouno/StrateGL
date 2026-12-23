@@ -258,6 +258,16 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
       return 'turn on boundary';
     }
     const axis = a.u === b.u ? 'v' : 'u';
+    const low = Math.min(a[axis], b[axis]);
+    const high = Math.max(a[axis], b[axis]);
+    // Both turns can clear a room while the segment runs along its side.
+    for (const f of rooms) {
+      const onSide =
+        axis === 'v' ? a.u === f.u || a.u === right(f) : a.v === f.v || a.v === bottom(f);
+      if (onSide && high > f[axis] && low < (axis === 'v' ? bottom(f) : right(f))) {
+        return 'along boundary';
+      }
+    }
     return cutFailure(a[axis], b[axis], scene.origin[axis]);
   }
   return { source, target, legal, lca, walls };
