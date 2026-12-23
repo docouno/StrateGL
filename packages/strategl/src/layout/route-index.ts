@@ -54,8 +54,8 @@ export function laneShift({ box }: Region, key: Axis): number {
   return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
 }
 
-// A wide margin may admit a turn even when its nearest half step is
-// lost. Prove its extent once, including children outside either path.
+// Capture the outer shelf limits once for straight crossings and
+// turns in the margin, including children outside either path.
 export function captureMargin<T>(
   parent: Region,
   children: readonly T[],
@@ -64,9 +64,6 @@ export function captureMargin<T>(
 ): void {
   if (pair) {
     parent.pair = true;
-  }
-  if (!laneShift(parent, 'u') && !laneShift(parent, 'v')) {
-    return;
   }
   let u = Infinity,
     v = Infinity,
@@ -78,6 +75,19 @@ export function captureMargin<T>(
     v = Math.min(v, box.v);
     right = Math.max(right, far(box, 'u'));
     bottom = Math.max(bottom, far(box, 'v'));
+  }
+  // With the ordinary unit inset, the outer lanes and the lanes
+  // around the children coincide. The inset already proves this gap.
+  const { box } = parent;
+  if (
+    u === box.u + 1 &&
+    v === box.v + 1 &&
+    right === far(box, 'u') - 1 &&
+    bottom === far(box, 'v') - 1 &&
+    !laneShift(parent, 'u') &&
+    !laneShift(parent, 'v')
+  ) {
+    return;
   }
   parent.envelope = { u, v, spanU: right - u, spanV: bottom - v };
 }

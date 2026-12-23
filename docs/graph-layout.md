@@ -27,7 +27,7 @@ make exec package=strategl command='node examples/nested-graph.mjs'
 
 Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example runs all three placement modes and prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
 
-The example also prints the route, total length and turns. With the default gaps the line leaves (3.5, 6), crosses the narrow margin to the parent inset and reaches (3.5, 22) in 23 units and four turns. The touching modes move the target to (3.5, 14). The continuous route takes 11 units and the docked route takes 13, each with four turns.
+The example also prints the route, total length and turns. With the default spacing the line leaves (3.5, 6), follows the free lane at u = 1.5 and reaches (3.5, 22) in 21 units and four turns. The touching modes move the target to (3.5, 14). The continuous route takes 11 units and the docked route takes 13, each with four turns.
 
 ## Placement modes
 

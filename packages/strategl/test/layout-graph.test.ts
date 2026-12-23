@@ -271,7 +271,7 @@ it('routes the nested example through free separated lanes by default', () => {
   expect(points.at(-1)).toEqual({ u: 3.5, v: 22 });
   checkGeometry(layout, result.edge, points, nested);
   const [length, turns] = metrics(points);
-  expect(length).toBeLessThanOrEqual(23);
+  expect(length).toBeLessThanOrEqual(21);
   expect(turns).toBeLessThanOrEqual(4);
 });
 

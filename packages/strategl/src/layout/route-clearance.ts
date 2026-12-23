@@ -72,15 +72,23 @@ type Run = { chain: Region[]; cursor: [number, number] };
 type Runs = Map<Region, Partial<Record<Side, Run>>>;
 const wall = (r: Region, side: Side) =>
   sign(side) < 0 ? r.box[axisOf(side)] : far(r.box, axisOf(side));
-function wallRuns(paths: Region[][]): Runs {
+function wallRuns(paths: Region[][], ends: End[]): Runs {
   const byRegion: Runs = new Map();
-  for (const path of paths) {
+  for (const [i, path] of paths.entries()) {
+    // An addressed room is an obstacle. A contact face needs its
+    // own crossing check, even when both walls share a coordinate.
+    const end = ends[i]!;
+    const start = end.container && path[0] === end.region ? 1 : 0;
     for (const side of sides) {
       let run: Run | undefined;
-      for (let j = path.length - 2; j >= 0; j--) {
+      for (let j = path.length - 2; j >= start; j--) {
         const inner = path[j]!,
           outer = path[j + 1]!;
-        if (advance(wall(inner, side), sign(side)) !== wall(outer, side)) {
+        if (
+          inner.tile ||
+          outer.tile ||
+          advance(wall(inner, side), sign(side)) !== wall(outer, side)
+        ) {
           run = undefined;
           continue;
         }
@@ -121,6 +129,14 @@ function jump(run: Run, r: Region, side: Side, d: number, pos: number, scan: 0 |
   return { stop: advance(stop, -1), pass: chosen.parent!, skip: wall(chosen, side) };
 }
 
+// A physical shelf may stand in for several coincident wrappers.
+// Keep the ascent within the common ancestor of the two ends.
+export function above(region: Region, root: Region): Region {
+  const parent = region.parent!;
+  const outer = parent.outer ?? parent;
+  return outer.depth < root.depth ? root : outer;
+}
+
 // Locate a single crossed interval by descending the shelf index.
 // The two rows or boxes sharing a coordinate may both constrain a cut.
 function partition(
@@ -132,7 +148,7 @@ function partition(
   axis: Axis,
   d: number,
   entry: boolean,
-  runs: Runs | undefined,
+  runs: Runs,
   scan: 0 | 1,
 ): Cut {
   const other = across(axis);
@@ -144,9 +160,7 @@ function partition(
       if (r === root) {
         return { stop: Infinity };
       }
-      const parent = r.parent!;
-      const outer = parent.outer ?? parent;
-      r = outer.depth < root.depth ? root : outer;
+      r = above(r, root);
       continue;
     }
     let left = advance(box.u, 1),
@@ -266,7 +280,7 @@ function partition(
         }
         const tile = region.tile;
         if (!tile) {
-          const run = runs?.get(region)?.[side];
+          const run = runs.get(region)?.[side];
           if (run) {
             return jump(run, region, side, d, pos, scan);
           }
@@ -341,10 +355,11 @@ export function reach(
   b: End,
   lca: Region,
   allowed: ReadonlySet<Region>,
-  paths?: Region[][],
+  paths: Region[][],
+  boundedRows: boolean,
 ): { points: Point[]; score: number; bends: number; cells: number } | undefined {
-  const collapsed = paths && wallRuns(paths);
   const ends = [a, b];
+  const collapsed = wallRuns(paths, ends);
   function* enter(
     owner: Region,
     p: Point,
@@ -462,10 +477,11 @@ export function reach(
     // Defer only clipped intervals. Never repeat an entire prefix.
     for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
       const deferred: Border[] = [];
-      // Along a collapsed run, consume each projected interval in one
-      // sweep without clipping and revisiting prefixes.
+      // Only a view restricted to the two branches can sweep a
+      // complete face without reading unrelated rows. Keep the
+      // expanding window when an actual shelf can have many siblings.
       const slack = (k: Axis) => {
-        if (collapsed?.size) {
+        if (boundedRows && collapsed.size) {
           return Infinity;
         }
         return radius ? radius + range[k].margin : 0;

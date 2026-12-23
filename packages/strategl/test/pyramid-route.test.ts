@@ -604,6 +604,38 @@ it('checks a straight crossing past a grid and between the only two children', (
   );
 });
 
+it('checks the full child bounds before turning in a wide parent margin', () => {
+  const rooms = [
+    { id: 'r', parentId: null },
+    { id: 'A', parentId: 'r' },
+    { id: 'B', parentId: 'r' },
+    { id: 'left', parentId: 'A' },
+    { id: 'right', parentId: 'A' },
+  ];
+  const options = { padding: 5, gap: 1, reserveRatio: 0, minFreeSlots: 0 };
+  shiftedEdge(
+    rooms,
+    [
+      { id: 'other', containerId: 'left' },
+      site('a', 'right', [1, 1], 'vMax', 0.5, 1),
+      site('b', 'B', [11, 1], 'vMin', 5.5, 0),
+    ],
+    options,
+    8,
+  );
+  shiftedEdge(
+    [...rooms, { id: 'near', parentId: 'B' }, { id: 'far', parentId: 'B' }],
+    [
+      site('a', 'left', [1, 1], 'uMax', 1, 0.5),
+      { id: 'other', containerId: 'right' },
+      site('b', 'near', [1, 1], 'uMin', 0, 0.5),
+      { id: 'spare', containerId: 'far' },
+    ],
+    { ...options, gap: 4 },
+    16,
+  );
+});
+
 it('uses the known shelf above the unit grid for both ends on one leaf', () => {
   shiftedEdge(
     [{ id: 'r', parentId: null }],

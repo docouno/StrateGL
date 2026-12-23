@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   createEdgeRouter,
   layoutGraph,
@@ -10,7 +10,7 @@ import {
 import { routeEdge } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Endpoint, type Region } from '../src/layout/route-index.js';
 
-import { checkGeometry } from './route-oracle.js';
+import { checkGeometry, metrics } from './route-oracle.js';
 
 const root = { id: 'root', parentId: null };
 const a = { id: 'a', containerId: 'root' };
@@ -322,17 +322,37 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
   expect(() => lca.parent).toThrow(/Above/);
 });
 
-it('crosses consecutive separated boundaries without rereading the nested prefix', () => {
-  function exercise(depth: number, axis: 'u' | 'v', open = false) {
-    const containers: Container[] = [root],
-      nodes: Node[] = [];
+describe('deep separated paths at a large origin', () => {
+  type Pair = [[number, number], [number, number]];
+  function exercise(
+    depth: number,
+    axis: 'u' | 'v',
+    sides: 'empty' | 'tall' | Pair,
+    outside = false,
+  ) {
+    const containers: Container[] = outside
+      ? [
+          { id: 'top', parentId: null },
+          { id: 'root', parentId: 'top' },
+          { id: 'other', parentId: 'top' },
+          { id: 'one', parentId: 'other' },
+          { id: 'two', parentId: 'other' },
+        ]
+      : [root];
+    const nodes: Node[] = [];
     for (const name of ['a', 'b']) {
       let parentId = 'root';
       for (let i = 0; i < depth; i++) {
         if (i) {
           const id = 'side' + name + i;
           containers.push({ id, parentId });
-          if (!open) {
+          if (Array.isArray(sides)) {
+            nodes.push({
+              id: 'item' + id,
+              containerId: id,
+              footprint: sides[name === 'a' ? 0 : 1],
+            });
+          } else if (sides === 'tall') {
             const span = 5 * (depth - i) + 5;
             nodes.push({
               id: 'item' + id,
@@ -344,7 +364,7 @@ it('crosses consecutive separated boundaries without rereading the nested prefix
         containers.push({ id: name + i, parentId });
         parentId = name + i;
       }
-      const top = open && name === 'a';
+      const top = Array.isArray(sides) || (sides === 'empty' && name === 'a');
       const port: Port =
         axis === 'v'
           ? { id: 'p', side: 'uMax', u: 2, v: 1, z: 0 }
@@ -358,24 +378,30 @@ it('crosses consecutive separated boundaries without rereading the nested prefix
       source: { entityId: 'a', portId: 'p' },
       target: { entityId: 'b', portId: 'p' },
     };
+    const reverse = { ...edge, id: 'ba', source: edge.target, target: edge.source };
     const layout = layoutGraph(
-      { containers, nodes, edges: [edge], landmarks: [] },
+      { containers, nodes, edges: [edge, reverse], landmarks: [] },
       {
-        origin: { u: 0, v: 0, [axis]: 2 ** 52 },
+        origin: { u: 0, v: 0, [axis]: 2 ** 52 - (outside ? 1 : 0) },
         padding: 1,
-        gap: open ? 5 : 1,
+        gap: Array.isArray(sides) ? 2 : { empty: 5, tall: 1 }[sides],
+        placementMode: ({ id }) => (id === 'other' ? 'docked' : 'separated'),
         reserveRatio: 0,
         minFreeSlots: 0,
       },
     );
     const index = prepareRouteIndex(layout);
     let reads = 0;
+    const external = new Set(['top', 'other', 'one', 'two']);
     for (const { id } of containers) {
       const { box } = index.ends.get(id)!.region;
       for (const key of ['u', 'v'] as const) {
         const value = box[key];
         Object.defineProperty(box, key, {
           get() {
+            if (external.has(id)) {
+              throw new Error('Unrelated shelf');
+            }
             reads++;
             return value;
           },
@@ -383,15 +409,44 @@ it('crosses consecutive separated boundaries without rereading the nested prefix
       }
     }
     const result = routeEdge(index, 'ab');
-    expect(result.status).toBe(open ? 'routed' : 'blocked');
-    if (result.status === 'routed') {
-      checkGeometry(layout, edge, result.route.points);
+    const count = reads;
+    expect(result.status).toBe(sides === 'tall' ? 'blocked' : 'routed');
+    const back = routeEdge(index, 'ba');
+    expect(back.status).toBe(result.status);
+    if (result.status === 'routed' && back.status === 'routed') {
+      const { points } = result.route;
+      expect(back.route.points).toEqual(points.toReversed());
+      checkGeometry(layout, edge, points);
+      return { count, cost: metrics(points) };
     }
-    return reads;
+    return { count };
   }
-  // Four times the depth, allowing for fixed work at the endpoints.
-  for (const axis of ['u', 'v'] as const) {
-    expect(exercise(96, axis)).toBeLessThan(5 * exercise(24, axis));
-  }
-  expect(exercise(96, 'u', true)).toBeLessThan(5 * exercise(24, 'u', true));
+
+  it('crosses consecutive boundaries without rereading the nested prefix', () => {
+    // Four times the depth, allowing for fixed work at the endpoints.
+    for (const axis of ['u', 'v'] as const) {
+      expect(exercise(96, axis, 'tall').count).toBeLessThan(5 * exercise(24, axis, 'tall').count);
+    }
+    expect(exercise(96, 'u', 'empty').count).toBeLessThan(5 * exercise(24, 'u', 'empty').count);
+  });
+
+  it('checks a long sequence of turns from their local shelves', () => {
+    const sizes: Pair = [
+      [1, 3],
+      [16, 8],
+    ];
+    expect(exercise(192, 'u', sizes).count).toBeLessThan(5 * exercise(48, 'u', sizes).count);
+  });
+
+  it('still crosses nested walls together with unrelated contacts above the fork', () => {
+    expect(exercise(96, 'u', 'tall', true).count).toBeLessThan(
+      5 * exercise(24, 'u', 'tall', true).count,
+    );
+    // Keep the search local when the full shelf index is available.
+    const sizes: Pair = [
+      [2, 4],
+      [9, 10],
+    ];
+    expect(exercise(24, 'v', sizes, true).cost).toEqual([118, 4]);
+  });
 });

@@ -1,4 +1,4 @@
-import { first, advance, reach, slotGap } from './route-clearance.js';
+import { above, first, advance, reach, slotGap } from './route-clearance.js';
 import type { Box } from './graph.js';
 import type { LayoutContact, LayoutLeaf, Point } from './model.js';
 import type { Region } from './route-index.js';
@@ -73,8 +73,8 @@ class Comparison {
   }
 }
 
-/** A complete map with contacts can inspect the rows intersected by the
- * ray. Use an explicit stack for nested rooms and preserve every crossing. */
+/** Check the intersected rows and doors. A clear ray returns the
+ * innermost region containing its end for the next leg. */
 function visible(
   a: Point,
   b: Point,
@@ -97,6 +97,7 @@ function visible(
     maxU = axis === 'u' ? end : pos;
   const minV = axis === 'v' ? start : pos,
     maxV = axis === 'v' ? end : pos;
+  let owner = lca;
   const pending = [lca];
   const hits: { at: number; contact: LayoutContact }[] = [];
   while (pending.length) {
@@ -167,6 +168,9 @@ function visible(
             }
           }
         }
+        if (b[axis] > low && b[axis] < high) {
+          owner = r;
+        }
         pending.push(r);
       }
     }
@@ -176,7 +180,7 @@ function visible(
       doors.push(contact);
     }
   }
-  return true;
+  return owner;
 }
 
 // Obstacles have integer bounds. Clearance along the full face at
@@ -191,7 +195,7 @@ export function clearSiteLane(end: End, shift: Point, next: number, side: End['s
   }
   const point = (along: number) =>
     axis === 'u' ? { u: at, v: along + shift.v } : { u: along + shift.u, v: at };
-  return visible(point(box[other]), point(far(box, other)), undefined, undefined, region);
+  return !!visible(point(box[other]), point(far(box, other)), undefined, undefined, region);
 }
 
 // Two facing projections can be joined without revealing any other
@@ -293,6 +297,7 @@ function checkLegs(
   visited: ReadonlySet<Region>,
   doors?: LayoutContact[],
 ) {
+  let owner = lca;
   for (let i = 1; i < points.length; i++) {
     const from = i === 1 ? a : undefined,
       to = i === points.length - 1 ? b : undefined;
@@ -308,12 +313,20 @@ function checkLegs(
     ) {
       continue;
     }
-    if (!visible(start, end, from, to, lca, visited, doors)) {
+    // A turn is strictly inside its region. Stay there until a
+    // segment reaches its boundary, then include the enclosing shelf.
+    const axis = start.u === end.u ? 'v' : 'u';
+    while (owner !== lca && (end[axis] <= owner.box[axis] || end[axis] >= far(owner.box, axis))) {
+      owner = above(owner, lca);
+    }
+    const next = visible(start, end, from, to, owner, visited, doors);
+    if (!next) {
       if (doors) {
         doors.length = 0;
       }
       return;
     }
+    owner = next;
   }
   return points;
 }
@@ -1064,8 +1077,8 @@ export function parallelPath(
   accept: (points: Point[] | undefined, crossings?: LayoutContact[]) => Point[] | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  let separatedPaths: Region[][] | undefined;
-  if (!lca.rows) {
+  const boundedRows = !lca.rows;
+  if (boundedRows) {
     if (!shift || path) {
       return;
     }
@@ -1075,12 +1088,11 @@ export function parallelPath(
     }
     lca = view.room;
     paths = view.paths;
-    separatedPaths = paths;
     const ray = accept(rayPath(a, b, paths, lca, doors));
     if (ray) {
       return ray;
     }
-  } else if (!lca.rows.length && !shift) {
+  } else if (!lca.rows?.length && !shift) {
     return;
   }
   for (const end of [a, b]) {
@@ -1094,7 +1106,7 @@ export function parallelPath(
   let crossings: LayoutContact[] | undefined;
   if (!path && shift) {
     const allowed = new Set(paths.flat());
-    const route = reach(a, b, lca, allowed, separatedPaths);
+    const route = reach(a, b, lca, allowed, paths, boundedRows);
     if (route) {
       crossings = doors && [];
       backup = accept(checkLegs(route.points, a, b, lca, allowed, crossings), crossings);
