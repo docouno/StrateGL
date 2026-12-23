@@ -1110,6 +1110,7 @@ export function openSession(
 
   return {
     engine,
+    host,
     canvas,
     surface,
     // A native focus listener can withdraw the sheet without another

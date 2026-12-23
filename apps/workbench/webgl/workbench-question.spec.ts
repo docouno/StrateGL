@@ -629,6 +629,57 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
   expect(await links(page)).toEqual(['hall']);
 });
 
+test('keeps links aligned through host transforms and a withdrawn resize without a new frame', async ({
+  page,
+}) => {
+  await enable(page);
+  const hall = projection(await frame(page)).project(4, 26);
+  await page.mouse.click(hall.x, hall.y);
+  await waitIdle(page);
+  await button(page, '+ hall').click();
+  await lines(page).check();
+  await button(page, 'Center').click();
+  const initial = await frame(page);
+  const host = page.locator('.graph-host');
+  await host.evaluate((el: HTMLElement) => {
+    el.style.transform = 'translate(-46px, 30px) scale(0.7, 0.8)';
+  });
+  const rect = (await page.getByRole('application').boundingBox())!;
+  const pin = await center(page);
+  expect(pin.x).toBeCloseTo(594, 1);
+  expect(pin.y).toBeCloseTo(390, 1);
+  const end = await page.locator('.question-lines line').evaluate((el: SVGLineElement) => {
+    const point = el.getPointAtLength(el.getTotalLength()).matrixTransform(el.getScreenCTM()!);
+    return { x: point.x, y: point.y };
+  });
+  expect(end.x).toBeCloseTo(rect.x + hall.x * 0.7, 1);
+  expect(end.y).toBeCloseTo(rect.y + hall.y * 0.8, 1);
+  async function withdrawResize() {
+    const unavailable = await host.evaluate((el: HTMLElement) => {
+      el.style.right = '90px';
+      const view = window.appTrace.engine!.getPresentedCamera();
+      document.querySelector<HTMLButtonElement>('[aria-label="Focus hall"]')!.click();
+      el.style.right = '';
+      return view;
+    });
+    expect(unavailable).toBeNull();
+    await expect(button(page, 'Focus hall')).toBeEnabled();
+    await waitIdle(page);
+    expect((await frame(page)).focusedId).toBeNull();
+  }
+  await withdrawResize();
+  await expect(page.locator('.question-lines line')).toBeVisible();
+  expect((await frame(page)).stats.frameId).toBe(initial.stats.frameId);
+
+  // An offscreen marker cannot signal recovery through its own size.
+  await page.evaluate(() => window.appTrace.engine!.panBy(1500, 0));
+  await waitIdle(page);
+  await expect(marker(page)).not.toBeVisible();
+  const outside = await frame(page);
+  await withdrawResize();
+  expect((await frame(page)).stats.frameId).toBe(outside.stats.frameId);
+});
+
 test('withdraws the field across import cancellation and restores it after a benchmark visit', async ({
   page,
 }) => {

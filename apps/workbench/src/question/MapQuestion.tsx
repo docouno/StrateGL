@@ -236,43 +236,46 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
       {tools && createPortal(toolsView, tools)}
       {enabled && (
         <>
-          <div className="question-layer" ref={layer}>
-            <svg aria-hidden="true" className="question-lines" preserveAspectRatio="none" />
-            <div className="question-column" hidden={!column}>
-              Questions
-            </div>
-            <div className="question-pin" data-orientation={orientation}>
-              <div className="question-card">
-                <span
-                  className="question-marker"
-                  aria-hidden="true"
-                  title={column ? 'Question' : 'Drag to move'}
-                >
-                  {column ? '•' : '⠿'}
-                </span>
-                {action === 'external' ? (
-                  <a
-                    href={documentation}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label={title + ' · Open documentation in a new tab'}
-                  >
-                    {content}
-                  </a>
-                ) : (
-                  <button
-                    aria-label={title + ' · Details'}
-                    onClick={() => dialog.current?.showModal()}
-                  >
-                    {content}
-                  </button>
-                )}
+          {createPortal(
+            <div className="question-layer" ref={layer}>
+              <svg aria-hidden="true" className="question-lines" preserveAspectRatio="none" />
+              <div className="question-column" hidden={!column}>
+                Questions
               </div>
-            </div>
-            <div className="question-field" aria-hidden="true" hidden>
-              <div className="question-box" hidden />
-            </div>
-          </div>
+              <div className="question-pin" data-orientation={orientation}>
+                <div className="question-card">
+                  <span
+                    className="question-marker"
+                    aria-hidden="true"
+                    title={column ? 'Question' : 'Drag to move'}
+                  >
+                    {column ? '•' : '⠿'}
+                  </span>
+                  {action === 'external' ? (
+                    <a
+                      href={documentation}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={title + ' · Open documentation in a new tab'}
+                    >
+                      {content}
+                    </a>
+                  ) : (
+                    <button
+                      aria-label={title + ' · Details'}
+                      onClick={() => dialog.current?.showModal()}
+                    >
+                      {content}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="question-field" aria-hidden="true" hidden>
+                <div className="question-box" hidden />
+              </div>
+            </div>,
+            session.host,
+          )}
           {drawer ? createPortal(status, drawer) : status}
           <dialog
             ref={dialog}

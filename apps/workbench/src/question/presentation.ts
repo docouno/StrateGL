@@ -80,19 +80,9 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     focused: ScreenPoint | null,
   ) {
     const { camera } = frame;
-    const rect = surface.getBoundingClientRect();
-    const parent = layer.parentElement!.getBoundingClientRect();
-    if (!rect.width || !rect.height || !parent.width || !parent.height) {
-      layer.hidden = true;
-      return;
-    }
+    // Both elements fill the same host. CSS moves and scales them together
+    // even if the transformation does not trigger a resize or another frame.
     layer.hidden = false;
-    // The overlay and canvas are siblings. Keep all geometry in the surface's
-    // CSS space even when the host offsets or scales its drawing area.
-    layer.style.left = ((rect.left - parent.left) * 100) / parent.width + '%';
-    layer.style.top = ((rect.top - parent.top) * 100) / parent.height + '%';
-    layer.style.width = (rect.width * 100) / parent.width + '%';
-    layer.style.height = (rect.height * 100) / parent.height + '%';
     const { placement, column } = question;
     const point =
       drag ??
@@ -105,6 +95,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       pin.style.left = point ? (point.x * 100) / camera.widthCss + '%' : '54px';
       pin.style.top = point ? (point.y * 100) / camera.heightCss + '%' : column ? '148px' : '100px';
       if (focused) {
+        const rect = surface.getBoundingClientRect();
         const x = rect.left + (focused.x * rect.width) / camera.widthCss;
         const y = rect.top + (focused.y * rect.height) / camera.heightCss;
         const covers = (bounds: DOMRect) =>

@@ -286,8 +286,19 @@ export function connectQuestion(
     },
     options,
   );
-  const observer = new ResizeObserver(refresh);
+  let afterResize: number | undefined;
+  const observer = new ResizeObserver(() => {
+    refresh();
+    // The engine confirms the live size after observer delivery. A resize
+    // withdrawn in the same task can leave the original frame valid without
+    // a new submission. Recheck once after that measurement.
+    if (!available?.ready && !abort.signal.aborted) {
+      window.clearTimeout(afterResize);
+      afterResize = window.setTimeout(refresh, 0);
+    }
+  });
   observer.observe(surface);
+  observer.observe(layer);
   observer.observe(marker);
   const stop = session.watchPresentation(() => {
     clearedHover = false;
@@ -364,6 +375,7 @@ export function connectQuestion(
       stop();
       unsubscribe();
       observer.disconnect();
+      window.clearTimeout(afterResize);
       end();
     },
   };
