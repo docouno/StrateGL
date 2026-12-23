@@ -209,6 +209,65 @@ it('keeps new input received while the current sheet accepts a path', async () =
   expect(app.scenes).toEqual([1, 2]);
 });
 
+it.each(['theme', 'history'] as const)(
+  'keeps the active draft editable while applying a %s change',
+  async (change) => {
+    const app = await editor();
+    app.input(renamed);
+    app.setTheme.mockImplementationOnce(() => app.input(inserted));
+    if (change === 'theme') {
+      fireEvent.click(button('Light'));
+    } else {
+      history.replaceState(null, '', query + '&night=0');
+      fireEvent.popState(window);
+    }
+    expect(app.field.value).toBe(inserted);
+    app.apply();
+    expect(button('Check order · X')).toBeTruthy();
+  },
+);
+
+it('retains the draft but retires commands if a theme change revokes the sheet', async () => {
+  const app = await editor();
+  app.input(inserted);
+  app.setTheme.mockImplementationOnce(() => app.install(null));
+  fireEvent.click(button('Light'));
+  expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+  expect(button('Run benchmark').disabled).toBe(true);
+  const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+  expect(copy.readOnly).toBe(true);
+  expect(copy.value).toBe(inserted);
+});
+
+it.each(['accepted', 'rejected', 'withdrawn'] as const)(
+  'keeps newer input when the pending edit is %s',
+  async (outcome) => {
+    const app = await editor();
+    app.input(renamed);
+    app.setScene.mockImplementationOnce((next) => {
+      app.input(outcome === 'withdrawn' ? a : inserted);
+      if (outcome === 'rejected') {
+        throw new Error('Rejected geometry');
+      }
+      app.install(outcome === 'withdrawn' ? null : next);
+    });
+    app.apply();
+    if (outcome === 'withdrawn') {
+      const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+      expect(copy.readOnly).toBe(true);
+      expect(copy.value).toBe(a);
+      return;
+    }
+    expect(app.scenes).toEqual(outcome === 'accepted' ? [1, 2] : [1]);
+    expect(app.field.value).toBe(inserted);
+    expect(app.field.getAttribute('aria-invalid')).toBe('false');
+    expect(button('Apply').disabled).toBe(false);
+    app.apply();
+    expect(button('Check order · X')).toBeTruthy();
+    expect(button('Apply').disabled).toBe(true);
+  },
+);
+
 it('adopts a published candidate after a notification throws and ignores nested Apply', async () => {
   const app = await editor();
   fireEvent.click(button('Yes → D'));

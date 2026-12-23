@@ -91,7 +91,9 @@ export function openSession(
   let sceneFrameId = 0;
   let backend: RenderBackendState = 'pending';
   let active = true;
-  let changing = false;
+  // Display settings keep the sheet live. Editing replaces the sheet
+  // but keeps its text field. Switching sources replaces both.
+  let changing: 'source' | 'edit' | 'settings' | null = null;
   let cancellingSource = false;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
@@ -109,7 +111,7 @@ export function openSession(
   // Scheduling a frame can run another command on the same document.
   // Moving the camera and choosing a path are independent.
   let revealRequest = 0;
-  let highlightRequest = 0;
+  let highlighting: PlanState | undefined;
 
   function publish(next: SourceState) {
     if (
@@ -127,20 +129,34 @@ export function openSession(
     onSource(next);
   }
 
+  function editorState() {
+    if (
+      source?.kind === 'diagram' &&
+      'draft' in source &&
+      source.plan.preset === 'mermaid-flowchart'
+    ) {
+      return { text: source.draft ?? source.plan.text, view: source };
+    }
+    return null;
+  }
+
   function withdrawPlan(plan: Plan) {
     if (plan.preset === 'mermaid-flowchart') {
-      const draft = source?.kind === 'diagram' && 'draft' in source ? source.draft : null;
       prepared = null;
-      publish({ kind: 'unavailable', text: draft ?? plan.text });
+      publish({ kind: 'unavailable', text: editorState()?.text ?? plan.text });
     } else {
       unavailable();
     }
   }
 
+  function changingSheet() {
+    return changing === 'source' || changing === 'edit';
+  }
+
   // A subscriber can revoke the sheet during a pointer or keyboard event.
   // Wait for the whole notification to drain, even if it cancels the next frame.
   function onPlanChange() {
-    if (changing && source?.kind === 'diagram') {
+    if (changingSheet() && source?.kind === 'diagram') {
       if (!hasPlan(engine, source.plan)) {
         replacedSheet = true;
       }
@@ -196,21 +212,24 @@ export function openSession(
     }
   }
 
-  function publishInstalled(error: string | null = null, restored?: PlanState) {
+  function publishInstalled(error: string | null = null) {
     if (prepared?.kind === 'diagram') {
       const plan = prepared;
       const view = { kind: 'diagram' as const, overview: false, shown: false, error };
       if (plan.preset === 'drakon') {
         publishPlan({ ...view, plan, trace: null });
       } else {
-        const editor =
-          plan.preset === 'mermaid-flowchart' && restored && 'draft' in restored ? restored : null;
+        // The user can keep typing while an edit is being installed.
+        // Only consume the draft that matches the installed text.
+        const editor = editorState();
+        const draft =
+          plan.preset === 'mermaid-flowchart' && editor?.text !== plan.text ? editor : null;
         publishPlan({
           ...view,
           plan,
           branch: null,
-          draft: editor?.draft ?? null,
-          editError: editor?.editError ?? null,
+          draft: draft?.text ?? null,
+          editError: draft?.view.editError ?? null,
         });
       }
     } else if (prepared?.kind === 'placed') {
@@ -297,7 +316,7 @@ export function openSession(
           engine.interaction.focusedId === next.id &&
           !stepVisible(engine, host, prepared, next)
         ) {
-          reveal(prepared, readPlan, next.id);
+          reveal(prepared, 'keyboard', next.id);
         }
       },
     },
@@ -414,10 +433,13 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
-    if (pending && pending.settings.scene !== scene) {
+    if (!active || (pending && pending.settings.scene !== scene)) {
       return;
     }
     if (prepared?.kind === 'diagram') {
+      if (source?.kind !== 'diagram' || source.plan !== prepared || !verifyPlan(source)) {
+        return;
+      }
       if (prepared.preset === 'drakon') {
         fitPlan(engine, host, prepared);
       } else {
@@ -469,7 +491,7 @@ export function openSession(
     if (changing) {
       return;
     }
-    changing = true;
+    changing = edit ? 'edit' : 'source';
     try {
       const result = edit?.();
       while (pending && active) {
@@ -485,7 +507,7 @@ export function openSession(
       return result;
     } finally {
       pending = null;
-      changing = false;
+      changing = null;
     }
   }
 
@@ -502,7 +524,12 @@ export function openSession(
         publish(view);
       }
     } else {
-      const view = { ...previous, editError: error };
+      // Only mark the submitted text as invalid.
+      const latest = editorState()?.view;
+      const view =
+        latest?.plan === previous.plan && latest.draft !== previous.draft
+          ? { ...latest, error }
+          : { ...previous, editError: error };
       if (reset) {
         publishPlan({ ...view, shown: false, branch: null });
       } else {
@@ -568,9 +595,8 @@ export function openSession(
   }
 
   function installSource(settings: Settings, replace: boolean) {
-    const restored = !replace && source?.kind === 'diagram' ? source : undefined;
     const wasPrecomputed = prepared?.kind === 'precomputed';
-    if (restored) {
+    if (!replace && source?.kind === 'diagram') {
       // Hide commands while keeping the document and our position ahead of
       // any listeners that could revoke its controller before we hear them.
       onSource(null);
@@ -650,7 +676,7 @@ export function openSession(
         if (wasPrecomputed) {
           hud.clearFrame();
         }
-        publishInstalled(result.error ?? (notice && 'Notification failed. ' + notice), restored);
+        publishInstalled(result.error ?? (notice && 'Notification failed. ' + notice));
       }
       return;
     }
@@ -716,7 +742,7 @@ export function openSession(
       source.plan === prepared &&
       applied.scene === source.plan.preset &&
       active &&
-      !changing &&
+      !changingSheet() &&
       !frameListener &&
       !stateListener &&
       backend === 'ready'
@@ -727,15 +753,6 @@ export function openSession(
   function canRead(plan: Plan) {
     const current = currentPlan();
     return current?.plan === plan && !!verifyPlan(current);
-  }
-
-  function reveal(plan: Plan, move: typeof readPlan, id?: string) {
-    const request = ++revealRequest;
-    const settings = applied;
-    const rightEdge = move(engine, host, plan, id);
-    if (request === revealRequest && settings === applied && canRead(plan)) {
-      onPlanReveal(rightEdge);
-    }
   }
 
   function unavailable(reason?: string) {
@@ -765,30 +782,36 @@ export function openSession(
     if (!current(view.plan)) {
       return null;
     }
-    const request = ++highlightRequest;
     const owner = engine.interaction;
     const before = source;
-    const confirmed = () =>
-      request === highlightRequest && current(view.plan) && verifyPlan(view, owner);
+    const confirmed = () => highlighting === view && current(view.plan) && verifyPlan(view, owner);
     const ids =
       'trace' in view
         ? view.trace?.highlight
         : view.branch === null
           ? null
           : view.plan.paths[view.branch];
-    const reason = interactionError(() => engine.setDiagramHighlight(ids ?? []));
-    if (!confirmed()) {
-      return null;
-    }
-    if (reason) {
-      const failed = interactionError(() => engine.setDiagramHighlight([]));
+    // A nested edit needs the requested case, even before its path has
+    // been published. A nested path command takes over this request.
+    let reason: string | null;
+    highlighting = view;
+    try {
+      reason = interactionError(() => engine.setDiagramHighlight(ids ?? []));
       if (!confirmed()) {
         return null;
       }
-      if (failed) {
-        withdrawPlan(view.plan);
-        return null;
+      if (reason) {
+        const failed = interactionError(() => engine.setDiagramHighlight([]));
+        if (!confirmed()) {
+          return null;
+        }
+        if (failed) {
+          withdrawPlan(view.plan);
+          return null;
+        }
       }
+    } finally {
+      highlighting = undefined;
     }
     // A draft or edit diagnostic may have changed while the engine was
     // accepting the path. Only the path belongs to this command.
@@ -825,8 +848,9 @@ export function openSession(
         next = routedPlan(plan.revision === 'A' ? 'B' : 'A', ++grant);
       } else {
         next = drakonPlan(revision ?? plan.revision, ++grant, probe);
-        if ('trace' in previous && previous.trace) {
-          trace = traceCase(next, previous.trace.scenario);
+        const choice = highlighting?.plan === plan ? highlighting : previous;
+        if ('trace' in choice && choice.trace) {
+          trace = traceCase(next, choice.trace.scenario);
         }
       }
     } catch (reason) {
@@ -873,21 +897,26 @@ export function openSession(
     }
   }
 
-  function read(plan: Plan, id?: string) {
+  function reveal(plan: Plan, action: 'fit' | 'read' | 'keyboard', id?: string) {
     if (!canRead(plan)) {
       return;
     }
-    if (id !== undefined) {
-      if (!plan.diagram.steps.some((step) => step.id === id)) {
-        return;
-      }
+    if (id !== undefined && action === 'read' && !plan.diagram.steps.some((s) => s.id === id)) {
+      return;
+    }
+    // Selection and focus can themselves start a newer camera command.
+    const request = ++revealRequest;
+    const settings = applied;
+    const ownsCamera = () => request === revealRequest && settings === applied && canRead(plan);
+    if (action === 'read' && id !== undefined) {
       const { interaction } = engine;
+      const previousFocus = interaction.focusedId;
       const selected = () => interaction.selection.length === 1 && interaction.selection[0] === id;
       let notice = interactionError(() => interaction.select(id));
-      if (canRead(plan) && selected()) {
+      if (canRead(plan) && selected() && interaction.focusedId === previousFocus) {
         notice = interactionError(() => interaction.setFocus(id)) ?? notice;
       }
-      if (!canRead(plan)) {
+      if (!ownsCamera()) {
         return;
       }
       const focused = selected() && interaction.focusedId === id;
@@ -896,13 +925,17 @@ export function openSession(
           ...source,
           error: (focused ? 'Notification failed. ' : 'Could not focus the step. ') + notice,
         });
+        if (!ownsCamera()) {
+          return;
+        }
       }
       if (!focused) {
         return;
       }
     }
-    if (canRead(plan)) {
-      reveal(plan, readPlan, id);
+    const edge = action === 'fit' ? fitPlan(engine, host, plan) : readPlan(engine, host, plan, id);
+    if (ownsCamera()) {
+      onPlanReveal(edge);
     }
   }
 
@@ -920,6 +953,7 @@ export function openSession(
     const restoreScene = action === 'restore';
     const changed = applied.scene !== settings.scene;
     const replace = changed || action === 'reopen';
+    changing = replace || restoreScene ? 'source' : 'settings';
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;
@@ -959,7 +993,7 @@ export function openSession(
     if (applied.night !== settings.night || applied.mono !== settings.mono || restoreScene) {
       engine.setTheme(settings.night ? 'dark' : 'light', settings.mono);
     }
-    if (applied.motion !== settings.motion || restoreScene) {
+    if (active && (applied.motion !== settings.motion || restoreScene)) {
       engine.setReducedMotion(reducedMotion(settings));
     }
     if (
@@ -986,6 +1020,10 @@ export function openSession(
       resetView(settings);
     }
     applied = settings;
+    // Both a theme update and the final camera move can revoke the sheet.
+    if (active && source?.kind === 'diagram' && source.plan === prepared) {
+      verifyPlan(source);
+    }
   }
 
   return {
@@ -1065,7 +1103,7 @@ export function openSession(
     updateDraft(plan: ForkView['plan'], text: string) {
       if (
         active &&
-        !changing &&
+        changing !== 'source' &&
         !frameListener &&
         !stateListener &&
         source?.kind === 'diagram' &&
@@ -1102,11 +1140,11 @@ export function openSession(
       }
     },
     fitPlan(plan: Plan) {
-      if (canRead(plan)) {
-        reveal(plan, fitPlan);
-      }
+      reveal(plan, 'fit');
     },
-    readPlan: read,
+    readPlan(plan: Plan, id?: string) {
+      reveal(plan, 'read', id);
+    },
     follow(plan: DrakonPlan, id: string) {
       if (!canRead(plan)) {
         return;
@@ -1114,7 +1152,7 @@ export function openSession(
       const { selection } = engine.interaction;
       const target = plan.algorithm.targets.get(id);
       if (target && selection.length === 1 && selection[0] === id) {
-        read(plan, target.id);
+        reveal(plan, 'read', target.id);
       }
     },
     revoke() {

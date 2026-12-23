@@ -272,6 +272,24 @@ it.each(['request', 'failure', 'cleanup'] as const)(
   },
 );
 
+it.each(['Late', 'Retry', null] as const)(
+  'recomputes the requested case (%s) if the source changes while setting its path',
+  (scenario) => {
+    const { commands, highlight, view, published } = session();
+    const { plan } = view();
+    commands.review(plan, 'Current');
+    published.length = 0;
+    highlight.mockImplementationOnce(() => commands.editPlan(plan, 'Inverted'));
+    commands.review(plan, scenario);
+    const next = view();
+    expect(next.plan.revision).toBe('Inverted');
+    expect(next.trace).toEqual(scenario && review.traceCase(next.plan, scenario));
+    expect(highlight).toHaveBeenLastCalledWith(next.trace?.highlight ?? []);
+    expect(published).toEqual([next]);
+    commands.dispose();
+  },
+);
+
 it.each(['neither', 'both', 'failed', 'clear'] as const)(
   'withdraws commands on uncertain publication (%s)',
   (failure) => {
@@ -420,6 +438,40 @@ it('reveals only the newer camera position on the same sheet', () => {
   commands.dispose();
 });
 
+it.each(['selection', 'focus'] as const)(
+  'respects Fit during %s before the step command moves the camera',
+  (stage) => {
+    const { commands, reveal, view, select, focus, flyTo } = session();
+    const { plan } = view();
+    const fitted = flyTo.mock.lastCall![0];
+    flyTo.mockClear();
+    const change = stage === 'selection' ? select : focus;
+    const commit = change.getMockImplementation()!;
+    change.mockImplementationOnce((id: string) => {
+      commit(id);
+      commands.fitPlan(plan);
+    });
+    commands.follow(plan, 'retryAddr');
+    expect(flyTo.mock.calls).toEqual([[fitted, 0]]);
+    expect(reveal).toHaveBeenCalledOnce();
+    commands.dispose();
+  },
+);
+
+it('keeps the incoming view when a step selection navigates within the current sheet', () => {
+  const { commands, settings, view, reveal, select, flyTo } = session();
+  const commit = select.getMockImplementation()!;
+  select.mockImplementationOnce((id) => {
+    commit(id);
+    commands.apply({ ...settings, night: false, drawer: 'controls' }, 'navigate');
+  });
+  flyTo.mockClear();
+  commands.readPlan(view().plan, 'finish');
+  expect(flyTo).toHaveBeenCalledOnce();
+  expect(reveal).not.toHaveBeenCalled();
+  commands.dispose();
+});
+
 it('reports a rejected step change without moving to the requested target', () => {
   const { commands, reveal, view, flyTo, focus } = session();
   focus.mockImplementationOnce(() => {
@@ -480,6 +532,35 @@ it('applies a nested history change to the live revision before the next theme c
   expect(setTheme).toHaveBeenLastCalledWith('light', false);
   commands.apply(settings);
   expect(setTheme).toHaveBeenLastCalledWith('dark', false);
+  commands.dispose();
+});
+
+it.each(['change', 'navigate'] as const)(
+  'withdraws a sheet revoked by a theme update during %s before fitting it',
+  (action) => {
+    const { commands, setTheme, setScene, settings, source, flyTo } = session();
+    setTheme.mockImplementationOnce(() => setScene(null));
+    flyTo.mockClear();
+    commands.apply({ ...settings, night: false }, action);
+    expect(source()).toBeNull();
+    expect(flyTo).not.toHaveBeenCalled();
+    commands.dispose();
+  },
+);
+
+it('stops applying history settings if the session closes during a theme change', () => {
+  const { commands, setTheme, settings, flyTo } = session();
+  setTheme.mockImplementationOnce(() => commands.dispose());
+  flyTo.mockClear();
+  commands.apply({ ...settings, night: false }, 'navigate');
+  expect(flyTo).not.toHaveBeenCalled();
+});
+
+it('checks the sheet again after positioning it for history navigation', () => {
+  const { commands, setScene, settings, source, flyTo } = session();
+  flyTo.mockImplementationOnce(() => setScene(null));
+  commands.apply({ ...settings, night: false }, 'navigate');
+  expect(source()).toBeNull();
   commands.dispose();
 });
 
