@@ -103,7 +103,7 @@ export function openSession(
     onMapAbort,
   );
   let source: SourceState = null;
-  let pending: { settings: Settings; action: Action } | null = null;
+  let pending: { settings: Settings; action: Action; request: number } | null = null;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   let diagramPreviewOwner: EngineInteraction | undefined;
   let syncQueued = false;
@@ -111,6 +111,7 @@ export function openSession(
   // Scheduling a frame can run another command on the same document.
   // Moving the camera and choosing a path are independent.
   let revealRequest = 0;
+  let selecting: { plan: Plan; step: string | undefined; request: number } | undefined;
   let highlighting: PlanState | undefined;
 
   function publish(next: SourceState) {
@@ -487,24 +488,16 @@ export function openSession(
   sceneFrameId = engine.getStats().frameId;
   // A notification or a root read can synchronously navigate. Finish the
   // current change before comparing settings or resetting the new camera.
-  function update<T>(edit?: () => T) {
+  function applyPending() {
     if (changing) {
       return;
     }
-    changing = edit ? 'edit' : 'source';
     try {
-      const result = edit?.();
       while (pending && active) {
-        const { settings, action } = pending;
+        const { settings, action, request } = pending;
         pending = null;
-        // The edit already positioned the live sheet. A nested change to
-        // its theme or drawer must not fit it a second time.
-        applySettings(
-          settings,
-          edit && action === 'navigate' && settings.scene === applied.scene ? 'change' : action,
-        );
+        applySettings(settings, action, request);
       }
-      return result;
     } finally {
       pending = null;
       changing = null;
@@ -904,17 +897,29 @@ export function openSession(
     if (id !== undefined && action === 'read' && !plan.diagram.steps.some((s) => s.id === id)) {
       return;
     }
-    // Selection and focus can themselves start a newer camera command.
-    const request = ++revealRequest;
-    const settings = applied;
-    const ownsCamera = () => request === revealRequest && settings === applied && canRead(plan);
+    // Read follows focus. A selection listener can ask for it before
+    // the matching focus change, while the old step is still current.
+    if (action === 'read' && id === undefined && selecting?.plan === plan) {
+      selecting.step = undefined;
+      selecting.request = ++revealRequest;
+      return;
+    }
+    const command = { plan, step: id, request: ++revealRequest };
+    const ownsCamera = () => command.request === revealRequest && canRead(plan);
     if (action === 'read' && id !== undefined) {
       const { interaction } = engine;
       const previousFocus = interaction.focusedId;
       const selected = () => interaction.selection.length === 1 && interaction.selection[0] === id;
-      let notice = interactionError(() => interaction.select(id));
-      if (canRead(plan) && selected() && interaction.focusedId === previousFocus) {
-        notice = interactionError(() => interaction.setFocus(id)) ?? notice;
+      let notice;
+      const outer = selecting;
+      selecting = command;
+      try {
+        notice = interactionError(() => interaction.select(id));
+        if (canRead(plan) && selected() && interaction.focusedId === previousFocus) {
+          notice = interactionError(() => interaction.setFocus(id)) ?? notice;
+        }
+      } finally {
+        selecting = outer;
       }
       if (!ownsCamera()) {
         return;
@@ -933,13 +938,14 @@ export function openSession(
         return;
       }
     }
-    const edge = action === 'fit' ? fitPlan(engine, host, plan) : readPlan(engine, host, plan, id);
+    const edge =
+      action === 'fit' ? fitPlan(engine, host, plan) : readPlan(engine, host, plan, command.step);
     if (ownsCamera()) {
       onPlanReveal(edge);
     }
   }
 
-  function applySettings(settings: Settings, action: Action) {
+  function applySettings(settings: Settings, action: Action, request: number) {
     if (!active) {
       return;
     }
@@ -1015,7 +1021,9 @@ export function openSession(
     } else if (
       replace ||
       restoreScene ||
-      (action === 'navigate' && (!(renamed || toggled) || applied.mode !== settings.mode))
+      (action === 'navigate' &&
+        request === revealRequest &&
+        (!(renamed || toggled) || applied.mode !== settings.mode))
     ) {
       resetView(settings);
     }
@@ -1090,17 +1098,32 @@ export function openSession(
       if (previous?.plan !== plan) {
         return false;
       }
-      const result = update(() => editPlan(previous, revision, probe));
+      const request = revealRequest;
+      const resume = changing;
+      changing = 'edit';
+      let result;
+      try {
+        result = editPlan(previous, revision, probe);
+      } finally {
+        changing = resume;
+        applyPending();
+      }
       // Navigation during publication may already have opened a different sheet.
       if (!result || !canRead(result.plan)) {
         return false;
       }
-      if (result.rightEdge !== undefined) {
-        onPlanReveal(result.rightEdge);
+      // Only a committed edit has replaced the previous camera position.
+      if (request === revealRequest) {
+        ++revealRequest;
+        if (result.rightEdge !== undefined) {
+          onPlanReveal(result.rightEdge);
+        }
       }
       return true;
     },
-    updateDraft(plan: ForkView['plan'], text: string) {
+    // The text field stays mounted across revisions. It can still receive
+    // input while React is committing the new sheet and returning focus.
+    updateDraft(text: string) {
       if (
         active &&
         changing !== 'source' &&
@@ -1108,12 +1131,11 @@ export function openSession(
         !stateListener &&
         source?.kind === 'diagram' &&
         'branch' in source &&
-        source.plan === plan &&
-        plan.preset === 'mermaid-flowchart'
+        source.plan.preset === 'mermaid-flowchart'
       ) {
         publish({
           ...source,
-          draft: text === plan.text ? null : text,
+          draft: text === source.plan.text ? null : text,
           editError: null,
           error: null,
         });
@@ -1162,8 +1184,22 @@ export function openSession(
       }
     },
     apply(settings: Settings, action: Action = 'change') {
-      pending = { settings, action };
-      update();
+      // History and the drawer own the incoming view. Changing colors
+      // keeps the camera command that selected the current step.
+      if (
+        action !== 'change' ||
+        settings.scene !== applied.scene ||
+        settings.drawer !== applied.drawer
+      ) {
+        ++revealRequest;
+      }
+      // An edit already positions the new sheet. Apply the incoming
+      // settings without fitting that same sheet a second time.
+      if (changing === 'edit' && action === 'navigate' && settings.scene === applied.scene) {
+        action = 'change';
+      }
+      pending = { settings, action, request: revealRequest };
+      applyPending();
     },
     subscribeFrame(listener: (time: number) => void) {
       frameListener = listener;

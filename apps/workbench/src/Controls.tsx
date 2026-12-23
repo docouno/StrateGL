@@ -109,7 +109,7 @@ function PlanControls({
             aria-describedby={editError ? errorId : undefined}
             rows={7}
             value={draft ?? plan.text}
-            onChange={(event) => session.updateDraft(plan, event.target.value)}
+            onChange={(event) => session.updateDraft(event.target.value)}
           />
         </label>
       )}

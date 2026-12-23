@@ -150,11 +150,12 @@ async function editor() {
   render(<Workbench />);
   const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Mermaid source' });
   Object.defineProperty(field, 'scrollIntoView', { value: vi.fn() });
-  vi.spyOn(screen.getByRole('complementary'), 'getBoundingClientRect').mockReturnValue(
-    new DOMRect(1000, 0, 350, 720),
-  );
+  const drawerBounds = vi
+    .spyOn(screen.getByRole('complementary'), 'getBoundingClientRect')
+    .mockReturnValue(new DOMRect(1000, 0, 350, 720));
   return {
     ...mock,
+    drawerBounds,
     field,
     input(text: string) {
       fireEvent.change(field, { target: { value: text } });
@@ -267,6 +268,31 @@ it.each(['accepted', 'rejected', 'withdrawn'] as const)(
     expect(button('Apply').disabled).toBe(true);
   },
 );
+
+it('keeps input from the mounted field when Apply returns focus to the surface', async () => {
+  const app = await editor();
+  const surface = document.querySelector('canvas')!.parentElement!;
+  surface.tabIndex = -1;
+  app.input(renamed);
+  surface.addEventListener('focus', () => app.input(inserted), { once: true });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(button('Confirm refund · C')).toBeTruthy();
+  expect(app.field.value).toBe(inserted);
+  expect(button('Apply').disabled).toBe(false);
+  app.apply();
+  expect(button('Check order · X')).toBeTruthy();
+});
+
+it('applies a draft on the current document during a display change', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setTheme.mockImplementationOnce(() => app.apply());
+  fireEvent.click(button('Light'));
+  expect(app.scenes).toEqual([1, 2]);
+  expect(button('Confirm refund · C')).toBeTruthy();
+  expect(button('Apply').disabled).toBe(true);
+});
 
 it('adopts a published candidate after a notification throws and ignores nested Apply', async () => {
   const app = await editor();
@@ -488,6 +514,7 @@ it.each(['selection', 'focus'])(
 
 it('applies history settings during publication without fitting the outgoing sheet', async () => {
   const app = await editor();
+  app.drawerBounds.mockReturnValue(new DOMRect(0, 0, 350, 720));
   app.input(renamed);
   app.setScene.mockImplementationOnce((next) => {
     app.install(next);
@@ -497,6 +524,7 @@ it('applies history settings during publication without fitting the outgoing she
   app.apply();
   expect(app.scenes).toEqual([1, 2]);
   expect(app.flyTo).toHaveBeenCalledTimes(2);
+  expect(new URLSearchParams(location.search).get('drawer')).toBe('controls');
   fireEvent.click(button('Dark'));
   expect(app.setTheme.mock.calls).toEqual([
     ['light', false],
@@ -548,7 +576,7 @@ it.each(['scene', 'frame', 'state', 'previews'] as const)(
   (phase) => {
     const { app, session, changes, plan } = directSession();
     try {
-      session.updateDraft(plan(), inserted);
+      session.updateDraft(inserted);
       window.__observeWorkbench = (event) => {
         if (event.type === phase) {
           app.install(null);
@@ -577,10 +605,10 @@ it.each(['scene', 'frame', 'state', 'previews'] as const)(
 );
 
 it('preserves the draft through loading and failure of a map outside the preset', async () => {
-  const { app, session, changes, plan } = directSession();
+  const { app, session, changes } = directSession();
   try {
     const notify = vi.mocked(mount).mock.calls[0]![1].onPyramidStateChange!;
-    session.updateDraft(plan(), inserted);
+    session.updateDraft(inserted);
     app.install(null);
     notify({ state: 'loading', error: null });
     await Promise.resolve();
@@ -597,7 +625,7 @@ it('checks the live sheet before a trace can run inside an interaction callback'
   const { app, session, changes, plan } = directSession();
   try {
     app.frame();
-    session.updateDraft(plan(), renamed);
+    session.updateDraft(renamed);
     app.install(null);
     session.tracePlan(plan(), 0);
     expect(app.highlight).not.toHaveBeenCalled();
@@ -624,9 +652,9 @@ it('does not poll targets on ordinary frames after confirming the sheet', () => 
 it('never confirms a different document or a benchmark frame, including between samples', () => {
   const { app, session, settings, changes, plan } = directSession();
   try {
-    session.updateDraft(plan(), inserted);
+    session.updateDraft(inserted);
     session.editPlan(plan());
-    session.updateDraft(plan(), renamed);
+    session.updateDraft(renamed);
     window.__observeWorkbench = (event) => {
       if (event.type === 'frame') {
         session.editPlan(plan());
@@ -656,7 +684,7 @@ it.each(['refused', 'failed'] as const)(
   (outcome) => {
     const { app, session, settings, changes, plan } = directSession();
     try {
-      session.updateDraft(plan(), inserted);
+      session.updateDraft(inserted);
       app.targets.clear();
       app.setScene.mockImplementationOnce(() => {
         if (outcome === 'failed') {
@@ -681,7 +709,7 @@ it.each([false, true])(
     const { app, session, settings, changes, plan } = directSession();
     try {
       const draft = rejected ? a + '\nBAD' : renamed;
-      session.updateDraft(plan(), draft);
+      session.updateDraft(draft);
       if (rejected) {
         session.editPlan(plan());
       }

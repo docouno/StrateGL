@@ -458,6 +458,66 @@ it.each(['selection', 'focus'] as const)(
   },
 );
 
+it('reads the new focus if Read runs between selection and focus', () => {
+  const { commands, select, view, getTarget, flyTo, reveal } = session();
+  const { plan } = view();
+  const target = getTarget.getMockImplementation()!;
+  getTarget.mockImplementation((id) => {
+    const item = target(id);
+    if (item && id === 'request') {
+      item.bounds.minU = 10;
+      item.bounds.maxU = 14;
+    }
+    return item;
+  });
+  const commit = select.getMockImplementation()!;
+  select.mockImplementationOnce((id) => {
+    commit(id);
+    commands.readPlan(plan);
+  });
+  flyTo.mockClear();
+  commands.follow(plan, 'retryAddr');
+  expect(flyTo).toHaveBeenCalledOnce();
+  expect(flyTo.mock.lastCall![0]).toMatchObject({ centerU: 12, zoom: 48 });
+  expect(reveal).toHaveBeenCalledOnce();
+  commands.dispose();
+});
+
+it.each(['a theme change', 'a rejected edit'])(
+  'still positions the destination of Follow after %s',
+  (change) => {
+    const { commands, settings, view, reveal, select, flyTo } = session();
+    const commit = select.getMockImplementation()!;
+    const { plan } = view();
+    select.mockImplementationOnce((id) => {
+      commit(id);
+      if (change === 'a theme change') {
+        commands.apply({ ...settings, night: false });
+      } else {
+        commands.editPlan(plan, plan.revision, 'Missing address');
+      }
+    });
+    flyTo.mockClear();
+    commands.follow(plan, 'retryAddr');
+    expect(view().plan).toBe(plan);
+    expect(flyTo).toHaveBeenCalledOnce();
+    expect(flyTo.mock.lastCall![0].zoom).toBe(48);
+    expect(reveal).toHaveBeenCalledOnce();
+    commands.dispose();
+  },
+);
+
+it('lets a newer Follow replace the pending fit during history navigation', () => {
+  const { commands, settings, setTheme, view, reveal, flyTo } = session();
+  setTheme.mockImplementationOnce(() => commands.follow(view().plan, 'retryAddr'));
+  flyTo.mockClear();
+  commands.apply({ ...settings, night: false }, 'navigate');
+  expect(flyTo).toHaveBeenCalledOnce();
+  expect(flyTo.mock.lastCall![0].zoom).toBe(48);
+  expect(reveal).toHaveBeenCalledOnce();
+  commands.dispose();
+});
+
 it('keeps the incoming view when a step selection navigates within the current sheet', () => {
   const { commands, settings, view, reveal, select, flyTo } = session();
   const commit = select.getMockImplementation()!;
@@ -534,6 +594,20 @@ it('applies a nested history change to the live revision before the next theme c
   expect(setTheme).toHaveBeenLastCalledWith('dark', false);
   commands.dispose();
 });
+
+it.each(['change', 'navigate'] as const)(
+  'allows an edit while updating display settings during %s',
+  (action) => {
+    const { commands, settings, view, setTheme, flyTo } = session();
+    setTheme.mockImplementationOnce(() => commands.editPlan(view().plan, 'Guarded'));
+    flyTo.mockClear();
+    commands.apply({ ...settings, night: false }, action);
+    expect(view().plan.revision).toBe('Guarded');
+    expect(view().trace?.visible).toBe('B');
+    expect(flyTo).toHaveBeenCalledOnce();
+    commands.dispose();
+  },
+);
 
 it.each(['change', 'navigate'] as const)(
   'withdraws a sheet revoked by a theme update during %s before fitting it',
