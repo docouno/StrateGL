@@ -65,20 +65,8 @@ function drawable(points: Point[], origin: Point): boolean {
 }
 
 type Anchor = Region | Endpoint;
-
-function capture(
-  anchor: Anchor,
-  portId: string | undefined,
-  origin: Point,
-  path: Region[],
-): End | undefined {
+function capture(anchor: Anchor, portId: string | undefined, origin: Point) {
   const temporary = !('region' in anchor);
-  // The first physical exit covers every coincident wrapper. An addressed
-  // room with no exit below the common ancestor encloses the other end.
-  const region = temporary ? anchor : anchor.container ? path[0] : anchor.region;
-  if (!region) {
-    return;
-  }
   const box = temporary ? anchor.box : anchor;
   const port = temporary || portId === undefined ? undefined : anchor.ports!.get(portId)!;
   const u = temporary ? 0.5 : (port?.u ?? box.spanU / 2);
@@ -98,9 +86,9 @@ function capture(
     temporary,
     port,
     side,
-    region,
+    region: temporary ? anchor : anchor.region,
     container: temporary || anchor.container,
-  };
+  } satisfies End;
 }
 
 function ancestry(a: Region, b: Region) {
@@ -195,12 +183,8 @@ export function traceAnchors(
   targetId: string,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  const { paths, lca } = ancestry(
-    'region' in source ? source.region : source,
-    'region' in target ? target.region : target,
-  );
-  const first = capture(source, sourcePort, origin, paths[0]!);
-  const last = capture(target, targetPort, origin, paths[1]!);
+  const first = capture(source, sourcePort, origin);
+  const last = capture(target, targetPort, origin);
   if (!first || !last) {
     return;
   }
@@ -210,9 +194,6 @@ export function traceAnchors(
     first.temporary && last.temporary
       ? (first.box.u - last.box.u || first.box.v - last.box.v) > 0
       : sourceId > targetId || (sourceId === targetId && (sourcePort ?? '') > (targetPort ?? ''));
-  if (reverse) {
-    paths.reverse();
-  }
   const a = reverse ? last : first,
     b = reverse ? first : last;
   const p = a.vertex.point,
@@ -230,6 +211,18 @@ export function traceAnchors(
     (touches(p, b) || touches(q, a))
   ) {
     return;
+  }
+  const { paths, lca } = ancestry(a.region, b.region);
+  for (const [i, end] of [a, b].entries()) {
+    if (end.container && !end.temporary) {
+      // The first physical exit covers all coincident wrappers. With no
+      // exit below the common ancestor, the room encloses the other end.
+      const exit = paths[i]![0];
+      if (!exit) {
+        return;
+      }
+      end.region = exit;
+    }
   }
   if (!precise(p, q, origin)) {
     return;
