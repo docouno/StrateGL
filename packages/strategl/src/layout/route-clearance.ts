@@ -39,7 +39,7 @@ export function advance(value: number, dir: number): number {
 // Every point strictly between two slots is clear. Preserve the exact
 // tangent of an incoming port, using the next center only to skip a slot.
 function pitch(low: number, base: number) {
-  if (slotGap(low - base)) {
+  if (slotGap(low, base)) {
     return low;
   }
   const floor = Math.max(low, -(2 ** 52) + 0.5);
@@ -47,8 +47,10 @@ function pitch(low: number, base: number) {
   return Number.isInteger(next) ? Infinity : next;
 }
 
-export function slotGap(offset: number): boolean {
-  return offset % 2 > 1;
+export function slotGap(position: number, base: number): boolean {
+  // Slots have integral closed boundaries. Subtracting the origin first
+  // can round a point just inside a gap onto one of those boundaries.
+  return !Number.isInteger(position) && (Math.floor(position) - base) % 2 === 1;
 }
 
 export function first<T>(list: T[], before: (item: T) => boolean): number {
@@ -189,7 +191,7 @@ function partition(
           const along = pitch(grid[other], grid[other]) <= high[other],
             cross = pitch(grid[axis], grid[axis]) <= high[axis];
           // A port between slots may already lie in a transverse gap.
-          if (entry && slotGap(p[axis] - grid[axis])) {
+          if (entry && slotGap(p[axis], grid[axis])) {
             if (!along) {
               return {
                 stop,
@@ -340,7 +342,7 @@ function same(a: Point, b: Point) {
 function aim(curr: Passage, origin: Point) {
   const key = across(curr.axis);
   let pos = Math.max(curr.lo, Math.min(curr.hi, origin[key]));
-  if (curr.pitch !== undefined && !slotGap(pos - curr.pitch)) {
+  if (curr.pitch !== undefined && !slotGap(pos, curr.pitch)) {
     pos = curr.lo;
   }
   return at(curr.point, key, pos);
@@ -572,8 +574,8 @@ function connect(a: End, b: End, last: Arrival, target: Passage, cells: number) 
       return;
     }
     if (grid) {
-      const row = slotGap(p.v - grid.v),
-        line = slotGap(q.v - grid.v);
+      const row = slotGap(p.v, grid.v),
+        line = slotGap(q.v, grid.v);
       if (row !== line) {
         add(row ? { u: q.u, v: p.v } : { u: p.u, v: q.v });
       } else {

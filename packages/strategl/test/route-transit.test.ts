@@ -1266,3 +1266,37 @@ it.each(['continuous', 'docked'] as const)(
     }
   },
 );
+
+it('keeps a sub-cell port strictly inside a gap when subtracting the grid origin would round it away', () => {
+  for (const v of [0, 2 ** 52, -(2 ** 52) - 64]) {
+    for (const u of [0, 2 ** -53, 1 - 2 ** -52, 1]) {
+      const layout = layoutGraph(
+        {
+          containers: [root, ...rooms(3)],
+          nodes: [
+            site(0, 'za', 2, 5),
+            site(0, 'a', 2, 5, ['vMax', u, 5]),
+            ...Array.from({ length: 9 }, (_, i) => site(1, 'slot' + i, 1, 1)),
+            site(2, 'zc', 2, 5),
+            site(2, 'c', 2, 5, ['vMin', u, 0]),
+          ],
+          landmarks: [],
+          edges: connect('a', 'c'),
+        },
+        { ...tight, origin: { u: -16, v }, padding: 12, placementMode: () => 'continuous' },
+      );
+      // The middle grid starts at -3. Its closed columns end at 0 and start at 1.
+      expect(layout.leaves[1]!.grid?.u).toBe(-3);
+      if (!Number.isInteger(u)) {
+        expect(route(layout, [9, 0])).toEqual([
+          { u, v: v + 18 },
+          { u, v: v + 27 },
+        ]);
+      } else if (v === 0) {
+        expect(route(layout, [10, 4]).length).toBeGreaterThan(2);
+      } else {
+        expectBlocked(layout);
+      }
+    }
+  }
+});

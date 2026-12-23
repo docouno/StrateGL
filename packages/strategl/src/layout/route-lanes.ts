@@ -69,8 +69,7 @@ function grid(field: Field, rect: Box, g: NonNullable<Region['grid']>, at: Point
       field.lane(axis, start + 2 * n, low, high);
     }
     // A port can line up with a gap without lying on its center.
-    const offset = at[other] - g[other];
-    if (offset < 2 * count - 1 && slotGap(offset)) {
+    if (at[other] < g[other] + 2 * count - 1 && slotGap(at[other], g[other])) {
       field.lane(axis, at[other], low, high);
     }
   }

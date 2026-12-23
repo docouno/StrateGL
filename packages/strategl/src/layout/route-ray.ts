@@ -43,12 +43,12 @@ function hitsGrid(
 ) {
   const key = across(axis);
   const n = key === 'u' ? grid.columns : grid.rows;
-  const offset = pos - grid[key];
-  if (offset < 0 || offset > 2 * n - 1 || slotGap(offset)) {
+  const base = grid[key];
+  if (pos < base || pos > base + 2 * n - 1 || slotGap(pos, base)) {
     return false;
   }
   const limit = axis === 'u' ? grid.columns : grid.rows;
-  let cell = Math.max(0, Math.floor((start - grid[axis]) / 2));
+  let cell = Math.max(0, Math.floor((Math.floor(start) - grid[axis]) / 2));
   const stop = grid[axis] + 2 * cell + 1;
   if (stop < start || (!startTurn && stop === start)) {
     cell++;
