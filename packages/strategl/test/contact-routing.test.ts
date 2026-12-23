@@ -815,6 +815,36 @@ it.each([
   }
 });
 
+it.each(['separated', 'continuous', 'docked'] as const)(
+  'stops blocked %s links at their common ancestor inside coincident wrappers',
+  (placementMode) => {
+    const layout = layoutGraph(
+      {
+        containers: [
+          root,
+          { id: 'outside', parentId: 'r' },
+          { id: 'wrapper', parentId: 'r' },
+          { id: 'room', parentId: 'wrapper' },
+          { id: 'leaf', parentId: 'room' },
+        ],
+        nodes: [{ id: 'n', containerId: 'leaf' }],
+        landmarks: [],
+        edges: [edge('loop', 'room', 'room'), edge('in', 'room', 'n'), edge('out', 'n', 'room')],
+      },
+      { placementMode: () => placementMode },
+    );
+    const index = prepareRouteIndex(layout);
+    Object.defineProperty(index.ends.get('room')!.region, 'parent', {
+      get() {
+        throw new Error('Climbed above the common ancestor');
+      },
+    });
+    for (const id of ['loop', 'in', 'out']) {
+      expect(routeEdgePath(index, id).route).toBeUndefined();
+    }
+  },
+);
+
 it.each(['continuous', 'docked'] as const)(
   'leaves the %s courtyard open at a split between empty tiles',
   (mode) => {

@@ -9,7 +9,6 @@ import { Lanes, type End } from './route-lanes.js';
 import { solve, unfold, Vertex } from './route-network.js';
 import {
   laneShift,
-  sameBox,
   prepareRouteIndex,
   type Endpoint,
   type Region,
@@ -66,21 +65,26 @@ function drawable(points: Point[], origin: Point): boolean {
 }
 
 type Anchor = Region | Endpoint;
-function capture(anchor: Anchor, portId: string | undefined, origin: Point): End | undefined {
+
+function capture(
+  anchor: Anchor,
+  portId: string | undefined,
+  origin: Point,
+  path: Region[],
+): End | undefined {
   const temporary = !('region' in anchor);
+  // The first physical exit covers every coincident wrapper. An addressed
+  // room with no exit below the common ancestor encloses the other end.
+  const region = temporary ? anchor : anchor.container ? path[0] : anchor.region;
+  if (!region) {
+    return;
+  }
   const box = temporary ? anchor.box : anchor;
   const port = temporary || portId === undefined ? undefined : anchor.ports!.get(portId)!;
   const u = temporary ? 0.5 : (port?.u ?? box.spanU / 2);
   const v = port?.v ?? 0;
   if (lost(box.u, u, origin.u) || lost(box.v, v, origin.v)) {
     return;
-  }
-  let region = temporary ? anchor : anchor.region;
-  if (!temporary && anchor.container) {
-    // All coincident wrappers address the same physical obstacle.
-    while (region.parent && sameBox(region.box, region.parent.box)) {
-      region = region.parent;
-    }
   }
   const point = { u: box.u + u, v: box.v + v };
   const side = port?.side ?? 'vMin';
@@ -191,8 +195,12 @@ export function traceAnchors(
   targetId: string,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  const first = capture(source, sourcePort, origin);
-  const last = capture(target, targetPort, origin);
+  const { paths, lca } = ancestry(
+    'region' in source ? source.region : source,
+    'region' in target ? target.region : target,
+  );
+  const first = capture(source, sourcePort, origin, paths[0]!);
+  const last = capture(target, targetPort, origin, paths[1]!);
   if (!first || !last) {
     return;
   }
@@ -202,6 +210,9 @@ export function traceAnchors(
     first.temporary && last.temporary
       ? (first.box.u - last.box.u || first.box.v - last.box.v) > 0
       : sourceId > targetId || (sourceId === targetId && (sourcePort ?? '') > (targetPort ?? ''));
+  if (reverse) {
+    paths.reverse();
+  }
   const a = reverse ? last : first,
     b = reverse ? first : last;
   const p = a.vertex.point,
@@ -219,12 +230,6 @@ export function traceAnchors(
     (touches(p, b) || touches(q, a))
   ) {
     return;
-  }
-  const { paths, lca } = ancestry(a.region, b.region);
-  for (const [i, end] of [a, b].entries()) {
-    if (end.container && !end.temporary && !paths[i]!.length) {
-      return;
-    }
   }
   if (!precise(p, q, origin)) {
     return;
