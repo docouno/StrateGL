@@ -1,14 +1,9 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
-import { expect, frame, openApp, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
+import { expect, frame, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
+import { button, enable } from './question-fixture.js';
 
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const details = (page: Page) => button(page, 'Check deadlines · Details');
-
-async function openQuestion(page: Page) {
-  await openApp(page, 'scene=shared-corridors&mode=plan&motion=reduce&drawer=controls');
-  await page.getByLabel('Show question').check();
-}
 
 async function linkHall(page: Page) {
   const hall = projection(await frame(page)).project(4, 26);
@@ -38,7 +33,7 @@ async function checkLink(page: Page, point: ScreenPoint) {
 }
 
 test('keeps both ends aligned when tabbing to an action at the viewport edge', async ({ page }) => {
-  await openQuestion(page);
+  await enable(page);
   await linkHall(page);
   await button(page, 'Close panel').click();
   await page.mouse.move(54, 100);
@@ -72,7 +67,7 @@ test('keeps both ends aligned when tabbing to an action at the viewport edge', a
 test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
   test('keeps the included edge after projecting a placed ground point', async ({ page }) => {
-    await openQuestion(page);
+    await enable(page);
     await linkHall(page);
     for (const name of ['Projection', 'Orientation']) {
       await page.getByRole('group', { name }).getByRole('button', { name: 'Isometric' }).click();
@@ -103,7 +98,7 @@ test.describe('fractional display scale', () => {
 });
 
 test('exposes the icon above the HUD on a short surface', async ({ page }) => {
-  await openQuestion(page);
+  await enable(page);
   await button(page, 'Column').click();
   await button(page, 'Icon').click();
   await button(page, 'Close panel').click();
@@ -121,7 +116,7 @@ test('exposes the icon above the HUD on a short surface', async ({ page }) => {
 });
 
 test('keeps specimen windows clear of cards, columns, messages and lines', async ({ page }) => {
-  await openQuestion(page);
+  await enable(page);
   await linkHall(page);
   await button(page, 'Place').click();
   await button(page, 'Close panel').click();

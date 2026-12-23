@@ -1,0 +1,259 @@
+import type { Page } from '@playwright/test';
+import type { ScreenPoint } from 'strategl';
+import { expect, frame, projection, test, waitIdle } from './app-fixture.js';
+import { key, button, marker, saved, center, drag, enable } from './question-fixture.js';
+
+test('accepts only explicit edits and commits once after a successful release', async ({
+  page,
+}) => {
+  await enable(page);
+  const writes = await page.evaluateHandle((key) => {
+    const log: string[] = [];
+    const write = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem')!
+      .value as Storage['setItem'];
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) {
+        log.push(value);
+      }
+      write.call(this, name, value);
+    };
+    return log;
+  }, key);
+  const initial = await frame(page);
+  const { project } = projection(initial);
+  const p = project(4, 26);
+  await button(page, 'Place').click();
+  await page.mouse.click(p.x, p.y);
+  expect((await saved(page)).targets).toEqual([]);
+  expect((await frame(page)).selection).toEqual([]);
+  expect(await writes.jsonValue()).toHaveLength(1);
+  await button(page, 'Auto').click();
+  await page.mouse.click(p.x, p.y);
+  await waitIdle(page);
+  await button(page, '+ hall').click();
+  await button(page, '+ hall').click();
+  await page.mouse.click(696, 236);
+  await waitIdle(page);
+  await expect(button(page, '+ tower')).toBeEnabled();
+  expect((await saved(page)).targets).toEqual(['hall']);
+  await button(page, 'Box select').click();
+  await drag(page, project(3, 8), project(4, 9));
+  await expect(page.locator('.question-message')).toContainText('No visible centers');
+  expect((await saved(page)).targets).toEqual(['hall']);
+  expect(await writes.jsonValue()).toHaveLength(3);
+  const original = await saved(page);
+  const handle = await center(page);
+  await marker(page).click();
+  for (const interrupt of ['Escape', 'capture', 'blur', 'outside', 'cancel']) {
+    await page.mouse.move(handle.x, handle.y);
+    await page.mouse.down();
+    await page.mouse.move(451, 248);
+    const at = await center(page);
+    expect(Math.hypot(at.x - 451, at.y - 248), interrupt).toBeLessThan(0.1);
+    if (interrupt === 'Escape') {
+      await page.keyboard.press('Escape');
+    }
+    if (interrupt === 'capture') {
+      await marker(page).evaluate((node) => node.releasePointerCapture(1));
+    }
+    if (interrupt === 'blur') {
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    }
+    if (interrupt === 'outside') {
+      await page.mouse.move(-3, -8);
+    }
+    if (interrupt === 'cancel') {
+      await marker(page).dispatchEvent('pointercancel', { pointerId: 1 });
+    }
+    await page.mouse.up();
+    expect(await center(page), interrupt).toEqual(handle);
+    expect(await saved(page)).toEqual(original);
+  }
+  await button(page, 'Box select').click();
+  await page.mouse.move(490, 90);
+  await page.mouse.down();
+  await page.mouse.move(725, 285);
+  await expect(page.locator('.question-box')).toBeVisible();
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  await page.mouse.up();
+  await expect(page.locator('.question-field')).not.toBeVisible();
+  await expect(button(page, 'Close panel')).toBeVisible();
+  expect(await writes.jsonValue()).toHaveLength(3);
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ origin: initial.origin, selection: ['tower'] });
+  await drag(page, { x: 450, y: 200 }, { x: 505, y: 230 });
+  await waitIdle(page);
+  expect((await frame(page)).origin.x).toBeGreaterThan(initial.origin.x + 40);
+  expect(await saved(page)).toEqual(original);
+});
+
+async function touches(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+  const touch = (
+    type: 'touchStart' | 'touchEnd' | 'touchMove' | 'touchCancel',
+    ...points: ScreenPoint[]
+  ) =>
+    cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: points.map((p, id) => ({ id: id + 1, ...p })),
+    });
+  return { touch, cdp };
+}
+
+test('rejects the interrupting pointer click but accepts the next independent command', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+  const at = await center(page);
+  const { touch, cdp } = await touches(page);
+  try {
+    const linked = await saved(page);
+    expect(linked.targets).toHaveLength(7);
+    const clear = button(page, 'Clear');
+    await clear.scrollIntoViewIfNeeded();
+    const bounds = (await clear.boundingBox())!;
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await page.mouse.move(440, 205);
+    await touch('touchStart', {
+      x: bounds.x + bounds.width / 2,
+      y: bounds.y + bounds.height / 2,
+    });
+    await touch('touchEnd');
+    await page.mouse.up();
+    await waitIdle(page);
+    expect(await saved(page)).toEqual(linked);
+
+    await touch('touchStart', at);
+    await touch('touchMove', { x: 440, y: 205 });
+    await clear.click();
+    await touch('touchEnd');
+    expect(await saved(page)).toEqual(linked);
+    await clear.press('Enter');
+    expect((await saved(page)).targets).toEqual([]);
+    await button(page, 'Column').click();
+    expect((await saved(page)).column).toBe(true);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('keeps touch capture exclusive and returns the map to one-finger navigation', async ({
+  page,
+}) => {
+  await enable(page);
+  const { touch, cdp } = await touches(page);
+  try {
+    const initial = await frame(page);
+    const handle = await center(page);
+    const at = { x: 355, y: 360 };
+    await touch('touchStart', handle);
+    await touch('touchMove', at);
+    await touch('touchEnd');
+    expect(await center(page)).toEqual(at);
+    const moved = await saved(page);
+    for (const cancel of [true, false]) {
+      await touch('touchStart', at);
+      const next = { x: 480, y: 380 };
+      await touch('touchMove', next);
+      expect(await center(page)).toEqual(next);
+      if (cancel) {
+        await touch('touchCancel');
+      } else {
+        await touch('touchStart', next, { x: 540, y: 420 });
+        await touch('touchMove', { x: 490, y: 380 }, { x: 665, y: 475 });
+        await touch('touchEnd');
+      }
+      expect(await saved(page)).toEqual(moved);
+      expect(await center(page)).toEqual(at);
+    }
+    await button(page, 'Box select').click();
+    await touch('touchStart', { x: 490, y: 80 });
+    await touch('touchMove', { x: 780, y: 258 });
+    await touch('touchEnd');
+    await waitIdle(page);
+    expect((await saved(page)).targets).toEqual(['block', 'court', 'tower']);
+    expect(await frame(page)).toMatchObject({
+      selection: [],
+      origin: initial.origin,
+      unit: initial.unit,
+    });
+    await touch('touchStart', { x: 500, y: 500 });
+    await touch('touchMove', { x: 550, y: 520 });
+    await touch('touchEnd');
+    await waitIdle(page);
+    expect((await frame(page)).origin.x).toBeGreaterThan(initial.origin.x + 35);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('cancels the box when a camera move precedes release, the surface resizes or the scene changes', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    // Queue a camera move before the field receives the first release.
+    function pan(event: PointerEvent) {
+      if (event.target instanceof Element && event.target.matches('.question-field')) {
+        window.removeEventListener('pointerup', pan, true);
+        window.appTrace.engine!.panBy(20, 0);
+      }
+    }
+    window.addEventListener('pointerup', pan, true);
+  });
+  await enable(page);
+  const before = await saved(page);
+  const initial = await frame(page);
+  for (const reason of ['pan', 'resize', 'scene']) {
+    await button(page, 'Box select').click();
+    await page.mouse.move(350, 120);
+    await page.mouse.down();
+    await page.mouse.move(780, 600);
+    await expect(page.locator('.question-box')).toBeVisible();
+    if (reason === 'resize') {
+      await page.setViewportSize({ width: 1150, height: 700 });
+    } else if (reason === 'scene') {
+      await page.getByLabel('Scene preset').selectOption('nested-graph');
+    }
+    await page.mouse.up();
+    await waitIdle(page);
+    if (reason === 'pan') {
+      expect((await frame(page)).origin.x).toBeCloseTo(initial.origin.x + 20);
+    }
+    await expect(page.locator('.question-field')).not.toBeVisible();
+    expect(await saved(page)).toEqual(before);
+    expect((await frame(page)).selection).toEqual([]);
+  }
+});
+
+test('cancels pending placement and selection on a change of coordinates', async ({ page }) => {
+  await enable(page);
+  const before = await saved(page);
+  const handle = await center(page);
+  await page.mouse.move(handle.x, handle.y);
+  await page.mouse.down();
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transform = 'translate(20px, 20px)';
+  });
+  await page.mouse.up();
+  expect(await saved(page)).toEqual(before);
+  await button(page, 'Box select').click();
+  await page.setViewportSize({ width: 1100, height: 690 });
+  await waitIdle(page);
+  await expect(page.locator('.question-field')).toBeHidden();
+  await expect(page.locator('.question-message')).not.toContainText('Drag a box');
+  await button(page, 'Place').click();
+  await page
+    .getByRole('group', { name: 'Projection' })
+    .getByRole('button', { name: 'Isometric' })
+    .click();
+  await waitIdle(page);
+  await expect(page.locator('.question-field')).toBeHidden();
+  await page.mouse.click(512, 345);
+  expect(await saved(page)).toEqual(before);
+});

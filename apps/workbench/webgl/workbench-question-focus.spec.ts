@@ -1,0 +1,250 @@
+import { expect, frame, test, waitIdle } from './app-fixture.js';
+import { button, lines, marker, saved, links, center, drag, enable } from './question-fixture.js';
+
+test('rejects stale targets and leaves a hidden selection linked when detail changes', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  const all = ['annex', 'block', 'court', 'depot', 'gate', 'hall', 'tower'];
+  expect((await saved(page)).targets).toEqual(all);
+  await lines(page).check();
+  await page.mouse.click(562, 606);
+  await waitIdle(page);
+  await expect(button(page, '+ hall')).toBeEnabled();
+  await page.evaluate(() =>
+    window.appTrace.engine!.flyTo({ centerU: 4, centerV: 26, zoom: 2.4 }, 0),
+  );
+  await waitIdle(page);
+  expect((await frame(page)).stats.detail).toBe('summary');
+  await expect(button(page, '+ Selected')).toBeDisabled();
+  const active = await links(page);
+  expect(active).toContain('tower');
+  expect(active).not.toContain('hall');
+  await page.mouse.click(640, 360);
+  await waitIdle(page);
+  expect((await frame(page)).selection).toEqual(['map/1/lower']);
+  await button(page, 'Focus hall').press('Space');
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await waitIdle(page);
+  expect(await links(page)).toContain('hall');
+  const current = await frame(page);
+  const surface = page.getByRole('application');
+  const label = () =>
+    surface.evaluate((el) =>
+      document
+        .getElementById(el.getAttribute('aria-activedescendant')!)
+        ?.getAttribute('aria-label'),
+    );
+  expect(await label()).toContain('hall');
+  expect(current).toMatchObject({ selection: ['map/1/lower'], focusedId: 'hall' });
+  await button(page, 'Focus hall').click();
+  await expect(surface).toBeFocused();
+  expect(await label()).toContain('hall');
+  expect((await saved(page)).targets).toEqual(all);
+  await button(page, 'Center').click();
+  await button(page, 'Focus hall').click();
+  await expect(surface).toBeFocused();
+  await expect(marker(page)).not.toBeVisible();
+  await button(page, 'Auto').click();
+  await expect(marker(page)).toBeVisible();
+});
+
+test('does not steal focus after another command or a subscriber veto', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  const hall = button(page, 'Focus hall');
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.focus();
+    el.click();
+    el.blur();
+  });
+  await waitIdle(page);
+  await expect(page.getByRole('application')).not.toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
+  await page.evaluate(() => window.appTrace.engine!.panBy(10, 0));
+  await waitIdle(page);
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.click();
+    document.querySelector<HTMLElement>('.panel nav button')!.focus();
+  });
+  await waitIdle(page);
+  await expect(button(page, 'Assets')).toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
+  await page.evaluate(() => {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      if (interaction.focusedId === 'hall') {
+        stop();
+        interaction.setFocus(null);
+      }
+    });
+  });
+  await hall.click();
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus');
+  expect((await frame(page)).focusedId).toBeNull();
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.click();
+    document.querySelector<HTMLButtonElement>('[aria-label="Focus tower"]')!.click();
+  });
+  await waitIdle(page);
+  expect((await frame(page)).focusedId).toBe('tower');
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.addEventListener(
+      'blur',
+      () => document.querySelector<HTMLButtonElement>('[aria-label="Focus depot"]')!.click(),
+      { once: true },
+    );
+    el.focus();
+    el.click();
+  });
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focused depot.');
+  expect((await frame(page)).focusedId).toBe('depot');
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.click();
+    for (const scene of ['prisms-100', 'shared-corridors']) {
+      history.pushState(null, '', '?scene=' + scene + '&mode=plan&drawer=controls');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  });
+  await waitIdle(page);
+  await expect(marker(page)).toBeVisible();
+  expect((await frame(page)).focusedId).toBeNull();
+  await expect(lines(page)).not.toBeChecked();
+});
+
+test('allows keyboard placement and accessible focus under a narrow drawer', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await enable(page);
+  const surface = page.getByRole('application');
+  await button(page, 'Close panel').click();
+  await surface.press('Home');
+  await surface.press(']');
+  await surface.press(']');
+  await surface.press('Enter');
+  await waitIdle(page);
+  const [id] = (await frame(page)).selection;
+  expect(id).toBe('block');
+  await surface.press('ArrowRight');
+  await waitIdle(page);
+  await button(page, 'Controls').press('Enter');
+  await button(page, '+ block').press('Enter');
+  await button(page, 'Center').press('Space');
+  const status = await page.locator('.question-message').boundingBox();
+  const scroll = await page.locator('.controls-scroll').boundingBox();
+  expect(status!.y).toBeGreaterThanOrEqual(scroll!.y + scroll!.height);
+  await button(page, 'Close panel').press('Enter');
+  expect(await center(page)).toEqual({ x: 180, y: 360 });
+  await button(page, 'Controls').press('Enter');
+  await button(page, 'Focus block').press('Enter');
+  await expect(surface).toBeFocused();
+  await expect(page.locator('.question-message')).toHaveText('Focused block.');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await expect(surface).toHaveAttribute('aria-activedescendant', /.+/);
+  await button(page, 'Controls').click();
+  await button(page, 'Column').click();
+  await button(page, 'Focus block').press('Enter');
+  await expect(surface).toBeFocused();
+  await expect(page.locator('.question-column')).not.toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('.question-column')).toBeVisible();
+  await button(page, 'Controls').click();
+  await button(page, 'Auto').click();
+  await button(page, 'Place').click();
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await page.mouse.click(100, 300);
+  expect(await center(page)).toEqual({ x: 100, y: 300 });
+  await page.screenshot({ path: info.outputPath('narrow.png') });
+  expect((await saved(page)).targets).toEqual(['block']);
+});
+
+test('checks the live destination and accessible item after synchronous focus listeners', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await page.evaluate(() => {
+    const e = window.appTrace.engine!;
+    const stop = e.interaction.subscribe(() => {
+      if (e.interaction.focusedId === 'hall') {
+        stop();
+        e.panBy(50, 0);
+      }
+    });
+  });
+  const surface = page.getByRole('application');
+  await button(page, 'Focus hall').click();
+  await expect(page.locator('.question-message')).toContainText('Cannot focus');
+  await expect(surface).not.toBeFocused();
+  for (const change of ['aria-hidden', 'hidden', 'inert', 'visibility', 'other']) {
+    await surface.evaluate((element, change) => {
+      element.addEventListener(
+        'focus',
+        () => {
+          const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
+          if (change === 'visibility') {
+            active.style.visibility = 'hidden';
+          } else if (change === 'other') {
+            const other = active.cloneNode() as HTMLElement;
+            other.id = 'other';
+            other.setAttribute('aria-label', 'Node depot');
+            active.after(other);
+            element.setAttribute('aria-activedescendant', other.id);
+          } else {
+            active.setAttribute(change, 'true');
+          }
+        },
+        { once: true },
+      );
+    }, change);
+    await button(page, 'Focus tower').click();
+    await waitIdle(page);
+    await expect(surface).toBeFocused();
+    expect(await page.locator('.question-message').textContent(), change).toContain(
+      'Cannot focus tower',
+    );
+    await surface.evaluate((element, change) => {
+      const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
+      active.style.visibility = '';
+      active.removeAttribute(change);
+    }, change);
+  }
+});
+
+test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '500px', height: '600px', inset: '80px auto auto 730px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(500);
+  const surface = page.getByRole('application');
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(surface).toBeFocused();
+  expect(await page.evaluate(() => !!document.elementFromPoint(980, 380)?.closest('aside'))).toBe(
+    false,
+  );
+  await button(page, 'Controls').click();
+  const tower = button(page, 'Focus tower');
+  await tower.evaluate((el) => {
+    el.addEventListener('blur', () => window.appTrace.engine!.interaction.setFocus(null), {
+      once: true,
+    });
+  });
+  await tower.press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus tower');
+  await expect(surface).not.toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
+});
