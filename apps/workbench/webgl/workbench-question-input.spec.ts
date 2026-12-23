@@ -215,6 +215,91 @@ test('checks capture ownership before a first move or release', async ({ page })
   }
 });
 
+test('consumes the original click after another button takes capture', async ({ page }) => {
+  await enable(page);
+  await page.mouse.click(562, 606);
+  await waitIdle(page);
+  await button(page, '+ hall').click();
+  const clear = button(page, 'Clear');
+  for (const mode of ['drag', 'Place', 'Box select']) {
+    if (mode !== 'drag') {
+      await button(page, mode).click();
+    }
+    const start = mode === 'drag' ? await center(page) : { x: 480, y: 76 };
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    if (mode !== 'Place') {
+      await page.mouse.move(450, 250);
+    }
+    await clear.evaluate((control) => control.setPointerCapture(1));
+    await page.mouse.up();
+    expect(await saved(page)).toMatchObject({ targets: ['hall'], placement: { kind: 'auto' } });
+  }
+  await clear.click();
+  expect((await saved(page)).targets).toEqual([]);
+});
+
+async function holdFrames(page: Page) {
+  const resume = await page.evaluateHandle(() => {
+    const request = window.requestAnimationFrame.bind(window);
+    const queue: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = (callback) => queue.push(callback);
+    return () => {
+      window.requestAnimationFrame = request;
+      queue.forEach((callback) => request(callback));
+    };
+  });
+  return () => resume.evaluate((release) => release());
+}
+
+test('disarms the field if the map rejects a new command or first point', async ({ page }) => {
+  await enable(page);
+  const original = await saved(page);
+  for (const mode of ['Place', 'Box select']) {
+    await button(page, mode).click();
+    await waitIdle(page);
+    const resume = await holdFrames(page);
+    await page.evaluate(
+      (id) => window.appTrace.engine!.setEdgeHighlight(id),
+      mode === 'Place' ? 'A' : 'B',
+    );
+    if (mode === 'Place') {
+      await page.mouse.click(375, 250);
+    } else {
+      await button(page, 'Center').evaluate((control: HTMLButtonElement) => control.click());
+    }
+    await resume();
+    await waitIdle(page);
+    await expect(page.locator('.question-message')).toContainText('Wait for a stable map.');
+    await expect(button(page, mode)).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.question-field')).toBeHidden();
+  }
+  expect(await saved(page)).toEqual(original);
+});
+
+test('distinguishes a cleared hover from a queued flight at release', async ({ page }) => {
+  await enable(page);
+  await page.evaluate(() => window.appTrace.engine!.setReducedMotion(false));
+  for (const fly of [false, true]) {
+    await button(page, 'Auto').click();
+    const point = await center(page);
+    await page.mouse.move(562, 606);
+    await waitIdle(page);
+    expect((await frame(page)).hoveredId).toBe('hall');
+    const resume = await holdFrames(page);
+    await page.mouse.move(point.x, point.y);
+    if (fly) {
+      await page.evaluate(() => window.appTrace.engine!.flyToEntity('hall', { durationMs: 240 }));
+    }
+    await page.mouse.down();
+    await page.mouse.move(400, 200);
+    await page.mouse.up();
+    await resume();
+    await waitIdle(page);
+    expect((await saved(page)).placement.kind).toBe(fly ? 'auto' : 'map');
+  }
+});
+
 test('ends the armed action when linking the current selection', async ({ page }) => {
   await enable(page);
   const hall = projection(await frame(page)).project(4, 26);

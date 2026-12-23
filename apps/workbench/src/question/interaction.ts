@@ -18,6 +18,7 @@ interface Gesture {
   bounds: DOMRect;
   contact?: Contact;
   drag?: ScreenPoint;
+  pending?: () => void;
 }
 
 interface Contact {
@@ -127,7 +128,7 @@ export function connectQuestion(
       }
     }
     const add = ready ? selection : null;
-    const mode = gesture && gesture.kind !== 'drag' ? gesture.kind : null;
+    const mode = gesture && !gesture.pending && gesture.kind !== 'drag' ? gesture.kind : null;
     if (
       !available ||
       available.ready !== ready ||
@@ -156,6 +157,9 @@ export function connectQuestion(
       stats.detailTransition ||
       (!stats.idle && !(clearedHover && view.unchanged(frame)))
     ) {
+      if (gesture) {
+        cancel();
+      }
       notify('Wait for a stable map.');
       return null;
     }
@@ -165,6 +169,9 @@ export function connectQuestion(
   function down(event: PointerEvent) {
     const { pointerId, target } = event;
     focus.cancel();
+    if (gesture?.pending) {
+      cancel();
+    }
     const busy = contacts.size > 0;
     // A release may never produce a click. Retire completed contacts at
     // the next press, but keep the other pointers that are still down.
@@ -188,6 +195,8 @@ export function connectQuestion(
     if (!drag && target !== field && target !== box) {
       return;
     }
+    // Capture can move to another control before the synthesized click.
+    rejected.add(pointerId);
     event.preventDefault();
     if (busy || !event.isPrimary || event.button !== 0) {
       return;
@@ -235,6 +244,44 @@ export function connectQuestion(
     }
   }
 
+  function finish(frame: Frame, kind: Gesture['kind'], write: () => void) {
+    end();
+    if (engine.getStats().idle) {
+      write();
+    } else if (clearedHover) {
+      // Clearing hover can share its frame with a flight whose first pose
+      // is still the old one. Keep the release result until that submission.
+      gesture = {
+        kind,
+        pose: frame.camera,
+        bounds: surface.getBoundingClientRect(),
+        pending: write,
+      };
+      notify('Wait for a stable map.');
+    } else {
+      mapChanged();
+    }
+    refresh();
+  }
+
+  function confirm(write: () => void) {
+    const action = gesture;
+    if (action?.pending !== write) {
+      return;
+    }
+    const frame = view.read();
+    if (action !== gesture) {
+      return;
+    }
+    if (frame && matches(frame, action) && engine.getStats().idle) {
+      end();
+      write();
+    } else {
+      mapChanged();
+    }
+    refresh();
+  }
+
   function up(event: PointerEvent) {
     contacts.delete(event.pointerId);
     const action = gesture;
@@ -251,6 +298,10 @@ export function connectQuestion(
     }
     const { kind } = action;
     const { start, offset } = action.contact;
+    if (kind === 'drag' && start.x === at.x && start.y === at.y) {
+      end();
+      return refresh();
+    }
     const anchor = { x: at.x + offset.x, y: at.y + offset.y };
     if (!inside(frame.camera, anchor)) {
       return cancel();
@@ -259,21 +310,21 @@ export function connectQuestion(
     if (view.read() !== frame || action !== gesture || !matches(frame, action)) {
       return cancel();
     }
-    end();
-    if (targets) {
-      if (targets.length) {
-        save({ targets });
+    finish(frame, kind, () => {
+      if (targets) {
+        if (targets.length) {
+          save({ targets });
+        }
+        notify(
+          targets.length
+            ? 'Linked ' + targets.length + ' targets.'
+            : 'No visible centers in the box.',
+        );
+      } else {
+        save({ placement: ground(frame.camera, anchor), column: false });
+        notify('Placed on the map.');
       }
-      notify(
-        targets.length
-          ? 'Linked ' + targets.length + ' targets.'
-          : 'No visible centers in the box.',
-      );
-    } else if (kind === 'place' || start.x !== at.x || start.y !== at.y) {
-      save({ placement: ground(frame.camera, anchor), column: false });
-      notify('Placed on the map.');
-    }
-    refresh();
+    });
   }
 
   window.addEventListener('pointerdown', down, options);
@@ -370,6 +421,11 @@ export function connectQuestion(
     frame() {
       clearedHover = false;
       refresh();
+      // The engine reports idle only after all frame listeners return.
+      const write = gesture?.pending;
+      if (write) {
+        queueMicrotask(() => confirm(write));
+      }
       focus.presented();
     },
     interaction() {
@@ -394,7 +450,7 @@ export function connectQuestion(
           observer.observe(assets);
         }
       }
-      if (assets && gesture && !gesture.contact) {
+      if (assets && gesture && !gesture.contact && !gesture.pending) {
         return cancel();
       }
       refresh();
@@ -413,7 +469,7 @@ export function connectQuestion(
       notify('Linked ' + id + '.');
     },
     arm(next: Mode) {
-      const close = gesture?.kind === next;
+      const close = gesture?.kind === next && !gesture.pending;
       cancel();
       const frame = stable();
       if (close || contacts.size || !frame) {
@@ -431,17 +487,19 @@ export function connectQuestion(
       refresh();
     },
     center() {
+      cancel();
       const frame = stable();
       if (!frame || contacts.size) {
         return;
       }
-      cancel();
       if (view.read() !== frame) {
         return;
       }
       const { centerU: u, centerV: v } = frame.camera;
-      save({ placement: { kind: 'map', u, v }, column: false });
-      notify('Placed at the center.');
+      finish(frame, 'place', () => {
+        save({ placement: { kind: 'map', u, v }, column: false });
+        notify('Placed at the center.');
+      });
     },
     focus(id: string) {
       if (!question.targets.includes(id)) {
