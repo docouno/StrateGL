@@ -5,6 +5,7 @@ import { fitsWorldOrigin } from '../render/limits.js';
 import { packedLineCoordinate } from '../segment.js';
 import type { DiagramLayout, DiagramStep } from './diagram-model.js';
 import type { DiagramTopology } from './diagram-paths.js';
+import { fitsStepText, stepContour, type StepContour } from './diagram-contour.js';
 import { boundary, cellAt, CHUNK_SIZE, groundAxisRange, local, positiveEnd } from './grid.js';
 import type { Footprint, Point } from './model.js';
 import { preparePath, representablePath, type PathSegment } from './path.js';
@@ -34,6 +35,7 @@ export function textSize(line: BaseMetrics): Footprint {
 }
 
 export interface DiagramGeometry {
+  readonly contours: readonly StepContour[];
   readonly origin: Point;
   readonly spanU: number;
   readonly spanV: number;
@@ -184,9 +186,10 @@ function stepBounds(step: DiagramStep, label: BaseMetrics, base: Point): Box {
     id,
   } = step;
   const [width, height] = textSize(label);
-  const x = (width + 2 * padding) / w;
-  const y = (height + 2 * padding) / h;
-  check((step.shape === 'diamond' ? x + y : Math.max(x, y)) <= 1, `Text does not fit step ${id}`);
+  check(
+    fitsStepText(step, width + 2 * padding, height + 2 * padding),
+    `Text does not fit step ${id}`,
+  );
   positiveEnd(u, w, `${id}.width`);
   positiveEnd(v, h, `${id}.height`);
   return box(u - base.u, v - base.v, u - base.u + w, v - base.v + h);
@@ -493,13 +496,21 @@ function checkPacking(
   origin: Point,
   cols: number,
   rows: number,
-): void {
+): StepContour[] {
   // The root highlight follows the perimeter, split at every cell boundary.
-  let cost = cols * rows + 2 * (cols + rows) + layout.steps.length * 8 + topology.arrows.size * 4;
+  let cost = cols * rows + 2 * (cols + rows) + topology.arrows.size * 4;
   for (const label of labels) {
     cost += label.count;
   }
   check(cost <= diagramRowLimit, 'Diagram field, figures or text exceed row budget');
+  const contours = layout.steps.map((step) => {
+    const u = local(step.u, boundary(origin.u, cellAt(step.u, origin.u)));
+    const v = local(step.v, boundary(origin.v, cellAt(step.v, origin.v)));
+    const contour = stepContour(step, u, v);
+    cost += 2 * contour.vertices.length + (contour.bar ? 1 : 0);
+    check(cost <= diagramRowLimit, 'Diagram figures exceed row budget');
+    return contour;
+  });
   for (let i = 0; i < layout.segments.length; i++) {
     const { id, from, to } = layout.segments[i]!;
     const path = preparePath([from, to], origin, id)[0]!;
@@ -511,6 +522,7 @@ function checkPacking(
     checkEndpoint(origin, path, true, link.from, id);
     checkEndpoint(origin, path, false, link.to, id);
   }
+  return contours;
 }
 
 export function checkDiagramGeometry(
@@ -565,7 +577,7 @@ export function checkDiagramGeometry(
   const origin = { u: horizontal.start, v: vertical.start };
   const spanU = horizontal.span,
     spanV = vertical.span;
-  checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
+  const contours = checkPacking(layout, topology, labels, origin, horizontal.count, vertical.count);
   const axes = { u: horizontal, v: vertical };
   const validate = (grid?: PackedGrid) =>
     checkSpacing(layout, topology, lines, blocks, markers, axes, exits, grid);
@@ -603,5 +615,5 @@ export function checkDiagramGeometry(
   if (shifted) {
     gap = Math.min(gap, validate({ origin, base, steps }));
   }
-  return { origin, spanU, spanV, gap };
+  return { origin, spanU, spanV, gap, contours };
 }

@@ -262,8 +262,7 @@ async function cancelDiagramRun(page: Page) {
   );
   await button('Cancel benchmark').press('Enter');
   await waitIdle(page);
-  await expect(button('Run benchmark')).toBeFocused();
-  await expect(button('Run benchmark')).toBeInViewport({ ratio: 1 });
+  await expectRunFocus(page);
   const report = await downloadReport(page);
   expect(report.status).toBe('invalid');
   expect(report.reasons.join(' ')).toMatch(/cancel|abort/i);
@@ -273,32 +272,144 @@ async function cancelDiagramRun(page: Page) {
   return report;
 }
 
-test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
+async function cancelDuringImport(page: Page) {
+  // Cancel in the same task, before the import promise can resolve.
+  await page.getByRole('button', { name: 'Run benchmark' }).evaluate((run: HTMLButtonElement) => {
+    run.click();
+    document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+  });
+}
+
+async function expectRunFocus(page: Page) {
+  const run = page.getByRole('button', { name: 'Run benchmark', exact: true });
+  await expect(run).toBeFocused();
+  await expect(run).toBeInViewport({ ratio: 1 });
+  expect(
+    await run.evaluate((button) => {
+      const rect = button.getBoundingClientRect();
+      const scroll = button.closest('.controls-scroll')!.getBoundingClientRect();
+      return rect.top >= scroll.top && rect.bottom <= scroll.bottom;
+    }),
+  ).toBe(true);
+}
+
+test('keeps the original snapshot when a benchmark ends before the first replacement', async ({
   page,
 }) => {
-  await openApp(page, 'scene=routed-plan&drawer=controls');
-  const button = (name: string) => page.getByRole('button', { name, exact: true });
-  for (const name of ['Switch to B', 'Hold for review', 'No']) {
-    await button(name).press('Enter');
-  }
-  await waitIdle(page);
-  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
-  await cancelDiagramRun(page);
-  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
-  await expect(button('Hold for review')).toBeEnabled();
-  const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
-  expect(restored).toMatchObject({
-    stats: { viewMode: 'plan', visibleInstances: 5 },
-    selection: [],
-    focusedId: null,
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  // Lose focus during import, before the benchmark can install its first map.
+  await page.getByRole('button', { name: 'Run benchmark' }).evaluate((run: HTMLButtonElement) => {
+    run.click();
+    document.hasFocus = () => false;
   });
-  expect(restored.unit.x - restored.origin.x).toBe(48);
-  await button('No').press('Enter');
-  await waitIdle(page);
-  expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
-    restored.stats.submittedInstances + 12,
-  );
+  await expect(page.getByText(/Benchmark tab is not active/)).toBeVisible();
+  await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectRunFocus(page);
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  await edges.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(edges.getByRole('status')).toContainText('shown');
 });
+
+for (const scene of ['routed-plan', 'drakon']) {
+  test('clears the path on ' + scene + ' when cancelled during import', async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&drawer=controls');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const review = scene === 'drakon';
+    await button(review ? 'Guarded' : 'Switch to B').press('Enter');
+    const step = button(review ? 'Address to Process' : 'Hold for review');
+    await step.press('Enter');
+    await button(review ? 'Late' : 'No').press('Enter');
+    await waitIdle(page);
+    const before = await frame(page);
+    expect(before.selection).toHaveLength(1);
+    await cancelDuringImport(page);
+    await expect(button(review ? 'Off' : 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(step).toBeEnabled();
+    await waitIdle(page);
+    expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+    await expectRunFocus(page);
+    await expect(page.getByRole('link', { name: 'Download report' })).toHaveCount(0);
+  });
+
+  test(
+    'keeps watching ' + scene + ' when the benchmark returns the same controller',
+    async ({ page }) => {
+      await openApp(page, 'scene=' + scene + '&drawer=controls');
+      const id = scene === 'drakon' ? 'request' : 'check';
+      const run = page.getByRole('button', { name: 'Run benchmark' });
+      // Revocation drops later callbacks on the same controller.
+      await page.evaluate((id) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const stop = interaction.subscribe(() => {
+          if (interaction.selection.includes(id)) {
+            stop();
+            engine.setScene(null);
+          }
+        });
+      }, id);
+      await cancelDuringImport(page);
+      await expectRunFocus(page);
+      await waitIdle(page);
+      const point = await page.evaluate((id) => {
+        const engine = window.appTrace.engine!;
+        const b = engine.interaction.getTarget(id)!.bounds;
+        return engine.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+      }, id);
+      await page.mouse.click(point.x, point.y);
+      expect(await page.evaluate((id) => window.appTrace.readTarget!(id), id)).toBeNull();
+      await expect(page.getByText('Diagram unavailable.', { exact: true })).toBeVisible();
+      await expect(run).toBeDisabled();
+    },
+  );
+
+  test('starts the unchanged benchmark and restores a revised ' + scene, async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&drawer=controls');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const review = scene === 'drakon';
+    const step = review ? 'Address to Process' : 'Hold for review';
+    const trace = review ? 'Late' : 'No';
+    await button(review ? 'Guarded' : 'Switch to B').press('Enter');
+    await waitIdle(page);
+    const revised = await frame(page);
+    await button(step).press('Enter');
+    await button(trace).press('Enter');
+    await waitIdle(page);
+    await expect(button(trace)).toHaveAttribute('aria-pressed', 'true');
+    if (review) {
+      await expect(button('Follow to Process')).toBeVisible();
+    }
+    await cancelDiagramRun(page);
+    await expect(button(review ? 'Off' : 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(step)).toBeEnabled();
+    const restored = await frame(page);
+    expect(restored).toMatchObject({
+      stats: { viewMode: 'plan', visibleInstances: review ? 15 : 5 },
+      selection: [],
+      focusedId: null,
+    });
+    if (review) {
+      await expect(button('Guarded')).toHaveAttribute('aria-pressed', 'true');
+      await expect(button('Follow to Process')).toHaveCount(0);
+      expect(restored.origin).toEqual(revised.origin);
+      expect(restored.unit).toEqual(revised.unit);
+      await button('Late').press('Enter');
+      await waitIdle(page);
+      await expect(page.getByText('Visible map B')).toBeVisible();
+      expect((await frame(page)).stats.submittedInstances).toBeGreaterThan(
+        restored.stats.submittedInstances,
+      );
+      return;
+    }
+    expect(restored.unit.x - restored.origin.x).toBe(48);
+    await button('No').press('Enter');
+    await waitIdle(page);
+    expect(await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.submittedInstances)).toBe(
+      restored.stats.submittedInstances + 12,
+    );
+  });
+}
 
 test('restores a Mermaid sheet and its rejected draft separately after cancellation', async ({
   page,
@@ -348,6 +459,33 @@ test('restores a Mermaid sheet and its rejected draft separately after cancellat
   await client.send('HeapProfiler.collectGarbage');
   await client.detach();
   expect(await sheet.evaluate((ref) => ref.deref())).toBeUndefined();
+});
+
+test('keeps the Mermaid source available when rendering fails during measurement', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const field = page.getByRole('textbox', { name: 'Mermaid source' });
+  const draft = (await field.inputValue()) + '\nBAD';
+  await field.fill(draft);
+  await page.getByRole('button', { name: 'Apply', exact: true }).press('Enter');
+  await expect(page.getByRole('alert')).toContainText('Edit rejected');
+  await waitIdle(page);
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'clear', {
+      value() {
+        throw new Error('Draw failed');
+      },
+    });
+  });
+  const run = page.getByRole('button', { name: 'Run benchmark' });
+  await run.press('Enter');
+  await expect(page.getByText(/^Invalid run/)).toBeVisible();
+  await expect(run).toBeDisabled();
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await expect(field).toHaveValue(draft);
+  await expect(page.getByRole('alert')).toContainText('Copy the source');
 });
 
 test('watches the restored Mermaid sheet after a benchmark loses its controller', async ({

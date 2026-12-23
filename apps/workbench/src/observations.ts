@@ -30,6 +30,7 @@ export type WorkbenchObservation =
       preset: ScenePreset;
       nested?: PlacedScene;
       revision?: Plan['revision'];
+      diagram?: Plan['diagram'];
       /** Complete host input, including names hidden by the Labels control. */
       labels?: readonly MapLabel[];
       /** Per-view limit. A blended frame submits both views. */
@@ -91,10 +92,11 @@ export function observeScene(
   });
 }
 
-export function observePlan({ preset, diagram, revision }: Plan) {
+export function observePlan({ diagram, revision, preset }: Plan) {
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
+    diagram,
     revision,
     nodes: diagram.steps.length,
     edges: diagram.connections.length,

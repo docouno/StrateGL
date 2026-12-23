@@ -1,12 +1,13 @@
 import { finite } from '../finite.js';
 import { check, hasPlainObject, isArrayObject } from '../guards.js';
 import { measureLabel, type BaseMetrics } from '../labels/font.js';
-import type {
-  DiagramEnd,
-  DiagramLayout,
-  DiagramStep,
-  LayoutStrategy,
-  PlanDiagram,
+import {
+  diagramShapes,
+  type DiagramEnd,
+  type DiagramLayout,
+  type DiagramStep,
+  type LayoutStrategy,
+  type PlanDiagram,
 } from './diagram-model.js';
 import {
   checkDiagramGeometry,
@@ -69,8 +70,8 @@ function end(ref: DiagramEnd, where: string): DiagramEnd {
   };
 }
 
-function label(text: string, where: string): BaseMetrics {
-  const metrics = typeof text === 'string' ? measureLabel(text) : undefined;
+function label(text: string, where: string, remaining = diagramRowLimit): BaseMetrics {
+  const metrics = typeof text === 'string' ? measureLabel(text, remaining) : undefined;
   check(metrics !== undefined, `Empty or unsupported diagram text at ${where}`);
   return metrics;
 }
@@ -83,12 +84,16 @@ function step(row: DiagramStep, where: string): DiagramStep {
   check(hasPlainObject(row), `Invalid step at ${where}`);
   const id = readId(field(row, 'id', where), where);
   const shape = field(row, 'shape', id);
-  check(shape === 'diamond' || shape === 'rectangle', `Invalid shape of ${id}`);
+  check(typeof shape === 'string' && Object.hasOwn(diagramShapes, shape), `Invalid shape of ${id}`);
   const size = field(row, 'footprint', id);
   check(isArrayObject(size) && size.length === 2, `Invalid footprint of ${id}`);
   const footprint: Footprint = [field(size, 0, id), field(size, 1, id)];
   readFootprint(footprint, id, { spanU: 0, spanV: 0 });
   const [w, h] = footprint;
+  check(
+    shape === 'rectangle' || shape === 'diamond' || w >= 1.5 * h,
+    `Invalid aspect ratio of ${id}`,
+  );
   const ids = new Set<string>();
   const ports = rows(field(row, 'ports', id), id + '.ports', (port, at): Port => {
     check(hasPlainObject(port), `Invalid port at ${at}`);
@@ -102,10 +107,10 @@ function step(row: DiagramStep, where: string): DiagramStep {
       id,
       0,
     );
-    if (shape === 'diamond') {
+    if (shape !== 'rectangle') {
       check(
         p.side === 'uMin' || p.side === 'uMax' ? p.v === h / 2 : p.u === w / 2,
-        `Expected vertex port ${id}/${name}`,
+        `Expected a side midpoint (diamond vertex) for port ${id}/${name}`,
       );
     }
     return p;
@@ -180,10 +185,36 @@ export interface CheckedDiagram extends DiagramGeometry {
 function validate(layout: DiagramLayout, geometryRevision: number): CheckedDiagram {
   const diagram = capture(layout, geometryRevision);
   const topology = connectDiagram(diagram);
-  const labels = diagram.steps.map((s) => label(s.text, s.id));
+  // Reserve one cell and its rim, unsplit lines with highlights, shared
+  // arrowheads, all outlines and one required glyph per label. Geometry
+  // checks the actual cell grid and the cost of splitting the lines.
+  let extra = diagramRowLimit - 5 - 2 * diagram.segments.length - 4 * topology.arrows.size;
+  for (const { shape } of diagram.steps) {
+    extra -= diagramShapes[shape] + 1;
+  }
+  for (const { exit } of diagram.connections) {
+    if (exit) {
+      extra--;
+    }
+  }
+  check(extra >= 0, 'Diagram exceeds row budget before text measurement');
+  // Repeated labels can contain long runs of spaces. Measure each string
+  // once per validation, but charge its glyphs at every occurrence.
+  const measured = new Map<string, BaseMetrics>();
+  function takeLabel(text: string, where: string) {
+    let metrics = measured.get(text);
+    if (!metrics) {
+      metrics = label(text, where, extra + 1);
+      measured.set(text, metrics);
+    }
+    extra -= metrics.count - 1;
+    check(extra >= 0, 'Label exceeds glyph budget');
+    return metrics;
+  }
+  const labels = diagram.steps.map((s) => takeLabel(s.text, s.id));
   for (const { exit, id } of diagram.connections) {
     if (exit) {
-      labels.push(label(exit.text, id + '.exit'));
+      labels.push(takeLabel(exit.text, id + '.exit'));
     }
   }
   const geometry = checkDiagramGeometry(diagram, topology, labels);

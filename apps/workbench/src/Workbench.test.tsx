@@ -9,7 +9,8 @@ import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
 const openSessionMock = vi.fn<typeof openSession>();
-vi.mock('./session.js', () => ({
+vi.mock(import('./session.js'), async (original) => ({
+  ...(await original()),
   openSession: (...args: Parameters<typeof openSession>): ReturnType<typeof openSession> =>
     openSessionMock(...args),
 }));
@@ -85,7 +86,7 @@ describe('loading the benchmark', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(apply).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
-    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }));
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }), 'change');
   });
 
   it('applies deferred history navigation once and ignores a late import failure', async () => {

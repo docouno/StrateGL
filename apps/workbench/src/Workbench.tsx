@@ -1,6 +1,8 @@
 import {
+  type TouchEvent as ReactTouchEvent,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,7 +18,8 @@ import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { planStatus } from './plan-view.js';
+import { FollowAddress } from './ReviewControls.js';
+import { planStatus, type Plan } from './plan-view.js';
 import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
 
 // Leave room for both the 350 px drawer and the metrics table.
@@ -26,14 +29,24 @@ function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
 }
 
+// Keep the sheet in the button's own closure. A benchmark report can
+// retain callbacks from a Workbench render long after this visit ends.
+function PlanOverview({ session, plan }: { session: WorkbenchSession; plan: Plan }) {
+  return (
+    <button className="plan-overview" onClick={() => session.readPlan(plan)}>
+      Overview · Zoom in to read
+    </button>
+  );
+}
+
 function flowchartNotice(source: SourceState, backend: RenderBackendState) {
   if (source?.kind === 'unavailable') {
     return 'Diagram unavailable.';
   }
-  if (source?.kind !== 'diagram') {
+  if (source?.kind !== 'diagram' || !('branch' in source)) {
     return null;
   }
-  if (source.notificationError) {
+  if (source.error) {
     return 'Notification failed. ' + planStatus(source, backend);
   }
   return source.draft !== null || !source.shown || backend !== 'ready'
@@ -56,6 +69,33 @@ function writeLocation(settings: Settings) {
     '',
     location.pathname + serializeSettings(settings) + location.hash,
   );
+}
+
+// Changing presets can put a new control under a finger, even when
+// the touch started on the map or on a different kind of control.
+// The original node receives touchend even after removal. Cancel there
+// before the browser sends a mouse press and click to the new target.
+function finishTouch(event: TouchEvent) {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || target !== event.target) {
+    return;
+  }
+  target.removeEventListener('touchend', finishTouch);
+  target.removeEventListener('touchcancel', finishTouch);
+  if (event.type === 'touchend' && event.cancelable) {
+    const end = event.changedTouches[0]!;
+    const hit = document.elementFromPoint(end.clientX, end.clientY);
+    if (hit !== target && !target.closest('button, label, a')?.contains(hit)) {
+      event.preventDefault();
+    }
+  }
+}
+
+function guardTouchTarget({ target }: ReactTouchEvent) {
+  if (target instanceof HTMLElement) {
+    target.addEventListener('touchend', finishTouch);
+    target.addEventListener('touchcancel', finishTouch);
+  }
 }
 
 const importBenchmark = () => import('./benchmark.js');
@@ -104,6 +144,82 @@ export function Workbench({
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
 
+  const notice =
+    source && 'error' in source && (source.kind !== 'diagram' || 'trace' in source)
+      ? source.error
+      : null;
+  useLayoutEffect(() => {
+    // A longer alert shrinks the scroll area after the command already took focus.
+    if (notice) {
+      panel.current?.querySelector('.controls-scroll :focus')?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [notice]);
+
+  const updateSettings = useCallback(
+    (next: Settings, action: 'change' | 'navigate') => {
+      const previous = latest.current;
+      // A blur listener can navigate or change the incoming visit's theme.
+      latest.current = next;
+      if (action === 'change' || isPlan(next.scene)) {
+        writeLocation(next);
+      }
+      if (next.drawer !== previous.drawer || next.scene !== previous.scene) {
+        blurEditor(panel.current);
+        if (latest.current !== next) {
+          return;
+        }
+      }
+      // Both the automatic fit and a step command can measure the drawer
+      // synchronously while applying the incoming settings.
+      if (next.drawer !== previous.drawer) {
+        flushSync(() => setSettings(next));
+      } else {
+        setSettings(next);
+      }
+      if (latest.current === next && !measurement.current) {
+        session?.apply(next, action);
+      }
+    },
+    [session],
+  );
+
+  const change = useCallback(
+    (patch: Partial<Settings>) => {
+      if (measurement.current) {
+        return;
+      }
+      const previous = latest.current;
+      const next = { ...previous, ...patch };
+      if (isPlan(next.scene)) {
+        next.mode = 'plan';
+      } else {
+        if (isPlan(previous.scene) && !patch.mode) {
+          next.mode = mapMode.current;
+        }
+        mapMode.current = next.mode;
+      }
+      updateSettings(next, 'change');
+    },
+    [updateSettings],
+  );
+
+  const returnFocus = useCallback(() => {
+    const target = failed ? controlsButton.current : session?.surface;
+    target?.focus({ preventScroll: true });
+  }, [failed, session]);
+
+  const revealPlan = useEffectEvent((rightEdge: number) => {
+    setMetricsOpen(false);
+    // Close only if the drawer would obscure the sheet or step.
+    if (
+      settings.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= rightEdge
+    ) {
+      change({ drawer: 'closed' });
+    }
+    returnFocus();
+  });
   useEffect(() => {
     let owned: WorkbenchSession | null = null;
     let active = true;
@@ -129,17 +245,19 @@ export function Workbench({
             }
           },
           (next) => {
-            if (next?.kind === 'unavailable') {
-              blurEditor(panel.current);
-            }
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               flushSync(() => setSource(next));
             } else {
               setSource(next);
+              // A blur handler can publish a different source synchronously.
+              if (next.kind === 'unavailable') {
+                blurEditor(panel.current);
+              }
             }
           },
+          (rightEdge) => revealPlan(rightEdge),
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since
@@ -171,54 +289,14 @@ export function Workbench({
     [report],
   );
 
-  const updateSettings = useCallback((next: Settings) => {
-    if (next.drawer !== latest.current.drawer || next.scene !== latest.current.scene) {
-      blurEditor(panel.current);
-    }
-    latest.current = next;
-    setSettings(next);
-  }, []);
-
-  const change = useCallback(
-    (patch: Partial<Settings>) => {
-      if (measurement.current) {
-        return;
-      }
-      const previous = latest.current;
-      const next = { ...previous, ...patch };
-      if (isPlan(next.scene)) {
-        next.mode = 'plan';
-      } else {
-        if (isPlan(previous.scene) && !patch.mode) {
-          next.mode = mapMode.current;
-        }
-        mapMode.current = next.mode;
-      }
-      updateSettings(next);
-      writeLocation(next);
-      session?.apply(next);
-    },
-    [session, updateSettings],
-  );
-
-  const returnFocus = useCallback(() => {
-    const target = failed ? controlsButton.current : session?.surface;
-    target?.focus({ preventScroll: true });
-  }, [failed, session]);
-
   useEffect(() => {
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
-      if (isPlan(next.scene)) {
-        writeLocation(next);
-      } else {
+      if (!isPlan(next.scene)) {
         mapMode.current = next.mode;
       }
-      updateSettings(next);
-      if (!measurement.current) {
-        session?.apply(next, 'navigate');
-      }
+      updateSettings(next, 'navigate');
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -262,15 +340,11 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session, updateSettings]);
+  }, [change, failed, returnFocus, updateSettings]);
 
   function focusEntity(id: string) {
-    if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
+    if (!session?.focusSpecimen(id) || latest.current !== settings) {
       return;
-    }
-    // Choosing another specimen cancels any pending return to a hidden graph target.
-    if (session.engine.interaction.focusedId !== id) {
-      session.engine.interaction.setFocus(null);
     }
     const rect = session.surface.getBoundingClientRect();
     const cardPanel = panel.current?.getBoundingClientRect();
@@ -286,19 +360,6 @@ export function Workbench({
       change({ drawer: 'closed' });
       session.surface.focus({ preventScroll: true });
     }
-  }
-
-  function focusPlan(widthCss: number) {
-    setMetricsOpen(false);
-    // Close only if the drawer would obscure the centered sheet or step.
-    if (
-      settings.drawer !== 'closed' &&
-      panel.current &&
-      panel.current.getBoundingClientRect().left <= (window.innerWidth + widthCss) / 2
-    ) {
-      change({ drawer: 'closed' });
-    }
-    returnFocus();
   }
 
   async function benchmark() {
@@ -344,9 +405,19 @@ export function Workbench({
       }
     } finally {
       if (measurement.current === controller) {
+        const restore = started || initial.scene === 'routed-plan' || initial.scene === 'drakon';
+        // Fit the restored sheet beside the real drawer. Its commands belong
+        // to the new installation, so withdraw the old ones before it opens.
+        flushSync(() => {
+          if (restore) {
+            // A terminal failure may already have published read-only recovery text.
+            setSource((current) => (current?.kind === 'unavailable' ? current : null));
+          }
+          setRunning(false);
+        });
         measurement.current = null;
         try {
-          if (started) {
+          if (restore) {
             session.apply(latest.current, 'restore');
           } else if (latest.current !== initial) {
             session.apply(latest.current, 'navigate');
@@ -357,14 +428,12 @@ export function Workbench({
         if (started) {
           hud.setQuiet(false);
         }
-        flushSync(() => {
-          setReport(nextReport);
-          setRunning(false);
-        });
+        flushSync(() => setReport(nextReport));
         const run =
           session.engine.getStats().state === 'ready' && !runButton.current?.disabled
             ? runButton.current
             : null;
+        // The restored drawer starts at the top. Let focus reveal the button.
         (run ?? controlsButton.current)?.focus();
       }
     }
@@ -374,7 +443,9 @@ export function Workbench({
   const sourceKind = source?.kind;
   const available = isPlan(settings.scene)
     ? sourceKind === 'diagram'
-    : settings.scene !== 'precomputed' || mapState === 'ready';
+    : settings.scene === 'precomputed'
+      ? mapState === 'ready'
+      : sourceKind === 'placed' || sourceKind === 'graph';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
 
@@ -390,6 +461,9 @@ export function Workbench({
         ? 'Specimens will appear when the precomputed overview is ready.'
         : 'Precomputed overview is unavailable.';
     }
+    if (sourceKind === 'unavailable') {
+      return 'Scene unavailable. Choose another preset in Controls.';
+    }
     if (session?.specimenSource && (sourceKind === 'placed' || graph?.stage === 'ready')) {
       return null;
     }
@@ -401,7 +475,7 @@ export function Workbench({
   }
 
   const flowchart = !running && settings.scene === 'mermaid-flowchart';
-  const notice = flowchart && flowchartNotice(source, backend);
+  const footer = flowchart && flowchartNotice(source, backend);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const waiting = drawer === 'assets' && specimenMessage();
 
@@ -425,32 +499,48 @@ export function Workbench({
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
-    <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
+    <main
+      aria-label="StrateGL Workbench"
+      onFocusCapture={session?.checkAfterFocus}
+      onTouchStart={guardTouchTarget}
+      className={flowchart ? 'flowchart' : undefined}
+    >
       <div className="graph-host" ref={host} inert={running || failed} />
-      <h1 className="brand">
-        <span className="brand-symbol" aria-hidden="true">
-          ◇
-        </span>
-        StrateGL<span className="brand-product">Workbench</span>
-      </h1>
-      {notice && (
+      <header className="brand">
+        <h1>
+          <span className="brand-symbol" aria-hidden="true">
+            ◇
+          </span>
+          StrateGL<span className="brand-product">Workbench</span>
+        </h1>
+        {!running &&
+          backend === 'ready' &&
+          session &&
+          source?.kind === 'diagram' &&
+          'trace' in source && (
+            <FollowAddress
+              key={source.plan.diagram.geometryRevision}
+              session={session}
+              source={source}
+            />
+          )}
+      </header>
+      {footer && (
         <span className="plan-notice" role={showRecovery ? 'alert' : 'status'}>
-          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : notice}
+          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : footer}
         </span>
       )}
-      {!running && backend === 'ready' && source?.kind === 'diagram' && source.overview && (
-        <button
-          className="plan-overview"
-          onClick={() => {
-            const width = session?.readPlan();
-            if (width !== undefined) {
-              focusPlan(width);
-            }
-          }}
-        >
-          Overview · Zoom in to read
-        </button>
-      )}
+      {!running &&
+        backend === 'ready' &&
+        session &&
+        source?.kind === 'diagram' &&
+        source.overview && (
+          <PlanOverview
+            key={source.plan.diagram.containerId}
+            session={session}
+            plan={source.plan}
+          />
+        )}
       {running ? (
         <div className="run-state">
           <span role="status">Benchmark running</span>
@@ -503,6 +593,11 @@ export function Workbench({
                 onFocusEntity={focusEntity}
               />
             ))}
+          {drawer === 'controls' && notice && (
+            <p key={notice} className="source-error" role="alert">
+              {notice}
+            </p>
+          )}
           {drawer === 'controls' && (
             <div className="controls-scroll">
               <Controls
@@ -539,7 +634,6 @@ export function Workbench({
                   )
                 }
                 source={source}
-                onPlanFocused={focusPlan}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}
