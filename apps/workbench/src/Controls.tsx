@@ -257,7 +257,7 @@ export function Controls({
         {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
             'trace' in source ? (
-              <ReviewControls session={session} source={source} />
+              <ReviewControls session={session} source={source} disabled={backend !== 'ready'} />
             ) : (
               <PlanControls session={session} source={source} backend={backend} />
             )

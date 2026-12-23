@@ -201,6 +201,33 @@ it('clears a failed accent on the new document without reporting success', () =>
   commands.dispose();
 });
 
+it.each(['navigate', 'dispose'] as const)(
+  'does not republish a stale trace on %s during highlight cleanup',
+  (action) => {
+    const { commands, settings, highlight, view, published, source } = session();
+    published.length = 0;
+    highlight
+      .mockImplementationOnce(() => {
+        throw new Error('overlay');
+      })
+      .mockImplementationOnce(() => {
+        if (action === 'dispose') {
+          commands.dispose();
+        } else {
+          commands.apply({ ...settings, scene: 'mermaid-flowchart' }, 'navigate');
+        }
+      });
+    commands.review(view().plan, 'Retry');
+    expect(highlight).toHaveBeenLastCalledWith([]);
+    if (action === 'dispose') {
+      expect(published).toHaveLength(0);
+    } else {
+      expect(source()).toMatchObject({ plan: { preset: 'mermaid-flowchart' }, error: null });
+      commands.dispose();
+    }
+  },
+);
+
 it.each(['neither', 'both', 'failed', 'clear'] as const)(
   'withdraws commands on uncertain publication (%s)',
   (failure) => {

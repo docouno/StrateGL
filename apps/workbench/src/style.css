@@ -451,7 +451,11 @@ a:focus-visible,
 }
 .review-actions fieldset {
   margin-bottom: 10px;
+}
+.controls .review-actions,
+.review-actions fieldset:last-child {
   min-width: 0;
+  margin-bottom: 0;
 }
 .review-actions strong,
 .visits li::marker {

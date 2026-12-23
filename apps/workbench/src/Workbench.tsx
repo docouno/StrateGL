@@ -396,7 +396,8 @@ export function Workbench({
         // to the new installation, so withdraw the old ones before it opens.
         flushSync(() => {
           if (restore) {
-            setSource(null);
+            // A terminal failure may already have published read-only recovery text.
+            setSource((current) => (current?.kind === 'unavailable' ? current : null));
           }
           setRunning(false);
         });

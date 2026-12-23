@@ -41,7 +41,9 @@ export function FollowAddress({ session, plan }: { session: WorkbenchSession; pl
 export function ReviewControls({
   source,
   session,
+  disabled,
 }: {
+  disabled: boolean;
   source: ReviewView;
   session: WorkbenchSession;
 }) {
@@ -49,7 +51,12 @@ export function ReviewControls({
   const [restoreFocus, setRestoreFocus] = useState(false);
   const { branches, targets } = plan.algorithm;
   return (
-    <div key={plan.diagram.containerId} className="plan-actions review-actions">
+    <fieldset
+      key={plan.diagram.containerId}
+      className="plan-actions review-actions"
+      aria-label="Algorithm review"
+      disabled={disabled}
+    >
       <fieldset>
         <legend>Source</legend>
         <div className="choices">
@@ -146,6 +153,6 @@ export function ReviewControls({
           ))}
         </div>
       </fieldset>
-    </div>
+    </fieldset>
   );
 }

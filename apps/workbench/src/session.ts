@@ -192,19 +192,21 @@ export function openSession(
     }
   }
 
-  function publishInstalled(error: string | null = null, restored?: ForkView) {
+  function publishInstalled(error: string | null = null, restored?: PlanState) {
     if (prepared?.kind === 'diagram') {
       const plan = prepared;
       const view = { kind: 'diagram' as const, overview: false, shown: false, error };
       if (plan.preset === 'drakon') {
         publishPlan({ ...view, plan, trace: null });
       } else {
+        const editor =
+          plan.preset === 'mermaid-flowchart' && restored && 'draft' in restored ? restored : null;
         publishPlan({
           ...view,
           plan,
           branch: null,
-          draft: restored?.draft ?? null,
-          editError: restored?.editError ?? null,
+          draft: editor?.draft ?? null,
+          editError: editor?.editError ?? null,
         });
       }
     } else if (prepared?.kind === 'placed') {
@@ -562,15 +564,13 @@ export function openSession(
   }
 
   function installSource(settings: Settings, replace: boolean) {
-    const restored =
-      !replace &&
-      source?.kind === 'diagram' &&
-      'branch' in source &&
-      source.plan.preset === 'mermaid-flowchart'
-        ? source
-        : undefined;
+    const restored = !replace && source?.kind === 'diagram' ? source : undefined;
     const wasPrecomputed = prepared?.kind === 'precomputed';
-    if (!restored) {
+    if (restored) {
+      // Hide commands while keeping the document and our position ahead of
+      // any listeners that could revoke its controller before we hear them.
+      onSource(null);
+    } else {
       publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
     }
     if (!live()) {
@@ -765,10 +765,12 @@ export function openSession(
     if (!reason) {
       return view;
     }
-    if (interactionError(() => engine.setDiagramHighlight([]))) {
-      if (current(view.plan)) {
-        withdrawPlan(view.plan);
-      }
+    const failed = interactionError(() => engine.setDiagramHighlight([]));
+    if (!current(view.plan)) {
+      return null;
+    }
+    if (failed) {
+      withdrawPlan(view.plan);
       return null;
     }
     const error = (view.error ? view.error + ' ' : '') + 'Highlight failed. ' + reason;

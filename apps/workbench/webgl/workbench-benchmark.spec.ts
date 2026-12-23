@@ -272,6 +272,14 @@ async function cancelDiagramRun(page: Page) {
   return report;
 }
 
+async function cancelDuringImport(page: Page) {
+  // Cancel in the same task, before the import promise can resolve.
+  await page.getByRole('button', { name: 'Run benchmark' }).evaluate((run: HTMLButtonElement) => {
+    run.click();
+    document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+  });
+}
+
 async function expectRunFocus(page: Page) {
   const run = page.getByRole('button', { name: 'Run benchmark', exact: true });
   await expect(run).toBeFocused();
@@ -315,11 +323,7 @@ for (const scene of ['routed-plan', 'drakon']) {
     await waitIdle(page);
     const before = await frame(page);
     expect(before.selection).toHaveLength(1);
-    // Cancel in the same task, before the import promise can resolve.
-    await button('Run benchmark').evaluate((run: HTMLButtonElement) => {
-      run.click();
-      document.querySelector<HTMLButtonElement>('.run-state button')!.click();
-    });
+    await cancelDuringImport(page);
     await expect(button(review ? 'Off' : 'Clear')).toHaveAttribute('aria-pressed', 'true');
     await expect(step).toBeEnabled();
     await waitIdle(page);
@@ -327,6 +331,38 @@ for (const scene of ['routed-plan', 'drakon']) {
     await expectRunFocus(page);
     await expect(page.getByRole('link', { name: 'Download report' })).toHaveCount(0);
   });
+
+  test(
+    'keeps watching ' + scene + ' when the benchmark returns the same controller',
+    async ({ page }) => {
+      await openApp(page, 'scene=' + scene + '&drawer=controls');
+      const id = scene === 'drakon' ? 'request' : 'check';
+      const run = page.getByRole('button', { name: 'Run benchmark' });
+      // Revocation drops later callbacks on the same controller.
+      await page.evaluate((id) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const stop = interaction.subscribe(() => {
+          if (interaction.selection.includes(id)) {
+            stop();
+            engine.setScene(null);
+          }
+        });
+      }, id);
+      await cancelDuringImport(page);
+      await expectRunFocus(page);
+      await waitIdle(page);
+      const point = await page.evaluate((id) => {
+        const engine = window.appTrace.engine!;
+        const b = engine.interaction.getTarget(id)!.bounds;
+        return engine.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+      }, id);
+      await page.mouse.click(point.x, point.y);
+      expect(await page.evaluate((id) => window.appTrace.readTarget!(id), id)).toBeNull();
+      await expect(page.getByText('Diagram unavailable.', { exact: true })).toBeVisible();
+      await expect(run).toBeDisabled();
+    },
+  );
 
   test('starts the unchanged benchmark and restores a revised ' + scene, async ({ page }) => {
     await openApp(page, 'scene=' + scene + '&drawer=controls');
@@ -423,6 +459,33 @@ test('restores a Mermaid sheet and its rejected draft separately after cancellat
   await client.send('HeapProfiler.collectGarbage');
   await client.detach();
   expect(await sheet.evaluate((ref) => ref.deref())).toBeUndefined();
+});
+
+test('keeps the Mermaid source available when rendering fails during measurement', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const field = page.getByRole('textbox', { name: 'Mermaid source' });
+  const draft = (await field.inputValue()) + '\nBAD';
+  await field.fill(draft);
+  await page.getByRole('button', { name: 'Apply', exact: true }).press('Enter');
+  await expect(page.getByRole('alert')).toContainText('Edit rejected');
+  await waitIdle(page);
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'clear', {
+      value() {
+        throw new Error('Draw failed');
+      },
+    });
+  });
+  const run = page.getByRole('button', { name: 'Run benchmark' });
+  await run.press('Enter');
+  await expect(page.getByText(/^Invalid run/)).toBeVisible();
+  await expect(run).toBeDisabled();
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await expect(field).toHaveValue(draft);
+  await expect(page.getByRole('alert')).toContainText('Copy the source');
 });
 
 test('watches the restored Mermaid sheet after a benchmark loses its controller', async ({

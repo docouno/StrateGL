@@ -113,6 +113,60 @@ test('exposes an unavailable WebGL 2 context as a startup error', async ({ page 
   expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(0);
 });
 
+async function cycleContext(page: Page, whileLost?: () => Promise<void>) {
+  const frame = await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.frameId);
+  const extension = await page.evaluateHandle(() => {
+    const [context] = window.appTrace.contexts;
+    return context!.getExtension('WEBGL_lose_context')!;
+  });
+  await extension.evaluate((ext) => ext.loseContext());
+  await expect(hud(page)).toContainText('CONTEXT LOST');
+  expect(await exposedAtCenter(hud(page))).toBe(true);
+  await expect(hud(page)).not.toContainText('IDLE');
+  expect(await page.evaluate(() => window.appTrace.losses)).toBe(1);
+  await whileLost?.();
+  await extension.evaluate((ext) => ext.restoreContext());
+  await page.waitForFunction(
+    (previous) => (window.appTrace.frames.at(-1)?.stats.frameId ?? 0) > previous,
+    frame,
+  );
+  const restored = await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [context] = trace.contexts;
+    trace.losses = 0;
+    const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
+    trace.errors.length = 0;
+    return { states: trace.states, unexpected };
+  });
+  expect(restored.states.slice(-3)).toEqual(['lost', 'pending', 'ready']);
+  expect(restored.unexpected).toEqual([]);
+  await waitIdle(page);
+}
+
+test('disables review commands during context loss and restores the active trace', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=drakon&drawer=controls');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await button('Guarded').press('Enter');
+  await button('Retry').press('Enter');
+  await waitIdle(page);
+  const visits = page.getByRole('list', { name: 'Visits' }).getByRole('listitem');
+  const enabled = page.locator('.review-actions button:enabled');
+  const active = await enabled.count();
+  expect(active).toBeGreaterThan(0);
+  await cycleContext(page, async () => {
+    await expect(visits).toHaveCount(16);
+    await expect(page.locator('.review-actions button:disabled')).toHaveCount(active);
+  });
+  await expect(enabled).toHaveCount(active);
+  await expect(button('Guarded')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button('Retry')).toHaveAttribute('aria-pressed', 'true');
+  await expect(visits).toHaveCount(16);
+  await button('Off').press('Enter');
+  await expect(visits).toHaveCount(0);
+});
+
 for (const width of [1280, 360]) {
   test(`restores the same WebGL surface, graph and specimen after a real context loss at ${width}px`, async ({
     page,
@@ -123,7 +177,6 @@ for (const width of [1280, 360]) {
     await waitIdle(page);
     const canvas = page.locator('canvas');
     const original = await canvas.elementHandle();
-    const frame = await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.frameId);
     const before = await page.screenshot();
     const clip = await page.evaluate(() => {
       const preview = window.appTrace.previews[0]!;
@@ -132,31 +185,7 @@ for (const width of [1280, 360]) {
     const tile = await page.screenshot({ clip });
     expect(await imageColors(page, tile)).toBeGreaterThan(1);
 
-    const extension = await page.evaluateHandle(() => {
-      const [context] = window.appTrace.contexts;
-      return context!.getExtension('WEBGL_lose_context')!;
-    });
-    await extension.evaluate((ext) => ext.loseContext());
-    await expect(hud(page)).toContainText('CONTEXT LOST');
-    expect(await exposedAtCenter(hud(page))).toBe(true);
-    await expect(hud(page)).not.toContainText('IDLE');
-    expect(await page.evaluate(() => window.appTrace.losses)).toBe(1);
-    await extension.evaluate((ext) => ext.restoreContext());
-    await page.waitForFunction(
-      (previous) => (window.appTrace.frames.at(-1)?.stats.frameId ?? 0) > previous,
-      frame,
-    );
-    const restored = await page.evaluate(() => {
-      const trace = window.appTrace;
-      const [context] = trace.contexts;
-      trace.losses = 0;
-      const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
-      trace.errors.length = 0;
-      return { states: trace.states, unexpected };
-    });
-    expect(restored.states.slice(-3)).toEqual(['lost', 'pending', 'ready']);
-    expect(restored.unexpected).toEqual([]);
-    await waitIdle(page);
+    await cycleContext(page);
     expect(await original.evaluate((element) => element === document.querySelector('canvas'))).toBe(
       true,
     );
