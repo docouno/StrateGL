@@ -26,6 +26,29 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+## Edit a Mermaid flowchart
+
+Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the entire refund example fits beside the drawer at reading size. Follow **Expired?** to **Issue refund** or **Explain refusal**. Both routes end at **Notify buyer**.
+
+1. Choose **Issue refund · C** under **Go to step**. Trace **No → C**, then **Yes → D**. **Clear** removes the accent.
+2. In **Mermaid source**, replace `B -->|No| C[Issue refund]` with the following two lines and choose **Apply**.
+
+   ```text
+   B -->|No| X[Check order]
+   X --> C[Issue refund]
+   ```
+
+3. The path clears. The selection and focus move with C. Trace **No → X** through C to the merge. **Yes → D** still goes directly from D to the merge. To see the order change, swap the two lines leaving B. The first exit goes on the left.
+4. Append `E -.-> F[Finish]` and apply again. Focus returns to the source and the error identifies the unsupported line. Close the drawer and check the rejection notice below the drawing. Reopen **Controls**, change the arrow to `-->` and apply. Both paths now include **Finish**.
+
+Typing keeps the installed sheet and its commands active. The footer distinguishes an unapplied draft, a rejection and a revision waiting for its first frame. A notification failure is reported separately. Each attempt reserves a new revision number, so numbers can skip. The usual drawer shortcuts leave text editing keys alone.
+
+Use **Read plan** after zooming out. Choosing a step keeps both exits in view when the sheet fits. On smaller screens or wider sheets, the camera centers the chosen step at reading size. Pan to read text wider than the viewport. For a very long step ID, scroll within its button to read the full ID. On narrow screens, opening the metrics closes the drawer. Opening the drawer collapses the metrics.
+
+Changing the theme or drawer preserves the source. If rendering fails or Workbench loses track of the installed sheet, copy your text from the read-only field in **Controls** before leaving. Leaving the preset discards the text, even when you use browser history. Each visit starts with the original example. The URL never includes your edits. After a rendering failure, reload the page to restart Workbench. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
+
+Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared.
+
 ## Read a routed plan
 
 Open `/?scene=routed-plan&mode=plan&drawer=controls`. At 1280 × 720, follow **Ready?** down to **Apply** or right to **Skip**. Both routes meet before **Record result** and continue to **Done**. Under **Trace path**, try **Yes**, **No** and **Clear**. Only the chosen branch and the common tail should light up.
@@ -94,9 +117,9 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
-| `mode` | `isometric`, `plan` | `plan` for `routed-plan`, `isometric` otherwise |
+| `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart` and `routed-plan`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |

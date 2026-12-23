@@ -1,14 +1,12 @@
 import { useLayoutEffect, useRef } from 'react';
-import type { AssemblyRole, Engine, EngineInteraction, SpecimenPreview, ViewMode } from 'strategl';
-import { observePreviews } from './observations.js';
-import { specimenTargets, type SpecimenSource } from './scenes.js';
+import type { AssemblyRole, SpecimenPreview, ViewMode } from 'strategl';
+import { specimenTargets } from './scenes.js';
+import type { WorkbenchSession } from './session.js';
 import type { Settings } from './settings.js';
 import './assets.css';
 
 interface AssetsProps {
-  engine: Engine;
-  scene: SpecimenSource | null;
-  surface: HTMLElement;
+  session: WorkbenchSession;
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   onFocusEntity: (entityId: string) => void;
@@ -30,21 +28,11 @@ function title(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1).replaceAll('-', ' ');
 }
 
-function canPreview(engine: Engine, installation: EngineInteraction['installation']) {
-  // A map can cancel reads while React unmounts this strip. Revocation
-  // already removed its previews and there may be no active scene yet.
-  if (engine.interaction.installation !== installation) {
-    return false;
-  }
-  const { state, pyramid } = engine.getStats();
-  return state !== 'disposed' && state !== 'failed' && (!pyramid || pyramid.state === 'ready');
-}
-
-export function Assets({ engine, scene, surface, settings, onChange, onFocusEntity }: AssetsProps) {
+export function Assets({ session, settings, onChange, onFocusEntity }: AssetsProps) {
   const list = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLSpanElement>());
-  const catalog = engine.specimens;
-  const installation = engine.interaction.installation;
+  const { surface, specimenSource: scene } = session;
+  const catalog = session.engine.specimens;
   const targets = scene && specimenTargets(scene);
   const absent =
     settings.scene === 'precomputed'
@@ -53,15 +41,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 
-  useLayoutEffect(
-    () => () => {
-      if (canPreview(engine, installation)) {
-        engine.setPreviews([]);
-      }
-      observePreviews([]);
-    },
-    [engine, installation],
-  );
+  useLayoutEffect(() => () => session.setPreviews([]), [session]);
 
   useLayoutEffect(() => {
     const scrollport = list.current!;
@@ -105,9 +85,8 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
         }
       }
       const signature = JSON.stringify(views);
-      if (signature !== previous && canPreview(engine, installation)) {
-        engine.setPreviews(views);
-        observePreviews(views);
+      if (signature !== previous) {
+        session.setPreviews(views);
         previous = signature;
       }
     }
@@ -125,7 +104,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
       observer.disconnect();
       scrollport.removeEventListener('scroll', measure);
     };
-  }, [engine, installation, scene, surface, catalog, modes, previewTheme, lit, debug]);
+  }, [session, scene, surface, catalog, modes, previewTheme, lit, debug]);
 
   return (
     <section className="specimens" aria-label="Asset specimens">

@@ -156,13 +156,18 @@ test('keeps installed commands if a scene notification fails', async ({ page }) 
     return observed;
   });
   const scene = page.getByLabel('Scene preset');
-  await scene.selectOption('routed-plan');
+  await scene.selectOption('shared-corridors');
   await waitIdle(page);
-  expect(new URL(page.url()).searchParams.get('scene')).toBe('routed-plan');
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('shared-corridors');
   expect(await errors.jsonValue()).toEqual(['Selection observer failed']);
   await errors.dispose();
   await expect(page.getByRole('alert')).toHaveCount(0);
   await expect(button(page, 'Inner')).toHaveCount(0);
+  await button(page, 'A').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('A');
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
   await button(page, 'Yes').click();
   await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
 });
@@ -201,6 +206,76 @@ test('keeps map routes and authored paths separate on one surface', async ({ pag
   await waitIdle(page);
   expect((await frame(page)).stats.edgeHighlight).toEqual(docked.stats.edgeHighlight);
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+test('keeps edited flowcharts and map placements independent', async ({ page }) => {
+  await openApp(page, preset + '&placement=continuous');
+  const scene = page.getByLabel('Scene preset');
+  await button(page, 'Inner').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
+  await scene.selectOption('mermaid-flowchart');
+  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  const original = await editor.inputValue();
+  await editor.fill(original.replace('Issue refund', 'Send refund'));
+  await button(page, 'Apply').click();
+  await button(page, 'Send refund · C').click();
+  await button(page, 'No → C').click();
+  await waitIdle(page);
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+
+  await scene.selectOption('placement-modes');
+  await waitIdle(page);
+  await expect(editor).toHaveCount(0);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { viewMode: 'isometric', edgeHighlight: null },
+  });
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toMatchObject({
+    edgeId: 'Cross',
+    status: 'shown',
+  });
+
+  await scene.selectOption('mermaid-flowchart');
+  await expect(editor).toHaveValue(original);
+  await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+test('keeps the edited sheet usable when installing a placed map fails', async ({ page }) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const scene = page.getByLabel('Scene preset');
+  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  const draft = (await editor.inputValue()).replace('Issue refund', 'Send refund');
+  await editor.fill(draft);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const scene = args[0];
+      if (scene && typeof scene === 'object' && 'geometryRevision' in scene) {
+        engine.setScene = install;
+        args[0] = { ...scene, geometryRevision: -1 };
+      }
+      Reflect.apply(install, engine, args);
+    };
+  });
+  await scene.selectOption('placement-modes');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(scene).toHaveValue('mermaid-flowchart');
+  await expect(editor).toHaveValue(draft);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget?.('C'))).toBe(true);
+  await button(page, 'Apply').click();
+  await waitIdle(page);
+  await expect(button(page, 'Send refund · C')).toBeVisible();
 });
 
 for (const mode of ['plan', 'isometric'] as const) {

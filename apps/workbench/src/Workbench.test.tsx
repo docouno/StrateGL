@@ -108,7 +108,7 @@ describe('loading the benchmark', () => {
     const [, , hud, , onSource] = openSessionMock.mock.calls[0]!;
     await startRun(loading);
     apply.mockImplementationOnce(() => {
-      onSource({ kind: 'unavailable' });
+      onSource({ kind: 'restore-failed' });
       hud.state('ready');
       throw new Error('Rejected scene');
     });

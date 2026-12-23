@@ -190,11 +190,11 @@ it('withdraws temporary benchmark data until it can restore a rejected scene', (
   engine.setScene.mockImplementationOnce(reject);
   expect(() => session.apply(settings, 'restore')).toThrow('Rejected scene');
   expect(engine.setScene).toHaveBeenLastCalledWith(null);
-  expect(onSource).toHaveBeenLastCalledWith({ kind: 'unavailable' });
+  expect(onSource).toHaveBeenLastCalledWith({ kind: 'restore-failed' });
   const light = { ...settings, night: false };
   engine.setScene.mockImplementationOnce(reject);
   expect(() => session.apply(light)).toThrow('Rejected scene');
-  expect(onSource).toHaveBeenLastCalledWith({ kind: 'unavailable' });
+  expect(onSource).toHaveBeenLastCalledWith({ kind: 'restore-failed' });
   session.apply(light);
   expect(engine.setScene.mock.lastCall?.[0]).toHaveProperty('branches.0.mode', 'docked');
   expect(engine.setViewMode).toHaveBeenLastCalledWith('plan');

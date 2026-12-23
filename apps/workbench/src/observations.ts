@@ -11,7 +11,7 @@ import type {
   SpecimenPreview,
 } from 'strategl';
 import type { PyramidLocation } from 'strategl/layout';
-import type { RoutedPlan } from './routed-plan.js';
+import type { Plan } from './plan-view.js';
 import type { preparePreset } from './scenes.js';
 import type { ScenePreset, Settings } from './settings.js';
 
@@ -31,7 +31,7 @@ export type WorkbenchObservation =
       nested?: PlacedScene;
       placement?: Settings['placement'];
       geometryRevision?: number;
-      revision?: RoutedPlan['revision'];
+      revision?: Plan['revision'];
       /** Complete host input, including names hidden by the Labels control. */
       labels?: readonly MapLabel[];
       /** Per-view limit. A blended frame submits both views. */
@@ -107,10 +107,10 @@ export function observeScene(
   });
 }
 
-export function observePlan({ diagram, revision }: RoutedPlan) {
+export function observePlan({ preset, diagram, revision }: Plan) {
   observe({
     type: 'scene',
-    preset: 'routed-plan',
+    preset,
     revision,
     nodes: diagram.steps.length,
     edges: diagram.connections.length,

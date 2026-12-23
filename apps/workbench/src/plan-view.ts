@@ -1,46 +1,73 @@
-import type { Engine } from 'strategl';
+import type { Engine, RenderBackendState } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
-import type { Revision, RoutedPlan } from './routed-plan.js';
+import type { MermaidPlan } from './mermaid-plan.js';
+import type { RoutedPlan } from './routed-plan.js';
+
+export type Plan = RoutedPlan | MermaidPlan;
 
 export interface PlanState {
   kind: 'diagram';
-  plan: RoutedPlan;
+  plan: Plan;
+  shown: boolean;
+  draft: string | null;
   branch: 0 | 1 | null;
   overview: boolean;
-  error: string | null;
+  editError: string | null;
+  notificationError: string | null;
 }
 
-// setScene can notify listeners before returning, even when a listener
-// throws. The installed targets identify which names and paths are live.
-export function installedRevision(engine: Engine): Revision | null {
-  const skip = engine.interaction.getTarget('skip');
-  const hold = engine.interaction.getTarget('hold');
-  if (skip && !hold) {
-    return 'A';
+export function planStatus(
+  { plan, draft, editError, shown }: PlanState,
+  backend: RenderBackendState,
+) {
+  const change = draft === null ? '' : editError ? 'Draft rejected. ' : 'Unapplied draft. ';
+  const id = 'revision ' + plan.revision;
+  if (backend !== 'ready') {
+    return change + 'Image unavailable for ' + id + '.';
   }
-  if (hold && !skip) {
-    return 'B';
-  }
-  return null;
+  return change + (shown ? 'Showing ' + id + '.' : 'Installed ' + id + '. Waiting for a frame.');
 }
 
-export function readPlan(engine: Engine, host: HTMLElement, { diagram }: RoutedPlan, id?: string) {
+// A listener can throw after publication. Only the live targets identify
+// the installed document, even when an edit preserved every step ID.
+export function hasPlan(engine: Engine, plan: Plan) {
+  const id = plan.preset === 'mermaid-flowchart' ? plan.diagram.containerId : plan.branches[1].step;
   const { interaction } = engine;
-  const root = interaction.getTarget(diagram.containerId)!.bounds;
+  const target = interaction.getTarget(id);
+  if (interaction.installation || target?.storage !== 'snapshot') {
+    return false;
+  }
+  return plan.preset === 'mermaid-flowchart'
+    ? target.kind === 'container'
+    : target.kind === 'node' && target.containerId === plan.diagram.containerId;
+}
+
+export function readPlan(engine: Engine, host: HTMLElement, { diagram }: Plan, id?: string) {
+  const { interaction } = engine;
+  // History can request a reset while setScene is publishing another sheet.
+  const root = interaction.getTarget(diagram.containerId)?.bounds;
+  if (!root) {
+    return;
+  }
   const zoom = diagramReadingZoom;
   let bounds = root;
+  // A fractional label bound can put an exact fit just over an integer CSS pixel.
+  const tolerance = 1e-9;
   if (
-    id ||
-    (root.maxU - root.minU) * zoom > host.clientWidth ||
+    (root.maxU - root.minU) * zoom > host.clientWidth + tolerance ||
     // Keep the centered sheet clear of the top bar and bottom HUD.
-    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56
+    (root.maxV - root.minV) * zoom > host.clientHeight - 2 * 56 + tolerance
   ) {
     const focus = interaction.focusedId;
     const step =
       diagram.steps.find((s) => s.id === (id ?? focus)) ??
       diagram.steps.find((s) => interaction.selection.includes(s.id)) ??
       diagram.steps[0]!;
-    bounds = interaction.getTarget(step.id)!.bounds;
+    const target = interaction.getTarget(step.id);
+    if (!target) {
+      return;
+    }
+    bounds = target.bounds;
   }
   engine.flyTo(
     { centerU: (bounds.minU + bounds.maxU) / 2, centerV: (bounds.minV + bounds.maxV) / 2, zoom },

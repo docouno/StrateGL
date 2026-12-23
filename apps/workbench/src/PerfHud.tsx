@@ -42,7 +42,7 @@ export function PerfHud({
   const statusId = useId();
   const { maxInstances, frame, mapWarning, fps, p95 } = reading;
   const activity =
-    source?.kind === 'unavailable' && reading.activity === 'ready'
+    source?.kind === 'restore-failed' && reading.activity === 'ready'
       ? 'unavailable'
       : reading.activity;
   const blend = frame?.detailTransition;

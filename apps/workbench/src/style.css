@@ -73,6 +73,7 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 select:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
@@ -167,6 +168,7 @@ a:focus-visible {
   accent-color: var(--accent);
 }
 .map-jump input,
+.plan-actions textarea,
 .controls select {
   width: 100%;
   padding: 9px;
@@ -208,11 +210,34 @@ a:focus-visible {
 .plan-actions {
   margin-top: 16px;
 }
-.plan-steps {
+.plan-actions textarea {
+  min-width: 0;
+  resize: vertical;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  tab-size: 2;
+}
+.plan-actions fieldset,
+.plan-actions button {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.plan-actions p[role='alert'] {
+  color: #ffce99;
+  overflow-wrap: anywhere;
+}
+.plan-actions .draft-hint {
+  font-size: 12px;
+}
+.plan-choices {
   flex-wrap: wrap;
 }
-.plan-steps button {
+.plan-choices button {
   flex: 1 0 auto;
+  max-height: min(8rem, 40vh);
+  overflow: auto;
 }
 .plan-overview {
   position: absolute;
@@ -359,5 +384,56 @@ main > .workbench-error {
   .panel.open {
     width: min(350px, calc(100vw - 16px));
     bottom: 8px;
+  }
+}
+
+/* Reserve space for the notice even when panning a sheet past the viewport.
+   Text edits never resize the full-screen canvas or move the camera. */
+.flowchart {
+  --plan-footer: 44px;
+  background: var(--panel);
+}
+.flowchart .graph-host {
+  clip-path: inset(0 0 var(--plan-footer));
+}
+.flowchart .panel.open {
+  bottom: calc(var(--plan-footer) + 8px);
+}
+.flowchart .perf-hud {
+  left: max(8px, env(safe-area-inset-left));
+  bottom: max(calc((var(--plan-footer) - 34px) / 2), env(safe-area-inset-bottom));
+}
+.flowchart .brand,
+.plan-notice {
+  position: absolute;
+  inset: auto 16px 0 152px;
+  height: var(--plan-footer);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+  text-align: right;
+}
+.plan-notice {
+  color: #ffce99;
+  font-size: 13px;
+  line-height: 1.2;
+}
+.flowchart .brand:has(+ .plan-notice) {
+  display: none;
+}
+@media (min-width: 561px) {
+  .flowchart .plan-overview {
+    top: 16px;
+  }
+}
+@media (max-width: 480px) {
+  .flowchart {
+    --plan-footer: 64px;
+  }
+  .plan-notice {
+    right: 8px;
+    font-size: 12px;
   }
 }
