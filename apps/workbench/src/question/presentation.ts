@@ -96,12 +96,20 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       origin.y = drag.y;
     } else if (!column && placement.kind === 'map') {
       camera.project(placement.u, placement.v, 0, origin);
-      // Round trips through the ground plane can cross the included edges
-      // by a few floating-point units. Keep hit testing strictly half open.
-      if (origin.x < 0 && origin.x > -1e-8) {
+      // Adding the ground offset to a distant center loses precision.
+      // Bound the round trip in CSS pixels, for the saved marker only.
+      const error = Math.min(
+        1 / 64,
+        4 *
+          Number.EPSILON *
+          (widthCss +
+            heightCss +
+            camera.zoom * (Math.abs(camera.centerU) + Math.abs(camera.centerV))),
+      );
+      if (origin.x < 0 && origin.x >= -error) {
         origin.x = 0;
       }
-      if (origin.y < 0 && origin.y > -1e-8) {
+      if (origin.y < 0 && origin.y >= -error) {
         origin.y = 0;
       }
     } else {
@@ -117,6 +125,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     // Turn the action into the available space. The equal and opposite
     // translation of the handle keeps its center on the same ground point.
     const width = card.offsetWidth;
+    // Clip paths do not remove the action from the tab order. Withdraw
+    // the whole pin if the exposed strip cannot accommodate the card.
+    if (!drag && right < widthCss && right < width) {
+      pin.hidden = true;
+      return;
+    }
     const half = card.offsetHeight / 2;
     const left = x > right / 2 && x + width > right;
     const up = y > heightCss / 2 && y + half + width / 2 > heightCss;
@@ -164,7 +178,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         svg.replaceChildren();
         lines.clear();
       }
-      return;
+      return true;
     }
     svg.style.visibility = inside(camera, origin) ? '' : 'hidden';
     // Dragging or changing the card on a stationary map only moves the origins.
@@ -177,7 +191,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         }
       }
       if (read() !== frame) {
-        return;
+        return false;
       }
       linkedFrame = frame;
       linkedTargets = question.targets;
@@ -202,6 +216,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       line.x2.baseVal.value = to.x;
       line.y2.baseVal.value = to.y;
     }
+    return true;
   }
 
   function outline({ camera }: Frame, a: ScreenPoint, b: ScreenPoint) {
@@ -227,6 +242,8 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       layer.hidden = true;
       svg.replaceChildren();
       lines.clear();
+      ends.clear();
+      linkedFrame = linkedTargets = undefined;
     },
     dispose() {
       alive = false;

@@ -72,7 +72,7 @@ export function connectQuestion(
   function draw(frame: Frame) {
     const id = focus.marker(frame.camera);
     const target = id && anchors.exact(frame, id);
-    view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
+    return view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
   }
 
   function matches(frame: Frame, action: Gesture) {
@@ -92,27 +92,41 @@ export function connectQuestion(
     );
   }
 
+  function mapChanged() {
+    end();
+    notify('Map changed. Try again.');
+  }
+
   function refresh() {
     if (abort.signal.aborted || !question) {
       return;
     }
     const frame = view.read();
-    let add = null;
-    if (gesture && (!frame || !matches(frame, gesture))) {
-      end();
-      notify('Map changed. Try again.');
+    const selection = frame && selected(frame);
+    if (abort.signal.aborted) {
+      return;
     }
-    if (!frame) {
+    if (gesture && frame && !matches(frame, gesture)) {
+      mapChanged();
+    }
+    const ready = !!frame && draw(frame);
+    if (abort.signal.aborted) {
+      return;
+    }
+    if (!ready) {
+      if (gesture) {
+        mapChanged();
+      }
       focus.cancel();
       view.hide();
-    } else {
-      add = selected(frame);
-      if (abort.signal.aborted) {
-        return;
+      // A hit can invalidate the size and restore it in the same task.
+      // Ask for one new measurement on the transition to unavailable.
+      if (available?.ready) {
+        observer.unobserve(surface);
+        observer.observe(surface);
       }
-      draw(frame);
     }
-    const ready = !!frame;
+    const add = ready ? selection : null;
     const mode = gesture && gesture.kind !== 'drag' ? gesture.kind : null;
     if (
       !available ||
@@ -215,7 +229,9 @@ export function connectQuestion(
       view.outline(frame, start, at);
     } else if (action.kind === 'drag') {
       action.drag = { x: at.x + offset.x, y: at.y + offset.y };
-      draw(frame);
+      if (!draw(frame)) {
+        cancel();
+      }
     }
   }
 
@@ -342,6 +358,10 @@ export function connectQuestion(
   observer.observe(surface);
   observer.observe(layer);
   observer.observe(view.card);
+  // A translation or scale can move the host relative to Assets without
+  // changing any layout size or submitting a new frame.
+  const transform = new MutationObserver(refresh);
+  transform.observe(session.host, { attributeFilter: ['class', 'style'] });
   const stop = session.watchPresentation(visit, () => {
     clearedHover = false;
     refresh();
@@ -360,7 +380,15 @@ export function connectQuestion(
     display(next: Question, showLines: boolean, panel: HTMLElement | null) {
       question = next;
       lines = showLines;
-      assets = panel;
+      if (assets !== panel) {
+        if (assets) {
+          observer.unobserve(assets);
+        }
+        assets = panel;
+        if (assets) {
+          observer.observe(assets);
+        }
+      }
       if (assets && gesture && !gesture.contact) {
         return cancel();
       }
@@ -425,6 +453,7 @@ export function connectQuestion(
       stop();
       unsubscribe?.();
       observer.disconnect();
+      transform.disconnect();
       window.clearTimeout(afterResize);
       end();
     },

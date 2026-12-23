@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
-import { button, enable } from './question-fixture.js';
+import { button, center, drag, enable } from './question-fixture.js';
 
 const details = (page: Page) => button(page, 'Check deadlines · Details');
 
@@ -64,6 +64,29 @@ test('keeps both ends aligned when tabbing to an action at the viewport edge', a
   await checkLink(page, { x: 1207, y: 674 });
 });
 
+test('keeps a placed point on the included edge after zooming far from the origin', async ({
+  page,
+}) => {
+  await enable(page);
+  for (const [x, delta] of [
+    [640, 5000],
+    [30, -6675],
+  ] as const) {
+    await page.mouse.move(x, 360);
+    await page.mouse.wheel(0, delta);
+    await page.waitForFunction((d) => window.appTrace.wheelDelta === d, delta);
+    await waitIdle(page);
+  }
+  await button(page, 'Place').click();
+  await page.mouse.click(0, 352);
+  await expect(page.locator('.question-message')).toContainText('Placed on the map');
+  await expect(details(page)).toBeVisible();
+  expect(await center(page)).toEqual({ x: 0, y: 352 });
+  await page.evaluate(() => window.appTrace.engine!.panBy(-1, 0));
+  await waitIdle(page);
+  await expect(details(page)).not.toBeVisible();
+});
+
 test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
   test('keeps the included edge after projecting a placed ground point', async ({ page }) => {
@@ -113,6 +136,60 @@ test('exposes the icon above the HUD on a short surface', async ({ page }) => {
     await expect(page.getByRole('dialog')).toBeVisible();
     await page.keyboard.press('Escape');
   }
+});
+
+test('tracks the specimen boundary on a static transformed host and after collapse', async ({
+  page,
+}) => {
+  await enable(page);
+  await linkHall(page);
+  await drag(page, await center(page), { x: 850, y: 298 });
+  await button(page, 'Assets').click();
+  await waitIdle(page);
+  const host = page.locator('.graph-host');
+  const before = (await frame(page)).stats.frameId;
+  await host.evaluate((el: HTMLElement) => {
+    el.style.transform = 'translate(155px,0)';
+  });
+  const clip = (await page.locator('[data-preview-mode]').first().boundingBox())!;
+  const visible = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-layer {visibility:hidden!important}',
+  });
+  expect(await pixelDiff(page, visible, clear)).toBe(0);
+  expect((await frame(page)).stats.frameId).toBe(before);
+  await host.evaluate((el: HTMLElement) => {
+    el.style.transform = 'scale(0)';
+    window.appTrace.engine!.panBy(25, 4);
+  });
+  await waitIdle(page);
+  await host.evaluate((el: HTMLElement) => {
+    el.style.transform = '';
+  });
+  await expect(details(page)).toBeInViewport({ ratio: 0.98 });
+  await checkLink(page, { x: 875, y: 302 });
+});
+
+test('excludes a clipped action from keyboard navigation until Assets closes', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await enable(page);
+  await button(page, 'Place').click();
+  await page.mouse.click(3, 355);
+  await expect(details(page)).toBeVisible();
+  await details(page).focus();
+  await page.keyboard.press('d');
+  await expect(button(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.question-card button')).not.toBeFocused();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('.question-card button')).not.toBeFocused();
+  await page.getByRole('application').focus();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('.question-card button')).not.toBeFocused();
+  await button(page, 'Close panel').click();
+  await details(page).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
 });
 
 test('keeps specimen windows clear of cards, columns, messages and lines', async ({ page }) => {

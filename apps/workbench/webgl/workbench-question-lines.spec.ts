@@ -243,6 +243,59 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
   expect(await links(page)).toEqual(['hall']);
 });
 
+test('discards all stale endpoints when the surface changes during a hit', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await lines(page).check();
+  await button(page, 'Close panel').click();
+  await page.mouse.move(400, 200);
+  await waitIdle(page);
+  const before = (await frame(page)).stats.frameId;
+  const sample = await page.evaluateHandle(() => {
+    const engine = window.appTrace.engine!;
+    const host = document.querySelector<HTMLElement>('.graph-host')!;
+    const pick = engine.pickPresented.bind(engine);
+    let calls = 0;
+    const observed = { during: -1 };
+    engine.pickPresented = (id, x, y) => {
+      if (++calls !== 2) {
+        return pick(id, x, y);
+      }
+      engine.pickPresented = pick;
+      host.style.right = '90px';
+      const result = pick(id, x, y);
+      host.style.right = '';
+      queueMicrotask(() => {
+        observed.during = document.querySelectorAll('.question-lines line').length;
+      });
+      return result;
+    };
+    engine.panBy(44, 0);
+    return observed;
+  });
+  await waitIdle(page);
+  expect((await sample.jsonValue()).during).toBe(0);
+  const current = await frame(page);
+  expect(current.stats.frameId).toBe(before + 1);
+  const { project } = projection(current);
+  const rendered = page.locator('.question-lines line');
+  await expect(rendered).toHaveCount(7);
+  const endpoints = await rendered.evaluateAll((elements) =>
+    elements.map((line) => ({
+      id: line.getAttribute('data-target')!,
+      x: Number(line.getAttribute('x2')),
+      y: Number(line.getAttribute('y2')),
+    })),
+  );
+  for (const { id, x, y } of endpoints) {
+    const expected = project(...centers[id]!);
+    expect(x).toBeCloseTo(expected.x, 2);
+    expect(y).toBeCloseTo(expected.y, 2);
+  }
+  expect((await frame(page)).stats.frameId).toBe(current.stats.frameId);
+});
+
 test('keeps links aligned through host transforms and a withdrawn resize without a new frame', async ({
   page,
 }) => {
