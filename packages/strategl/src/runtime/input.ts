@@ -371,6 +371,7 @@ export function attachRuntimeInput(
     remember(x, y) {
       deferHover(true, x, y);
     },
+    needsHover: (hit) => needsHover(targetId(hit)),
     focus: () => navigation.focus(),
     abandon: (id) => navigation.abandon(id),
   });

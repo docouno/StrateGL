@@ -387,9 +387,10 @@ function bindLabels(
   previous?: ExplicitSceneBinding,
 ) {
   const input = readLabelInput(names, scene.snapshot);
+  // Reopening an editor can reuse the borrowed source with different working rows.
   return (
     input &&
-    bindOwners(input, scene, previous?.source === scene.source ? previous.labels : undefined)
+    bindOwners(input, scene, previous?.snapshot === scene.snapshot ? previous.labels : undefined)
   );
 }
 
@@ -709,7 +710,10 @@ export function installEngine(
   }
   const placement = createPlacementRuntime({
     scene: explicitScene,
-    ready: () => (!preparing || committedFrame) && !!input && canResolve(),
+    // A draw can be interrupted between committing the moved row and updating
+    // the keyboard order. Do not overwrite that pending move with another one.
+    ready: () =>
+      (!preparing || committedFrame) && !!input && !presentation?.publishing && canResolve(),
     active: () => !!input?.placement.active,
     begin: (id) => input!.placement.begin(id),
     cancel: () => input?.placement.cancel() ?? false,
@@ -3082,7 +3086,8 @@ export function installEngine(
         world === currentWorld &&
         !backendFailed()
       ) {
-        openSource(next, budget, nextWorld, false);
+        // The retiring gesture must see the incoming map and its live request.
+        mutate(() => openSource(next, budget, nextWorld, false));
       }
       return;
     }

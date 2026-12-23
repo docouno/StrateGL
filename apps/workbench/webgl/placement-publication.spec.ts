@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { checkErrors, placementPage, point, slot } from './placement-fixture.js';
+import { pyramidPage, ready } from './pyramid-fixture.js';
 import { startFrames } from './runtime-fixture.js';
 
 test.afterEach(checkErrors);
@@ -40,6 +41,63 @@ test('keeps controlled placement IDs out of the next graph after a clear', async
   const empty = { selection: [], hover: null };
   const active = { selection: ['n0'], hover: 'n0' };
   expect(result).toEqual({ before: active, cleared: empty, loaded: empty, confirmed: active });
+});
+
+test('starts the incoming map before notifying a cancelled grid gesture', async ({ page }) => {
+  await pyramidPage(page);
+  await ready(page);
+  const result = await page.evaluate(async (input) => {
+    const { engine, api, layout, step, ticks, canvas } = window.runtimeLab;
+    const { scene, calls } = window.pyramidLab;
+    const grid = layout.packScene(layout.layoutGraph(input));
+    const results = [];
+    for (const action of ['subscribe', 'pack', 'throw', 'clear']) {
+      let loading = false;
+      engine.setScene(grid, {
+        placement: {
+          baseKey: 'grid',
+          canMove: () => true,
+          onPreview(value) {
+            if (value?.reason === 'cancelled') {
+              loading = engine.getStats().pyramid?.state === 'loading';
+              if (action === 'subscribe') {
+                engine.interaction.subscribe(() => {});
+              } else if (action === 'pack') {
+                engine.setWorldPack(api.Prisms);
+              } else if (action === 'clear') {
+                engine.setScene(null);
+              }
+            } else if (!value && action === 'throw') {
+              throw new Error('Preview ended');
+            }
+          },
+        },
+      });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+      step();
+      const begin = engine.placement!.begin('n0');
+      step();
+      const before = calls.length;
+      let error = null;
+      try {
+        engine.setScene(scene, { lod: { maxInstances: 32_000 } });
+      } catch (reason) {
+        error = reason instanceof Error ? reason.message : String(reason);
+      }
+      await ticks(2);
+      const state = step().pyramid?.state ?? null;
+      const visible = canvas.style.visibility !== 'hidden';
+      results.push({ action, begin, loading, reads: calls.length - before, error, state, visible });
+    }
+    return results;
+  }, graph.input);
+  const opened = { begin: null, loading: true, reads: 1, state: 'ready', visible: true };
+  expect(result).toEqual([
+    { ...opened, action: 'subscribe', error: null },
+    { ...opened, action: 'pack', error: 'Pyramid scenes require a matching WorldPack' },
+    { ...opened, action: 'throw', error: 'Preview ended' },
+    { ...opened, action: 'clear', error: null, state: null, visible: false },
+  ]);
 });
 
 for (const [phase, gestures] of [

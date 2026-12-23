@@ -105,6 +105,82 @@ for (const mode of ['plan', 'isometric'] as const) {
   }
 }
 
+test('clears hover on leaving a lane without repeating the outside preview', async ({ page }) => {
+  await placementPage(page, { count: 4 });
+  await drag(page, await point(page, 1.5, 1.5), await point(page, 2.5, 3.5));
+  await step(page);
+  const held = await state(page);
+  expect(held).toMatchObject({ hover: 'root', preview: { reason: 'outside', target: null } });
+  await page.mouse.move(20, 20);
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    hover: null,
+    preview: held.preview,
+    count: held.count,
+  });
+  await page.mouse.up();
+  await step(page);
+  expect(await state(page)).toMatchObject(original);
+});
+
+for (const [adaptive, controlledHover] of [
+  [false, false],
+  [true, false],
+  [true, true],
+] as const) {
+  test(`tracks different hits with the same refused preview, adaptive=${adaptive}, controlledHover=${controlledHover}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { controlledHover, count: 4 });
+    const [start, a, b] = await page.evaluate((adaptive) => {
+      const { engine, layout, step } = window.runtimeLab;
+      const graph = layout.layoutGraph({
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'left', parentId: 'root' },
+          { id: 'right', parentId: 'root' },
+        ],
+        nodes: ['s', 'a', 'b'].map((id) => ({ id, containerId: id === 's' ? 'left' : 'right' })),
+        landmarks: [],
+        edges: [],
+      });
+      const scene = layout.packScene(graph);
+      engine.setScene(scene, {
+        placement: window.placementLab.options,
+        ...(adaptive && { lod: { maxInstances: 48_000 } }),
+      });
+      engine.fitBounds(scene.fragments[0]!.bounds, { paddingCss: 20, durationMs: 0 });
+      step();
+      return ['s', 'a', 'b'].map((id) => {
+        const { minU, minV } = engine.interaction.getTarget(id)!.bounds;
+        return engine.project(minU + 0.5, minV + 0.5, 0, { x: 0, y: 0 });
+      });
+    }, adaptive);
+    await drag(page, start!, a!);
+    await step(page);
+    const held = await state(page);
+    expect(held.preview).toMatchObject({ nodeId: 's', target: null, reason: 'unavailable' });
+    for (const [id, point] of [
+      ['b', b!],
+      ['a', a!],
+    ] as const) {
+      await page.mouse.move(point.x, point.y);
+      const frame = await step(page);
+      expect(await state(page)).toMatchObject({
+        hover: controlledHover ? null : id,
+        count: held.count,
+        preview: held.preview,
+      });
+      expect(await page.evaluate(() => window.placementLab.hovers.at(-1)?.next?.id)).toBe(id);
+      await page.mouse.move(point.x + 1, point.y);
+      expect(await step(page)).toMatchObject({ frameId: frame.frameId, idle: true });
+    }
+    await page.mouse.up();
+    await step(page);
+    expect(await state(page)).toMatchObject({ changes: [], preview: null, proposals: 0 });
+  });
+}
+
 for (const gesture of ['begin', 'release']) {
   test(`a specimen click interrupts a pending ${gesture} before the next frame`, async ({
     page,

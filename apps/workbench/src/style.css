@@ -518,6 +518,36 @@ main:has(> .placement-panel) {
     padding-block: 4px;
   }
 }
+@media (max-height: 239px) {
+  /* Use the heading's space for the HUD toggle. Keep its popover behind
+     the placement panel while a command there has focus. */
+  main:has(> .placement-panel) .brand {
+    display: none;
+  }
+  .placement-panel ~ .perf-hud {
+    position: absolute;
+    top: 10px;
+    bottom: auto;
+  }
+  .placement-panel ~ .perf-hud .perf-hud-toggle {
+    grid-row: 1;
+  }
+  .placement-panel {
+    max-height: 100%;
+  }
+  .placement-panel:focus-within {
+    z-index: 3;
+  }
+  .controls .placement-actions,
+  .placement-actions .placement-feedback [role='status'] {
+    gap: 2px;
+    font-size: 12px;
+    line-height: 1.25;
+  }
+  .placement-feedback:has([role='alert']) strong {
+    display: none;
+  }
+}
 @media (max-width: 560px) {
   .brand-product {
     display: none;

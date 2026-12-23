@@ -1,11 +1,4 @@
-import {
-  type TouchEvent,
-  useEffectEvent,
-  useLayoutEffect,
-  useRef,
-  useSyncExternalStore,
-} from 'react';
-import type { Engine } from 'strategl';
+import { type TouchEvent, useEffectEvent, useLayoutEffect, useRef } from 'react';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
 
 // A tap on the row can synthesize a click on a button that was disabled
@@ -40,24 +33,23 @@ export function PlacementFeedback({
 }
 
 export function PlacementActions({
-  engine,
   actions,
   editing,
   disabled,
   onEdit,
   onBegin,
   onReset,
+  onFinish,
 }: {
-  engine: Engine;
   actions: PlacementControls;
   editing: boolean;
   disabled: boolean;
   onEdit: (enabled: boolean) => void;
   onBegin: () => void;
   onReset: () => void;
+  onFinish: () => void;
 }) {
-  const { interaction, placement } = engine;
-  const { active, blocked, canUndo, error, hasChanges, message } = actions;
+  const { active, blocked, canUndo, error, hasChanges, id, message, place } = actions;
   const group = useRef<HTMLFieldSetElement>(null);
   const reveal = useEffectEvent(() => {
     const fieldset = group.current!;
@@ -81,9 +73,13 @@ export function PlacementActions({
     resize.observe(fieldset.closest('.placement-panel, .controls-scroll')!);
     return () => resize.disconnect();
   }, []);
-  const selection = useSyncExternalStore(interaction.subscribe, () => interaction.selection);
-  const id = selection.length === 1 ? selection[0] : undefined;
-  const place = id ? placement?.get(id) : null;
+  // A successful action removes or disables its button. Keep keyboard
+  // navigation on the map unless the user has already moved elsewhere.
+  function finish(button: HTMLButtonElement) {
+    if (document.activeElement === button || document.activeElement === document.body) {
+      onFinish();
+    }
+  }
   let summary = editing ? 'Drag or select a node' : 'Drag to pan';
   if (id && place) {
     const mode = !movable(id) ? 'Locked' : place.pinned ? 'Pinned' : 'Automatic';
@@ -111,9 +107,10 @@ export function PlacementActions({
         {hasChanges && (editing || blocked) && (
           <button
             disabled={active}
-            onClick={() => {
+            onClick={({ currentTarget }) => {
               if (actions.reset()) {
                 onReset();
+                finish(currentTarget);
               }
             }}
           >
@@ -137,11 +134,22 @@ export function PlacementActions({
           <button
             disabled={!active}
             onPointerDown={(event) => event.preventDefault()}
-            onClick={() => actions.cancel()}
+            onClick={({ currentTarget }) => {
+              if (actions.cancel()) {
+                finish(currentTarget);
+              }
+            }}
           >
             Cancel
           </button>
-          <button disabled={active || !canUndo} onClick={() => actions.undo()}>
+          <button
+            disabled={active || !canUndo}
+            onClick={({ currentTarget }) => {
+              if (actions.undo()) {
+                finish(currentTarget);
+              }
+            }}
+          >
             Undo
           </button>
         </div>

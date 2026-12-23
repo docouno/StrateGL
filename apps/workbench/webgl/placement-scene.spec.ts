@@ -594,6 +594,49 @@ for (const adaptive of [false, true]) {
     expect(result).toEqual({ count: 1, ids: ['n0', 'root', 'n0'], revision: 4 });
   });
 
+  test(`clears label positions when reopening a pinned grid, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive });
+    const counts = await page.evaluate(
+      ({ adaptive, target }) => {
+        const { engine, step, resetTrace, trace } = window.runtimeLab;
+        const { scene, options } = window.placementLab;
+        const editor = engine.placement!;
+        const move = editor.move('n0', target);
+        if (!move.ok) {
+          throw new Error(move.reason);
+        }
+        step();
+        const labels = [{ kind: 'node' as const, id: 'n0', text: 'Hi', priority: 10 }];
+        function draw() {
+          resetTrace();
+          step();
+          return trace.labelDraws.reduce((sum, draw) => sum + draw.instances, 0);
+        }
+        engine.setLabels(labels);
+        engine.flyTo({ centerU: 1.5, centerV: 29.25, zoom: 20 }, 0);
+        const before = draw();
+        engine.setScene(scene, {
+          placement: { ...options, initial: editor.save() },
+          routing: true,
+          labels,
+          ...(adaptive && { lod: { maxInstances: 48_000 } }),
+        });
+        // At y=7 only a label kept from the preceding frame would fit.
+        engine.setLabelsVisible(false);
+        engine.flyTo({ centerU: 1.5, centerV: 29.65, zoom: 20 }, 0);
+        const hidden = draw();
+        engine.setLabelsVisible(true);
+        return { before, hidden, visible: draw() };
+      },
+      { adaptive, target: slot(1, 19) },
+    );
+    expect(counts.before).toBeGreaterThan(0);
+    expect(counts.hidden).toBe(0);
+    expect(counts.visible).toBe(0);
+  });
+
   test(`keeps borrowed addresses while hits, labels and hover follow the working rows, adaptive=${adaptive}`, async ({
     page,
   }) => {

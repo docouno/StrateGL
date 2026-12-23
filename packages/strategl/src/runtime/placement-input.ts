@@ -50,6 +50,7 @@ interface SurfaceInput {
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
+  needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
   abandon(pointer: number): void;
 }
@@ -296,8 +297,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
   }
 
-  function show(s: Gesture, next: Destination): void {
-    if (!current(s) || sameDestination(s.intent, next)) {
+  function show(s: Gesture, next: Destination, over?: SurfaceSample | null): void {
+    if (!current(s)) {
+      return;
+    }
+    if (sameDestination(s.intent, next)) {
+      // Captured moves bypass normal hover handling. Different objects can
+      // produce the same refusal and thus no new preview to draw.
+      if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
+        host.invalidate();
+      }
       return;
     }
     s.intent = Object.freeze({
@@ -508,12 +517,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     s.x = x;
     s.y = y;
-    const next = locate(s, sample(s, x, y));
+    const over = sample(s, x, y);
+    const next = locate(s, over);
     if (s.choice && !sameDestination(s.choice, next)) {
       finish(s, 'cancelled');
       return;
     }
-    show(s, next);
+    show(s, next, over);
   }
 
   function press(

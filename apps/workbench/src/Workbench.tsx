@@ -529,13 +529,13 @@ export function Workbench({
   const placement = source?.kind === 'placed' ? source.placement : null;
   const placementActions = !running && !failed && session && placement && (
     <PlacementActions
-      engine={session.engine}
       actions={placement}
       editing={settings.edit}
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
       onBegin={closeNarrowPanel}
       onReset={() => session.apply(latest.current, 'reopen')}
+      onFinish={returnFocus}
     />
   );
   return (

@@ -1,4 +1,10 @@
-import type { PlacementEditor, PlacementOptions, PlacementReason, SceneOptions } from 'strategl';
+import type {
+  Engine,
+  PlacementEditor,
+  PlacementOptions,
+  PlacementReason,
+  SceneOptions,
+} from 'strategl';
 import type { LayoutTransaction, NodeSlot, PlacementState } from 'strategl/layout';
 
 // Change the base key if the fixture or its layout changes. Storage belongs to
@@ -54,12 +60,9 @@ function readPair(text: string | null): SavedPlacement | null {
   return pair;
 }
 
-export function createPlacementDemo(
-  editing: boolean,
-  editor: () => PlacementEditor,
-  refresh: () => void,
-) {
+export function createPlacementDemo(editing: boolean, engine: () => Engine, refresh: () => void) {
   let current: SavedPlacement | null = null;
+  let editor: PlacementEditor | null = null;
   let stored: string | null | undefined;
   let unsaved = false;
   let active = false;
@@ -118,7 +121,7 @@ export function createPlacementDemo(
       },
       onChange({ kind, transaction }) {
         current = {
-          state: editor().save(),
+          state: editor!.save(),
           transaction: kind === 'move' ? transaction : null,
         };
         const { nodeId, to } = transaction.forward;
@@ -131,13 +134,20 @@ export function createPlacementDemo(
     };
   }
 
+  function selected() {
+    const { selection } = engine().interaction;
+    return selection.length === 1 ? selection[0] : undefined;
+  }
+
   return {
     install<T>(open: (options: Pick<SceneOptions, 'placement'>) => T): T {
+      editor = null;
       if (!blocked) {
         try {
           return open({ placement: options() });
         } catch (failure) {
-          if (!current || !(failure instanceof RangeError)) {
+          // A subscriber may throw after the editor has already accepted the pins.
+          if (!current || !(failure instanceof RangeError) || editor) {
             throw failure;
           }
           blocked = true;
@@ -147,14 +157,27 @@ export function createPlacementDemo(
       }
       return open({});
     },
+    observe() {
+      // Remember the first editor even if another listener reopens the same
+      // layout with the same pins but a different policy or change handler.
+      editor ??= engine().placement;
+    },
+    get installed() {
+      return engine().placement === editor && (blocked ? !editor : !!editor);
+    },
+    selected,
     setEditing(enabled: boolean) {
       editing = enabled;
       if (!enabled && active) {
-        editor().cancel();
+        editor?.cancel();
       }
     },
     get controls() {
+      const owner = editor;
+      const id = selected();
       return {
+        id,
+        place: id ? owner?.get(id) : null,
         active,
         message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
@@ -164,7 +187,7 @@ export function createPlacementDemo(
         begin(id: string) {
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
-          const reason = editor().begin(id);
+          const reason = owner ? owner.begin(id) : 'unavailable';
           if (reason) {
             message = reasonText[reason];
             refresh();
@@ -172,19 +195,24 @@ export function createPlacementDemo(
           return !reason;
         },
         cancel() {
-          editor().cancel();
+          return owner?.cancel();
         },
         undo() {
-          if (!current || current.transaction === null) {
-            return;
+          if (!owner || !current || current.transaction === null) {
+            return false;
           }
-          const result = editor().undo(current.transaction);
+          const result = owner.undo(current.transaction);
           if (!result.ok) {
             message = reasonText[result.reason];
             refresh();
           }
+          return result.ok;
         },
         reset() {
+          if (owner !== engine().placement) {
+            refresh();
+            return false;
+          }
           const cleared = persist(null);
           if (!cleared) {
             refresh();

@@ -108,6 +108,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       sample: (x, y) => (host.visible ? sample(x, y) : null),
       owns: () => host.visible,
       remember() {},
+      needsHover: () => false,
       focus: () => host.focus(),
       abandon,
     },

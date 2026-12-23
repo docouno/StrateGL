@@ -1,6 +1,7 @@
 import type { BrowserContext, Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import type { LayoutTransaction, PlacementState } from 'strategl/layout';
+import { layoutGraph, packScene } from 'strategl/layout';
 import {
   connectApp,
   expect,
@@ -291,6 +292,94 @@ test('chooses a destination without diagnostics and restores automatic mode afte
   });
 });
 
+for (const replacement of ['read-only', 'editable', 'notification'] as const) {
+  test(
+    'checks the restored grid after interruption by a listener, case=' + replacement,
+    async ({ page }) => {
+      await openApp(page, plan + controls);
+      await moveAcross(page);
+      const record = await raw(page);
+      const preset = page.getByLabel('Scene preset');
+      await preset.selectOption('prisms-100');
+      await waitIdle(page);
+      // The replacement can even accept the same saved pin under the same key.
+      const snapshot = packScene(
+        layoutGraph(
+          {
+            containers: [{ id: 'Harbor', parentId: null }],
+            nodes: Array.from({ length: 65 }, (_, i) => ({
+              id: i ? 'n' + i : 'A',
+              containerId: 'Harbor',
+            })),
+            edges: [],
+            landmarks: [],
+          },
+          { minFreeSlots: 16 },
+        ),
+      );
+      const seen = await page.evaluateHandle(
+        ({ snapshot, replacement }) => {
+          const engine = window.appTrace.engine!;
+          const revisions: number[] = [];
+          const stop = engine.interaction.subscribe(() => {
+            if (engine.placement) {
+              stop();
+              revisions.push(engine.placement.revision);
+              if (replacement === 'notification') {
+                throw new RangeError('Listener interrupted');
+              }
+              const initial = engine.placement.save();
+              engine.setScene(
+                snapshot,
+                replacement === 'editable'
+                  ? { placement: { baseKey: initial.baseKey, initial, canMove: () => true } }
+                  : {},
+              );
+              revisions.push(engine.placement?.revision ?? -1);
+            }
+          });
+          return revisions;
+        },
+        { snapshot, replacement },
+      );
+      await preset.selectOption('placement');
+      expect(await raw(page)).toBe(record);
+      if (replacement === 'notification') {
+        expect(await seen.jsonValue()).toEqual([1]);
+        await position(page, 5, 17, true);
+        await expect(page.getByRole('alert')).toContainText(
+          'Notification failed. Listener interrupted',
+        );
+        await named(page, 'Undo').click();
+        await position(page, 1, 1, false);
+      } else {
+        expect(await seen.jsonValue()).toEqual([1, replacement === 'editable' ? 1 : -1]);
+        await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+        await expect(actions(page)).toHaveCount(0);
+        expect(await page.evaluate(() => window.appTrace.readTarget!('A'))).toBeNull();
+      }
+    },
+  );
+}
+
+test('retires a focused Undo if the grid was revoked before the keypress', async ({ page }) => {
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  const record = await raw(page);
+  await named(page, 'Undo').focus();
+  await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(actions(page)).toHaveCount(0);
+  expect(await raw(page)).toBe(record);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  await preset.selectOption('placement');
+  await position(page, 5, 17, true);
+  await expect(named(page, 'Undo')).toBeEnabled();
+});
+
 for (const scene of ['routed-plan', 'drakon']) {
   test('keeps the saved grid and undo when visiting ' + scene, async ({ page }) => {
     await openApp(page, plan + controls);
@@ -507,8 +596,40 @@ for (const drawer of ['closed', 'controls'] as const) {
     await page.keyboard.press('Enter');
     await position(page, 1, 1, false);
     expect((await saved(page)).state.revision).toBe(2);
+    const surface = page.getByRole('application');
+    await expect(surface).toBeFocused();
+    await named(page, 'Reset placement').press('Enter');
+    expect(await raw(page)).toBeNull();
+    await expect(surface).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect.poll(async () => (await frame(page)).focusedId).not.toBeNull();
   });
 }
+
+test('keeps a focused Reset and its refusal visible in a short window', async ({ page }) => {
+  await openApp(page, plan);
+  await moveAcross(page);
+  await page.evaluate((name) => localStorage.setItem(name, 'another tab'), key);
+  const reset = named(page, 'Reset placement');
+  await reset.focus();
+  for (const [width, height] of [
+    [320, 150],
+    [600, 221],
+    [760, 150],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await waitIdle(page);
+    await expect(reset).toBeFocused();
+    await expect(reset).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Enter');
+    const warning = actions(page).getByRole('alert');
+    await expect(warning).toContainText('Reload');
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    await expect(reset).toBeFocused();
+    await expect(reset).toBeInViewport({ ratio: 1 });
+    expect(await raw(page)).toBe('another tab');
+  }
+});
 
 test('keeps focused placement actions clear of expanded metrics', async ({ page }) => {
   await openApp(page, plan);
@@ -824,6 +945,7 @@ test('rejects a stale undo independently and preserves the record until an expli
   await position(page, 5, 17, true);
   await named(page, 'Undo').click();
   await expect(status(page)).toContainText('This move does not match the saved layout.');
+  await expect(named(page, 'Undo')).toBeFocused();
   expect(await raw(page)).toEqual(stale);
   await position(page, 5, 17, true);
 

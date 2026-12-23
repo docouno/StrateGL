@@ -5,6 +5,7 @@ import {
   type Engine,
   type PlanDiagram,
   type RenderBackendState,
+  type SceneOptions,
   type SceneSnapshot,
 } from 'strategl';
 import { refundExample as a } from './mermaid-source.js';
@@ -71,7 +72,9 @@ function renderer() {
   interaction.select.mockImplementation((id) => {
     interaction.selection = [id];
   });
-  function install(scene: PlanDiagram | SceneSnapshot | null) {
+  let placement: object | null = null;
+  function install(scene: PlanDiagram | SceneSnapshot | null, settings?: SceneOptions) {
+    placement = settings?.placement ? {} : null;
     targets.clear();
     if (!scene) {
       interaction.selection = [];
@@ -107,6 +110,9 @@ function renderer() {
       getStats: () => ({ state, frameId, frameAtMs: null, idle: true }),
       project: (u: number) => ({ x: u * 48, y: 0 }),
       interaction,
+      get placement() {
+        return placement;
+      },
       flyTo,
       setScene,
       setDiagramHighlight: highlight,

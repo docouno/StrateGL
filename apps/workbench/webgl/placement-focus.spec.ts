@@ -134,6 +134,62 @@ for (const adaptive of [false, true]) {
   });
 }
 
+for (const interrupt of ['undo', 'pack'] as const) {
+  test('publishes the moved position before a second edit after ' + interrupt, async ({ page }) => {
+    await placementPage(page);
+    await page.getByRole('application').focus();
+    const result = await page.evaluate(
+      ({ interrupt, first, second }) => {
+        const { engine, host, gl, step, api } = window.runtimeLab;
+        const { interaction, placement } = engine;
+        interaction.setFocus('n0');
+        const before = step().frameId;
+        const moved = placement!.move('n0', first);
+        if (!moved.ok) {
+          throw new Error(moved.reason);
+        }
+        const positions: number[] = [];
+        const stop = interaction.subscribe(() => {
+          const active = host.querySelector('[aria-activedescendant]')!;
+          const item = document.getElementById(active.getAttribute('aria-activedescendant')!)!;
+          positions.push(Number(item.getAttribute('aria-posinset')));
+        });
+        // Interrupt the first context check after the draw, before subscribers run.
+        const check = gl.isContextLost.bind(gl);
+        let early;
+        gl.isContextLost = () => {
+          if (engine.getStats().frameId > before) {
+            gl.isContextLost = check;
+            if (interrupt === 'pack') {
+              engine.setWorldPack(api.Prisms);
+            } else {
+              early = placement!.undo(moved.transaction);
+            }
+          }
+          return check();
+        };
+        step();
+        if (interrupt === 'pack') {
+          early = placement!.move('n1', second);
+        }
+        step();
+        const accepted = placement!.move('n1', second);
+        step();
+        stop();
+        return { positions, early, accepted };
+      },
+      { interrupt, first: slot(1, 19), second: slot(3, 19) },
+    );
+    expect(result.early).toEqual({ ok: false, reason: 'unavailable' });
+    expect(result.accepted.ok).toBe(true);
+    expect(result.positions).toEqual([99, 98]);
+    expect(await active(page)).toMatchObject({ id: 'n0', position: 98 });
+    await page.keyboard.press('Home');
+    await page.keyboard.press(']');
+    expect((await active(page)).id).toBe('n2');
+  });
+}
+
 for (const trigger of ['description', 'announcement'] as const) {
   test(`recomputes the unpublished selection after a scene change in the ${trigger}`, async ({
     page,

@@ -143,6 +143,22 @@ async function cycleContext(page: Page, whileLost?: () => Promise<void>) {
   await waitIdle(page);
 }
 
+test('uses the selection made while placement commands were disabled', async ({ page }) => {
+  await openApp(page, 'scene=placement&mode=plan&drawer=controls');
+  const choose = page.getByRole('button', { name: 'Choose destination' });
+  const placement = page.getByRole('group', { name: 'Node placement' });
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  await expect(placement.getByRole('status')).toContainText('A · (1, 1)');
+  await cycleContext(page, async () => {
+    await expect(choose).toBeDisabled();
+    await page.evaluate(() => window.appTrace.engine!.interaction.select('B'));
+  });
+  await expect(placement.getByRole('status')).toContainText('B · (3, 1)');
+  await choose.click();
+  await expect(placement.getByRole('status')).toContainText('B · Point inside a grid slot.');
+  await page.keyboard.press('Escape');
+});
+
 test('disables review commands during context loss and restores the active trace', async ({
   page,
 }) => {
