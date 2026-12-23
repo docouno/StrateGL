@@ -1,7 +1,16 @@
 import { expect, it } from 'vitest';
-import { createEdgeRouter, layoutGraph, type GraphLayout } from '../src/layout.js';
+import {
+  createEdgeRouter,
+  layoutGraph,
+  type GraphLayout,
+  type Container,
+  type Node,
+  type Port,
+} from '../src/layout.js';
 import { routeEdge } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Endpoint, type Region } from '../src/layout/route-index.js';
+
+import { checkGeometry } from './route-oracle.js';
 
 const root = { id: 'root', parentId: null };
 const a = { id: 'a', containerId: 'root' };
@@ -311,4 +320,78 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
   expect(() => observed.edges.get('other')).toThrow(/Unrelated/);
   expect(() => observed.ends.values()).toThrow(/scan/);
   expect(() => lca.parent).toThrow(/Above/);
+});
+
+it('crosses consecutive separated boundaries without rereading the nested prefix', () => {
+  function exercise(depth: number, axis: 'u' | 'v', open = false) {
+    const containers: Container[] = [root],
+      nodes: Node[] = [];
+    for (const name of ['a', 'b']) {
+      let parentId = 'root';
+      for (let i = 0; i < depth; i++) {
+        if (i) {
+          const id = 'side' + name + i;
+          containers.push({ id, parentId });
+          if (!open) {
+            const span = 5 * (depth - i) + 5;
+            nodes.push({
+              id: 'item' + id,
+              containerId: id,
+              footprint: axis === 'u' ? [1, span] : [span, 1],
+            });
+          }
+        }
+        containers.push({ id: name + i, parentId });
+        parentId = name + i;
+      }
+      const top = open && name === 'a';
+      const port: Port =
+        axis === 'v'
+          ? { id: 'p', side: 'uMax', u: 2, v: 1, z: 0 }
+          : { id: 'p', side: top ? 'vMin' : 'vMax', u: 1, v: top ? 0 : 2, z: 0 };
+      nodes.push({ id: name, containerId: parentId, footprint: [2, 2], ports: [port] });
+    }
+    const edge = {
+      id: 'ab',
+      weight: 0,
+      directed: true,
+      source: { entityId: 'a', portId: 'p' },
+      target: { entityId: 'b', portId: 'p' },
+    };
+    const layout = layoutGraph(
+      { containers, nodes, edges: [edge], landmarks: [] },
+      {
+        origin: { u: 0, v: 0, [axis]: 2 ** 52 },
+        padding: 1,
+        gap: open ? 5 : 1,
+        reserveRatio: 0,
+        minFreeSlots: 0,
+      },
+    );
+    const index = prepareRouteIndex(layout);
+    let reads = 0;
+    for (const { id } of containers) {
+      const { box } = index.ends.get(id)!.region;
+      for (const key of ['u', 'v'] as const) {
+        const value = box[key];
+        Object.defineProperty(box, key, {
+          get() {
+            reads++;
+            return value;
+          },
+        });
+      }
+    }
+    const result = routeEdge(index, 'ab');
+    expect(result.status).toBe(open ? 'routed' : 'blocked');
+    if (result.status === 'routed') {
+      checkGeometry(layout, edge, result.route.points);
+    }
+    return reads;
+  }
+  // Four times the depth, allowing for fixed work at the endpoints.
+  for (const axis of ['u', 'v'] as const) {
+    expect(exercise(96, axis)).toBeLessThan(5 * exercise(24, axis));
+  }
+  expect(exercise(96, 'u', true)).toBeLessThan(5 * exercise(24, 'u', true));
 });

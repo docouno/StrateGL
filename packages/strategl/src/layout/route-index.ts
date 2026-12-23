@@ -37,7 +37,10 @@ import {
 export interface Region extends Point {
   readonly box: Box;
   tile?: Tile;
-  envelope?: Box & { pair?: boolean };
+  envelope?: Box;
+  // The two endpoint paths can account for a whole parent or all
+  // multi-cell sites in a leaf, including on an unshifted map.
+  pair?: boolean;
   siteCount?: number;
   rows?: Row[];
   grid?: LayoutLeaf['grid'];
@@ -59,6 +62,9 @@ export function captureMargin<T>(
   boxOf: (child: T) => Box,
   pair: boolean = children.length === 2,
 ): void {
+  if (pair) {
+    parent.pair = true;
+  }
   if (!laneShift(parent, 'u') && !laneShift(parent, 'v')) {
     return;
   }
@@ -73,7 +79,7 @@ export function captureMargin<T>(
     right = Math.max(right, far(box, 'u'));
     bottom = Math.max(bottom, far(box, 'v'));
   }
-  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v, ...(pair && { pair }) };
+  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v };
 }
 
 export interface Endpoint extends Box {
@@ -510,12 +516,10 @@ export function buildRouteEnds(
     block.units++;
   });
 
-  const separated = !regions && ends?.get(root)?.region;
-  const shifted = separated && (laneShift(separated, 'u') || laneShift(separated, 'v'));
   for (const [id, { leaf, units, sites, region }] of blocks) {
     check(units > 0 || sites !== undefined || !children.has(id), 'Empty mixed block');
-    if (shifted) {
-      region!.siteCount = sites?.length ?? 0;
+    if (region && !regions) {
+      region.siteCount = sites?.length ?? 0;
     }
     const bottom = sites ? shelves(leaf, sites) : leaf.v;
     const { grid } = leaf;

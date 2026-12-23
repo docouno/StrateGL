@@ -65,6 +65,62 @@ export function first<T>(list: T[], before: (item: T) => boolean): number {
   return lo;
 }
 
+// Consecutive nested walls with no representable turn between them
+// form one straight crossing. Each level belongs to at most one run
+// per side on its physical branch.
+type Run = { chain: Region[]; cursor: [number, number] };
+type Runs = Map<Region, Partial<Record<Side, Run>>>;
+const wall = (r: Region, side: Side) =>
+  sign(side) < 0 ? r.box[axisOf(side)] : far(r.box, axisOf(side));
+function wallRuns(paths: Region[][]): Runs {
+  const byRegion: Runs = new Map();
+  for (const path of paths) {
+    for (const side of sides) {
+      let run: Run | undefined;
+      for (let j = path.length - 2; j >= 0; j--) {
+        const inner = path[j]!,
+          outer = path[j + 1]!;
+        if (advance(wall(inner, side), sign(side)) !== wall(outer, side)) {
+          run = undefined;
+          continue;
+        }
+        if (!run) {
+          run = { chain: [outer], cursor: [0, 0] };
+          byRegion.set(outer, { ...byRegion.get(outer), [side]: run });
+        }
+        run.chain.push(inner);
+        byRegion.set(inner, { ...byRegion.get(inner), [side]: run });
+      }
+    }
+  }
+  return byRegion;
+}
+
+// Outward, every remaining face contains the current interval. Inward,
+// the nested intervals shrink monotonically. Each end sweeps the face
+// with its own cursor and splits the interval only at a change of depth.
+function jump(run: Run, r: Region, side: Side, d: number, pos: number, scan: 0 | 1): Cut {
+  const key = across(axisOf(side));
+  const { chain } = run;
+  let stop = far(r.box, key);
+  let chosen = chain[0]!;
+  if (d !== sign(side)) {
+    let pointer = run.cursor[scan];
+    const inside = (x: Region) => x.box[key] < pos && pos < far(x.box, key);
+    while (pointer > 0 && !inside(chain[pointer]!)) {
+      pointer--;
+    }
+    while (chain[pointer + 1] && inside(chain[pointer + 1]!)) {
+      pointer++;
+    }
+    run.cursor[scan] = pointer;
+    chosen = chain[pointer]!;
+    const next = chain[pointer + 1];
+    stop = next && pos <= next.box[key] ? next.box[key] : far(chosen.box, key);
+  }
+  return { stop: advance(stop, -1), pass: chosen.parent!, skip: wall(chosen, side) };
+}
+
 // Locate a single crossed interval by descending the shelf index.
 // The two rows or boxes sharing a coordinate may both constrain a cut.
 function partition(
@@ -76,6 +132,8 @@ function partition(
   axis: Axis,
   d: number,
   entry: boolean,
+  runs: Runs | undefined,
+  scan: 0 | 1,
 ): Cut {
   const other = across(axis);
   for (;;) {
@@ -208,6 +266,10 @@ function partition(
         }
         const tile = region.tile;
         if (!tile) {
+          const run = runs?.get(region)?.[side];
+          if (run) {
+            return jump(run, region, side, d, pos, scan);
+          }
           return { stop: advance(stop, -1), pass: r };
         }
         const list = tile.sides[side],
@@ -279,7 +341,9 @@ export function reach(
   b: End,
   lca: Region,
   allowed: ReadonlySet<Region>,
+  paths?: Region[][],
 ): { points: Point[]; score: number; bends: number; cells: number } | undefined {
+  const collapsed = paths && wallRuns(paths);
   const ends = [a, b];
   function* enter(
     owner: Region,
@@ -289,6 +353,7 @@ export function reach(
     limit: number,
     slot: number | undefined,
     goal?: Passage,
+    scan: 0 | 1 = 0,
   ) {
     const other = across(axis);
     let lo = slot === undefined ? p[other] : pitch(p[other], slot),
@@ -298,7 +363,7 @@ export function reach(
       next = advance(next, d);
       const point = at(at(p, axis, next), other, lo);
       yield;
-      const cut = partition(lca, owner, allowed, ends, point, axis, d, !goal);
+      const cut = partition(lca, owner, allowed, ends, point, axis, d, !goal, collapsed, scan);
       // A cut classifies the exact probe. Its last lattice coordinate
       // can precede a fractional port inside the same open interval.
       hi = Math.min(hi, Math.max(lo, cut.stop));
@@ -397,7 +462,14 @@ export function reach(
     // Defer only clipped intervals. Never repeat an entire prefix.
     for (let radius = 0; queue.length; radius = Math.max(1, radius * 2)) {
       const deferred: Border[] = [];
-      const slack = (k: Axis) => (radius ? radius + range[k].margin : 0);
+      // Along a collapsed run, consume each projected interval in one
+      // sweep without clipping and revisiting prefixes.
+      const slack = (k: Axis) => {
+        if (collapsed?.size) {
+          return Infinity;
+        }
+        return radius ? radius + range[k].margin : 0;
+      };
       const low = (k: Axis) => range[k].low - slack(k);
       const high = (k: Axis) => range[k].high + slack(k);
       for (const border of queue) {
@@ -427,6 +499,7 @@ export function reach(
             limit,
             cell.grid?.[other],
             goal,
+            finish === a ? 1 : 0,
           );
           if (pass) {
             const { u, v } = pass.cell.low;

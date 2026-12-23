@@ -196,7 +196,9 @@ export class PyramidResidency {
   private remove(part: PyramidPart): void {
     const { byteLength, recordCount, partId } = part.ref;
     if (part.summary.kind === 'primary') {
-      delete this.regions.get(partId)!.envelope;
+      const region = this.regions.get(partId)!;
+      delete region.envelope;
+      delete region.pair;
     }
     this.parts.delete(partId);
     this.revisions.delete(partId);

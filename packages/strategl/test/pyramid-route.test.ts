@@ -554,6 +554,56 @@ it('keeps the normal beyond the last reserved or occupied slot', () => {
   }
 });
 
+it('rules out an isolated unit site on the shelves above the grid', () => {
+  for (const u of [2 ** 52, -(2 ** 52) - 64]) {
+    for (const minFreeSlots of [0, 1]) {
+      shiftedEdge(
+        [{ id: 'r', parentId: null }],
+        [
+          site('a', 'r', [2, 1], 'uMax', 2, 0),
+          site('b', 'r', [4, 1], 'vMin', 2, 0),
+          { id: 'other', containerId: 'r', footprint: [2, 1] },
+        ],
+        { origin: { u, v: 0 }, reserveRatio: 0, minFreeSlots },
+        7,
+      );
+    }
+  }
+});
+
+it('checks a straight crossing past a grid and between the only two children', () => {
+  const rooms = [
+    { id: 'r', parentId: null },
+    { id: 'A', parentId: 'r' },
+    { id: 'B', parentId: 'r' },
+  ];
+  const options = { padding: 1, gap: 4, reserveRatio: 0 };
+  for (const u of [1.25, 2]) {
+    for (const minFreeSlots of [0, 1]) {
+      shiftedEdge(
+        rooms,
+        [
+          site('a', 'A', [3, 2], 'vMin', u, 0),
+          site('b', 'B', [3, 3], 'vMax', u, 3),
+          ...(minFreeSlots
+            ? []
+            : ['A', 'B'].map((containerId) => ({ id: 'extra' + containerId, containerId }))),
+        ],
+        { ...options, minFreeSlots },
+        8,
+      );
+    }
+  }
+  // An unknown middle room would fit here. Both ends account for
+  // all physical children, even when one is a direct block.
+  shiftedEdge(
+    [rooms[0]!, rooms[2]!],
+    [site('a', 'r', [2, 1], 'uMin', 0, 0), site('b', 'B', [2, 1], 'uMax', 2, 0)],
+    { ...options, minFreeSlots: 0, gap: 7 },
+    9,
+  );
+});
+
 it('uses the known shelf above the unit grid for both ends on one leaf', () => {
   shiftedEdge(
     [{ id: 'r', parentId: null }],

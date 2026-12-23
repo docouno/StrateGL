@@ -263,7 +263,17 @@ export function rayPath(
       return [p, q];
     }
     if (!lca.rows) {
-      return separated(a, b, paths, key) ? [p, q] : undefined;
+      if (separated(a, b, paths, key)) {
+        return [p, q];
+      }
+      // A wide interval can still be clear beyond the last grid
+      // column or when both child rectangles are accounted for.
+      const view = separatedView(a, b, paths, lca);
+      if (!view) {
+        return;
+      }
+      lca = view.room;
+      paths = view.paths;
     }
     points = [p, q];
   }
@@ -941,7 +951,9 @@ function maskedRows(items: Item[], bounds: Box, size: number) {
     bottom = far(bounds, 'v');
   let top = bounds.v;
   function block(u: number, v: number, x: number, y: number) {
-    if (x - u >= size && y - v >= size) {
+    // A unit object belongs to the grid. Even a hidden site on
+    // these shelves must span at least two units in one dimension.
+    if (x - u >= size && y - v >= size && (x - u > 1 || y - v > 1)) {
       items.push({ box: { u, v, spanU: x - u, spanV: y - v } });
     }
   }
@@ -996,13 +1008,11 @@ function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
   if (a.temporary || b.temporary) {
     return;
   }
-  const room = { ...lca };
+  const { u, v, box, grid } = lca;
+  const room: Region = { u, v, box, depth: lca.depth, parent: undefined, grid: grid ?? null };
   if (!paths[0]!.length && !paths[1]!.length) {
     room.rows = siteRows(a, b);
     return { room, paths };
-  }
-  if (!lca.envelope) {
-    return;
   }
   const items: Item[] = [];
   const branches = [a, b].map((end, i) => {
@@ -1035,7 +1045,7 @@ function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
     }
     return branch.reverse();
   });
-  room.rows = lca.envelope.pair ? rows(items) : maskedRows(items, lca.envelope, 3);
+  room.rows = lca.pair ? rows(items) : maskedRows(items, lca.envelope ?? interior(lca), 3);
   return { room, paths: branches };
 }
 
@@ -1054,6 +1064,7 @@ export function parallelPath(
   accept: (points: Point[] | undefined, crossings?: LayoutContact[]) => Point[] | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
+  let separatedPaths: Region[][] | undefined;
   if (!lca.rows) {
     if (!shift || path) {
       return;
@@ -1064,6 +1075,7 @@ export function parallelPath(
     }
     lca = view.room;
     paths = view.paths;
+    separatedPaths = paths;
     const ray = accept(rayPath(a, b, paths, lca, doors));
     if (ray) {
       return ray;
@@ -1082,7 +1094,7 @@ export function parallelPath(
   let crossings: LayoutContact[] | undefined;
   if (!path && shift) {
     const allowed = new Set(paths.flat());
-    const route = reach(a, b, lca, allowed);
+    const route = reach(a, b, lca, allowed, separatedPaths);
     if (route) {
       crossings = doors && [];
       backup = accept(checkLegs(route.points, a, b, lca, allowed, crossings), crossings);
