@@ -1,5 +1,13 @@
 export type * from './layout/model.js';
-export type * from './layout/diagram-model.js';
+export type {
+  DiagramConnection,
+  DiagramEnd,
+  DiagramLayout,
+  DiagramSegment,
+  DiagramStep,
+  LayoutStrategy,
+  PlanDiagram,
+} from './layout/diagram-model.js';
 export type {
   Bounds,
   Chunk,

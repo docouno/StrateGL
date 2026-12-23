@@ -2677,9 +2677,16 @@ export function installEngine(
         // The installed sheet owns the text, even during setScene callbacks.
         const { slots, containerCount } = scene.targets;
         const slot = slots.get(id);
-        return slot === undefined
-          ? undefined
-          : scene.drawing.diagram.steps[slot - containerCount]?.text;
+        const step =
+          slot === undefined ? undefined : scene.drawing.diagram.steps[slot - containerCount];
+        // Opposite tips can carry identical text. Expose both the direction
+        // and the independent mark without assigning them a domain meaning.
+        if (step?.shape.startsWith('pentagon-')) {
+          const direction = step.shape.startsWith('pentagon-up') ? 'upward' : 'downward';
+          const mark = step.shape.endsWith('-marked') ? ' with crossbar' : '';
+          return step.text + ', ' + direction + ' pentagon' + mark;
+        }
+        return step?.text;
       },
     );
 

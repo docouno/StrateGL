@@ -20,6 +20,8 @@ Select an object, then change **Placement**. **Separated** leaves space for corr
 
 Changing placement updates the current URL in place for this preset only. Back and Forward apply the placement stored in each visited URL. Switching to another preset resets placement to **Separated**.
 
+Workbench gives each new local snapshot a distinct `geometryRevision`. It checks the revision and fragment address through [`getTarget()`](picking-and-focus.md) before enabling commands. This preserves IDs when two layouts contain the same objects. If a replacement fails, Workbench keeps the previous map when it can verify its identity. When leaving a diagram, a rejected map restores the sheet, selected steps and traced path. If a listener throws after installation, the controls follow the installed scene and display a notification error.
+
 ## Shared corridors
 
 Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The lines share the exit and pass on opposite sides of the shelf, crossing the chunk boundary at v = 16 on u = 2.5 and u = 12.5 respectively. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
@@ -58,6 +60,17 @@ Under **Go to step**, choose **Apply** with the pointer or keyboard. **Switch to
 Drag to pan and scroll to zoom. Below 48 CSS pixels per unit, choose **Overview · Zoom in to read** or **Read plan** to restore reading size. On a small screen the camera centers the focused or selected step, or the first step if necessary. Use the step buttons to visit the rest. These reading commands collapse the metrics panel. The drawer closes if it would obscure the destination.
 
 This preset always uses plan. Map names and edge routing controls apply again when you return to their maps. Running and cancelling the benchmark restores the current diagram revision with no path selected. Reloading or visiting the preset again starts at A. See the [diagram API](plan-diagrams.md) for admission limits and editing behavior.
+
+## Review a DRAKON algorithm
+
+Open `/?scene=drakon&mode=plan&drawer=controls` or choose **DRAKON · Review an algorithm**. Start in **Before** with the trace **Off**. Read the names from left to right. At **Retry?**, go down for **No** or turn right for **Yes**. The first path leads to **Process**. The second runs through **Wait** and returns to **Request**. Matching triangular flags mark that return. The accessible tree describes a branch name as a downward pentagon and an address as an upward pentagon. A crossbar closes each flag.
+
+1. Choose **Late**. A request for A completes after you open B. **Show A** replaces B. Switch to **Guarded** and follow **Cancelled?** to **Discard A**. B stays visible. With **Inverted**, the answer changes but the path stays the same.
+2. Try **Current** and **Retry**. Choose a numbered visit to center that step. In a short viewport, a question can sit above center to leave room for its lower answer. A repeated action appears twice in the list. Its line lights up once. **Off** clears the list and the accent.
+3. Choose **Fit** for the whole sheet or **Read** for 48 CSS pixels per unit. In short windows, Fit can place the sheet beside the controls to give the branches more space. **Branch names** and **Addresses** work even with the trace off. Click or tap an address on the sheet. The **Follow to** button shows its destination in the top left, in place of the Workbench heading. Choose that button to jump to the branch name. To do this by keyboard, choose **Request** under **Branch names**, press Shift + Down three times, then Space, Tab and Enter. Keyboard navigation brings hidden steps and their answers into view. On a small screen, **Read** focuses on a step if the full sheet would overlap the controls. Only the **Follow to Process** command takes you from the selected address to the **Process** heading. Tree order and [spatial focus](picking-and-focus.md) are independent of execution order.
+4. Try **Missing address** or **Unsupported loop**. Check the error and the name of the revision still on screen. In a short window, scroll the message independently of the controls. Select a valid source to continue.
+
+The [structured input, rules and expected results](drakon.md) belong to the Workbench example. It uses local data and makes no map requests. Changing the source recomputes the current case. Switching presets or reloading starts a fresh visit at **Before** and **Off**. Returning from a benchmark keeps the edition and resets the trace and selection.
 
 ## Progressive opening
 
@@ -117,9 +130,9 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
-| `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart` and `routed-plan`, `isometric` otherwise |
+| `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart`, `routed-plan` and `drakon`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
 | `night`, `mono` | `1` or `0` for dark theme and monochrome respectively | `1`, `0` |

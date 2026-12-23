@@ -32,6 +32,7 @@ export type WorkbenchObservation =
       placement?: Settings['placement'];
       geometryRevision?: number;
       revision?: Plan['revision'];
+      diagram?: Plan['diagram'];
       /** Complete host input, including names hidden by the Labels control. */
       labels?: readonly MapLabel[];
       /** Per-view limit. A blended frame submits both views. */
@@ -111,6 +112,7 @@ export function observePlan({ preset, diagram, revision }: Plan) {
   observe({
     type: 'scene',
     preset,
+    diagram,
     revision,
     nodes: diagram.steps.length,
     edges: diagram.connections.length,

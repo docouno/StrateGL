@@ -1,9 +1,21 @@
 import type { EdgeEnd, Footprint, Point, Port } from './model.js';
 
+// Mandatory rows per shape: base and focus perimeter plus one crossbar if marked.
+export const diagramShapes = {
+  rectangle: 8,
+  diamond: 8,
+  hexagon: 12,
+  'pentagon-up': 10,
+  'pentagon-down': 10,
+  'pentagon-up-marked': 11,
+  'pentagon-down-marked': 11,
+  capsule: 36,
+} as const;
+
 /** The point is the minimum corner of the bounding box. Port offsets start there. */
 export interface DiagramStep extends Point {
   readonly id: string;
-  readonly shape: 'rectangle' | 'diamond';
+  readonly shape: keyof typeof diagramShapes;
   readonly footprint: Footprint;
   readonly ports: readonly Port[];
   readonly text: string;

@@ -110,7 +110,7 @@ it.each([
   expect(serializeSettings(parseSettings(query))).toBe(query);
 });
 
-it.each(['routed-plan', 'mermaid-flowchart'])(
+it.each(['routed-plan', 'mermaid-flowchart', 'drakon'])(
   'canonicalizes %s in plan and retains map preferences',
   (name) => {
     const plan = parseSettings('?scene=' + name + '&mode=isometric&labels=0&names=multilingual');

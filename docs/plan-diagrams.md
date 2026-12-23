@@ -1,6 +1,6 @@
 # Routed plan diagrams
 
-Use a `PlanDiagram` when the application knows which steps connect, how to place them and which connections to trace. A sheet has one container, two step shapes and orthogonal strokes in the `plan` projection. The application supplies a synchronous layout function. StrateGL measures the text, checks the result, draws the sheet and handles interaction.
+Use a `PlanDiagram` when the application knows which steps connect, how to place them and which connections to trace. A sheet has one container, eight step shapes and orthogonal strokes in the `plan` projection. The application supplies a synchronous layout function. StrateGL measures the text, checks the result, draws the sheet and handles interaction.
 
 [Try the fork in Workbench](workbench.md#read-a-routed-plan). The [example strategy](../apps/workbench/src/routed-plan.ts) places a decision, two branches, a merge and a continuation from ordered data. The two branches share a final approach to the merge. Changing the title of one step makes that step wider and moves its neighbor.
 
@@ -33,6 +33,8 @@ For example, adding `E -.-> F[Finish]` on line 7 rejects the whole edit because 
 
 ## Draw two steps
 
+The [DRAKON adapter](drakon.md) shows how an application can assign meaning to the shapes, follow branches by name and derive a path from questions and answers. The engine receives a flat sheet and a set of connection IDs.
+
 Run the [standalone example](../packages/strategl/examples/plan-diagram.mjs) in Node from the repository root after `make setup`.
 
 ```sh
@@ -63,25 +65,40 @@ export function showPlan(host) {
 }
 ```
 
-Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
+Call `engine.setDiagramHighlight([])` to clear the path and `engine.dispose()` when leaving the view. Step names for assistive technology follow the **installed** revision automatically. They include the direction of a pentagon and the presence of a crossbar. To override them, use [accessibility.describeTarget](picking-and-focus.md#diagram-steps).
 
 ## Write a strategy
 
 Import `layoutDiagram`, `diagramReadingZoom` and the types from `strategl/layout`. The shared diagram types are also exported by `strategl`. A `LayoutStrategy<T>` takes the host's data and a context with `measure(text)`, and returns a `DiagramLayout`. `layoutDiagram(data, strategy, { geometryRevision: 1 })` calls the strategy once, copies its data and returns a checked `PlanDiagram` with `kind: 'diagram'`. The optional revision defaults to zero. Use a nonnegative safe integer and advance it when changing geometry. The result can be passed through `structuredClone`.
 
-The strategy owns placement and routing. Return the steps in the desired reading order. Give every table dense arrays and plain records with stable data properties. IDs are nonempty strings. Use finite world coordinates, increasing to the right and down. All heights above the sheet are zero.
+The strategy owns placement and routing. Return the steps in the application's reading order. Built-in [keyboard traversal](picking-and-focus.md#diagram-steps) uses spatial order. Give every table dense arrays and plain records with stable data properties. IDs are nonempty strings. Use finite world coordinates, increasing to the right and down. All heights above the sheet are zero.
 
 | Record | Required data and meaning |
 | --- | --- |
 | `DiagramLayout` | `containerId`, one or more `steps`, `segments` and `connections`. The latter two arrays may be empty. |
-| `DiagramStep` | `id`, `text`, `shape` (`'rectangle'` or `'diamond'`), minimum corner `u, v`, positive `footprint: [width, height]` and `ports`. Fractional dimensions are allowed. The container and steps share an ID namespace. |
-| `Port` | A step-local `id`, offsets `u, v`, `z: 0` and `side` (`uMin`, `uMax`, `vMin` or `vMax`). The point must lie on that side. At a rectangle corner, the side determines the outward direction. A diamond uses only the midpoints of its bounding sides. |
+| `DiagramStep` | `id`, `text`, `shape` (see [Step shapes](#step-shapes)), minimum corner `u, v`, positive `footprint: [width, height]` and `ports`. Fractional dimensions are allowed. The container and steps share an ID namespace. |
+| `Port` | A step-local `id`, offsets `u, v`, `z: 0` and `side` (`uMin`, `uMax`, `vMin` or `vMax`). The point must lie on that side. At a rectangle corner, the side determines the outward direction. All other shapes accept only the midpoints of their bounding sides. |
 | `DiagramSegment` | Unique `id` and two absolute points `from` and `to`, each with `u, v`. Change exactly one coordinate. |
 | `DiagramConnection` | Unique `id`, `source` and `target` with both `entityId` and `portId`, boolean `directed` and an ordered, nonempty array of segment IDs in `segments`. An optional `exit: { text, u, v }` specifies a label and its absolute center. |
 
 Segment and connection IDs have separate namespaces. A connection starts at its source port, goes straight out of that side and enters the target against its outward normal. Even an undirected connection follows the specified segment order and orientation. Endpoints must match exactly. Compute shared coordinates once and reuse them.
 
 Split strokes at junctions. Share a run by reusing the **same segment ID** in each connection. At an interior junction, the consecutive pairs used by the connections must link every incident stroke into one group. Two paths touching or crossing independently are invalid, even if both are split at the meeting point. A shared endpoint uses one named port and one marker choice. Use every segment. A single connection cannot double back, revisit a point, cross itself or pass through a step.
+
+## Step shapes
+
+Coordinates below start at the upper left of a step of width `w` and height `h`. The center stays at `(w/2, h/2)` for every shape. Except for rectangles and diamonds, the width must be at least `1.5 * h`. The protected area must contain the entire padded label.
+
+| `shape` | Outline | Protected area | Maximum rows |
+| --- | --- | --- | --- |
+| `rectangle` | Four bounding sides | `w × h` | 8 |
+| `diamond` | The four side midpoints | Inside the diamond | 8 |
+| `hexagon` | Horizontal edges inset by `h/4` at each end, tips at the left and right midpoints | `(w − h/2) × h` | 12 |
+| `pentagon-up`, `pentagon-down` | Top or bottom tip at the side midpoint. The shoulders sit `h/4` from that side. The opposite side is flat. | `w × (h/2)` | 10 |
+| `pentagon-up-marked`, `pentagon-down-marked` | Same perimeter, with a crossbar between the shoulders | `w × (h/2)` | 11 |
+| `capsule` | Two horizontal edges and two semicircles of radius `h/2`, each drawn with eight equal-angle chords | `(w − h) × h` | 36 |
+
+The row count covers both the base outline and a highlighted perimeter, plus one base row for a crossbar. Text and connections have separate costs. All vertices are fixed by the shape and footprint. The [DRAKON example](drakon.md) uses these geometric primitives to distinguish steps with the same text.
 
 ## Reserve space for reading
 
@@ -94,7 +111,7 @@ At `diagramReadingZoom` (48 CSS pixels per world unit), the type size is 16 CSS 
 
 These reservations use world distances at the reading zoom. The minimum clearance on an axis or between corners is the JavaScript value `8 / diagramReadingZoom`. The same minimum applies after packing step positions into chunks. A sheet has a half-unit outer margin. At higher zoom, text stays at 16 CSS pixels per em while shapes and arrow geometry grow. At zooms from 24 to 48 the text scales with the drawing. Below 24, text and arrowheads disappear. If the shortest segment or the nearest independent stroke clearance projects to less than 4 CSS pixels, all connections and their highlights disappear together. The request returns with the lines. Panning clips text at the viewport edge.
 
-Use this API for a bounded local sheet. The engine allows up to 32,000 segment references across connections and a separate total of 32,000 drawing rows. That total includes field cells, perimeter sections, outlines, split strokes, arrow wings, non-space glyphs and the maximum simultaneous highlights. Preparation checks pairs of shapes and strokes. Very sparse sheets can exceed the limit even with few steps. Choose a compact layout and representable coordinates. Validation rejects a collapsed chunk section or a lost clearance. When packing the sheet, the engine allows at most 2⁻¹⁶ world units per axis for a port mismatch or a reduction in the outer margin.
+Use this API for a bounded local sheet. The engine allows up to 32,000 segment references across connections and a separate total of 32,000 drawing rows. That total includes field cells, perimeter sections, step outlines and crossbars, split strokes, arrow wings, non-space glyphs and the maximum simultaneous highlights. Before measuring the returned drawing, validation reserves the outlines, unsplit strokes, arrow wings, one field cell with its perimeter and one glyph per label. When installing a drawing, the engine measures each distinct label once and shares its glyph offsets. Every occurrence counts toward the limit. Preparation checks pairs of shapes and strokes. Very sparse sheets can exceed the limit even with few steps. Choose a compact layout and representable coordinates. Validation rejects a collapsed chunk section or a lost clearance. When packing the sheet, the engine allows at most 2⁻¹⁶ world units per axis for a port mismatch or a reduction in the outer margin.
 
 ## Trace a path
 
@@ -110,6 +127,10 @@ Each successful installation clears the path and cancels pending taps, even with
 
 Clear interaction state when opening an unrelated document. When entering or leaving a diagram preset, Workbench first cancels any active graph or map. A cancellation handler can install another scene. Workbench stops map retries before the first read and calls `engine.setScene(null)` to detach the remaining controller. This keeps selection, focus, hover and listeners from crossing into the next document. Edits within a diagram keep the same controller.
 
-A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) looks for the `skip` or `hold` step in the routed example's `review` container. In the Mermaid example, every step ID can survive an edit. Workbench gives each candidate a unique container ID and checks that the live target is a container. Reserve those IDs for the corresponding documents throughout the session. A target lookup cannot distinguish different content published under the same container ID.
+A listener can throw after publication. Check which document is active before reporting a failed edit. The [Workbench session](../apps/workbench/src/session.ts) gives each candidate a unique container ID. It checks which of the previous and proposed containers is live, even when both sheets have the same steps. It also checks selection and focus before centering an address destination. Reserve those IDs for the corresponding documents throughout the session. A target lookup cannot distinguish different content published under the same container ID.
 
 Workbench waits for a new frame after each installation before calling the sheet visible. If a subscriber reinstalls the previous sheet during an edit, Workbench resets the path controls and keeps the rejected draft for correction. If that subscriber also replaced the interaction controller, Workbench reloads the identified sheet at reading size on a fresh controller. This lets the session subscribe before another listener can revoke the sheet. If the renderer fails, another source takes over or the document cannot be identified, Workbench disables document actions and keeps the Mermaid text available to copy.
+
+Local map presets can share the logical ID `root`. When switching back to a map, Workbench checks the last physical fragment against its live interaction target. Workbench gives that fragment a session-specific ID in the packed snapshot. For Shared corridors it names the lower container before layout so the router gets the canonical primary address. This check also works when the engine defers a nested notification or a benchmark stops before replacing the original map.
+
+For a progressive graph, Workbench verifies the installation token and all five version keys on progress events. This keeps specimen actions tied to the requested graph even if a listener interrupts the return from `setGraph`.

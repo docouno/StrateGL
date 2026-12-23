@@ -38,11 +38,12 @@ async function click(page: Page, point: ScreenPoint, id: string) {
   await expect.poll(async () => (await frame(page)).selection).toEqual([id]);
   const hit = await page.evaluate(() => window.appTrace.lastHit);
   const source = scene.nodes.find((node) => node.id === id);
+  const owner = source?.containerId ?? id;
   expect(hit).toMatchObject({
     source: 'pointer',
     kind: source ? 'node' : 'container',
     id,
-    fragmentId: 'p:' + (source?.containerId ?? id),
+    fragmentId: 'p:' + owner,
     ...(source && { containerId: source.containerId }),
   });
   return hit!;

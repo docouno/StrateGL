@@ -122,6 +122,7 @@ it.each([true, false])(
     expect(() => controller.select('n1')).toThrow();
     const info = controller.getTarget(id)!;
     expect(info).toMatchObject({
+      geometryRevision: first.targets.snapshot.geometryRevision,
       kind: landmark ? 'landmark' : 'node',
       containerId,
       fragmentIndex,

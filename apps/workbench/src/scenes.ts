@@ -16,6 +16,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from 'strategl/layout';
+import { drakonPlan } from './drakon/review.js';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
 import { placementGraph } from './placement-graph.js';
@@ -76,6 +77,9 @@ export function prepareSource(
   }
   if (scene === 'routed-plan') {
     return routedPlan('A', revision);
+  }
+  if (scene === 'drakon') {
+    return drakonPlan('Before', revision);
   }
   if (scene === 'precomputed') {
     return precomputedScene(onMapAbort);

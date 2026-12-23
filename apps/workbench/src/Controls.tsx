@@ -3,7 +3,8 @@ import { flushSync } from 'react-dom';
 import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
-import { planStatus } from './plan-view.js';
+import { ReviewControls } from './ReviewControls.js';
+import { planStatus, type ForkView } from './plan-view.js';
 import { isPlan, placements, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
@@ -72,32 +73,26 @@ function PlanControls({
   session,
   source,
   backend,
-  onFocused,
 }: {
   session: WorkbenchSession;
   backend: RenderBackendState;
-  source: Extract<SourceState, { kind: 'diagram' }>;
-  onFocused: ((widthCss: number) => void) | undefined;
+  source: ForkView;
 }) {
-  const { plan, draft, editError, notificationError } = source;
+  const { plan, draft, editError, error } = source;
   const editable = plan.preset === 'mermaid-flowchart';
+  // A new sheet cancels held presses, including the switch itself.
+  // Restore focus only if the button kept it through the edit.
+  const [restoreFocus, setRestoreFocus] = useState(false);
   const errorId = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
   function apply() {
     // A withdrawn sheet replaces the editor with a read-only copy. Commit
     // that change before deciding whether the old field can regain focus.
-    const width = flushSync(() => session.editPlan());
-    if (width === undefined) {
+    const accepted = flushSync(() => session.editPlan(plan));
+    if (!accepted) {
       // Native focus alone can scroll just the caret into view.
       editor.current?.scrollIntoView({ block: 'nearest' });
       editor.current?.focus();
-    } else {
-      onFocused?.(width);
-    }
-  }
-  function focus(width: number | undefined) {
-    if (width !== undefined) {
-      onFocused?.(width);
     }
   }
   return (
@@ -123,52 +118,63 @@ function PlanControls({
           {editError}
         </p>
       )}
-      {notificationError && <p role="alert">{notificationError}</p>}
+      {error && <p role="alert">{error}</p>}
       {editable && <p className="draft-hint">Edits last until you leave this example or reload.</p>}
-      <fieldset disabled={backend !== 'ready'}>
-        <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
-        <div className="choices">
-          {editable ? (
-            <button disabled={draft === null} onClick={apply}>
-              Apply
-            </button>
-          ) : (
-            <button onClick={() => session.editPlan()}>
-              Switch to {plan.revision === 'A' ? 'B' : 'A'}
-            </button>
-          )}
-          <button onClick={() => focus(session.readPlan())}>Read plan</button>
-        </div>
-      </fieldset>
-      <fieldset disabled={backend !== 'ready'}>
-        <legend>Trace path</legend>
-        <div className="choices plan-choices">
-          {([0, 1] as const).map((index) => (
+      <div key={plan.diagram.containerId}>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>{editable ? planStatus(source, backend) : 'Revision ' + plan.revision}</legend>
+          <div className="choices">
+            {editable ? (
+              <button disabled={draft === null} onClick={apply}>
+                Apply
+              </button>
+            ) : (
+              <button
+                autoFocus={restoreFocus}
+                onClick={(event) => {
+                  session.editPlan(plan);
+                  setRestoreFocus(event.currentTarget.matches(':focus'));
+                }}
+              >
+                Switch to {plan.revision === 'A' ? 'B' : 'A'}
+              </button>
+            )}
+            <button onClick={() => session.readPlan(plan)}>Read plan</button>
+          </div>
+        </fieldset>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>Trace path</legend>
+          <div className="choices plan-choices">
+            {([0, 1] as const).map((index) => (
+              <button
+                key={index}
+                aria-pressed={source.branch === index}
+                onClick={() => session.tracePlan(plan, index)}
+              >
+                {plan.branches[index].exit}
+                {editable && ' → ' + plan.branches[index].step}
+              </button>
+            ))}
             <button
-              key={index}
-              aria-pressed={source.branch === index}
-              onClick={() => session.tracePlan(index)}
+              aria-pressed={source.branch === null}
+              onClick={() => session.tracePlan(plan, null)}
             >
-              {plan.branches[index].exit}
-              {editable && ' → ' + plan.branches[index].step}
+              Clear
             </button>
-          ))}
-          <button aria-pressed={source.branch === null} onClick={() => session.tracePlan(null)}>
-            Clear
-          </button>
-        </div>
-      </fieldset>
-      <fieldset disabled={backend !== 'ready'}>
-        <legend>Go to step</legend>
-        <div className="choices plan-choices">
-          {plan.diagram.steps.map(({ id, text }) => (
-            <button key={id} onClick={() => focus(session.readPlan(id))}>
-              {text}
-              {editable && ' · ' + id}
-            </button>
-          ))}
-        </div>
-      </fieldset>
+          </div>
+        </fieldset>
+        <fieldset disabled={backend !== 'ready'}>
+          <legend>Go to step</legend>
+          <div className="choices plan-choices">
+            {plan.diagram.steps.map(({ id, text }) => (
+              <button key={id} onClick={() => session.readPlan(plan, id)}>
+                {text}
+                {editable && ' · ' + id}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      </div>
     </div>
   );
 }
@@ -189,7 +195,6 @@ export function Controls({
   source,
   onRevoke,
   onReopen,
-  onPlanFocused,
 }: {
   settings: Settings;
   session: WorkbenchSession | null;
@@ -203,7 +208,6 @@ export function Controls({
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
-  onPlanFocused?: (widthCss: number) => void;
   onRun: () => void;
   download: string | null;
   status: string | null;
@@ -215,9 +219,9 @@ export function Controls({
   const failed = backend === 'failed';
   const saved = source?.kind === 'restore-failed' ? source.saved : null;
   const recoveryText =
-    saved?.plan.preset === 'mermaid-flowchart'
+    saved && 'draft' in saved && saved.plan.preset === 'mermaid-flowchart'
       ? (saved.draft ?? saved.plan.text)
-      : source?.kind === 'unavailable'
+      : source?.kind === 'unavailable' && 'text' in source
         ? source.text
         : null;
   const preparing =
@@ -276,12 +280,11 @@ export function Controls({
         )}
         {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (
-            <PlanControls
-              session={session}
-              source={source}
-              backend={backend}
-              onFocused={onPlanFocused}
-            />
+            'trace' in source ? (
+              <ReviewControls session={session} source={source} disabled={backend !== 'ready'} />
+            ) : (
+              <PlanControls session={session} source={source} backend={backend} />
+            )
           ) : recoveryText !== null ? (
             <div className="plan-actions">
               {!saved && (

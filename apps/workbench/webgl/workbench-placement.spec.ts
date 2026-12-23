@@ -137,15 +137,8 @@ test('follows the published map when an interaction subscriber throws', async ({
   await selectMarker(page);
   await button(page, 'Cross').click();
   await waitIdle(page);
-  const errors = await page.evaluateHandle(() => {
-    const observed: string[] = [];
+  await page.evaluate(() => {
     const failure = new Error('Interaction subscriber failed');
-    window.addEventListener('error', (event) => {
-      if (event.error === failure) {
-        observed.push(failure.message);
-        event.preventDefault();
-      }
-    });
     const { interaction } = window.appTrace.engine!;
     let replaced = false;
     const stop = interaction.subscribe(() => {
@@ -154,7 +147,7 @@ test('follows the published map when an interaction subscriber throws', async ({
         throw failure;
       }
       if (
-        interaction.getTarget('direct') &&
+        interaction.getTarget('bar') &&
         !interaction.selection.length &&
         interaction.focusedId === 'marker'
       ) {
@@ -165,7 +158,6 @@ test('follows the published map when an interaction subscriber throws', async ({
         throw failure;
       }
     });
-    return observed;
   });
   await button(page, 'Separated').click();
   await waitIdle(page);
@@ -175,23 +167,29 @@ test('follows the published map when an interaction subscriber throws', async ({
     selection: ['marker'],
     stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
   });
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
   // The next preset also contains marker. Clearing selection notifies
-  // the subscriber after installation and before focus is reset.
+  // the subscriber before installation and before focus is reset.
   const scene = page.getByLabel('Scene preset');
   await scene.selectOption('nested-graph');
   await waitIdle(page);
   expect(new URL(page.url()).searchParams.get('scene')).toBe('nested-graph');
   expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
   await scene.selectOption('shared-corridors');
   await waitIdle(page);
   expect(new URL(page.url()).searchParams.get('scene')).toBe('shared-corridors');
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
   await expect(button(page, 'Inner')).toHaveCount(0);
   await button(page, 'A').click();
   await waitIdle(page);
   expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('A');
-  expect(await errors.jsonValue()).toEqual(Array(3).fill('Interaction subscriber failed'));
-  await errors.dispose();
 });
 
 for (const fromMap of [true, false]) {
@@ -207,32 +205,24 @@ for (const fromMap of [true, false]) {
       await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
     }
     await waitIdle(page);
-    const errors = await page.evaluateHandle((fromMap) => {
+    await page.evaluate((fromMap) => {
       const { interaction } = window.appTrace.engine!;
-      const observed: string[] = [];
       const failure = new Error('Handoff notification failed');
-      window.addEventListener('error', (event) => {
-        if (event.error === failure) {
-          observed.push(failure.message);
-          event.preventDefault();
-        }
-      });
       const stop = interaction.subscribe(() => {
         if (fromMap ? interaction.installation : interaction.getTarget('bar')) {
           stop();
           throw failure;
         }
       });
-      return observed;
     }, fromMap);
     const scene = page.getByLabel('Scene preset');
     await scene.selectOption(target);
     await waitIdle(page);
     expect(new URL(page.url()).searchParams.get('scene')).toBe(target);
     await expect(scene).toHaveValue(target);
-    await expect(page.getByRole('alert')).toHaveCount(0);
-    expect(await errors.jsonValue()).toEqual(['Handoff notification failed']);
-    await errors.dispose();
+    await expect(page.getByRole('alert')).toContainText(
+      'Notification failed. Handoff notification failed',
+    );
     if (fromMap) {
       await expect(button(page, 'Inner')).toHaveCount(0);
       await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
@@ -264,7 +254,11 @@ test('keeps installed commands if a scene notification fails', async ({ page }) 
     const observe = window.__observeWorkbench;
     window.__observeWorkbench = (event) => {
       observe?.(event);
-      if (event.type === 'selection' && event.event.source === 'scene') {
+      if (
+        event.type === 'selection' &&
+        event.event.previous.includes('marker') &&
+        event.event.next.length === 0
+      ) {
         throw failure;
       }
     };
@@ -365,7 +359,7 @@ test('keeps edited flowcharts and map placements independent', async ({ page }) 
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
 });
 
-async function rejectPlacedMap(page: Page) {
+async function rejectPlacedMap(page: Page, previous = 'mermaid-flowchart') {
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
@@ -380,8 +374,46 @@ async function rejectPlacedMap(page: Page) {
   });
   await page.getByLabel('Scene preset').selectOption('placement-modes');
   await expect(page.getByRole('alert')).toBeVisible();
-  await expect(page.getByLabel('Scene preset')).toHaveValue('mermaid-flowchart');
+  await expect(page.getByLabel('Scene preset')).toHaveValue(previous);
 }
+
+test('returns to the selected DRAKON visit after a rejected map and clears it on a successful switch', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=drakon&drawer=controls&motion=reduce');
+  await button(page, 'Guarded').click();
+  await button(page, 'Late').click();
+  await page.getByRole('list', { name: 'Visits' }).getByRole('button', { name: 'Load A' }).click();
+  await waitIdle(page);
+  const before = await frame(page);
+  expect(before).toMatchObject({ selection: ['load'], focusedId: 'load' });
+  await rejectPlacedMap(page, 'drakon');
+  await waitIdle(page);
+  await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['load'],
+    focusedId: 'load',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
+  const picker = page.getByLabel('Scene preset');
+  await picker.selectOption('placement-modes');
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  await picker.selectOption('drakon');
+  await waitIdle(page);
+  await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+});
 
 test('keeps the edited sheet usable when installing a placed map fails', async ({ page }) => {
   await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
