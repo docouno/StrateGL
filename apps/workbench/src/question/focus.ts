@@ -9,17 +9,19 @@ interface Destination {
 
 interface Attempt extends Destination {
   initiator: Element | null;
+  focusRevision: number;
   label: string;
   item?: HTMLElement;
 }
 
 export function targetFocus(
-  { engine, surface }: WorkbenchSession,
+  session: WorkbenchSession,
   visit: QuestionVisit,
   view: Presentation,
   revealMap: () => void,
   notify: (text: string) => void,
 ) {
+  const { engine, surface } = session;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -95,11 +97,10 @@ export function targetFocus(
       engine.interaction.focusedId === id &&
       view.unchanged(frame);
     if (!attempt.item) {
-      // Another command can start in a blur listener while focus is
-      // already on its way to the map.
-      const left = () =>
-        document.activeElement !== attempt.initiator && document.activeElement !== surface;
-      if (left()) {
+      // Until this attempt starts the transfer, even a move to the map
+      // belongs to a later action.
+      const left = () => document.activeElement !== initiator;
+      if (left() || session.focusRevision !== attempt.focusRevision) {
         return cancel();
       }
       try {
@@ -163,7 +164,13 @@ export function targetFocus(
       destination.fitBounds(target.bounds, options);
       // Shared corridors uses the default accessible names for unlabelled nodes.
       const label = `Node ${id}, in ${target.containerId}`;
-      const attempt: Attempt = { id, destination, label, initiator: document.activeElement };
+      const attempt: Attempt = {
+        id,
+        destination,
+        label,
+        initiator: document.activeElement,
+        focusRevision: session.focusRevision,
+      };
       pending = attempt;
       notify('Finding ' + id + '…');
       try {

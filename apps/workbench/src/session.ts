@@ -102,6 +102,7 @@ export function openSession(
   let grant = 1;
   let applied = initial;
   let sceneFrameId = 0;
+  let focusRevision = 0;
   let backend: RenderBackendState = 'pending';
   let active = true;
   // Display settings keep the sheet live. Editing replaces the sheet
@@ -368,6 +369,10 @@ export function openSession(
         },
       }),
       onFocusChange({ source: origin, next }) {
+        // Automatic focus restoration as detail returns is part of the jump.
+        if (origin !== 'scene') {
+          focusRevision++;
+        }
         if (
           origin === 'keyboard' &&
           next?.kind === 'node' &&
@@ -1170,6 +1175,9 @@ export function openSession(
     },
     get sceneFrameId() {
       return sceneFrameId;
+    },
+    get focusRevision() {
+      return focusRevision;
     },
     highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
       if (source !== owner || !live() || (owner.question && !owner.question.ownsScene())) {

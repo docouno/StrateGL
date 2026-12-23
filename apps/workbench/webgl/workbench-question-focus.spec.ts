@@ -138,6 +138,32 @@ test('does not steal focus after another command or a subscriber veto', async ({
   await expect(lines(page)).not.toBeChecked();
 });
 
+for (const move of ['map', 'item', 'both']) {
+  test('respects a later focus command during a jump (' + move + ')', async ({ page }) => {
+    await linkAll(page);
+    const hall = button(page, 'Focus hall');
+    const started = await hall.evaluate((target: HTMLButtonElement, move) => {
+      const { interaction } = window.appTrace.engine!;
+      target.focus();
+      target.click();
+      if (move !== 'item') {
+        document.querySelector<HTMLElement>('[role=application]')!.focus({ preventScroll: true });
+      }
+      if (move !== 'map') {
+        interaction.setFocus('depot');
+      }
+      return interaction.focusedId;
+    }, move);
+    if (move !== 'map') {
+      expect(started).toBe('depot');
+    }
+    await waitIdle(page);
+    await expect(move === 'item' ? hall : page.getByRole('application')).toBeFocused();
+    expect((await frame(page)).focusedId).toBe(started);
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+  });
+}
+
 test('allows keyboard placement and accessible focus under a narrow drawer', async ({
   page,
 }, info) => {
