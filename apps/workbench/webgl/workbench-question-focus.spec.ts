@@ -1,12 +1,17 @@
+import type { Page } from '@playwright/test';
 import { expect, frame, test, waitIdle } from './app-fixture.js';
 import { button, lines, marker, saved, links, center, drag, enable } from './question-fixture.js';
+
+async function linkAll(page: Page) {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+}
 
 test('rejects stale targets and leaves a hidden selection linked when detail changes', async ({
   page,
 }) => {
-  await enable(page);
-  await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await linkAll(page);
   const all = ['annex', 'block', 'court', 'depot', 'gate', 'hall', 'tower'];
   expect((await saved(page)).targets).toEqual(all);
   await lines(page).check();
@@ -47,14 +52,16 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   await button(page, 'Focus hall').click();
   await expect(surface).toBeFocused();
   await expect(marker(page)).not.toBeVisible();
+  await page.keyboard.press('Shift');
+  await page.mouse.move(640, 360);
+  await waitIdle(page);
+  await expect(marker(page)).not.toBeVisible();
   await button(page, 'Auto').click();
   await expect(marker(page)).toBeVisible();
 });
 
 test('does not steal focus after another command or a subscriber veto', async ({ page }) => {
-  await enable(page);
-  await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await linkAll(page);
   const hall = button(page, 'Focus hall');
   await hall.evaluate((el: HTMLButtonElement) => {
     el.focus();
@@ -167,9 +174,7 @@ test('allows keyboard placement and accessible focus under a narrow drawer', asy
 test('checks the live destination and accessible item after synchronous focus listeners', async ({
   page,
 }) => {
-  await enable(page);
-  await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await linkAll(page);
   await page.evaluate(() => {
     const e = window.appTrace.engine!;
     const stop = e.interaction.subscribe(() => {
@@ -218,10 +223,92 @@ test('checks the live destination and accessible item after synchronous focus li
   }
 });
 
+test('rejects a wrong accessible name before transfer and on a repeated command', async ({
+  page,
+}) => {
+  await linkAll(page);
+  const surface = page.getByRole('application');
+  await surface.evaluate((el) => {
+    const { interaction } = window.appTrace.engine!;
+    const unsubscribe = interaction.subscribe(() => {
+      if (interaction.focusedId === 'tower') {
+        unsubscribe();
+        const item = document.getElementById(el.getAttribute('aria-activedescendant')!)!;
+        item.setAttribute('aria-label', 'Node depot');
+      }
+    });
+  });
+  for (const key of ['Enter', 'Space']) {
+    await button(page, 'Focus tower').press(key);
+    await waitIdle(page);
+    await expect(surface).not.toBeFocused();
+    await expect(page.locator('.question-message')).toContainText('Cannot focus tower');
+  }
+  await surface.evaluate((el) => {
+    el.addEventListener(
+      'focus',
+      () => {
+        const item = document.getElementById(el.getAttribute('aria-activedescendant')!)!;
+        const label = document.createElement('span');
+        label.id = 'override';
+        label.textContent = 'Node tower';
+        item.after(label);
+        item.setAttribute('aria-labelledby', label.id);
+      },
+      { once: true },
+    );
+  });
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
+});
+
+test('checks a desktop blur veto before moving DOM focus', async ({ page }) => {
+  await linkAll(page);
+  const hall = button(page, 'Focus hall');
+  await hall.evaluate((el) => {
+    el.addEventListener('blur', () => window.appTrace.engine!.interaction.setFocus(null), {
+      once: true,
+    });
+  });
+  await hall.press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
+  await expect(page.getByRole('application')).not.toBeFocused();
+});
+
+test('uses the first Escape for a pending focus command and the next for Controls', async ({
+  page,
+}) => {
+  await linkAll(page);
+  await button(page, 'Focus hall').evaluate((el: HTMLButtonElement) => {
+    el.focus();
+    el.click();
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+  });
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByRole('application')).not.toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('does not focus a map whose visual extent collapsed', async ({ page }) => {
+  await linkAll(page);
+  await page.locator('.graph-host').evaluate((el: HTMLElement) => {
+    el.style.transform = 'scale(0)';
+  });
+  await button(page, 'Focus tower').press('Enter');
+  await waitIdle(page);
+  await expect(page.getByRole('application')).not.toBeFocused();
+  await expect(page.locator('.question-message')).toHaveText('Target unavailable.');
+});
+
 test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {
-  await enable(page);
-  await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await linkAll(page);
   await page.locator('.graph-host').evaluate((host: HTMLElement) => {
     Object.assign(host.style, { width: '500px', height: '600px', inset: '80px auto auto 730px' });
   });

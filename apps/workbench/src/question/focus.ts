@@ -9,6 +9,7 @@ interface Destination {
 
 interface Attempt extends Destination {
   initiator: Element | null;
+  label: string;
   item?: HTMLElement;
 }
 
@@ -23,10 +24,12 @@ export function targetFocus(
   let shown: Destination | null = null;
 
   function cancel(announce = true) {
-    if (announce && pending) {
+    const interrupted = pending !== null;
+    pending = null;
+    if (announce && interrupted) {
       notify('Focus cancelled.');
     }
-    pending = shown = null;
+    return interrupted;
   }
 
   function fail(attempt: Attempt) {
@@ -36,11 +39,22 @@ export function targetFocus(
     }
   }
 
-  function activeItem() {
+  function visible() {
+    const rect = surface.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      surface.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    );
+  }
+
+  function activeItem(label: string) {
     const item = document.getElementById(surface.getAttribute('aria-activedescendant') ?? '');
     return item &&
       surface.contains(item) &&
       item.getAttribute('role') === 'treeitem' &&
+      item.getAttribute('aria-label') === label &&
+      !item.hasAttribute('aria-labelledby') &&
       !item.closest('[aria-hidden="true"], [hidden], [inert]') &&
       item.checkVisibility({ visibilityProperty: true })
       ? item
@@ -59,14 +73,15 @@ export function targetFocus(
     if (!stats.idle || stats.detailTransition) {
       return;
     }
-    const { id, destination } = attempt;
-    if (!samePose(frame.camera, destination) || !visit.anchors.exact(frame, id)) {
+    const { id, destination, initiator, label } = attempt;
+    if (!visible() || !samePose(frame.camera, destination) || !visit.anchors.exact(frame, id)) {
       return fail(attempt);
     }
     if (view.read() !== frame || pending !== attempt) {
       return fail(attempt);
     }
     const current = () =>
+      visible() &&
       view.read() === frame &&
       pending === attempt &&
       engine.interaction.focusedId === id &&
@@ -81,15 +96,27 @@ export function targetFocus(
       }
       try {
         engine.interaction.setFocus(id);
-        const item = activeItem();
+        const item = activeItem(label);
         if (!item || !current() || left()) {
           return fail(attempt);
         }
-        // Closing the drawer blurs the initiating button. Either that blur
-        // or a focus listener on the map can change the active descendant.
         attempt.item = item;
         revealMap();
-        if (activeItem() !== item || !current()) {
+        // A wide drawer stays open. Finish the button's blur before the
+        // last check so a listener can veto the transfer in either layout.
+        if (
+          pending === attempt &&
+          initiator instanceof HTMLElement &&
+          initiator !== surface &&
+          document.activeElement === initiator
+        ) {
+          initiator.blur();
+        }
+        if (
+          (document.activeElement !== document.body && document.activeElement !== surface) ||
+          activeItem(label) !== item ||
+          !current()
+        ) {
           return fail(attempt);
         }
         surface.focus({ preventScroll: true });
@@ -103,7 +130,7 @@ export function targetFocus(
         return;
       }
     }
-    if (activeItem() !== attempt.item || document.activeElement !== surface || !current()) {
+    if (activeItem(label) !== attempt.item || document.activeElement !== surface || !current()) {
       return fail(attempt);
     }
     pending = null;
@@ -115,9 +142,10 @@ export function targetFocus(
     cancel,
     request(id: string) {
       cancel();
+      shown = null;
       const frame = view.read();
       const target = engine.interaction.getTarget(id);
-      if (!frame || target?.kind !== 'node' || !visit.anchors.has(id)) {
+      if (!frame || !visible() || target?.kind !== 'node' || !visit.anchors.has(id)) {
         notify('Target unavailable.');
         return;
       }
@@ -125,7 +153,9 @@ export function targetFocus(
       const options = { paddingCss, durationMs: 0 };
       const destination = createViewportCamera(frame.camera);
       destination.fitBounds(target.bounds, options);
-      const attempt: Attempt = { id, destination, initiator: document.activeElement };
+      // Shared corridors uses the default accessible names for unlabelled nodes.
+      const label = `Node ${id}, in ${target.containerId}`;
+      const attempt: Attempt = { id, destination, label, initiator: document.activeElement };
       pending = attempt;
       notify('Finding ' + id + '…');
       try {
@@ -147,12 +177,16 @@ export function targetFocus(
     },
     marker(frame: CameraView) {
       const target = shown ?? (pending?.item ? pending : null);
-      return target &&
+      if (
+        target &&
         document.activeElement === surface &&
         engine.interaction.focusedId === target.id &&
         samePose(frame, target.destination)
-        ? target.id
-        : null;
+      ) {
+        return target.id;
+      }
+      shown = null;
+      return null;
     },
   };
 }

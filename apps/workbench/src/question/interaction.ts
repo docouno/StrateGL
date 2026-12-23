@@ -308,12 +308,11 @@ export function connectQuestion(
   window.addEventListener(
     'keydown',
     (event) => {
-      if (event.key === 'Escape' && gesture) {
+      const interrupted = focus.cancel();
+      if (event.key === 'Escape' && (gesture || interrupted)) {
         event.preventDefault();
         event.stopPropagation();
         cancel();
-      } else {
-        focus.cancel();
       }
     },
     options,
