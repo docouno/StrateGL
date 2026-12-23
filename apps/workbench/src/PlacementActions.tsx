@@ -1,6 +1,14 @@
-import { useSyncExternalStore } from 'react';
+import { type TouchEvent, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { Engine } from 'strategl';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
+
+// A tap on the row can synthesize a click on a button that was disabled
+// at touch start and became enabled when the placement was cancelled.
+function preventRetargetedTap(event: TouchEvent) {
+  if (event.target === event.currentTarget) {
+    event.preventDefault();
+  }
+}
 
 export function PlacementActions({
   engine,
@@ -20,6 +28,21 @@ export function PlacementActions({
   onReset: () => void;
 }) {
   const { interaction, placement } = engine;
+  const group = useRef<HTMLFieldSetElement>(null);
+  useLayoutEffect(() => {
+    // Tab reveals a newly focused action, but shrinking the panel or
+    // adding a warning can clip a button that already has focus.
+    const fieldset = group.current!;
+    const resize = new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (active && fieldset.contains(active)) {
+        active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+    resize.observe(fieldset);
+    resize.observe(fieldset.closest('.placement-panel, .controls-scroll')!);
+    return () => resize.disconnect();
+  }, []);
   const selection = useSyncExternalStore(interaction.subscribe, () => interaction.selection);
   const id = selection.length === 1 ? selection[0] : undefined;
   const place = id ? placement?.get(id) : null;
@@ -30,8 +53,14 @@ export function PlacementActions({
     summary = `${id} · ${describeSlot(place.slot)} · ${mode}`;
   }
   return (
-    <fieldset className="placement-actions" aria-label="Node placement" disabled={disabled}>
-      <div className="placement-options">
+    <fieldset
+      ref={group}
+      className="placement-actions"
+      data-placing={active}
+      aria-label="Node placement"
+      disabled={disabled}
+    >
+      <div className="placement-options" onTouchEnd={preventRetargetedTap}>
         {!blocked && (
           <label>
             <input
@@ -63,7 +92,7 @@ export function PlacementActions({
       )}
       {error && <span role="alert">{error}</span>}
       {!blocked && editing && (
-        <div className="choices">
+        <div className="choices" onTouchEnd={preventRetargetedTap}>
           <button
             disabled={active || !id || !place || !movable(id)}
             onClick={() => {

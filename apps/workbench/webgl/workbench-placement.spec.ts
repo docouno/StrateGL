@@ -438,6 +438,69 @@ test('skips placement actions covered by Assets in the tab order', async ({ page
   expect(await raw(page)).toBeNull();
 });
 
+test.describe('disabled placement actions', () => {
+  test.use({ hasTouch: true });
+
+  for (const input of ['mouse', 'touch'] as const) {
+    test(`a ${input} press that cancels destination mode cannot activate its disabled target`, async ({
+      page,
+    }) => {
+      await openApp(page, plan + (input === 'touch' ? controls : ''));
+      await moveAcross(page);
+      await select(page, points(await frame(page)).roof(5, 17));
+      const record = await raw(page);
+      for (const name of ['Reset placement', 'Undo', 'Choose destination']) {
+        await named(page, 'Choose destination').click();
+        const target = named(page, name);
+        await expect(target).toBeDisabled();
+        const box = (await target.boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        if (input === 'mouse') {
+          await page.mouse.click(x, y);
+        } else {
+          await page.touchscreen.tap(x, y);
+        }
+        expect(await raw(page)).toBe(record);
+        await expect(target).toBeEnabled();
+        await expect(status(page)).toContainText('Move cancelled.');
+        await position(page, 5, 17, true);
+      }
+      const undo = named(page, 'Undo');
+      if (input === 'mouse') {
+        await undo.click();
+      } else {
+        await undo.tap();
+      }
+      await position(page, 1, 1, false);
+    });
+  }
+});
+
+for (const drawer of ['closed', 'controls'] as const) {
+  test(`keeps Undo visible when resizing with the panel ${drawer}`, async ({ page }) => {
+    await openApp(page, plan);
+    await moveAcross(page);
+    if (drawer === 'controls') {
+      await named(page, 'Controls').click();
+    }
+    const undo = named(page, 'Undo');
+    await named(page, 'Reset placement').focus();
+    await page.keyboard.press('Tab');
+    await expect(undo).toBeFocused();
+    await expect(undo).toBeInViewport({ ratio: 1 });
+    await page.setViewportSize(
+      drawer === 'controls' ? { width: 760, height: 320 } : { width: 360, height: 240 },
+    );
+    await waitIdle(page);
+    await expect(undo).toBeFocused();
+    await expect(undo).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Enter');
+    await position(page, 1, 1, false);
+    expect((await saved(page)).state.revision).toBe(2);
+  });
+}
+
 test('keeps focused placement actions clear of expanded metrics', async ({ page }) => {
   await openApp(page, plan);
   await select(page, points(await frame(page)).roof(1, 1));
@@ -479,7 +542,6 @@ test('keeps focused placement actions clear of expanded metrics', async ({ page 
   await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await expectExposed(choose);
-  // Resizing an already focused action does not scroll it back into view.
   await page.setViewportSize({ width: 360, height: 300 });
   await expectExposed(choose);
   expect(await raw(page)).toBeNull();

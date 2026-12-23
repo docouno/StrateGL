@@ -352,6 +352,15 @@ main:has(> .placement-panel) {
 .controls .placement-actions {
   margin: 12px 0 16px;
 }
+/* Keep the focus ring and the surrounding row clear of the scroll edge. */
+.placement-actions :focus-visible {
+  scroll-margin-block: 4px;
+}
+/* A press outside the map can enable a disabled action before release.
+   Start it on the row, while letting Cancel keep its own press. */
+.placement-actions[data-placing='true'] button:disabled {
+  pointer-events: none;
+}
 .placement-options,
 .placement-options label {
   display: flex;
