@@ -327,6 +327,25 @@ it.each(['theme', 'navigation'])(
   },
 );
 
+it('keeps the incoming map actions when a withdrawn editor navigates on blur', async () => {
+  const app = await editor();
+  app.field.focus();
+  app.field.addEventListener(
+    'blur',
+    () => {
+      fireEvent.change(screen.getByLabelText('Scene preset'), {
+        target: { value: 'shared-corridors' },
+      });
+    },
+    { once: true },
+  );
+  app.interaction.select.mockImplementationOnce(() => app.install(null));
+  fireEvent.click(button('Issue refund · C'));
+  expect(app.targets.has('upper')).toBe(true);
+  expect(button('Run benchmark').disabled).toBe(false);
+  expect(screen.getByRole('group', { name: 'Highlight edge' })).toBeTruthy();
+});
+
 it('applies a draft on the current document during a display change', async () => {
   const app = await editor();
   app.input(renamed);

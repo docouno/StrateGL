@@ -122,7 +122,21 @@ export function openSession(
     ) {
       return;
     }
-    if (next?.kind !== 'diagram') {
+    if (next?.kind === 'diagram') {
+      // The session owns the subscription. Read the address at publication,
+      // after any callbacks that may have changed the selection.
+      if ('trace' in next) {
+        const { selection } = engine.interaction;
+        const id = selection.length === 1 ? selection[0] : undefined;
+        const address = id && next.plan.algorithm.targets.has(id) ? id : null;
+        if (next.address !== address) {
+          next = { ...next, address };
+        }
+      }
+      if (next === source) {
+        return;
+      }
+    } else {
       planWatch?.stop();
       planWatch = undefined;
     }
@@ -154,14 +168,19 @@ export function openSession(
     return changing === 'source' || changing === 'edit';
   }
 
-  // A subscriber can revoke the sheet during a pointer or keyboard event.
-  // Wait for the whole notification to drain, even if it cancels the next frame.
+  // An edit can replace the old sheet and then restore it. A listener can
+  // also reinstall the newly published sheet, clearing its path.
   function onPlanChange() {
     if (changingSheet() && source?.kind === 'diagram') {
       if (!hasPlan(engine, source.plan)) {
         replacedSheet = true;
+        return;
       }
-    } else if (!syncQueued && currentPlan()) {
+    } else if (!currentPlan()) {
+      // A benchmark can release its listeners before a queued check runs.
+      return;
+    }
+    if (!syncQueued) {
       syncQueued = true;
       queueMicrotask(syncInteraction);
     }
@@ -181,13 +200,15 @@ export function openSession(
   function syncInteraction() {
     syncQueued = false;
     const current = verifyPlan();
+    if (!current) {
+      return;
+    }
     // Reinstalling the same document can clear its path. An unchanged
     // request leaves the engine idle.
-    if (current && ('trace' in current ? current.trace : current.branch !== null)) {
-      const checked = highlight(current);
-      if (checked && checked !== current) {
-        publish(checked);
-      }
+    const traced = 'trace' in current ? current.trace : current.branch !== null;
+    const checked = traced ? highlight(current) : current;
+    if (checked) {
+      publish(checked);
     }
   }
 
@@ -218,7 +239,7 @@ export function openSession(
       const plan = prepared;
       const view = { kind: 'diagram' as const, overview: false, shown: false, error };
       if (plan.preset === 'drakon') {
-        publishPlan({ ...view, plan, trace: null });
+        publishPlan({ ...view, plan, trace: null, address: null });
       } else {
         // The user can keep typing while an edit is being installed.
         // Only consume the draft that matches the installed text.
@@ -402,9 +423,7 @@ export function openSession(
         backend = state;
         if (source?.kind === 'diagram' && state !== 'failed') {
           sceneFrameId = engine.getStats().frameId;
-          if (source.shown) {
-            publish({ ...source, shown: false });
-          }
+          publish(source.shown ? { ...source, shown: false } : source);
         }
         // Leaving the source can synchronously render its disabled controls.
         hud.state(
@@ -874,6 +893,7 @@ export function openSession(
         plan: next,
         overview: inOverview(),
         shown: false,
+        address: null,
         trace,
         error: result.error,
       });
@@ -969,6 +989,8 @@ export function openSession(
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
     const renamed = dictionary && applied.names !== settings.names;
     const toggled = applied.labels !== settings.labels;
+    const keepMapCamera =
+      !isPlan(settings.scene) && applied.mode === settings.mode && (renamed || toggled);
     if (replace || (restoreScene && prepared)) {
       try {
         installSource(settings, replace);
@@ -1027,9 +1049,7 @@ export function openSession(
     } else if (
       replace ||
       restoreScene ||
-      (action === 'navigate' &&
-        request === revealRequest &&
-        (!(renamed || toggled) || applied.mode !== settings.mode))
+      (action === 'navigate' && request === revealRequest && !keepMapCamera)
     ) {
       resetView(settings);
     }
@@ -1044,6 +1064,13 @@ export function openSession(
     engine,
     canvas,
     surface,
+    // A native focus listener can withdraw the sheet without another
+    // controller event or frame. Focus alone never changes the path.
+    checkAfterFocus(this: void) {
+      if (!syncQueued && currentPlan()) {
+        queueMicrotask(verifyPlan);
+      }
+    },
     get specimenSource(): SpecimenSource | null {
       return prepared?.kind === 'diagram' ? null : (prepared?.specimenSource ?? null);
     },

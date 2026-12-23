@@ -353,12 +353,21 @@ it.each(['navigate', 'dispose'] as const)(
   },
 );
 
-it('resolves the selected address in the renamed source and releases its subscription', () => {
+it('publishes the address selected while the new trace was being installed', () => {
+  const { commands, view, highlight, select } = session();
+  expect(view().address).toBe('retryAddr');
+  highlight.mockImplementationOnce(() => select('processAddr'));
+  commands.editPlan(view().plan, 'Guarded');
+  expect(view().address).toBe('processAddr');
+  commands.dispose();
+});
+
+it('resolves the selected address in the renamed source using the session subscription', () => {
   const { commands, reveal, view, select, focus, unsubscribe } = session();
   const host = vi.mocked(mount).mock.calls[0]![0];
   Object.defineProperty(host, 'clientWidth', { value: 800 });
   const old = view().plan;
-  const button = () => <FollowAddress session={commands} plan={view().plan} />;
+  const button = () => <FollowAddress session={commands} source={view()} />;
   const { rerender, unmount } = render(button());
   const previous = screen.getByRole('button', { name: 'Follow to Request' });
   const data = review.loadMap('Guarded');
@@ -381,8 +390,9 @@ it('resolves the selected address in the renamed source and releases its subscri
   expect(reveal).toHaveBeenCalledOnce();
   expect(reveal).toHaveBeenCalledWith(476); // View center + half of 3 units at 48 px + focus.
   unmount();
-  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(unsubscribe).not.toHaveBeenCalled();
   commands.dispose();
+  expect(unsubscribe).toHaveBeenCalledOnce();
 });
 
 it('leaves the camera and focus alone if a subscriber selects another address', () => {

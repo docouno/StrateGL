@@ -1,11 +1,5 @@
-import { useState, useSyncExternalStore } from 'react';
-import {
-  revisions,
-  scenarios,
-  type DrakonPlan,
-  type Edition,
-  type Scenario,
-} from './drakon/review.js';
+import { useState } from 'react';
+import { revisions, scenarios, type Edition, type Scenario } from './drakon/review.js';
 import type { ReviewView } from './plan-view.js';
 import type { WorkbenchSession } from './session.js';
 
@@ -20,12 +14,14 @@ const facts: Record<Scenario, string> = {
   Retry: 'The first load fails. Wait, then try A again.',
 };
 
-export function FollowAddress({ session, plan }: { session: WorkbenchSession; plan: DrakonPlan }) {
-  const { interaction } = session.engine;
-  const id = useSyncExternalStore(interaction.subscribe, () => {
-    const ids = interaction.selection;
-    return ids.length === 1 ? ids[0] : undefined;
-  });
+export function FollowAddress({
+  session,
+  source,
+}: {
+  session: WorkbenchSession;
+  source: ReviewView;
+}) {
+  const { plan, address: id } = source;
   const target = id && plan.algorithm.targets.get(id);
   return (
     <div className="follow-address" role="status">

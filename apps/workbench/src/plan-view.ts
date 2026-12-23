@@ -19,7 +19,7 @@ export type ForkView = View & {
   draft: string | null;
   editError: string | null;
 };
-export type ReviewView = View & { plan: DrakonPlan; trace: Trace | null };
+export type ReviewView = View & { plan: DrakonPlan; trace: Trace | null; address: string | null };
 export type PlanState = ForkView | ReviewView;
 
 export function planStatus(

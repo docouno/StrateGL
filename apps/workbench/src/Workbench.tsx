@@ -245,15 +245,16 @@ export function Workbench({
             }
           },
           (next) => {
-            if (next?.kind === 'unavailable') {
-              blurEditor(panel.current);
-            }
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               flushSync(() => setSource(next));
             } else {
               setSource(next);
+              // A blur handler can publish a different source synchronously.
+              if (next.kind === 'unavailable') {
+                blurEditor(panel.current);
+              }
             }
           },
           (rightEdge) => revealPlan(rightEdge),
@@ -500,6 +501,7 @@ export function Workbench({
   return (
     <main
       aria-label="StrateGL Workbench"
+      onFocusCapture={session?.checkAfterFocus}
       onTouchStart={guardTouchTarget}
       className={flowchart ? 'flowchart' : undefined}
     >
@@ -519,7 +521,7 @@ export function Workbench({
             <FollowAddress
               key={source.plan.diagram.geometryRevision}
               session={session}
-              plan={source.plan}
+              source={source}
             />
           )}
       </header>

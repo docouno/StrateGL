@@ -567,6 +567,34 @@ test('replays the active case after real edits and drops removed steps', async (
   await expect(page.getByText('Visible map A')).toBeVisible();
 });
 
+test('keeps the trace when a listener installs the same sheet during publication', async ({
+  page,
+}) => {
+  await page.setViewportSize(viewport);
+  await openApp(page, query);
+  await press(page, 'Late');
+  await page.evaluate(() => {
+    const observe = window.__observeWorkbench!;
+    window.__observeWorkbench = (event) => {
+      observe(event);
+      if (event.type === 'scene' && event.revision === 'Guarded') {
+        window.__observeWorkbench = observe;
+        window.appTrace.engine!.setScene(event.diagram!);
+      }
+    };
+  });
+  await press(page, 'Guarded');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+  const active = await page.screenshot({ clip: crop });
+  await press(page, 'Off');
+  await compare(
+    page,
+    await page.screenshot({ clip: crop }),
+    active,
+    cases.Guarded[0][0].split(' '),
+  );
+});
+
 test('rejects invalid sources in place and keeps a usable address and path', async ({ page }) => {
   await page.setViewportSize(viewport);
   await openApp(page, query);
@@ -668,21 +696,39 @@ test('keeps the keyboard edition when a source button is still held', async ({ p
   await expect(page.getByText('Visible map B')).toBeVisible();
 });
 
-test('fits the same sheet beside the drawer restored by Back', async ({ page }) => {
-  await page.setViewportSize({ width: 980, height: 600 });
-  await openApp(page, query);
-  await press(page, 'Guarded');
-  await press(page, 'Fit');
-  const fitted = await center(page, 'finish');
-  await page.evaluate(() => {
-    location.hash = 'review';
+for (const labels of ['unchanged', 'hidden']) {
+  test(`fits the same sheet beside the drawer restored by Back with map labels ${labels}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 980, height: 600 });
+    await openApp(page, query);
+    await press(page, 'Guarded');
+    await press(page, 'Fit');
+    const fitted = await center(page, 'finish');
+    await page.evaluate(() => {
+      location.hash = 'review';
+    });
+    if (labels === 'hidden') {
+      const preset = page.getByLabel('Scene preset');
+      await preset.selectOption('labels-sparse');
+      await page.getByLabel('Labels', { exact: true }).uncheck();
+      await preset.selectOption('drakon');
+      await press(page, 'Guarded');
+    }
+    await press(page, 'Close panel');
+    if (labels === 'hidden') {
+      // Fit once at full width before restoring the drawer and map setting together.
+      await page.evaluate(() => {
+        location.hash = 'wide';
+      });
+      await page.goBack();
+    }
+    await page.goBack();
+    await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+    await visibleStep(page, 'finish');
+    expect(await center(page, 'finish')).toEqual(fitted);
   });
-  await press(page, 'Close panel');
-  await page.goBack();
-  await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
-  await visibleStep(page, 'finish');
-  expect(await center(page, 'finish')).toEqual(fitted);
-});
+}
 
 test('uncovers the destination of Follow during a drawer change', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 650 });
@@ -698,21 +744,42 @@ test('uncovers the destination of Follow during a drawer change', async ({ page 
   expect(new URL(page.url()).searchParams.has('drawer')).toBe(false);
 });
 
-test('withdraws review commands when focus revokes the sheet', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 920 });
+for (const action of ['Read', 'Close panel']) {
+  test(`withdraws review commands when focus revokes the sheet after ${action}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 920 });
+    await openApp(page, query);
+    await press(page, 'Guarded');
+    await press(page, 'Address to Process');
+    await expect(button(page, 'Follow to Process')).toBeVisible();
+    await button(page, action).focus();
+    await page.getByRole('application').evaluate((surface) => {
+      surface.addEventListener('focus', () => window.appTrace.engine!.setScene(null), {
+        once: true,
+      });
+    });
+    await page.keyboard.press('Enter');
+    await expect(button(page, 'Follow to Process')).toHaveCount(0);
+    await button(page, 'Controls').click();
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+    await expect(button(page, 'Read')).toHaveCount(0);
+  });
+}
+
+test('withdraws the sheet if restoring focus on the new revision revokes it', async ({ page }) => {
   await openApp(page, query);
-  await press(page, 'Guarded');
-  await press(page, 'Address to Process');
-  await expect(button(page, 'Follow to Process')).toBeVisible();
-  await button(page, 'Read').focus();
-  await page.getByRole('application').evaluate((surface) => {
-    surface.addEventListener('focus', () => window.appTrace.engine!.setScene(null), { once: true });
+  await button(page, 'Guarded').focus();
+  await page.evaluate(() => {
+    window.addEventListener('focus', () => window.appTrace.engine!.setScene(null), {
+      capture: true,
+      once: true,
+    });
   });
   await page.keyboard.press('Enter');
-  await expect(button(page, 'Follow to Process')).toHaveCount(0);
-  await button(page, 'Controls').click();
   await expect(button(page, 'Run benchmark')).toBeDisabled();
-  await expect(button(page, 'Read')).toHaveCount(0);
+  await expect(button(page, 'Guarded')).toHaveCount(0);
+  await expect(page.locator('canvas')).toHaveCount(1);
 });
 
 test('keeps the incoming drawer when a step selection navigates to the review', async ({
