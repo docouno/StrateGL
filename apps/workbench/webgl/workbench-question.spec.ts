@@ -16,6 +16,17 @@ const links = (page: Page) =>
     .locator('.question-lines line')
     .evaluateAll((elements) => elements.map((line) => line.getAttribute('data-target')).sort());
 
+// Fixed fixture centers and measured heights, independent of the host projection code.
+const centers: Record<string, [number, number, number]> = {
+  hall: [4, 26, 0.36],
+  depot: [7, 26, 0.36],
+  gate: [5, 23, 0.36],
+  court: [5, 10, 0.36],
+  tower: [10, 9.5, 3.98],
+  block: [6, 5, 0.72],
+  annex: [5, 14.5, 0.36],
+};
+
 async function center(page: Page) {
   const rect = (await marker(page).boundingBox())!;
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -390,6 +401,47 @@ test('keeps touch capture exclusive and returns the map to one-finger navigation
   }
 });
 
+test('matches a full scan of the displayed centers in both projections', async ({ page }) => {
+  await enable(page);
+  for (const mode of ['plan', 'isometric'] as const) {
+    await page.evaluate((mode) => {
+      const engine = window.appTrace.engine!;
+      engine.setViewMode(mode);
+      engine.flyTo({ centerU: 7.5, centerV: 15, zoom: mode === 'plan' ? 20 : 36 }, 0);
+    }, mode);
+    await waitIdle(page);
+    const { project } = projection(await frame(page));
+    const points = Object.entries(centers).map(([id, coords]) => ({ id, ...project(...coords) }));
+    const visible = await page.evaluate((points) => {
+      const engine = window.appTrace.engine!;
+      const { frameId } = engine.getPresentedCamera()!;
+      return points.filter(({ id, x, y }) => {
+        const hit = engine.pickPresented(frameId, x, y);
+        return hit?.kind === 'node' && hit.id === id;
+      });
+    }, points);
+    expect(visible.some((p) => p.id === 'block')).toBe(mode === 'plan');
+    expect(visible.some((p) => p.id === 'hall')).toBe(true);
+    for (const [x, y] of [
+      [250, 100],
+      [500, 122],
+      [575, 213],
+      [603, 255],
+    ] as const) {
+      const expected = visible
+        .filter((p) => p.x >= x && p.y >= y && p.x <= 880 && p.y <= 670)
+        .map((p) => p.id)
+        .sort();
+      if ((await saved(page)).targets.length) {
+        await button(page, 'Clear').click();
+      }
+      await button(page, 'Box select').click();
+      await drag(page, { x: 880, y: 670 }, { x, y });
+      expect((await saved(page)).targets).toEqual(expected);
+    }
+  }
+});
+
 test('updates the displayed endpoints on every frame, including an exact blend tie', async ({
   page,
 }) => {
@@ -466,16 +518,6 @@ test('updates the displayed endpoints on every frame, including an exact blend t
   expect(tie?.frame.stats.detailTransition?.active).toBe('a');
   expect(tie?.links.map((p) => p.id)).toContain('hall');
   expect(samples.some((sample) => sample.frame.stats.detailTransition?.active === 'b')).toBe(true);
-  // Fixed fixture centers and measured heights, independent of the host projection code.
-  const centers: Record<string, [number, number, number]> = {
-    hall: [4, 26, 0.36],
-    depot: [7, 26, 0.36],
-    gate: [5, 23, 0.36],
-    court: [5, 10, 0.36],
-    tower: [10, 9.5, 3.98],
-    block: [6, 5, 0.72],
-    annex: [5, 14.5, 0.36],
-  };
   for (const { frame, links } of samples) {
     const overview = frame.stats.detail === 'summary';
     const ids = links.map((p) => p.id);
@@ -647,6 +689,9 @@ test('allows keyboard placement and accessible focus under a narrow drawer', asy
   await button(page, 'Controls').press('Enter');
   await button(page, '+ block').press('Enter');
   await button(page, 'Center').press('Space');
+  const status = await page.locator('.question-message').boundingBox();
+  const scroll = await page.locator('.controls-scroll').boundingBox();
+  expect(status!.y).toBeGreaterThanOrEqual(scroll!.y + scroll!.height);
   await button(page, 'Close panel').press('Enter');
   expect(await center(page)).toEqual({ x: 180, y: 360 });
   await button(page, 'Controls').press('Enter');

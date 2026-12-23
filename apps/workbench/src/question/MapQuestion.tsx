@@ -57,6 +57,14 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
     commands.current?.display(question, lines);
   });
 
+  // The status bar can reduce the scrollable height of an open drawer.
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (message && active && tools?.contains(active)) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  }, [message, tools]);
+
   function change(patch: Partial<Question>) {
     commands.current?.cancel();
     setMessage('');
@@ -217,6 +225,12 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
     </div>
   );
 
+  const drawer = tools?.closest('aside');
+  const status = (
+    <div className="question-message" role="status">
+      {message}
+    </div>
+  );
   return (
     <>
       {tools && createPortal(toolsView, tools)}
@@ -259,9 +273,7 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
               <div className="question-box" hidden />
             </div>
           </div>
-          <div className="question-message" role="status">
-            {message}
-          </div>
+          {drawer ? createPortal(status, drawer) : status}
           <dialog
             ref={dialog}
             className="question-details"

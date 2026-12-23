@@ -164,22 +164,25 @@
   background: #ffdfaa38;
 }
 .question-message:not(:empty) {
+  padding: 8px 14px;
+  background: var(--panel);
+  border-top: 1px solid var(--stroke);
+  color: var(--text);
+  font-size: 13px;
+}
+main > .question-message:not(:empty) {
   position: absolute;
   bottom: 16px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 4;
+  z-index: 2;
   pointer-events: none;
-  padding: 8px 14px;
   max-width: min(90vw, 420px);
   border-radius: 8px;
-  background: var(--panel);
   border: 1px solid var(--stroke);
-  color: var(--text);
-  font-size: 13px;
 }
 @media (max-width: 720px) {
-  .question-message:not(:empty) {
+  main > .question-message:not(:empty) {
     bottom: 60px;
     width: max-content;
   }
