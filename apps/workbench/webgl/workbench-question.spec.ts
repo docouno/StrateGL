@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test';
 import type { SceneOptions } from 'strategl';
 import type { SceneSnapshot } from 'strategl/layout';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
@@ -179,7 +180,7 @@ test('withdraws the field across import cancellation and restores it after a ben
   expect(await links(page)).toEqual(before.targets);
 });
 
-test('releases the map when a benchmark report outlives the question', async ({ page }) => {
+async function enterSharedMap(page: Page) {
   await openApp(page, query.replace('shared-corridors', 'prisms-100'));
   const preset = page.getByLabel('Scene preset');
   const installed = await page.evaluateHandle(() => {
@@ -193,11 +194,24 @@ test('releases the map when a benchmark report outlives the question', async ({ 
         engine.setScene(snapshot, options);
       },
     });
-    return () => !!ref.deref();
+    return () => ref.deref();
   });
   await preset.selectOption('shared-corridors');
   await waitIdle(page);
   await show(page).check();
+  expect(await installed.evaluate((read) => !!read())).toBe(true);
+  return installed;
+}
+
+async function collect(page: Page) {
+  const client = await page.context().newCDPSession(page);
+  await client.send('HeapProfiler.collectGarbage');
+  await client.detach();
+}
+
+test('releases the map when a benchmark report outlives the question', async ({ page }) => {
+  const installed = await enterSharedMap(page);
+  const preset = page.getByLabel('Scene preset');
   await button(page, 'Run benchmark').evaluate((run: HTMLButtonElement) => {
     run.click();
     document.hasFocus = () => false;
@@ -205,16 +219,63 @@ test('releases the map when a benchmark report outlives the question', async ({ 
   await expect(page.getByText(/Benchmark tab is not active/)).toBeVisible();
   await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
   await expect(marker(page)).toBeVisible();
-  expect(await installed.evaluate((alive) => alive())).toBe(true);
+  expect(await installed.evaluate((read) => !!read())).toBe(true);
   for (const scene of ['prisms-100', 'spatial-summaries']) {
     await preset.selectOption(scene);
     await waitIdle(page);
   }
   await expect(page.getByRole('link', { name: 'Download report' })).toBeVisible();
-  const client = await page.context().newCDPSession(page);
-  await client.send('HeapProfiler.collectGarbage');
-  await client.detach();
-  expect(await installed.evaluate((alive) => alive())).toBe(false);
+  await collect(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+test('releases the snapshot behind disabled controls after a terminal failure', async ({
+  page,
+}) => {
+  const installed = await enterSharedMap(page);
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [context] = trace.contexts;
+    Object.defineProperty(context!, 'clear', {
+      value() {
+        throw new Error('Injected drawing failure');
+      },
+    });
+    trace.engine!.panBy(5, 0);
+  });
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await expect(show(page)).toHaveCount(0);
+  await page.evaluate(() => {
+    window.appTrace.scene = null;
+    window.appTrace.frames.length = 0;
+  });
+  // Let React retire the previous props while the disabled routes stay mounted.
+  await button(page, 'Controls').click();
+  await button(page, 'Controls').click();
+  await expect(button(page, 'A')).toBeDisabled();
+  await collect(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+test('withdraws shared commands if a replacement kept the fragment but dropped routing', async ({
+  page,
+}) => {
+  const installed = await enterSharedMap(page);
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  await installed.evaluate((read) => window.appTrace.engine!.setScene(structuredClone(read()!)));
+  await waitIdle(page);
+  await button(page, 'B').click();
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(show(page)).toHaveCount(0);
+  await expect(button(page, 'Run benchmark')).toBeDisabled();
+  expect((await saved(page)).targets).toEqual(['hall']);
+  await page.getByLabel('Scene preset').selectOption('prisms-100');
+  await waitIdle(page);
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await waitIdle(page);
+  await button(page, 'B').click();
+  await expect(page.getByText('B ·', { exact: false })).toContainText('shown');
 });
 
 test('keeps the original frame when a benchmark preflight temporarily resizes the map', async ({

@@ -472,7 +472,13 @@ export function openSession(
         hud.state(
           state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
         );
-        if (state === 'failed') {
+        if ((state === 'failed' || state === 'disposed') && source?.kind === 'placed') {
+          // Keep the disabled route buttons, but release the visit and its snapshot.
+          prepared = null;
+          if (source.question) {
+            publish({ kind: 'placed', routes: source.routes });
+          }
+        } else if (state === 'failed') {
           prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
@@ -1032,7 +1038,7 @@ export function openSession(
     if (!active) {
       return;
     }
-    if (engine.getStats().state === 'failed') {
+    if (!live()) {
       // History can end the visit even when the renderer no longer accepts commands.
       if (source?.kind === 'unavailable' && settings.scene !== 'mermaid-flowchart') {
         publish(null);
@@ -1164,6 +1170,20 @@ export function openSession(
     },
     get sceneFrameId() {
       return sceneFrameId;
+    },
+    highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
+      if (source !== owner || !live() || (owner.question && !owner.question.ownsScene())) {
+        return;
+      }
+      const error = interactionError(() => engine.setEdgeHighlight(id));
+      if (error && source === owner && live()) {
+        // A replacement can retain the fragment but omit its routing layout.
+        if (engine.highlightedEdgeId !== id) {
+          unavailable(error);
+        } else {
+          publish({ ...owner, error: 'Notification failed. ' + error });
+        }
+      }
     },
     setPreviews(views: SpecimenPreview[]) {
       // Replacing a sheet retains its previews. Revoking the controller

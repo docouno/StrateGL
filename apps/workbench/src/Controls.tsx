@@ -20,7 +20,7 @@ function EdgeControls({
   monitor: PerfMonitor;
   source: Extract<SourceState, { kind: 'placed' }>;
 }) {
-  const { routes, question } = source;
+  const { routes } = source;
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [, setRevision] = useState(0);
   const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
@@ -30,10 +30,7 @@ function EdgeControls({
   const highlight = currentFrame?.edgeHighlight;
   const current = routes?.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {
-    if (question && !question.ownsScene()) {
-      return;
-    }
-    session.engine.setEdgeHighlight(edgeId);
+    session.highlightEdge(source, edgeId);
     setRevision((value) => value + 1);
   }
   return (
