@@ -85,7 +85,7 @@ export function probe(part: PyramidPart): string[] {
         break;
       case 'B':
         expect('n12', 'B', 3.5, 3.5, 2.985);
-        expect('n21', 'B', 9.5, 3.5, 0.36);
+        expect('n15', 'B', 9.5, 3.5, 0.36);
         break;
       case 'A':
         expect('n0', 'A1', 4.5, 19.5, 3.98);

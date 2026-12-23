@@ -86,7 +86,7 @@ it('shares the slice budget across leaves during both packing and grouping', () 
     const beforeLeaves = leaves;
     const result = steps.next();
     expect(members - beforeMembers).toBeLessThanOrEqual(2048);
-    // Each unit is bucketed once and copied once.
+    // Each unit consumes a coordinate pair and a member copy.
     expect(leaves - beforeLeaves).toBeLessThanOrEqual(Math.ceil(2048 / (2 * 100)));
     if (result.done) {
       break;

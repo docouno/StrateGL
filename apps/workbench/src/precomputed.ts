@@ -5,6 +5,7 @@ import type {
   PyramidRef,
   PyramidSource,
 } from 'strategl/layout';
+import { observe } from './observations.js';
 
 interface MapDescriptor {
   readonly root: PyramidRef;
@@ -119,7 +120,7 @@ export function precomputedScene(onAbort: () => void) {
           cache: 'no-store',
         });
         const data = await read(response, signal, limits.maxBytes, ref.byteLength);
-        window.__observeWorkbench?.({ type: 'part', signal });
+        observe({ type: 'part', signal });
         return data.buffer;
       });
     },

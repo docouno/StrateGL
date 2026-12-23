@@ -347,13 +347,23 @@ a:focus-visible,
   padding: 12px;
 }
 .workbench-error {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.panel > .workbench-error {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
+  border-bottom: 1px solid var(--stroke);
+  background: var(--panel-raised);
+}
+main > .workbench-error {
   position: absolute;
   z-index: 4;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
-  display: grid;
-  gap: 8px;
   border: 1px solid var(--stroke);
   border-radius: 8px;
 }

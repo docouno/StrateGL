@@ -1,3 +1,4 @@
+import { contactShelves, checkMode, type PhysicalChild } from './contacts.js';
 import { decodeEdges, type GraphEdges } from './edges.js';
 import {
   prepareGraph,
@@ -14,9 +15,11 @@ import type {
   Container,
   GraphLayout,
   Landmark,
+  LayoutBranch,
   LayoutGraph,
   LayoutLeaf,
   LayoutOptions,
+  LocalLayoutOptions,
   Node,
   Placement,
   Point,
@@ -25,7 +28,7 @@ import type {
 } from './model.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
 import { drain } from './steps.js';
-import { farStepFor, NEAR_GRID_STEP } from './summary-grid.js';
+import { farStepFor } from './summary-grid.js';
 import { checkPort, ReadBudget, uint32 } from './validation.js';
 import {
   assignSlots,
@@ -37,12 +40,19 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 
-/** Validate and normalize layout options with canonical defaults. */
 export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { origin: Point } {
+  const { placementMode, ...layout } = readOptions(options);
+  if (placementMode !== undefined) {
+    throw new Error('placementMode is only supported by layoutGraph');
+  }
+  return layout;
+}
+
+function readOptions(options: LocalLayoutOptions) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Invalid layout options');
   }
-  const { origin, gap, padding, minFreeSlots = 1, reserveRatio = 0.1 } = options;
+  const origin = options.origin;
   if (origin === null) {
     throw new Error('Invalid origin');
   }
@@ -50,6 +60,10 @@ export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { or
   const v = origin === undefined ? 0 : origin.v;
   safeInteger(u, 'origin.u');
   safeInteger(v, 'origin.v');
+  const { gap, padding, minFreeSlots = 1, reserveRatio = 0.1, placementMode } = options;
+  if (placementMode !== undefined && typeof placementMode !== 'function') {
+    throw new Error('Expected a placementMode function');
+  }
   if (gap !== undefined) {
     safeInteger(gap, 'gap', 1);
   }
@@ -61,6 +75,7 @@ export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { or
     throw new Error('Invalid reserveRatio');
   }
   return {
+    placementMode,
     origin: { u, v },
     minFreeSlots,
     reserveRatio,
@@ -82,65 +97,74 @@ export interface LayoutPlanCore {
 export interface PlacementPlan extends LayoutPlanCore {
   readonly graph: GraphInput;
   readonly leaves: LayoutLeaf[];
+  readonly branches: LayoutBranch[];
   readonly portalLinks: PortalLink[];
 }
 
-function rootOverviewStep(root: Box, totalEntities: number): number {
-  return farStepFor(0, 0, root.spanU, root.spanV, totalEntities).step;
-}
+// Membership is a property of the physical leaf. Neither the root's
+// overview resolution nor a change in ancestor spacing may reorder a leaf.
+const LOCAL_CELL = 8;
 
-function subCellAxis(delta: number, farStep: number, subCols: number): number {
-  const far = Math.floor(delta / farStep);
-  return far * subCols + Math.floor((delta - far * farStep) / NEAR_GRID_STEP);
-}
-
-function bucketUnitsDense(
-  start: number,
-  end: number,
-  total: number,
-  columns: number,
-  gridU: number,
-  gridV: number,
-  rootU: number,
-  rootV: number,
-  farStep: number,
-  subCols: number,
-  minCX: number,
-  minCY: number,
-  leafCols: number,
-  indexTable: Int32Array,
-  buckets: number[][],
-): void {
-  for (let i = start; i < end; i++) {
-    const row = Math.floor(i / columns);
-    const column = i - row * columns;
-    const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
-    const u = gridU + SLOT_PITCH * (column + inset);
-    const v = gridV + SLOT_PITCH * row;
-    const cx = subCellAxis(u - rootU, farStep, subCols) - minCX;
-    const cy = subCellAxis(v - rootV, farStep, subCols) - minCY;
-    const key = cy * leafCols + cx;
-    let idx = indexTable[key]!;
-    if (idx === 0) {
-      idx = buckets.push([]);
-      indexTable[key] = idx;
+function crossesOverview(slots: Float64Array, root: Box, step: number): boolean {
+  const x = Math.floor((slots[0]! - root.u) / step);
+  const y = Math.floor((slots[1]! - root.v) / step);
+  for (let i = 2; i < slots.length; i += 2) {
+    if (
+      Math.floor((slots[i]! - root.u) / step) !== x ||
+      Math.floor((slots[i + 1]! - root.v) / step) !== y
+    ) {
+      return true;
     }
-    buckets[idx - 1]!.push(u, v);
+  }
+  return false;
+}
+
+// Visit occupied cells in order of first appearance. The left inset is
+// one unit, so four pitch-two columns fit in each cell. The vertical inset
+// varies with the height of the multi-slot shelf above the unit grid.
+function* occupiedCells(
+  leaf: Box,
+  grid: NonNullable<LayoutLeaf['grid']>,
+  total: number,
+): Generator<Float64Array> {
+  const { columns } = grid;
+  const perCell = LOCAL_CELL / SLOT_PITCH;
+  const last = Math.floor((total - 1) / columns);
+  // Only the last row can be partial. A snake fills odd rows from the right.
+  const length = total - last * columns;
+  const start = last & 1 ? columns - length : 0;
+  const end = start + length;
+  const slots = new Float64Array(2 * total);
+  let next = 0;
+  for (let row = 0; row <= last;) {
+    const top = grid.v + row * SLOT_PITCH;
+    const rows = Math.ceil((LOCAL_CELL - (top % LOCAL_CELL)) / SLOT_PITCH);
+    const bottom = Math.min(row + rows, last + 1);
+    // A band containing just the final row can start or end inside a cell.
+    const left = row === last ? start - (start % perCell) : 0;
+    const right = row === last ? end : columns;
+    for (let col = left; col < right; col += perCell) {
+      const first = next;
+      const limit = Math.min(col + perCell, columns);
+      for (let r = row; r < bottom; r++) {
+        const lo = r === last ? Math.max(start, col) : col;
+        const hi = r === last ? Math.min(end, limit) : limit;
+        for (let c = lo; c < hi; c++) {
+          slots[next++] = leaf.u + grid.u + c * SLOT_PITCH;
+          slots[next++] = leaf.v + grid.v + r * SLOT_PITCH;
+        }
+      }
+      yield slots.subarray(first, next);
+    }
+    row = bottom;
   }
 }
 
-/**
- * Enumerate occupied slots only. A cell can straddle leaves, so partition
- * each leaf separately, anchored at the published root rather than the leaf.
- * Sub-bucketing within each root overview cell keeps every SlotGroup inside
- * a single overview cell (near or far) while bounding assignSlots group size.
- */
 function* groupUnits(
   fragmentId: string,
   fragmentIndex: number,
-  columns: number,
-  gridU: number,
-  gridV: number,
+  leaf: Box,
+  grid: NonNullable<LayoutLeaf['grid']>,
   units: number[],
   root: Box,
   farStep: number,
@@ -150,108 +174,30 @@ function* groupUnits(
   scratch: AssignScratch,
   budget: ReadBudget,
 ): Generator<void> {
-  const total = units.length;
-  if (total === 1) {
-    if (budget.spent()) {
-      yield;
-    }
-    groups.push({
-      fragmentId,
-      fragmentIndex,
-      members: [units[0]!],
-      slots: Float64Array.of(gridU, gridV),
-      spanU: 1,
-      spanV: 1,
-    });
-    return;
-  }
-  const rootU = root.u;
-  const rootV = root.v;
-  const subCols = Math.ceil(farStep / NEAR_GRID_STEP);
-  const minCX = subCellAxis(gridU - rootU, farStep, subCols);
-  const maxCX = subCellAxis(gridU + SLOT_PITCH * (columns - 1) - rootU, farStep, subCols);
-  const lastRow = Math.floor((total - 1) / columns);
-  const minCY = subCellAxis(gridV - rootV, farStep, subCols);
-  const maxCY = subCellAxis(gridV + SLOT_PITCH * lastRow - rootV, farStep, subCols);
-  const leafCols = maxCX - minCX + 1;
-  const leafRows = maxCY - minCY + 1;
-  let cellList: Iterable<number[]>;
-  if (leafCols * leafRows <= 262_144) {
-    const indexTable = new Int32Array(leafCols * leafRows);
-    const buckets: number[][] = [];
-    for (let start = 0; start < total;) {
-      const end = Math.min(total, start + budget.remaining);
-      bucketUnitsDense(
-        start,
-        end,
-        total,
-        columns,
-        gridU,
-        gridV,
-        rootU,
-        rootV,
-        farStep,
-        subCols,
-        minCX,
-        minCY,
-        leafCols,
-        indexTable,
-        buckets,
-      );
-      if (budget.spent(end - start)) {
-        yield;
-      }
-      start = end;
-    }
-    cellList = buckets;
-  } else {
-    const stride = subCellAxis(root.spanU, farStep, subCols) + 1;
-    const cells = new Map<number, number[]>();
-    for (let i = 0; i < total; i++) {
-      if (budget.spent()) {
-        yield;
-      }
-      const row = Math.floor(i / columns);
-      const column = i - row * columns;
-      const inset = row & 1 ? Math.max(0, (row + 1) * columns - total) : 0;
-      const u = gridU + SLOT_PITCH * (column + inset);
-      const v = gridV + SLOT_PITCH * row;
-      const key =
-        subCellAxis(v - rootV, farStep, subCols) * stride +
-        subCellAxis(u - rootU, farStep, subCols);
-      let coords = cells.get(key);
-      if (!coords) {
-        coords = [];
-        cells.set(key, coords);
-      }
-      coords.push(u, v);
-    }
-    cellList = cells.values();
-  }
-  const packed = new Float64Array(total * 2);
   let first = 0;
-  for (const coords of cellList) {
-    const count = coords.length >>> 1;
-    if (budget.spent(count)) {
+  for (const slots of occupiedCells(leaf, grid, units.length)) {
+    const count = slots.length / 2;
+    // Account for generating each coordinate pair and copying its member.
+    if (budget.spent(count * 2)) {
       yield;
     }
-    const coordStart = first * 2;
-    for (let i = 0; i < coords.length; i++) {
-      packed[coordStart + i] = coords[i]!;
-    }
-    const slots = packed.subarray(coordStart, coordStart + coords.length);
     const members = units.slice(first, first + count);
     first += count;
     const group: SlotGroup = { fragmentId, fragmentIndex, members, slots, spanU: 1, spanV: 1 };
-    if (count > 1 && members.includes(peakRank)) {
-      // Only scheduling depends on which object wins promotion.
+    // A deferred group contributes all its heights to one overview cell.
+    // Split only after assigning the entire local group, never before.
+    if (
+      count > 1 &&
+      peakRank >= 0 &&
+      (members.includes(peakRank) || crossesOverview(slots, root, farStep))
+    ) {
       const assigned = yield* assignSlots(group, links, scratch);
       for (let i = 0; i < assigned.length; i++) {
         groups.push({
           fragmentId,
           fragmentIndex,
           members: [assigned[i]!],
-          slots: packed.subarray(coordStart + 2 * i, coordStart + 2 * i + 2),
+          slots: slots.subarray(2 * i, 2 * i + 2),
           spanU: 1,
           spanV: 1,
         });
@@ -295,9 +241,23 @@ export function leafOf(group: Group): LayoutLeaf | null {
   };
 }
 
-/** A lane above the shelf and the parent's left inset are always free. */
-export function portalLink(childId: string, parentId: string, u: number, v: number): PortalLink {
+/** The separated shelf has a clear lane above it. A touching shelf
+ * records a reference along its boundary, which may include walls. */
+export function portalLink(
+  childId: string,
+  parentId: string,
+  u: number,
+  v: number,
+  exits?: ReadonlyMap<string, number>,
+): PortalLink {
   const top = { u: 0.5, v: 0 };
+  if (exits) {
+    return {
+      childId,
+      parentId,
+      points: [{ u: exits.get(childId) ?? u + 0.5, v }, { u: 0.5, v }, top],
+    };
+  }
   return {
     childId,
     parentId,
@@ -308,12 +268,45 @@ export function portalLink(childId: string, parentId: string, u: number, v: numb
   };
 }
 
+type LayoutMetadata = Pick<PlacementPlan, 'leaves' | 'portalLinks' | 'branches'>;
+
+function recordBranch(group: Group, meta: LayoutMetadata): ReadonlyMap<string, number> | undefined {
+  const { mode, fragmentId: parentId, children, leaf } = group;
+  if (!mode) {
+    return;
+  }
+  if (mode === 'separated') {
+    meta.branches.push({ parentId, mode, contacts: [] });
+    return;
+  }
+  // Child offsets are still parent-local here, before the preorder translation.
+  const boxes: PhysicalChild[] = children.map(({ fragmentId: id, u, v, spanU, spanV }) => ({
+    id,
+    u,
+    v,
+    spanU,
+    spanV,
+  }));
+  if (leaf) {
+    boxes.push({
+      id: 'b:' + group.container.id,
+      u: leaf.u,
+      v: leaf.v,
+      spanU: leaf.spanU,
+      spanV: leaf.spanV,
+    });
+  }
+  const { contacts, exits } = contactShelves(group, boxes, mode);
+  meta.branches.push({ parentId, mode, contacts });
+  return exits;
+}
+
 function* planPrepared(
   prepared: PreparedGraph,
   edges: Pick<GraphEdges, 'from' | 'to' | 'weights'>,
   layout: LayoutOptions & { origin: Point },
   peakRank: number,
-  meta?: Pick<PlacementPlan, 'leaves' | 'portalLinks'>,
+  meta?: LayoutMetadata,
 ): Generator<void, LayoutPlanCore> {
   const { origin } = layout;
   const { order, owners, containers } = prepared;
@@ -338,7 +331,7 @@ function* planPrepared(
   const vs = groundAxisRange(root.v, root.v, endV);
   uint32((us.last + 1) * (vs.last + 1), 'ground chunk count');
 
-  const farStep = rootOverviewStep(root, owners.length);
+  const farStep = farStepFor(0, 0, root.spanU, root.spanV, owners.length).step;
   const fragments: SpatialFragment[] = [];
   const fragmentOwners = new Uint32Array(order.length);
   const groups: SlotGroup[] = [];
@@ -358,11 +351,12 @@ function* planPrepared(
       checkPort(port, spanU, spanV, id);
     }
     fragments.push(primaryOf(group));
+    const exits = meta && recordBranch(group, meta);
     for (const child of children) {
       if (budget.spent()) {
         yield;
       }
-      meta?.portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v));
+      meta?.portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v, exits));
       child.u += u;
       child.v += v;
     }
@@ -378,7 +372,7 @@ function* planPrepared(
         const entry = leafOf(group)!;
         meta.leaves.push(entry);
         if (children.length) {
-          meta.portalLinks.push(portalLink(entry.id, fragmentId, relU, relV));
+          meta.portalLinks.push(portalLink(entry.id, fragmentId, relU, relV, exits));
         }
       }
       if (sites.length) {
@@ -406,9 +400,8 @@ function* planPrepared(
         yield* groupUnits(
           fragmentId,
           fragmentIndex,
-          grid.columns,
-          lu + grid.u,
-          lv + grid.v,
+          leaf,
+          grid,
           units,
           root,
           farStep,
@@ -427,12 +420,35 @@ function* planPrepared(
 /** At this boundary only singleton groups identify the occupant of a slot. */
 export function planLayout(
   graph: GraphInput,
-  options: LayoutOptions = {},
+  options: LocalLayoutOptions = {},
   peakRank = -1,
 ): PlacementPlan {
-  const layout = captureLayout(options);
+  const { placementMode, ...layout } = readOptions(options);
   const prepared = prepareGraph(graph);
-  const meta: Pick<PlacementPlan, 'leaves' | 'portalLinks'> = { leaves: [], portalLinks: [] };
+  for (const group of prepared.order) {
+    if (group.children.length + Number(group.members.length > 0) < 2) {
+      continue;
+    }
+    const { id, parentId } = group.container;
+    const mode: unknown = placementMode
+      ? placementMode(Object.freeze({ id, parentId }))
+      : 'separated';
+    if (mode !== null && typeof mode === 'object') {
+      // An async selector is invalid. Observe its rejection even across realms
+      // without awaiting the result or invoking a host's thenable.
+      try {
+        const ignore = () => undefined;
+        // A subclass controls the result of then through Symbol.species.
+        const observe: () => unknown = Promise.prototype.then.bind(mode, ignore, ignore);
+        observe();
+      } catch {
+        // Other objects take the same synchronous error below.
+      }
+    }
+    checkMode(mode, id);
+    group.mode = mode;
+  }
+  const meta: LayoutMetadata = { leaves: [], branches: [], portalLinks: [] };
   const core = drain(planPrepared(prepared, graph.edges, layout, peakRank, meta));
   return { graph, ...core, ...meta };
 }
@@ -461,8 +477,8 @@ export function placeGraph(
   readonly landmarks: readonly LayoutGraph['landmarks'][number][];
   readonly origin: Point;
 } {
-  const graph = readGraph(input);
   const layout = captureLayout(options);
+  const graph = readGraph(input);
   const prepared = prepareGraph(graph);
   const core = drain(planPrepared(prepared, graph.edges, layout, -1));
   const { order } = prepared;
@@ -503,7 +519,8 @@ export function placeGraph(
 }
 
 export function finishLayout(plan: PlacementPlan): GraphLayout {
-  const { graph, origin, containers, fragments, leaves, portalLinks, groups, links } = plan;
+  const { graph, origin, containers, fragments, leaves, branches, portalLinks, groups, links } =
+    plan;
   const n = graph.nodes.length;
   const nodes = new Array<Node>(n);
   const landmarks = new Array<Landmark>(graph.landmarks.length);
@@ -547,11 +564,12 @@ export function finishLayout(plan: PlacementPlan): GraphLayout {
       routes: [],
     },
     leaves,
+    branches,
     portalLinks,
   };
 }
 
 /** Exhaust the same two stages used for progressive opening. */
-export function layoutGraph(input: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
+export function layoutGraph(input: LayoutGraph, options: LocalLayoutOptions = {}): GraphLayout {
   return finishLayout(planLayout(readGraph(input), options));
 }

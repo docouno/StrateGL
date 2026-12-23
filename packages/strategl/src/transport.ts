@@ -35,7 +35,7 @@ import type { WorldPack } from './world/types.js';
 export interface WorkerRun {
   readonly input: LayoutGraph;
   readonly version: GraphVersion;
-  readonly layout?: LayoutOptions;
+  readonly layout?: LayoutOptions & { readonly placementMode?: never };
   readonly worldPack?: WorldPack;
   readonly signal?: AbortSignalLike;
   onStart(execution: 'worker' | 'main', reason?: string): void;

@@ -959,12 +959,16 @@ export function* verifyWorkerDelivery(
   }
 
   const { snapshot, model, index, overviewIndex } = delivery;
+  const { branches, leaves } = snapshot;
   check(
     snapshot.schemaVersion === SNAPSHOT_VERSION &&
       snapshot.geometryRevision === 0 &&
       snapshot.origin.u === origin.u &&
       snapshot.origin.v === origin.v &&
-      snapshot.leaves.length === 0 &&
+      Array.isArray(branches) &&
+      branches.length === 0 &&
+      Array.isArray(leaves) &&
+      leaves.length === 0 &&
       snapshot.corridorIds.length === 0 &&
       snapshot.containers.length === input.containers.length &&
       snapshot.fragments.length === input.containers.length &&

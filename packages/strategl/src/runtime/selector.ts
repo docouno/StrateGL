@@ -4,6 +4,7 @@ import type { Bounds } from '../layout/snapshot.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 import type { SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
+import type { WallSelection } from './wall-selection.js';
 import type { PyramidView } from './pyramid-view.js';
 import {
   contains,
@@ -19,6 +20,7 @@ import {
 export interface Prices {
   /** Local pages and selected outlines. The wider query includes the visible pages. */
   cost(region: number, level: number, band: boolean): number;
+  readonly walls?: WallSelection | undefined;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
     levelOf: (i: number) => number,
@@ -409,6 +411,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const b = buffer(size);
   const queue = frontier(regions);
   const deferred = new Uint32Array(size);
+  let deferredAt: Uint32Array | undefined;
   const visible = new Uint8Array(size);
   const localCost = new Float64Array(size);
   const bandCost = new Float64Array(size);
@@ -483,6 +486,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
     let order = 0;
     let rejected = 0;
+    if (prices.walls) {
+      deferredAt ??= new Uint32Array(size);
+    }
     let indexed = 0;
 
     // A hidden probe's nearest active ancestor is its predecessor in preorder.
@@ -525,7 +531,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     }
 
     // The proposed cut opens the path and exposes all its visible siblings.
-    // Only the focus outline needs to read it before admission.
+    // Focus and incident shared walls need to read it before admission.
     function levelOf(i: number): number {
       if (i === candidate) {
         return replacement(regions[i]!, level[i]!);
@@ -588,8 +594,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       return count;
     }
 
-    // Only the focus outline can depend on the rest of the candidate. Keep
-    // both local price deltas across retries, including incoming neighbors.
+    // Cache the independent deltas across retries. The focus and incident
+    // walls are priced against the actual candidate on every attempt.
     function offer(i: number, parent = -1, replay = false): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
@@ -782,8 +788,10 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const proposed = prices.focusCost?.(levelOf, first, inBand);
       const nextOutline = proposed?.cost ?? 0;
       const nextFocusReserve = proposed?.reserve ?? 0;
-      const nextCost = cost + change + nextOutline - outline;
-      const nextReserve = reserve + extraBand + nextFocusReserve - focusReserve;
+      const walls = prices.walls?.change(i, level, levelOf);
+      const nextCost = cost + change + nextOutline - outline + (walls?.delta ?? 0);
+      const nextReserve =
+        reserve + extraBand + nextFocusReserve - focusReserve + (walls?.reserve ?? 0);
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
@@ -802,6 +810,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
           waiting.push(i);
           offerChildren(i);
         } else {
+          if (deferredAt) {
+            deferredAt[i] = rejected;
+          }
           deferred[rejected++] = i;
           // A retained path can now fit an earlier summary without a reserve.
           // Reprice its resident suffix before settling for that summary.
@@ -849,6 +860,18 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         while (rejected) {
           const j = deferred[--rejected]!;
           if (level[j] !== OPEN) {
+            queue.push(j);
+          }
+        }
+      } else if (walls && deferredAt) {
+        // A newly shared wall can lower a neighbor's delta even if the
+        // frame grew. Remove only affected offers from the deferred set.
+        for (const j of walls.neighbors) {
+          const slot = deferredAt[j]!;
+          if (slot < rejected && deferred[slot] === j) {
+            const last = deferred[--rejected]!;
+            deferred[slot] = last;
+            deferredAt[last] = slot;
             queue.push(j);
           }
         }

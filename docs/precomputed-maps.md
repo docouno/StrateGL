@@ -23,7 +23,7 @@ import { writeFileSync } from 'node:fs';
 import { buildLayoutPyramid, pyramidEdgeReplyCost } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: 'named-edge', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: 'named-edge', access: 'public', layout: 'grid-2' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },
@@ -74,6 +74,8 @@ writeFileSync('root.json', JSON.stringify(root));
 ```
 
 `buildLayoutPyramid(graph, { version, limits, layout?, worldPack?, labelFor?, onLocation? }, emit)` runs synchronously. It uses [the grid layout](graph-layout.md) and the resolved [WorldPack](world-packs.md) heights, with Prisms as the default. It calls `emit(ref, buffer)` once per part, children before parent. Each buffer is independent and can be transferred immediately.
+
+Precomputed maps use separated shelves. Omit `placementMode` from `layout`. A defined value fails the build before any parts are emitted. The same [leaf-local slot assignment](graph-layout.md#weighted-placement-and-progressive-opening) runs in `layoutGraph` and the progressive producer. Publish a new `version.layout` when regenerating parts after an assignment change, even if the packet format is unchanged.
 
 The optional `onLocation(id, terminal)` receives one pair per container, node and landmark. A container names its first terminal, including for the root and empty containers. An object names the terminal containing its exact row. Technical groups and repeated peaks add no IDs. For large inputs, stream these pairs to a host index and append packets to a file with a table of byte ranges. Publish the indexes, edge rows, parts and root atomically. If any callback or validation fails, discard the entire build, including parts and locations already emitted.
 
@@ -249,6 +251,8 @@ Each valid read supersedes the pending edge read, including a retry or a local b
 Use `map.setEdgeHighlight(edge)` with a returned row and `map.setEdgeHighlight(null)` to clear it. A copied or foreign row throws synchronously. A copied endpoint or one from a different installation rejects `reveal` with `TypeError`. The engine recognizes rows, endpoints and continuations by object identity, even when two installations have identical versions. On replacement or revocation, release your references, clear your UI and discard pending results. A detached handle ignores selection changes and cancels reads and returns.
 
 The request ID is visible immediately in `engine.highlightedEdgeId`. Inspect [`edgeHighlight`](engine.md#highlight-one-edge) after the next frame. The line follows the active side of a detail transition. An exposed object uses its exact port. A summarized or offscreen end can use the nearest visible physical entrance on its branch, up to the common ancestor. A promoted peak and a technical group cannot substitute for an exact endpoint. Two ends behind the same temporary entrance produce `hidden` until the branches separate. Expanding, collapsing or evicting a region updates the line without reading the edge again or pinning a packet. [Toggling names](engine.md#map-labels) preserves the trace, including a pending jump to its endpoint.
+
+With two exact endpoints the router uses the same separated clearances as the complete [grid layout](graph-layout.md#route-one-edge). It uses the two physical branches, the leaf grids and the known endpoint bounds. A shortcut across another slot or a sibling may be unsafe even if no obstacle is currently loaded. Loading or evicting an unrelated part cannot change an exact path. Changing an endpoint from a temporary entrance to its real port can change the whole path.
 
 ### Edge provider contract
 

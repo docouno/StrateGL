@@ -43,8 +43,7 @@ async function click(page: Page, point: ScreenPoint, id: string) {
     source: 'pointer',
     kind: source ? 'node' : 'container',
     id,
-    // Workbench scopes B, the last primary, to this installation.
-    fragmentId: owner === 'B' ? 'map/1/p:B' : 'p:' + owner,
+    fragmentId: 'p:' + owner,
     ...(source && { containerId: source.containerId }),
   });
   return hit!;

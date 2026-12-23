@@ -9,6 +9,7 @@ import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/sna
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
+import type { Boundaries, Cuts } from './boundaries.js';
 import { PORTS_PER_PAGE } from './instances.js';
 import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import {
@@ -321,6 +322,7 @@ function appendPerimeter(
   origin: Float64Array,
   rect: GroundRect,
   clip: GroundRect,
+  cuts?: Cuts,
 ): void {
   const corners: readonly Point[] = [
     { u: rect.minU, v: rect.minV },
@@ -342,18 +344,37 @@ function appendPerimeter(
     if (ownsEdge) {
       const start = corners[i]!;
       const end = corners[(i + 1) % 4]!;
-      appendSection(
-        out,
-        origin[0]!,
-        origin[1]!,
-        start,
-        end,
-        direction(corners[(i + 3) % 4]!, start),
-        direction(end, corners[(i + 2) % 4]!),
-        distance,
-        from / length,
-        to / length,
-      );
+      const intervals = cuts?.[i];
+      let edge = from;
+      let first = 0;
+      let last = intervals?.length ?? 0;
+      while (first < last) {
+        const mid = Math.floor((first + last) / 2);
+        if (intervals![mid]!.end <= from) {
+          first = mid + 1;
+        } else {
+          last = mid;
+        }
+      }
+      while (edge < to) {
+        const gap = intervals?.[first++];
+        const until = Math.min(to, gap?.start ?? to);
+        if (edge < until) {
+          appendSection(
+            out,
+            origin[0]!,
+            origin[1]!,
+            start,
+            end,
+            direction(corners[(i + 3) % 4]!, start),
+            direction(end, corners[(i + 2) % 4]!),
+            distance,
+            edge / length,
+            until / length,
+          );
+        }
+        edge = gap?.end ?? to;
+      }
     }
     distance += length;
   }
@@ -470,7 +491,10 @@ export interface GroundBuilder {
 }
 
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
-export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
+export function createGroundBuilder(
+  world: CompiledWorldPack,
+  boundaries?: Boundaries,
+): GroundBuilder {
   // Compare just the last batch of the same kind and length. A different shape
   // replaces the candidate; the descriptors already registered stay immutable.
   const fields = new Map<number, GroundBatch>();
@@ -508,6 +532,7 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
     for (let j = 0; j < count; j++) {
       const i = j * 4;
       let geometry;
+      let fragmentIndex = -1;
       if ('root' in source) {
         const { u, v, spanU, spanV } = source.root;
         geometry = {
@@ -519,7 +544,8 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
       } else {
         const row = source.rows?.[j] ?? j;
         const { ground } = source.chunk;
-        const fragment = source.snapshot.fragments[ground.fragmentIndex[row]!]!;
+        fragmentIndex = ground.fragmentIndex[row]!;
+        const fragment = source.snapshot.fragments[fragmentIndex]!;
         geometry = groundRects(source.snapshot.origin, source.chunk, fragment);
         rectangles[i] = ground.minU[row]!;
         rectangles[i + 1] = ground.minV[row]!;
@@ -527,8 +553,12 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
         rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
       }
       const { rect, clip } = geometry;
-      appendPerimeter(perimeter, chunk.origin, rect, clip);
-      if (includeGuides && hairline) {
+      const cuts = boundaries?.outlines.get(fragmentIndex);
+      if (cuts !== null) {
+        appendPerimeter(perimeter, chunk.origin, rect, clip, cuts);
+      }
+      // An uninterrupted field needs only its parent grid.
+      if (includeGuides && hairline && cuts !== null && !boundaries?.noGuides.has(fragmentIndex)) {
         appendGuides(guides, chunk.origin, rect, clip);
       }
     }
@@ -549,6 +579,10 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
       appendStroke(polylines, guides, 'hairline', hairline.widthCss);
     }
     appendStroke(polylines, perimeter, 'outline', style.outline.widthCss);
+    const walls = 'snapshot' in source ? boundaries?.fixed.get(source.chunk) : undefined;
+    if (walls) {
+      appendStroke(polylines, walls, 'outline', boundaries!.width);
+    }
     appendStroke(polylines, corridors, 'outline', style.outline.widthCss);
     appendStroke(polylines, edges, 'contact', style.contact.widthCss);
     let field = fields.get(rectangles.length);
@@ -740,6 +774,7 @@ export function strokeMarginCss(style: WorldFieldStyle, camera: CameraView): num
   // For orthogonal world paths the projected turn's half-angle tangent is
   // at most 2. Bevel joins and the AA extension fit an axis-aligned margin
   // of 3 radii plus one extra AA pixel, where the radius includes AA.
+  // Walls have twice the outline radius but no joins, so also fit here.
   const stroke = 3 * halfWidth + 4 * Math.SQRT2;
   const projection = camera.mode === 'plan' ? camera.zoom : camera.zoom / Math.SQRT2;
   return stroke + projection * objectDecorRadius(style.contact.radiusWorld);

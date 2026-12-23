@@ -11,7 +11,37 @@ make benchmark-edges
 
 The [runner](../apps/workbench/benchmark/edges.mjs) writes a new `report.json`, input columns, packet stores and indexes under `.artifacts/29/edges/run.*/`. Check `status`, `source` and both entries in `cases`. Each entry has a host build and three independent trials. Plan includes pagination. Isometric repeats the direct reads and navigation. The memory trial replays plan with sampling enabled. The [smaller protocol checks](../apps/workbench/webgl/workbench-edge-index.spec.mjs) also exercise prefixes that fit exactly or miss either budget by one.
 
-This run used clean tree `ca66dc913a1de683efc8f28495cf8272ee2f2104` on Linux with 6 CPU equivalents and 8 GiB of memory, the pinned Playwright 1.64.1 image, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader. Timings are single observations over loopback HTTP. They include validation and instrumentation. Software rendering gives functional evidence only.
+## Separated routes on the current grid
+
+A repeat on clean tree `d53e90f287ec559baf6358d329c61e311f0221b5` used build SHA-256 `02f68e8c03e0d06ec8be262084e9e59fda4c1d465a22e2868e8fe8eb9653f145`, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader on Linux, with eight CPU equivalents and 16 GiB. Both one-million-object cases passed. This checks [precomputed separated maps](precomputed-maps.md#trace-one-edge). It gives no estimate for a full map with a million objects and touching siblings.
+
+The host and browser followed the same protocol as the earlier trial below. Each direct hit read one address, one price and one body. The missing ID read one address and zero bodies. Neither lookup nor highlight requested a detail packet. All [message totals](#message-costs) matched the earlier trial. Both plan scans matched the current builder's independent digests. The balanced digest stayed the same across trials. The star digest changed to `75c00953c016e468734ddf427c5c1a88c3ae14650c9828fe0763ff6d991a4ee9`. The digest includes the terminal addresses of both endpoints.
+
+| Case | Parts / bytes | Build s | Unique rows / pages | Scan s | Logical response bytes / records | Response body bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Balanced | 4,681 / 287,402,412 | 20.66 | 199,652 / 3,120 | 7.89 | 12,567,472 / 620,796 | 24,860,075 |
+| Star | 21,196 / 377,684,364 | 12.13 | 999,999 / 15,625 | 37.61 | 61,361,048 / 3,109,372 | 124,283,667 |
+
+The scan totals exclude three repeated pages per case. Those repeats returned another 164 and 191 rows respectively. In both projections `reveal` focused the exact target with one cold packet per level and zero `locate` calls.
+
+| Case and edge | Trace before → after reveal | Address path below root | Address bytes / records | Later visible packets in plan / isometric | Extra isometric bytes / records |
+| --- | --- | --- | ---: | ---: | ---: |
+| Balanced `e2999990` | portal → portal | 1, 2, 3, 4 | 971,380 / 21,739 | 0 / 3 | 153,724 / 4,282 |
+| Star `e500000` | hidden → portal | 1, 2, 3939, 4963, 5134, 5198, 5199, 5203 | 1,508,804 / 31,673 | 0 / 6 | 86,592 / 3,588 |
+
+Balanced reached `n0` at row 24 of part 4. Star reached `n500000` at row 63 of part 5203. The other end still used a temporary entrance. The [route tests](../packages/strategl/test/pyramid-route.test.ts) also cover exact endpoints. Both routers use the two physical branches, site counts and slot grids. An ungrouped parent exposes the bounds of all its children, including a separate block of direct objects. With technical groups, both routers rely on the outer shelf bounds and the two known paths. When half steps disappear and local lanes fail, the same data supports a search for turns. A 1×1 object always belongs to the grid, so it cannot hide in a one-unit square on a shelf. Reserved slots and any space that could hold an unseen sibling stay closed. A path can still be missed if proving it clear requires more information.
+
+Across 2,400 maps at ordinary and large origins, the router took all 16,896 verified straight paths in both directions. Checking the branches at ordinary origins removed 2,224 detours. The router avoided all 3,384 invalid straight crossings. A sample of 267 maps gave identical results with exact endpoints in the pyramid. On 3,780 additional maps with nested shelves, all 21,252 verified crossings stayed straight. On a sample of 146 maps, exact endpoints in partially loaded pyramids gave the same points as the full layout.
+
+In 3,888 layouts with two nested children per branch, all 42,309 legal straight crossings stayed straight. Across 2,880 larger layouts the full layout router took all 2,760 verified straight paths with ungrouped children. Of 908 verified with grouped children, 176 stayed straight, 366 took detours and 366 were blocked. On another 1,296 partially loaded maps, including 672 with groups, both routers agreed on all exact routes and refusals before and after 55,752 packet evictions and reloads.
+
+In a separate test on 160 maps, the routers found paths for all 1,440 pairs with a verified crossing beyond an occupied or reserved slot. A further 2,880 comparisons across 320 maps gave identical points or refusals before and after eviction and reloading. On 272 maps, loading only the two endpoint paths left other packets unopened. Tracing read no extra packets and left the eviction order unchanged.
+
+Builder high-water RSS reached 1,469.1 MiB on balanced and 1,184.4 MiB on star. The separate memory replays observed provider high-water RSS of 191.2 and 211.0 MiB, renderer high-water RSS of 205.2 and 352.2 MiB and sampled JS heap peaks of 14.1 and 17.9 MiB. The processes and samples overlap. Times are single functional observations over loopback HTTP.
+
+## Earlier measurements
+
+The following host, browser and memory tables describe the earlier run on clean tree `ca66dc913a1de683efc8f28495cf8272ee2f2104` on Linux with 6 CPU equivalents and 8 GiB of memory, the pinned Playwright 1.64.1 image, Node 26.13.0 and Chromium 156.0.8078.80 with SwiftShader. Timings are single observations over loopback HTTP. They include validation and instrumentation. Software rendering gives functional evidence only.
 
 ## Host preparation
 

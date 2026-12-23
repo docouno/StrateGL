@@ -5,6 +5,12 @@ import { runtimePage, startFrames } from './runtime-fixture.js';
 
 const accent = [255, 0, 255, 255];
 
+// The 3×3 leaves start at (1, 1) and (1, 5). Both objects use their
+// top ports at u = 2.5, so the first and last spans are vertical.
+// Two horizontal legs reach the clear column at u = 1.5. The leaves
+// themselves must use the outer column at u = 0.5. Neither path splits.
+const routeSections = 5;
+
 // The whole map fits in one chunk. At a pitch of 2.2, both wrappers are open
 // and each leaf presents its only object as a peak. At 4 the same IDs are Coarse.
 async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = true) {
@@ -57,8 +63,7 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
           field: { ...base.field, hairline: { ...base.field.hairline, modes: [] } },
         },
       });
-      // The common vertical leg passes through (0.5, 3) on the way to (0.5, 4.5).
-      function pose(pitch: number, centerU = 0.5, centerV = 3) {
+      function pose(pitch: number, centerU = 1.5, centerV = 3) {
         const zoom = viewMode === 'plan' ? pitch : (2 * pitch) / Math.sqrt(1.25);
         engine.flyTo({ centerU, centerV, zoom }, 0);
       }
@@ -66,8 +71,13 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
         const stats = step(ms);
         return { ...stats, actual: submissions.at(-1)!.instances, center: pixel(320, 210) };
       }
+      function sampleLanes() {
+        const frame = sample();
+        const p = engine.project(0.5, 3, 0, { x: 0, y: 0 });
+        return { ...frame, outside: pixel(p.x, p.y) };
+      }
       pose(4);
-      return { routing, scene, pose, sample };
+      return { routing, scene, pose, sample, sampleLanes };
     },
     { viewMode, adaptive },
   );
@@ -239,6 +249,11 @@ test('clears routing across progressive installation and restores it only on opt
     const cleared = sample().edgeHighlight;
     engine.setScene(scene, { ...options, routing: true });
     engine.setEdgeHighlight('objects');
+    engine.setScene(scene, options);
+    const disabledAgain =
+      engine.highlightedEdgeId === null && rejects(() => engine.setEdgeHighlight('objects'));
+    engine.setScene(scene, { ...options, routing: true });
+    engine.setEdgeHighlight('objects');
     pose(4);
     return {
       shown,
@@ -249,6 +264,7 @@ test('clears routing across progressive installation and restores it only on opt
       during,
       unavailable,
       disabled,
+      disabledAgain,
       cleared,
       restored: sample().edgeHighlight,
     };
@@ -263,6 +279,7 @@ test('clears routing across progressive installation and restores it only on opt
     during: null,
     unavailable: true,
     disabled: true,
+    disabledAgain: true,
     cleared: null,
     restored: shown,
   });
@@ -432,19 +449,22 @@ for (const mode of ['plan', 'isometric'] as const) {
       const half = frame(90);
       const open = frame(45);
       frame(45);
-      // Inspect a settled view with the highlighted leg between the two named ends.
+      // The midpoint of the seven-unit line is the bend at (1.5, 3.5).
       engine.setReducedMotion(true);
-      pose(32);
+      pose(32, 1.5, 3.5);
       function capture(text?: string) {
         engine.setLabels(text ? [labels[0], { kind: 'node', id: 'b', text, priority: 1 }] : []);
         const stats = frame();
         const { pixel, canvas } = window.runtimeLab;
-        // Sample the central two world units at one CSS pixel per step.
-        const leg = Array.from({ length: 65 }, (_, i) => {
-          const point = engine.project(0.5, 2 + i / 32, 0, { x: 0, y: 0 });
+        // Walk the central two units between the endpoint plaques at one CSS pixel per step.
+        const middle = Array.from({ length: 65 }, (_, i) => {
+          const offset = (i - 32) / 32;
+          const u = 1.5 + Math.max(0, offset);
+          const v = 3.5 + Math.min(0, offset);
+          const point = engine.project(u, v, 0, { x: 0, y: 0 });
           return pixel(point.x, point.y);
         });
-        return { ...stats, leg, png: canvas.toDataURL().split(',')[1]! };
+        return { ...stats, middle, png: canvas.toDataURL().split(',')[1]! };
       }
       const off = capture();
       const on = capture('👩‍🚀');
@@ -477,7 +497,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(route).toMatchObject({ rows: 0, edge: 'shown', center: accent });
     expect(both).toMatchObject({ rows: 5, edge: 'shown', actual: route.actual + 5 });
     expect(reserved).toMatchObject({ rows: 0, edge: 'shown', actual: route.actual });
-    expect(recovered).toMatchObject({ rows: 5, actual: route.actual - 9 + 5 });
+    expect(recovered).toMatchObject({ rows: 5, actual: route.actual - routeSections + 5 });
     expect(summary).toMatchObject({ rows: 3, edge: 'hidden' });
     expect(half).toMatchObject({ rows: 3, edge: 'hidden', active: 'a' });
     expect(open).toMatchObject({ rows: 5, edge: 'shown', active: 'b' });
@@ -495,7 +515,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         actual: off.actual + rows,
       });
       expect(sample.submittedInstances).toBe(sample.actual);
-      expect(sample.leg).toEqual(Array(65).fill(accent));
+      expect(sample.middle).toEqual(Array(65).fill(accent));
       await writeFile(
         test.info().outputPath(`route-${name}.png`),
         Buffer.from(sample.png, 'base64'),
@@ -572,8 +592,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     for (const [i, frame] of on.entries()) {
       const control = off[i]!;
       const shown = control.detail !== 'summary';
-      // Each endpoint has four legs to the left passage, plus one shared leg.
-      const cost = shown ? 9 : 0;
+      const cost = shown ? routeSections : 0;
       const pair = control.detailTransition;
       expect(frame).toMatchObject({
         detail: control.detail,
@@ -646,7 +665,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       expect(proof.selection).toEqual(['root']);
       expect(proof.focus).toBe('root');
       for (const frame of [proof.shown, proof.exact, proof.hover, proof.recovered]) {
-        const rows = mandatory + 9 - (frame === proof.recovered ? 4 : 0);
+        const rows = mandatory + routeSections - (frame === proof.recovered ? 4 : 0);
         expect(frame).toMatchObject({
           detail: 'coarse',
           visibleInstances: 2,
@@ -682,13 +701,13 @@ test('requires the addressed primary to open even if its parent has the same bou
   const fixture = await openEdges(page);
   const proof = await fixture.evaluate(({ pose, sample }) => {
     const { engine } = window.runtimeLab;
-    pose(2.2);
+    pose(2.2, 0.5);
     engine.setEdgeHighlight('leaves');
     const closed = sample();
     engine.setEdgeHighlight('wrappers');
     const open = sample();
     engine.setEdgeHighlight('leaves');
-    pose(4);
+    pose(4, 0.5);
     return { closed, open, revealed: sample() };
   });
   expect(proof.closed).toMatchObject({ detail: 'summary', edgeHighlight: { status: 'hidden' } });
@@ -721,7 +740,7 @@ for (const adaptive of [false, true]) {
         pose(160, 2.5, 1.75);
         const away = sample();
         engine.setEdgeHighlight('leaves');
-        pose(24);
+        pose(24, 0.5);
         return { single, hidden, both, away, restored: sample() };
       });
       for (const frame of [proof.hidden, proof.away]) {
@@ -818,7 +837,7 @@ test('publishes the latest request and keeps it only for the matching installati
     const replaced = sample();
     engine.setEdgeHighlight('objects');
     const moved = sample();
-    const p = engine.project(16.5, 3, 0, { x: 0, y: 0 });
+    const p = engine.project(17.5, 3, 0, { x: 0, y: 0 });
     return {
       off,
       initialIntent,
@@ -864,7 +883,7 @@ test('publishes the latest request and keeps it only for the matching installati
     unavailable: true,
     cancelled: { edgeHighlight: null, center: proof.off.center, actual: proof.off.actual },
     pending: { edgeHighlight: null, frameId: proof.cancelled.frameId },
-    shown: { center: accent, actual: proof.off.actual + 9 },
+    shown: { center: accent, actual: proof.off.actual + routeSections },
     duplicate: { frameId: proof.shown.frameId, idle: true },
     edited: { center: [0, 255, 0, 255] },
     projected: { center: [0, 255, 0, 255] },
@@ -1102,10 +1121,10 @@ test('removes a previous route when a nonzero port offset collapses in chunk coo
 
 test('does not publish a lost draw and restores the latest intent', async ({ page }) => {
   const fixture = await openEdges(page);
-  const loss = await fixture.evaluate(async ({ sample }) => {
+  const loss = await fixture.evaluate(async ({ sample, sampleLanes }) => {
     const { engine, canvas, gl, ticks, frames, trace, resetTrace } = window.runtimeLab;
     engine.setEdgeHighlight('objects');
-    const shown = sample();
+    const shown = sampleLanes();
     const ext = gl.getExtension('WEBGL_lose_context')!;
     const lost = new Promise((done) =>
       canvas.addEventListener('webglcontextlost', done, { once: true }),
@@ -1144,14 +1163,17 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
     requests: 0,
   });
   await startFrames(page, loss.shown.frameId);
-  const restored = await fixture.evaluate(({ sample }) => sample());
+  const restored = await fixture.evaluate(({ sampleLanes }) => sampleLanes());
+  expect(loss.shown.center).toEqual(accent);
+  expect(loss.shown.outside).not.toEqual(accent);
+  expect(restored.center).not.toEqual(accent);
   expect(restored).toMatchObject({
     state: 'ready',
     frameId: loss.shown.frameId + 1,
-    center: accent,
+    outside: accent,
     edgeHighlight: { edgeId: 'leaves', status: 'shown' },
     idle: true,
-    actual: loss.shown.actual - 4,
+    actual: loss.shown.actual,
   });
 });
 
@@ -1170,7 +1192,7 @@ test('coalesces requests and applies commands issued during upload or drawing on
   ] as const) {
     const fixture = await openEdges(page, 'plan', adaptive);
     const result = await fixture.evaluate(
-      ({ sample }, { method, action }) => {
+      ({ sample, sampleLanes }, { method, action }) => {
         const { engine, gl, trace, step } = window.runtimeLab;
         const live = () => trace.createdBuffers - trace.deletedBuffers;
         const before = live();
@@ -1202,7 +1224,7 @@ test('coalesces requests and applies commands issued during upload or drawing on
         Object.defineProperty(gl, method, { value: original });
         const stale = engine.getStats().frameId !== initial;
         const id = engine.highlightedEdgeId;
-        const frame = action === 'dispose' ? null : sample();
+        const frame = action === 'dispose' ? null : sampleLanes();
         if (action !== 'dispose') {
           engine.setEdgeHighlight(null);
           sample();
@@ -1226,7 +1248,7 @@ test('coalesces requests and applies commands issued during upload or drawing on
         state: 'ready',
         idle: true,
         edgeHighlight: id && { edgeId: id, status: id === 'blocked' ? 'blocked' : 'shown' },
-        ...(id === 'leaves' && { center: accent }),
+        ...(id === 'leaves' && { outside: accent }),
       });
       expect(result.delta).toBe(0);
     }
@@ -1278,10 +1300,10 @@ for (const stage of ['queued', 'lost', 'pending'] as const) {
 
 test('accepts a new selection while retained pages are being restored', async ({ page }) => {
   const fixture = await openEdges(page);
-  const initial = await fixture.evaluate(async ({ sample }) => {
+  const initial = await fixture.evaluate(async ({ sampleLanes }) => {
     const { engine, gl, canvas } = window.runtimeLab;
     engine.setEdgeHighlight('objects');
-    const shown = sample();
+    const shown = sampleLanes();
     const ext = gl.getExtension('WEBGL_lose_context')!;
     const lost = new Promise((done) =>
       canvas.addEventListener('webglcontextlost', done, { once: true }),
@@ -1303,12 +1325,15 @@ test('accepts a new selection while retained pages are being restored', async ({
     return shown;
   });
   await startFrames(page, initial.frameId);
-  const restored = await fixture.evaluate(({ sample }) => sample());
+  const restored = await fixture.evaluate(({ sampleLanes }) => sampleLanes());
+  expect(initial.center).toEqual(accent);
+  expect(initial.outside).not.toEqual(accent);
+  expect(restored.center).not.toEqual(accent);
   expect(restored).toMatchObject({
     state: 'ready',
     edgeHighlight: { edgeId: 'leaves', status: 'shown' },
-    center: accent,
-    actual: initial.actual - 4,
+    outside: accent,
+    actual: initial.actual,
     idle: true,
   });
 });
@@ -2020,7 +2045,7 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     (window as unknown as { __priorityScene?: unknown }).__priorityScene = scene;
   });
   await startFrames(page);
-  const proof = await page.evaluate(() => {
+  const proof = await page.evaluate((edgeCost) => {
     const { api, engine, step, submissions } = window.runtimeLab;
     const scene = (window as unknown as { __priorityScene: SceneSnapshot }).__priorityScene;
     const noHairline = {
@@ -2045,16 +2070,16 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     engine.setEdgeHighlight('objects');
     const ample = step();
     const ampleInstances = submissions.at(-1)!.instances;
-    // Exact costs: edge = 9, hover > 9, grid > hover, debug > 0.
-    // Competitive caps uniquely identify edge > hover > grid > debug out of all 24 permutations:
+    // A footprint adds four debug strokes. The four caps below distinguish
+    // edge > hover > grid > debug from the other 23 priority orders.
     const gridCost = withGrid.submittedInstances - mandatoryFull.submittedInstances;
-    const capForEdgeOnly = mandatoryFull.submittedInstances + 9;
+    const capForEdgeOnly = mandatoryFull.submittedInstances + edgeCost;
     const capForEdgeAndHover = capForEdgeOnly + hoverCost;
     const capForEdgeHoverGrid = capForEdgeAndHover + gridCost;
     const debugCost = ampleInstances - capForEdgeHoverGrid;
 
-    // 1. Cap = mandatory + max(9, hoverCost): hover fits alone, yet edge (9) wins and excludes hover & debug.
-    const capEdgeOverHover = mandatoryFull.submittedInstances + Math.max(9, hoverCost);
+    // 1. Hover fits alone. The route takes priority and leaves room for debug.
+    const capEdgeOverHover = mandatoryFull.submittedInstances + hoverCost;
     engine.setScene(scene, { routing: true, lod: { maxInstances: capEdgeOverHover } });
     step();
     engine.setDebug({ footprint: true });
@@ -2063,7 +2088,7 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     const edgeWins = step();
     const edgeWinsInstances = submissions.at(-1)!.instances;
 
-    // 2. Cap = mandatory + 9 + hoverCost: edge + hover win, debug dropped.
+    // 2. The route and hover fit exactly, leaving no room for debug.
     engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeAndHover } });
     step();
     engine.setDebug({ footprint: true });
@@ -2072,7 +2097,7 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     const edgeAndHoverWin = step();
     const edgeAndHoverInstances = submissions.at(-1)!.instances;
 
-    // 3. Cap = mandatory + 9 + gridCost: grid fits after edge, yet hover beats grid and debug fills remainder.
+    // 3. Hover displaces the grid after the route, leaving room for debug.
     const capHoverOverGrid = capForEdgeOnly + gridCost;
     engine.setScene(scene, { routing: true, lod: { maxInstances: capHoverOverGrid } });
     step();
@@ -2082,7 +2107,7 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     const hoverBeatsGrid = step();
     const hoverBeatsGridInstances = submissions.at(-1)!.instances;
 
-    // 4. Cap = mandatory + 9 + hoverCost + gridCost: edge + hover + grid win, debug dropped.
+    // 4. The route, hover and grid fit exactly. Debug drops out.
     engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeHoverGrid } });
     step();
     engine.setDebug({ footprint: true });
@@ -2125,7 +2150,7 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
     const coarseBase = step();
     engine.setScene(scene, {
       routing: true,
-      lod: { maxInstances: coarseBase.submittedInstances + 4 },
+      lod: { maxInstances: coarseBase.submittedInstances + edgeCost - 1 },
     });
     pitch(2.2);
     engine.setEdgeHighlight('objects');
@@ -2157,15 +2182,15 @@ test('preserves budget priority edge > hover > grid > debug > labels and rejects
       coarseBase: coarseBase.submittedInstances,
       blendBudget,
     };
-  });
+  }, routeSections);
   expect(proof.withGrid).toBeGreaterThan(proof.mandatoryFull);
-  expect(proof.hoverCost).toBeGreaterThan(9);
+  expect(proof.debugCost).toBe(4);
+  expect(proof.hoverCost).toBeGreaterThan(routeSections + proof.debugCost);
   expect(proof.gridCost).toBeGreaterThan(proof.hoverCost + proof.debugCost);
-  expect(proof.debugCost).toBeGreaterThan(0);
   expect(proof.ample.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.ampleInstances).toBe(proof.capForEdgeHoverGrid + proof.debugCost);
   expect(proof.edgeWins.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
-  expect(proof.edgeWinsInstances).toBe(proof.capForEdgeOnly);
+  expect(proof.edgeWinsInstances).toBe(proof.capForEdgeOnly + proof.debugCost);
   expect(proof.edgeAndHoverWin.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.edgeAndHoverInstances).toBe(proof.capForEdgeAndHover);
   expect(proof.hoverBeatsGrid.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });

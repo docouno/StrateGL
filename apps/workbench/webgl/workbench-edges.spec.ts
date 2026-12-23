@@ -18,7 +18,7 @@ async function tracePixels(
   a: Buffer,
   b: Buffer,
   paths: ScreenPoint[][],
-  seam: ScreenPoint,
+  seam: ScreenPoint[],
   overlap: ScreenPoint,
 ) {
   return page.evaluate(
@@ -84,7 +84,7 @@ async function tracePixels(
         const tip = { x: (x + path.at(-2)!.x) / 2, y: (y + path.at(-2)!.y) / 2 };
         return {
           gaps: gaps.slice(0, 3),
-          visible: [seam, overlap, tip].map((p) =>
+          visible: [seam[i]!, overlap, tip].map((p) =>
             color(off!, p).some((c, channel) => Math.abs(c - color(image, p)[channel]!) > 10),
           ),
           otherTip: color(other, tip),
@@ -235,8 +235,9 @@ for (const dpr of [1, 2]) {
             }
             return result.route.points.map(({ u, v }) => project(u, v));
           });
-          const seam = project(0.5, 16);
-          const overlap = project(7.5, 8.5);
+          const seam = [project(2.5, 16), project(12.5, 16)];
+          const between = project(8.5, 19);
+          const overlap = project(7.75, 9.5);
           // Keep the entire route in the sample with Controls open. Exclude the buttons.
           const image = () => page.screenshot({ clip: { x: 0, y: 0, width: 900, height: 720 } });
           const off = await image();
@@ -288,7 +289,7 @@ for (const dpr of [1, 2]) {
           expect(await pixelDiff(page, b, await choose('B', labelB))).toBe(0);
           // The highlight overlays the tower in isometric without owning a hit.
           for (const [p, target] of [
-            [seam, 'root'],
+            [between, 'root'],
             [overlap, mode === 'plan' ? 'upper' : 'tower'],
           ] as const) {
             await page.mouse.move(p.x, p.y);
@@ -307,7 +308,7 @@ for (const dpr of [1, 2]) {
           // Clicking directly on the highlighted route selects the underlying entity, never the edge.
           await choose('B', labelB);
           for (const [p, target] of [
-            [seam, 'root'],
+            [between, 'root'],
             [overlap, mode === 'plan' ? 'upper' : 'tower'],
           ] as const) {
             await page.mouse.click(p.x, p.y);

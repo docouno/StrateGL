@@ -10,6 +10,7 @@ import { worldPalette } from '../src/runtime/appearance.js';
 import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame, type LodHistory } from '../src/runtime/lod-pages.js';
+import type { RequestedEdge } from '../src/runtime/routing.js';
 import type { RegionView } from '../src/runtime/region-view.js';
 import {
   prepareScene,
@@ -82,28 +83,31 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
       }
     },
   });
-  const highlights = createHighlights(
-    {
-      setChunk(id, chunk) {
-        if (chunk) {
-          pages.set(id, chunk);
-        } else {
-          pages.delete(id);
-        }
-      },
-      setOverlay(id, overlay) {
-        if (overlay) {
-          overlays.set(id, overlay);
-        } else {
-          overlays.delete(id);
-        }
-      },
+  const backend = {
+    setChunk(id: string, chunk: RenderChunk | null) {
+      if (chunk) {
+        pages.set(id, chunk);
+      } else {
+        pages.delete(id);
+      }
     },
+    setOverlay(id: string, overlay: RenderOverlay | null) {
+      if (overlay) {
+        overlays.set(id, overlay);
+      } else {
+        overlays.delete(id);
+      }
+    },
+  };
+  const highlights = createHighlights(
+    backend,
     snapshot,
     world,
     'probe',
     {},
     true,
+    undefined,
+    binding.kind === 'explicit' ? binding : undefined,
   );
   function instanceCount(id: string, frame: RenderFrame) {
     const chunk = pages.get(id)!;
@@ -166,7 +170,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     );
     let last: Selection | undefined;
     let shown: RegionView | undefined;
-    return function draw(now?: number, accepted = true) {
+    return function draw(now?: number, accepted = true, edge?: RequestedEdge) {
       const margin = strokeMarginCss(paint.style, camera);
       const view = lod.prepare(margin, now ?? 0, now === undefined, last, shown);
       if (options.interaction) {
@@ -175,7 +179,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
             .targets,
         );
       }
-      const count = lod.append(view, ids);
+      const count = lod.append(view, ids, undefined, edge);
       const { blend, expectedB } = lod;
       expect(count! - expectedB).toBeLessThanOrEqual(budget);
       expect(expectedB).toBeLessThanOrEqual(budget);
@@ -248,5 +252,5 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     }
     return owners;
   }
-  return { binding, index, replay, decode, groundAt, pages };
+  return { binding, index, replay, decode, groundAt, pages, backend, overlays };
 }

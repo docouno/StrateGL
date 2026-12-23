@@ -9,7 +9,7 @@ import {
 } from 'strategl/layout';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
-const version = { source: 'demo', view: 'prisms', data: '2', access: 'public', layout: 'grid' };
+const version = { source: 'demo', view: 'prisms', data: '2', access: 'public', layout: 'grid-2' };
 const graph = {
   containers: [
     { id: 'R', parentId: null },

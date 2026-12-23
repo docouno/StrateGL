@@ -1,7 +1,16 @@
-import { expect, it } from 'vitest';
-import { createEdgeRouter, layoutGraph, type GraphLayout } from '../src/layout.js';
+import { describe, expect, it } from 'vitest';
+import {
+  createEdgeRouter,
+  layoutGraph,
+  type GraphLayout,
+  type Container,
+  type Node,
+  type Port,
+} from '../src/layout.js';
 import { routeEdge } from '../src/layout/edge-router.js';
 import { prepareRouteIndex, type Endpoint, type Region } from '../src/layout/route-index.js';
+
+import { checkGeometry, metrics } from './route-oracle.js';
 
 const root = { id: 'root', parentId: null };
 const a = { id: 'a', containerId: 'root' };
@@ -311,4 +320,133 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
   expect(() => observed.edges.get('other')).toThrow(/Unrelated/);
   expect(() => observed.ends.values()).toThrow(/scan/);
   expect(() => lca.parent).toThrow(/Above/);
+});
+
+describe('deep separated paths at a large origin', () => {
+  type Pair = [[number, number], [number, number]];
+  function exercise(
+    depth: number,
+    axis: 'u' | 'v',
+    sides: 'empty' | 'tall' | Pair,
+    outside = false,
+  ) {
+    const containers: Container[] = outside
+      ? [
+          { id: 'top', parentId: null },
+          { id: 'root', parentId: 'top' },
+          { id: 'other', parentId: 'top' },
+          { id: 'one', parentId: 'other' },
+          { id: 'two', parentId: 'other' },
+        ]
+      : [root];
+    const nodes: Node[] = [];
+    for (const name of ['a', 'b']) {
+      let parentId = 'root';
+      for (let i = 0; i < depth; i++) {
+        if (i) {
+          const id = 'side' + name + i;
+          containers.push({ id, parentId });
+          if (Array.isArray(sides)) {
+            nodes.push({
+              id: 'item' + id,
+              containerId: id,
+              footprint: sides[name === 'a' ? 0 : 1],
+            });
+          } else if (sides === 'tall') {
+            const span = 5 * (depth - i) + 5;
+            nodes.push({
+              id: 'item' + id,
+              containerId: id,
+              footprint: axis === 'u' ? [1, span] : [span, 1],
+            });
+          }
+        }
+        containers.push({ id: name + i, parentId });
+        parentId = name + i;
+      }
+      const top = Array.isArray(sides) || (sides === 'empty' && name === 'a');
+      const port: Port =
+        axis === 'v'
+          ? { id: 'p', side: 'uMax', u: 2, v: 1, z: 0 }
+          : { id: 'p', side: top ? 'vMin' : 'vMax', u: 1, v: top ? 0 : 2, z: 0 };
+      nodes.push({ id: name, containerId: parentId, footprint: [2, 2], ports: [port] });
+    }
+    const edge = {
+      id: 'ab',
+      weight: 0,
+      directed: true,
+      source: { entityId: 'a', portId: 'p' },
+      target: { entityId: 'b', portId: 'p' },
+    };
+    const reverse = { ...edge, id: 'ba', source: edge.target, target: edge.source };
+    const layout = layoutGraph(
+      { containers, nodes, edges: [edge, reverse], landmarks: [] },
+      {
+        origin: { u: 0, v: 0, [axis]: 2 ** 52 - (outside ? 1 : 0) },
+        padding: 1,
+        gap: Array.isArray(sides) ? 2 : { empty: 5, tall: 1 }[sides],
+        placementMode: ({ id }) => (id === 'other' ? 'docked' : 'separated'),
+        reserveRatio: 0,
+        minFreeSlots: 0,
+      },
+    );
+    const index = prepareRouteIndex(layout);
+    let reads = 0;
+    const external = new Set(['top', 'other', 'one', 'two']);
+    for (const { id } of containers) {
+      const { box } = index.ends.get(id)!.region;
+      for (const key of ['u', 'v'] as const) {
+        const value = box[key];
+        Object.defineProperty(box, key, {
+          get() {
+            if (external.has(id) || (!outside && id.startsWith('side'))) {
+              throw new Error('Unrelated shelf');
+            }
+            reads++;
+            return value;
+          },
+        });
+      }
+    }
+    const result = routeEdge(index, 'ab');
+    const count = reads;
+    expect(result.status).toBe(sides === 'tall' ? 'blocked' : 'routed');
+    const back = routeEdge(index, 'ba');
+    expect(back.status).toBe(result.status);
+    if (result.status === 'routed' && back.status === 'routed') {
+      const { points } = result.route;
+      expect(back.route.points).toEqual(points.toReversed());
+      checkGeometry(layout, edge, points);
+      return { count, cost: metrics(points) };
+    }
+    return { count };
+  }
+
+  it('crosses consecutive boundaries without rereading the nested prefix', () => {
+    // Four times the depth, allowing for fixed work at the endpoints.
+    for (const axis of ['u', 'v'] as const) {
+      expect(exercise(96, axis, 'tall').count).toBeLessThan(5 * exercise(24, axis, 'tall').count);
+    }
+    expect(exercise(96, 'u', 'empty').count).toBeLessThan(5 * exercise(24, 'u', 'empty').count);
+  });
+
+  it('checks a long sequence of turns from their local shelves', () => {
+    const sizes: Pair = [
+      [1, 3],
+      [16, 8],
+    ];
+    expect(exercise(192, 'u', sizes).count).toBeLessThan(5 * exercise(48, 'u', sizes).count);
+  });
+
+  it('still crosses nested walls together with unrelated contacts above the fork', () => {
+    expect(exercise(96, 'u', 'tall', true).count).toBeLessThan(
+      5 * exercise(24, 'u', 'tall', true).count,
+    );
+    // Keep the search local when the full shelf index is available.
+    const sizes: Pair = [
+      [2, 4],
+      [9, 10],
+    ];
+    expect(exercise(24, 'v', sizes, true).cost).toEqual([118, 4]);
+  });
 });

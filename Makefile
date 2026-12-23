@@ -42,6 +42,7 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/benchmark,dst=/workspace/apps/workbench/benchmark,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/src/benchmark-report.ts,dst=/workspace/apps/workbench/src/benchmark-report.ts,readonly" \
+			--mount "type=bind,src=$(CURDIR)/apps/workbench/src/placement-graph.ts,dst=/workspace/apps/workbench/src/placement-graph.ts,readonly" \
 			$(snapshot_mount) \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/dist,dst=/workspace/apps/workbench/dist,readonly" \
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/dist,dst=/workspace/packages/strategl/dist,readonly" \

@@ -27,6 +27,7 @@ import {
   type SummaryShape,
 } from '../layout/summary.js';
 import {
+  hasLayoutTables,
   SNAPSHOT_VERSION,
   type Chunk,
   type PackedLandmark,
@@ -280,7 +281,7 @@ function createScratch() {
     bestPeak: null as SummaryPeak | null,
     bestPeakRegion: 0,
     bestBlock: null as SummaryShape | null,
-    bestGroundRegion: -1,
+    bestGroundOrder: -1,
     bestChunk: 0,
     bestObject: 0,
     bestNodeCount: 0,
@@ -423,6 +424,7 @@ function onGround(fragment: SpatialFragment, scratch: Scratch): boolean {
 function considerGround(
   region: SummaryRegion,
   owner: number,
+  pyramid: boolean,
   depths: Uint32Array | undefined,
   scratch: Scratch,
 ): void {
@@ -438,17 +440,19 @@ function considerGround(
     }
   }
   const { fragmentIndex, fragment } = region;
-  const previous = scratch.bestGroundRegion;
+  // Local summaries reorder siblings spatially. Resolve shared edges in the
+  // same fragment order as findFragment. Packets use their presentation order.
+  const order = pyramid ? owner : fragmentIndex;
+  const previous = scratch.bestGroundOrder;
   if (previous >= 0) {
-    // At equal physical depth the last submitted ground wins.
     const depth = depths?.[fragmentIndex] ?? 0;
     const best = depths?.[scratch.bestFragmentIndex] ?? 0;
-    if (depth < best || (depth === best && owner < previous)) {
+    if (depth < best || (depth === best && order < previous)) {
       return;
     }
   }
   if (onGround(fragment, scratch)) {
-    scratch.bestGroundRegion = owner;
+    scratch.bestGroundOrder = order;
     scratch.bestFragmentIndex = fragmentIndex;
     scratch.bestFragment = fragment;
   }
@@ -561,7 +565,7 @@ function collectCandidates(
         scratch.pendingParts.push(owner);
       }
       if (row === 0 && scratch.bestZ === MISS) {
-        considerGround(region, owner, depths, scratch);
+        considerGround(region, owner, pyramid !== undefined, depths, scratch);
       }
       // A terminal appends exact leaves after its summary supports.
       const exact = pyramid && row > region.cells.length;
@@ -770,7 +774,7 @@ function setRay(
   scratch.centerVLo = lower(centerV);
   scratch.centerVHi = upper(centerV);
   scratch.bestZ = MISS;
-  scratch.bestGroundRegion = -1;
+  scratch.bestGroundOrder = -1;
   scratch.bestFragmentIndex = -1;
   scratch.bestFace = undefined;
 }
@@ -1207,7 +1211,7 @@ function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
       continue;
     }
     const depth = tree.fragmentDepths[index]!;
-    // At equal depth the last submitted ground wins.
+    // At equal depth the later snapshot fragment wins.
     if (depth < bestDepth || (depth === bestDepth && index <= bestFragment)) {
       continue;
     }
@@ -1395,6 +1399,7 @@ function pickSnapshot(
     const { schemaVersion, geometryRevision } = snapshot!;
     check(
       schemaVersion === SNAPSHOT_VERSION &&
+        hasLayoutTables(snapshot!) &&
         geometryRevision === tree.geometryRevision &&
         Array.isArray(chunks) &&
         chunks.length === tree.chunkCount &&

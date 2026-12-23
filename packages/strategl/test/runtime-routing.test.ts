@@ -186,7 +186,7 @@ it('validates packScene options, blocks corridor TOCTOU, and validates leaves ev
   expect(clean.corridorSpans.startU).toHaveLength(0);
   expect(prepareScene(clean, world, 'toctou-free', { routing: true }).routing).toBeDefined();
 
-  // Schema v4 validates snapshot.leaves even when routing is disabled.
+  // Physical leaves are validated even when routing is disabled.
   const base = packScene(layout);
   const missingLeaves = { ...base, leaves: undefined } as unknown as SceneSnapshot;
   const badLeaf = {
@@ -1942,6 +1942,9 @@ it('checks structural layouts, input IDs and accent iterators consistently', () 
     }
     get leaves() {
       return layout.leaves;
+    }
+    get branches() {
+      return layout.branches;
     }
     get portalLinks() {
       return layout.portalLinks;

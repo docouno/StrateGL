@@ -368,13 +368,13 @@ test('finishes the step and leaves the document after a selection notification t
   await page.setViewportSize({ width: 360, height: 520 });
   await openApp(page, query);
   await page.evaluate(() => {
-    const observe = window.__observeWorkbench;
-    window.__observeWorkbench = (event) => {
-      observe?.(event);
-      if (event.type === 'selection' && event.event.source === 'programmatic') {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      if (interaction.selection.includes('D')) {
+        stop();
         throw new Error('test selection notification');
       }
-    };
+    });
   });
   await press(page, 'Explain refusal · D');
   const current = await frame(page);

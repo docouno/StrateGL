@@ -22,14 +22,14 @@ import type { LayoutPlanCore } from './layout-graph.js';
 import type {
   EdgeEnd,
   GraphLayout,
-  LayoutLeaf,
+  Node,
   PlacedScene,
   Point,
   Port,
   SpatialFragment,
 } from './model.js';
 import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
-import { buildRouteEnds, captureLeaves, readPortalLinks } from './route-index.js';
+import { buildRouteEnds, readLayout } from './route-index.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import { stableSort } from './summary-sort.js';
 import {
@@ -376,10 +376,6 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
-function isEmptyArray(value: unknown): boolean {
-  return Array.isArray(value) && value.length === 0;
-}
-
 export function packScene(
   input: PlacedScene | GraphLayout,
   options: PackOptions = {},
@@ -395,30 +391,22 @@ export function packScene(
   );
   check(isPlainObject(input), 'Expected a placed scene or graph layout');
   const hasScene = 'scene' in input;
-  const hasLeaves = 'leaves' in input;
   check(
-    hasScene === hasLeaves && hasScene === 'portalLinks' in input,
+    hasScene === 'leaves' in input &&
+      hasScene === 'branches' in input &&
+      hasScene === 'portalLinks' in input,
     'Expected a placed scene or graph layout',
   );
-  const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);
-  const rawLeaves = hasScene ? (input as GraphLayout).leaves : undefined;
-  check(isPlainObject(scene), 'Expected a placed scene');
-  const rawCorridors = scene.corridors;
-  const rawRoutes = scene.routes;
-  let leaves: readonly LayoutLeaf[] = [];
-  if (hasScene) {
-    leaves = captureLeaves(rawLeaves);
-    check(leaves.length > 0, 'Expected a layout with routing leaves');
-    check(
-      isEmptyArray(rawRoutes) && isEmptyArray(rawCorridors),
-      'Expected a layout without static paths',
-    );
-  }
+  const { scene, leaves, branches } = hasScene
+    ? readLayout(input as GraphLayout)
+    : { scene: input as PlacedScene, leaves: [], branches: [] };
   const rawOrigin = scene.origin;
   check(isPlainObject(rawOrigin), 'Invalid scene origin');
   const origin = { u: rawOrigin.u, v: rawOrigin.v };
   checkOrigin(origin);
-  const index = indexScene(scene);
+  // A graph layout measures every row immediately, just like the headless router.
+  const deferredSizes = hasScene ? undefined : new Map<string, Node>();
+  const index = indexScene(scene, deferredSizes);
   const { drafts, chunkAt } = createDrafts<ObjectRow>(origin);
   const { fragments, edges } = index;
 
@@ -448,7 +436,7 @@ export function packScene(
   const corridorPaths: PathSegment[][] = [];
   const edgePaths = new Array<readonly PathSegment[]>(edges.length);
   if (!hasScene) {
-    forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
+    forEachRow(scene.corridors, 'corridors', ({ id, points }, pathIndex) => {
       checkId(id, 'corridor.id');
       if (corridorIds.has(id)) {
         throw new RangeError(`Duplicate corridor: ${id}`);
@@ -458,7 +446,7 @@ export function packScene(
       corridorPaths.push(segments);
       paths.push({ kind: 'corridors', pathIndex, segments });
     });
-    forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
+    forEachRow(scene.routes, 'routes', ({ edgeId, points }) => {
       checkId(edgeId, 'route.edgeId');
       const pathIndex = index.edgeIndices.get(edgeId);
       if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
@@ -477,13 +465,15 @@ export function packScene(
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  for (const [id, source] of deferredSizes ?? []) {
+    if (Object.getOwnPropertyDescriptor(source, 'id')?.value !== id) {
+      throw new RangeError(`Changed source identity for ${id}`);
+    }
+    readFootprint(source.footprint, id, index.placements.get(id)!);
+  }
   const totalObjects = index.nodes.length + index.landmarks.length;
-  const layoutSpans: Float64Array | undefined = hasScene
-    ? new Float64Array(totalObjects * 2)
-    : undefined;
   const bounds = emptyBounds();
-  const size = { spanU: 1, spanV: 1 };
-  for (let row = 0; row < index.sources.length; row++) {
+  for (let row = 0; row < totalObjects; row++) {
     const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
     const entityIndex = kind === 'nodes' ? row : row - index.nodes.length;
     const { id, containerId, ports } = index[kind][entityIndex]!;
@@ -493,17 +483,9 @@ export function packScene(
       v: worldV,
       baseZ: worldZ,
       heightEnvelope: height,
+      spanU,
+      spanV,
     } = index.placements.get(id)!;
-    const source = index.sources[row]!;
-    if (source.id !== id) {
-      throw new RangeError(`Changed source identity for ${id}`);
-    }
-    readFootprint(source.footprint, id, size);
-    const { spanU, spanV } = size;
-    if (layoutSpans) {
-      layoutSpans[row * 2] = spanU;
-      layoutSpans[row * 2 + 1] = spanV;
-    }
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, worldZ, height);
@@ -536,52 +518,25 @@ export function packScene(
     chunk[kind].push(object);
   }
 
-  if (layoutSpans) {
-    const spans = layoutSpans;
+  if (hasScene) {
     for (let i = 0; i < edges.length; i++) {
       check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
     }
     buildRouteEnds(
       {
         origin,
-        parentFirst: index.parentFirst,
-        links: readPortalLinks((input as GraphLayout).portalLinks),
+        linkSource: input as GraphLayout,
         parents: index.parents,
         getPrimary(id) {
           const primaryIndex = index.primary.get(id);
           return primaryIndex === undefined ? undefined : fragments[primaryIndex];
         },
         leaves,
+        branches,
+        objectCount: totalObjects,
         visitObjects(visit) {
-          const nodeCount = index.nodes.length;
-          for (let i = 0; i < nodeCount; i++) {
-            const obj = index.nodes[i]!;
-            const p = index.placements.get(obj.id)!;
-            visit(
-              obj.id,
-              obj.containerId,
-              p.u,
-              p.v,
-              spans[i * 2]!,
-              spans[i * 2 + 1]!,
-              p.baseZ,
-              undefined,
-            );
-          }
-          for (let i = 0; i < index.landmarks.length; i++) {
-            const obj = index.landmarks[i]!;
-            const p = index.placements.get(obj.id)!;
-            const row = nodeCount + i;
-            visit(
-              obj.id,
-              obj.containerId,
-              p.u,
-              p.v,
-              spans[row * 2]!,
-              spans[row * 2 + 1]!,
-              p.baseZ,
-              undefined,
-            );
+          for (const [id, p] of index.placements) {
+            visit(id, p.containerId, p.u, p.v, p.spanU, p.spanV, p.baseZ, undefined);
           }
         },
       },
@@ -653,6 +608,7 @@ export function packScene(
     chunks,
     fragments,
     leaves,
+    branches,
     nodes: index.nodes,
     landmarks: index.landmarks,
     edges,
@@ -805,6 +761,7 @@ export function* packGraphColumns(
       schemaVersion: SNAPSHOT_VERSION,
       geometryRevision: 0,
       leaves: [],
+      branches: [],
       origin,
       chunks,
       fragments,

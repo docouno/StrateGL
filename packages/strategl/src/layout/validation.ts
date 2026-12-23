@@ -7,6 +7,7 @@ import type {
   Edge,
   EdgeEnd,
   Footprint,
+  Landmark,
   Node,
   PlacedScene,
   Placement,
@@ -281,11 +282,11 @@ export function parentOrder(parents: ReadonlyMap<string, string | null>): string
   return ordered;
 }
 
-export type PortOwners = ReadonlyMap<string, ReadonlyMap<string, Port>>;
+type EdgeOwners = Pick<SceneIndex, 'primary' | 'placements' | 'ports'>;
 
 function checkEdgeEnd(
   end: EdgeEnd,
-  owners: PortOwners,
+  owners: EdgeOwners,
   edgeId: string,
   field: 'source' | 'target',
 ): EdgeEnd {
@@ -293,8 +294,10 @@ function checkEdgeEnd(
     throw new RangeError(`Invalid edge endpoint ${field} of ${edgeId}`);
   }
   const { entityId, portId } = end;
-  const ports = owners.get(entityId);
-  if (!ports || (portId !== undefined && !ports.has(portId))) {
+  if (
+    (!owners.placements.has(entityId) && !owners.primary.has(entityId)) ||
+    (portId !== undefined && !owners.ports.get(entityId)?.has(portId))
+  ) {
     throw new RangeError(`Unknown edge endpoint ${field} of ${edgeId}`);
   }
   return portId === undefined ? { entityId } : { entityId, portId };
@@ -343,13 +346,14 @@ export function readFootprint(
 
 function indexEdges(
   edges: readonly Edge[],
-  owners: PortOwners,
+  owners: EdgeOwners,
   visit: (edge: Edge) => void,
 ): Map<string, number> {
   const edgeIndices = new Map<string, number>();
   const count = tableSize(edges, 'edges');
   for (let index = 0; index < count; index++) {
-    const { id, source, target, directed, weight, metadata } = readRow(edges, index, 'edges');
+    const edge = readRow(edges, index, 'edges');
+    const { id, directed, weight } = edge;
     unique(edgeIndices, id, index, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new RangeError(`Invalid directed flag: ${id}`);
@@ -357,10 +361,13 @@ function indexEdges(
     if (weight !== undefined) {
       finite(weight, 'edge.weight');
     }
+    const source = checkEdgeEnd(edge.source, owners, id, 'source');
+    const target = checkEdgeEnd(edge.target, owners, id, 'target');
+    const metadata = edge.metadata;
     visit({
       id,
-      source: checkEdgeEnd(source, owners, id, 'source'),
-      target: checkEdgeEnd(target, owners, id, 'target'),
+      source,
+      target,
       directed,
       ...(weight === undefined ? {} : { weight }),
       ...(metadata === undefined ? {} : { metadata: drain(copyAttributeSteps(metadata, true)) }),
@@ -383,30 +390,40 @@ export function emptyBounds(): MutableBounds {
 export interface SceneIndex {
   readonly containers: Container[];
   readonly parents: Map<string, string | null>;
-  readonly sources: Node[];
   readonly nodes: PackedNode[];
   readonly landmarks: PackedLandmark[];
   readonly parentFirst: string[];
   readonly primary: Map<string, number>;
-  readonly placements: Map<string, Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'>>;
+  readonly placements: Map<
+    string,
+    Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'> & {
+      readonly containerId: string;
+      claimed: boolean;
+      spanU: number;
+      spanV: number;
+    }
+  >;
   readonly fragments: (PackedFragment & { readonly ports: readonly Port[] })[];
   readonly edges: Edge[];
   readonly ports: Map<string, Map<string, Port>>;
   readonly edgeIndices: Map<string, number>;
 }
 
-export function indexScene(scene: PlacedScene): SceneIndex {
+// Only a fixed record in a stored table can wait until all owners and
+// static paths are captured. A computed table or row may be a temporary view.
+function hasLazySize(node: Node): boolean {
+  return (
+    'footprint' in node &&
+    !!Object.getOwnPropertyDescriptor(node, 'footprint')?.get &&
+    Object.getOwnPropertyDescriptor(node, 'id')?.value !== undefined &&
+    Object.getOwnPropertyDescriptor(node, 'containerId')?.value !== undefined
+  );
+}
+
+export function indexScene(scene: PlacedScene, deferredSizes?: Map<string, Node>): SceneIndex {
   const containers: Container[] = [];
   const parents = new Map<string, string | null>();
-  const owners = new Map<string, Map<string, Port>>();
   const ports = new Map<string, Map<string, Port>>();
-  const emptyNames = new Map<string, Port>();
-  function addOwner(id: string, names: Map<string, Port>): void {
-    unique(owners, id, names, 'entity ID');
-    if (names.size) {
-      ports.set(id, names);
-    }
-  }
   forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
     if (parentId !== null) {
       checkId(parentId, 'container.parentId');
@@ -434,10 +451,9 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     finite(spanV, 'ground depth');
     const source = f.ports;
     const rows = source === undefined ? [] : drain(readPortSteps(source, logicalContainerId));
-    addOwner(
-      logicalContainerId,
-      rows.length ? drain(indexPortSteps(rows, spanU, spanV, logicalContainerId)) : emptyNames,
-    );
+    if (rows.length) {
+      ports.set(logicalContainerId, drain(indexPortSteps(rows, spanU, spanV, logicalContainerId)));
+    }
     fragments.push({
       fragmentId,
       logicalContainerId,
@@ -457,35 +473,75 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   }
 
-  // Keep the checked owner in the output record before any object footprint is evaluated.
-  const objects = new Map<string, string>();
-  // A second table lookup could pair the checked ID with another row's footprint.
-  const sources: Node[] = [];
+  // The placement owns the checked dimensions used by both routing and packing.
+  const placements: SceneIndex['placements'] = new Map();
+  forEachRow(scene.placements, 'placements', (p) => {
+    const { entityId, fragmentId, u, v, baseZ, heightEnvelope } = p;
+    checkId(entityId, 'placement.entityId');
+    checkId(fragmentId, 'placement.fragmentId');
+    const containerId = fragmentOwners.get(fragmentId);
+    if (containerId === undefined) {
+      throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
+    }
+    const placement = {
+      containerId,
+      u,
+      v,
+      baseZ,
+      heightEnvelope,
+      claimed: false,
+      spanU: 1,
+      spanV: 1,
+    };
+    unique(placements, entityId, placement, 'placement');
+  });
+
+  const sources = new Map<Node, string>();
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  function addObjects<T extends Node>(
-    table: readonly T[],
-    name: string,
-    readKind?: (node: T) => string,
-  ): void {
+  for (const name of ['nodes', 'landmarks'] as const) {
+    // Look before reading. A getter can cache the row or table on first use.
+    const field = deferredSizes && Object.getOwnPropertyDescriptor(scene, name);
+    const table = scene[name];
     const count = tableSize(table, name);
+    const pending = field?.value === table ? deferredSizes : undefined;
     for (let i = 0; i < count; i++) {
+      const slot = pending && Object.getOwnPropertyDescriptor(table, i);
       const node = readRow(table, i, name);
+      const previous = sources.get(node);
+      if (previous !== undefined) {
+        throw new RangeError(`Changed source identity for ${previous}`);
+      }
+      const deferred = pending && slot?.value === node && hasLazySize(node);
+      const { id, containerId } = node;
       let kind: string | undefined;
-      if (readKind) {
-        kind = readKind(node);
+      if (name === 'landmarks') {
+        kind = (node as Landmark).kind;
         checkId(kind, 'landmark.kind');
       }
-      const { id, containerId } = node;
       checkId(id, 'entity ID');
       if (!parents.has(containerId)) {
         throw new RangeError(`Unknown container for ${id}`);
       }
+      const placement = placements.get(id);
+      if (!placement || placement.containerId !== containerId) {
+        throw new RangeError(`Invalid placement of ${id}`);
+      }
+      if (placement.claimed || primary.has(id)) {
+        throw new RangeError(`Duplicate entity ID: ${id}`);
+      }
+      placement.claimed = true;
       const source = node.ports;
       const rows = source === undefined ? [] : drain(readPortSteps(source, id));
-      addOwner(id, rows.length ? drain(portNameSteps(rows, id)) : emptyNames);
-      objects.set(id, containerId);
-      sources.push(node);
+      if (rows.length) {
+        ports.set(id, drain(portNameSteps(rows, id)));
+      }
+      sources.set(node, id);
+      if (deferred) {
+        pending.set(id, node);
+      } else {
+        readFootprint(node.footprint, id, placement);
+      }
       const attributes = node.attributes;
       const record = {
         id,
@@ -500,33 +556,19 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       }
     }
   }
-  addObjects(scene.nodes, 'nodes');
-  addObjects(scene.landmarks, 'landmarks', (node) => node.kind);
-  const placements: SceneIndex['placements'] = new Map();
-  forEachRow(scene.placements, 'placements', (p) => {
-    const { entityId, fragmentId } = p;
-    checkId(entityId, 'placement.entityId');
-    checkId(fragmentId, 'placement.fragmentId');
-    const containerId = objects.get(entityId);
-    if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
-      throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
-    }
-    // Capture placement coordinates once so later readers cannot observe a mutated getter.
-    const placement = { u: p.u, v: p.v, baseZ: p.baseZ, heightEnvelope: p.heightEnvelope };
-    unique(placements, entityId, placement, 'placement');
-  });
-  for (const id of objects.keys()) {
-    if (!placements.has(id)) {
-      throw new RangeError(`Missing placement for ${id}`);
-    }
+  // Each object claimed a distinct placement. Equal counts also rule out
+  // stale placements before the table is used to resolve edge endpoints.
+  if (placements.size !== sources.size) {
+    throw new RangeError('Unexpected placement');
   }
 
   const edges: Edge[] = [];
-  const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
+  const edgeIndices = indexEdges(scene.edges, { primary, placements, ports }, (edge) =>
+    edges.push(edge),
+  );
   return {
     containers,
     parents,
-    sources,
     nodes,
     landmarks,
     parentFirst,

@@ -39,9 +39,17 @@ The engine accepts a local snapshot, an in-memory graph or a [precomputed map](p
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and static edge paths throw before replacing the current scene.
 
+### Shared edges in local scenes
+
+Pass `packScene(layout)` for all three [placement modes](graph-layout.md#placement-modes). A collapsed parent has no internal walls. A continuous field stays open as siblings appear or disappear. For a docked contact the renderer shows a solid wall when only one side is represented, except where an admitted route crosses. Two represented sides always share one wall with a centered opening. An unshared edge leading to free ground is passable. Prisms draws it at 1.25 CSS px and a shared wall at 2.5 CSS px. The opening spans `min(1, (end - start) / 2)` world units.
+
+A primary counts even at summary detail. A direct block counts while its parent is open and the physical block reaches the view, including the stroke margin. Its occupied slots can be entirely off screen. Neither the block nor a technical group becomes a target.
+
+On maps with contacts, coincident primaries share the outermost primary's outline. Hover, selection and focus trace the full perimeter even where the normal outline is absent. A translucent contour on a docked neighbor preserves the opening and wall contrast under selection. Coincident wrappers on that side share one selection stroke and keep distinct target IDs.
+
 ## Progressive opening
 
-When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object (when the graph has nodes or landmarks; otherwise `null`) and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak, if any, are the only interaction targets at this stage. When present, the peak already has its final ID, owner, primary fragment and footprint, with detail address `null`.
+When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph and omit `placementMode`. Progressive opening uses separated shelves. It resolves [local slot groups](graph-layout.md#weighted-placement-and-progressive-opening) early when they cross overview cells or contain the peak. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object (when the graph has nodes or landmarks; otherwise `null`) and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak, if any, are the only interaction targets at this stage. When present, the peak already has its final ID, owner, primary fragment and footprint, with detail address `null`.
 
 Both deliveries normally group progressive primary fields (root and child primaries) and near summary blocks into 64 × 64 world-unit render pages. On very large extents, the adaptive `groundTileStep` increases ground and grid tiles beyond 64 × 64 world units to bound the tile count. Far summary blocks batch up to 64 occupied far cells per page (or 1 per page when a region exceeds the Float32 volume extent cap). This reduces setup work, draw calls, and GPU buffer allocations while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Explicitly placed scenes keep their smaller pages.
 
@@ -73,6 +81,8 @@ The queue tries the explicit focus path first, then retained steps in their last
 
 New steps that increase cost reserve space for incoming coverage in a band of `1 + 0.011 * max(widthCss, heightCss)` CSS pixels, with a floor of 2% of the limit rounded up. Retained and focused steps can use the reserve. A cheaper replacement can make a deferred step feasible in the same frame.
 
+For docked siblings the engine prices the shared sections once for both the visible view and the wider band. Opening a neighbor can make an earlier step affordable even if the total instance count grew. The selector checks that step again. Each side of a transition gets its own wall geometry and instance count.
+
 ## Interrupting a transition
 
 With motion enabled, the first complete view appears immediately. A change of levels then takes 180 ms from A to B. Each side can contain a different combination of summaries, Coarse and Full objects. The selector remembers its last successful decision for hysteresis, even while the screen still shows mostly A.
@@ -95,7 +105,11 @@ The engine reprices both sides before drawing, including space for selection and
 
 On a [precomputed map](precomputed-maps.md#trace-one-edge), the chosen line follows the active view. Each end can fall back to a visible physical entrance. If both would use the same temporary entrance the line disappears until they separate. Collapsing a region or evicting its packet leaves the original request intact. Neither lookup nor tracing changes the expansion order or protects a packet.
 
-On a routable snapshot, a [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection. Each chunk section costs one instance, including sections clipped by the viewport. A transition charges the active side once and draws the line after mixing. The renderer draws an admitted path above hover contours and diagnostic marks so a crossing stays visible. For example, with 31 mandatory rows and nine sections, a cap of 40 shows the line and 39 omits it entirely.
+On a routable snapshot, a [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container endpoint uses flat `z = 0` ground bounds and needs its own visible open, Coarse or Full primary, except an empty leaf container, which is revealed once its parent opens. The route has no influence on detail selection.
+
+Each route section costs one instance, including sections clipped by the viewport. On the active side, the remaining budget must cover all sections plus the difference between open and closed costs for the visible one-sided walls crossed by the route. An opening at a chunk boundary can replace two sections without increasing their count. During a transition, the other image must cover its own opening costs. The line itself is charged once to the active side and drawn after mixing, above hover contours and diagnostic marks.
+
+For example, 60 mandatory instances, 12 route sections and two extra wall sections require a cap of 74. At 73 the engine omits the whole path and leaves both walls in their ordinary state. Admitting the line or clearing it changes neither the underlying cut nor the available targets.
 
 When coverage costs too much, the main view clears and ignores object and background clicks. The backend remains ready and the frame loop can idle. A numeric `engine.getStats().requiredInstances` gives the minimum for a fresh attempt at this pose, including mandatory highlights and any reserve needed to show the only visible surface. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. You can raise the limit with `setScene`.
 
@@ -149,4 +163,4 @@ Run `make test-transfer` after setup. A Chromium Worker builds the unlabelled [3
 | B with 24 exact objects | 6,244 | 208 | 1,732 |
 | A with A1 and A2 summaries | 3,400 | 126 | 424 |
 
-The opening including the root descriptor costs 5,642 bytes and 213 records with the probe's version strings. In both projections B resolves n12 and n21. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
+The opening including the root descriptor costs 5,642 bytes and 213 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.

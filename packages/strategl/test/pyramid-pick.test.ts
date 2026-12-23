@@ -193,7 +193,7 @@ it.each(['plan', 'isometric'] as const)(
     };
     for (const [packet, id, u, v, z] of [
       [part, 'n0', 4.5, 19.5, 3.98],
-      [terminal, 'n21', 9.5, 3.5, 0.36],
+      [terminal, 'n15', 9.5, 3.5, 0.36],
     ] as const) {
       camera.fitBounds(packet.summary.bounds, { durationMs: 0 });
       const query = { part: packet, ...screen(camera, u, v, z) };
@@ -294,11 +294,11 @@ it('visits the indexed terminal row and rejects a cut from a different installat
     active: [0],
     requiredInstances: null,
   });
-  const rank = scene.snapshot.ranks.get('n21')!;
+  const rank = scene.snapshot.ranks.get('n15')!;
   const visit = vi.spyOn(view, 'ownerAt');
   const { xCss, yCss } = screen(camera, 9.5, 3.5);
   expect(pickScene(scene, camera, xCss, yCss, undefined, undefined, view)).toMatchObject({
-    id: 'n21',
+    id: 'n15',
   });
   expect(visit).toHaveBeenCalledExactlyOnceWith(rank);
   const other = preparePyramidScene(child(entry), world, 'repeat', lod);
