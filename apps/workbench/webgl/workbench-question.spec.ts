@@ -294,6 +294,16 @@ test('does not steal focus after another command or a subscriber veto', async ({
   await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
   const hall = button(page, 'Focus hall');
   await hall.evaluate((el: HTMLButtonElement) => {
+    el.focus();
+    el.click();
+    el.blur();
+  });
+  await waitIdle(page);
+  await expect(page.getByRole('application')).not.toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
+  await page.evaluate(() => window.appTrace.engine!.panBy(10, 0));
+  await waitIdle(page);
+  await hall.evaluate((el: HTMLButtonElement) => {
     el.click();
     document.querySelector<HTMLElement>('.panel nav button')!.focus();
   });
@@ -315,7 +325,18 @@ test('does not steal focus after another command or a subscriber veto', async ({
   expect((await frame(page)).focusedId).toBeNull();
   await hall.evaluate((el: HTMLButtonElement) => {
     el.click();
-    document.querySelector<HTMLButtonElement>('[aria-label="Focus depot"]')!.click();
+    document.querySelector<HTMLButtonElement>('[aria-label="Focus tower"]')!.click();
+  });
+  await waitIdle(page);
+  expect((await frame(page)).focusedId).toBe('tower');
+  await hall.evaluate((el: HTMLButtonElement) => {
+    el.addEventListener(
+      'blur',
+      () => document.querySelector<HTMLButtonElement>('[aria-label="Focus depot"]')!.click(),
+      { once: true },
+    );
+    el.focus();
+    el.click();
   });
   await waitIdle(page);
   await expect(page.locator('.question-message')).toHaveText('Focused depot.');
@@ -945,17 +966,68 @@ test('checks the live destination and accessible item after synchronous focus li
   await button(page, 'Focus hall').click();
   await expect(page.locator('.question-message')).toContainText('Cannot focus');
   await expect(surface).not.toBeFocused();
-  await surface.evaluate((element) =>
-    element.addEventListener(
-      'focus',
-      () => {
-        const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
-        active.setAttribute('aria-hidden', 'true');
-      },
-      { once: true },
-    ),
-  );
-  await button(page, 'Focus tower').click();
+  for (const change of ['aria-hidden', 'hidden', 'inert', 'visibility', 'other']) {
+    await surface.evaluate((element, change) => {
+      element.addEventListener(
+        'focus',
+        () => {
+          const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
+          if (change === 'visibility') {
+            active.style.visibility = 'hidden';
+          } else if (change === 'other') {
+            const other = active.cloneNode() as HTMLElement;
+            other.id = 'other';
+            other.setAttribute('aria-label', 'Node depot');
+            active.after(other);
+            element.setAttribute('aria-activedescendant', other.id);
+          } else {
+            active.setAttribute(change, 'true');
+          }
+        },
+        { once: true },
+      );
+    }, change);
+    await button(page, 'Focus tower').click();
+    await waitIdle(page);
+    await expect(surface).toBeFocused();
+    expect(await page.locator('.question-message').textContent(), change).toContain(
+      'Cannot focus tower',
+    );
+    await surface.evaluate((element, change) => {
+      const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
+      active.style.visibility = '';
+      active.removeAttribute(change);
+    }, change);
+  }
+});
+
+test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '500px', height: '600px', inset: '80px auto auto 730px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(500);
+  const surface = page.getByRole('application');
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
   await expect(surface).toBeFocused();
+  expect(await page.evaluate(() => !!document.elementFromPoint(980, 380)?.closest('aside'))).toBe(
+    false,
+  );
+  await button(page, 'Controls').click();
+  const tower = button(page, 'Focus tower');
+  await tower.evaluate((el) => {
+    el.addEventListener('blur', () => window.appTrace.engine!.interaction.setFocus(null), {
+      once: true,
+    });
+  });
+  await tower.press('Enter');
+  await waitIdle(page);
   await expect(page.locator('.question-message')).toContainText('Cannot focus tower');
+  await expect(surface).not.toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
 });

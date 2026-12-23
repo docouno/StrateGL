@@ -2,10 +2,14 @@ import { createViewportCamera, type CameraView } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
 import { samePose, type Presentation } from './presentation.js';
 
-interface Attempt {
+interface Destination {
   id: string;
   destination: CameraView;
-  focusing: boolean;
+}
+
+interface Attempt extends Destination {
+  initiator: Element | null;
+  item?: HTMLElement;
 }
 
 export function targetFocus(
@@ -16,7 +20,7 @@ export function targetFocus(
   notify: (text: string) => void,
 ) {
   let pending: Attempt | null = null;
-  let shown: Attempt | null = null;
+  let shown: Destination | null = null;
 
   function cancel(announce = true) {
     if (announce && pending) {
@@ -30,6 +34,17 @@ export function targetFocus(
       pending = shown = null;
       notify('Cannot focus ' + attempt.id + ' in this view.');
     }
+  }
+
+  function activeItem() {
+    const item = document.getElementById(surface.getAttribute('aria-activedescendant') ?? '');
+    return item &&
+      surface.contains(item) &&
+      item.getAttribute('role') === 'treeitem' &&
+      !item.closest('[aria-hidden="true"], [hidden], [inert]') &&
+      item.checkVisibility({ visibilityProperty: true })
+      ? item
+      : null;
   }
 
   function advance(attempt: Attempt) {
@@ -51,51 +66,48 @@ export function targetFocus(
     if (view.read() !== frame || pending !== attempt) {
       return fail(attempt);
     }
-    if (!attempt.focusing) {
-      attempt.focusing = true;
+    const current = () =>
+      view.read() === frame &&
+      pending === attempt &&
+      engine.interaction.focusedId === id &&
+      view.unchanged(frame);
+    if (!attempt.item) {
+      // Another command can start in a blur listener while focus is
+      // already on its way to the map.
+      const left = () =>
+        document.activeElement !== attempt.initiator && document.activeElement !== surface;
+      if (left()) {
+        return cancel();
+      }
       try {
         engine.interaction.setFocus(id);
-        if (
-          pending !== attempt ||
-          view.read() !== frame ||
-          engine.interaction.focusedId !== id ||
-          !view.unchanged(frame)
-        ) {
+        const item = activeItem();
+        if (!item || !current() || left()) {
           return fail(attempt);
         }
+        // Closing the drawer blurs the initiating button. Either that blur
+        // or a focus listener on the map can change the active descendant.
+        attempt.item = item;
         revealMap();
-        if (pending !== attempt || view.read() !== frame || !view.unchanged(frame)) {
+        if (activeItem() !== item || !current()) {
           return fail(attempt);
         }
         surface.focus({ preventScroll: true });
       } catch {
         return fail(attempt);
       }
-      if (
-        pending !== attempt ||
-        view.read() !== frame ||
-        engine.interaction.focusedId !== id ||
-        document.activeElement !== surface
-      ) {
+      if (document.activeElement !== surface || !current()) {
         return fail(attempt);
       }
       if (!engine.getStats().idle) {
         return;
       }
     }
-    const active = document.getElementById(surface.getAttribute('aria-activedescendant') ?? '');
-    if (
-      document.activeElement !== surface ||
-      engine.interaction.focusedId !== id ||
-      !active ||
-      !surface.contains(active) ||
-      active.getAttribute('role') !== 'treeitem' ||
-      active.closest('[aria-hidden="true"]')
-    ) {
+    if (activeItem() !== attempt.item || document.activeElement !== surface || !current()) {
       return fail(attempt);
     }
     pending = null;
-    shown = attempt;
+    shown = { id, destination };
     notify('Focused ' + id + '.');
   }
 
@@ -113,7 +125,7 @@ export function targetFocus(
       const options = { paddingCss, durationMs: 0 };
       const destination = createViewportCamera(frame.camera);
       destination.fitBounds(target.bounds, options);
-      const attempt: Attempt = { id, destination, focusing: false };
+      const attempt: Attempt = { id, destination, initiator: document.activeElement };
       pending = attempt;
       notify('Finding ' + id + '…');
       try {
@@ -134,7 +146,7 @@ export function targetFocus(
       }
     },
     marker(frame: CameraView) {
-      const target = shown ?? (pending?.focusing ? pending : null);
+      const target = shown ?? (pending?.item ? pending : null);
       return target &&
         document.activeElement === surface &&
         engine.interaction.focusedId === target.id &&

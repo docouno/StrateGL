@@ -31,6 +31,17 @@ function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
 }
 
+function coversMapCenter(panel: HTMLElement | null, surface: HTMLElement) {
+  if (!panel) {
+    return false;
+  }
+  const rect = surface.getBoundingClientRect();
+  const bounds = panel.getBoundingClientRect();
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
+}
+
 // Keep the sheet in the button's own closure. A benchmark report can
 // retain callbacks from a Workbench render long after this visit ends.
 function PlanOverview({ session, plan }: { session: WorkbenchSession; plan: Plan }) {
@@ -216,11 +227,12 @@ export function Workbench({
     setMetricsOpen(false);
     if (
       latest.current.drawer !== 'closed' &&
-      (panel.current?.getBoundingClientRect().left ?? Infinity) <= window.innerWidth / 2
+      session &&
+      coversMapCenter(panel.current, session.surface)
     ) {
       change({ drawer: 'closed' });
     }
-  }, [change]);
+  }, [change, session]);
 
   const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
@@ -361,17 +373,7 @@ export function Workbench({
     if (!session?.focusSpecimen(id) || latest.current !== settings) {
       return;
     }
-    const rect = session.surface.getBoundingClientRect();
-    const cardPanel = panel.current?.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    if (
-      cardPanel &&
-      x >= cardPanel.left &&
-      x < cardPanel.right &&
-      y >= cardPanel.top &&
-      y < cardPanel.bottom
-    ) {
+    if (coversMapCenter(panel.current, session.surface)) {
       change({ drawer: 'closed' });
       session.surface.focus({ preventScroll: true });
     }
