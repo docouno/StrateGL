@@ -228,6 +228,50 @@ it.each(['navigate', 'dispose'] as const)(
   },
 );
 
+it.each(['request', 'cleanup'] as const)(
+  'withdraws a sheet revoked during a highlight %s before publishing its commands',
+  (stage) => {
+    const { commands, highlight, setScene, view, published, source } = session();
+    published.length = 0;
+    if (stage === 'cleanup') {
+      highlight.mockImplementationOnce(() => {
+        throw new Error('overlay');
+      });
+    }
+    highlight.mockImplementationOnce(() => setScene(null));
+    commands.review(view().plan, 'Current');
+    expect(source()).toBeNull();
+    expect(published.some((entry) => entry?.kind === 'diagram')).toBe(false);
+    commands.dispose();
+  },
+);
+
+it.each(['request', 'failure', 'cleanup'] as const)(
+  'keeps the newer trace on the same sheet during a highlight %s',
+  (stage) => {
+    const { commands, view, highlight, published } = session();
+    const { plan } = view();
+    published.length = 0;
+    if (stage === 'cleanup') {
+      highlight.mockImplementationOnce(() => {
+        throw new Error('overlay');
+      });
+    }
+    highlight.mockImplementationOnce(() => {
+      commands.review(plan, 'Retry');
+      if (stage === 'failure') {
+        throw new Error('previous request');
+      }
+    });
+    commands.review(plan, 'Current');
+    expect(view().trace?.scenario).toBe('Retry');
+    expect(view().error).toBeNull();
+    expect(highlight).toHaveBeenLastCalledWith(view().trace!.highlight);
+    expect(published).toHaveLength(1);
+    commands.dispose();
+  },
+);
+
 it.each(['neither', 'both', 'failed', 'clear'] as const)(
   'withdraws commands on uncertain publication (%s)',
   (failure) => {
@@ -347,6 +391,32 @@ it('stops Follow on navigation even when the previous listener throws', () => {
   expect(source()).toMatchObject({ plan: { preset: 'routed-plan' }, error: null });
   expect(focus).not.toHaveBeenCalledWith('request');
   expect(flyTo).toHaveBeenCalledOnce();
+  commands.dispose();
+});
+
+it.each(['fitPlan', 'readPlan'] as const)(
+  'leaves the new drawer alone when %s triggers navigation',
+  (action) => {
+    const { commands, reveal, settings, source, flyTo, view } = session();
+    flyTo.mockImplementationOnce(() => {
+      commands.apply({ ...settings, scene: 'mermaid-flowchart' }, 'navigate');
+    });
+    commands[action](view().plan);
+    expect(source()).toMatchObject({ plan: { preset: 'mermaid-flowchart' } });
+    expect(reveal).not.toHaveBeenCalled();
+    commands.dispose();
+  },
+);
+
+it('reveals only the newer camera position on the same sheet', () => {
+  const { commands, reveal, flyTo, view } = session();
+  const { plan } = view();
+  commands.fitPlan(plan);
+  const fitted = reveal.mock.calls[0]![0];
+  reveal.mockClear();
+  flyTo.mockImplementationOnce(() => commands.fitPlan(plan));
+  commands.readPlan(plan);
+  expect(reveal.mock.calls).toEqual([[fitted]]);
   commands.dispose();
 });
 

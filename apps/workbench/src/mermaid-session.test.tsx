@@ -198,6 +198,17 @@ it('keeps the previous sheet and commands on a rejected edit, even with identica
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
+it('keeps new input received while the current sheet accepts a path', async () => {
+  const app = await editor();
+  app.highlight.mockImplementationOnce(() => app.input(inserted));
+  fireEvent.click(button('Yes → D'));
+  expect(app.field.value).toBe(inserted);
+  expect(button('Apply').disabled).toBe(false);
+  expect(button('Yes → D').getAttribute('aria-pressed')).toBe('true');
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+});
+
 it('adopts a published candidate after a notification throws and ignores nested Apply', async () => {
   const app = await editor();
   fireEvent.click(button('Yes → D'));

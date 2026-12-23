@@ -106,6 +106,10 @@ export function openSession(
   let diagramPreviewOwner: EngineInteraction | undefined;
   let syncQueued = false;
   let replacedSheet = false;
+  // Scheduling a frame can run another command on the same document.
+  // Moving the camera and choosing a path are independent.
+  let revealRequest = 0;
+  let highlightRequest = 0;
 
   function publish(next: SourceState) {
     if (
@@ -164,15 +168,15 @@ export function openSession(
     // request leaves the engine idle.
     if (current && ('trace' in current ? current.trace : current.branch !== null)) {
       const checked = highlight(current);
-      if (checked && checked !== current && source === current) {
+      if (checked && checked !== current) {
         publish(checked);
       }
     }
   }
 
-  function verifyPlan(current = currentPlan()) {
+  function verifyPlan(current = currentPlan(), owner = planWatch?.owner) {
     // Only an installation by this session can transfer commands to a new controller.
-    if (current && (planWatch?.owner !== engine.interaction || !hasPlan(engine, current.plan))) {
+    if (current && (owner !== engine.interaction || !hasPlan(engine, current.plan))) {
       withdrawPlan(current.plan);
       return null;
     }
@@ -293,7 +297,7 @@ export function openSession(
           engine.interaction.focusedId === next.id &&
           !stepVisible(engine, host, prepared, next)
         ) {
-          onPlanReveal(readPlan(engine, host, prepared, next.id));
+          reveal(prepared, readPlan, next.id);
         }
       },
     },
@@ -725,6 +729,15 @@ export function openSession(
     return current?.plan === plan && !!verifyPlan(current);
   }
 
+  function reveal(plan: Plan, move: typeof readPlan, id?: string) {
+    const request = ++revealRequest;
+    const settings = applied;
+    const rightEdge = move(engine, host, plan, id);
+    if (request === revealRequest && settings === applied && canRead(plan)) {
+      onPlanReveal(rightEdge);
+    }
+  }
+
   function unavailable(reason?: string) {
     prepared = null;
     publish(null);
@@ -752,6 +765,11 @@ export function openSession(
     if (!current(view.plan)) {
       return null;
     }
+    const request = ++highlightRequest;
+    const owner = engine.interaction;
+    const before = source;
+    const confirmed = () =>
+      request === highlightRequest && current(view.plan) && verifyPlan(view, owner);
     const ids =
       'trace' in view
         ? view.trace?.highlight
@@ -759,22 +777,36 @@ export function openSession(
           ? null
           : view.plan.paths[view.branch];
     const reason = interactionError(() => engine.setDiagramHighlight(ids ?? []));
-    if (!current(view.plan)) {
+    if (!confirmed()) {
       return null;
+    }
+    if (reason) {
+      const failed = interactionError(() => engine.setDiagramHighlight([]));
+      if (!confirmed()) {
+        return null;
+      }
+      if (failed) {
+        withdrawPlan(view.plan);
+        return null;
+      }
+    }
+    // A draft or edit diagnostic may have changed while the engine was
+    // accepting the path. Only the path belongs to this command.
+    let latest = view;
+    if (source !== before && source?.kind === 'diagram' && source.plan === view.plan) {
+      if ('trace' in source && 'trace' in view) {
+        latest = { ...source, trace: view.trace };
+      } else if ('branch' in source && 'branch' in view) {
+        latest = { ...source, branch: view.branch };
+      }
     }
     if (!reason) {
-      return view;
+      return latest;
     }
-    const failed = interactionError(() => engine.setDiagramHighlight([]));
-    if (!current(view.plan)) {
-      return null;
-    }
-    if (failed) {
-      withdrawPlan(view.plan);
-      return null;
-    }
-    const error = (view.error ? view.error + ' ' : '') + 'Highlight failed. ' + reason;
-    return 'trace' in view ? { ...view, trace: null, error } : { ...view, branch: null, error };
+    const error = (latest.error ? latest.error + ' ' : '') + 'Highlight failed. ' + reason;
+    return 'trace' in latest
+      ? { ...latest, trace: null, error }
+      : { ...latest, branch: null, error };
   }
 
   function editPlan(previous: PlanState, revision?: Edition, probe?: Probe) {
@@ -870,7 +902,7 @@ export function openSession(
       }
     }
     if (canRead(plan)) {
-      onPlanReveal(readPlan(engine, host, plan, id));
+      reveal(plan, readPlan, id);
     }
   }
 
@@ -1022,7 +1054,7 @@ export function openSession(
       }
       const result = update(() => editPlan(previous, revision, probe));
       // Navigation during publication may already have opened a different sheet.
-      if (!result || currentPlan()?.plan !== result.plan) {
+      if (!result || !canRead(result.plan)) {
         return false;
       }
       if (result.rightEdge !== undefined) {
@@ -1071,7 +1103,7 @@ export function openSession(
     },
     fitPlan(plan: Plan) {
       if (canRead(plan)) {
-        onPlanReveal(fitPlan(engine, host, plan));
+        reveal(plan, fitPlan);
       }
     },
     readPlan: read,
