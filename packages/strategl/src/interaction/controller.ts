@@ -496,11 +496,13 @@ export interface InteractionPresentation {
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
   /** Bind the new index now, or keep it when only visibility changes. */
-  bindScene(targets: TargetIndex | undefined): void;
+  bindScene(targets: TargetIndex | undefined, rejectInitial?: () => void): void;
+  /** A replacement can reuse both the current catalog and its upload. */
+  supersedeScene(): void;
   /** Stage the bound catalog's contours without calling host formatters. */
   flushHighlights(): void;
   /** Notify observers once the renderer accepts the replacement. */
-  publishScene(this: void, rejectInitial?: () => void): void;
+  publishScene(this: void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
   /** Stage address changes before publishing the replacement object rows. */
@@ -697,9 +699,15 @@ export function createInteractionControllerWithLifetime(
   const pendingReleases: Array<() => void> = [];
   const eventQueue: Array<() => void> = [];
   let eventHead = 0;
-  // Synchronous commands see the current catalog. Until its upload succeeds,
-  // observers still need a transition from the last published catalog.
-  let pendingScene: (() => void) | undefined;
+  // Synchronous commands see the current catalog. Keep the last published
+  // state through upload and formatting, up to the first host notification.
+  let pendingScene:
+    | {
+        notify: () => void;
+        waiting: boolean;
+        rejectInitial: (() => void) | undefined;
+      }
+    | undefined;
   let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
@@ -814,8 +822,12 @@ export function createInteractionControllerWithLifetime(
     });
   }
 
+  function rejectScene(): void {
+    pendingScene?.rejectInitial?.();
+  }
+
   function runDrained(fn: () => void, onError?: () => void): void {
-    if (pendingScene || !isLive()) {
+    if (pendingScene?.waiting || !isLive()) {
       return;
     }
     try {
@@ -847,8 +859,8 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
-  function drain(rejectInitial?: () => void): void {
-    if (pendingScene) {
+  function drain(): void {
+    if (pendingScene?.waiting) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
       if (isLive()) {
@@ -873,7 +885,7 @@ export function createInteractionControllerWithLifetime(
       // After an exception, drop remaining user callbacks but flush committed state to
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
-        !pendingScene &&
+        !pendingScene?.waiting &&
         isLive() &&
         ((!drainFailed && eventHead < eventQueue.length) ||
           ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
@@ -890,17 +902,17 @@ export function createInteractionControllerWithLifetime(
           dirtySubscribe = false;
           refreshingAccessibility = true;
           for (const refresh of accessibilityListeners) {
-            runDrained(refresh, rejectInitial);
+            runDrained(refresh, rejectScene);
           }
           refreshingAccessibility = false;
-          // Subscriber exceptions cannot undo an accepted installation.
-          rejectInitial = undefined;
           releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
-          if (dirtySubscribe) {
+          if (dirtySubscribe || pendingScene?.waiting) {
             continue;
           }
+          // Subscriber exceptions cannot undo an accepted installation.
+          pendingScene = undefined;
           if (listeners.size === 1) {
             runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
@@ -916,6 +928,7 @@ export function createInteractionControllerWithLifetime(
             }
           }
         } else {
+          pendingScene = undefined;
           runDrained(eventQueue[eventHead++]!);
         }
       }
@@ -928,14 +941,15 @@ export function createInteractionControllerWithLifetime(
     } finally {
       // A subscriber can replace the scene inside a draw or upload. Resume
       // undelivered changes when the renderer releases those bindings.
-      if (pendingScene && !drainFailed) {
+      if (pendingScene?.waiting && !drainFailed) {
         eventQueue.splice(0, eventHead);
       } else {
         eventQueue.length = 0;
         pendingHoverProposal = undefined;
       }
       eventHead = 0;
-      if (!pendingScene) {
+      if (!pendingScene?.waiting) {
+        pendingScene = undefined;
         dirtyInvalidate = false;
         dirtySubscribe = false;
         highlightChanges = undefined;
@@ -1409,7 +1423,7 @@ export function createInteractionControllerWithLifetime(
       return staged?.selected ?? selectionSet;
     },
     clear(token, notifySceneRemoval = false) {
-      const notify = notifySceneRemoval ? (pendingScene ?? sceneChanges()) : undefined;
+      const notify = notifySceneRemoval ? (pendingScene?.notify ?? sceneChanges()) : undefined;
       pendingScene = undefined;
       if (installation !== null || token === null) {
         initial = undefined;
@@ -1426,10 +1440,22 @@ export function createInteractionControllerWithLifetime(
         refresh(true);
       }
     },
-    bindScene(nextIndex = index) {
+    supersedeScene() {
+      if (pendingScene) {
+        pendingScene.rejectInitial = undefined;
+        resetEvents();
+        pendingScene.notify();
+      }
+    },
+    bindScene(nextIndex = index, rejectInitial) {
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
-        pendingScene ??= sceneChanges();
+        if (pendingScene) {
+          presentation.supersedeScene();
+          pendingScene.waiting = true;
+        } else {
+          pendingScene = { notify: sceneChanges(), waiting: true, rejectInitial };
+        }
         return;
       }
 
@@ -1438,7 +1464,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       for (let attempt = 0; attempt < 8; attempt++) {
-        const notify = pendingScene ?? sceneChanges();
+        const notify = pendingScene?.notify ?? sceneChanges();
         const nextSelection = selectionControlled
           ? selection
           : selection.every((id) => nextIndex.slots.has(id))
@@ -1448,12 +1474,14 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
+          // A controller created while empty is no longer waiting for its first graph.
+          initial = undefined;
           resetEvents();
           prepared = undefined;
           preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
-          pendingScene = notify;
+          pendingScene = { notify, waiting: true, rejectInitial };
           notify();
           return;
         }
@@ -1463,10 +1491,10 @@ export function createInteractionControllerWithLifetime(
       }
       throw new RangeError('Scene changed during preparation');
     },
-    publishScene(rejectInitial) {
-      if (pendingScene) {
-        pendingScene = undefined;
-        drain(rejectInitial);
+    publishScene() {
+      if (pendingScene?.waiting) {
+        pendingScene.waiting = false;
+        drain();
       }
     },
     flushHighlights,
@@ -1553,7 +1581,7 @@ export function createInteractionControllerWithLifetime(
       index.view = wait ? null : undefined;
       // Changing LOD invalidates queued input, but the same catalog still
       // owes removals from the previous scene to the host.
-      pendingScene?.();
+      pendingScene?.notify();
       if (restoreHover && displayedHover !== hoveredId) {
         commit(index, selection, hoveredId, focusedId, { refreshHover: true });
       }
@@ -1854,7 +1882,7 @@ export function createInteractionControllerWithLifetime(
           (index.view && (id !== null || restoreId !== null || intent.id !== null));
         if (!changed && !explicit) {
           // A retained ID can now name a different item in the new scene.
-          if (pendingScene) {
+          if (pendingScene?.waiting) {
             drain();
           }
           return;
@@ -2011,7 +2039,7 @@ export function createInteractionControllerWithLifetime(
     accessibility: accessibilityListeners,
     hasPresentation: () => hasPresentation() && !awaitingPlacement(),
     awaitingFocus: () => restoreId !== null || pendingReveal,
-    awaitingScene: () => pendingScene !== undefined,
+    awaitingScene: () => pendingScene?.waiting ?? false,
   });
   return {
     controller,

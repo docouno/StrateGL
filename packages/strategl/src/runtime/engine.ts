@@ -2395,9 +2395,9 @@ export function installEngine(
     // the same rows as the editor, but a failed upload must never announce
     // the replacement to subscribers.
     function bindInteraction(): void {
-      if (targets || replacingRegions) {
+      if (!changingPack) {
         try {
-          presentation!.bindScene(targets);
+          presentation!.bindScene(targets, action === 'open' ? rejectInitial : undefined);
         } catch (error) {
           if (current() && controller?.snapshot !== next.snapshot) {
             try {
@@ -2423,7 +2423,7 @@ export function installEngine(
       if (!targets) {
         nextHighlights.sync(controller.getHighlights());
       }
-      if (targets || replacingRegions) {
+      if (!changingPack) {
         // Contours belong to the same upload. When the renderer is still
         // starting, update the active item without waiting for a future task.
         if (renderer.state === 'ready') {
@@ -2441,9 +2441,9 @@ export function installEngine(
     }
 
     function rejectInitial(): void {
-      // A nested installation, even of the same snapshot, owns the surface
-      // now. Changing labels alone leaves this installation responsible.
-      if (!disposed && token === lifetime && generation === revision && current()) {
+      // The controller drops this callback on the next installation. A
+      // change of labels or WorldPack alone still belongs to this one.
+      if (!disposed && token === lifetime) {
         revoke();
       }
     }
@@ -2495,7 +2495,6 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      const publish = presentation!.publishScene;
       renderer.commitSceneChunks(
         () => {
           if (replacingPlacement || changingPack) {
@@ -2525,7 +2524,7 @@ export function installEngine(
           }
         },
         false,
-        action === 'open' ? () => publish(rejectInitial) : publish,
+        presentation!.publishScene,
       );
     });
   }
@@ -3082,6 +3081,7 @@ export function installEngine(
       // A setScene call supersedes a pending installation even if it can
       // reuse every page. setLabels alone leaves that lifetime unchanged.
       generation++;
+      presentation!.supersedeScene();
       if (requested) {
         engine.setEdgeHighlight(null);
       }

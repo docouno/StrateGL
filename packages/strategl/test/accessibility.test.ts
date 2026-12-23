@@ -364,6 +364,26 @@ it('drops a focus announcement when the concurrent selection lookup clears the g
   handle.dispose();
 });
 
+it('announces a clear after the formatter failed on the accepted selection', () => {
+  const { controller, surface, element } = fixture();
+  const handle = attachRuntimeAccessibility(surface, {
+    controller,
+    camera,
+    formatAnnouncement(event) {
+      if (event.type === 'select') {
+        throw new Error('Cannot format the selection');
+      }
+      return event.type;
+    },
+  });
+  expect(() => controller.select('a')).toThrow('Cannot format the selection');
+  expect(controller.selection).toEqual(['a']);
+  controller.clearSelection();
+  const [, first, second] = element.children[0]!.children;
+  expect(first!.textContent + second!.textContent).toBe('selection-cleared');
+  handle.dispose();
+});
+
 it('reads inherited accessibility options once and preserves the formatter receiver', () => {
   const { controller, element, surface } = fixture();
   const readLabel = vi.fn(() => 'Graph');

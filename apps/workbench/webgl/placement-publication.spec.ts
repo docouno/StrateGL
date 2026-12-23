@@ -6,6 +6,44 @@ test.afterEach(checkErrors);
 
 const destination = slot(1, 19);
 
+test('keeps controlled placement IDs out of the next graph after a clear', async ({ page }) => {
+  await placementPage(page, { controlled: true, controlledHover: true });
+  const result = await page.evaluate(async () => {
+    const { engine, step, ticks } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.setScene(null);
+    engine.setScene(scene, { placement: options });
+    const { interaction } = engine;
+    const read = () => ({ selection: interaction.selection, hover: interaction.hoveredId });
+    const ids = { selection: ['n0'], hover: 'n0' };
+    interaction.sync(ids);
+    const before = read();
+    const installation = engine.setGraph(
+      {
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n0', containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        },
+        version: { source: 'other', view: 'v', data: 'd', access: 'other', layout: 'l' },
+      },
+      { lod: { maxInstances: 4096 } },
+    );
+    const cleared = read();
+    for (let i = 0; i < 100 && !interaction.getTarget('n0'); i++) {
+      await ticks(1);
+      step();
+    }
+    const loaded = read();
+    interaction.sync({ installation, ...ids });
+    return { before, cleared, loaded, confirmed: read() };
+  });
+  const empty = { selection: [], hover: null };
+  const active = { selection: ['n0'], hover: 'n0' };
+  expect(result).toEqual({ before: active, cleared: empty, loaded: empty, confirmed: active });
+});
+
 for (const fail of [false, true]) {
   test(`reopening after a clear keeps the editor, targets and active item together, fail=${fail}`, async ({
     page,
@@ -110,7 +148,116 @@ for (const fail of [false, true]) {
       uploaded: true,
     });
   });
+
+  test(`checks the entire route upload before publishing a nested replacement, fail=${fail}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const proof = await page.evaluate((fail) => {
+      const lab = window.runtimeLab;
+      const { engine, gl, step } = lab;
+      const { scene, options, selections } = window.placementLab;
+      const c = engine.interaction;
+      c.select('n2');
+      step();
+      selections.length = 0;
+      let replaced = false;
+      let checked = false;
+      const read = () => ({ checked, state: engine.getStats().state, selection: c.selection });
+      const updates: ReturnType<typeof read>[] = [];
+      c.subscribe(() => updates.push(read()));
+      const getError = gl.getError.bind(gl);
+      gl.getError = () => {
+        const code = getError();
+        if (replaced && !checked) {
+          checked = true;
+          return fail ? gl.OUT_OF_MEMORY : code;
+        }
+        return code;
+      };
+      lab.afterUpload = () => {
+        delete lab.afterUpload;
+        engine.setScene(scene, { placement: options });
+        c.select('n1');
+        replaced = true;
+      };
+      engine.setEdgeHighlight('out');
+      step();
+      gl.getError = getError;
+      return { updates, after: read(), selections };
+    }, fail);
+    const selection = fail ? [] : ['n1'];
+    expect(proof.after).toEqual({ checked: true, state: fail ? 'failed' : 'ready', selection });
+    expect(proof.updates).toEqual([proof.after]);
+    expect(proof.selections).toMatchObject([
+      { previous: ['n2'], next: selection, source: fail ? 'scene' : 'programmatic' },
+    ]);
+  });
 }
+
+for (const routing of [false, true]) {
+  test(`supersedes pending commands when reusing the catalog, routing=${routing}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const read = await page.evaluateHandle((routing) => {
+      const lab = window.runtimeLab;
+      const { scene, options, selections } = window.placementLab;
+      lab.engine.dispose();
+      const engine = lab.mount({
+        scene,
+        placement: options,
+        interaction: {
+          defaultSelection: ['n2'],
+          onSelectionChange: (event) => selections.push(event),
+        },
+      });
+      engine.setScene(scene);
+      engine.interaction.select('n0');
+      if (!routing) {
+        engine.interaction.select('n2');
+      }
+      engine.setScene(scene, { routing });
+      return () => ({ selection: engine.interaction.selection, selections });
+    }, routing);
+    await startFrames(page);
+    expect(await read.evaluate((run) => run())).toMatchObject(
+      routing
+        ? { selection: ['n0'], selections: [{ previous: ['n2'], next: ['n0'], source: 'scene' }] }
+        : { selection: ['n2'], selections: [] },
+    );
+  });
+}
+
+test('defers callbacks even when only routing requires new pages', async ({ page }) => {
+  await placementPage(page, { enabled: false });
+  const proof = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const { engine, step } = lab;
+    const { scene, selections } = window.placementLab;
+    const { interaction } = engine;
+    let uploading = false;
+    const updates: boolean[] = [];
+    interaction.subscribe(() => updates.push(uploading));
+    let during;
+    lab.afterUpload = () => {
+      delete lab.afterUpload;
+      uploading = true;
+      interaction.setFocus('n0');
+      interaction.select('n0');
+      during = selections.length;
+      uploading = false;
+    };
+    engine.setScene(scene);
+    step();
+    return { during, updates, selections };
+  });
+  expect(proof).toMatchObject({
+    during: 0,
+    updates: [false],
+    selections: [{ next: ['n0'], source: 'programmatic' }],
+  });
+});
 
 test('withdraws a replacement if the last selection contour fails to upload', async ({ page }) => {
   await placementPage(page);
@@ -225,75 +372,83 @@ test('a subscriber can reopen a different placement during WebGL restoration', a
   expect(proof.after).toEqual({ state: 'ready', v: 1, minV: 1 });
 });
 
-test('reports an initial description error outside WebGL and can reopen the editor', async ({
-  page,
-}) => {
-  await placementPage(page);
-  const reopen = await page.evaluateHandle(() => {
-    const lab = window.runtimeLab;
-    const { scene, options } = window.placementLab;
-    lab.engine.dispose();
-    const failure = new Error('Description failed');
-    let uploading = false;
-    const calls: boolean[] = [];
-    const engine = lab.mount({
-      scene,
-      placement: options,
-      accessibility: {
-        describeTarget(target) {
-          calls.push(uploading);
-          if (target.id === 'n0') {
-            throw failure;
-          }
-          return 'Custom ' + target.id;
+for (const changePack of ['never', 'upload', 'description'] as const) {
+  test(`reports an initial description error outside WebGL and can reopen the editor, pack=${changePack}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const reopen = await page.evaluateHandle((changePack) => {
+      const lab = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      lab.engine.dispose();
+      const failure = new Error('Description failed');
+      let uploading = false;
+      const calls: boolean[] = [];
+      const engine = lab.mount({
+        scene,
+        placement: options,
+        accessibility: {
+          describeTarget(target) {
+            calls.push(uploading);
+            if (target.id === 'n0') {
+              if (changePack === 'description') {
+                engine.setWorldPack(lab.api.Prisms);
+              }
+              throw failure;
+            }
+            return 'Custom ' + target.id;
+          },
         },
-      },
-    });
-    const name = () =>
-      lab.host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
-    return () => {
-      engine.setScene(null);
-      let during;
-      lab.afterUpload = () => {
-        delete lab.afterUpload;
-        uploading = true;
+      });
+      const name = () =>
+        lab.host.querySelector('[role=treeitem][aria-label]')?.getAttribute('aria-label');
+      return () => {
+        engine.setScene(null);
+        let during;
+        lab.afterUpload = () => {
+          delete lab.afterUpload;
+          uploading = true;
+          try {
+            engine.interaction.setFocus('n0');
+            if (changePack === 'upload') {
+              engine.setWorldPack(lab.api.Prisms);
+            }
+            during = name();
+          } finally {
+            uploading = false;
+          }
+        };
+        let reported = false;
         try {
-          engine.interaction.setFocus('n0');
-          during = name();
-        } finally {
-          uploading = false;
+          engine.setScene(scene, { placement: options });
+        } catch (error) {
+          if (error !== failure) {
+            throw error;
+          }
+          reported = true;
         }
-      };
-      let reported = false;
-      try {
+        const failed = {
+          state: engine.getStats().state,
+          editor: !!engine.placement,
+          trees: lab.host.querySelectorAll('[role=tree]').length,
+        };
         engine.setScene(scene, { placement: options });
-      } catch (error) {
-        if (error !== failure) {
-          throw error;
-        }
-        reported = true;
-      }
-      const failed = {
-        state: engine.getStats().state,
-        editor: !!engine.placement,
-        trees: lab.host.querySelectorAll('[role=tree]').length,
+        lab.step();
+        engine.interaction.setFocus('n1');
+        return { reported, during, failed, name: name(), editor: !!engine.placement, calls };
       };
-      engine.setScene(scene, { placement: options });
-      lab.step();
-      engine.interaction.setFocus('n1');
-      return { reported, during, failed, name: name(), editor: !!engine.placement, calls };
-    };
+    }, changePack);
+    await startFrames(page);
+    expect(await reopen.evaluate((run) => run())).toEqual({
+      reported: true,
+      during: 'Node n0, in root',
+      failed: { state: 'ready', editor: false, trees: 0 },
+      name: 'Custom n1',
+      editor: true,
+      calls: [false, false],
+    });
   });
-  await startFrames(page);
-  expect(await reopen.evaluate((run) => run())).toEqual({
-    reported: true,
-    during: 'Node n0, in root',
-    failed: { state: 'ready', editor: false, trees: 0 },
-    name: 'Custom n1',
-    editor: true,
-    calls: [false, false],
-  });
-});
+}
 
 test('a subscriber error after reopening leaves the committed placement undoable', async ({
   page,

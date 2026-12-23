@@ -135,6 +135,68 @@ for (const adaptive of [false, true]) {
 }
 
 for (const trigger of ['description', 'announcement'] as const) {
+  test(`recomputes the unpublished selection after a scene change in the ${trigger}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const run = await page.evaluateHandle((trigger) => {
+      const lab = window.runtimeLab;
+      const { scene, options, selections } = window.placementLab;
+      lab.engine.dispose();
+      let armed = false;
+      function replace(source: string) {
+        if (armed && source === trigger) {
+          armed = false;
+          engine.setScene(scene, { placement: { ...options, baseKey: 'final' } });
+        }
+      }
+      const engine = lab.mount({
+        scene,
+        placement: options,
+        interaction: { onSelectionChange: (event) => selections.push(event) },
+        accessibility: {
+          describeTarget(target) {
+            replace('description');
+            return target.id;
+          },
+          formatAnnouncement(event) {
+            const key = engine.placement!.save().baseKey;
+            replace('announcement');
+            return event.type === 'select' ? key + ' ' + event.target.id : '';
+          },
+        },
+      });
+      return () => {
+        const { interaction } = engine;
+        interaction.setFocus('n1');
+        interaction.select('n2');
+        lab.step();
+        selections.length = 0;
+        const messages: string[] = [];
+        interaction.subscribe(() => {
+          messages.push(
+            Array.from(lab.host.querySelectorAll('[role=status]'), (item) => item.textContent).join(
+              '',
+            ),
+          );
+        });
+        lab.afterUpload = () => {
+          delete lab.afterUpload;
+          armed = true;
+          interaction.select('n0');
+        };
+        engine.setScene(scene, { placement: { ...options, baseKey: 'intermediate' } });
+        return { messages, selections };
+      };
+    }, trigger);
+    await startFrames(page);
+    await page.getByRole('application').focus();
+    expect(await run.evaluate((command) => command())).toMatchObject({
+      messages: ['final n0'],
+      selections: [{ previous: ['n2'], next: ['n0'], source: 'scene', mode: 'replace' }],
+    });
+  });
+
   test(`binds the active step during replacement from the ${trigger} without recursive formatting`, async ({
     page,
   }) => {

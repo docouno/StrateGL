@@ -244,8 +244,12 @@ function createBackend(
   }
 
   function releaseBindings(active: WebGLRenderer): void {
-    const publish = publishCatalog;
-    publishCatalog = undefined;
+    // Lazy batches release bindings between writes. A scene installed by
+    // one of those writes still belongs to the final error check.
+    const publish = batchingSceneChunks ? undefined : publishCatalog;
+    if (!batchingSceneChunks || renderer !== active) {
+      publishCatalog = undefined;
+    }
     deferred = undefined;
     bindingOwner = null;
     // Disposal can detach a generation while its VAO is still being set up.
@@ -648,10 +652,10 @@ function createBackend(
     publish?: () => void,
   ): void {
     const active = renderer;
+    if (state === 'ready' && publish) {
+      publishCatalog = publish;
+    }
     if (bindingOwner || state !== 'ready' || !active) {
-      if (bindingOwner && state === 'ready' && publish) {
-        publishCatalog = publish;
-      }
       batchSceneChunks(update, onlyIfMutated);
       return;
     }
@@ -659,7 +663,6 @@ function createBackend(
     // nested edits the complete set of pages, templates and overlays. Their
     // writes join the same queue behind the edit they observed.
     bindingOwner = active;
-    publishCatalog = publish;
     try {
       batchSceneChunks(update, onlyIfMutated);
     } finally {

@@ -139,7 +139,7 @@ Use `subscribe()` to observe committed state, including scene replacement. Synch
 
 If `describeTarget` throws while `setScene` is reopening a cleared surface or leaving a pyramid, the call propagates the error and removes the failed installation. A newer scene opened by the formatter stays active, even if it uses the same snapshot. Once the scene reaches subscribers, a subscriber error leaves it installed.
 
-Subscribers and live announcements wait for the renderer to accept the replacement, including its highlights. During WebGL startup or recovery, this can take until the backend reaches `ready`. A later replacement supersedes the pending one. A terminal upload failure clears the targets without announcing an intermediate scene.
+Subscribers and live announcements wait for the renderer to accept the replacement, including its highlights. During WebGL startup or recovery, this can take until the backend reaches `ready`. A later `setScene` supersedes the pending installation even when it reuses the same snapshot. Changing labels or the WorldPack preserves that installation. A terminal upload failure clears the targets without announcing an intermediate scene.
 
 If a later scene retains selection changes made during a pending replacement, the engine reports the net change with `source: 'scene'`. The mode is `remove` when only IDs disappear and `replace` when IDs are added or reordered. Returning to the original ordered selection produces no change event.
 
