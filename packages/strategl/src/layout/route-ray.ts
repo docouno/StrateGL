@@ -932,6 +932,113 @@ function reenters(points: Point[], end: End, index: number, step: number) {
   return false;
 }
 
+// Each unknown item either shares a known shelf or fits between
+// shelves. Cover both possibilities without inspecting any sibling.
+// The input has at most two boxes, one per endpoint.
+function maskedRows(items: Item[], bounds: Box, size: number) {
+  const known = rows(items);
+  const right = far(bounds, 'u'),
+    bottom = far(bounds, 'v');
+  let top = bounds.v;
+  function block(u: number, v: number, x: number, y: number) {
+    if (x - u >= size && y - v >= size) {
+      items.push({ box: { u, v, spanU: x - u, spanV: y - v } });
+    }
+  }
+  for (const [i, row] of known.entries()) {
+    block(bounds.u, top, right, row.top - 1);
+    top = row.bottom + 1;
+    const next = known[i + 1];
+    const floor = next ? next.top - 1 : bottom;
+    // A taller neighbor may extend into the next possible row.
+    // Stop at that row only if its full width will be closed below.
+    const end = floor - top >= size ? top : floor;
+    let left = bounds.u;
+    for (const { box } of row.items) {
+      block(left, row.top, box.u - 1, end);
+      left = far(box, 'u') + 1;
+    }
+    block(left, row.top, right, end);
+  }
+  block(bounds.u, top, right, bottom);
+  return rows(items);
+}
+
+function interior({ box, grid }: Region) {
+  return {
+    u: box.u + 1,
+    v: box.v + 1,
+    spanU: box.spanU - 2,
+    spanV: (grid?.v ?? far(box, 'v')) - box.v - 2,
+  };
+}
+
+function siteRows(a: End, b?: End) {
+  const items: Item[] = [];
+  for (const end of [a, b]) {
+    if (!end || (end.box.spanU === 1 && end.box.spanV === 1)) {
+      continue;
+    }
+    if (!items.length || end.box.u !== a.box.u || end.box.v !== a.box.v) {
+      items.push({ box: end.box });
+    }
+  }
+  // All unit sites, including the reserved tail, already belong to
+  // the grid. Larger sites occupy shelves strictly above it.
+  return items.length === a.region.siteCount
+    ? rows(items)
+    : maskedRows(items, interior(a.region), 1);
+}
+
+// Reuse the same interval search on the two physical paths available
+// to both a complete separated map and the exact pyramid anchors.
+function separatedView(a: End, b: End, paths: Region[][], lca: Region) {
+  if (a.temporary || b.temporary) {
+    return;
+  }
+  const room = { ...lca };
+  if (!paths[0]!.length && !paths[1]!.length) {
+    room.rows = siteRows(a, b);
+    return { room, paths };
+  }
+  if (!lca.envelope) {
+    return;
+  }
+  const items: Item[] = [];
+  const branches = [a, b].map((end, i) => {
+    const path = paths[i]!;
+    const branch: Region[] = [];
+    let parent: Region = room;
+    for (let j = path.length - 1; j >= 0; j--) {
+      // The parent of the next inner box owns the shelf even when
+      // several coincident wrappers share its rectangle.
+      const source = j ? path[j - 1]!.parent! : end.region;
+      let item: Item;
+      if (j === 0 && end.container) {
+        item = { box: end.box };
+      } else {
+        const child: Region = { ...source, parent };
+        if (j === 0) {
+          child.rows = siteRows(end);
+        }
+        item = { box: child.box, region: child };
+        branch.push(child);
+      }
+      if (parent === room) {
+        items.push(item);
+      } else {
+        parent.rows = maskedRows([item], parent.envelope ?? interior(parent), 3);
+      }
+      if (item.region) {
+        parent = item.region;
+      }
+    }
+    return branch.reverse();
+  });
+  room.rows = lca.envelope.pair ? rows(items) : maskedRows(items, lca.envelope, 3);
+  return { room, paths: branches };
+}
+
 interface Cost {
   readonly score: number;
   readonly bends: number;
@@ -947,7 +1054,21 @@ export function parallelPath(
   accept: (points: Point[] | undefined, crossings?: LayoutContact[]) => Point[] | undefined,
   doors?: LayoutContact[],
 ): Point[] | undefined {
-  if (!lca.rows || (!lca.rows.length && !shift)) {
+  if (!lca.rows) {
+    if (!shift || path) {
+      return;
+    }
+    const view = separatedView(a, b, paths, lca);
+    if (!view) {
+      return;
+    }
+    lca = view.room;
+    paths = view.paths;
+    const ray = accept(rayPath(a, b, paths, lca, doors));
+    if (ray) {
+      return ray;
+    }
+  } else if (!lca.rows.length && !shift) {
     return;
   }
   for (const end of [a, b]) {

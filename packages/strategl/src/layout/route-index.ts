@@ -37,7 +37,8 @@ import {
 export interface Region extends Point {
   readonly box: Box;
   tile?: Tile;
-  envelope?: Box;
+  envelope?: Box & { pair?: boolean };
+  siteCount?: number;
   rows?: Row[];
   grid?: LayoutLeaf['grid'];
   readonly depth: number;
@@ -56,6 +57,7 @@ export function captureMargin<T>(
   parent: Region,
   children: readonly T[],
   boxOf: (child: T) => Box,
+  pair: boolean = children.length === 2,
 ): void {
   if (!laneShift(parent, 'u') && !laneShift(parent, 'v')) {
     return;
@@ -71,7 +73,7 @@ export function captureMargin<T>(
     right = Math.max(right, far(box, 'u'));
     bottom = Math.max(bottom, far(box, 'v'));
   }
-  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v };
+  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v, ...(pair && { pair }) };
 }
 
 export interface Endpoint extends Box {
@@ -508,8 +510,13 @@ export function buildRouteEnds(
     block.units++;
   });
 
-  for (const [id, { leaf, units, sites }] of blocks) {
+  const separated = !regions && ends?.get(root)?.region;
+  const shifted = separated && (laneShift(separated, 'u') || laneShift(separated, 'v'));
+  for (const [id, { leaf, units, sites, region }] of blocks) {
     check(units > 0 || sites !== undefined || !children.has(id), 'Empty mixed block');
+    if (shifted) {
+      region!.siteCount = sites?.length ?? 0;
+    }
     const bottom = sites ? shelves(leaf, sites) : leaf.v;
     const { grid } = leaf;
     check(

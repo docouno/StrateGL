@@ -467,6 +467,142 @@ it('turns beyond the full width of a partly reserved grid', () => {
   ).toEqual(points);
 });
 
+function site(
+  id: string,
+  containerId: string,
+  footprint: [number, number],
+  side: Port['side'],
+  u: number,
+  v: number,
+) {
+  return { id, containerId, footprint, ports: [{ id: 'p', side, u, v, z: 0 }] };
+}
+
+function shiftedEdge(
+  containers: LayoutGraph['containers'],
+  nodes: LayoutGraph['nodes'],
+  options: LayoutOptions,
+  score?: number,
+) {
+  const edge = {
+    id: 'ab',
+    directed: false,
+    weight: 0,
+    source: { entityId: 'a', portId: 'p' },
+    target: { entityId: 'b', portId: 'p' },
+  };
+  const reverse = { ...edge, id: 'ba', source: edge.target, target: edge.source };
+  const graph = { containers, nodes, landmarks: [], edges: [edge, reverse] };
+  const layout = layoutGraph(graph, options);
+  const router = createEdgeRouter(layout);
+  const { frame, end } = fixture(graph, options, undefined, ['a', 'b']);
+  const cut = frame();
+  const result = router.route(edge.id);
+  const back = router.route(reverse.id);
+  const points = result.status === 'routed' ? result.route.points : undefined;
+  expect(back.status).toBe(result.status);
+  if (back.status === 'routed') {
+    expect(back.route.points).toEqual(points?.toReversed());
+  }
+  const source = end('a', 'p'),
+    target = end('b', 'p');
+  expect(cut.show({ ...edge, source, target })).toEqual({ status: 'shown', points });
+  expect(cut.show({ ...reverse, source: target, target: source })).toEqual({
+    status: 'shown',
+    points: points?.toReversed(),
+  });
+  if (score === undefined) {
+    expect(result.status).toBe('blocked');
+    return;
+  }
+  if (!points) {
+    throw new Error('Unreachable strip');
+  }
+  checkGeometry(layout, edge, points, graph);
+  const [length, bends] = metrics(points);
+  expect(length + bends).toBeLessThanOrEqual(score);
+}
+
+it('keeps the normal beyond the last reserved or occupied slot', () => {
+  const rooms = [
+    { id: 'r', parentId: null },
+    { id: 'A', parentId: 'r' },
+    { id: 'B', parentId: 'r' },
+  ];
+  for (const occupied of [true, false]) {
+    const options = {
+      origin: { u: 0, v: occupied ? -(2 ** 52) - 64 : 2 ** 52 },
+      padding: 1,
+      gap: 4,
+      reserveRatio: 0,
+      minFreeSlots: occupied ? 0 : 1,
+    };
+    for (const u of [1, 1.25, 2]) {
+      shiftedEdge(
+        rooms,
+        [
+          site('a', 'A', [3, 2], 'uMin', 0, 1),
+          site('b', 'B', [3, 3], 'vMax', u, 3),
+          ...(occupied
+            ? ['A', 'B'].map((containerId) => ({ id: 'unit' + containerId, containerId }))
+            : []),
+        ],
+        options,
+        u === 1 ? undefined : 13 + u,
+      );
+    }
+  }
+});
+
+it('uses the known shelf above the unit grid for both ends on one leaf', () => {
+  shiftedEdge(
+    [{ id: 'r', parentId: null }],
+    [site('a', 'r', [3, 3], 'vMax', 1, 3), site('b', 'r', [1, 2], 'vMax', 1, 2)],
+    { origin: { u: -(2 ** 52) - 64, v: 0 }, reserveRatio: 0, minFreeSlots: 1 },
+    8,
+  );
+});
+
+it('closes the turn when a third site fills the same leaf margin', () => {
+  const options = {
+    origin: { u: 2 ** 52, v: 0 },
+    padding: 2,
+    gap: 1,
+    reserveRatio: 0,
+    minFreeSlots: 3,
+  };
+  const rooms = [
+    { id: 'r', parentId: null },
+    { id: 'A', parentId: 'r' },
+    { id: 'B', parentId: 'r' },
+  ];
+  const nodes: LayoutGraph['nodes'] = [
+    site('a', 'A', [2, 2], 'uMin', 0, 1.5),
+    site('b', 'B', [1, 2], 'uMax', 1, 1.5),
+  ];
+  shiftedEdge(rooms, nodes, options, 19);
+  shiftedEdge(rooms, [...nodes, { id: 'extra', containerId: 'B', footprint: [1, 2] }], options);
+});
+
+it('finds a turn on a common shelf without loading its hidden sibling', () => {
+  shiftedEdge(
+    [
+      { id: 'r', parentId: null },
+      { id: 'nest', parentId: 'r' },
+      { id: 'A', parentId: 'nest' },
+      { id: 'B', parentId: 'r' },
+      { id: 'C', parentId: 'nest' },
+    ],
+    [
+      site('a', 'A', [1, 3], 'uMax', 1, 0.5),
+      site('b', 'B', [2, 2], 'vMin', 0, 0),
+      { id: 'extra', containerId: 'C', footprint: [3, 3] },
+    ],
+    { origin: { u: 2 ** 52 - 5, v: 0 }, padding: 2, gap: 1, reserveRatio: 0, minFreeSlots: 4 },
+    19.5,
+  );
+});
+
 it('uses resident child hulls for wide margins and drops them on eviction', () => {
   const rooms = Array.from({ length: 17 }, (_, i) => ({ id: 'c' + i, parentId: 'A' }));
   const graph: LayoutGraph = {

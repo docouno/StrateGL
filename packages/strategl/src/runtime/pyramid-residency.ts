@@ -143,13 +143,18 @@ export class PyramidResidency {
     if (part.summary.kind === 'primary' && !part.summary.leaf && part.childCount > 1) {
       // A technical group bounds all its children. The direct block
       // occupies its full leaf, including its own routing inset.
-      captureMargin(this.regions.get(partId)!, part.children, ({ summary: { leaf, bounds } }) => {
-        if (leaf) {
-          return leaf;
-        }
-        const { minU: u, minV: v, maxU, maxV } = bounds;
-        return { u, v, spanU: maxU - u, spanV: maxV - v };
-      });
+      captureMargin(
+        this.regions.get(partId)!,
+        part.children,
+        ({ summary: { leaf, bounds } }) => {
+          if (leaf) {
+            return leaf;
+          }
+          const { minU: u, minV: v, maxU, maxV } = bounds;
+          return { u, v, spanU: maxU - u, spanV: maxV - v };
+        },
+        part.children.length === 2 && part.children.every((c) => c.summary.kind !== 'group'),
+      );
     }
     this.parts.set(partId, part);
     this.depths.set(partId, part.parentPartId === null ? 0 : this.depth(part.parentPartId) + 1);
