@@ -145,7 +145,7 @@ function scaledUpper(value: number): number {
   return value + Math.abs(value) * SCALED_ROUNDOFF + SUBNORMAL_SLACK;
 }
 
-function testIsoAxes(
+export function testIsoAxes(
   u0: number,
   u1: number,
   v0: number,

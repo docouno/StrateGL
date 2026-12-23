@@ -1,4 +1,4 @@
-import { pickScene, type PickResult } from '../interaction/pick.js';
+import { coversPixel, type PickResult } from '../interaction/pick.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { Point } from '../layout/model.js';
 import {
@@ -94,7 +94,6 @@ interface Gesture {
   readonly origin: Point;
   readonly rank: number;
   readonly fragment: number;
-  readonly different: (id: string | null) => boolean;
   readonly pressPoint: ScreenPoint | undefined;
   phase: 'pressed' | 'drag' | 'armed' | 'choice' | 'released';
   pointer: number | undefined;
@@ -149,19 +148,7 @@ function sourceVisible(
     if (!pixel || camera.mode === 'plan') {
       return pixel;
     }
-    // Both the source and a nearer silhouette can round across the center.
-    // Check the same small margin as in plan, including sloping roof edges.
-    const { x: px, y: py, marginX: dx, marginY: dy } = pixel;
-    return sourceAt(px, py) &&
-      sourceAt(px - dx, py - dy) &&
-      sourceAt(px + dx, py - dy) &&
-      sourceAt(px - dx, py + dy) &&
-      sourceAt(px + dx, py + dy)
-      ? pixel
-      : null;
-  }
-  function sourceAt(x: number, y: number): boolean {
-    return pickScene(s.scene, camera, x, y, detail, s.different, view) === null;
+    return coversPixel(s.scene, camera, detail, view, pixel, s.rank) ? pixel : null;
   }
   const { snapshot, targets } = s.scene;
   const chunk = snapshot.chunks[targets.entityChunks[s.rank]!]!;
@@ -411,7 +398,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       origin: model.world(from.slot),
       rank: slots.get(nodeId)! - containerCount,
       fragment: primaryFragments[slots.get(from.slot.explicitContainerId)!]!,
-      different: (id) => id !== nodeId,
       pressPoint,
       phase: press ? 'pressed' : 'armed',
       pointer: press?.pointerId,

@@ -46,6 +46,7 @@ import {
 import { hasValidOrigin } from '../layout/validate-snapshot.js';
 import { isPhysicalSpan } from '../layout/validation.js';
 import { fitsVolumeExtent } from '../render/limits.js';
+import type { ExposedPixel } from '../runtime/previews.js';
 import {
   assertPyramidAttached,
   createPyramidPickView,
@@ -55,6 +56,7 @@ import { readCameraView, type CameraView, type ReadCameraView } from '../viewpor
 import {
   ISO_HEIGHT,
   includesPoint,
+  testIsoAxes,
   sweptExit,
   lower,
   upper,
@@ -248,7 +250,10 @@ function createScratch() {
     centerV: 0,
     rayU: 0,
     rayV: 0,
-    diagramError: 0,
+    rayMargin: 0,
+    halfX: 0,
+    halfY: 0,
+    sourceRank: -1,
     rayULo: 0,
     rayUHi: 0,
     rayVLo: 0,
@@ -650,6 +655,30 @@ function inLocalRect(
   );
 }
 
+// A single source box must cover the entire sample. A closer box can
+// obscure it anywhere in the sample, even between two corner rays.
+// Inward offsets on all four projection axes test containment. Outward
+// offsets test intersection. Clip the top by the same shifted side planes.
+function sampleExit(
+  u0: number,
+  u1: number,
+  v0: number,
+  v1: number,
+  bottom: number,
+  top: number,
+  scratch: Scratch,
+  source: boolean,
+): number {
+  const sign = source ? -1 : 1;
+  const x = sign * scratch.halfX;
+  const y = sign * scratch.halfY;
+  const d = sign * scratch.rayMargin;
+  if (!testIsoAxes(u0, u1, v0, v1, ISO_HEIGHT * bottom, ISO_HEIGHT * top, x, y, d)) {
+    return MISS;
+  }
+  return Math.min(top, (Math.min(u1, v1) + d) / ISO_HEIGHT, ((u1 + v1) / 2 + y) / ISO_HEIGHT);
+}
+
 function flatRectangleExit(
   u: number,
   v: number,
@@ -657,8 +686,21 @@ function flatRectangleExit(
   spanU: number,
   spanV: number,
   scratch: Scratch,
+  source = false,
 ): number {
   const localRay = scratch.localRay;
+  if (scratch.sourceRank >= 0) {
+    return sampleExit(
+      edgeMinusRay(u, 0, localRay[0]!, localRay[1]!),
+      edgeMinusRay(u, spanU, localRay[0]!, localRay[1]!),
+      edgeMinusRay(v, 0, localRay[2]!, localRay[3]!),
+      edgeMinusRay(v, spanV, localRay[2]!, localRay[3]!),
+      baseZ,
+      baseZ,
+      scratch,
+      source,
+    );
+  }
   const shift = ISO_HEIGHT * baseZ;
   addLocalAxis(localRay, 4, localRay[0]!, localRay[1]!, shift);
   addLocalAxis(localRay, 6, localRay[2]!, localRay[3]!, shift);
@@ -678,6 +720,7 @@ function scaledBoxesExit(
   v: number,
   baseZ: number,
   scratch: Scratch,
+  source = false,
 ): number {
   const localRay = scratch.localRay;
   const uHi = localRay[0]!;
@@ -689,6 +732,20 @@ function scaledBoxesExit(
     const { min, max } = boxes[i]!;
     const top = baseZ + max[2] * scaleZ;
     if (top <= best || top < scratch.bestZ) {
+      continue;
+    }
+    if (scratch.sourceRank >= 0) {
+      const z = sampleExit(
+        edgeMinusRay(u, min[0] * scaleU, uHi, uLo),
+        edgeMinusRay(u, max[0] * scaleU, uHi, uLo),
+        edgeMinusRay(v, min[1] * scaleV, vHi, vLo),
+        edgeMinusRay(v, max[1] * scaleV, vHi, vLo),
+        baseZ + min[2] * scaleZ,
+        top,
+        scratch,
+        source,
+      );
+      best = Math.max(best, z);
       continue;
     }
     const uMax = edgeMinusRay(u, max[0] * scaleU, uHi, uLo) / ISO_HEIGHT;
@@ -719,11 +776,12 @@ function silhouetteExit(
   spanU: number,
   spanV: number,
   scratch: Scratch,
+  source = false,
 ): number {
   if (silhouette.type === 'rectangle') {
-    return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);
+    return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch, source);
   }
-  return scaledBoxesExit(silhouette.boxes, 1, 1, 1, u, v, baseZ, scratch);
+  return scaledBoxesExit(silhouette.boxes, 1, 1, 1, u, v, baseZ, scratch, source);
 }
 
 function setRay(
@@ -733,17 +791,17 @@ function setRay(
   dx: number,
   dy: number,
   iso: boolean,
-  diagramError: number,
+  margin: number,
 ): void {
-  scratch.diagramError = diagramError;
+  scratch.rayMargin = margin;
   scratch.centerU = centerU;
   scratch.centerV = centerV;
   scratch.rayU = finite(iso ? dy + dx * 0.5 : dx, 'ray u');
   scratch.rayV = finite(iso ? dy - dx * 0.5 : dy, 'ray v');
-  scratch.rayULo = lower(scratch.rayU) - diagramError;
-  scratch.rayUHi = upper(scratch.rayU) + diagramError;
-  scratch.rayVLo = lower(scratch.rayV) - diagramError;
-  scratch.rayVHi = upper(scratch.rayV) + diagramError;
+  scratch.rayULo = lower(scratch.rayU) - margin;
+  scratch.rayUHi = upper(scratch.rayU) + margin;
+  scratch.rayVLo = lower(scratch.rayV) - margin;
+  scratch.rayVHi = upper(scratch.rayV) + margin;
   scratch.centerULo = lower(centerU);
   scratch.centerUHi = upper(centerU);
   scratch.centerVLo = lower(centerV);
@@ -970,10 +1028,10 @@ function scanChunk(
   assertIndexAttached(tree);
   setLocalAxis(scratch.localRay, 0, scratch.centerU, scratch.chunkOriginU, scratch.rayU);
   setLocalAxis(scratch.localRay, 2, scratch.centerV, scratch.chunkOriginV, scratch.rayV);
-  const uLo = lower(scratch.localRay[0]!) - scratch.diagramError;
-  const uHi = upper(scratch.localRay[0]!) + scratch.diagramError;
-  const vLo = lower(scratch.localRay[2]!) - scratch.diagramError;
-  const vHi = upper(scratch.localRay[2]!) + scratch.diagramError;
+  const uLo = lower(scratch.localRay[0]!) - scratch.rayMargin;
+  const uHi = upper(scratch.localRay[0]!) + scratch.rayMargin;
+  const vLo = lower(scratch.localRay[2]!) - scratch.rayMargin;
+  const vHi = upper(scratch.localRay[2]!) + scratch.rayMargin;
   const section = tree.entitySections?.[ci];
   const levelOffset = section ? 0 : tree.chunkEntityLevelOffsets[ci]!;
   const nodeOffset = section ? 0 : tree.chunkEntityNodeOffsets[ci]!;
@@ -1108,8 +1166,8 @@ function resolveObject(
     if (step) {
       const dx = edgeMinusRay(u, spanU / 2, localRay[0]!, localRay[1]!);
       const dy = edgeMinusRay(v, spanV / 2, localRay[2]!, localRay[3]!);
-      const x = (2 * Math.max(0, Math.abs(dx) - scratch.diagramError)) / spanU;
-      const y = (2 * Math.max(0, Math.abs(dy) - scratch.diagramError)) / spanV;
+      const x = (2 * Math.max(0, Math.abs(dx) - scratch.rayMargin)) / spanU;
+      const y = (2 * Math.max(0, Math.abs(dy) - scratch.rayMargin)) / spanV;
       if ((step.shape === 'diamond' ? x + y : Math.max(x, y)) > 1 + 8 * Number.EPSILON) {
         return MISS;
       }
@@ -1127,6 +1185,7 @@ function resolveObject(
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
 
+  const isSource = rank === scratch.sourceRank;
   const attributes = press?.attributes.get(entity.id) ?? entity.attributes;
   if (fastResolve !== undefined) {
     const view = scratch.silhouette;
@@ -1141,9 +1200,9 @@ function resolveObject(
       view,
     );
     if (view.flat) {
-      return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);
+      return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch, isSource);
     }
-    if (view.shell !== null) {
+    if (view.shell !== null && scratch.sourceRank < 0) {
       const { min, max } = view.shell;
       const top = baseZ + max[2] * view.scaleZ;
       if (top < scratch.bestZ) {
@@ -1165,7 +1224,17 @@ function resolveObject(
         return MISS;
       }
     }
-    return scaledBoxesExit(view.boxes, view.scaleU, view.scaleV, view.scaleZ, u, v, baseZ, scratch);
+    return scaledBoxesExit(
+      view.boxes,
+      view.scaleU,
+      view.scaleV,
+      view.scaleZ,
+      u,
+      v,
+      baseZ,
+      scratch,
+      isSource,
+    );
   }
 
   const footprint = [spanU, spanV] as const;
@@ -1180,7 +1249,7 @@ function resolveObject(
       attributes,
     },
   ]) as ReturnType<CompiledWorldPack['resolve']>;
-  return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
+  return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch, isSource);
 }
 
 function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
@@ -1359,6 +1428,32 @@ type SnapshotSource = {
   readonly world: CompiledWorldPack;
 };
 
+/** Check a visible source against its isometric neighbors in one index walk. */
+export function coversPixel(
+  scene: SnapshotSource,
+  camera: CameraView,
+  detail: AssemblyDetail,
+  overview: PickOverview | undefined,
+  pixel: ExposedPixel,
+  rank: number,
+): boolean {
+  const scratch = acquireScratch();
+  try {
+    scratch.sourceRank = rank;
+    scratch.halfX = pixel.marginX;
+    scratch.halfY = pixel.marginY;
+    traceSnapshot(scratch, scene, camera, pixel.x, pixel.y, detail, overview);
+    return (
+      scratch.bestZ !== MISS &&
+      !scratch.bestBlock &&
+      !scratch.bestPeak &&
+      scratch.bestEntity === scratch.nodes[rank]
+    );
+  } finally {
+    releaseScratch(scratch);
+  }
+}
+
 export function pickScene(
   scene: SnapshotSource | { readonly snapshot: PyramidPickView },
   camera: CameraView,
@@ -1389,17 +1484,17 @@ export function pickScene(
   return pickPyramid(scene.snapshot, camera, xCss, yCss, needsHit, overview);
 }
 
-function pickSnapshot(
+function traceSnapshot(
+  scratch: Scratch,
   scene: SnapshotSource,
   camera: CameraView,
   xCss: number,
   yCss: number,
   detail: AssemblyDetail | undefined,
-  needsHit?: (id: string | null) => boolean,
   overview?: PickOverview,
   press?: PressGeometry,
   steps?: readonly DiagramStep[],
-): PickResult | null {
+): number {
   const { index, snapshot } = scene;
   const world = press?.world ?? scene.world;
   const tree = index === undefined ? undefined : decodeSpatialIndex(index);
@@ -1458,68 +1553,91 @@ function pickSnapshot(
     'Snapshot does not match the spatial index or has been transferred',
   );
   if (widthCss === 0 || heightCss === 0) {
-    if (needsHit?.(null) === false) {
-      return null;
-    }
-    return {
-      kind: 'background',
-      storage: 'snapshot',
-      geometryRevision: revision,
-      worldPoint: worldPoint(centerU, centerV, 0),
-    };
+    setRay(scratch, centerU, centerV, 0, 0, false, 0);
+    return revision;
   }
 
   const dx = finite((xCss - widthCss * 0.5) / planZoom, 'projected x');
   const dy = finite((yCss - heightCss * 0.5) / planZoom, 'projected y');
   const iso = mode === 'isometric';
+  scratch.chunk0 = chunk0;
+  scratch.origin0 = origin0;
+  scratch.chunks = chunks ?? EMPTY_CHUNKS;
+  scratch.fragments = fragments ?? EMPTY_FRAGMENTS;
+  scratch.nodes = nodes ?? EMPTY_NODES;
+  scratch.steps = steps;
+  scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
+  // Screen projection and division by zoom round before local subtraction.
+  // Carry this error through both index levels and the closed step edges.
+  let margin = steps ? (2 * Number.EPSILON * Math.max(widthCss, heightCss)) / planZoom : 0;
+  if (scratch.sourceRank >= 0) {
+    scratch.halfX /= planZoom;
+    scratch.halfY /= planZoom;
+    margin = scratch.halfY + scratch.halfX / 2;
+  }
+  setRay(scratch, centerU, centerV, dx, dy, iso, margin);
+
+  if (tree) {
+    const fastResolve = getFastSilhouetteResolver(world);
+    ensureChunkTreeValid(tree);
+    collectCandidates(tree, iso, scratch, overview);
+    const candidates = scratch.candidates;
+    while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
+      scanChunk(
+        tree,
+        world,
+        resolve,
+        resolvedDetail,
+        fastResolve,
+        scratch,
+        candidates.pop(),
+        iso,
+        overview,
+        press,
+      );
+    }
+  }
+  if (overview) {
+    if (tree) {
+      ensureFragmentTreeValid(tree);
+    }
+    scanOverview(overview, iso, scratch, undefined, 0, press, tree?.fragmentDepths);
+  } else if (scratch.bestZ === MISS && scratch.sourceRank < 0) {
+    scratch.bestFragmentIndex = findFragment(tree!, scratch);
+  }
+  return revision;
+}
+
+function pickSnapshot(
+  scene: SnapshotSource,
+  camera: CameraView,
+  xCss: number,
+  yCss: number,
+  detail: AssemblyDetail | undefined,
+  needsHit?: (id: string | null) => boolean,
+  overview?: PickOverview,
+  press?: PressGeometry,
+  steps?: readonly DiagramStep[],
+): PickResult | null {
   const scratch = acquireScratch();
   try {
-    scratch.chunk0 = chunk0;
-    scratch.origin0 = origin0;
-    scratch.chunks = chunks ?? EMPTY_CHUNKS;
-    scratch.fragments = fragments ?? EMPTY_FRAGMENTS;
-    scratch.nodes = nodes ?? EMPTY_NODES;
-    scratch.steps = steps;
-    scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
-    // Screen projection and division by zoom round before local subtraction.
-    // Carry this error through both index levels and the closed step edges.
-    const diagramError = steps
-      ? (2 * Number.EPSILON * Math.max(widthCss, heightCss)) / planZoom
-      : 0;
-    setRay(scratch, centerU, centerV, dx, dy, iso, diagramError);
-
-    if (tree) {
-      const fastResolve = getFastSilhouetteResolver(world);
-      ensureChunkTreeValid(tree);
-      collectCandidates(tree, iso, scratch, overview);
-      const candidates = scratch.candidates;
-      while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
-        scanChunk(
-          tree,
-          world,
-          resolve,
-          resolvedDetail,
-          fastResolve,
-          scratch,
-          candidates.pop(),
-          iso,
-          overview,
-          press,
-        );
-      }
-    }
-    if (overview) {
-      if (tree) {
-        ensureFragmentTreeValid(tree);
-      }
-      scanOverview(overview, iso, scratch, undefined, 0, press, tree?.fragmentDepths);
-    }
+    const revision = traceSnapshot(
+      scratch,
+      scene,
+      camera,
+      xCss,
+      yCss,
+      detail,
+      overview,
+      press,
+      steps,
+    );
+    const { centerU, centerV, bestFragmentIndex: fragmentIndex } = scratch;
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;
       const id = winner.id;
       return needsHit?.(id) === false ? null : volumeHit(revision, scratch, id);
     }
-    const fragmentIndex = overview ? scratch.bestFragmentIndex : findFragment(tree!, scratch);
     if (fragmentIndex >= 0) {
       const fragment = scratch.bestFragment!;
       const id = fragment.logicalContainerId;
@@ -1560,6 +1678,7 @@ function acquireScratch(): Scratch {
 
 function releaseScratch(scratch: Scratch): void {
   if (scratch === sharedScratch) {
+    scratch.sourceRank = -1;
     scratch.pendingParts.length = 0;
     scratch.chunk0 = null;
     scratch.origin0 = null;

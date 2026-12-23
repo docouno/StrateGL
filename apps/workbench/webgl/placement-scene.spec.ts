@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import type { AssemblyBox } from 'strategl';
 import { checkErrors, placementPage, point, slot, step } from './placement-fixture.js';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
@@ -482,6 +483,79 @@ for (const adaptive of [false, true]) {
       return { moved: moved.ok, blocked, exposed: editor.begin('n0') };
     }, adaptive);
     expect(result).toEqual({ moved: true, blocked: 'unavailable', exposed: null });
+  });
+
+  test(`checks the whole subpixel margin on a narrow mast, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { mode: 'isometric', adaptive, count: 4 });
+    const result = await page.evaluate((adaptive) => {
+      const { engine, api, layout, step, area } = window.runtimeLab;
+      const graph = layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [8, 10].map((heightEnvelope, i) => ({
+            id: 'n' + i,
+            containerId: 'root',
+            heightEnvelope,
+            attributes: { metric: i === 0 ? 1 : 0.8 },
+          })),
+          edges: [],
+          landmarks: [],
+        },
+        { minFreeSlots: 254, reserveRatio: 0 },
+      );
+      const placements = graph.scene.placements.map((row) => {
+        const corner = row.entityId === 'n0' ? 11 : 13;
+        return { ...row, u: corner, v: corner };
+      });
+      const scene = layout.packScene({ ...graph, scene: { ...graph.scene, placements } });
+      // Project each mast into [320.5 + left, 320.5 + right] CSS pixels.
+      const scale = 32;
+      function mast(left: number, right: number, material = 'accent'): AssemblyBox {
+        const u = 0.5 + (left + right) / (2 * scale);
+        const r = (right - left) / (4 * scale);
+        return { min: [u - r, 0.5 - r, 0], max: [u + r, 0.5 + r, 1], material };
+      }
+      function probe(split: boolean, covered: boolean) {
+        const pack = structuredClone(api.Prisms);
+        const stages = pack.assemblies[0]!.variants[0]!.stages;
+        Object.assign(stages[5]!, {
+          boxes: split ? [mast(-0.6, 0.01), mast(0.05, 0.6)] : [mast(-0.6, 0.6)],
+        });
+        Object.assign(stages[4]!, {
+          boxes: [covered ? mast(0.01, 0.05, 'structure') : mast(0.095, 0.7, 'structure')],
+        });
+        engine.setWorldPack(pack);
+        engine.setScene(scene, {
+          placement: window.placementLab.options,
+          ...(adaptive && { lod: { maxInstances: 48_000 } }),
+        });
+        engine.flyTo(
+          { centerU: 2.75 - 0.25 / scale, centerV: 2.75 + 0.25 / scale, zoom: 2 * scale },
+          0,
+        );
+        step();
+        const editor = engine.placement!;
+        const start = area(0, 0, 640, 420);
+        const differs = () => area(0, 0, 640, 420).some((channel, i) => channel !== start[i]);
+        const move = editor.move('n0', { explicitContainerId: 'root', localU: 31, localV: 1 });
+        if (!move.ok) {
+          throw new Error(move.reason);
+        }
+        step();
+        const visible = differs();
+        editor.undo(move.transaction);
+        step();
+        const restored = !differs();
+        const begin = editor.begin('n0');
+        editor.cancel();
+        return { visible, restored, begin };
+      }
+      return [probe(true, false), probe(false, true), probe(false, false)];
+    }, adaptive);
+    const hidden = { visible: false, restored: true, begin: 'unavailable' };
+    expect(result).toEqual([hidden, hidden, { visible: true, restored: true, begin: null }]);
   });
 
   test(`publishes a new hover proposal only when a move changes the hit, adaptive=${adaptive}`, async ({
