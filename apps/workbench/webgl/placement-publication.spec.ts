@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { checkErrors, placementPage, slot } from './placement-fixture.js';
+import { checkErrors, placementPage, point, slot } from './placement-fixture.js';
 import { startFrames } from './runtime-fixture.js';
 
 test.afterEach(checkErrors);
@@ -372,12 +372,102 @@ test('a subscriber can reopen a different placement during WebGL restoration', a
   expect(proof.after).toEqual({ state: 'ready', v: 1, minV: 1 });
 });
 
-for (const changePack of ['never', 'upload', 'description'] as const) {
-  test(`reports an initial description error outside WebGL and can reopen the editor, pack=${changePack}`, async ({
+for (const action of ['clear', 'open'] as const) {
+  test(`finishes reusing the scene before scheduling its new labels, then ${action}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { enabled: false });
+    const result = await page.evaluate((action) => {
+      const { engine, step } = window.runtimeLab;
+      const { options, scene } = window.placementLab;
+      engine.setEdgeHighlight('out');
+      step();
+      const request = window.requestAnimationFrame.bind(window);
+      let before: string | null | undefined;
+      window.requestAnimationFrame = (callback) => {
+        window.requestAnimationFrame = request;
+        const id = request(callback);
+        before = engine.highlightedEdgeId;
+        if (action === 'clear') {
+          engine.setScene(null);
+        } else {
+          engine.setScene(scene, { routing: true, placement: options });
+          engine.setEdgeHighlight('in');
+        }
+        return id;
+      };
+      engine.setScene(scene, {
+        routing: true,
+        labels: [{ kind: 'node', id: 'n0', text: 'Renamed', priority: 1 }],
+      });
+      step();
+      return { before, after: engine.highlightedEdgeId, editor: !!engine.placement };
+    }, action);
+    expect(result).toEqual({
+      before: null,
+      after: action === 'clear' ? null : 'in',
+      editor: action === 'open',
+    });
+  });
+}
+
+for (const action of ['replace', 'clear'] as const) {
+  test(`drops an outstanding click if its last presentation check can ${action} the scene`, async ({
     page,
   }) => {
     await placementPage(page);
-    const reopen = await page.evaluateHandle((changePack) => {
+    await page.evaluate(
+      ({ action, destination }) => {
+        const { engine, gl, step } = window.runtimeLab;
+        const { scene, options } = window.placementLab;
+        if (!engine.placement!.move('n0', destination).ok) {
+          throw new Error('Expected to move n0');
+        }
+        step();
+        const stop = engine.interaction.subscribe(() => {
+          if (engine.interaction.selection[0] !== 'n0') {
+            return;
+          }
+          stop();
+          const lost = gl.isContextLost.bind(gl);
+          gl.isContextLost = () => {
+            gl.isContextLost = lost;
+            if (action === 'clear') {
+              engine.setScene(null);
+            } else {
+              engine.setScene(scene, { placement: options });
+            }
+            return lost();
+          };
+        });
+      },
+      { action, destination },
+    );
+    const from = await point(page, 1.5, 19.5);
+    await page.mouse.click(from.x, from.y);
+    const result = await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      step();
+      return {
+        v: engine.placement?.get('n0')?.slot.localV ?? null,
+        clicks: window.placementLab.selections,
+      };
+    });
+    expect(result).toEqual({ v: action === 'clear' ? null : 1, clicks: [] });
+  });
+}
+
+for (const scenario of [
+  'upload',
+  'pack change during upload',
+  'pack change during description',
+  'final context check',
+] as const) {
+  test(`reports an initial description error and can reopen the editor after ${scenario}`, async ({
+    page,
+  }) => {
+    await placementPage(page);
+    const reopen = await page.evaluateHandle((scenario) => {
       const lab = window.runtimeLab;
       const { scene, options } = window.placementLab;
       lab.engine.dispose();
@@ -391,7 +481,7 @@ for (const changePack of ['never', 'upload', 'description'] as const) {
           describeTarget(target) {
             calls.push(uploading);
             if (target.id === 'n0') {
-              if (changePack === 'description') {
+              if (scenario === 'pack change during description') {
                 engine.setWorldPack(lab.api.Prisms);
               }
               throw failure;
@@ -405,18 +495,38 @@ for (const changePack of ['never', 'upload', 'description'] as const) {
       return () => {
         engine.setScene(null);
         let during;
-        lab.afterUpload = () => {
-          delete lab.afterUpload;
+        function focus() {
           uploading = true;
           try {
             engine.interaction.setFocus('n0');
-            if (changePack === 'upload') {
+            if (scenario === 'pack change during upload') {
               engine.setWorldPack(lab.api.Prisms);
             }
             during = name();
           } finally {
             uploading = false;
           }
+        }
+        lab.afterUpload = () => {
+          delete lab.afterUpload;
+          if (scenario !== 'final context check') {
+            focus();
+            return;
+          }
+          // The renderer still checks for context loss after the last write.
+          const { gl } = lab;
+          const getError = gl.getError.bind(gl);
+          gl.getError = () => {
+            gl.getError = getError;
+            const result = getError();
+            const lost = gl.isContextLost.bind(gl);
+            gl.isContextLost = () => {
+              gl.isContextLost = lost;
+              focus();
+              return lost();
+            };
+            return result;
+          };
         };
         let reported = false;
         try {
@@ -437,7 +547,7 @@ for (const changePack of ['never', 'upload', 'description'] as const) {
         engine.interaction.setFocus('n1');
         return { reported, during, failed, name: name(), editor: !!engine.placement, calls };
       };
-    }, changePack);
+    }, scenario);
     await startFrames(page);
     expect(await reopen.evaluate((run) => run())).toEqual({
       reported: true,

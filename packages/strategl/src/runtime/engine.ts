@@ -2816,7 +2816,9 @@ export function installEngine(
         ...(accessibilityOptions?.label !== undefined && { label: accessibilityOptions.label }),
         ...(accessibilityOptions?.describeTarget !== undefined && {
           describeTarget: accessibilityOptions.describeTarget,
-          deferDescription: () => backend!.hasBindings(),
+          // A ready renderer still owes the pending scene its final context
+          // check after releasing GL. At startup a name need not wait for ready.
+          deferDescription: () => backend!.state === 'ready' || backend!.hasBindings(),
         }),
         ...(accessibilityOptions?.formatAnnouncement !== undefined && {
           formatAnnouncement: accessibilityOptions.formatAnnouncement,
@@ -3077,14 +3079,16 @@ export function installEngine(
     }
     check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
     if (previous && !previous.placement && !settings.placement && sameStyle(previous, settings)) {
-      replaceLabels(previous, names, labelRev);
-      // A setScene call supersedes a pending installation even if it can
-      // reuse every page. setLabels alone leaves that lifetime unchanged.
-      generation++;
-      presentation!.supersedeScene();
-      if (requested) {
-        engine.setEdgeHighlight(null);
-      }
+      // Scheduling the new labels can reenter setScene. Finish replacing
+      // the installation first, even when it can reuse every page.
+      mutate(() => {
+        replaceLabels(previous, names, labelRev);
+        generation++;
+        presentation!.supersedeScene();
+        if (requested) {
+          engine.setEdgeHighlight(null);
+        }
+      });
       return;
     }
     const expectedPatch = patchGeneration;

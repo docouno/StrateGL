@@ -809,10 +809,13 @@ export function createInteractionControllerWithLifetime(
     const targetIndex = index;
     const placement = placementRevision;
     eventQueue.push(() => {
-      if (targetIndex !== index) {
+      // A context query can replace the scene after this event has left
+      // the queue. Only the original installation can deliver or recover it.
+      const owner = generation;
+      const current = !requiresPresentation || (targetIndex === index && isHitCurrent());
+      if (targetIndex !== index || !isCurrent(owner)) {
         return;
       }
-      const current = !requiresPresentation || isHitCurrent();
       const moved = placement !== placementRevision;
       if (requiresPresentation && (!current || moved)) {
         onStale?.(event, moved);
