@@ -44,7 +44,7 @@ export function connectQuestion(
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
   const contacts = new Set<number>();
-  let rejected: number | null = null;
+  const rejected = new Set<number>();
   let question: Question;
   let lines = false;
   let assets: HTMLElement | null = null;
@@ -63,6 +63,7 @@ export function connectQuestion(
     const held = gesture?.contact;
     gesture = null;
     field.hidden = box.hidden = true;
+    view.card.inert = false;
     if (held?.capture.hasPointerCapture(held.pointer)) {
       held.capture.releasePointerCapture(held.pointer);
     }
@@ -76,8 +77,9 @@ export function connectQuestion(
 
   function matches(frame: Frame, action: Gesture) {
     const rect = surface.getBoundingClientRect();
-    const { bounds } = action;
+    const { bounds, contact } = action;
     return (
+      (!contact || contact.capture.hasPointerCapture(contact.pointer)) &&
       rect.width > 0 &&
       rect.height > 0 &&
       rect.x === bounds.x &&
@@ -150,8 +152,12 @@ export function connectQuestion(
     const { pointerId, target } = event;
     focus.cancel();
     const busy = contacts.size > 0;
-    if (rejected === pointerId) {
-      rejected = null;
+    // A release may never produce a click. Retire completed contacts at
+    // the next press, but keep the other pointers that are still down.
+    for (const id of rejected) {
+      if (id === pointerId || !contacts.has(id)) {
+        rejected.delete(id);
+      }
     }
     contacts.add(pointerId);
     if (
@@ -160,7 +166,7 @@ export function connectQuestion(
     ) {
       event.preventDefault();
       event.stopPropagation();
-      rejected = pointerId;
+      rejected.add(pointerId);
       cancel();
       return;
     }
@@ -258,23 +264,21 @@ export function connectQuestion(
   window.addEventListener('popstate', cancel, options);
   window.addEventListener('pointermove', move, options);
   window.addEventListener('pointerup', up, options);
-  // A touch can synthesize a click on its initial target even after
-  // pointerdown was cancelled and the release went to another element.
-  window.addEventListener(
-    'click',
-    (event) => {
-      if (event instanceof PointerEvent && event.pointerId === rejected) {
-        rejected = null;
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    },
-    options,
-  );
+  // Cancelling pointerdown does not suppress link activation or a
+  // synthesized touch click on the original control.
+  function rejectClick(event: MouseEvent) {
+    if (event instanceof PointerEvent && rejected.delete(event.pointerId)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+  window.addEventListener('click', rejectClick, options);
+  window.addEventListener('auxclick', rejectClick, options);
   window.addEventListener(
     'pointercancel',
     (event) => {
       contacts.delete(event.pointerId);
+      rejected.delete(event.pointerId);
       if (gesture?.contact?.pointer === event.pointerId) {
         cancel();
       }
@@ -365,6 +369,7 @@ export function connectQuestion(
     },
     cancel,
     add() {
+      cancel();
       const frame = view.read();
       const id = frame && selected(frame);
       if (!id || view.read() !== frame) {
@@ -383,6 +388,7 @@ export function connectQuestion(
         return;
       }
       gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
+      view.card.inert = true;
       field.hidden = false;
       notify(
         next === 'box'

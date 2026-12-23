@@ -134,6 +134,22 @@ test('rejects the interrupting pointer click but accepts the next independent co
     await clear.click();
     await touch('touchEnd');
     expect(await saved(page)).toEqual(linked);
+
+    // Both rejected releases can still generate clicks, even when the
+    // original pointer has already started a second contact.
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await page.mouse.move(440, 205);
+    await touch('touchStart', {
+      x: bounds.x + bounds.width / 2,
+      y: bounds.y + bounds.height / 2,
+    });
+    await page.mouse.up();
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await touch('touchEnd');
+    await page.mouse.up();
+    expect(await saved(page)).toEqual(linked);
     await clear.press('Enter');
     expect((await saved(page)).targets).toEqual([]);
     await button(page, 'Column').click();
@@ -141,6 +157,87 @@ test('rejects the interrupting pointer click but accepts the next independent co
   } finally {
     await cdp.detach();
   }
+});
+
+test('rejects a middle click on the link while a finger owns the handle', async ({ page }) => {
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await page.context().route('https://github.com/**', (route) => route.fulfill({ body: 'Guide' }));
+  const clicks = await page.evaluateHandle(() => {
+    const prevented: boolean[] = [];
+    window.addEventListener('auxclick', (event) => prevented.push(event.defaultPrevented), true);
+    return prevented;
+  });
+  const { touch, cdp } = await touches(page);
+  try {
+    await touch('touchStart', await center(page));
+    await page.getByRole('link', { name: /Open documentation/ }).click({ button: 'middle' });
+    await touch('touchEnd');
+    expect(await clicks.jsonValue()).toEqual([true]);
+    expect(page.context().pages()).toHaveLength(1);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('checks capture ownership before a first move or release', async ({ page }) => {
+  await enable(page);
+  const before = await saved(page);
+  const field = page.locator('.question-field');
+  for (const mode of ['drag', 'Place', 'Box select']) {
+    const drag = mode === 'drag';
+    if (!drag) {
+      await button(page, mode).click();
+    }
+    const start = drag ? await center(page) : { x: 480, y: 76 };
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    const captured = await (drag ? marker(page) : field).evaluate((target, transfer) => {
+      if (!target.hasPointerCapture(1)) {
+        return false;
+      }
+      if (transfer) {
+        document.querySelector('[role="application"]')!.setPointerCapture(1);
+      } else {
+        target.releasePointerCapture(1);
+      }
+      return !target.hasPointerCapture(1);
+    }, !drag);
+    expect(captured).toBe(true);
+    if (mode !== 'Place') {
+      await page.mouse.move(780, 650);
+      await expect(field).toBeHidden();
+      expect(await center(page)).toEqual({ x: 54, y: 100 });
+    }
+    await page.mouse.up();
+    await expect(field).toBeHidden();
+    expect(await saved(page), mode).toEqual(before);
+  }
+});
+
+test('ends the armed action when linking the current selection', async ({ page }) => {
+  await enable(page);
+  const hall = projection(await frame(page)).project(4, 26);
+  await page.mouse.click(hall.x, hall.y);
+  await waitIdle(page);
+  for (const mode of ['Box select', 'Place']) {
+    await button(page, mode).click();
+    await button(page, '+ hall').click();
+    await expect(page.locator('.question-field')).toBeHidden();
+    await expect(button(page, mode)).toHaveAttribute('aria-pressed', 'false');
+    expect((await saved(page)).targets).toEqual(['hall']);
+  }
+});
+
+test('keeps the active field below the drawer when tabbing', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Place').click();
+  await button(page, 'Close panel').click();
+  await page.keyboard.press('Tab');
+  const bounds = (await button(page, 'Controls').boundingBox())!;
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await expect(button(page, 'Close panel')).toBeVisible();
+  expect((await saved(page)).placement).toEqual({ kind: 'auto' });
 });
 
 test('keeps touch capture exclusive and returns the map to one-finger navigation', async ({
