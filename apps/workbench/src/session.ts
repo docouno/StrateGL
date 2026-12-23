@@ -757,7 +757,8 @@ export function openSession(
       engine.setScene(next.scene, next.options);
       return;
     }
-    const token = engine.interaction.installation;
+    const owner = engine.interaction;
+    const token = owner.installation;
     let graph: GraphInstallation | undefined;
     let notice: string | null = null;
     try {
@@ -814,7 +815,12 @@ export function openSession(
           (previous?.kind === 'placed' && installedSnapshot(previous.snapshot)) ||
           ((previous?.kind === 'graph' || wasPrecomputed) &&
             token &&
-            engine.interaction.installation === token))
+            engine.interaction.installation === token) ||
+          // A pending root has no installation token yet. Revoking the
+          // request replaces its controller even if another root starts.
+          (wasPrecomputed &&
+            engine.interaction === owner &&
+            engine.getStats().pyramid?.state === 'loading'))
       ) {
         throw new Error(notice);
       }

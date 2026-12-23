@@ -1,6 +1,15 @@
 import type { Page } from '@playwright/test';
 import type { PlacementMode } from 'strategl/layout';
-import { expect, frame, openApp, pixelDiff, test, waitIdle, zoomTo } from './app-fixture.js';
+import {
+  expect,
+  frame,
+  openApp,
+  pixelDiff,
+  test,
+  waitForMapDetails,
+  waitIdle,
+  zoomTo,
+} from './app-fixture.js';
 
 const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
 
@@ -727,6 +736,37 @@ function holdRequests(page: Page, kind: 'part' | 'edge') {
     return pending;
   }, kind);
 }
+
+test('keeps loading the map root when Back rejects a placed scene', async ({ page }) => {
+  await openApp(page, 'scene=placement-modes&placement=docked&drawer=assets&motion=reduce');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Controls').click();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const root = '**/assets/precomputed/0.bin';
+  let reads = 0;
+  await page.route(root, async (route) => {
+    reads++;
+    await pending;
+    await route.fallback();
+  });
+  const picker = page.getByLabel('Scene preset');
+  await picker.selectOption('precomputed');
+  await expect.poll(() => reads).toBe(1);
+  const original = page.url();
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await expect(picker).toHaveValue('precomputed');
+  expect(page.url()).toBe(original);
+  release();
+  await waitForMapDetails(page);
+  await waitIdle(page);
+  await expect(page.getByLabel('Edge ID')).toBeEnabled();
+  expect(reads).toBe(1);
+});
 
 test('keeps the active map and its lookup when Back rejects a different drawer and scene', async ({
   page,
