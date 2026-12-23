@@ -63,8 +63,6 @@ function readPair(text: string | null): SavedPlacement | null {
 export function createPlacementDemo(editing: boolean, engine: () => Engine, refresh: () => void) {
   let current: SavedPlacement | null = null;
   let editor: PlacementEditor | null = null;
-  let previous: PlacementEditor | null = null;
-  let observed: PlacementEditor | null = null;
   let stored: string | null | undefined;
   let unsaved = false;
   let active = false;
@@ -87,8 +85,9 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
     try {
       const text = pair === null ? null : JSON.stringify(pair);
       const storage = window.localStorage;
-      // Only an explicit reset after a failed initial read has no baseline.
-      if (stored !== undefined && storage.getItem(placementKey) !== stored) {
+      const existing = storage.getItem(placementKey);
+      // Refuse to overwrite a newer saved record, including one created after an unreadable start.
+      if (stored !== undefined ? existing !== stored : existing !== null) {
         error = 'Saved placement changed. Reload to use the latest layout.';
         feedbackRevision++;
         return false;
@@ -112,14 +111,18 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
   }
 
   function options(): PlacementOptions {
+    const onInstall = (installed: PlacementEditor) => {
+      editor = installed;
+    };
     if (blocked) {
       // Keep a read-only editor handle so foreign replacements are still detected.
-      return { baseKey, canMove: () => false };
+      return { baseKey, canMove: () => false, onInstall };
     }
     return {
       baseKey,
       ...(current && { initial: current.state }),
       canMove: (id) => editing && movable(id),
+      onInstall,
       onPreview(preview) {
         active = !!preview;
         if (preview) {
@@ -151,29 +154,13 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
   }
 
   return {
-    install<T>(
-      open: (placement: PlacementOptions) => T,
-      resolve: (result: T) => PlacementEditor | null,
-      recover?: () => PlacementEditor | null,
-    ): T {
-      previous = recover?.() ?? null;
+    install<T>(open: (placement: PlacementOptions) => T): T {
       editor = null;
-      observed = null;
-      const run = () => {
-        const result = open(options());
-        editor = resolve(result);
-        return result;
-      };
-      const adopt = () => {
-        const live = recover?.() ?? null;
-        editor = observed ?? (live !== previous ? live : null);
-      };
       if (!blocked) {
         try {
-          return run();
+          return open(options());
         } catch (failure) {
-          if (!(failure instanceof PlacementError)) {
-            adopt();
+          if (editor !== null || !(failure instanceof PlacementError)) {
             throw failure;
           }
           blocked = true;
@@ -182,19 +169,7 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
           feedbackRevision++;
         }
       }
-      try {
-        return run();
-      } catch (failure) {
-        adopt();
-        throw failure;
-      }
-    },
-    observe() {
-      // If a later subscriber replaces the scene and also throws, keep the first handle seen.
-      const next = engine().placement;
-      if (next && next !== previous) {
-        observed ??= next;
-      }
+      return open(options());
     },
     get installed() {
       return editor !== null && engine().placement === editor;

@@ -758,6 +758,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             (secondaryDown ??= new WeakSet()).add(event);
             pointer.interrupt();
           } else if (event.pointerType !== 'mouse' || !targetsSurface(event)) {
+            if (event.pointerType !== 'mouse') {
+              (secondaryDown ??= new WeakSet()).add(event);
+            }
             pointer.interrupt();
           }
         }

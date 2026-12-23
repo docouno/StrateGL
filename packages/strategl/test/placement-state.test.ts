@@ -17,7 +17,11 @@ import {
   type PlacementReason,
 } from '../src/layout/placement.js';
 import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
-import { createPlacementRuntime, type PlacementOptions } from '../src/runtime/placement.js';
+import {
+  createPlacementRuntime,
+  readPlacementOptions,
+  type PlacementOptions,
+} from '../src/runtime/placement.js';
 import { prepareScene } from '../src/runtime/scene.js';
 
 const root = { id: 'root', parentId: null };
@@ -345,6 +349,63 @@ it('freezes command results and retains the last revision on the editor that acc
   for (const result of [started, move, undo, stale, refused]) {
     expect(Object.isFrozen(result)).toBe(true);
   }
+});
+
+it('validates onInstall, orders stale ahead of unavailable in begin, and preserves primary onChange errors', () => {
+  const onInstall = vi.fn();
+  expect(readPlacementOptions({ baseKey, canMove: () => true, onInstall })?.onInstall).toBe(
+    onInstall,
+  );
+  expect(() =>
+    readPlacementOptions({ baseKey, canMove: () => true, onInstall: 1 as never }),
+  ).toThrow(RangeError);
+
+  const changeError = new Error('save failed');
+  const cleanupError = new Error('cleanup failed');
+  const scene = prepareScene(packScene(grid()), compileWorldPack(Prisms), 'test', {
+    placement: {
+      baseKey,
+      canMove: () => true,
+      onChange() {
+        throw changeError;
+      },
+    },
+  });
+  let retireOnReady = false;
+  let cleaned = false;
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready() {
+      if (retireOnReady) {
+        runtime.install();
+        return false;
+      }
+      return true;
+    },
+    active: () => false,
+    begin: () => null,
+    cancel: () => false,
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const editor = runtime.install()!;
+  retireOnReady = true;
+  expect(editor.begin('0')).toEqual({ ok: false, reason: 'stale' });
+  retireOnReady = false;
+  const next = runtime.editor!;
+  expect(() =>
+    runtime.move('0', x, {
+      current: () => true,
+      accepted: () => () => {
+        cleaned = true;
+        throw cleanupError;
+      },
+    }),
+  ).toThrow(changeError);
+  expect(cleaned).toBe(true);
+  expect(next.revision).toBe(1);
 });
 
 it('captures host data once and keeps exposed places, pins and transactions immutable', () => {

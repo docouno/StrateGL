@@ -37,6 +37,8 @@ export interface PlacementOptions {
   readonly initial?: PlacementState;
   /** Called again immediately before accepting a move or an undo. */
   readonly canMove: (nodeId: string) => boolean;
+  /** Called once synchronously after this installation binds, before interaction subscribers run. */
+  readonly onInstall?: (editor: PlacementEditor) => void;
   /** Receives the latest preview, or null when it clears. A preview never moves a node. */
   readonly onPreview?: (preview: PlacementPreview | null) => void;
   /** Called once per accepted step, with the active editor available to save before preview cleanup. */
@@ -73,15 +75,17 @@ export function readPlacementOptions(value?: PlacementOptions): PlacementOptions
     return;
   }
   check(hasPlainObject(value), 'Invalid placement options');
-  const { baseKey, initial, canMove, onPreview, onChange } = value;
+  const { baseKey, initial, canMove, onInstall, onPreview, onChange } = value;
   check(typeof baseKey === 'string' && baseKey.length > 0, 'Invalid placement baseKey');
   check(typeof canMove === 'function', 'Placement requires canMove');
+  check(onInstall === undefined || typeof onInstall === 'function', 'Invalid placement onInstall');
   check(onPreview === undefined || typeof onPreview === 'function', 'Invalid placement onPreview');
   check(onChange === undefined || typeof onChange === 'function', 'Invalid placement onChange');
   return {
     baseKey,
     canMove,
     ...(initial === undefined ? {} : { initial }),
+    ...(onInstall && { onInstall }),
     ...(onPreview && { onPreview }),
     ...(onChange && { onChange }),
   };
@@ -193,10 +197,23 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         // The last preview callback and the first GPU upload can both
         // retire this editor. Let the host save the committed state first.
         checking = false;
+        let failed = false;
+        let primary: unknown;
         try {
           onChange?.(Object.freeze({ kind, transaction }), owner);
-        } finally {
+        } catch (error) {
+          failed = true;
+          primary = error;
+        }
+        try {
           notify?.();
+        } catch (error) {
+          if (!failed) {
+            throw error;
+          }
+        }
+        if (failed) {
+          throw primary;
         }
       });
       return Object.freeze({ ok: true as const, kind, transaction });
@@ -225,11 +242,12 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         if (owner !== editor) {
           return refuseBegin('stale');
         }
-        if (checking || host.active() || !host.ready()) {
-          return refuseBegin('unavailable');
-        }
+        const ready = !checking && !host.active() && host.ready();
         if (owner !== editor) {
           return refuseBegin('stale');
+        }
+        if (!ready) {
+          return refuseBegin('unavailable');
         }
         const reason = host.begin(nodeId);
         return reason ? refuseBegin(reason) : OK_BEGIN;

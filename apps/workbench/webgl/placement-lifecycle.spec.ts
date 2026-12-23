@@ -187,6 +187,172 @@ test('propagates a subscriber RangeError after accepting a valid initial placeme
   expect(result).toEqual({ reported: true, restored: pinned });
 });
 
+test('binds onInstall synchronously before subscribers and skips superseded uploads', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate(() => {
+    const { engine, host, gl, api } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const order: string[] = [];
+    let boundOnSetScene: unknown = null;
+    const stop = engine.interaction.subscribe(() => {
+      order.push('subscriber:' + (boundOnSetScene === engine.placement));
+    });
+    const returned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        onInstall(editor) {
+          boundOnSetScene = editor;
+          order.push('onInstall:' + (editor === engine.placement));
+        },
+      },
+    });
+    stop();
+
+    // Invalid initial state throws PlacementError before onInstall runs.
+    let invalidCalled = false;
+    let threwPlacementError = false;
+    try {
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          initial: {
+            baseKey: 'wrong-key',
+            revision: 0,
+            patch: { nodePins: [] },
+            undoOf: null,
+          },
+          onInstall() {
+            invalidCalled = true;
+          },
+        },
+      });
+    } catch (error) {
+      threwPlacementError = error instanceof api.PlacementError && error.code === 'invalid-initial';
+    }
+
+    // Superseded during GPU upload before bindInteraction skips onInstall and returns null.
+    let supersededCalled = false;
+    const write = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof write>) {
+        write(...args);
+        Object.defineProperty(gl, 'bufferData', { value: write });
+        engine.setScene(scene, { placement: { ...options, baseKey: 'winner' } });
+      },
+    });
+    const supersededReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'loser',
+        onInstall() {
+          supersededCalled = true;
+        },
+      },
+    });
+
+    const supersededStale =
+      supersededReturned !== null &&
+      supersededReturned !== engine.placement &&
+      !supersededReturned.begin('n0').ok &&
+      engine.placement?.save().baseKey === 'winner';
+
+    // When onInstall throws, primary error wins while subscribers still finish publishing.
+    const installFailure = new Error('install failed');
+    let subscriberAfterThrow = false;
+    const stopThrow = engine.interaction.subscribe(() => {
+      subscriberAfterThrow = true;
+      throw new Error('secondary subscriber error');
+    });
+    let primaryErrorWon = false;
+    try {
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          onInstall() {
+            throw installFailure;
+          },
+        },
+      });
+    } catch (error) {
+      primaryErrorWon = error === installFailure;
+    }
+    stopThrow();
+
+    // mount() fires onInstall synchronously and stays safe if onInstall disposes immediately.
+    engine.dispose();
+    const freshHost = document.createElement('div');
+    freshHost.style.width = '640px';
+    freshHost.style.height = '420px';
+    host.parentElement!.append(freshHost);
+    let mountedEditor: unknown = null;
+    const mounted = api.mount(freshHost, {
+      scene,
+      placement: {
+        ...options,
+        onInstall(editor) {
+          mountedEditor = editor;
+        },
+      },
+    });
+    const mountMatched = mountedEditor !== null && mountedEditor === mounted.placement;
+    mounted.dispose();
+    const disposeHost = document.createElement('div');
+    disposeHost.style.width = '640px';
+    disposeHost.style.height = '420px';
+    host.parentElement!.append(disposeHost);
+    const second = api.mount(disposeHost, {
+      scene,
+      placement: {
+        ...options,
+        onInstall(editor) {
+          editor.cancel();
+        },
+      },
+    });
+    const disposedEditor = second.setScene(scene, {
+      placement: {
+        ...options,
+        onInstall() {
+          second.dispose();
+        },
+      },
+    });
+    const disposedCleanly = disposedEditor !== null && second.placement === null;
+    freshHost.remove();
+    disposeHost.remove();
+
+    return {
+      order,
+      sameHandle: returned === boundOnSetScene && returned !== null,
+      invalidCalled,
+      threwPlacementError,
+      supersededCalled,
+      supersededStale,
+      winnerKey: engine.getStats().state === 'disposed' ? 'disposed' : 'live',
+      subscriberAfterThrow,
+      primaryErrorWon,
+      mountMatched,
+      disposedCleanly,
+    };
+  });
+  expect(result).toEqual({
+    order: ['onInstall:true', 'subscriber:true'],
+    sameHandle: true,
+    invalidCalled: false,
+    threwPlacementError: true,
+    supersededCalled: false,
+    supersededStale: true,
+    winnerKey: 'disposed',
+    subscriberAfterThrow: true,
+    primaryErrorWon: true,
+    mountMatched: true,
+    disposedCleanly: true,
+  });
+});
+
 test('returns null when the outgoing map installs another grid during revocation', async ({
   page,
 }) => {

@@ -15,6 +15,7 @@ import {
 } from '../interaction/accessibility.js';
 import {
   createInteractionControllerWithLifetime,
+  getHighlightTargets,
   subscribeHighlightChanges,
   type ActiveController,
   type ControlledInteractionState,
@@ -659,7 +660,7 @@ export function installEngine(
         if (changes) {
           current.apply(changes);
         } else {
-          current.sync(owner.getHighlights());
+          current.sync(getHighlightTargets(owner));
         }
       });
     });
@@ -751,7 +752,7 @@ export function installEngine(
         lodFrame?.reset(staged.regions);
         const changes = publishRoles();
         if (changes === null) {
-          highlights!.sync(controller!.getHighlights());
+          highlights!.sync(getHighlightTargets(controller!));
         } else if (changes.length) {
           highlights!.apply(changes);
         }
@@ -2025,7 +2026,7 @@ export function installEngine(
       if (stagedHighlights && stagedHighlights === highlights) {
         const restore = affected === null ? null : presentation!.restoreHighlights(affected ?? []);
         if (!restore) {
-          batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+          batchHighlights(() => highlights!.sync(getHighlightTargets(controller!)));
         } else if (restore.length) {
           batchHighlights(() => highlights!.apply(restore));
         }
@@ -2411,6 +2412,17 @@ export function installEngine(
     assertSnapshotUnchanged(next);
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
 
+    let installed: PlacementEditor | null = null;
+    let bound = false;
+    let notified = false;
+    function notifyInstalled(): void {
+      if (notified || !bound || !installed) {
+        return;
+      }
+      notified = true;
+      next.placementOptions?.onInstall?.(installed);
+    }
+
     // The scheduler and GL can both call the host. Synchronous reads need
     // the same rows as the editor, but a failed upload must never announce
     // the replacement to subscribers.
@@ -2441,7 +2453,7 @@ export function installEngine(
         nextHighlights.setDebug(debug);
       }
       if (!targets) {
-        nextHighlights.sync(controller.getHighlights());
+        nextHighlights.sync(getHighlightTargets(controller));
       }
       if (!changingPack) {
         // Contours belong to the same upload. When the renderer is still
@@ -2449,7 +2461,27 @@ export function installEngine(
         if (renderer.state === 'ready') {
           presentation!.flushHighlights();
         } else {
-          presentation!.flush();
+          bound = true;
+          const active = presentation!;
+          let failed = false;
+          let primary: unknown;
+          try {
+            notifyInstalled();
+          } catch (error) {
+            failed = true;
+            primary = error;
+          }
+          try {
+            active.flush();
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              primary = error;
+            }
+          }
+          if (failed) {
+            throw primary;
+          }
         }
       }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
@@ -2468,7 +2500,6 @@ export function installEngine(
       }
     }
 
-    let installed: PlacementEditor | null = null;
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.source);
@@ -2516,6 +2547,7 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
+      const publish = presentation!.publishScene;
       renderer.commitSceneChunks(
         () => {
           if (replacingPlacement || changingPack) {
@@ -2542,10 +2574,31 @@ export function installEngine(
           next.install(renderer);
           if (current()) {
             bindInteraction();
+            bound = true;
           }
         },
         false,
-        presentation!.publishScene,
+        () => {
+          let failed = false;
+          let primary: unknown;
+          try {
+            notifyInstalled();
+          } catch (error) {
+            failed = true;
+            primary = error;
+          }
+          try {
+            publish();
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              primary = error;
+            }
+          }
+          if (failed) {
+            throw primary;
+          }
+        },
       );
     });
     return installed;
@@ -2954,7 +3007,7 @@ export function installEngine(
       renderer.commitSceneChunks(() => {
         binding.install(renderer);
         if (highlights === nextHighlights && !backendFailed()) {
-          nextHighlights.sync(owner.getHighlights());
+          nextHighlights.sync(getHighlightTargets(owner));
         }
       }, true);
     }
@@ -3643,6 +3696,9 @@ export function installEngine(
     // during installation. Roll back before exposing any live callbacks.
     startup?.validate();
     published = true;
+    if (scene?.kind === 'explicit' && placement.editor && !backendFailed()) {
+      scene.placementOptions?.onInstall?.(placement.editor);
+    }
   } catch (error) {
     close();
     throw error;

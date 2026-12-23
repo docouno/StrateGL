@@ -227,11 +227,18 @@ interface ControllerObservers {
   readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
+  highlightTargets(): readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
   awaitingScene(): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<BaseController, ControllerObservers>();
+
+export function getHighlightTargets(
+  controller: BaseController,
+): readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget> {
+  return observers.get(controller)!.highlightTargets();
+}
 
 export function getNativeInput(controller: BaseController): Pick<ControllerObservers, 'hover'> {
   return observers.get(controller)!;
@@ -2040,6 +2047,8 @@ export function createInteractionControllerWithLifetime(
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
+    highlightTargets: () =>
+      highlightState instanceof PlacementHighlights ? highlightState.map : highlightState.targets,
     hasPresentation: () => hasPresentation() && !awaitingPlacement(),
     awaitingFocus: () => restoreId !== null || pendingReveal,
     awaitingScene: () => pendingScene?.waiting ?? false,

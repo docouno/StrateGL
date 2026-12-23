@@ -425,10 +425,18 @@ for (const [source, action] of [
   ['preclear', 'notify'],
   ['drakon', 'notify'],
   ['upload', 'replace'],
+  ['preclear', 'replace-throw'],
+  ['drakon', 'replace-throw'],
+  ['upload', 'replace-throw'],
+  ['blocked', 'replace-throw'],
+  ['prisms', 'nested-placement-error'],
 ] as const) {
   test(`checks grid ownership during the first upload, ${source} / ${action}`, async ({ page }) => {
     await openApp(page, plan + controls);
     await moveAcross(page);
+    if (source === 'blocked') {
+      await page.evaluate((name) => localStorage.setItem(name, '{'), key);
+    }
     const record = await raw(page);
     const preset = page.getByLabel('Scene preset');
     await preset.selectOption(source === 'drakon' ? 'drakon' : 'prisms-100');
@@ -436,10 +444,26 @@ for (const [source, action] of [
     const revision = await page.evaluateHandle(
       ({ source, action, snapshot }) => {
         const engine = window.appTrace.engine!;
-        if (source === 'preclear') {
+        if (source === 'preclear' || source === 'blocked') {
           engine.setScene(null);
         }
         let foreign: PlacementEditor | null = null;
+        if (action === 'nested-placement-error') {
+          const stop = engine.interaction.subscribe(() => {
+            if (!engine.placement) {
+              return;
+            }
+            stop();
+            engine.setScene(snapshot, {
+              placement: {
+                baseKey: 'other-base',
+                initial: engine.placement.save(),
+                canMove: () => true,
+              },
+            });
+          });
+          return () => engine.placement?.revision;
+        }
         const [gl] = window.appTrace.contexts;
         const write = gl!.bufferData.bind(gl);
         Object.defineProperty(gl!, 'bufferData', {
@@ -453,11 +477,18 @@ for (const [source, action] of [
             const initial = engine.placement.save();
             function replace() {
               foreign = engine.setScene(snapshot, {
-                placement: { baseKey: initial.baseKey, initial, canMove: () => true },
+                placement: {
+                  baseKey: initial.baseKey,
+                  ...(source !== 'blocked' && { initial }),
+                  canMove: () => true,
+                },
               });
             }
             if (source === 'upload') {
               replace();
+              if (action === 'replace-throw') {
+                throw new RangeError('Listener interrupted');
+              }
               return;
             }
             // Subscribe to the new controller before it announces the restored grid.
@@ -467,6 +498,9 @@ for (const [source, action] of [
                 throw new RangeError('Listener interrupted');
               }
               replace();
+              if (action === 'replace-throw') {
+                throw new RangeError('Listener interrupted');
+              }
             });
           },
         });
@@ -478,9 +512,23 @@ for (const [source, action] of [
     if (action === 'notify') {
       expect(await raw(page)).toBe(record);
       await undoAfterNotice(page);
+    } else if (action === 'nested-placement-error') {
+      expect(await raw(page)).toBe(record);
+      await position(page, 5, 17, true);
+      await expect(page.getByRole('alert')).toContainText('Notification failed.');
+      await expect(named(page, 'Undo')).toBeEnabled();
+      await named(page, 'Undo').click();
+      await position(page, 1, 1, false);
+    } else if (source === 'upload' && action === 'replace-throw') {
+      await expect(page.getByRole('alert')).toContainText('Workbench unavailable');
+      await expect(actions(page)).toHaveCount(0);
+      await expect(named(page, 'Reset placement')).toHaveCount(0);
+      await expect(named(page, 'Link')).toHaveCount(0);
+      expect(await raw(page)).toBe(record);
+      expect(await revision.evaluate((read) => read())).toBe(1);
     } else {
       await expectWithdrawn(page, record);
-      expect(await revision.evaluate((read) => read())).toBe(1);
+      expect(await revision.evaluate((read) => read())).toBe(source === 'blocked' ? 0 : 1);
     }
   });
 }
@@ -535,6 +583,57 @@ test('retires a focused Undo if the grid was revoked before the keypress', async
   await preset.selectOption('placement');
   await position(page, 5, 17, true);
   await expect(named(page, 'Undo')).toBeEnabled();
+});
+
+test('retires a focused Link after revocation or foreign replacement during context loss', async ({
+  page,
+}) => {
+  await openApp(page, plan + controls);
+  const link = named(page, 'Link');
+  await link.focus();
+  await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(named(page, 'Link')).toHaveCount(0);
+
+  // Also guard Link when the scene is replaced while WebGL context is lost.
+  await page.getByLabel('Scene preset').selectOption('prisms-100');
+  await waitIdle(page);
+  await page.getByLabel('Scene preset').selectOption('placement');
+  await waitIdle(page);
+  const routedForeign = packScene(
+    layoutGraph(
+      {
+        containers: [{ id: 'Harbor', parentId: null }],
+        nodes: [
+          { id: 'A', containerId: 'Harbor' },
+          { id: 'Z', containerId: 'Harbor' },
+        ],
+        edges: [
+          { id: 'Link', source: { entityId: 'A' }, target: { entityId: 'Z' }, directed: true },
+        ],
+        landmarks: [],
+      },
+      { minFreeSlots: 4 },
+    ),
+  );
+  const extension = await page.evaluateHandle((snapshot) => {
+    const [gl] = window.appTrace.contexts;
+    const ext = gl!.getExtension('WEBGL_lose_context')!;
+    ext.loseContext();
+    window.appTrace.engine!.setScene(snapshot, { routing: true });
+    return ext;
+  }, routedForeign);
+  await named(page, 'Link').click();
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  expect(await page.evaluate(() => window.appTrace.engine!.highlightedEdgeId)).toBeNull();
+  await extension.evaluate((ext) => ext.restoreContext());
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.losses = 0;
+    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+  });
 });
 
 for (const scene of ['routed-plan', 'drakon']) {
@@ -794,6 +893,7 @@ for (const width of [320, 760]) {
   }) => {
     await openApp(page, plan);
     await moveAcross(page);
+    await select(page, points(await frame(page)).roof(3, 1), 'B');
     await page.evaluate((name) => localStorage.removeItem(name), key);
     const toggle = named(page, 'Performance and state');
     await toggle.click();
@@ -817,6 +917,10 @@ for (const width of [320, 760]) {
     });
     expect(lines.length).toBeGreaterThan(1);
     expect(lines).not.toContain(false);
+    // Keep the selected node summary accessible even while a storage alert is shown.
+    const summary = actions(page).locator('.placement-feedback strong');
+    await expect(summary).toBeVisible();
+    await expect(summary).toContainText('B · (3, 1) · Automatic');
     await toggle.focus();
     await expect(toggle).toBeFocused();
     expect(
@@ -1278,4 +1382,35 @@ test('keeps the original view read-only when browser storage is inaccessible', a
   await page.getByLabel('Scene preset').selectOption('nested-graph');
   await waitIdle(page);
   await expect(actions(page)).toHaveCount(0);
+});
+
+test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const real = window.localStorage;
+    let denied = true;
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        if (denied) {
+          throw new DOMException('Storage denied', 'SecurityError');
+        }
+        return real;
+      },
+    });
+    (window as unknown as { __restoreStorage: () => void }).__restoreStorage = () => {
+      denied = false;
+    };
+  });
+  await openApp(page, plan + controls);
+  const warning = actions(page).getByRole('alert');
+  await expect(warning).toContainText('Cannot read saved placement.');
+  await page.evaluate((name) => {
+    (window as unknown as { __restoreStorage: () => void }).__restoreStorage();
+    window.localStorage.setItem(name, '{"newer":true}');
+  }, key);
+  await named(page, 'Reset placement').click();
+  await expect(warning).toContainText('Saved placement changed. Reload to use the latest layout.');
+  expect(await raw(page)).toBe('{"newer":true}');
 });

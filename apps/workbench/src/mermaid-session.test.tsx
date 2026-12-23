@@ -99,6 +99,7 @@ function renderer() {
       }
     }
     if (placement) {
+      settings?.placement?.onInstall?.(placement as never);
       return placement;
     }
   }
@@ -111,7 +112,7 @@ function renderer() {
   vi.mocked(mount).mockImplementation((host, initial) => {
     host.append(document.createElement('canvas'));
     options = initial;
-    install(initial.scene as PlanDiagram);
+    install(initial.scene as PlanDiagram, initial);
     return {
       getStats: () => ({ state, frameId, frameAtMs: null, idle: true }),
       project: (u: number) => ({ x: u * 48, y: 0 }),

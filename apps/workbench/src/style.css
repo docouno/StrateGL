@@ -521,6 +521,9 @@ main:has(> .placement-panel) {
 @media (max-height: 239px) {
   /* Use the heading's space for the HUD toggle. Keep its popover behind
      the placement panel unless the user focuses the HUD itself. */
+  main:has(> .placement-panel) {
+    padding-block: 44px max(4px, env(safe-area-inset-bottom));
+  }
   main:has(> .placement-panel) .brand {
     display: none;
   }
@@ -535,6 +538,10 @@ main:has(> .placement-panel) {
   .placement-panel {
     z-index: 3;
     max-height: 100%;
+    padding-block: 4px;
+  }
+  .placement-panel .choices button {
+    padding-block: 2px;
   }
   .placement-panel ~ .perf-hud:focus-within {
     z-index: 4;
@@ -544,9 +551,6 @@ main:has(> .placement-panel) {
     gap: 2px;
     font-size: 12px;
     line-height: 1.25;
-  }
-  .placement-feedback:has([role='alert']) strong {
-    display: none;
   }
 }
 @media (max-width: 560px) {

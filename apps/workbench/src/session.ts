@@ -7,7 +7,6 @@ import {
   type GraphInstallation,
   type GraphState,
   type GraphVersion,
-  type PlacementEditor,
   type PlacementOptions,
   type PyramidState,
   type RenderBackendState,
@@ -140,12 +139,8 @@ export function openSession(
     );
     return own;
   }
-  function install<T>(
-    open: (placement?: PlacementOptions) => T,
-    resolve: (result: T) => PlacementEditor | null,
-    recover?: () => PlacementEditor | null,
-  ): T {
-    return demo ? demo.install(open, resolve, recover) : open();
+  function install<T>(open: (placement?: PlacementOptions) => T): T {
+    return demo ? demo.install(open) : open();
   }
 
   function publish(next: SourceState) {
@@ -209,9 +204,6 @@ export function openSession(
   // An edit can replace the old sheet and then restore it. A listener can
   // also reinstall the newly published sheet, clearing its path.
   function onInteractionChange() {
-    if (changing === 'source') {
-      demo?.observe();
-    }
     if (changingSheet() && source?.kind === 'diagram') {
       if (!hasPlan(engine, source.plan)) {
         replacedSheet = true;
@@ -241,6 +233,23 @@ export function openSession(
   // The benchmark owns the scene between frame subscriptions too.
   function canSync() {
     return active && !changingSheet() && !frameListener && !stateListener && backend === 'ready';
+  }
+
+  function ownsPlaced() {
+    if (!active || prepared?.kind !== 'placed' || source?.kind !== 'placed') {
+      return false;
+    }
+    if (demo) {
+      return sourceWatch?.owner === engine.interaction && demo.installed;
+    }
+    const fragment = prepared.snapshot.fragments.at(-1)!;
+    const target = engine.interaction.getTarget(fragment.logicalContainerId);
+    return (
+      sourceWatch?.owner === engine.interaction &&
+      !engine.interaction.installation &&
+      target?.kind === 'container' &&
+      target.fragmentIds[0] === fragment.fragmentId
+    );
   }
 
   function verifyGrid() {
@@ -501,28 +510,25 @@ export function openSession(
       }
     },
   } satisfies Omit<EngineOptions, 'scene' | 'graph'>;
-  const engine: Engine = install(
-    (placement) => {
-      const first = prepared!;
-      if (first.kind === 'diagram') {
-        return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
-      }
-      return mount(host, {
-        ...engineSettings,
-        viewMode: initial.mode,
-        ...(first.kind === 'graph'
-          ? { graph: first.graph, ...first.options }
-          : first.kind === 'precomputed'
-            ? { scene: first.scene, ...first.options }
-            : {
-                scene: first.snapshot,
-                ...sceneOptions(first, initial),
-                ...(placement && { placement }),
-              }),
-      });
-    },
-    (mounted) => mounted.placement,
-  );
+  const engine: Engine = install((placement) => {
+    const first = prepared!;
+    if (first.kind === 'diagram') {
+      return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
+    }
+    return mount(host, {
+      ...engineSettings,
+      viewMode: initial.mode,
+      ...(first.kind === 'graph'
+        ? { graph: first.graph, ...first.options }
+        : first.kind === 'precomputed'
+          ? { scene: first.scene, ...first.options }
+          : {
+              scene: first.snapshot,
+              ...sceneOptions(first, initial),
+              ...(placement && { placement }),
+            }),
+    });
+  });
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 
@@ -781,28 +787,16 @@ export function openSession(
     }
     const token = engine.interaction.installation;
     let graph: GraphInstallation | undefined;
-    if (demo) {
-      // Watch any live replacement controller so a throwing listener that
-      // also replaces the scene cannot claim the first editor handle.
-      try {
-        watchSource();
-      } catch {
-        // No active interaction controller yet; setScene returns the handle directly.
-      }
-    }
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
       } else {
         const { snapshot } = next;
         const options = sceneOptions(next, settings);
-        install(
-          (placement) =>
-            placement
-              ? engine.setScene(snapshot, { ...options, placement })
-              : engine.setScene(snapshot, options),
-          (result) => result ?? null,
-          () => engine.placement,
+        install((placement) =>
+          placement
+            ? engine.setScene(snapshot, { ...options, placement })
+            : engine.setScene(snapshot, options),
         );
       }
     } catch (reason) {
@@ -1202,6 +1196,16 @@ export function openSession(
     },
     get sceneFrameId() {
       return sceneFrameId;
+    },
+    setEdgeHighlight(edgeId: string | null) {
+      if (!ownsPlaced()) {
+        if (active && source?.kind === 'placed') {
+          unavailable(demo ? 'The grid was replaced.' : 'The scene was replaced.');
+        }
+        return false;
+      }
+      engine.setEdgeHighlight(edgeId);
+      return true;
     },
     setPreviews(views: SpecimenPreview[]) {
       // Replacing a sheet retains its previews. Revoking the controller

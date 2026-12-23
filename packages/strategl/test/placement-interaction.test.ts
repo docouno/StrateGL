@@ -11,6 +11,7 @@ import {
   acceptsKeyboardInput,
   createInteractionControllerWithLifetime,
   dispatchInput,
+  getHighlightTargets,
   subscribeHighlightChanges,
   type HighlightTarget,
   type HoverChangeEvent,
@@ -582,6 +583,9 @@ test('clears or replaces a large selection without sorting the outgoing highligh
       const { controller } = placed(snapshot, { defaultSelection });
       expect(controller.selection).toHaveLength(defaultSelection.length);
       snapshots.mockClear();
+      const targets = getHighlightTargets(controller);
+      expect(targets instanceof Map && targets.size).toBe(defaultSelection.length);
+      expect(snapshots).not.toHaveBeenCalled();
       if (clear) {
         controller.clearSelection();
       } else {

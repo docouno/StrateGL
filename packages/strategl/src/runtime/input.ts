@@ -92,6 +92,7 @@ export function attachRuntimeInput(
   const { hover } = native;
   let proposed: string | null | undefined;
   let hoverSample = 0;
+  let settledHoverSample = 0;
   let preparedHoverRevision = -1;
   let preparedHoverSample = -1;
 
@@ -412,6 +413,7 @@ export function attachRuntimeInput(
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
+      settledHoverSample = hoverSample;
       const sampled = mouse ? placement.hover(x, y, accepted) : undefined;
       if (disposed || intent !== hover.revision) {
         return;
@@ -433,6 +435,7 @@ export function attachRuntimeInput(
         return;
       }
       pointerKnown = false;
+      settledHoverSample = hoverSample;
       placement.hover(0, 0, false);
       if (!disposed && intent === hover.revision) {
         publishHover(null);
@@ -446,13 +449,17 @@ export function attachRuntimeInput(
       return navigation.trackingPress || taps.length > 0;
     },
     get hoverPending() {
-      return hover.pending || (pointerKnown && proposed === undefined);
+      return (
+        hover.pending ||
+        settledHoverSample !== hoverSample ||
+        (pointerKnown && proposed === undefined)
+      );
     },
     recordHover(id) {
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
       proposed = id;
-      hover.pending = false;
+      hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {
       preparedHoverRevision = hover.revision;
@@ -474,6 +481,7 @@ export function attachRuntimeInput(
       placement.commit();
       if (preparedHoverRevision !== -1) {
         if (preparedHoverRevision === hover.revision && preparedHoverSample === hoverSample) {
+          settledHoverSample = hoverSample;
           hover.pending = false;
         } else if (preparedHoverSample !== hoverSample) {
           hover.pending = true;
@@ -539,6 +547,7 @@ export function attachRuntimeInput(
       preparedHoverSample = -1;
       if (clearPointer) {
         pointerKnown = false;
+        settledHoverSample = hoverSample;
         hover.pending = false;
       }
       navigation.reset();

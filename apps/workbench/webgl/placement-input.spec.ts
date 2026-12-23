@@ -256,6 +256,71 @@ test('keeps the last pointer move during a draw across equally refused destinati
   await page.mouse.up();
 });
 
+for (const returnToStart of [false, true]) {
+  test(`keeps the last mid-draw pointer move under controlled hover sync, returnToStart=${returnToStart}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, controlledHover: true });
+    await page.evaluate(() => {
+      const { engine, mount } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      engine.dispose();
+      const next = mount({
+        scene,
+        viewMode: 'plan',
+        routing: true,
+        placement: options,
+        interaction: {
+          hover: null,
+          onSelectionChange: (event) => window.placementLab.selections.push(event),
+          onHoverChange: (event) => {
+            window.placementLab.hovers.push(event);
+            next.interaction.sync({ hover: event.next?.id ?? null });
+          },
+        },
+      });
+      const root = scene.fragments[0]!;
+      next.flyTo({ centerU: root.spanU / 2, centerV: root.spanV / 2, zoom: 48 }, 0);
+    });
+    await startFrames(page);
+    const [start, a, b, c] = await siblings(page, false);
+    const final = returnToStart ? a! : c!;
+    await drag(page, start!, a!);
+    await step(page);
+    const held = await state(page);
+    expect(held).toMatchObject({ hover: 'a', preview: { reason: 'outside', target: null } });
+    await page.mouse.move(b!.x, b!.y);
+    const settled = await page.evaluate(({ x, y }) => {
+      const { gl, canvas, step } = window.runtimeLab;
+      const draw = gl.drawElementsInstanced.bind(gl);
+      gl.drawElementsInstanced = (...args) => {
+        gl.drawElementsInstanced = draw;
+        draw(...args);
+        canvas.parentElement!.dispatchEvent(
+          new PointerEvent('pointermove', {
+            pointerId: 1,
+            pointerType: 'mouse',
+            isPrimary: true,
+            buttons: 1,
+            clientX: x,
+            clientY: y,
+          }),
+        );
+      };
+      step();
+      step();
+      return step();
+    }, final);
+    expect(await state(page)).toMatchObject({
+      hover: returnToStart ? 'a' : 'c',
+      preview: held.preview,
+      count: held.count,
+    });
+    expect(await step(page)).toMatchObject({ frameId: settled.frameId, idle: true });
+    await page.mouse.up();
+  });
+}
+
 for (const gesture of ['begin', 'release']) {
   test(`a specimen click interrupts a pending ${gesture} before the next frame`, async ({
     page,
@@ -820,6 +885,45 @@ test('rejects a resize during canMove even when the target stays centered', asyn
   expect(await state(page)).toMatchObject({ ...original, preview: null });
 });
 
+test('cancels an armed click if canMove translates the surface without resizing', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { host, engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let calls = 0;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (++calls === 2) {
+            host.style.transform = 'translateY(-96px)';
+          }
+          return true;
+        },
+      },
+    });
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 48 }, 0);
+    step();
+    if (!engine.placement!.begin('n1').ok) {
+      throw new Error('Expected begin to start');
+    }
+  });
+  const occupied = await point(page, 1.5, 1.5);
+  await page.mouse.move(occupied.x, occupied.y);
+  await step(page);
+  expect((await state(page)).preview).toMatchObject({ target: slot(1, 1), reason: 'occupied' });
+  await page.mouse.click(occupied.x, occupied.y);
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    revision: 0,
+    last: { reason: 'cancelled' },
+    preview: null,
+    changes: [],
+  });
+});
+
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });
   const from = await point(page, 1.5, 1.5, 1.64175);
@@ -1083,6 +1187,92 @@ test('interrupts a captured drag on focus loss, pointer cancellation or a second
     expect(await point(page, 1.5, 1.5)).toEqual(start);
   }
 });
+
+for (const controlled of [false, true]) {
+  for (const inputKind of ['touch', 'pen'] as const) {
+    test(`cancels armed mode on ${inputKind} tap without selecting underneath, controlled=${controlled}`, async ({
+      page,
+    }) => {
+      await placementPage(page, { count: 4, controlled });
+      if (!controlled) {
+        const n1 = await point(page, 3.5, 1.5);
+        await page.mouse.click(n1.x, n1.y);
+        await step(page);
+        await page.evaluate(() => {
+          window.placementLab.selections.length = 0;
+        });
+      }
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n1'))).toEqual({
+        ok: true,
+      });
+      const free = await point(page, 1.5, 3.5);
+      if (inputKind === 'touch') {
+        const session = await page.context().newCDPSession(page);
+        try {
+          await session.send('Emulation.setTouchEmulationEnabled', {
+            enabled: true,
+            maxTouchPoints: 2,
+          });
+          await session.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [{ ...free, id: 1 }],
+          });
+          await session.send('Input.dispatchTouchEvent', {
+            type: 'touchEnd',
+            touchPoints: [],
+          });
+        } finally {
+          await session.detach();
+        }
+      } else {
+        await page.evaluate(({ x, y }) => {
+          const surface = window.runtimeLab.canvas.parentElement!;
+          surface.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 9,
+              pointerType: 'pen',
+              isPrimary: true,
+              button: 0,
+              buttons: 1,
+              clientX: x,
+              clientY: y,
+            }),
+          );
+          surface.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 9,
+              pointerType: 'pen',
+              isPrimary: true,
+              button: 0,
+              buttons: 0,
+              clientX: x,
+              clientY: y,
+            }),
+          );
+        }, free);
+      }
+      await step(page);
+      expect(await state(page)).toMatchObject({
+        revision: 0,
+        selection: ['n1'],
+        proposals: 0,
+        last: { reason: 'cancelled' },
+        preview: null,
+      });
+      // The next ordinary click after cancellation works normally.
+      await page.mouse.click(free.x, free.y);
+      await step(page);
+      expect(await state(page)).toMatchObject({
+        selection: controlled ? ['n1'] : ['root'],
+        proposals: 1,
+      });
+    });
+  }
+}
 
 test('does not turn a rejected destination click into a ground selection', async ({ page }) => {
   await placementPage(page);

@@ -998,6 +998,10 @@ export class PlacementHighlights {
     return true;
   }
 
+  get map(): ReadonlyMap<string, HighlightTarget> {
+    return this.byId;
+  }
+
   get targets(): readonly HighlightTarget[] {
     if (!this.ordered) {
       const values = [...this.byId.values()];
@@ -1568,10 +1572,7 @@ function sameHighlightTarget(left: HighlightTarget, right: HighlightTarget): boo
   );
 }
 
-export function sameHighlights(
-  a: readonly HighlightTarget[],
-  b: readonly HighlightTarget[],
-): boolean {
+function sameHighlights(a: readonly HighlightTarget[], b: readonly HighlightTarget[]): boolean {
   if (a === b) {
     return true;
   }

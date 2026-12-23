@@ -17,11 +17,18 @@ const world = compileWorldPack(Prisms);
 const first = { explicitContainerId: 'root', localU: 1, localV: 3 };
 const second = { ...first, localU: 3 };
 
-function mountInput(origin = 0, adaptive = false, reserve = 1, layout?: GraphLayout) {
+function mountInput(
+  origin = 0,
+  adaptive = false,
+  reserve = 1,
+  layout?: GraphLayout,
+  withPreview = true,
+) {
   const events: (PlacementPreview | 'change' | null)[] = [];
   const host = {
     visible: true,
     allowed: true,
+    canMove: undefined as ((id: string) => boolean) | undefined,
     focus: () => true,
     onPreview: (p: PlacementPreview | null) => {
       events.push(p);
@@ -42,8 +49,8 @@ function mountInput(origin = 0, adaptive = false, reserve = 1, layout?: GraphLay
     ...(adaptive && { lod: { maxInstances: 500 } }),
     placement: {
       baseKey: 'fixture',
-      canMove: () => host.allowed,
-      onPreview: (p) => host.onPreview(p),
+      canMove: (id) => (host.canMove ? host.canMove(id) : host.allowed),
+      ...(withPreview && { onPreview: (p: PlacementPreview | null) => host.onPreview(p) }),
       onChange: () => events.push('change'),
     },
   });
@@ -256,6 +263,57 @@ it('reuses the same-slot hover hit and samples a displayed destination once on r
   choice.release(211, 330, false);
   expect(pick).toHaveBeenCalledOnce();
   expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+});
+
+it('reuses cross-slot hover hits without onPreview and defers to refreshHover when sample is null', () => {
+  const { host, editor, input, pick } = mountInput(0, false, 1, undefined, false);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  const firstHit = input.hover(210, 330, true);
+  expect(firstHit).toMatchObject({ kind: 'container', id: 'root' });
+  pick.mockClear();
+  const secondHit = input.hover(330, 330, true);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(secondHit).toMatchObject({ kind: 'container', id: 'root' });
+  host.visible = false;
+  expect(input.hover(330, 330, true)).toBeUndefined();
+});
+
+it('cancels an armed press if synchronous canMove shifts the sampled destination', () => {
+  const { host, editor, input, pick, press, events } = mountInput();
+  let shifted = false;
+  const originalPick = pick.getMockImplementation()!;
+  pick.mockImplementation((x, y) => (shifted ? originalPick(210, 330) : originalPick(x, y)));
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  let allowCalls = 0;
+  host.canMove = () => {
+    if (++allowCalls === 1) {
+      shifted = true;
+    }
+    return true;
+  };
+  // Press on occupied n1 at (330, 210); canMove shifts sampling to free slot (210, 330).
+  const action = press(330, 210);
+  expect(action).toBeUndefined();
+  expect(input.active).toBe(false);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(events.at(-1)).toBeNull();
+  expect(editor.revision).toBe(0);
+});
+
+it('preserves the primary onPreview error when cancel cleanup also throws', () => {
+  const { host, editor, input, events } = mountInput();
+  const report = host.onPreview;
+  const primary = new Error('cancelled failed');
+  const cleanup = new Error('clear failed');
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  host.onPreview = (value) => {
+    report(value);
+    throw value ? primary : cleanup;
+  };
+  expect(() => editor.cancel()).toThrow(primary);
+  expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(events.at(-1)).toBeNull();
+  expect(input.active).toBe(false);
 });
 
 it('refuses a sibling roof as unavailable only over a slot of the source grid', () => {

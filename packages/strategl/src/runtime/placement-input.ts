@@ -75,7 +75,7 @@ interface PlacementInput {
   cancel(this: void): boolean;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
-  hover(x: number, y: number, allowed: boolean): PickResult | null | undefined;
+  hover(x: number, y: number, allowed: boolean): PickResult | undefined;
   prepare(
     renderer: MarkerBackend,
     camera: CameraView,
@@ -292,30 +292,34 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return markerCost(!!intent.target, !!intent.reason) <= budget;
   }
 
-  function report(s: Gesture): void {
+  function report(s: Gesture): boolean {
     const intent = s.intent!;
     const next = covers(intent, available)
       ? intent
       : Object.freeze({ ...intent, reason: 'unavailable' as const });
     if (sameDestination(s.reported, next)) {
-      return;
+      return false;
     }
     s.reported = next;
+    const notify = s.scene.placementOptions!.onPreview;
+    if (!notify) {
+      return false;
+    }
     try {
-      const notify = s.scene.placementOptions!.onPreview;
-      notify?.(next);
+      notify(next);
     } catch (error) {
       if (gesture === s) {
-        const notify = detach();
+        const cleanup = detach();
         host.invalidate();
         try {
-          notify?.();
+          cleanup?.();
         } catch {
           // Keep the original callback error.
         }
       }
       throw error;
     }
+    return true;
   }
 
   function show(s: Gesture, next: Destination, over?: SurfaceSample | null): boolean {
@@ -339,10 +343,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     s.shown = undefined;
     revision++;
     host.invalidate();
-    if (current(s)) {
-      report(s);
-    }
-    return true;
+    return current(s) ? report(s) : false;
   }
 
   // The host can replace a scene in a callback. Retire this gesture before
@@ -368,14 +369,27 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (token !== revision) {
         return;
       }
+      let failed = false;
+      let primary: unknown;
       try {
         if (final) {
           notify(final);
         }
-      } finally {
-        if (token === revision) {
+      } catch (error) {
+        failed = true;
+        primary = error;
+      }
+      if (token === revision) {
+        try {
           notify(null);
+        } catch (error) {
+          if (!failed) {
+            throw error;
+          }
         }
+      }
+      if (failed) {
+        throw primary;
       }
     };
   }
@@ -574,11 +588,30 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s = gesture;
       s.phase = 'choice';
       s.pointer = event.pointerId;
+      const initial = locate(s, { x, y, hit });
+      if (!current(s)) {
+        return;
+      }
       if (!host.allow(s.nodeId)) {
         finish(s, 'denied');
         return;
       }
-      travel(s, event.clientX, event.clientY, false);
+      if (!current(s)) {
+        return;
+      }
+      input.remember(event.clientX, event.clientY);
+      s.x = event.clientX;
+      s.y = event.clientY;
+      const over = sample(s, event.clientX, event.clientY);
+      if (!current(s)) {
+        return;
+      }
+      const next = locate(s, over);
+      if (!sameDestination(next, initial)) {
+        finish(s, 'cancelled');
+        return;
+      }
+      show(s, next, over);
       if (!current(s)) {
         return;
       }
@@ -641,8 +674,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (s?.phase === 'armed') {
         if (allowed) {
           const sampled = travel(s, x, y, false);
-          if (sampled && !sampled.notified && current(s)) {
-            return sampled.over?.hit ?? null;
+          if (sampled?.over && !sampled.notified && current(s)) {
+            return sampled.over.hit;
           }
         } else {
           show(s, OUTSIDE);

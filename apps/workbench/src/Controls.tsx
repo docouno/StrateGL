@@ -29,8 +29,9 @@ function EdgeControls({
   const highlight = currentFrame?.edgeHighlight;
   const current = edges.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {
-    session.engine.setEdgeHighlight(edgeId);
-    setRevision((value) => value + 1);
+    if (session.setEdgeHighlight(edgeId)) {
+      setRevision((value) => value + 1);
+    }
   }
   return (
     <fieldset>

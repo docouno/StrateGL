@@ -237,6 +237,7 @@ const destination: NodeSlot = { explicitContainerId: 'root', localU: 1, localV: 
 const placement: PlacementOptions = {
   baseKey: 'fixed-grid',
   canMove: (id) => id !== 'locked',
+  onInstall: (active: PlacementEditor) => void active.revision,
   onPreview: (value: PlacementPreview | null) => void value?.target,
   onChange: (value: PlacementChange, active: PlacementEditor) =>
     void [value.transaction.inverse, active.revision],

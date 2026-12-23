@@ -131,7 +131,7 @@ interface IsoShape {
 
 export interface RuntimeHighlights {
   readonly retained: PyramidContours | undefined;
-  sync(targets: readonly HighlightTarget[]): void;
+  sync(targets: readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
@@ -234,6 +234,12 @@ interface HighlightOptions {
   readonly previous?: PyramidContours | undefined;
   readonly editable?: boolean;
   readonly stepContours?: readonly StepContour[] | undefined;
+}
+
+function isHighlightMap<T>(
+  value: readonly T[] | ReadonlyMap<string, HighlightTarget>,
+): value is ReadonlyMap<string, HighlightTarget> {
+  return value instanceof Map;
 }
 
 export function createHighlights(
@@ -973,12 +979,14 @@ export function createHighlights(
     return active;
   }
 
-  function apply(changes: readonly (HighlightTarget | string)[]): void {
+  function apply(
+    changes: readonly (HighlightTarget | string)[] | ReadonlyMap<string, HighlightTarget>,
+  ): void {
     revision++;
     const prior = previous;
     previous = undefined;
     // Register the whole batch before a geometry getter can change the selection.
-    for (const change of changes) {
+    for (const change of isHighlightMap(changes) ? changes.values() : changes) {
       if (disposed) {
         return;
       }
@@ -994,7 +1002,7 @@ export function createHighlights(
       }
     }
     if (!lod && entries.size) {
-      for (const target of changes) {
+      for (const target of isHighlightMap(changes) ? changes.values() : changes) {
         if (typeof target === 'string') {
           continue;
         }
@@ -1250,13 +1258,15 @@ export function createHighlights(
 
   return {
     retained,
-    sync(incoming: readonly HighlightTarget[]): void {
+    sync(incoming: readonly HighlightTarget[] | ReadonlyMap<string, HighlightTarget>): void {
       if (disposed) {
         return;
       }
       const active = targets ?? entries;
       if (active.size) {
-        const next = new Set(incoming.map((target) => target.id));
+        const next = isHighlightMap(incoming)
+          ? incoming
+          : new Set(incoming.map((target) => target.id));
         for (const id of active.keys()) {
           if (!next.has(id)) {
             drop(id);
