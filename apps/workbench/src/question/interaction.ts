@@ -324,6 +324,10 @@ export function connectQuestion(
   window.addEventListener(
     'keydown',
     (event) => {
+      // A modifier alone does not interrupt the handoff to the map.
+      if (event.getModifierState(event.key)) {
+        return;
+      }
       const interrupted = focus.cancel();
       if (event.key === 'Escape' && (gesture || interrupted)) {
         event.preventDefault();

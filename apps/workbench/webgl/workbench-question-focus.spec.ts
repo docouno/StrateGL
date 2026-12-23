@@ -48,9 +48,23 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   await expect(surface).toBeFocused();
   expect(await label()).toContain('hall');
   expect((await saved(page)).targets).toEqual(all);
+  await waitIdle(page);
   await button(page, 'Center').click();
+  await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+  // Press a modifier between DOM focus and the frame that confirms it.
+  await surface.evaluate((el) => {
+    el.addEventListener(
+      'focus',
+      () =>
+        el.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Shift', shiftKey: true, bubbles: true }),
+        ),
+      { once: true },
+    );
+  });
   await button(page, 'Focus hall').click();
   await expect(surface).toBeFocused();
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
   await expect(marker(page)).not.toBeVisible();
   await page.keyboard.press('Shift');
   await page.mouse.move(640, 360);
