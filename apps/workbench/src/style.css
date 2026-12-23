@@ -381,7 +381,14 @@ main:has(> .placement-panel) {
   color: var(--muted);
   text-decoration: underline;
 }
-.placement-actions [role='status'] {
+.placement-feedback {
+  display: grid;
+  gap: inherit;
+}
+.panel > .placement-feedback {
+  display: none;
+}
+.placement-feedback [role='status'] {
   display: grid;
   gap: 4px;
   color: var(--muted);
@@ -390,7 +397,7 @@ main:has(> .placement-panel) {
 .placement-actions strong {
   color: var(--text);
 }
-.placement-actions [role='alert'] {
+.placement-feedback [role='alert'] {
   color: #ffce99;
 }
 .placement-actions .choices button {
@@ -451,6 +458,24 @@ main:has(> .placement-panel) {
 @media (max-width: 697px) {
   .placement-panel:has(+ .panel.open) {
     display: none;
+  }
+  /* The exposed map still accepts a drag beside Assets. */
+  .panel > .placement-feedback {
+    display: grid;
+    gap: 4px;
+    padding: 6px 12px;
+    background: var(--panel-raised);
+    border-bottom: 1px solid var(--stroke);
+  }
+  @media (max-height: 480px) {
+    /* A multiline warning must leave room to scroll the catalog. */
+    .placement-feedback + .specimens .specimen-options {
+      max-height: 60%;
+      overflow: auto;
+      scroll-padding-block: 4px;
+      padding-block: 4px;
+      row-gap: 4px;
+    }
   }
 }
 @media (max-height: 480px) {

@@ -12,7 +12,7 @@ import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { errorMessage } from './error-message.js';
 import { MapActions } from './MapActions.js';
-import { PlacementActions } from './PlacementActions.js';
+import { PlacementActions, PlacementFeedback } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
@@ -452,21 +452,18 @@ export function Workbench({
   const savedSource = flowchart && sourceKind === 'unavailable';
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
-  const placementActions = !running &&
-    !failed &&
-    session &&
-    source?.kind === 'placed' &&
-    source.placement && (
-      <PlacementActions
-        engine={session.engine}
-        actions={source.placement}
-        editing={settings.edit}
-        disabled={backend !== 'ready'}
-        onEdit={(edit) => change({ edit })}
-        onBegin={closeNarrowPanel}
-        onReset={() => session.apply(latest.current, 'reopen')}
-      />
-    );
+  const placement = source?.kind === 'placed' ? source.placement : null;
+  const placementActions = !running && !failed && session && placement && (
+    <PlacementActions
+      engine={session.engine}
+      actions={placement}
+      editing={settings.edit}
+      disabled={backend !== 'ready'}
+      onEdit={(edit) => change({ edit })}
+      onBegin={closeNarrowPanel}
+      onReset={() => session.apply(latest.current, 'reopen')}
+    />
+  );
   return (
     <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
       <div className="graph-host" ref={host} inert={running || failed} />
@@ -535,6 +532,7 @@ export function Workbench({
               </button>
             )}
           </nav>
+          {drawer === 'assets' && placement && <PlacementFeedback actions={placement} />}
           {drawer === 'assets' &&
             session &&
             (waiting ? (

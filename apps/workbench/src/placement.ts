@@ -156,7 +156,7 @@ export function createPlacementDemo(
     get controls() {
       return {
         active,
-        message,
+        message: message || (editing ? 'Gate and Pier stay fixed.' : 'Editing is off.'),
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
         hasChanges: !!current || blocked,

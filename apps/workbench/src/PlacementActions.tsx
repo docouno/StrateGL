@@ -10,6 +10,26 @@ function preventRetargetedTap(event: TouchEvent) {
   }
 }
 
+export function PlacementFeedback({
+  actions,
+  summary,
+}: {
+  actions: PlacementControls;
+  summary?: string;
+}) {
+  return (
+    <div className="placement-feedback">
+      {!actions.blocked && (
+        <div role="status">
+          {summary && <strong>{summary}</strong>}
+          <span>{actions.message}</span>
+        </div>
+      )}
+      {actions.error && <span role="alert">{actions.error}</span>}
+    </div>
+  );
+}
+
 export function PlacementActions({
   engine,
   actions,
@@ -28,25 +48,29 @@ export function PlacementActions({
   onReset: () => void;
 }) {
   const { interaction, placement } = engine;
+  const { active, blocked, canUndo, error, hasChanges } = actions;
   const group = useRef<HTMLFieldSetElement>(null);
   useLayoutEffect(() => {
-    // Tab reveals a newly focused action, but shrinking the panel or
-    // adding a warning can clip a button that already has focus.
     const fieldset = group.current!;
+    const feedback = fieldset.querySelector('.placement-feedback')!;
     const resize = new ResizeObserver(() => {
-      const active = document.activeElement;
-      if (active && fieldset.contains(active)) {
-        active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      // The map stays interactive beside a scrolled drawer. Reveal a new
+      // destination or warning and keep an already focused action in view.
+      if (active || error) {
+        feedback.scrollIntoView({ block: 'nearest' });
+      }
+      const focused = document.activeElement;
+      if (focused && fieldset.contains(focused)) {
+        focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
     });
     resize.observe(fieldset);
     resize.observe(fieldset.closest('.placement-panel, .controls-scroll')!);
     return () => resize.disconnect();
-  }, []);
+  }, [active, error]);
   const selection = useSyncExternalStore(interaction.subscribe, () => interaction.selection);
   const id = selection.length === 1 ? selection[0] : undefined;
   const place = id ? placement?.get(id) : null;
-  const { active, blocked, canUndo, error, hasChanges, message } = actions;
   let summary = editing ? 'Drag or select a node' : 'Drag to pan';
   if (id && place) {
     const mode = !movable(id) ? 'Locked' : place.pinned ? 'Pinned' : 'Automatic';
@@ -84,13 +108,7 @@ export function PlacementActions({
           </button>
         )}
       </div>
-      {!blocked && (
-        <div role="status">
-          <strong>{summary}</strong>
-          <span>{message || (editing ? 'Gate and Pier stay fixed.' : 'Editing is off.')}</span>
-        </div>
-      )}
-      {error && <span role="alert">{error}</span>}
+      <PlacementFeedback actions={actions} summary={summary} />
       {!blocked && editing && (
         <div className="choices" onTouchEnd={preventRetargetedTap}>
           <button

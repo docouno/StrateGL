@@ -604,6 +604,47 @@ test('cancels the preview or pending release before giving Escape to Controls', 
   await moveAcross(page);
 });
 
+for (const [drawer, width, height, scroll] of [
+  ['assets', 697, 640, false],
+  ['controls', 760, 320, false],
+  ['controls', 1280, 640, true],
+] as const) {
+  test(`shows placement feedback beside ${drawer} at ${width}×${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await openApp(page, plan + '&drawer=' + drawer);
+    if (scroll) {
+      await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
+    }
+
+    // The map stays usable beside the drawer. A newer record prevents saving.
+    await page.evaluate((name) => localStorage.setItem(name, '{'), key);
+    const { floor } = points(await frame(page));
+    await drag(page, floor(1, 1), floor(5, 17));
+    const feedback = page.getByRole('status').filter({ hasText: '(5, 17)' });
+    await expect(feedback).toContainText('Free slot');
+    await expect(feedback).toBeInViewport({ ratio: 1 });
+    await page.mouse.up();
+    await position(page, 5, 17, true);
+    await expect(feedback).toContainText('Moved A to (5, 17).');
+    await expect(feedback).toBeInViewport({ ratio: 1 });
+    const warning = page.getByRole('alert');
+    await expect(warning).toContainText('Unsaved changes.');
+    await expect(warning).toBeInViewport({ ratio: 1 });
+    expect(await raw(page)).toBe('{');
+
+    if (drawer === 'assets') {
+      await page.setViewportSize({ width, height: 240 });
+      await expect(warning).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('region', { name: 'Specimen catalog' })).toBeVisible();
+    }
+
+    await page.reload();
+    await waitIdle(page);
+    await expect(warning).toContainText('Cannot read saved placement.');
+    await expect(warning).toBeInViewport({ ratio: 1 });
+  });
+}
+
 test('preserves a newer layout from another tab across local undo, move and reset', async ({
   page,
   context,
