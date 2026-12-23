@@ -19,7 +19,7 @@ import type { CameraView } from '../viewport/camera.js';
 import type { DirectPages } from './scene.js';
 import { appendPaths } from './ground.js';
 import { createRouteOverlay, type RouteBackend } from './routing.js';
-import { addPolyline, stepPath } from './lines.js';
+import { addPolyline } from './lines.js';
 
 export function isDiagram(scene: unknown): scene is PlanDiagram {
   if (typeof scene !== 'object' || scene === null) {
@@ -82,13 +82,7 @@ interface Run {
   readonly u: number;
   readonly v: number;
   readonly metrics: BaseMetrics;
-  readonly glyphs: Glyph[];
-}
-
-function run(originU: number, originV: number, u: number, v: number, metrics: BaseMetrics): Run {
-  const glyphs: Glyph[] = [];
-  writeGlyphs(metrics, glyphs);
-  return { originU, originV, u, v, metrics, glyphs, visited: 0 };
+  readonly glyphs: readonly Glyph[];
 }
 
 // Both horizontal edges advance monotonically in the base font, including
@@ -151,7 +145,20 @@ export function prepareDiagramPages(
   namespace: string,
   register: (id: string, chunk: RenderChunk) => void,
 ): DirectPages & { diagram: DiagramPages } {
-  const { diagram, labels, gap } = drawing;
+  const { diagram, labels, gap, contours } = drawing;
+  // Equal captions share metrics and glyph offsets. Positions and visibility
+  // belong to each occurrence, even when two steps occupy the same cell.
+  const captions = new Map<BaseMetrics, Glyph[]>();
+  function run(originU: number, originV: number, u: number, v: number, metrics: BaseMetrics): Run {
+    let glyphs = captions.get(metrics);
+    if (!glyphs) {
+      glyphs = [];
+      writeGlyphs(metrics, glyphs);
+      captions.set(metrics, glyphs);
+    }
+    return { originU, originV, u, v, metrics, glyphs, visited: 0 };
+  }
+
   const batches = createBatches();
   batches.msdf = true;
   batches.screen = new Float32Array(labels.reduce((count, m) => count + m.count, 0) * LABEL_STRIDE);
@@ -165,22 +172,31 @@ export function prepareDiagramPages(
     const prefix = namespace + ':' + index;
     const runs: Run[] = [];
     const outlines: number[] = [];
+    const bars: number[] = [];
     for (let i = 0; i < nodes.u.length; i++) {
       const u = nodes.u[i]!,
         v = nodes.v[i]!,
         w = nodes.spanU[i]!,
         h = nodes.spanV[i]!;
       const rank = nodes.entityIndex[i]!;
-      addPolyline(outlines, stepPath(u, v, w, h, diagram.steps[rank]!.shape === 'diamond'), true);
+      const { vertices, bar } = contours[rank]!;
+      addPolyline(outlines, vertices, true);
+      if (bar) {
+        addPolyline(bars, bar);
+      }
       runs.push(run(originU, originV, u + w / 2, v + h / 2, labels[rank]!));
     }
     const x = ground.minU[0]!,
       y = ground.minV[0]!;
     const rectangles = new Float32Array([x, y, ground.maxU[0]! - x, ground.maxV[0]! - y]);
+    const polylines = outlines.length ? [stroke(outlines)] : [];
+    if (bars.length) {
+      polylines.push({ ...stroke(bars), width: 2.5 });
+    }
     register(prefix, {
       ...head,
       ground: [{ rectangles, color: 'field' }],
-      polylines: outlines.length ? [stroke(outlines)] : [],
+      polylines,
     });
     const lines: number[] = [];
     appendPaths(lines, originU, originV, chunk.corridors, snapshot.corridorSpans);

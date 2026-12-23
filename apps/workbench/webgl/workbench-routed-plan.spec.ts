@@ -180,8 +180,8 @@ test('hits only the diamond, follows a real pan and never repaints an idle sheet
   await openApp(page, 'scene=routed-plan');
   const view = projection(await frame(page));
   for (const [u, v, id] of [
-    [-1.25, 0.12, 'review'],
-    [1.25, 1.38, 'review'],
+    [-1.25, 0.12, 'sheet/1'],
+    [1.25, 1.38, 'sheet/1'],
     [0, 0.75, 'check'],
     [0, 4, 'apply'],
   ] as const) {
@@ -266,6 +266,57 @@ test('keeps overview and the chosen step clear of expanded metrics', async ({ pa
     'aria-label',
     'Apply the reviewed changes',
   );
+});
+
+test('cancels the old switch press without losing the new trace or keyboard focus', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await button(page, 'Switch to B').hover();
+  await page.mouse.down();
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Switch to A')).toBeFocused();
+  await press(page, 'Yes');
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(button(page, 'Yes')).toBeFocused();
+  await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Switch to A')).toBeVisible();
+});
+
+test('keeps focus handed to the surface during a revision change', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  await press(page, 'Skip');
+  await page.evaluate(() => {
+    const interaction = window.appTrace.engine!.interaction;
+    const stop = interaction.subscribe(() => {
+      if (interaction.focusedId === null) {
+        stop();
+        document.querySelector<HTMLElement>('[role="application"]')!.focus();
+      }
+    });
+  });
+  await press(page, 'Switch to B');
+  await expect(button(page, 'Switch to A')).toBeVisible();
+  await expect(page.getByRole('application')).toBeFocused();
+});
+
+test('cancels presses on the previous revision when switching the plan', async ({ page }) => {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  for (const [command, revision] of [
+    ['No', 'B'],
+    ['Read plan', 'A'],
+    ['Ready?', 'B'],
+  ] as const) {
+    await button(page, command).hover();
+    await page.mouse.down();
+    await press(page, 'Switch to ' + revision);
+    await page.mouse.up();
+    await waitIdle(page);
+    await expect(button(page, 'Switch to ' + (revision === 'A' ? 'B' : 'A'))).toBeFocused();
+    await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+    expect((await frame(page)).selection).toEqual([]);
+  }
 });
 
 test('uses the reading scale around each step in a narrow viewport', async ({ page }) => {

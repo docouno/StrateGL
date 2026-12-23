@@ -34,7 +34,10 @@ function renderer() {
   let options: Parameters<typeof mount>[1];
   let frameId = 0;
   let state: RenderBackendState = 'ready';
-  const targets = new Map<string, { kind: 'container' } | { kind: 'node'; containerId: string }>();
+  const targets = new Map<
+    string,
+    { kind: 'container'; fragmentIds?: string[] } | { kind: 'node'; containerId: string }
+  >();
   const scenes: Array<string | number | undefined> = [];
   const highlight = vi.fn();
   const setPreviews = vi.fn();
@@ -83,7 +86,10 @@ function renderer() {
       }
     } else {
       for (const { id } of scene.containers) {
-        targets.set(id, { kind: 'container' });
+        const fragmentIds = scene.fragments
+          .filter((fragment) => fragment.logicalContainerId === id)
+          .map((fragment) => fragment.fragmentId);
+        targets.set(id, { kind: 'container', fragmentIds });
       }
     }
   }
@@ -144,11 +150,12 @@ async function editor() {
   render(<Workbench />);
   const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Mermaid source' });
   Object.defineProperty(field, 'scrollIntoView', { value: vi.fn() });
-  vi.spyOn(screen.getByRole('complementary'), 'getBoundingClientRect').mockReturnValue(
-    new DOMRect(1000, 0, 350, 720),
-  );
+  const drawerBounds = vi
+    .spyOn(screen.getByRole('complementary'), 'getBoundingClientRect')
+    .mockReturnValue(new DOMRect(1000, 0, 350, 720));
   return {
     ...mock,
+    drawerBounds,
     field,
     input(text: string) {
       fireEvent.change(field, { target: { value: text } });
@@ -190,6 +197,163 @@ it('keeps the previous sheet and commands on a rejected edit, even with identica
   expect(button('Clear').getAttribute('aria-pressed')).toBe('true');
   expect(button('Apply').disabled).toBe(true);
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('keeps new input received while the current sheet accepts a path', async () => {
+  const app = await editor();
+  app.highlight.mockImplementationOnce(() => app.input(inserted));
+  fireEvent.click(button('Yes → D'));
+  expect(app.field.value).toBe(inserted);
+  expect(button('Apply').disabled).toBe(false);
+  expect(button('Yes → D').getAttribute('aria-pressed')).toBe('true');
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+});
+
+it.each(['theme', 'history'] as const)(
+  'keeps the active draft editable while applying a %s change',
+  async (change) => {
+    const app = await editor();
+    app.input(renamed);
+    app.setTheme.mockImplementationOnce(() => app.input(inserted));
+    if (change === 'theme') {
+      fireEvent.click(button('Light'));
+    } else {
+      history.replaceState(null, '', query + '&night=0');
+      fireEvent.popState(window);
+    }
+    expect(app.field.value).toBe(inserted);
+    app.apply();
+    expect(button('Check order · X')).toBeTruthy();
+  },
+);
+
+it('retains the draft but retires commands if a theme change revokes the sheet', async () => {
+  const app = await editor();
+  app.input(inserted);
+  app.setTheme.mockImplementationOnce(() => app.install(null));
+  fireEvent.click(button('Light'));
+  expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+  expect(button('Run benchmark').disabled).toBe(true);
+  const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+  expect(copy.readOnly).toBe(true);
+  expect(copy.value).toBe(inserted);
+});
+
+it.each(['accepted', 'rejected', 'withdrawn'] as const)(
+  'keeps newer input when the pending edit is %s',
+  async (outcome) => {
+    const app = await editor();
+    app.input(renamed);
+    app.setScene.mockImplementationOnce((next) => {
+      app.input(outcome === 'withdrawn' ? a : inserted);
+      if (outcome === 'rejected') {
+        throw new Error('Rejected geometry');
+      }
+      app.install(outcome === 'withdrawn' ? null : next);
+    });
+    app.apply();
+    if (outcome === 'withdrawn') {
+      const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+      expect(copy.readOnly).toBe(true);
+      expect(copy.value).toBe(a);
+      return;
+    }
+    expect(app.scenes).toEqual(outcome === 'accepted' ? [1, 2] : [1]);
+    expect(app.field.value).toBe(inserted);
+    expect(app.field.getAttribute('aria-invalid')).toBe('false');
+    expect(button('Apply').disabled).toBe(false);
+    app.apply();
+    expect(button('Check order · X')).toBeTruthy();
+    expect(button('Apply').disabled).toBe(true);
+  },
+);
+
+it('keeps input from the mounted field when Apply returns focus to the surface', async () => {
+  const app = await editor();
+  const surface = document.querySelector('canvas')!.parentElement!;
+  surface.tabIndex = -1;
+  app.input(renamed);
+  surface.addEventListener('focus', () => app.input(inserted), { once: true });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(button('Confirm refund · C')).toBeTruthy();
+  expect(app.field.value).toBe(inserted);
+  expect(button('Apply').disabled).toBe(false);
+  app.apply();
+  expect(button('Check order · X')).toBeTruthy();
+});
+
+it('withdraws an applied sheet revoked as the surface receives focus', async () => {
+  const app = await editor();
+  const surface = document.querySelector('canvas')!.parentElement!;
+  surface.tabIndex = -1;
+  app.input(renamed);
+  surface.addEventListener('focus', () => app.install(null), { once: true });
+  app.apply();
+  expect(app.notice()).toBe('Diagram unavailable.');
+  expect(button('Run benchmark').disabled).toBe(true);
+  const copy = screen.getByRole<HTMLTextAreaElement>('textbox');
+  expect(copy.readOnly).toBe(true);
+  expect(copy.value).toBe(renamed);
+});
+
+it.each(['theme', 'navigation'])(
+  'keeps a %s change from blur on the incoming visit',
+  async (action) => {
+    const app = await editor();
+    function navigate(scene: string) {
+      history.replaceState(null, '', '?scene=' + scene + '&drawer=controls');
+      fireEvent.popState(window);
+    }
+    app.field.focus();
+    app.field.addEventListener(
+      'blur',
+      () => {
+        if (action === 'theme') {
+          fireEvent.click(button('Light'));
+        } else {
+          navigate('routed-plan');
+        }
+      },
+      { once: true },
+    );
+    navigate('drakon');
+    const { scene, night } = parseSettings(location.search);
+    expect(scene).toBe(action === 'theme' ? 'drakon' : 'routed-plan');
+    expect(app.scenes).toEqual([1, action === 'theme' ? 'Before' : 'A']);
+    expect(night).toBe(action !== 'theme');
+    expect(button('Light').getAttribute('aria-pressed')).toBe(String(!night));
+  },
+);
+
+it('keeps the incoming map actions when a withdrawn editor navigates on blur', async () => {
+  const app = await editor();
+  app.field.focus();
+  app.field.addEventListener(
+    'blur',
+    () => {
+      fireEvent.change(screen.getByLabelText('Scene preset'), {
+        target: { value: 'shared-corridors' },
+      });
+    },
+    { once: true },
+  );
+  app.interaction.select.mockImplementationOnce(() => app.install(null));
+  fireEvent.click(button('Issue refund · C'));
+  expect(app.targets.has('upper')).toBe(true);
+  expect(button('Run benchmark').disabled).toBe(false);
+  expect(screen.getByRole('group', { name: 'Highlight edge' })).toBeTruthy();
+});
+
+it('applies a draft on the current document during a display change', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setTheme.mockImplementationOnce(() => app.apply());
+  fireEvent.click(button('Light'));
+  expect(app.scenes).toEqual([1, 2]);
+  expect(button('Confirm refund · C')).toBeTruthy();
+  expect(button('Apply').disabled).toBe(true);
 });
 
 it('adopts a published candidate after a notification throws and ignores nested Apply', async () => {
@@ -412,6 +576,7 @@ it.each(['selection', 'focus'])(
 
 it('applies history settings during publication without fitting the outgoing sheet', async () => {
   const app = await editor();
+  app.drawerBounds.mockReturnValue(new DOMRect(0, 0, 350, 720));
   app.input(renamed);
   app.setScene.mockImplementationOnce((next) => {
     app.install(next);
@@ -421,6 +586,7 @@ it('applies history settings during publication without fitting the outgoing she
   app.apply();
   expect(app.scenes).toEqual([1, 2]);
   expect(app.flyTo).toHaveBeenCalledTimes(2);
+  expect(new URLSearchParams(location.search).get('drawer')).toBe('controls');
   fireEvent.click(button('Dark'));
   expect(app.setTheme.mock.calls).toEqual([
     ['light', false],
@@ -454,14 +620,46 @@ function directSession() {
     new PerfMonitor(),
     () => {},
     (next) => changes.push(next),
+    vi.fn(),
   );
-  return { app, session, settings, changes };
+  // Retain the last issued commands even when the session withdraws them.
+  function plan() {
+    const current = changes.findLast((s) => s?.kind === 'diagram');
+    if (!current || !('branch' in current)) {
+      throw new Error('Expected a flowchart');
+    }
+    return current.plan;
+  }
+  return { app, session, settings, changes, plan };
 }
+
+it('withdraws grid commands if reopening the same map fails after leaving a sheet', () => {
+  const { app, session, changes } = directSession();
+  try {
+    const grid = parseSettings('?scene=placement');
+    session.apply(grid, 'navigate');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed', placement: { blocked: false } });
+    app.setScene.mockImplementation((next) => {
+      if (next) {
+        throw new Error('Rejected grid');
+      }
+      app.install(null);
+    });
+    session.apply(grid, 'reopen');
+    expect(changes.at(-1)).toMatchObject({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Rejected grid',
+    });
+    expect(app.targets.size).toBe(0);
+  } finally {
+    session.dispose();
+  }
+});
 
 it.each(['scene', 'frame', 'state', 'previews'] as const)(
   'withdraws the document when the %s observer revokes the edited sheet',
   (phase) => {
-    const { app, session, changes } = directSession();
+    const { app, session, changes, plan } = directSession();
     try {
       session.updateDraft(inserted);
       window.__observeWorkbench = (event) => {
@@ -469,7 +667,7 @@ it.each(['scene', 'frame', 'state', 'previews'] as const)(
           app.install(null);
         }
       };
-      session.editPlan();
+      session.editPlan(plan());
       if (phase === 'frame') {
         app.frame();
       } else if (phase === 'state') {
@@ -483,7 +681,7 @@ it.each(['scene', 'frame', 'state', 'previews'] as const)(
       session.setPreviews([]);
       expect(app.setPreviews).not.toHaveBeenCalled();
       expect(changes).not.toContainEqual(expect.objectContaining({ shown: true }));
-      session.tracePlan(0);
+      session.tracePlan(plan(), 0);
       expect(app.highlight).not.toHaveBeenCalled();
     } finally {
       session.dispose();
@@ -509,12 +707,12 @@ it('preserves the draft through loading and failure of a map outside the preset'
 });
 
 it('checks the live sheet before a trace can run inside an interaction callback', () => {
-  const { app, session, changes } = directSession();
+  const { app, session, changes, plan } = directSession();
   try {
     app.frame();
     session.updateDraft(renamed);
     app.install(null);
-    session.tracePlan(0);
+    session.tracePlan(plan(), 0);
     expect(app.highlight).not.toHaveBeenCalled();
     expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: renamed });
   } finally {
@@ -537,14 +735,14 @@ it('does not poll targets on ordinary frames after confirming the sheet', () => 
 });
 
 it('never confirms a different document or a benchmark frame, including between samples', () => {
-  const { app, session, settings, changes } = directSession();
+  const { app, session, settings, changes, plan } = directSession();
   try {
     session.updateDraft(inserted);
-    session.editPlan();
+    session.editPlan(plan());
     session.updateDraft(renamed);
     window.__observeWorkbench = (event) => {
       if (event.type === 'frame') {
-        session.editPlan();
+        session.editPlan(plan());
       }
     };
     app.frame();
@@ -569,7 +767,7 @@ it('never confirms a different document or a benchmark frame, including between 
 it.each(['refused', 'failed'] as const)(
   'keeps the draft readable when restoring the sheet is %s',
   (outcome) => {
-    const { app, session, settings, changes } = directSession();
+    const { app, session, settings, changes, plan } = directSession();
     try {
       session.updateDraft(inserted);
       app.targets.clear();
@@ -581,7 +779,7 @@ it.each(['refused', 'failed'] as const)(
       });
       session.apply(settings, 'restore');
       expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
-      session.tracePlan(0);
+      session.tracePlan(plan(), 0);
       expect(app.highlight).not.toHaveBeenCalled();
       expect(app.scenes).toEqual([1]);
     } finally {
@@ -593,12 +791,12 @@ it.each(['refused', 'failed'] as const)(
 it.each([false, true])(
   'preserves the draft when a restore listener throws (rejected = %s)',
   (rejected) => {
-    const { app, session, settings, changes } = directSession();
+    const { app, session, settings, changes, plan } = directSession();
     try {
       const draft = rejected ? a + '\nBAD' : renamed;
       session.updateDraft(draft);
       if (rejected) {
-        session.editPlan();
+        session.editPlan(plan());
       }
       app.setScene.mockImplementationOnce((next) => {
         app.install(next);
@@ -612,7 +810,7 @@ it.each([false, true])(
         editError: rejected
           ? 'Edit rejected. Line 7. Expected one arrow per line using A --> B or A -->|label| B.'
           : null,
-        notificationError: 'Notification failed. test listener',
+        error: 'Notification failed. test listener',
         shown: true,
       });
     } finally {

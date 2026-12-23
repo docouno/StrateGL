@@ -8,6 +8,7 @@ import {
 import { paddedMeasure, port, roundUp } from './plan-geometry.js';
 
 export interface Fork {
+  readonly containerId: string;
   readonly titles: Readonly<Record<string, string>>;
   readonly check: string;
   readonly branches: readonly [
@@ -20,8 +21,9 @@ export interface Fork {
 
 export type Revision = 'A' | 'B';
 
-export function fork(revision: Revision): Fork {
+export function fork(revision: Revision, geometryRevision: number): Fork {
   return {
+    containerId: 'sheet/' + geometryRevision,
     titles:
       revision === 'A'
         ? { check: 'Ready?', apply: 'Apply', skip: 'Skip', join: 'Record result', end: 'Done' }
@@ -48,7 +50,7 @@ function edge(a: string, b: string) {
 
 /** Two lanes and a shared approach to the join, in the host's reading order. */
 export const placeFork: LayoutStrategy<Fork> = (
-  { titles, check, branches: [main, side], join, end },
+  { containerId, titles, check, branches: [main, side], join, end },
   { measure },
 ) => {
   const padded = paddedMeasure(measure);
@@ -106,7 +108,7 @@ export const placeFork: LayoutStrategy<Fork> = (
   }
 
   return {
-    containerId: 'review',
+    containerId,
     steps: [
       {
         id: check,
@@ -156,7 +158,7 @@ export const placeFork: LayoutStrategy<Fork> = (
 export type RoutedPlan = ReturnType<typeof routedPlan>;
 
 export function routedPlan(revision: Revision, geometryRevision: number) {
-  const input = fork(revision);
+  const input = fork(revision, geometryRevision);
   const diagram = layoutDiagram(input, placeFork, { geometryRevision });
   const paths = input.branches.map(({ step }) => [
     edge(input.check, step),

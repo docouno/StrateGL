@@ -2385,7 +2385,7 @@ export function installEngine(
       next.snapshot,
       next.world,
       'highlight:' + revision,
-      { debug, lod: !!next.lod, editable: !!next.placement, steps: next.drawing?.diagram.steps },
+      { debug, lod: !!next.lod, editable: !!next.placement, stepContours: next.drawing?.contours },
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2848,9 +2848,16 @@ export function installEngine(
         // The installed sheet owns the text, even during setScene callbacks.
         const { slots, containerCount } = scene.targets;
         const slot = slots.get(id);
-        return slot === undefined
-          ? undefined
-          : scene.drawing.diagram.steps[slot - containerCount]?.text;
+        const step =
+          slot === undefined ? undefined : scene.drawing.diagram.steps[slot - containerCount];
+        // Opposite tips can carry identical text. Expose both the direction
+        // and the independent mark without assigning them a domain meaning.
+        if (step?.shape.startsWith('pentagon-')) {
+          const direction = step.shape.startsWith('pentagon-up') ? 'upward' : 'downward';
+          const mark = step.shape.endsWith('-marked') ? ' with crossbar' : '';
+          return step.text + ', ' + direction + ' pentagon' + mark;
+        }
+        return step?.text;
       },
       () => placement.editor?.cancel() ?? false,
     );
@@ -2921,7 +2928,7 @@ export function installEngine(
       'highlight:' + generation,
       {
         debug,
-        steps: binding.kind === 'explicit' ? binding.drawing?.diagram.steps : undefined,
+        stepContours: binding.kind === 'explicit' ? binding.drawing?.contours : undefined,
         lod: !!binding.lod,
         editable: binding.kind === 'explicit' && !!binding.placement,
       },

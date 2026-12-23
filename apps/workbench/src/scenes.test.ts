@@ -121,7 +121,7 @@ it('retains the routed layout leaves in the snapshot and keeps it free of static
 
 it('leaves room for local and cross-chunk moves next to the named references', () => {
   const { placed, snapshot, options } = preparePreset('placement');
-  const direct = preparePreset('placement', false);
+  const direct = preparePreset('placement', { lod: false });
   expect(direct.placed).toEqual(placed);
   expect(direct.options).toEqual({ labels: options.labels, routing: true });
   expect(options.lod).toEqual({ maxInstances: 2_048 });

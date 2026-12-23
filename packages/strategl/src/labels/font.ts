@@ -49,7 +49,7 @@ export function isBaseText(text: string): boolean {
   return true;
 }
 
-export function measureLabel(text: string): BaseMetrics | undefined {
+export function measureLabel(text: string, maxGlyphs: number = Infinity): BaseMetrics | undefined {
   const table = (metrics ??= glyphTable());
   const pairs = (kerning ??= kerningTable());
   let count = 0;
@@ -68,6 +68,9 @@ export function measureLabel(text: string): BaseMetrics | undefined {
     }
     const offset = index * STRIDE;
     if (index !== 0) {
+      if (count === maxGlyphs) {
+        throw new RangeError('Label exceeds glyph budget');
+      }
       const x0 = pen + table[offset + 1]!;
       const x1 = pen + table[offset + 3]!;
       left = Math.min(left, x0);

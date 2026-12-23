@@ -291,29 +291,38 @@ test('chooses a destination without diagnostics and restores automatic mode afte
   });
 });
 
-test('keeps the saved grid and undo when visiting a routed plan', async ({ page }) => {
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  await named(page, 'Isometric').click();
-  await waitIdle(page);
-  const record = await raw(page);
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('routed-plan');
-  await waitIdle(page);
-  await expect(actions(page)).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
-  expect((await frame(page)).stats.viewMode).toBe('plan');
-  await named(page, 'Yes').click();
-  await expect(named(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
-  await named(page, 'Switch to B').click();
-  await expect(named(page, 'Switch to A')).toBeVisible();
-  await preset.selectOption('placement');
-  await position(page, 5, 17, true);
-  expect((await frame(page)).stats.viewMode).toBe('isometric');
-  expect(await raw(page)).toBe(record);
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-});
+for (const scene of ['routed-plan', 'drakon']) {
+  test('keeps the saved grid and undo when visiting ' + scene, async ({ page }) => {
+    await openApp(page, plan + controls);
+    await moveAcross(page);
+    await named(page, 'Isometric').click();
+    await waitIdle(page);
+    const record = await raw(page);
+    const preset = page.getByLabel('Scene preset');
+    await preset.selectOption(scene);
+    await waitIdle(page);
+    await expect(actions(page)).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
+    expect((await frame(page)).stats.viewMode).toBe('plan');
+    if (scene === 'drakon') {
+      await named(page, 'Guarded').click();
+      await waitIdle(page);
+      await named(page, 'Late').click();
+      await expect(page.getByRole('list', { name: 'Visits' })).toContainText('Discard A');
+    } else {
+      await named(page, 'Yes').click();
+      await expect(named(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
+      await named(page, 'Switch to B').click();
+      await expect(named(page, 'Switch to A')).toBeVisible();
+    }
+    await preset.selectOption('placement');
+    await position(page, 5, 17, true);
+    expect((await frame(page)).stats.viewMode).toBe('isometric');
+    expect(await raw(page)).toBe(record);
+    await named(page, 'Undo').click();
+    await position(page, 1, 1, false);
+  });
+}
 
 test('keeps grid A and its undo separate from a flowchart step with the same ID', async ({
   page,

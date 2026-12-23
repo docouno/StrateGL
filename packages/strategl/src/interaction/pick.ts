@@ -13,7 +13,7 @@ import {
   type MutableObjectColumns,
 } from '../layout/columns.js';
 import { COARSE, OPEN, SUMMARY } from '../layout/detail.js';
-import type { DiagramStep, PlanDiagram } from '../layout/diagram-model.js';
+import type { StepContour } from '../layout/diagram-contour.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
@@ -271,7 +271,7 @@ function createScratch() {
     chunks: EMPTY_CHUNKS,
     fragments: EMPTY_FRAGMENTS,
     nodes: EMPTY_NODES,
-    steps: undefined as readonly DiagramStep[] | undefined,
+    contours: undefined as readonly StepContour[] | undefined,
     landmarks: EMPTY_LANDMARKS,
     nodeCols: createObjectColumns(),
     landmarkCols: createObjectColumns(),
@@ -633,6 +633,34 @@ function edgeMinusRay(base: number, extent: number, rayHi: number, rayLo: number
   const dHi = eHi - rayHi;
   const dLo = fast2SumErr(eHi, -rayHi, dHi);
   return dHi + (dLo + eLo - rayLo);
+}
+
+// Each clockwise edge bounds a closed half-plane. Project the same
+// per-axis screen rounding error used for the spatial index onto its normal.
+function inContour({ vertices }: StepContour, scratch: Scratch): boolean {
+  const ray = scratch.localRay;
+  const error = scratch.rayMargin;
+  let a = vertices[vertices.length - 1]!;
+  for (let i = 0; i < vertices.length; i++) {
+    const b = vertices[i]!;
+    const du = b[0] - a[0],
+      dv = b[1] - a[1];
+    const left = du * edgeMinusRay(a[1], 0, ray[2]!, ray[3]!);
+    const right = dv * edgeMinusRay(a[0], 0, ray[0]!, ray[1]!);
+    // Adding the step offset to either endpoint can round even before
+    // projection. Bound that addition in chunk coordinates on each axis.
+    const uError = error + Number.EPSILON * Math.max(Math.abs(a[0]), Math.abs(b[0]));
+    const vError = error + Number.EPSILON * Math.max(Math.abs(a[1]), Math.abs(b[1]));
+    const tolerance =
+      Math.abs(du) * vError +
+      Math.abs(dv) * uError +
+      8 * Number.EPSILON * (Math.abs(left) + Math.abs(right));
+    if (left - right > tolerance) {
+      return false;
+    }
+    a = b;
+  }
+  return true;
 }
 
 function inLocalRect(
@@ -1162,13 +1190,9 @@ function resolveObject(
   const localRay = scratch.localRay;
   if (!iso) {
     scratch.hitFace = undefined;
-    const step = scratch.steps?.[rank];
-    if (step) {
-      const dx = edgeMinusRay(u, spanU / 2, localRay[0]!, localRay[1]!);
-      const dy = edgeMinusRay(v, spanV / 2, localRay[2]!, localRay[3]!);
-      const x = (2 * Math.max(0, Math.abs(dx) - scratch.rayMargin)) / spanU;
-      const y = (2 * Math.max(0, Math.abs(dy) - scratch.rayMargin)) / spanV;
-      if ((step.shape === 'diamond' ? x + y : Math.max(x, y)) > 1 + 8 * Number.EPSILON) {
+    const contour = scratch.contours?.[rank];
+    if (contour) {
+      if (!inContour(contour, scratch)) {
         return MISS;
       }
     } else if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
@@ -1422,7 +1446,7 @@ export function pick(query: PickQuery): PickResult {
 }
 
 type SnapshotSource = {
-  readonly drawing?: { readonly diagram: PlanDiagram };
+  readonly drawing?: { readonly contours: readonly StepContour[] };
   readonly snapshot: SceneSnapshot | undefined;
   readonly index: SpatialIndex | undefined;
   readonly world: CompiledWorldPack;
@@ -1474,7 +1498,7 @@ export function pickScene(
       needsHit,
       overview,
       press,
-      scene.drawing?.diagram.steps,
+      scene.drawing?.contours,
     );
   }
   check(
@@ -1493,7 +1517,7 @@ function traceSnapshot(
   detail: AssemblyDetail | undefined,
   overview?: PickOverview,
   press?: PressGeometry,
-  steps?: readonly DiagramStep[],
+  contours?: readonly StepContour[],
 ): number {
   const { index, snapshot } = scene;
   const world = press?.world ?? scene.world;
@@ -1565,11 +1589,11 @@ function traceSnapshot(
   scratch.chunks = chunks ?? EMPTY_CHUNKS;
   scratch.fragments = fragments ?? EMPTY_FRAGMENTS;
   scratch.nodes = nodes ?? EMPTY_NODES;
-  scratch.steps = steps;
+  scratch.contours = contours;
   scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
   // Screen projection and division by zoom round before local subtraction.
   // Carry this error through both index levels and the closed step edges.
-  let margin = steps ? (2 * Number.EPSILON * Math.max(widthCss, heightCss)) / planZoom : 0;
+  let margin = contours ? (2 * Number.EPSILON * Math.max(widthCss, heightCss)) / planZoom : 0;
   if (scratch.sourceRank >= 0) {
     scratch.halfX /= planZoom;
     scratch.halfY /= planZoom;
@@ -1617,7 +1641,7 @@ function pickSnapshot(
   needsHit?: (id: string | null) => boolean,
   overview?: PickOverview,
   press?: PressGeometry,
-  steps?: readonly DiagramStep[],
+  contours?: readonly StepContour[],
 ): PickResult | null {
   const scratch = acquireScratch();
   try {
@@ -1630,7 +1654,7 @@ function pickSnapshot(
       detail,
       overview,
       press,
-      steps,
+      contours,
     );
     const { centerU, centerV, bestFragmentIndex: fragmentIndex } = scratch;
     if (scratch.bestZ !== MISS) {
@@ -1685,7 +1709,7 @@ function releaseScratch(scratch: Scratch): void {
     scratch.chunks = EMPTY_CHUNKS;
     scratch.fragments = EMPTY_FRAGMENTS;
     scratch.nodes = EMPTY_NODES;
-    scratch.steps = undefined;
+    scratch.contours = undefined;
     scratch.landmarks = EMPTY_LANDMARKS;
     clearObjectColumns(scratch.nodeCols);
     clearObjectColumns(scratch.landmarkCols);

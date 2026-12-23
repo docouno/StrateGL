@@ -33,6 +33,7 @@ import {
   type LayoutGraph,
   type LayoutStrategy,
   type PlanDiagram,
+  type DiagramStep,
   type LayoutLeaf,
   type LayoutOptions,
   type GraphLayout,
@@ -74,6 +75,10 @@ import type { createEdgeRouter as LeakedEdgeRouterFunction } from 'strategl';
 import type { SNAPSHOT_VERSION as LeakedRootSnapshotVersion } from 'strategl';
 // @ts-expect-error Internal snapshot schema version constant must not leak into layout types.
 import type { SNAPSHOT_VERSION as LeakedLayoutSnapshotVersion } from 'strategl/layout';
+// @ts-expect-error The shape table is internal. Use DiagramStep['shape'].
+import type { diagramShapes as RootShapes } from 'strategl';
+// @ts-expect-error The same applies to the headless entry point.
+import type { diagramShapes as LayoutShapes } from 'strategl/layout';
 // @ts-expect-error Worker delivery payloads stay on the worker subpath.
 import type { CompleteDelivery as LeakedCompleteDelivery } from 'strategl';
 import {
@@ -96,6 +101,7 @@ import {
   type PyramidVersion,
   getTransferList,
   diagramReadingZoom,
+  type DiagramStep as LayoutStep,
   layoutDiagram,
   layoutGraph,
   packScene,
@@ -130,6 +136,21 @@ void mountAsync;
 declare const strategy: LayoutStrategy<{ title: string }>;
 const diagram: PlanDiagram = layoutDiagram({ title: 'Entry' }, strategy, { geometryRevision: 7 });
 const zoom: number = diagramReadingZoom;
+const outlines: DiagramStep['shape'][] = [
+  'rectangle',
+  'diamond',
+  'hexagon',
+  'pentagon-up',
+  'pentagon-down',
+  'pentagon-up-marked',
+  'pentagon-down-marked',
+  'capsule',
+];
+declare const internalShapes: [typeof RootShapes, typeof LayoutShapes];
+void internalShapes;
+const layoutShapes: LayoutStep['shape'][] = outlines;
+// @ts-expect-error The shape set is closed.
+layoutShapes.push('circle');
 void zoom;
 // @ts-expect-error The strategy defines the input shape.
 layoutDiagram({ title: 2 }, strategy);

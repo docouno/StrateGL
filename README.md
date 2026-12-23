@@ -11,6 +11,8 @@ For a hierarchy without coordinates, start with [nested graph layout](docs/graph
 
 [Move and restore a node](docs/engine.md#move-and-restore-a-node) at `/?scene=placement&mode=plan&drawer=controls`. Drag A to an empty slot or select it and click **Choose destination**. Reopen the example and use **Undo** to restore its previous position.
 
+To [review a DRAKON algorithm](docs/drakon.md), open `/?scene=drakon&mode=plan&drawer=controls`. Choose **Late** and switch from **Before** to **Guarded** to see how a cancellation check keeps the newer map visible. **Retry** shows two visits to the same request.
+
 To [edit a Mermaid flowchart](docs/workbench.md#edit-a-mermaid-flowchart), open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. Insert a step on one branch, choose **Apply** and trace both outcomes. The [example adapter](docs/plan-diagrams.md#build-a-sheet-from-mermaid-text) lives in Workbench.
 
 For a small diagram with explicit paths, try `/?scene=routed-plan&mode=plan&drawer=controls`. Read the fork, trace **Yes** and **No**, then select **Apply** and switch to revision B. The [plan diagram guide](docs/plan-diagrams.md) and [Node example](packages/strategl/examples/plan-diagram.mjs) show how to size the steps and supply a route.

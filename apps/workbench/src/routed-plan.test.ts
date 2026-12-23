@@ -63,7 +63,7 @@ it.each(['A', 'B'] as const)(
       ['check-apply', 'apply-join', 'join-end'],
       ['check-' + branch, branch + '-join', 'join-end'],
     ]);
-    const input = fork(revision);
+    const input = fork(revision, 7);
     const titles = Object.fromEntries(Object.entries(input.titles).reverse());
     expect(layoutDiagram({ ...input, titles }, placeFork, { geometryRevision: 7 })).toEqual(
       diagram,
@@ -73,7 +73,7 @@ it.each(['A', 'B'] as const)(
 );
 
 it('reserves space before routing and keeps meaning in the input, including Cyrillic', () => {
-  const input = fork('B');
+  const input = fork('B', 0);
   const long = layoutDiagram(
     {
       ...input,

@@ -13,7 +13,22 @@ vi.mock(import('strategl/layout'), async (original) => {
 
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
-  interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
+  interaction: {
+    selection: [] as string[],
+    focusedId: null as string | null,
+    hoveredId: null as string | null,
+    clearSelection: vi.fn(() => {
+      engine.interaction.selection = [];
+    }),
+    setFocus: vi.fn((id: string | null) => {
+      engine.interaction.focusedId = id;
+    }),
+    setHover: vi.fn((id: string | null) => {
+      engine.interaction.hoveredId = id;
+    }),
+    installation: null as object | null,
+    getTarget: vi.fn<(id: string) => { kind: 'container'; fragmentIds: string[] } | null>(),
+  },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),
@@ -27,13 +42,30 @@ const engine = vi.hoisted(() => ({
   dispose: vi.fn(),
 }));
 
+function present(snapshot?: runtime.SceneSnapshot | null) {
+  engine.interaction.installation = null;
+  engine.interaction.getTarget.mockImplementation((id) => {
+    const fragment = snapshot?.fragments?.find((item) => item.logicalContainerId === id);
+    return fragment ? { kind: 'container', fragmentIds: [fragment.fragmentId] } : null;
+  });
+}
+
 vi.mock('strategl', async (original) => ({
   ...(await original<typeof runtime>()),
-  mount: vi.fn(() => engine),
+  mount: vi.fn((_: HTMLElement, options: { scene?: runtime.SceneSnapshot }) => {
+    present(options.scene);
+    return engine;
+  }),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  engine.setScene.mockImplementation(present);
+  engine.setGraph.mockImplementation(() => {
+    present(null);
+    engine.interaction.installation = {};
+    return engine.interaction.installation;
+  });
 });
 
 it('prepares the nested preset once and reuses the same scene on projection changes', () => {
@@ -41,7 +73,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=nested-graph');
   expect(serializeSettings(settings)).toBe('?scene=nested-graph');
-  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn(), vi.fn());
   const result = vi.mocked(layoutGraph).mock.results[0]!.value as ReturnType<typeof layoutGraph>;
   const scene = result.scene;
   expect(session.specimenSource).toBe(scene);
@@ -53,12 +85,22 @@ it('prepares the nested preset once and reuses the same scene on projection chan
     throw new Error('Expected a snapshot');
   }
   const snapshot = source.scene;
-  expect(snapshot).toBe(vi.mocked(packScene).mock.results[0]!.value);
   if (!('schemaVersion' in snapshot)) {
     throw new Error('Expected local snapshot');
   }
+  const packed = vi.mocked(packScene).mock.results[0]!.value as runtime.SceneSnapshot;
+  expect(snapshot.chunks).toBe(packed.chunks);
+  expect(snapshot.fragments.at(-1)!.fragmentId).toBe('map/1/p:other');
+  expect(packed.fragments.at(-1)!.fragmentId).toBe('p:other');
   expect(snapshot.edges).toEqual(scene.edges);
   expect(snapshot.nodes[0]).toMatchObject({ id: 'direct', containerId: 'root' });
+  const { interaction } = engine;
+  function select(id: string) {
+    interaction.selection = [id];
+    interaction.focusedId = id;
+    interaction.hoveredId = id;
+  }
+  select('direct');
   const before = structuredClone(scene.placements);
   session.apply({ ...settings, mode: 'plan' });
   session.apply(settings);
@@ -72,8 +114,16 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(layoutGraph).toHaveBeenCalledTimes(1);
   expect(packScene).toHaveBeenCalledTimes(1);
   expect(runtime.mount).toHaveBeenCalledTimes(1);
+  expect(interaction).toMatchObject({
+    selection: ['direct'],
+    focusedId: 'direct',
+    hoveredId: 'direct',
+  });
   session.apply({ ...defaultSettings, scene: 'prisms-100' });
+  expect(interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  select('node-0');
   session.apply(settings);
+  expect(interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
   expect(engine.setScene).toHaveBeenCalledTimes(2);
   expect(engine.interaction.clearSelection).toHaveBeenCalledTimes(2);
   expect(engine.interaction.setFocus.mock.calls).toEqual([[null], [null]]);
@@ -83,6 +133,111 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   session.dispose();
 });
 
+it('does not trust a shared root ID if a snapshot fails before publication', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=prisms-100');
+  const onSource = vi.fn();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  engine.setScene.mockImplementationOnce(() => {
+    throw new Error('Rejected snapshot');
+  });
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(engine.setScene).toHaveBeenLastCalledWith(null);
+  expect(onSource).toHaveBeenLastCalledWith({
+    kind: 'unavailable',
+    error: 'Scene unavailable. Rejected snapshot',
+  });
+  expect(session.specimenSource).toBeNull();
+  session.dispose();
+});
+
+it.each(['shared-corridors', 'prisms-100'] as const)(
+  'recognizes an older installation of the same %s preset',
+  (scene) => {
+    const host = document.createElement('div');
+    host.append(document.createElement('canvas'));
+    const settings = parseSettings('?scene=nested-graph');
+    const onSource = vi.fn<(state: SourceState) => void>();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    session.apply({ ...settings, scene });
+    const first = engine.setScene.mock.lastCall![0] as runtime.SceneSnapshot;
+    expect(onSource.mock.lastCall![0]?.kind).toBe('placed');
+    session.apply(settings);
+    engine.setScene.mockImplementationOnce(() => present(first));
+    session.apply({ ...settings, scene });
+    expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+    expect(engine.setScene).toHaveBeenLastCalledWith(null);
+    session.dispose();
+  },
+);
+
+it('still applies a queued navigation after a rejected snapshot', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockImplementationOnce(() => {
+    session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+    throw new Error('Rejected snapshot');
+  });
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(onSource.mock.calls.flatMap(([source]) => (source ? [source.kind] : []))).toEqual([
+    'placed',
+  ]);
+  expect(engine.setScene.mock.lastCall![1]).toHaveProperty('labels.0');
+  expect(engine.flyTo).toHaveBeenLastCalledWith({ centerU: 16, centerV: 8, zoom: 48 }, 0);
+  session.dispose();
+});
+
+it('rejects a graph whose token changed before setGraph returned', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  engine.setGraph.mockImplementationOnce(() => {
+    engine.interaction.installation = {};
+    return {};
+  });
+  session.apply({ ...settings, scene: 'progressive-mixed' });
+  expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+  expect(session.specimenSource).toBeNull();
+  session.dispose();
+});
+
+it.each(['source', 'view', 'data', 'access', 'layout'])(
+  'checks the graph %s key when a notification interrupts setGraph',
+  (key) => {
+    const host = document.createElement('div');
+    host.append(document.createElement('canvas'));
+    const settings = parseSettings('?scene=nested-graph');
+    const onSource = vi.fn<(state: SourceState) => void>();
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    const installation = {} as runtime.GraphInstallation;
+    engine.setGraph.mockImplementationOnce(() => {
+      present(null);
+      engine.interaction.installation = installation;
+      throw new Error('test observer');
+    });
+    session.apply({ ...settings, scene: 'progressive-mixed' });
+    const requested = engine.setGraph.mock.lastCall![0] as runtime.GraphSource;
+    const { onGraphState } = vi.mocked(runtime.mount).mock.calls[0]![1];
+    onGraphState!({
+      stage: 'loading',
+      execution: 'main',
+      installation,
+      version: { ...requested.version, [key]: 'other' },
+    });
+    expect(onSource.mock.lastCall![0]?.kind).toBe('unavailable');
+    expect(session.specimenSource).toBeNull();
+    expect(engine.setScene).toHaveBeenLastCalledWith(null);
+    session.dispose();
+  },
+);
+
 it.each(['progressive-mixed', 'progressive-100k'])(
   'hands %s to the engine as a fresh graph and keeps revoked data out of later UI changes',
   (preset) => {
@@ -91,7 +246,7 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     const settings = parseSettings('?scene=' + preset);
     expect(serializeSettings(settings)).toBe('?scene=' + preset);
     const onSource = vi.fn();
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
     const source = vi.mocked(runtime.mount).mock.calls[0]![1];
     if (!('graph' in source) || !source.graph) {
       throw new Error('Expected a graph');
@@ -145,7 +300,7 @@ it('toggles names in place and respects the hidden state across scene changes', 
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=labels-regions&labels=0&mode=plan');
-  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn(), vi.fn());
   const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
   expect(initial).toHaveProperty(
     'labels',
@@ -192,7 +347,7 @@ it('keeps routing and labels local when switching to and restoring a precomputed
   try {
     const settings = parseSettings('?scene=precomputed&labels=0');
     const onSource = vi.fn<(state: SourceState) => void>();
-    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource);
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
     const map = { source: { root }, limits, cache };
     const initial = vi.mocked(runtime.mount).mock.calls[0]![1];
     expect(initial).toMatchObject({ scene: map, lod, labelsVisible: false });
