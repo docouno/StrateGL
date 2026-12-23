@@ -396,6 +396,8 @@ export function connectQuestion(
   observer.observe(surface);
   observer.observe(layer);
   observer.observe(view.card);
+  observer.observe(view.panel);
+  observer.observe(view.hud);
   // A translation or scale can move the host relative to Assets without
   // changing any layout size or submitting a new frame.
   const host = session.host;
@@ -445,15 +447,7 @@ export function connectQuestion(
     display(next: Question, showLines: boolean, panel: HTMLElement | null) {
       question = next;
       lines = showLines;
-      if (assets !== panel) {
-        if (assets) {
-          observer.unobserve(assets);
-        }
-        assets = panel;
-        if (assets) {
-          observer.observe(assets);
-        }
-      }
+      assets = panel;
       if (assets && gesture && !gesture.contact && !gesture.pending) {
         return cancel();
       }

@@ -9,6 +9,10 @@ export function within({ left, top, right, bottom }: Area, { x, y }: ScreenPoint
   return x >= left && y >= top && x < right && y < bottom;
 }
 
+function overlaps(a: Area, b: Area) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
 export function samePose(a: CameraView, b: CameraView) {
   return (
     a.mode === b.mode &&
@@ -22,7 +26,10 @@ export function samePose(a: CameraView, b: CameraView) {
 
 export function presentation(session: WorkbenchSession, visit: QuestionVisit, layer: HTMLElement) {
   const { engine, surface } = session;
-  const hostStyle = getComputedStyle(session.host);
+  const root = session.host.parentElement!;
+  const panel = root.querySelector<HTMLElement>('.panel')!;
+  const hud = root.querySelector<HTMLElement>('.perf-hud')!;
+  const brand = root.querySelector<HTMLElement>('.brand')!;
   const pin = layer.querySelector<HTMLElement>('.question-pin')!;
   const card = layer.querySelector<HTMLElement>('.question-card')!;
   const columnPanel = layer.querySelector<HTMLElement>('.question-column')!;
@@ -59,6 +66,25 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       x: ((clientX - rect.left) * frame.camera.widthCss) / rect.width,
       y: ((clientY - rect.top) * frame.camera.heightCss) / rect.height,
     };
+  }
+
+  function client({ camera }: Frame, point: ScreenPoint) {
+    const rect = surface.getBoundingClientRect();
+    return {
+      x: rect.left + (point.x * rect.width) / camera.widthCss,
+      y: rect.top + (point.y * rect.height) / camera.heightCss,
+    };
+  }
+
+  function covered(point: ScreenPoint) {
+    return (
+      within(panel.getBoundingClientRect(), point) || within(hud.getBoundingClientRect(), point)
+    );
+  }
+
+  function alignFeedback({ x, y }: ScreenPoint) {
+    pin.toggleAttribute('data-right', x > window.innerWidth / 2);
+    pin.toggleAttribute('data-lower', y > window.innerHeight / 2);
   }
 
   // A camera command can precede its submission. Compare its basis, but
@@ -159,34 +185,23 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const shift = Math.max(visible.top + half + 4 - y, 0) - Math.max(y + half + 4 - bottom, 0);
     // A vertical move in screen space follows a 1:2 slope inside a tilted card.
     const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
-    const transformed =
-      hostStyle.transform !== 'none' ||
-      hostStyle.translate !== 'none' ||
-      hostStyle.scale !== 'none';
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
-    // On a short map reserve the opposite side for feedback. The handle
-    // is 18px from the end of the card, including when it turns left.
-    const reach = (width / 2 - 18) * (orientation === 'isometric' ? 2 / Math.sqrt(5) : 1);
-    pin.toggleAttribute('data-right', x + (left ? -reach : reach) > widthCss / 2);
-    pin.toggleAttribute('data-lower', y > heightCss / 2);
     pin.toggleAttribute('data-left', left);
     pin.toggleAttribute('data-reverse', left !== up);
     pin.style.setProperty('--shift-x', across + 'px');
     pin.style.setProperty('--shift-y', shift + 'px');
-    // A transform can trap the action below Controls even on keyboard
-    // focus. Leave the handle available when just the action is covered.
+    // Keep the action below the tools even on keyboard focus. A modal
+    // dialog can temporarily own the hit, so compare the actual rectangles.
     const action = card.lastElementChild as HTMLElement;
-    if (transformed && !drag) {
-      const rect = action.getBoundingClientRect();
-      const front = document.elementFromPoint(
-        rect.left + rect.width / 2,
-        rect.top + rect.height / 2,
-      );
-      action.inert = !!front?.closest('aside');
-    } else {
-      action.inert = false;
-    }
+    const rect = action.getBoundingClientRect();
+    const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    const bounds = card.getBoundingClientRect();
+    const overTitle = overlaps(bounds, brand.getBoundingClientRect());
+    action.inert = !!drag || covered(center);
+    pin.toggleAttribute('data-over-title', overTitle);
+    alignFeedback(center);
+    return bounds;
   }
 
   function draw(
@@ -205,19 +220,21 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       visible.right < camera.widthCss
         ? 'inset(0 ' + (100 - (100 * Math.max(0, visible.right)) / camera.widthCss) + '% 0 0)'
         : '';
-    positionCard(frame, question, drag, visible);
-    if (focused && !pin.hidden) {
-      const rect = surface.getBoundingClientRect();
-      const x = rect.left + (focused.x * rect.width) / camera.widthCss;
-      const y = rect.top + (focused.y * rect.height) / camera.heightCss;
-      const covers = (bounds: DOMRect) =>
-        x >= bounds.left - 8 &&
-        x <= bounds.right + 8 &&
-        y >= bounds.top - 8 &&
-        y <= bounds.bottom + 8;
+    const bounds = positionCard(frame, question, drag, visible);
+    columnPanel.hidden = !question.column || pin.hidden;
+    if (focused) {
+      const { x, y } = client(frame, focused);
+      const target = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
+      const message = root.querySelector(':scope > .question-message');
+      if (message && overlaps(target, message.getBoundingClientRect())) {
+        alignFeedback({ x, y });
+        if (bounds && overlaps(bounds, message.getBoundingClientRect())) {
+          layer.style.visibility = 'hidden';
+        }
+      }
       if (
-        covers(card.getBoundingClientRect()) ||
-        (question.column && covers(columnPanel.getBoundingClientRect()))
+        (bounds && overlaps(target, bounds)) ||
+        (!columnPanel.hidden && overlaps(target, columnPanel.getBoundingClientRect()))
       ) {
         layer.style.visibility = 'hidden';
       }
@@ -285,6 +302,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   return {
     read,
     area,
+    panel,
+    hud,
+    exposed(frame: Frame, point: ScreenPoint) {
+      const at = client(frame, point);
+      return !covered(at) && !within(brand.getBoundingClientRect(), at);
+    },
     unchanged,
     local,
     origin,

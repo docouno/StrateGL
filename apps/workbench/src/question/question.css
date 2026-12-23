@@ -53,11 +53,14 @@
 }
 .question-layer {
   z-index: 1;
+  container-type: size;
   --paper: #ffdfa3;
   --ink: #342913;
 }
-.question-layer:has(.question-card :focus-visible) {
-  z-index: 4;
+/* The title passes clicks through. A composited map can put it over
+   a live link, so make room while the card occupies the same space. */
+main:has(.question-layer:not([hidden]) .question-pin[data-over-title]:not([hidden])) > .brand {
+  visibility: hidden;
 }
 .question-lines {
   z-index: 1;
@@ -152,6 +155,12 @@
   width: 26px;
   line-height: 26px;
 }
+/* Keep the action text and its external link indicator on narrow maps. */
+@container (width < 400px) or (height < 200px) {
+  .question-card:has(small) .question-symbol {
+    display: none;
+  }
+}
 .question-column {
   position: absolute;
   inset: 70px auto 70px 16px;
@@ -191,6 +200,7 @@
 }
 main > .question-message:not(:empty) {
   position: absolute;
+  z-index: 1;
   bottom: 16px;
   right: 16px;
   pointer-events: none;

@@ -202,6 +202,14 @@ test('keeps the active link clear of placement and storage messages', async ({ p
   await button(page, 'Controls').click();
   await button(page, 'Column').click();
   await button(page, 'Close panel').click();
+  await resize(page, 320, 480);
+  const clip = (await page.getByRole('alert').boundingBox())!;
+  const shown = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-column {visibility:hidden!important}',
+  });
+  expect(await pixelDiff(page, shown, clear)).toBe(0);
   await resize(page, 320, 150);
   await expect(page.getByRole('alert')).toContainText('lost on reload');
   await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
@@ -443,22 +451,170 @@ test('withdraws the action and lines when their source leaves the window', async
   }
 });
 
-test('keeps keyboard focus out from under Controls on a transformed surface', async ({ page }) => {
+test('skips the action while dragging behind the drawer or out of the window', async ({ page }) => {
+  await enable(page);
+  const start = await center(page);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  for (const x of [1040, 1600]) {
+    await page.mouse.move(x, 360);
+    await button(page, 'Assets').focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('.question-card button')).not.toBeFocused();
+  }
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  expect(await center(page)).toEqual(start);
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(details(page)).toBeFocused();
+});
+
+test('keeps keyboard focus out from under the drawer and HUD', async ({ page }) => {
   await enable(page);
   await button(page, 'Close panel').click();
   await drag(page, await center(page), { x: 1040, y: 360 });
   await button(page, 'Controls').click();
-  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    host.style.transform = 'scale(1)';
-  });
-  await button(page, 'Assets').focus();
-  await page.keyboard.press('Shift+Tab');
-  await expect(page.locator('.question-card button')).not.toBeFocused();
+  for (const style of ['transform:scale(1)', 'will-change:transform', 'isolation:isolate']) {
+    await page.locator('.graph-host').evaluate((host: HTMLElement, style) => {
+      host.style.cssText = style;
+    }, style);
+    await button(page, 'Assets').focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('.question-card button')).not.toBeFocused();
+  }
   await button(page, 'Close panel').click();
   await page.keyboard.press('Tab');
   await expect(details(page)).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await drag(page, await center(page), { x: 44, y: 550 });
+  const metrics = button(page, 'Performance and state');
+  await metrics.click();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('.question-card button')).not.toBeFocused();
+  await metrics.click();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(details(page)).toBeFocused();
+});
+
+test('keeps a column behind Controls during keyboard navigation and a dialog resize', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Column').click();
+  await details(page).press('Enter');
+  await resize(page, 360, 720);
+  await page.keyboard.press('Escape');
+  const action = page.locator('.question-card button');
+  await expect(action).not.toBeFocused();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(action).not.toBeFocused();
+  const clip = (await button(page, 'A').boundingBox())!;
+  const visible = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-column {visibility:hidden!important}',
+  });
+  expect(await pixelDiff(page, visible, clear)).toBe(0);
+});
+
+test('keeps feedback clear of the actual action on an offset map', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await enable(page);
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await denyWrites(page);
+  const host = page.locator('.graph-host');
+  await host.evaluate((el: HTMLElement) => {
+    el.style.transform = 'translateY(320px)';
+  });
+  await drag(page, await center(page), { x: 140, y: 665 });
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+});
+
+test('keeps an active icon visible at the title on a composited map', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await enable(page);
+  await button(page, 'Icon').click();
+  await button(page, 'Close panel').click();
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.isolation = 'isolate';
+  });
+  await drag(page, await center(page), { x: 41, y: 26 });
+  const clip = (await details(page).boundingBox())!;
+  const shown = await page.screenshot({ clip });
+  const clear = await page.screenshot({ clip, style: '.brand {visibility:hidden!important}' });
+  expect(await pixelDiff(page, shown, clear)).toBe(0);
+  await details(page).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await drag(page, await center(page), { x: 41, y: 126 });
+  await expect(page.locator('.brand')).toBeVisible();
+});
+
+test('uncovers the focused point even if the column lost its marker', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await button(page, 'Column').click();
+  await resize(page, 360, 720);
+  for (const [x, y] of [
+    [-55, 0],
+    [60, 300],
+  ] as const) {
+    await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
+      host.style.transform = transform;
+    }, `translate(${x}px,${y}px)`);
+    await button(page, 'Focus hall').press('Enter');
+    await waitIdle(page);
+    await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+    const clip = { x: 180 + x - 8, y: 360 + y - 8, width: 16, height: 16 };
+    const shown = await page.screenshot({ clip });
+    const clear = await page.screenshot({
+      clip,
+      style: '.question-layer, .question-message {visibility:hidden!important}',
+    });
+    expect(await pixelDiff(page, shown, clear)).toBe(0);
+    await button(page, 'Controls').click();
+  }
+});
+
+test('rejects a jump if the collapsed drawer still covers the target', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '128px', height: '64px', inset: '4px auto auto 1096px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(128);
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
+  await expect(page.getByRole('application')).not.toBeFocused();
+});
+
+test('keeps the external caption on the screen at the center of a narrow map', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Center').click();
+  await button(page, 'Close panel').click();
+  const caption = page.locator('.question-card small');
+  await expect(caption).toContainText('Open docs ↗');
+  await expect(caption).toBeInViewport({ ratio: 0.99 });
+  await button(page, 'Controls').click();
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  await button(page, 'Close panel').click();
+  await resize(page, 320, 150);
+  await expect(caption).toBeInViewport({ ratio: 0.99 });
+  expect(await center(page)).toEqual({ x: 160, y: 75 });
 });
 
 test('excludes a clipped action from keyboard navigation until Assets closes', async ({ page }) => {

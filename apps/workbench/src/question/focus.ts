@@ -90,8 +90,8 @@ export function targetFocus(
       return fail(attempt);
     }
     const current = () =>
-      visible() &&
       within(view.area(frame), point) &&
+      (!attempt.item || view.exposed(frame, point)) &&
       view.read() === frame &&
       pending === attempt &&
       engine.interaction.focusedId === id &&
