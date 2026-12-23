@@ -1,0 +1,262 @@
+import { expect, test } from '@playwright/test';
+import { runtimePage, startFrames } from './runtime-fixture.js';
+import { summaryPage } from './runtime-summaries-fixture.js';
+
+test.use({ deviceScaleFactor: 1.25 });
+
+test('reads only the submitted camera, shape and preview clip in local CSS pixels', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const first = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+    return [engine.getPresentedCamera(), engine.pickPresented(1, 320, 210)];
+  });
+  expect(first).toEqual([null, null]);
+  await startFrames(page);
+  const values = await page.evaluate(() => {
+    const { engine, step, trace, resetTrace } = window.runtimeLab;
+    const view = engine.getPresentedCamera()!;
+    const { frameId } = view;
+    function center() {
+      return engine.pickPresented(frameId, 320, 210);
+    }
+    const invalid = [
+      [0, 1, 1],
+      [-1, 1, 1],
+      [0.5, 1, 1],
+      [2 ** 53, 1, 1],
+      [frameId, NaN, 1],
+      [frameId, 1, Infinity],
+    ].map(([f, x, y]) => {
+      try {
+        engine.pickPresented(f!, x!, y!);
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    });
+    resetTrace();
+    const before = engine.getStats();
+    const hit = center();
+    for (let i = 0; i < 100; i++) {
+      engine.getPresentedCamera();
+      center();
+    }
+    const passive = {
+      before,
+      after: engine.getStats(),
+      requests: trace.requests,
+      reads: trace.reads,
+      writes: trace.writes.length,
+      selection: engine.interaction.selection,
+      focus: engine.interaction.focusedId,
+      hover: engine.interaction.hoveredId,
+    };
+    const outside = [
+      engine.pickPresented(frameId + 1, 320, 210),
+      engine.pickPresented(frameId, -0.01, 0),
+      engine.pickPresented(frameId, 0, -0.01),
+      engine.pickPresented(frameId, 640, 0),
+      engine.pickPresented(frameId, 0, 420),
+    ];
+    const empty = engine.pickPresented(frameId, 0, 0);
+    engine.setPreviews([
+      {
+        key: 'demo',
+        mode: 'plan',
+        specimenId: engine.specimens[0]!.id,
+        rectCss: { x: 320, y: 210, width: 80, height: 80 },
+      },
+    ]);
+    engine.panBy(60, -20);
+    engine.setTheme('light');
+    engine.setViewMode('isometric');
+    const pending = [
+      engine.getPresentedCamera(),
+      center(),
+      engine.project(1.5, 1.5, 0, { x: 0, y: 0 }),
+    ];
+    const next = step().frameId;
+    const clip = [
+      engine.pickPresented(next, 320, 210),
+      engine.pickPresented(next, 399.9, 289.9),
+      engine.pickPresented(next, 400, 290),
+    ];
+    engine.setPreviews([]);
+    const closing = engine.pickPresented(next, 320, 210);
+    const open = engine.pickPresented(step().frameId, 320, 210);
+    return {
+      view,
+      frozen: Object.isFrozen(view),
+      invalid,
+      hit,
+      passive,
+      outside,
+      empty,
+      pending,
+      stale: center(),
+      clip,
+      closing,
+      open,
+      next: engine.getPresentedCamera(),
+    };
+  });
+  expect(values.view).toEqual({
+    mode: 'plan',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: 1.5,
+    centerV: 1.5,
+    zoom: 32,
+    frameId: 1,
+  });
+  expect(values.frozen).toBe(true);
+  expect(values.invalid).toEqual(Array(6).fill(true));
+  expect(values.outside).toEqual(Array(5).fill(null));
+  expect(values.hit).toMatchObject({ kind: 'node', id: 'test-0', storage: 'snapshot' });
+  expect(values.passive).toMatchObject({
+    after: values.passive.before,
+    requests: 0,
+    reads: 0,
+    writes: 0,
+    selection: [],
+    focus: null,
+    hover: null,
+  });
+  expect(values.empty).toMatchObject({ kind: 'background' });
+  expect(values.pending).toEqual([
+    values.view,
+    values.hit,
+    expect.not.objectContaining({ x: 320, y: 210 }),
+  ]);
+  expect(values.stale).toBeNull();
+  expect(values.next?.mode).toBe('isometric');
+  expect(values.clip).toEqual([null, null, expect.any(Object)]);
+  expect(values.closing).toBeNull();
+  expect(values.open).not.toBeNull();
+});
+
+test('exposes the active summary despite an earlier focus listener moving the camera', async ({
+  page,
+}) => {
+  await summaryPage(page, { manual: true, mode: 'plan', center: 'n1', pitch: 12 });
+  const result = await page.evaluate(() => {
+    const { engine, step, api } = window.runtimeLab;
+    const { interaction } = engine;
+    interaction.setFocus('n1');
+    step();
+    engine.setReducedMotion(true);
+    window.summaryLab.observeFocus = () => engine.panBy(60, -20);
+    const submitted: unknown[] = [];
+    window.summaryLab.observe = (id) => {
+      const view = engine.getPresentedCamera()!;
+      const shown = api.createViewportCamera(view);
+      const project = (u: number) => shown.project(u, 19.5, 0, { x: 0, y: 0 });
+      const p = project(6.5),
+        peak = project(4.5);
+      submitted.push({
+        id,
+        view,
+        point: p,
+        current: window.summaryLab.point('n1'),
+        resident: interaction.getTarget('n1')?.id,
+        hit: engine.pickPresented(id, p.x, p.y),
+        peak: engine.pickPresented(id, peak.x, peak.y),
+      });
+    };
+    window.summaryLab.pose(2.4, 'n1');
+    const { frameId } = step();
+    return { frameId, submitted };
+  });
+  expect(result.submitted).toMatchObject([
+    {
+      id: result.frameId,
+      view: { frameId: result.frameId, mode: 'plan' },
+      point: { x: 320, y: 210 },
+      current: { x: 380, y: 190 },
+      resident: 'n1',
+      hit: { kind: 'container', id: 'A1' },
+      peak: { kind: 'node', id: 'n0' },
+    },
+  ]);
+  await page.mouse.click(320, 210);
+  expect(await page.evaluate(() => window.summaryLab.events.selection.at(-1)?.hit)).toMatchObject({
+    kind: 'container',
+    id: 'A1',
+  });
+});
+
+test('withdraws reads during shape edits, resize and reentrant replacement with reused IDs', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+  });
+  await startFrames(page);
+  const results = await page.evaluate(() => {
+    const { engine, step, host } = window.runtimeLab;
+    function read() {
+      return [
+        engine.getPresentedCamera(),
+        engine.pickPresented(engine.getStats().frameId, 320, 210),
+      ];
+    }
+    const answers = [];
+    engine.patchAttribute('test-1', 'metric', 1);
+    answers.push(read());
+    step();
+    engine.setWorldPack(window.runtimeLab.pack());
+    answers.push(read());
+    step();
+    host.style.width = '640.5px';
+    answers.push(read());
+    return { answers, frame: engine.getStats().frameId };
+  });
+  expect(results.answers).toEqual(Array(3).fill([null, null]));
+  await startFrames(page, results.frame);
+  const replaced = await page.evaluate(() => {
+    const { engine, layout, scene, step, gl, host } = window.runtimeLab;
+    const shown = engine.getPresentedCamera();
+    const native = gl.isContextLost.bind(gl);
+    gl.isContextLost = () => {
+      gl.isContextLost = native;
+      engine.setScene(layout.packScene(scene()));
+      return false;
+    };
+    const stale = engine.pickPresented(shown!.frameId, 320, 210);
+    const pending = engine.getPresentedCamera();
+    step();
+    const current = engine.getPresentedCamera();
+    const probe = host.querySelector('svg')!;
+    const check = probe.checkVisibility.bind(probe);
+    probe.checkVisibility = () => {
+      probe.checkVisibility = check;
+      engine.setScene(null);
+      return true;
+    };
+    const gone = engine.getPresentedCamera();
+    engine.dispose();
+    return {
+      shown,
+      stale,
+      pending,
+      current,
+      gone,
+      disposed: [engine.getPresentedCamera(), engine.pickPresented(1, 0, 0)],
+    };
+  });
+  expect(replaced).toMatchObject({
+    shown: { widthCss: 640.5 },
+    stale: null,
+    pending: null,
+    current: { widthCss: 640.5 },
+    gone: null,
+    disposed: [null, null],
+  });
+  expect(replaced.current!.frameId).toBeGreaterThan(replaced.shown!.frameId);
+});

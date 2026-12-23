@@ -75,6 +75,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
     const proof = {
       id,
       baseline,
+      reads: [engine.getPresentedCamera(), engine.pickPresented(id, 380, 210)],
       stats: engine.getStats(),
       writes: lab.trace.writes.length,
       atlas: lab.trace.materialUploads,
@@ -85,6 +86,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
     return proof;
   });
   expect(loss).toMatchObject({
+    reads: [null, null],
     stats: { state: 'lost', frameId: loss.id, idle: false, gpuRenderer: null },
     writes: 0,
     atlas: 0,
@@ -96,6 +98,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
   const restored = await page.evaluate(() => {
     const lab = window.runtimeLab;
     return {
+      camera: lab.engine.getPresentedCamera(),
       stats: lab.engine.getStats(),
       states: lab.states.map(({ event, stats }) => [event, stats.state, stats.frameId]),
       selected: [...lab.engine.interaction.selection],
@@ -109,6 +112,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
     };
   });
   expect(restored).toMatchObject({
+    camera: { frameId: loss.id + 1 },
     stats: {
       state: 'ready',
       gpuRenderer: null,

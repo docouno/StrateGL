@@ -22,7 +22,7 @@ import {
   type InteractionTarget,
   type SelectionMode,
 } from '../interaction/controller.js';
-import { pickScene, type PressGeometry } from '../interaction/pick.js';
+import { pickScene, type PickResult, type PressGeometry } from '../interaction/pick.js';
 import {
   buildPyramidTargetIndex,
   buildTargetIndex,
@@ -287,6 +287,10 @@ export interface Engine {
   fitBounds(bounds: Bounds, options?: FitOptions): void;
   flyToEntity(id: string, options?: FitOptions): boolean;
   project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
+  /** Frozen copy of the last pickable view, independent of pending camera commands. */
+  getPresentedCamera(): (CameraView & { readonly frameId: number }) | null;
+  /** Read the active CPU hit at local CSS coordinates on this engine's presented frame. */
+  pickPresented(frameId: number, xCss: number, yCss: number): PickResult | null;
   setPreviews(views: readonly SpecimenPreview[]): void;
   setDebug(flags: DebugFlags): void;
   getStats(): EngineStats;
@@ -1890,6 +1894,21 @@ export function installEngine(
     );
   }
 
+  function presentedScene(frameId: number): SceneBinding | null {
+    const binding = scene;
+    if (!binding || frameId !== sample.frameId || !canPick()) {
+      return null;
+    }
+    // Both context loss detection and live size measurement can reenter the host.
+    return scene === binding &&
+      frameId === sample.frameId &&
+      shown &&
+      shownShape === shapeRevision &&
+      !regions?.targets.unsupported
+      ? binding
+      : null;
+  }
+
   function panBy(x: number, y: number): void {
     active();
     camera.panBy(x, y);
@@ -2266,6 +2285,8 @@ export function installEngine(
         }
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
+        // A synchronous upload callback must not see the old frame on the new binding.
+        shown = false;
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -3276,6 +3297,26 @@ export function installEngine(
     },
     project(u, v, z, out) {
       return camera.project(u, v, z, out);
+    },
+    getPresentedCamera() {
+      const { frameId } = sample;
+      return presentedScene(frameId) ? Object.freeze({ ...presented, frameId }) : null;
+    },
+    pickPresented(frameId, xCss, yCss) {
+      check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
+      check(Number.isFinite(xCss) && Number.isFinite(yCss), 'Invalid screen point');
+      const binding = presentedScene(frameId);
+      if (
+        !binding ||
+        xCss < 0 ||
+        yCss < 0 ||
+        xCss >= presented.widthCss ||
+        yCss >= presented.heightCss ||
+        previews!.contains(xCss, yCss)
+      ) {
+        return null;
+      }
+      return pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
     },
     setPreviews(views) {
       const { token } = active();

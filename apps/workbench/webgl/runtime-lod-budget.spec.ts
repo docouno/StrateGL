@@ -133,6 +133,15 @@ for (const selected of [false, true]) {
     };
     expect(await read(page)).toMatchObject(shown);
     expect(await budget(page, minimum - 1)).toMatchObject({ ...empty, requiredInstances: minimum });
+    expect(
+      await page.evaluate(() => {
+        const { engine } = window.runtimeLab;
+        return [
+          engine.getPresentedCamera(),
+          engine.pickPresented(engine.getStats().frameId, 10, 10),
+        ];
+      }),
+    ).toEqual([null, null]);
     await page.keyboard.press('Enter');
     await page.mouse.click(10, 10);
     await page.mouse.click(320, 210);

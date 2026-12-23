@@ -50,7 +50,7 @@ for (const action of ['blur', 'move', 'replace graph', 'replace scene'] as const
     page,
   }) => {
     const lab = await open(page, action === 'replace scene' ? 'scene' : 'graph');
-    const { x, y } = await lab.evaluate(({ hooks, engine, scene, surface, move }, action) => {
+    const { x, y, hit } = await lab.evaluate(({ hooks, engine, scene, surface, move }, action) => {
       hooks.selected = () => {
         if (action === 'blur') {
           document.getElementById('sentinel')!.focus();
@@ -63,8 +63,13 @@ for (const action of ['blur', 'move', 'replace graph', 'replace scene'] as const
         }
       };
       const { clientX, clientY } = move('A');
-      return { x: clientX, y: clientY };
+      return {
+        x: clientX,
+        y: clientY,
+        hit: engine.pickPresented(engine.getStats().frameId, clientX, clientY),
+      };
     }, action);
+    expect(hit).toMatchObject({ kind: 'node', id: 'A' });
     await page.mouse.click(x, y);
     if (action === 'blur') {
       await expect(page.locator('#sentinel')).toBeFocused();
