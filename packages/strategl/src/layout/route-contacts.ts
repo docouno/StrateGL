@@ -307,6 +307,7 @@ function obstructed(tile: Tile, side: Side, goal: Point, blocked: Set<Tile | Lay
 // Look at the projected interval first. Keep the remaining intervals lazy
 // so reaching a close neighbor does not enumerate a long, busy side.
 function* exits(
+  from: Tile,
   tile: Tile,
   goal: Point,
   to: Tile | undefined,
@@ -340,10 +341,11 @@ function* exits(
       return { side, list, index, score, preferred: (score >= 0 || !to) && key === first };
     })
     .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score);
-  // An addressed room can obstruct any step. Turn toward the goal
-  // while it lies beyond the side. When it projects onto the side,
-  // let the two walks try opposite ends of the obstruction.
-  if (to && !to.outer && blocked.size) {
+  // At a blocked approach, try the end toward the goal or opposite
+  // ends if the goal projects onto the side. An inward walk can start
+  // on the rim. A walk arriving there from inside should first try
+  // reentry near the goal before following the rim to a distant corner.
+  if (to && !to.outer && (tile === from || !tile.outer) && blocked.size) {
     const { side, list, index, score } = order[0]!;
     const near = list[index];
     if (
@@ -402,8 +404,8 @@ function* walk(
 ): Generator<void, Step[] | undefined> {
   const seen = new Set<Tile>([from]);
   const path: Step[] = [];
-  const stack = [exits(from, goal, to, first, blocked)];
   let tile = from;
+  const stack = [exits(from, tile, goal, to, first, blocked)];
   let started = false;
   while (to ? tile !== to : !tile.outer) {
     if (started) {
@@ -427,9 +429,8 @@ function* walk(
       path.push({ tile, face: next.value });
       tile = next.value.to;
       seen.add(tile);
-      stack.push(
-        exits(tile, goal, to, alternate ? across(axisOf(next.value.side)) : first, blocked),
-      );
+      const axis = alternate ? across(axisOf(next.value.side)) : first;
+      stack.push(exits(from, tile, goal, to, axis, blocked));
     }
   }
   return path;

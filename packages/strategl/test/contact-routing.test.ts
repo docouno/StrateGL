@@ -1301,7 +1301,7 @@ it.each(['continuous', 'docked'] as const)(
     function run(
       count: number,
       reverse: boolean,
-      shape: 'inside' | 'corner' | 'outside' | 'rim' | 'staggered',
+      shape: 'inside' | 'corner' | 'outside' | 'rim' | 'staggered' | 'reentry',
       offset = 0,
       origin = { u: offset ? 2 ** 52 - 108 + offset : 0, v: 0 },
     ) {
@@ -1316,6 +1316,7 @@ it.each(['continuous', 'docked'] as const)(
         staggered: [[105, 3], divided, [108]],
         outside: [widths, divided, widths],
         corner: [divided, [105, 3], [108]],
+        reentry: [divided, [102, 3, 3], [102, 3, 3]],
       }[shape];
       const rooms = rows.flatMap((row, i) =>
         row.map((width, j) => {
@@ -1340,8 +1341,8 @@ it.each(['continuous', 'docked'] as const)(
             if (i === 1 && j === count + (rim ? 3 : 2)) {
               container = end(target, 'uMax', width, height / 2);
             }
-          } else if (shape === 'corner') {
-            if (i === 0 && j === count + 3) {
+          } else if (shape === 'corner' || shape === 'reentry') {
+            if (i === 0 && j === count + (shape === 'corner' ? 3 : 2)) {
               container = end(source, 'uMin', 0, height / 2);
             }
             if (i === 1 && !j) {
@@ -1371,9 +1372,10 @@ it.each(['continuous', 'docked'] as const)(
       };
       const layout = layoutGraph(graph, { ...tight, origin, placementMode: () => mode });
       const index = prepareRouteIndex(layout);
-      const visits = trackVisits(
-        Array.from({ length: count }, (_, i) => ({ to: index.ends.get('s' + i)!.region.tile! })),
-      );
+      const row = Array.from({ length: count }, (_, i) => ({
+        to: index.ends.get('s' + i)!.region.tile!,
+      }));
+      const visits = trackVisits(row);
       let reads = 0;
       // A ray or a clearance query can touch a room without following its contacts.
       if (shape === 'staggered') {
@@ -1393,8 +1395,18 @@ it.each(['continuous', 'docked'] as const)(
       // through the four small rooms on its right.
       const points = routeEdgePath(index, 'go').route!.points;
       expect(routeEdgePath(index, 'back').route!.points).toEqual(points.toReversed());
-      expect(visits.size).toBeLessThanOrEqual(shape === 'outside' ? 6 : 1);
       checkGeometry(layout, go, points, graph);
+      if (shape === 'reentry') {
+        // From the top margin the walk can reenter beside the obstacle.
+        // Docked exit probes can reach two more neighbors on the left.
+        const near = row.slice(mode === 'continuous' ? -1 : -3);
+        for (const tile of visits) {
+          expect(near.some((face) => face.to === tile)).toBe(true);
+        }
+        expect(metrics(points)).toEqual(mode === 'continuous' ? [144.5, 8] : [203.5, 12]);
+      } else {
+        expect(visits.size).toBeLessThanOrEqual(shape === 'outside' ? 6 : 1);
+      }
       if (shape === 'staggered') {
         // The large room above both ports saves a trip to the floor.
         // A shorter chain of contacts through the floor costs 105 + 5.
@@ -1436,7 +1448,7 @@ it.each(['continuous', 'docked'] as const)(
         }
       }
     }
-    for (const shape of ['inside', 'corner', 'outside'] as const) {
+    for (const shape of ['inside', 'corner', 'outside', 'reentry'] as const) {
       for (const reverse of [false, true]) {
         expect(run(32, reverse, shape)).toEqual(run(17, reverse, shape));
       }
