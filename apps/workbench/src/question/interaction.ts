@@ -14,11 +14,17 @@ export interface Availability {
 
 interface Gesture {
   kind: Mode | 'drag';
+  pose: CameraView;
+  bounds: DOMRect;
+  contact?: Contact;
+  drag?: ScreenPoint;
+}
+
+interface Contact {
   start: ScreenPoint;
   offset: ScreenPoint;
   pointer: number;
   capture: HTMLElement;
-  pose: CameraView;
 }
 
 export function connectQuestion(
@@ -38,12 +44,11 @@ export function connectQuestion(
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
   const contacts = new Set<number>();
+  let rejected: number | null = null;
   let question: Question;
   let lines = false;
   let available: Availability | undefined;
-  let mode: Mode | null = null;
   let gesture: Gesture | null = null;
-  let drag: ScreenPoint | null = null;
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
 
@@ -54,8 +59,8 @@ export function connectQuestion(
   }
 
   function end() {
-    const held = gesture;
-    mode = gesture = drag = null;
+    const held = gesture?.contact;
+    gesture = null;
     field.hidden = box.hidden = true;
     if (held?.capture.hasPointerCapture(held.pointer)) {
       held.capture.releasePointerCapture(held.pointer);
@@ -65,7 +70,23 @@ export function connectQuestion(
   function draw(frame: Frame) {
     const id = focus.marker(frame.camera);
     const target = id && anchors.exact(frame, id);
-    view.draw(frame, question, lines, drag, target || null);
+    view.draw(frame, question, lines, gesture?.drag ?? null, target || null);
+  }
+
+  function matches(frame: Frame, action: Gesture) {
+    const rect = surface.getBoundingClientRect();
+    const { bounds } = action;
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.x === bounds.x &&
+      rect.y === bounds.y &&
+      rect.width === bounds.width &&
+      rect.height === bounds.height &&
+      samePose(frame.camera, action.pose) &&
+      !engine.getStats().detailTransition &&
+      view.unchanged(frame)
+    );
   }
 
   function refresh() {
@@ -74,18 +95,14 @@ export function connectQuestion(
     }
     const frame = view.read();
     let add = null;
-    if (!frame) {
+    if (gesture && (!frame || !matches(frame, gesture))) {
       end();
+      notify('Map changed. Try again.');
+    }
+    if (!frame) {
       focus.cancel();
       view.hide();
     } else {
-      if (
-        gesture &&
-        (!samePose(frame.camera, gesture.pose) || engine.getStats().detailTransition)
-      ) {
-        end();
-        notify('Map changed. Try again.');
-      }
       add = selected(frame);
       if (abort.signal.aborted) {
         return;
@@ -93,6 +110,7 @@ export function connectQuestion(
       draw(frame);
     }
     const ready = !!frame;
+    const mode = gesture && gesture.kind !== 'drag' ? gesture.kind : null;
     if (
       !available ||
       available.ready !== ready ||
@@ -106,7 +124,7 @@ export function connectQuestion(
 
   function cancel() {
     focus.cancel();
-    if (gesture || mode) {
+    if (gesture) {
       end();
       notify('Cancelled.');
     }
@@ -131,20 +149,22 @@ export function connectQuestion(
     const { pointerId, target } = event;
     focus.cancel();
     const busy = contacts.size > 0;
+    if (rejected === pointerId) {
+      rejected = null;
+    }
     contacts.add(pointerId);
-    if (gesture) {
+    if (
+      gesture?.contact ||
+      (busy && target instanceof Element && target.closest('.question-layer, .question-tools'))
+    ) {
       event.preventDefault();
       event.stopPropagation();
+      rejected = pointerId;
       cancel();
       return;
     }
-    const kind =
-      target === marker && !question.column
-        ? 'drag'
-        : target === field || target === box
-          ? mode
-          : null;
-    if (!kind) {
+    const drag = target === marker && !question.column;
+    if (!drag && target !== field && target !== box) {
       return;
     }
     event.preventDefault();
@@ -155,13 +175,17 @@ export function connectQuestion(
     if (!frame) {
       return;
     }
-    const capture = kind === 'drag' ? marker : field;
+    if (drag) {
+      gesture = { kind: 'drag', pose: frame.camera, bounds: surface.getBoundingClientRect() };
+    }
+    if (!gesture || !matches(frame, gesture)) {
+      return cancel();
+    }
+    const capture = drag ? marker : field;
     const start = view.local(frame, event.clientX, event.clientY);
-    const anchor = kind === 'drag' ? view.origin(frame) : start;
-    gesture = {
-      kind,
+    const anchor = drag ? view.origin(frame) : start;
+    gesture.contact = {
       start,
-      pose: frame.camera,
       pointer: pointerId,
       capture,
       offset: { x: anchor.x - start.x, y: anchor.y - start.y },
@@ -171,18 +195,19 @@ export function connectQuestion(
 
   function move(event: PointerEvent) {
     const action = gesture;
-    if (!action || action.pointer !== event.pointerId) {
+    if (action?.contact?.pointer !== event.pointerId) {
       return;
     }
     const frame = view.read();
-    if (!frame || !samePose(frame.camera, action.pose)) {
+    if (!frame || !matches(frame, action)) {
       return cancel();
     }
     const at = view.local(frame, event.clientX, event.clientY);
+    const { start, offset } = action.contact;
     if (action.kind === 'box') {
-      view.outline(frame, action.start, at);
+      view.outline(frame, start, at);
     } else if (action.kind === 'drag') {
-      drag = { x: at.x + action.offset.x, y: at.y + action.offset.y };
+      action.drag = { x: at.x + offset.x, y: at.y + offset.y };
       draw(frame);
     }
   }
@@ -190,29 +215,25 @@ export function connectQuestion(
   function up(event: PointerEvent) {
     contacts.delete(event.pointerId);
     const action = gesture;
-    if (!action || action.pointer !== event.pointerId) {
+    if (action?.contact?.pointer !== event.pointerId) {
       return;
     }
     const frame = view.read();
-    if (
-      !frame ||
-      !samePose(frame.camera, action.pose) ||
-      engine.getStats().detailTransition ||
-      !view.unchanged(frame)
-    ) {
+    if (!frame || !matches(frame, action)) {
       return cancel();
     }
     const at = view.local(frame, event.clientX, event.clientY);
     if (!inside(frame.camera, at)) {
       return cancel();
     }
-    const { kind, start, offset } = action;
+    const { kind } = action;
+    const { start, offset } = action.contact;
     const anchor = { x: at.x + offset.x, y: at.y + offset.y };
     if (!inside(frame.camera, anchor)) {
       return cancel();
     }
     const targets = kind === 'box' ? anchors.inBox(frame, start, at) : null;
-    if (view.read() !== frame || action !== gesture) {
+    if (view.read() !== frame || action !== gesture || !matches(frame, action)) {
       return cancel();
     }
     end();
@@ -236,11 +257,24 @@ export function connectQuestion(
   window.addEventListener('popstate', cancel, options);
   window.addEventListener('pointermove', move, options);
   window.addEventListener('pointerup', up, options);
+  // A touch can synthesize a click on its initial target even after
+  // pointerdown was cancelled and the release went to another element.
+  window.addEventListener(
+    'click',
+    (event) => {
+      if (event instanceof PointerEvent && event.pointerId === rejected) {
+        rejected = null;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    options,
+  );
   window.addEventListener(
     'pointercancel',
     (event) => {
       contacts.delete(event.pointerId);
-      if (gesture?.pointer === event.pointerId) {
+      if (gesture?.contact?.pointer === event.pointerId) {
         cancel();
       }
     },
@@ -249,7 +283,10 @@ export function connectQuestion(
   window.addEventListener(
     'lostpointercapture',
     (event) => {
-      if (gesture?.pointer === event.pointerId && gesture.capture === event.target) {
+      if (
+        gesture?.contact?.pointer === event.pointerId &&
+        gesture.contact.capture === event.target
+      ) {
         cancel();
       }
     },
@@ -266,7 +303,7 @@ export function connectQuestion(
   window.addEventListener(
     'keydown',
     (event) => {
-      if (event.key === 'Escape' && (gesture || mode)) {
+      if (event.key === 'Escape' && gesture) {
         event.preventDefault();
         event.stopPropagation();
         cancel();
@@ -334,12 +371,13 @@ export function connectQuestion(
       notify('Linked ' + id + '.');
     },
     arm(next: Mode) {
-      const close = mode === next;
+      const close = gesture?.kind === next;
       cancel();
-      if (close || contacts.size || !view.read()) {
+      const frame = stable();
+      if (close || contacts.size || !frame) {
         return;
       }
-      mode = next;
+      gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
       field.hidden = false;
       notify(
         next === 'box'

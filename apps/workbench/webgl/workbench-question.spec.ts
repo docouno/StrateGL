@@ -223,7 +223,9 @@ test('accepts only explicit edits and commits once after a successful release', 
   await page.mouse.down();
   await page.mouse.move(725, 285);
   await expect(page.locator('.question-box')).toBeVisible();
-  await page.keyboard.press('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
   await page.mouse.up();
   await expect(page.locator('.question-field')).not.toBeVisible();
   await expect(button(page, 'Close panel')).toBeVisible();
@@ -357,10 +359,7 @@ test('can continue in memory after denied storage and reject malformed reloads',
   expect(await saved(page)).toEqual({ enabled: true });
 });
 
-test('keeps touch capture exclusive and returns the map to one-finger navigation', async ({
-  page,
-}) => {
-  await enable(page);
+async function touches(page: Page) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
   const touch = (
@@ -371,6 +370,54 @@ test('keeps touch capture exclusive and returns the map to one-finger navigation
       type,
       touchPoints: points.map((p, id) => ({ id: id + 1, ...p })),
     });
+  return { touch, cdp };
+}
+
+test('rejects the interrupting pointer click but accepts the next independent command', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+  const at = await center(page);
+  const { touch, cdp } = await touches(page);
+  try {
+    const linked = await saved(page);
+    expect(linked.targets).toHaveLength(7);
+    const clear = button(page, 'Clear');
+    await clear.scrollIntoViewIfNeeded();
+    const bounds = (await clear.boundingBox())!;
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await page.mouse.move(440, 205);
+    await touch('touchStart', {
+      x: bounds.x + bounds.width / 2,
+      y: bounds.y + bounds.height / 2,
+    });
+    await touch('touchEnd');
+    await page.mouse.up();
+    await waitIdle(page);
+    expect(await saved(page)).toEqual(linked);
+
+    await touch('touchStart', at);
+    await touch('touchMove', { x: 440, y: 205 });
+    await clear.click();
+    await touch('touchEnd');
+    expect(await saved(page)).toEqual(linked);
+    await clear.press('Enter');
+    expect((await saved(page)).targets).toEqual([]);
+    await button(page, 'Column').click();
+    expect((await saved(page)).column).toBe(true);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('keeps touch capture exclusive and returns the map to one-finger navigation', async ({
+  page,
+}) => {
+  await enable(page);
+  const { touch, cdp } = await touches(page);
   try {
     const initial = await frame(page);
     const handle = await center(page);
@@ -809,6 +856,33 @@ test('cancels the box when a camera move precedes release, the surface resizes o
     expect(await saved(page)).toEqual(before);
     expect((await frame(page)).selection).toEqual([]);
   }
+});
+
+test('cancels pending placement and selection on a change of coordinates', async ({ page }) => {
+  await enable(page);
+  const before = await saved(page);
+  const handle = await center(page);
+  await page.mouse.move(handle.x, handle.y);
+  await page.mouse.down();
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transform = 'translate(20px, 20px)';
+  });
+  await page.mouse.up();
+  expect(await saved(page)).toEqual(before);
+  await button(page, 'Box select').click();
+  await page.setViewportSize({ width: 1100, height: 690 });
+  await waitIdle(page);
+  await expect(page.locator('.question-field')).toBeHidden();
+  await expect(page.locator('.question-message')).not.toContainText('Drag a box');
+  await button(page, 'Place').click();
+  await page
+    .getByRole('group', { name: 'Projection' })
+    .getByRole('button', { name: 'Isometric' })
+    .click();
+  await waitIdle(page);
+  await expect(page.locator('.question-field')).toBeHidden();
+  await page.mouse.click(512, 345);
+  expect(await saved(page)).toEqual(before);
 });
 
 test('cancels a box on same-scene history and withdraws input without another frame', async ({

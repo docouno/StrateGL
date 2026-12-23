@@ -316,6 +316,7 @@ export function Workbench({
       const field = event.target;
       if (
         event.defaultPrevented ||
+        (event.key === 'Escape' && event.repeat) ||
         event.isComposing ||
         event.altKey ||
         event.ctrlKey ||
