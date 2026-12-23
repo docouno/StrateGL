@@ -386,6 +386,23 @@ function selectId(
   return mintSelection(next);
 }
 
+// A superseded scene can carry commands into the next one. Only an ordered
+// subset of the previous selection can be explained by removals alone.
+function sceneSelectionMode(previous: readonly string[], next: readonly string[]): SelectionMode {
+  if (next.length >= previous.length) {
+    return 'replace';
+  }
+  let start = 0;
+  for (const id of next) {
+    const at = previous.indexOf(id, start);
+    if (at === -1) {
+      return 'replace';
+    }
+    start = at + 1;
+  }
+  return 'remove';
+}
+
 function knownId(index: TargetIndex, id: string | null): string | null {
   return id !== null && index.slots.has(id) ? id : null;
 }
@@ -1327,8 +1344,8 @@ export function createInteractionControllerWithLifetime(
       }
       if (
         !selectionControlled &&
-        previousSelection !== selection &&
-        onSelectionChange !== undefined
+        onSelectionChange !== undefined &&
+        !sameArray(previousSelection, selection)
       ) {
         enqueue(onSelectionChange, {
           ...(currentInstallation ? { installation: currentInstallation } : {}),
@@ -1336,7 +1353,7 @@ export function createInteractionControllerWithLifetime(
           next: selection,
           target: null,
           hit: null,
-          mode: 'remove',
+          mode: sceneSelectionMode(previousSelection, selection),
           source: 'scene',
         });
       }

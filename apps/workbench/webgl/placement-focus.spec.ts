@@ -251,7 +251,7 @@ test('announces the final selection when a second installation keeps it off focu
     during: '',
     messages: [selected],
     live: selected,
-    selections: [{ previous: ['n2'], next: ['n0'], source: 'scene' }],
+    selections: [{ previous: ['n2'], next: ['n0'], source: 'scene', mode: 'replace' }],
   });
   expect(await active(page)).toMatchObject({ id: 'n1', selected: 'false', selection: ['n0'] });
 });

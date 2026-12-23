@@ -509,6 +509,37 @@ test.each(['nodes', 'origin', 'column'] as const)(
   },
 );
 
+test.each([
+  { next: ['0', '1', '2'], mode: null },
+  { next: ['0', '2'], mode: 'remove' },
+  { next: ['2', '1'], mode: 'replace' },
+  { next: ['0', '3'], mode: 'replace' },
+  { next: ['0', '1', '2', '3'], mode: 'replace' },
+])('reports only the confirmed selection transition to $next', ({ next, mode }) => {
+  const previous = ['0', '1', '2'];
+  const onSelectionChange = vi.fn();
+  const { controller, presentation } = placed(field(4), {
+    defaultSelection: previous,
+    onSelectionChange,
+  });
+  function replace() {
+    const { geometry } = placed(field(4), {});
+    presentation.bindScene(buildTargetIndex(geometry.snapshot, geometry.targets));
+  }
+  replace();
+  controller.clearSelection();
+  for (const id of next) {
+    controller.select(id, 'add');
+  }
+  replace();
+  expect(onSelectionChange).not.toHaveBeenCalled();
+  presentation.publishScene();
+  expect(controller.selection).toEqual(next);
+  expect(onSelectionChange.mock.calls).toEqual(
+    mode ? [[{ previous, next, mode, source: 'scene', target: null, hit: null }]] : [],
+  );
+});
+
 test('after moving, unshifted neighbors stop depending on the replaced object table', () => {
   const base = field();
   const other = offscreen(base);
