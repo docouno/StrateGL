@@ -369,6 +369,11 @@ test('can continue in memory after denied storage and reject malformed reloads',
   });
   await show(page).check();
   await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await button(page, 'Close panel').click();
+  await drag(page, await center(page), { x: 312, y: 380 });
+  await expect(page.locator('.question-message')).toContainText('Placed on the map');
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await button(page, 'Controls').click();
   await button(page, 'Column').click();
   await page.getByLabel('Scene preset').selectOption('prisms-100');
   await waitIdle(page);

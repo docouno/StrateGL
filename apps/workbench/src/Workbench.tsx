@@ -146,6 +146,7 @@ export function Workbench({
   const [session, setSession] = useState<WorkbenchSession | null>(null);
   const [questions] = useState(questionStore);
   const [questionTools, setQuestionTools] = useState<HTMLDivElement | null>(null);
+  const [questionFooter, setQuestionFooter] = useState<HTMLDivElement | null>(null);
   const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
       ? (session?.engine.pyramid ?? null)
@@ -535,6 +536,7 @@ export function Workbench({
             session={session}
             visit={source.question}
             tools={questionTools}
+            footer={questionFooter}
             revealMap={revealMap}
           />
         )}
@@ -677,6 +679,9 @@ export function Workbench({
                 download={report?.url ?? null}
               />
             </div>
+          )}
+          {drawer !== 'closed' && source?.kind === 'placed' && source.question && (
+            <div ref={setQuestionFooter} />
           )}
         </aside>
       )}

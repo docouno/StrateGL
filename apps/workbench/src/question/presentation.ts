@@ -25,6 +25,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   const svg = layer.querySelector('svg')!;
   const lines = new Map<string, SVGLineElement>();
   const ends = new Map<string, ScreenPoint>();
+  const origin = { x: 0, y: 0 };
   let linkedFrame: Frame | undefined;
   let linkedTargets: readonly string[] | undefined;
   let last: Frame | undefined;
@@ -53,11 +54,6 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     };
   }
 
-  function origin(frame: Frame) {
-    const rect = marker.getBoundingClientRect();
-    return local(frame, rect.left + rect.width / 2, rect.top + rect.height / 2);
-  }
-
   // A camera command can precede its submission. Compare its basis, but
   // always use the presented camera itself to place the question.
   function unchanged({ camera }: Frame) {
@@ -72,43 +68,95 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     return true;
   }
 
+  function clipToMap(widthCss: number, assets: HTMLElement | null) {
+    // Specimens use transparent windows onto the same canvas. Leave
+    // the whole strip clear, including the space between its previews.
+    if (!assets) {
+      layer.style.clipPath = '';
+      return widthCss;
+    }
+    const rect = surface.getBoundingClientRect();
+    const edge = assets.getBoundingClientRect().left - rect.left;
+    const visible = rect.width ? Math.max(0, Math.min(1, edge / rect.width)) : 0;
+    layer.style.clipPath = 'inset(0 ' + (100 - 100 * visible) + '% 0 0)';
+    return widthCss * visible;
+  }
+
+  function positionCard(
+    { camera }: Frame,
+    { placement, column, orientation }: Question,
+    drag: ScreenPoint | null,
+    right: number,
+  ) {
+    // The marker rotates around this point. Use it for both DOM and SVG,
+    // even while a CSS transform collapses the host to zero visual size.
+    const { widthCss, heightCss } = camera;
+    if (drag) {
+      origin.x = drag.x;
+      origin.y = drag.y;
+    } else if (!column && placement.kind === 'map') {
+      camera.project(placement.u, placement.v, 0, origin);
+      // Round trips through the ground plane can cross the included edges
+      // by a few floating-point units. Keep hit testing strictly half open.
+      if (origin.x < 0 && origin.x > -1e-8) {
+        origin.x = 0;
+      }
+      if (origin.y < 0 && origin.y > -1e-8) {
+        origin.y = 0;
+      }
+    } else {
+      origin.x = 54;
+      origin.y = Math.min(column ? 148 : 100, Math.max(66, heightCss - 88));
+    }
+    const { x, y } = origin;
+    pin.hidden = !drag && (!inside(camera, origin) || x >= right);
+    if (pin.hidden) {
+      return;
+    }
+
+    // Turn the action into the available space. The equal and opposite
+    // translation of the handle keeps its center on the same ground point.
+    const width = card.offsetWidth;
+    const half = card.offsetHeight / 2;
+    const left = x > right / 2 && x + width > right;
+    const up = y > heightCss / 2 && y + half + width / 2 > heightCss;
+    const shift = Math.max(half + 4 - y, 0) - Math.max(y + half + 4 - heightCss, 0);
+    // A vertical move in screen space follows a 1:2 slope inside a tilted card.
+    const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
+    pin.style.left = (x * 100) / widthCss + '%';
+    pin.style.top = (y * 100) / heightCss + '%';
+    pin.toggleAttribute('data-left', left);
+    pin.toggleAttribute('data-reverse', left !== up);
+    pin.style.setProperty('--shift-x', across + 'px');
+    pin.style.setProperty('--shift-y', shift + 'px');
+  }
+
   function draw(
     frame: Frame,
     question: Question,
     showLines: boolean,
     drag: ScreenPoint | null,
     focused: ScreenPoint | null,
+    assets: HTMLElement | null,
   ) {
     const { camera } = frame;
-    // Both elements fill the same host. CSS moves and scales them together
-    // even if the transformation does not trigger a resize or another frame.
     layer.hidden = false;
-    const { placement, column } = question;
-    const point =
-      drag ??
-      (!column && placement.kind === 'map'
-        ? camera.project(placement.u, placement.v, 0, { x: 0, y: 0 })
-        : null);
-    pin.hidden = !!point && !drag && !inside(camera, point);
     layer.style.visibility = '';
-    if (!pin.hidden) {
-      pin.style.left = point ? (point.x * 100) / camera.widthCss + '%' : '54px';
-      pin.style.top = point ? (point.y * 100) / camera.heightCss + '%' : column ? '148px' : '100px';
-      if (focused) {
-        const rect = surface.getBoundingClientRect();
-        const x = rect.left + (focused.x * rect.width) / camera.widthCss;
-        const y = rect.top + (focused.y * rect.height) / camera.heightCss;
-        const covers = (bounds: DOMRect) =>
-          x >= bounds.left - 8 &&
-          x <= bounds.right + 8 &&
-          y >= bounds.top - 8 &&
-          y <= bounds.bottom + 8;
-        if (
-          covers(card.getBoundingClientRect()) ||
-          (column && covers(columnPanel.getBoundingClientRect()))
-        ) {
-          layer.style.visibility = 'hidden';
-        }
+    positionCard(frame, question, drag, clipToMap(camera.widthCss, assets));
+    if (focused && !pin.hidden) {
+      const rect = surface.getBoundingClientRect();
+      const x = rect.left + (focused.x * rect.width) / camera.widthCss;
+      const y = rect.top + (focused.y * rect.height) / camera.heightCss;
+      const covers = (bounds: DOMRect) =>
+        x >= bounds.left - 8 &&
+        x <= bounds.right + 8 &&
+        y >= bounds.top - 8 &&
+        y <= bounds.bottom + 8;
+      if (
+        covers(card.getBoundingClientRect()) ||
+        (question.column && covers(columnPanel.getBoundingClientRect()))
+      ) {
+        layer.style.visibility = 'hidden';
       }
     }
     if (!showLines || pin.hidden || !question.targets.length) {
@@ -118,8 +166,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       }
       return;
     }
-    const from = origin(frame);
-    svg.style.visibility = inside(camera, from) ? '' : 'hidden';
+    svg.style.visibility = inside(camera, origin) ? '' : 'hidden';
     // Dragging or changing the card on a stationary map only moves the origins.
     if (linkedFrame !== frame || linkedTargets !== question.targets) {
       ends.clear();
@@ -150,8 +197,8 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         svg.append(line);
         lines.set(id, line);
       }
-      line.x1.baseVal.value = from.x;
-      line.y1.baseVal.value = from.y;
+      line.x1.baseVal.value = origin.x;
+      line.y1.baseVal.value = origin.y;
       line.x2.baseVal.value = to.x;
       line.y2.baseVal.value = to.y;
     }
@@ -172,6 +219,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     origin,
     draw,
     outline,
+    card,
     marker,
     field,
     box,

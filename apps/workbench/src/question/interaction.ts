@@ -47,6 +47,7 @@ export function connectQuestion(
   let rejected: number | null = null;
   let question: Question;
   let lines = false;
+  let assets: HTMLElement | null = null;
   let available: Availability | undefined;
   let gesture: Gesture | null = null;
   let hover = engine.interaction.hoveredId;
@@ -70,7 +71,7 @@ export function connectQuestion(
   function draw(frame: Frame) {
     const id = focus.marker(frame.camera);
     const target = id && anchors.exact(frame, id);
-    view.draw(frame, question, lines, gesture?.drag ?? null, target || null);
+    view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
   }
 
   function matches(frame: Frame, action: Gesture) {
@@ -183,7 +184,7 @@ export function connectQuestion(
     }
     const capture = drag ? marker : field;
     const start = view.local(frame, event.clientX, event.clientY);
-    const anchor = drag ? view.origin(frame) : start;
+    const anchor = drag ? view.origin : start;
     gesture.contact = {
       start,
       pointer: pointerId,
@@ -337,7 +338,7 @@ export function connectQuestion(
   });
   observer.observe(surface);
   observer.observe(layer);
-  observer.observe(marker);
+  observer.observe(view.card);
   const stop = session.watchPresentation(() => {
     clearedHover = false;
     refresh();
@@ -353,9 +354,13 @@ export function connectQuestion(
   }
   const unsubscribe = visit.ownsScene() ? engine.interaction.subscribe(onInteraction) : null;
   return {
-    display(next: Question, showLines: boolean) {
+    display(next: Question, showLines: boolean, panel: HTMLElement | null) {
       question = next;
       lines = showLines;
+      assets = panel;
+      if (assets && gesture && !gesture.contact) {
+        return cancel();
+      }
       refresh();
     },
     cancel,

@@ -10,13 +10,14 @@ interface Props {
   visit: QuestionVisit;
   store: QuestionStore;
   tools: HTMLDivElement | null;
+  footer: HTMLDivElement | null;
   revealMap: () => void;
 }
 
 const documentation = 'https://github.com/docouno/StrateGL/blob/main/docs/workbench.md';
 const title = 'Check deadlines';
 
-export function MapQuestion({ session, visit, store, tools, revealMap }: Props) {
+export function MapQuestion({ session, visit, store, tools, footer, revealMap }: Props) {
   const [{ question, warning }, setRecord] = useState(() => store.read(visit.anchors.has));
   const { enabled, targets, column, placement, orientation, size, action } = question;
   const [lines, setLines] = useState(false);
@@ -54,16 +55,16 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
   }, [enabled, revealMap, save, session, visit]);
 
   useLayoutEffect(() => {
-    commands.current?.display(question, lines);
+    commands.current?.display(question, lines, tools ? null : (footer?.closest('aside') ?? null));
   });
 
   // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
     const active = document.activeElement;
-    if (message && active && tools?.contains(active)) {
+    if ((message || warning) && active && tools?.contains(active)) {
       active.scrollIntoView({ block: 'nearest' });
     }
-  }, [message, tools]);
+  }, [message, warning, tools]);
 
   function change(patch: Partial<Question>) {
     commands.current?.cancel();
@@ -101,7 +102,6 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
         />
         Show question
       </label>
-      {warning && <p role="alert">{warning}</p>}
       {enabled && (
         <>
           <fieldset>
@@ -225,15 +225,16 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
     </div>
   );
 
-  const drawer = tools?.closest('aside');
   const status = (
     <div className="question-message" role="status">
       {message}
+      {warning && <div role="alert">{warning}</div>}
     </div>
   );
   return (
     <>
       {tools && createPortal(toolsView, tools)}
+      {(enabled || (tools && warning)) && (footer ? createPortal(status, footer) : status)}
       {enabled && (
         <>
           {createPortal(
@@ -276,7 +277,6 @@ export function MapQuestion({ session, visit, store, tools, revealMap }: Props) 
             </div>,
             session.host,
           )}
-          {drawer ? createPortal(status, drawer) : status}
           <dialog
             ref={dialog}
             className="question-details"
