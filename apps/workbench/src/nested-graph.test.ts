@@ -28,17 +28,14 @@ const engine = vi.hoisted(() => ({
       engine.interaction.hoveredId = id;
     }),
     installation: null as object | null,
-    getTarget:
-      vi.fn<
-        (
-          id: string,
-        ) => {
-          kind: 'container';
-          storage: 'snapshot';
-          geometryRevision: number;
-          fragmentIds: string[];
-        } | null
-      >(),
+    getTarget: vi.fn<
+      (id: string) => {
+        kind: 'container';
+        storage: 'snapshot';
+        geometryRevision: number;
+        fragmentIds: string[];
+      } | null
+    >(),
   },
   fitBounds: vi.fn(),
   highlightedEdgeId: null as string | null,
