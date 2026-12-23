@@ -968,6 +968,55 @@ export function installEngine(
     }
   }
 
+  function runBoth(first: () => void, second: () => void): void {
+    let failed = false;
+    let primary: unknown;
+    try {
+      first();
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
+      second();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        primary = error;
+      }
+    }
+    if (failed) {
+      throw primary;
+    }
+  }
+
+  let pendingInstall:
+    | {
+        readonly editor: PlacementEditor;
+        readonly deliver: () => void;
+      }
+    | undefined;
+
+  function flushPendingInstall(): void {
+    const pending = pendingInstall;
+    if (!pending) {
+      return;
+    }
+    pendingInstall = undefined;
+    if (!disposed && !backendFailed() && placement.editor === pending.editor) {
+      pending.deliver();
+    }
+  }
+
+  function publishPendingScene(publish?: () => void): void {
+    const active = publish ?? presentation?.publishScene;
+    if (active) {
+      runBoth(flushPendingInstall, active);
+    } else {
+      flushPendingInstall();
+    }
+  }
+
   function notifyState(state: RenderBackendState): void {
     if (state === 'ready') {
       graphHost.onBackendReady();
@@ -995,7 +1044,7 @@ export function installEngine(
       if (state === 'ready') {
         // A replacement may have arrived before startup or during replay.
         // A subscriber can issue fresh GPU writes only after this handoff.
-        presentation?.publishScene();
+        publishPendingScene();
       } else if (state === 'failed') {
         graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
       }
@@ -1040,68 +1089,90 @@ export function installEngine(
   }
 
   function flushStateNotification(): void {
-    try {
-      // An abort listener can call dispose while an earlier batch is
-      // unwinding. Finish every detached request before notifying the host.
-      if (stateNotification === 'failed') {
-        finishRevocations();
-      }
-      graphHost.flushFailure();
-    } finally {
-      try {
-        if (stateNotification !== undefined) {
-          flushBackendState();
-        }
-      } finally {
-        flushInput();
-      }
-    }
+    // An abort listener can call dispose while an earlier batch is
+    // unwinding. Finish every detached request before notifying the host.
+    runBoth(
+      () =>
+        runBoth(
+          () => {
+            if (stateNotification === 'failed') {
+              finishRevocations();
+            }
+          },
+          () => graphHost.flushFailure(),
+        ),
+      () =>
+        runBoth(
+          () => {
+            if (stateNotification !== undefined) {
+              flushBackendState();
+            }
+          },
+          () => flushInput(),
+        ),
+    );
   }
 
   function flushBackendState(): void {
     // Leave the terminal event queued during teardown. A nested dispose
     // must deliver it before removing the surface and reporting disposal.
-    try {
-      if (stateNotification === 'failed' && !graphHost.active) {
-        if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
-          revoke(undefined, false, true);
-        } else if (scene) {
-          releaseScene(undefined, undefined, null, true);
-        }
-      }
-    } finally {
-      const state = stateNotification;
-      if (state !== undefined) {
-        stateNotification = undefined;
-        if (state === 'failed' && !controller) {
-          // A failure can interrupt the handoff to a new controller.
-          interaction = createInteractionSlot(false);
-        }
-        try {
-          deliverState(state);
-        } finally {
-          if (state === 'failed') {
-            presentation?.flush();
+    runBoth(
+      () => {
+        if (stateNotification === 'failed' && !graphHost.active) {
+          if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
+            revoke(undefined, false, true);
+          } else if (scene) {
+            releaseScene(undefined, undefined, null, true);
           }
         }
-      }
-    }
+      },
+      () => {
+        const state = stateNotification;
+        if (state !== undefined) {
+          stateNotification = undefined;
+          if (state === 'failed' && !controller) {
+            // A failure can interrupt the handoff to a new controller.
+            interaction = createInteractionSlot(false);
+          }
+          runBoth(
+            () => deliverState(state),
+            () => {
+              if (state === 'failed') {
+                presentation?.flush();
+              }
+            },
+          );
+        }
+      },
+    );
   }
 
   function mutate<T>(fn: () => T): T {
     mutationDepth++;
+    let failed = false;
+    let primary: unknown;
+    let result!: T;
     try {
-      return fn();
-    } finally {
-      mutationDepth--;
-      if (mutationDepth === 0) {
-        try {
-          flushStateNotification();
-        } finally {
-          scheduleFrame();
+      result = fn();
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    mutationDepth--;
+    if (mutationDepth === 0) {
+      try {
+        runBoth(flushStateNotification, scheduleFrame);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          primary = error;
         }
       }
     }
+    if (failed) {
+      throw primary;
+    }
+    return result;
   }
 
   function mutatePages(update: () => void): void {
@@ -2166,6 +2237,7 @@ export function installEngine(
     const previous = scene;
     detachInput(true);
     scene = null;
+    pendingInstall = undefined;
     placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
@@ -2414,12 +2486,22 @@ export function installEngine(
 
     let installed: PlacementEditor | null = null;
     let bound = false;
-    let notified = false;
-    function notifyInstalled(): void {
-      if (notified || !bound || !installed) {
+    let delivered = false;
+    function deliverInstalled(): void {
+      if (
+        delivered ||
+        !bound ||
+        !installed ||
+        disposed ||
+        backendFailed() ||
+        placement.editor !== installed
+      ) {
         return;
       }
-      notified = true;
+      delivered = true;
+      if (pendingInstall?.editor === installed) {
+        pendingInstall = undefined;
+      }
       next.placementOptions?.onInstall?.(installed);
     }
 
@@ -2448,6 +2530,7 @@ export function installEngine(
         revoke();
         return;
       }
+      bound = true;
       highlights = nextHighlights;
       if (debug !== initialDebug) {
         nextHighlights.setDebug(debug);
@@ -2457,31 +2540,17 @@ export function installEngine(
       }
       if (!changingPack) {
         // Contours belong to the same upload. When the renderer is still
-        // starting, update the active item without waiting for a future task.
-        if (renderer.state === 'ready') {
+        // starting or its context is already lost, update the active item
+        // without waiting for a future task.
+        const ready = renderer.state === 'ready' && !renderer.contextLost;
+        if (!current()) {
+          return;
+        }
+        if (ready) {
           presentation!.flushHighlights();
         } else {
-          bound = true;
           const active = presentation!;
-          let failed = false;
-          let primary: unknown;
-          try {
-            notifyInstalled();
-          } catch (error) {
-            failed = true;
-            primary = error;
-          }
-          try {
-            active.flush();
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              primary = error;
-            }
-          }
-          if (failed) {
-            throw primary;
-          }
+          runBoth(deliverInstalled, () => active.flush());
         }
       }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
@@ -2512,6 +2581,7 @@ export function installEngine(
       scene = next;
       if (!changingPack) {
         installed = placement.install();
+        pendingInstall = installed ? { editor: installed, deliver: deliverInstalled } : undefined;
       }
       if (next.drawing && replacingSnapshot) {
         camera.setViewMode('plan');
@@ -2574,34 +2644,16 @@ export function installEngine(
           next.install(renderer);
           if (current()) {
             bindInteraction();
-            bound = true;
           }
         },
         false,
-        () => {
-          let failed = false;
-          let primary: unknown;
-          try {
-            notifyInstalled();
-          } catch (error) {
-            failed = true;
-            primary = error;
-          }
-          try {
-            publish();
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              primary = error;
-            }
-          }
-          if (failed) {
-            throw primary;
-          }
-        },
+        () => publishPendingScene(publish),
       );
+      if (!changingPack) {
+        deliverInstalled();
+      }
     });
-    return installed;
+    return delivered ? installed : null;
   }
 
   function readyPyramid(): PyramidState {
@@ -3695,9 +3747,11 @@ export function installEngine(
     // User-supplied options and DOM hooks can cancel or move the host
     // during installation. Roll back before exposing any live callbacks.
     startup?.validate();
-    published = true;
     if (scene?.kind === 'explicit' && placement.editor && !backendFailed()) {
       scene.placementOptions?.onInstall?.(placement.editor);
+    }
+    if (!disposed) {
+      published = true;
     }
   } catch (error) {
     close();

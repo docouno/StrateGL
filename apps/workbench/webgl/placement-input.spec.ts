@@ -924,6 +924,134 @@ test('cancels an armed click if canMove translates the surface without resizing'
   });
 });
 
+test('cancels a direct drag release without pointermove if canMove translates the surface', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { host, engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let calls = 0;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (++calls === 2) {
+            host.style.transform = 'translateY(-96px)';
+          }
+          return true;
+        },
+      },
+    });
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 48 }, 0);
+    step();
+  });
+  const start = await point(page, 1.5, 1.5);
+  const occupied = await point(page, 3.5, 1.5);
+  await page.evaluate(
+    ({ from, to }) => {
+      const surface = window.runtimeLab.canvas.parentElement!;
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 1,
+          clientX: from.x,
+          clientY: from.y,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 0,
+          clientX: to.x,
+          clientY: to.y,
+        }),
+      );
+    },
+    { from: start, to: occupied },
+  );
+  await step(page);
+  expect(await state(page)).toMatchObject({
+    revision: 0,
+    count: 0,
+    changes: [],
+  });
+});
+
+for (const trigger of ['blur', 'pointercancel'] as const) {
+  test(`clears hover even if onPreview throws during ${trigger}`, async ({ page }) => {
+    await placementPage(page, { count: 4 });
+    await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const prev = options.onPreview;
+      (window as unknown as { __previewThrows: number }).__previewThrows = 0;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          onPreview(p) {
+            prev?.(p);
+            if (p?.reason === 'cancelled' || p === null) {
+              (window as unknown as { __previewThrows: number }).__previewThrows++;
+              throw new Error('preview threw');
+            }
+          },
+        },
+      });
+      step();
+    });
+    const start = await point(page, 1.5, 1.5);
+    const over = await point(page, 3.5, 1.5);
+    await drag(page, start, over);
+    await step(page);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n1');
+    const result = await page.evaluate((trigger) => {
+      const { engine, canvas, step } = window.runtimeLab;
+      const surface = canvas.parentElement!;
+      // Catch uncaught DOM listener error so pageerror does not fail the test.
+      const ignore = (event: ErrorEvent) => event.preventDefault();
+      window.addEventListener('error', ignore);
+      try {
+        if (trigger === 'blur') {
+          const button = document.createElement('button');
+          document.body.append(button);
+          button.focus();
+          button.remove();
+        } else {
+          surface.dispatchEvent(
+            new PointerEvent('pointercancel', {
+              bubbles: true,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+            }),
+          );
+        }
+      } finally {
+        window.removeEventListener('error', ignore);
+      }
+      step();
+      step();
+      return {
+        hoveredId: engine.interaction.hoveredId,
+        active: engine.placement!.cancel(),
+        throws: (window as unknown as { __previewThrows: number }).__previewThrows,
+      };
+    }, trigger);
+    expect(result).toEqual({ hoveredId: null, active: false, throws: 2 });
+  });
+}
+
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });
   const from = await point(page, 1.5, 1.5, 1.64175);

@@ -232,7 +232,7 @@ test('binds onInstall synchronously before subscribers and skips superseded uplo
       threwPlacementError = error instanceof api.PlacementError && error.code === 'invalid-initial';
     }
 
-    // Superseded during GPU upload before bindInteraction skips onInstall and returns null.
+    // Superseded during GPU upload skips onInstall and returns null.
     let supersededCalled = false;
     const write = gl.bufferData.bind(gl);
     Object.defineProperty(gl, 'bufferData', {
@@ -253,11 +253,8 @@ test('binds onInstall synchronously before subscribers and skips superseded uplo
       },
     });
 
-    const supersededStale =
-      supersededReturned !== null &&
-      supersededReturned !== engine.placement &&
-      !supersededReturned.begin('n0').ok &&
-      engine.placement?.save().baseKey === 'winner';
+    const supersededNull =
+      supersededReturned === null && engine.placement?.save().baseKey === 'winner';
 
     // When onInstall throws, primary error wins while subscribers still finish publishing.
     const installFailure = new Error('install failed');
@@ -330,7 +327,7 @@ test('binds onInstall synchronously before subscribers and skips superseded uplo
       invalidCalled,
       threwPlacementError,
       supersededCalled,
-      supersededStale,
+      supersededNull,
       winnerKey: engine.getStats().state === 'disposed' ? 'disposed' : 'live',
       subscriberAfterThrow,
       primaryErrorWon,
@@ -344,12 +341,441 @@ test('binds onInstall synchronously before subscribers and skips superseded uplo
     invalidCalled: false,
     threwPlacementError: true,
     supersededCalled: false,
-    supersededStale: true,
+    supersededNull: true,
     winnerKey: 'disposed',
     subscriberAfterThrow: true,
     primaryErrorWon: true,
     mountMatched: true,
     disposedCleanly: true,
+  });
+});
+
+test('keeps onInstall delivery exact across WorldPack, context loss, revocation and errors', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate(async () => {
+    const { engine, host, gl, api, layout, step, ticks } = window.runtimeLab;
+    const { scene, options, graph } = window.placementLab;
+
+    // 1. Nested setWorldPack during bufferData preserves onInstall before subscribers.
+    const packOrder: string[] = [];
+    let packEditor: unknown = null;
+    const stopPack = engine.interaction.subscribe(() => {
+      packOrder.push('subscriber:' + (packEditor === engine.placement));
+    });
+    const write1 = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof write1>) {
+        write1(...args);
+        Object.defineProperty(gl, 'bufferData', { value: write1 });
+        engine.setWorldPack(api.Prisms);
+      },
+    });
+    const packReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'pack-preserved',
+        onInstall(editor) {
+          packEditor = editor;
+          packOrder.push('onInstall:' + (editor === engine.placement));
+        },
+      },
+    });
+    stopPack();
+    step();
+
+    // 2. setScene(null) during bufferData skips onInstall and returns null.
+    let clearedInstallCalled = false;
+    const write2 = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof write2>) {
+        write2(...args);
+        Object.defineProperty(gl, 'bufferData', { value: write2 });
+        engine.setScene(null);
+      },
+    });
+    const clearedReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'cleared-upload',
+        onInstall() {
+          clearedInstallCalled = true;
+        },
+      },
+    });
+
+    // 3. Final isContextLost() replacement skips outer onInstall; WorldPack keeps onInstall before subscriber.
+    engine.setScene(scene, { placement: { ...options, baseKey: 'before-lost-hook' } });
+    step();
+    const finalOrder: string[] = [];
+    const getErr = gl.getError.bind(gl);
+    const isLost = gl.isContextLost.bind(gl);
+    Object.defineProperty(gl, 'getError', {
+      configurable: true,
+      value() {
+        const err = getErr();
+        Object.defineProperty(gl, 'getError', { value: getErr });
+        Object.defineProperty(gl, 'isContextLost', {
+          configurable: true,
+          value() {
+            Object.defineProperty(gl, 'isContextLost', { value: isLost });
+            engine.setScene(scene, {
+              placement: {
+                ...options,
+                baseKey: 'final-winner',
+                onInstall(editor) {
+                  finalOrder.push('winner:' + (editor === engine.placement));
+                },
+              },
+            });
+            return isLost();
+          },
+        });
+        return err;
+      },
+    });
+    const stopFinal = engine.interaction.subscribe(() => {
+      finalOrder.push('sub:' + engine.placement?.save().baseKey);
+    });
+    const finalOuterReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'final-outer',
+        onInstall() {
+          finalOrder.push('outer');
+        },
+      },
+    });
+    stopFinal();
+    step();
+
+    // 4. onChange installing a new scene then WorldPack or null delivers onInstall while live, never stale.
+    const onChangeEvents: string[] = [];
+    const onChangeEditor = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'onchange-base',
+        onChange() {
+          const next = engine.setScene(scene, {
+            placement: {
+              ...options,
+              baseKey: 'onchange-next',
+              onInstall(editor) {
+                onChangeEvents.push(
+                  'install:' + (editor === engine.placement) + ':' + editor.save().baseKey,
+                );
+              },
+            },
+          });
+          onChangeEvents.push('returned:' + (next === engine.placement));
+          engine.setWorldPack(api.Prisms);
+          engine.setScene(null);
+        },
+      },
+    })!;
+    step();
+    onChangeEditor.move('n0', { explicitContainerId: 'root', localU: 1, localV: 19 });
+    step();
+
+    // 5. Primary error preservation: onInstall + outgoing onPreview(null), and onChange + deferred subscriber.
+    const installPrimary = new Error('install primary');
+    const previewSecondary = new Error('preview secondary');
+    let previewCleared = false;
+    const activeEditor = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'err-prev',
+        onPreview(p) {
+          if (p === null) {
+            previewCleared = true;
+            throw previewSecondary;
+          }
+        },
+      },
+    })!;
+    step();
+    if (!activeEditor.begin('n0').ok) {
+      throw new Error('Expected begin');
+    }
+    let installPrimaryWon = false;
+    try {
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          baseKey: 'err-next',
+          onInstall() {
+            throw installPrimary;
+          },
+        },
+      });
+    } catch (error) {
+      installPrimaryWon = error === installPrimary;
+    }
+    step();
+
+    const changePrimary = new Error('change primary');
+    let deferredSubRan = false;
+    let changePrimaryWon = false;
+    const changeHost = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'change-err',
+        onChange() {
+          const stopSub = engine.interaction.subscribe(() => {
+            stopSub();
+            deferredSubRan = true;
+            throw new Error('deferred subscriber secondary');
+          });
+          engine.setScene(scene, { placement: { ...options, baseKey: 'change-err-next' } });
+          throw changePrimary;
+        },
+      },
+    })!;
+    step();
+    try {
+      changeHost.move('n0', { explicitContainerId: 'root', localU: 1, localV: 19 });
+    } catch (error) {
+      changePrimaryWon = error === changePrimary;
+    }
+    step();
+
+    // 6. Pre-event and mid-upload loseContext() deliver onInstall synchronously once and subscribers on restore.
+    const canvas = window.runtimeLab.canvas;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const lostOrder: string[] = [];
+    const stopLost = engine.interaction.subscribe(() => {
+      lostOrder.push('sub:' + (engine.placement?.save().baseKey ?? 'none'));
+    });
+    const lostEvent1 = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    const lostReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'pre-event-lost',
+        onInstall(editor) {
+          lostOrder.push('install:' + (editor === engine.placement));
+        },
+      },
+    });
+    const lostImmediate = lostReturned !== null && lostReturned === engine.placement;
+    await lostEvent1;
+    await ticks(2);
+    const restoredEvent1 = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    ext.restoreContext();
+    await restoredEvent1;
+    await ticks(2);
+    step();
+    stopLost();
+    const lostAfterRestore =
+      engine.placement === lostReturned && engine.getStats().state === 'ready';
+
+    const midLostOrder: string[] = [];
+    const stopMidLost = engine.interaction.subscribe(() => {
+      midLostOrder.push('sub:' + (engine.placement?.save().baseKey ?? 'none'));
+    });
+    const lostEvent2 = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    const writeLost = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof writeLost>) {
+        writeLost(...args);
+        Object.defineProperty(gl, 'bufferData', { value: writeLost });
+        ext.loseContext();
+      },
+    });
+    const midLostReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'mid-upload-lost',
+        onInstall(editor) {
+          midLostOrder.push('install:' + (editor === engine.placement));
+        },
+      },
+    });
+    const midLostImmediate = midLostReturned !== null && midLostReturned === engine.placement;
+    await lostEvent2;
+    await ticks(2);
+    const restoredEvent2 = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    ext.restoreContext();
+    await restoredEvent2;
+    await ticks(2);
+    step();
+    stopMidLost();
+    const midLostAfterRestore =
+      engine.placement === midLostReturned && engine.getStats().state === 'ready';
+
+    // 7. OUT_OF_MEMORY during upload skips onInstall and returns null; mount() onInstall throw emits no disposed state.
+    const oomHost = document.createElement('div');
+    oomHost.style.width = '320px';
+    oomHost.style.height = '240px';
+    host.parentElement!.append(oomHost);
+    const oomScene = layout.packScene(graph);
+    let resolveOomReady: (() => void) | undefined;
+    const oomReady = new Promise<void>((resolve) => {
+      resolveOomReady = resolve;
+    });
+    const oomEngine = api.mount(oomHost, {
+      scene: oomScene,
+      onStateChange(s) {
+        if (s === 'ready') {
+          resolveOomReady?.();
+        }
+      },
+    });
+    if (oomEngine.getStats().state !== 'ready') {
+      await oomReady;
+    }
+    const oomGl = oomHost.querySelector('canvas')!.getContext('webgl2')!;
+    const realErr = oomGl.getError.bind(oomGl);
+    let oomCalled = false;
+    Object.defineProperty(oomGl, 'getError', {
+      configurable: true,
+      value() {
+        Object.defineProperty(oomGl, 'getError', { value: realErr });
+        return oomGl.OUT_OF_MEMORY;
+      },
+    });
+    const oomReturned = oomEngine.setScene(oomScene, {
+      placement: {
+        ...options,
+        baseKey: 'oom',
+        onInstall() {
+          oomCalled = true;
+        },
+      },
+    });
+    const oomState = oomEngine.getStats().state;
+    oomEngine.dispose();
+    oomHost.remove();
+
+    const mountHost = document.createElement('div');
+    mountHost.style.width = '320px';
+    mountHost.style.height = '240px';
+    host.parentElement!.append(mountHost);
+    const mountStates: string[] = [];
+    const mountPrimary = new Error('mount install failed');
+    let mountPrimaryWon = false;
+    try {
+      api.mount(mountHost, {
+        scene: layout.packScene(graph),
+        onStateChange(s) {
+          mountStates.push(s);
+          if (s === 'disposed') {
+            throw new Error('disposed secondary');
+          }
+        },
+        placement: {
+          ...options,
+          baseKey: 'mount-fail',
+          onInstall() {
+            throw mountPrimary;
+          },
+        },
+      });
+    } catch (error) {
+      mountPrimaryWon = error === mountPrimary;
+    }
+    mountHost.remove();
+
+    // Verify setGraph during bufferData also skips onInstall and returns null.
+    let graphInstallCalled = false;
+    const write3 = gl.bufferData.bind(gl);
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof write3>) {
+        write3(...args);
+        Object.defineProperty(gl, 'bufferData', { value: write3 });
+        engine.setGraph(
+          {
+            input: {
+              containers: [{ id: 'root', parentId: null }],
+              nodes: [],
+              landmarks: [],
+              edges: [],
+            },
+            version: { source: 'test', view: 'v1', data: 'd1', access: 'a1', layout: 'l1' },
+          },
+          { lod: { maxInstances: 32_000 } },
+        );
+      },
+    });
+    const graphReturned = engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'graph-superseded',
+        onInstall() {
+          graphInstallCalled = true;
+        },
+      },
+    });
+    engine.revokeGraph();
+    engine.setScene(scene, { placement: options });
+    step();
+
+    return {
+      packOrder,
+      packReturnedLive: packReturned !== null && packReturned === packEditor,
+      clearedInstallCalled,
+      clearedReturnedNull: clearedReturned === null,
+      graphInstallCalled,
+      graphReturnedNull: graphReturned === null,
+      finalOrder,
+      finalOuterNull: finalOuterReturned === null,
+      onChangeEvents,
+      previewCleared,
+      installPrimaryWon,
+      deferredSubRan,
+      changePrimaryWon,
+      lostOrder,
+      lostImmediate,
+      lostAfterRestore,
+      midLostOrder,
+      midLostImmediate,
+      midLostAfterRestore,
+      oomCalled,
+      oomReturnedNull: oomReturned === null,
+      oomState,
+      mountStates,
+      mountPrimaryWon,
+    };
+  });
+
+  expect(result).toEqual({
+    packOrder: ['onInstall:true', 'subscriber:true'],
+    packReturnedLive: true,
+    clearedInstallCalled: false,
+    clearedReturnedNull: true,
+    graphInstallCalled: false,
+    graphReturnedNull: true,
+    finalOrder: ['winner:true', 'sub:final-winner'],
+    finalOuterNull: true,
+    onChangeEvents: ['install:true:onchange-next', 'returned:true'],
+    previewCleared: true,
+    installPrimaryWon: true,
+    deferredSubRan: true,
+    changePrimaryWon: true,
+    lostOrder: ['install:true', 'sub:pre-event-lost'],
+    lostImmediate: true,
+    lostAfterRestore: true,
+    midLostOrder: ['install:true', 'sub:mid-upload-lost'],
+    midLostImmediate: true,
+    midLostAfterRestore: true,
+    oomCalled: false,
+    oomReturnedNull: true,
+    oomState: 'failed',
+    mountStates: [],
+    mountPrimaryWon: true,
   });
 });
 
@@ -899,8 +1325,9 @@ for (const observer of ['upload', 'frame request'] as const) {
         step();
         return {
           during,
-          minted: installed === published,
-          revision: installed!.revision,
+          superseded: installed === null,
+          publishedRevision: published!.revision,
+          publishedStale: published!.begin('n0'),
           requests,
           after: position(),
           key: current.save().baseKey,
@@ -912,8 +1339,9 @@ for (const observer of ['upload', 'frame request'] as const) {
     );
     expect(result).toEqual({
       during: [19, 19],
-      minted: true,
-      revision: 1,
+      superseded: observer === 'upload',
+      publishedRevision: 1,
+      publishedStale: { ok: false, reason: 'stale' },
       requests: 1,
       after: [1, 1],
       key: 'nested',

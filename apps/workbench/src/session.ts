@@ -120,13 +120,15 @@ export function openSession(
   let selecting: { plan: Plan; step: string | undefined; request: number } | undefined;
   let highlighting: PlanState | undefined;
 
+  let mountedEngine: Engine | undefined;
+
   function placementFor(settings: Settings) {
     if (settings.scene !== 'placement') {
       return null;
     }
     const own = createPlacementDemo(
       settings.edit,
-      () => engine,
+      () => mountedEngine,
       () => {
         if (active && demo === own && source?.kind === 'placed') {
           if (own.installed) {
@@ -510,7 +512,7 @@ export function openSession(
       }
     },
   } satisfies Omit<EngineOptions, 'scene' | 'graph'>;
-  const engine: Engine = install((placement) => {
+  const engine: Engine = (mountedEngine = install((placement) => {
     const first = prepared!;
     if (first.kind === 'diagram') {
       return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
@@ -528,7 +530,7 @@ export function openSession(
               ...(placement && { placement }),
             }),
     });
-  });
+  }));
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 

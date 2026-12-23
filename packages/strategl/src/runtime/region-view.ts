@@ -168,6 +168,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       view.clear();
       view.level = selection.level;
       let mask = 0;
+      let hasPrimary = false;
       view.detailChanged = false;
       // Share this order with picking, including speculative hover before drawing.
       const { active } = view;
@@ -186,6 +187,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         }
         const owner = index.slots.get(region.id)!;
         if (region.kind === 'primary') {
+          hasPrimary = true;
           const parentId = snapshot.containers[owner]!.parentId;
           targets.add(owner, parentId === null ? -1 : (index.slots.get(parentId) ?? -1));
         }
@@ -213,7 +215,9 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       }
       view.detail =
         mask === 0
-          ? 'empty'
+          ? hasPrimary
+            ? 'summary'
+            : 'empty'
           : mask === 1
             ? 'summary'
             : mask === 2

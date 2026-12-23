@@ -540,7 +540,28 @@ main:has(> .placement-panel) {
     max-height: 100%;
     padding-block: 4px;
   }
-  .placement-panel .choices button {
+  .panel.open {
+    top: 4px;
+    bottom: 4px;
+  }
+  .panel nav {
+    padding: 2px;
+  }
+  .panel nav button {
+    padding: 2px 8px;
+    font-size: 12px;
+    line-height: 1.2;
+  }
+  .panel nav .close {
+    padding: 0 8px;
+    font-size: 15px;
+    line-height: 1.2;
+  }
+  .controls section {
+    padding: 6px 12px;
+  }
+  .placement-panel .choices button,
+  .controls .placement-actions .choices button {
     padding-block: 2px;
   }
   .placement-panel ~ .perf-hud:focus-within {

@@ -527,11 +527,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     x: number,
     y: number,
     dragging: boolean,
+    releasing = false,
   ): { readonly over: SurfaceSample | null; readonly notified: boolean } | undefined {
     if (!current(s)) {
       return;
     }
     input.remember(x, y);
+    let initial: Destination | undefined;
     if (s.phase === 'pressed') {
       const original = sample(s, s.x!, s.y!);
       if (
@@ -542,6 +544,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       ) {
         finish(s, 'cancelled');
         return;
+      }
+      if (releasing) {
+        initial = locate(s, sample(s, x, y));
+        if (!current(s)) {
+          return;
+        }
       }
       s.phase = 'drag';
       if (!host.allow(s.nodeId)) {
@@ -560,7 +568,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     s.y = y;
     const over = sample(s, x, y);
     const next = locate(s, over);
-    if (s.choice && !sameDestination(s.choice, next)) {
+    if (
+      (s.choice && !sameDestination(s.choice, next)) ||
+      (initial && !sameDestination(initial, next))
+    ) {
       finish(s, 'cancelled');
       return;
     }
@@ -640,7 +651,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           detach();
           return;
         }
-        const sampled = travel(s, x, y, dragging);
+        const sampled = travel(s, x, y, dragging, true);
         if (!current(s)) {
           return;
         }

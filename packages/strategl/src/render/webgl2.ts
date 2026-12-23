@@ -663,9 +663,15 @@ function createBackend(
     // nested edits the complete set of pages, templates and overlays. Their
     // writes join the same queue behind the edit they observed.
     bindingOwner = active;
+    let failed = false;
+    let primary: unknown;
     try {
       batchSceneChunks(update, onlyIfMutated);
-    } finally {
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
       try {
         flushGpu(active);
       } catch (cause) {
@@ -673,6 +679,13 @@ function createBackend(
       } finally {
         releaseBindings(active);
       }
+    } catch (error) {
+      if (!failed) {
+        throw error;
+      }
+    }
+    if (failed) {
+      throw primary;
     }
   }
 

@@ -372,6 +372,7 @@ it('validates onInstall, orders stale ahead of unavailable in begin, and preserv
     },
   });
   let retireOnReady = false;
+  let retireOnBegin = false;
   let cleaned = false;
   const runtime = createPlacementRuntime({
     scene: () => scene,
@@ -383,7 +384,13 @@ it('validates onInstall, orders stale ahead of unavailable in begin, and preserv
       return true;
     },
     active: () => false,
-    begin: () => null,
+    begin() {
+      if (retireOnBegin) {
+        runtime.install();
+        return 'unavailable';
+      }
+      return null;
+    },
     cancel: () => false,
     publish(_binding, draft, accepted) {
       draft.commit();
@@ -394,6 +401,10 @@ it('validates onInstall, orders stale ahead of unavailable in begin, and preserv
   retireOnReady = true;
   expect(editor.begin('0')).toEqual({ ok: false, reason: 'stale' });
   retireOnReady = false;
+  const replaced = runtime.editor!;
+  retireOnBegin = true;
+  expect(replaced.begin('0')).toEqual({ ok: false, reason: 'stale' });
+  retireOnBegin = false;
   const next = runtime.editor!;
   expect(() =>
     runtime.move('0', x, {

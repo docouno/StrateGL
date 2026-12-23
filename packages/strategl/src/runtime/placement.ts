@@ -250,6 +250,9 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
           return refuseBegin('unavailable');
         }
         const reason = host.begin(nodeId);
+        if (owner !== editor) {
+          return refuseBegin('stale');
+        }
         return reason ? refuseBegin(reason) : OK_BEGIN;
       },
       cancel() {

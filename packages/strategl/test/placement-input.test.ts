@@ -300,6 +300,35 @@ it('cancels an armed press if synchronous canMove shifts the sampled destination
   expect(editor.revision).toBe(0);
 });
 
+it('cancels a direct drag release without move if canMove shifts the sampled destination', () => {
+  const { host, editor, input, pick, press, frame, events } = mountInput();
+  let shifted = false;
+  const originalPick = pick.getMockImplementation()!;
+  pick.mockImplementation((x, y) => (shifted ? originalPick(330, 330) : originalPick(x, y)));
+  let allowCalls = 0;
+  host.canMove = () => {
+    if (++allowCalls === 2) {
+      shifted = true;
+    }
+    return true;
+  };
+  // Press on n0 at (210, 210), then release directly over occupied n1 at (330, 210) with dragging=true.
+  const action = press(210, 210)!;
+  action.release(330, 210, true);
+  expect(input.active).toBe(false);
+  expect(events).toEqual([]);
+  expect(editor.revision).toBe(0);
+
+  // Positive control: without a shift, releasing directly over the free slot commits on the next frame.
+  shifted = false;
+  host.canMove = () => true;
+  const direct = press(210, 210)!;
+  direct.release(330, 330, true);
+  frame();
+  expect(input.active).toBe(false);
+  expect(editor.revision).toBe(1);
+});
+
 it('preserves the primary onPreview error when cancel cleanup also throws', () => {
   const { host, editor, input, events } = mountInput();
   const report = host.onPreview;

@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
-import type { PlacementEditor, ScreenPoint } from 'strategl';
+import { Prisms, type PlacementEditor, type ScreenPoint } from 'strategl';
 import type { LayoutTransaction, PlacementState } from 'strategl/layout';
 import { layoutGraph, packScene } from 'strategl/layout';
 import {
@@ -920,6 +920,7 @@ for (const width of [320, 760]) {
     // Keep the selected node summary accessible even while a storage alert is shown.
     const summary = actions(page).locator('.placement-feedback strong');
     await expect(summary).toBeVisible();
+    await expect(summary).toBeInViewport({ ratio: 1 });
     await expect(summary).toContainText('B · (3, 1) · Automatic');
     await toggle.focus();
     await expect(toggle).toBeFocused();
@@ -1382,6 +1383,159 @@ test('keeps the original view read-only when browser storage is inaccessible', a
   await page.getByLabel('Scene preset').selectOption('nested-graph');
   await waitIdle(page);
   await expect(actions(page)).toHaveCount(0);
+});
+
+test('keeps summary, alert and focused command visible simultaneously in open Controls at 760×150', async ({
+  page,
+}) => {
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  await select(page, points(await frame(page)).roof(3, 1), 'B');
+  await page.evaluate((name) => localStorage.removeItem(name), key);
+  await page.setViewportSize({ width: 760, height: 150 });
+  await waitIdle(page);
+  await named(page, 'Undo').click();
+  await position(page, 1, 1, false);
+  const choose = named(page, 'Choose destination');
+  await choose.focus();
+  await expect(choose).toBeFocused();
+  const visible = await page.evaluate(() => {
+    const scroll = document.querySelector('.controls-scroll')!.getBoundingClientRect();
+    const summary = document
+      .querySelector('.controls .placement-feedback strong')!
+      .getBoundingClientRect();
+    const alert = document
+      .querySelector('.controls .placement-feedback [role="alert"]')!
+      .getBoundingClientRect();
+    const button = document.activeElement!.getBoundingClientRect();
+    const inside = (rect: DOMRect) =>
+      rect.height > 0 && rect.top >= scroll.top - 0.5 && rect.bottom <= scroll.bottom + 0.5;
+    return {
+      summary: inside(summary),
+      alert: inside(alert),
+      button: inside(button),
+    };
+  });
+  expect(visible).toEqual({ summary: true, alert: true, button: true });
+});
+
+test('keeps Harbor usable across pre-event context loss, pack switch with nested error, and foreign error', async ({
+  page,
+}) => {
+  // 1. Pre-event loseContext() synchronously before switching preset to placement.
+  await openApp(page, 'scene=prisms-100&mode=plan&drawer=controls');
+  const extension = await page.evaluateHandle(() => {
+    const [gl] = window.appTrace.contexts;
+    const ext = gl!.getExtension('WEBGL_lose_context')!;
+    ext.loseContext();
+    const select = document.querySelector<HTMLSelectElement>('select')!;
+    select.value = 'placement';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return ext;
+  });
+  await page.waitForTimeout(80);
+  await extension.evaluate((ext) => ext.restoreContext());
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('ready');
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.losses = 0;
+    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+  });
+  await waitIdle(page);
+  await expect(actions(page)).toHaveCount(1);
+  await expect(named(page, 'Link')).toBeEnabled();
+  await position(page, 1, 1, false);
+
+  // 2. Saved revision 1 + nested setWorldPack during bufferData + nested PlacementError stays revision 1 with Undo.
+  await moveAcross(page);
+  const record = await raw(page);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  await page.evaluate(
+    ({ snapshot, wrongKey, pack }) => {
+      const engine = window.appTrace.engine!;
+      const [gl] = window.appTrace.contexts;
+      const write = gl!.bufferData.bind(gl);
+      Object.defineProperty(gl!, 'bufferData', {
+        configurable: true,
+        value(...args: Parameters<typeof write>) {
+          write(...args);
+          if (!engine.placement) {
+            return;
+          }
+          Object.defineProperty(gl!, 'bufferData', { value: write });
+          engine.setWorldPack(pack);
+          const stop = engine.interaction.subscribe(() => {
+            stop();
+            engine.setScene(snapshot, {
+              placement: {
+                baseKey: wrongKey,
+                initial: engine.placement!.save(),
+                canMove: () => true,
+              },
+            });
+          });
+        },
+      });
+    },
+    { snapshot: foreignHarbor(), wrongKey: 'incompatible-nested-key', pack: Prisms },
+  );
+  await preset.selectOption('placement');
+  await position(page, 5, 17, true);
+  await expect(named(page, 'Undo')).toBeEnabled();
+  expect(await raw(page)).toBe(record);
+
+  // 3. Foreign grid replacing Harbor during bufferData + foreign subscriber PlacementError must not clobber foreign editor.
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  const foreignCheck = await page.evaluateHandle(
+    ({ snapshot }) => {
+      const engine = window.appTrace.engine!;
+      const [gl] = window.appTrace.contexts;
+      let foreign: PlacementEditor | null = null;
+      const write = gl!.bufferData.bind(gl);
+      Object.defineProperty(gl!, 'bufferData', {
+        configurable: true,
+        value(...args: Parameters<typeof write>) {
+          write(...args);
+          if (!engine.placement) {
+            return;
+          }
+          Object.defineProperty(gl!, 'bufferData', { value: write });
+          const saved = engine.placement.save();
+          const stop = engine.interaction.subscribe(() => {
+            stop();
+            engine.setScene(snapshot, {
+              placement: {
+                baseKey: 'incompatible-foreign-key',
+                initial: saved,
+                canMove: () => true,
+              },
+            });
+          });
+          foreign = engine.setScene(snapshot, {
+            placement: {
+              baseKey: saved.baseKey,
+              initial: saved,
+              canMove: () => true,
+            },
+          });
+        },
+      });
+      return () => ({
+        withdrawn: engine.placement === null,
+        revision: foreign?.revision ?? -1,
+      });
+    },
+    { snapshot: foreignHarbor() },
+  );
+  await preset.selectOption('placement');
+  await expectWithdrawn(page, record);
+  expect(await foreignCheck.evaluate((read) => read())).toEqual({ withdrawn: true, revision: 1 });
 });
 
 test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({

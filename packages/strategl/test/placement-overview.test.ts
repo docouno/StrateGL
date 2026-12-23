@@ -13,7 +13,7 @@ import type { EditableSummaryPages } from '../src/runtime/summary-pages.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
-import { drawPrepared } from './lod-draws.js';
+import { drawPrepared, drawProbe } from './lod-draws.js';
 
 const world = compileWorldPack(Prisms);
 const origin = { u: 2 ** 48 + 3, v: -(2 ** 48) + 2 };
@@ -217,6 +217,28 @@ it('keeps an empty primary in the summary and target set', () => {
   const view = setup(8, []).show('leaves');
   expect(view.detail).toBe('summary');
   expect(view.targets.visible('field')).toBe(true);
+});
+
+it('reports summary detail when an open primary has only empty collapsed child groups', () => {
+  const layout = layoutGraph({
+    containers: [
+      { id: 'R', parentId: null },
+      ...Array.from({ length: 10 }, (_, i) => ({ id: 'B' + i, parentId: 'R' })),
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(layout);
+  const camera = createViewportCamera({ widthCss: 640, heightCss: 480 });
+  camera.setViewMode('plan');
+  camera.flyTo({ centerU: 7, centerV: 17.5, zoom: 3 }, 0);
+  const probe = drawProbe(snapshot);
+  const frame = probe.replay(camera, 1, 11)();
+  expect(frame.view.detail).toBe('summary');
+  expect(frame.view.targets.visible('R')).toBe(true);
+  expect(frame.choice.deferredExpansions).toBe(2);
+  expect(probe.groundAt(frame.ids, 7, 17.5).has('R')).toBe(true);
 });
 
 it('splits a shared population, follows a moving peak and re-elects it after a height patch', () => {

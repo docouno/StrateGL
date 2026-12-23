@@ -602,6 +602,28 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function runBoth(first: () => void, second: () => void): void {
+    let failed = false;
+    let primary: unknown;
+    try {
+      first();
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
+      second();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        primary = error;
+      }
+    }
+    if (failed) {
+      throw primary;
+    }
+  }
+
   function cancel(event: PointerEvent): void {
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
@@ -609,9 +631,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const action = contacts[index]!.action;
       end(index);
       if (action) {
-        pointer!.interrupt();
+        runBoth(
+          () => pointer!.interrupt(),
+          () => pointer?.clearHover(),
+        );
+      } else {
+        pointer?.clearHover();
       }
-      pointer?.clearHover();
     }
   }
 
@@ -639,8 +665,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function blur(): void {
-    reset();
-    pointer?.clearHover();
+    runBoth(reset, () => pointer?.clearHover());
   }
 
   function wheel(event: WheelEvent): void {

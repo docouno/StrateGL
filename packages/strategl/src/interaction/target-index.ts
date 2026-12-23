@@ -947,8 +947,8 @@ function countBuffer(counts: Map<ArrayBuffer, number>, buffer: ArrayBuffer, delt
   }
 }
 
-/** Mounted edits need the active descriptors by ID. The ordered snapshot is
- * only materialized for a full overlay sync, never for a hover or move. */
+/** Mounted edits need the active descriptors by ID. Full overlay sync reads
+ * the map directly; the ordered snapshot is only materialized for getHighlights(). */
 export class PlacementHighlights {
   private readonly byId = new Map<string, HighlightTarget>();
   private readonly references = new Map<ArrayBuffer, number>();

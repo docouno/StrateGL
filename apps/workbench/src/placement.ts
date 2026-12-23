@@ -60,7 +60,11 @@ function readPair(text: string | null): SavedPlacement | null {
   return pair;
 }
 
-export function createPlacementDemo(editing: boolean, engine: () => Engine, refresh: () => void) {
+export function createPlacementDemo(
+  editing: boolean,
+  engine: () => Engine | undefined,
+  refresh: () => void,
+) {
   let current: SavedPlacement | null = null;
   let editor: PlacementEditor | null = null;
   let stored: string | null | undefined;
@@ -149,7 +153,11 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
   }
 
   function selected() {
-    const { selection } = engine().interaction;
+    const activeEngine = engine();
+    if (!activeEngine) {
+      return undefined;
+    }
+    const { selection } = activeEngine.interaction;
     return selection.length === 1 ? selection[0] : undefined;
   }
 
@@ -157,22 +165,63 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
     install<T>(open: (placement: PlacementOptions) => T): T {
       editor = null;
       if (!blocked) {
+        const activeEngine = engine();
+        const hadInitial = current !== null;
+        const beforePlacement = activeEngine?.placement ?? null;
+        const beforeInstallation = activeEngine?.interaction.installation ?? null;
+        let hasBeforeInteraction = false;
+        let notified = false;
+        let stop: (() => void) | undefined;
+        if (activeEngine) {
+          try {
+            stop = activeEngine.interaction.subscribe(() => {
+              notified = true;
+            });
+            hasBeforeInteraction = true;
+          } catch {
+            // No current interaction yet (e.g. cleared or diagram scene).
+          }
+        }
         try {
           return open(options());
         } catch (failure) {
-          if (editor !== null || !(failure instanceof PlacementError)) {
+          let hasAfterInteraction = hasBeforeInteraction;
+          if (!hasBeforeInteraction && activeEngine) {
+            try {
+              activeEngine.interaction.subscribe(() => undefined)();
+              hasAfterInteraction = true;
+            } catch {
+              // Still no current interaction.
+            }
+          }
+          const replaced =
+            notified ||
+            hasAfterInteraction !== hasBeforeInteraction ||
+            (activeEngine !== undefined &&
+              (activeEngine.placement !== beforePlacement ||
+                activeEngine.interaction.installation !== beforeInstallation));
+          if (
+            !hadInitial ||
+            editor !== null ||
+            replaced ||
+            !(failure instanceof PlacementError) ||
+            failure.code !== 'invalid-initial'
+          ) {
             throw failure;
           }
           blocked = true;
           message = '';
           error = 'Cannot restore saved placement. Showing the original layout.';
           feedbackRevision++;
+        } finally {
+          stop?.();
         }
       }
       return open(options());
     },
     get installed() {
-      return editor !== null && engine().placement === editor;
+      const activeEngine = engine();
+      return editor !== null && activeEngine?.placement === editor;
     },
     selected,
     setEditing(enabled: boolean) {
@@ -221,7 +270,7 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
           return result.ok;
         },
         reset() {
-          if (!owner || owner !== engine().placement) {
+          if (!owner || owner !== engine()?.placement) {
             refresh();
             return false;
           }
