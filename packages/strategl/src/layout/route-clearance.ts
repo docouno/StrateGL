@@ -22,8 +22,8 @@ type Grid = NonNullable<LayoutLeaf['grid']>;
 // A side cut is valid through stop (inclusive) and either blocks, leads to
 // a cell or permits a straight crossing only. A pitch restricts the crossing
 // to the gaps between consecutive slots without visiting each slot.
-type Cell = { low: Point; high: Point; grid?: Grid };
-type Cut = { stop: number; pass?: boolean; skip?: number; pitch?: number; cell?: Cell };
+type Cell = { owner: Region; low: Point; high: Point; grid?: Grid };
+type Cut = { stop: number; pass?: Region | undefined; skip?: number; pitch?: number; cell?: Cell };
 const at = (p: Point, key: Axis, v: number) => ({ ...p, [key]: v });
 const sideOf = (axis: Axis, d: number): Side =>
   axis === 'u' ? (d < 0 ? 'uMin' : 'uMax') : d < 0 ? 'vMin' : 'vMax';
@@ -69,6 +69,7 @@ export function first<T>(list: T[], before: (item: T) => boolean): number {
 // The two rows or boxes sharing a coordinate may both constrain a cut.
 function partition(
   root: Region,
+  r: Region,
   allowed: ReadonlySet<Region>,
   ends: End[],
   p: Point,
@@ -77,16 +78,23 @@ function partition(
   entry: boolean,
 ): Cut {
   const other = across(axis);
-  let r = root;
   for (;;) {
     const box = r.box;
+    // On a boundary, the enclosing shelf decides whether the wall
+    // can be crossed. Only strict interior probes stay in this region.
+    if (p.u <= box.u || p.u >= far(box, 'u') || p.v <= box.v || p.v >= far(box, 'v')) {
+      if (r === root) {
+        return { stop: Infinity };
+      }
+      const parent = r.parent!;
+      const outer = parent.outer ?? parent;
+      r = outer.depth < root.depth ? root : outer;
+      continue;
+    }
     let left = advance(box.u, 1),
       right = advance(far(box, 'u'), -1),
       top = advance(box.v, 1),
       bottom = advance(far(box, 'v'), -1);
-    if (p.u <= box.u || p.u >= far(box, 'u') || p.v <= box.v || p.v >= far(box, 'v')) {
-      return { stop: Infinity };
-    }
     const grid = r.grid;
     if (grid) {
       const u = grid.u + grid.columns * 2 - 1,
@@ -111,17 +119,20 @@ function partition(
           // A port between slots may already lie in a transverse gap.
           if (entry && slotGap(p[axis] - grid[axis])) {
             if (!along) {
-              return { stop, cell: { low: at(low, axis, p[axis]), high: at(high, axis, p[axis]) } };
+              return {
+                stop,
+                cell: { owner: r, low: at(low, axis, p[axis]), high: at(high, axis, p[axis]) },
+              };
             }
-            return { stop, cell: { low, high, grid } };
+            return { stop, cell: { owner: r, low, high, grid } };
           }
           if (!along) {
             return { stop };
           }
           if (!cross) {
-            return { stop, pass: true, skip: d > 0 ? high[axis] : low[axis], pitch: grid[other] };
+            return { stop, pass: r, skip: d > 0 ? high[axis] : low[axis], pitch: grid[other] };
           }
-          return { stop, cell: { low, high, grid }, pitch: grid[other] };
+          return { stop, cell: { owner: r, low, high, grid }, pitch: grid[other] };
         }
       }
     }
@@ -197,7 +208,7 @@ function partition(
         }
         const tile = region.tile;
         if (!tile) {
-          return { stop: advance(stop, -1), pass: true };
+          return { stop: advance(stop, -1), pass: r };
         }
         const list = tile.sides[side],
           face = list[locate(list, pos)];
@@ -205,7 +216,7 @@ function partition(
           return { stop: pos };
         }
         if (face.start === pos || face.end === pos) {
-          return { stop: pos, pass: through(tile, face, pos) };
+          return { stop: pos, pass: through(tile, face, pos) ? r : undefined };
         }
         if (face.contact?.portal) {
           const center = face.start + (face.end - face.start) * 0.5;
@@ -213,11 +224,11 @@ function partition(
             return { stop: advance(center, -1) };
           }
           if (pos === center) {
-            return { stop: pos, pass: through(tile, face, pos) };
+            return { stop: pos, pass: through(tile, face, pos) ? r : undefined };
           }
           return { stop: advance(face.end, -1) };
         }
-        return { stop: advance(face.end, -1), pass: true };
+        return { stop: advance(face.end, -1), pass: r };
       }
       if (child) {
         break;
@@ -227,7 +238,7 @@ function partition(
       r = child;
       continue;
     }
-    const cell = { low: { u: left, v: top }, high: { u: right, v: bottom } };
+    const cell = { owner: r, low: { u: left, v: top }, high: { u: right, v: bottom } };
     return { stop: cell.high[other], cell };
   }
 }
@@ -271,6 +282,7 @@ export function reach(
 ): { points: Point[]; score: number; bends: number; cells: number } | undefined {
   const ends = [a, b];
   function* enter(
+    owner: Region,
     p: Point,
     axis: Axis,
     d: number,
@@ -286,7 +298,7 @@ export function reach(
       next = advance(next, d);
       const point = at(at(p, axis, next), other, lo);
       yield;
-      const cut = partition(lca, allowed, ends, point, axis, d, !goal);
+      const cut = partition(lca, owner, allowed, ends, point, axis, d, !goal);
       // A cut classifies the exact probe. Its last lattice coordinate
       // can precede a fractional port inside the same open interval.
       hi = Math.min(hi, Math.max(lo, cut.stop));
@@ -327,6 +339,7 @@ export function reach(
       if (!cut.pass) {
         return { hi };
       }
+      owner = cut.pass;
       next = cut.skip ?? next;
     }
     return { hi };
@@ -334,7 +347,7 @@ export function reach(
   function terminal(e: End) {
     const p = e.vertex.point,
       axis = axisOf(e.side);
-    return drain(enter(p, axis, sign(e.side), p[across(axis)], undefined)).pass;
+    return drain(enter(lca, p, axis, sign(e.side), p[across(axis)], undefined)).pass;
   }
   const source = terminal(a),
     target = terminal(b);
@@ -406,7 +419,15 @@ export function reach(
         }
         while (cursor <= limit) {
           const p = at(at(cell.low, axis, from), other, cursor);
-          const { pass, hi } = yield* enter(p, axis, d, limit, cell.grid?.[other], goal);
+          const { pass, hi } = yield* enter(
+            cell.owner,
+            p,
+            axis,
+            d,
+            limit,
+            cell.grid?.[other],
+            goal,
+          );
           if (pass) {
             const { u, v } = pass.cell.low;
             let rows = seen.get(u);

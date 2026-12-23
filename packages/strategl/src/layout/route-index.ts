@@ -42,6 +42,7 @@ export interface Region extends Point {
   grid?: LayoutLeaf['grid'];
   readonly depth: number;
   readonly parent: Region | undefined;
+  outer?: Region;
 }
 
 export function laneShift({ box }: Region, key: Axis): number {
@@ -401,6 +402,11 @@ export function buildRouteEnds(
         container: true,
         ports: primary.portMap,
       });
+      if (regions && current.parent && sameBox(current.box, current.parent.box)) {
+        // Keep a single jump over each run of coincident wrappers in the
+        // physical shelf index. Logical paths still need the individual parents.
+        current.outer = current.parent.outer ?? current.parent;
+      }
       regions?.set(primary.fragmentId, current);
       if (block) {
         block.region = childIds ? region(block.leaf, current) : current;

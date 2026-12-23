@@ -738,6 +738,83 @@ it('looks up only the two branches, independent of unrelated walls', () => {
   }
 });
 
+it.each([
+  [12, 'vMax'],
+  [48, 'vMax'],
+  [12, 'uMin'],
+  [48, 'uMin'],
+] as const)('resumes clearance checks on local shelves at depth %i from %s', (depth, side) => {
+  // The fork shares its bounds with the root. A sideways search
+  // reaches its rim, where ascent must stop even inside a wrapper.
+  const containers = [root, { id: 'fork', parentId: root.id }];
+  const nodes = ['a', 'b'].map((id) => {
+    let parentId = 'fork';
+    for (let i = 0; i < depth; i++) {
+      if (i) {
+        containers.push({ id: 'side' + id + i, parentId });
+      }
+      const child = { id: id + i, parentId };
+      containers.push(child);
+      parentId = child.id;
+      if (i === 1) {
+        containers.push({ id: 'wrap' + id, parentId });
+        parentId = 'wrap' + id;
+      }
+    }
+    const ports: Port[] = [
+      { id: 'p', u: side === 'vMax' ? 1 : 0, v: side === 'vMax' ? 2 : 1, z: 0, side },
+    ];
+    return { id, containerId: parentId, footprint: [2, 2] as const, ports };
+  });
+  const go = {
+    ...edge('go', 'a', 'b', 'p'),
+    weight: 0,
+    target: { entityId: 'b', portId: 'p' },
+  };
+  const back = { ...go, id: 'back', source: go.target, target: go.source };
+  const graph = { containers, nodes, edges: [go, back], landmarks: [] };
+  for (const v of [2 ** 52, -(2 ** 52) - 256]) {
+    const layout = layoutGraph(graph, {
+      ...tight,
+      padding: 1,
+      origin: { u: 0, v },
+      placementMode: () => 'continuous',
+    });
+    const index = prepareRouteIndex(layout);
+    let reads = 0,
+      wrappers = 0;
+    for (const { id } of containers) {
+      const region = index.ends.get(id)!.region;
+      const { rows, parent } = region;
+      Object.defineProperty(region, 'rows', {
+        get() {
+          reads++;
+          return rows;
+        },
+      });
+      if (id.startsWith('wrap')) {
+        Object.defineProperty(region, 'parent', {
+          get() {
+            wrappers++;
+            return parent;
+          },
+        });
+      }
+    }
+    function trace(e: Edge) {
+      reads = wrappers = 0;
+      const points = routeEdgePath(index, e.id).route!.points;
+      checkGeometry(layout, e, points, graph);
+      expect(metrics(points)).toEqual(side === 'vMax' ? [2 * depth + 6, 2] : [2 * depth + 9, 4]);
+      // Only endpoint ancestry needs to visit coincident wrappers.
+      expect(wrappers).toBe(2);
+      expect(reads).toBeLessThanOrEqual((side === 'vMax' ? 10 : 20) * containers.length);
+      return points;
+    }
+    expect(trace(go)).toEqual(trace(back).toReversed());
+  }
+});
+
 it.each(['continuous', 'docked'] as const)(
   'leaves the %s courtyard open at a split between empty tiles',
   (mode) => {
