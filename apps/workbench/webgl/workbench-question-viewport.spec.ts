@@ -322,6 +322,83 @@ test('tracks the specimen boundary on a static transformed host and after collap
   await checkLink(page, { x: 875, y: 302 });
 });
 
+test('rejects a drop on a displayed specimen outside the panel', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Center').click();
+  await button(page, 'Assets').click();
+  await waitIdle(page);
+  const before = await saved(page);
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transform = 'translateX(-210px)';
+  });
+  const clip = await page.evaluate(() => {
+    const { engine, previews } = window.appTrace;
+    const { x, y, width, height } = previews[0]!.clipCss!;
+    const { frameId } = engine!.getPresentedCamera()!;
+    const hit = engine!.pickPresented(frameId, x + width / 2, y + height / 2);
+    return { x: x - 210, y, width, height, hit };
+  });
+  expect(clip.hit).toBeNull();
+  expect(clip.x + clip.width).toBeLessThan((await page.locator('aside').boundingBox())!.x);
+  const actual = { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 };
+  await drag(page, await center(page), actual);
+  expect(await saved(page)).toEqual(before);
+  const shown = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-layer {visibility:hidden!important}',
+  });
+  expect(await pixelDiff(page, shown, clear)).toBe(0);
+});
+
+test('keeps the card behind previews until the frame that clears them', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Close panel').click();
+  await drag(page, await center(page), { x: 1001, y: 303 });
+  await button(page, 'Assets').click();
+  await waitIdle(page);
+  const release = await page.evaluateHandle(() => {
+    const request = window.requestAnimationFrame.bind(window);
+    const queue: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = (callback) => queue.push(callback);
+    document.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')!.click();
+    return () => {
+      window.requestAnimationFrame = request;
+      queue.forEach((callback) => request(callback));
+    };
+  });
+  const pending = await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    return {
+      hit: engine.pickPresented(engine.getStats().frameId, 1001, 303),
+      hidden: document.querySelector<HTMLElement>('.question-pin')!.hidden,
+    };
+  });
+  await release.evaluate((resume) => resume());
+  expect(pending).toEqual({ hit: null, hidden: true });
+  await waitIdle(page);
+  expect(await center(page)).toEqual({ x: 1001, y: 303 });
+});
+
+test('uses the visible window for endpoints and adding a target on a static frame', async ({
+  page,
+}) => {
+  await enable(page);
+  await linkHall(page);
+  const host = page.locator('.graph-host');
+  const before = (await frame(page)).stats.frameId;
+  for (const shift of [210, 0]) {
+    await host.evaluate((el: HTMLElement, y) => {
+      el.style.transform = 'translateY(' + y + 'px)';
+    }, shift);
+    await expect(page.locator('.question-lines line')).toHaveCount(shift ? 0 : 1);
+    await expect(button(page, shift ? '+ Selected' : '+ hall')).toBeEnabled({ enabled: !shift });
+    await expect(details(page)).toBeVisible();
+    expect((await saved(page)).targets).toEqual(['hall']);
+    expect((await frame(page)).stats.frameId).toBe(before);
+  }
+});
+
 test('includes the left and top edges of a partially exposed map', async ({ page }) => {
   await enable(page);
   for (const [transform, x, y] of [

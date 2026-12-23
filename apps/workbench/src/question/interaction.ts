@@ -56,7 +56,11 @@ export function connectQuestion(
   function selected(frame: Frame) {
     const ids = engine.interaction.selection;
     const id = ids.length === 1 ? ids[0] : undefined;
-    return id && anchors.exact(frame, id) ? id : null;
+    if (!id) {
+      return null;
+    }
+    const point = anchors.exact(frame, id);
+    return point && within(view.area(frame, assets), point) ? id : null;
   }
 
   function end() {
@@ -292,7 +296,16 @@ export function connectQuestion(
       return refresh();
     }
     const anchor = { x: at.x + offset.x, y: at.y + offset.y };
-    if (!within(area, anchor)) {
+    if (!within(area, anchor) || (kind === 'box' && !within(area, start))) {
+      return cancel();
+    }
+    // Both the contact and the handle must land on the map. A preview
+    // has no hit, whereas empty ground is a valid background hit.
+    if (
+      kind !== 'box' &&
+      (!engine.pickPresented(frame.id, at.x, at.y) ||
+        ((offset.x || offset.y) && !engine.pickPresented(frame.id, anchor.x, anchor.y)))
+    ) {
       return cancel();
     }
     const targets = kind === 'box' ? anchors.inBox(frame, start, at) : null;
@@ -486,7 +499,15 @@ export function connectQuestion(
       if (view.read() !== frame) {
         return;
       }
-      const { centerU: u, centerV: v } = frame.camera;
+      const { centerU: u, centerV: v, widthCss, heightCss } = frame.camera;
+      const center = { x: widthCss / 2, y: heightCss / 2 };
+      if (
+        !within(view.area(frame, assets), center) ||
+        !engine.pickPresented(frame.id, center.x, center.y)
+      ) {
+        notify('Center unavailable.');
+        return;
+      }
       finish(frame, 'place', () => {
         save({ placement: { kind: 'map', u, v }, column: false });
         notify('Placed at the center.');

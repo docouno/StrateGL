@@ -77,7 +77,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   // Express the portion of the map exposed in the window in the same
   // local CSS coordinates as the camera. Assets shares the canvas.
-  function area({ camera }: Frame, assets?: HTMLElement | null): Area {
+  function area({ camera, id }: Frame, assets?: HTMLElement | null): Area {
     const rect = surface.getBoundingClientRect();
     if (
       !rect.width ||
@@ -91,7 +91,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     return {
       left: Math.max(0, (-rect.left * widthCss) / rect.width),
       top: Math.max(0, (-rect.top * heightCss) / rect.height),
-      right: Math.min(widthCss, ((edge - rect.left) * widthCss) / rect.width),
+      right: Math.min(
+        widthCss,
+        session.previewEdge(id),
+        ((edge - rect.left) * widthCss) / rect.width,
+      ),
       bottom: Math.min(heightCss, ((window.innerHeight - rect.top) * heightCss) / rect.height),
     };
   }
@@ -197,9 +201,10 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     layer.hidden = false;
     layer.style.visibility = '';
     const visible = area(frame, assets);
-    layer.style.clipPath = assets
-      ? 'inset(0 ' + (100 - (100 * Math.max(0, visible.right)) / camera.widthCss) + '% 0 0)'
-      : '';
+    layer.style.clipPath =
+      visible.right < camera.widthCss
+        ? 'inset(0 ' + (100 - (100 * Math.max(0, visible.right)) / camera.widthCss) + '% 0 0)'
+        : '';
     positionCard(frame, question, drag, visible);
     if (focused && !pin.hidden) {
       const rect = surface.getBoundingClientRect();
@@ -249,6 +254,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     }
     for (const [id, to] of ends) {
       let line = lines.get(id);
+      // The window can move relative to either end on the same frame.
+      if (!within(visible, to)) {
+        line?.remove();
+        lines.delete(id);
+        continue;
+      }
       if (!line) {
         line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
         line.dataset.target = id;

@@ -121,6 +121,9 @@ export function openSession(
   let pending: { settings: Settings; action: Action; request: number } | null = null;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   let diagramPreviewOwner: EngineInteraction | undefined;
+  let previewChangeFrame = 0;
+  let shownEdge = Infinity;
+  let requestedEdge = Infinity;
   let syncQueued = false;
   let replacedSheet = false;
   // Scheduling a frame can run another command on the same document.
@@ -1133,6 +1136,12 @@ export function openSession(
     }
   }
 
+  // The drawer can move or close before its subviews change on the canvas.
+  // Several edits in one frame must all preserve the same displayed edge.
+  function previewEdge(frameId: number) {
+    return frameId > previewChangeFrame ? requestedEdge : shownEdge;
+  }
+
   const pointers = observePointers();
   return {
     engine,
@@ -1140,6 +1149,7 @@ export function openSession(
     canvas,
     surface,
     pointers,
+    previewEdge,
     // A native focus listener can withdraw the sheet without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
@@ -1196,8 +1206,18 @@ export function openSession(
     setPreviews(views: SpecimenPreview[]) {
       // Replacing a sheet retains its previews. Revoking the controller
       // removes them even before the drawer unmounts.
+      if (!active) {
+        return;
+      }
+      const { state, pyramid, frameId } = engine.getStats();
+      shownEdge = previewEdge(frameId);
+      previewChangeFrame = frameId;
+      requestedEdge = views.reduce(
+        (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
+        Infinity,
+      );
       const clearingOwner = views.length === 0 ? diagramPreviewOwner : undefined;
-      if (!active || (!clearingOwner && !prepared)) {
+      if (!clearingOwner && !prepared) {
         return;
       }
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
@@ -1211,7 +1231,6 @@ export function openSession(
         return;
       }
       if (!clearingOwner || clearingOwner === engine.interaction) {
-        const { state, pyramid } = engine.getStats();
         if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
           return;
         }
