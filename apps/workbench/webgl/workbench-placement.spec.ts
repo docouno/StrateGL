@@ -315,6 +315,39 @@ test('keeps the saved grid and undo when visiting a routed plan', async ({ page 
   await position(page, 1, 1, false);
 });
 
+test('keeps grid A and its undo separate from a flowchart step with the same ID', async ({
+  page,
+}) => {
+  await openApp(page, plan + controls + '&lod=0');
+  await moveAcross(page);
+  await select(page, points(await frame(page)).roof(5, 17));
+  await named(page, 'Choose destination').click();
+  await expect(named(page, 'Cancel')).toBeEnabled();
+  const record = await raw(page);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('mermaid-flowchart');
+  await waitIdle(page);
+  await expect(actions(page)).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await named(page, 'Request refund · A').press('Enter');
+  const source = page.getByRole('textbox', { name: 'Mermaid source' });
+  await source.fill((await source.inputValue()).replace('Request refund', 'Review refund'));
+  await named(page, 'Apply').press('Enter');
+  await waitIdle(page);
+  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Review refund');
+  await source.fill('draft');
+  await source.press('Escape');
+  await expect(source).toBeFocused();
+  await preset.selectOption('placement');
+  await position(page, 5, 17, true);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await expect(named(page, 'Cancel')).toBeDisabled();
+  expect(await raw(page)).toBe(record);
+  await named(page, 'Undo').click();
+  await position(page, 1, 1, false);
+});
+
 test('prevents dropping through the Workbench heading', async ({ page }) => {
   await openApp(page, plan + controls);
   const { floor } = points(await frame(page));

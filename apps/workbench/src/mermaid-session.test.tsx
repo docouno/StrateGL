@@ -1,0 +1,622 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  mount,
+  type Engine,
+  type PlanDiagram,
+  type RenderBackendState,
+  type SceneSnapshot,
+} from 'strategl';
+import { refundExample as a } from './mermaid-source.js';
+import { PerfMonitor } from './perf-monitor.js';
+import { openSession, type SourceState } from './session.js';
+import { parseSettings } from './settings.js';
+import { Workbench } from './Workbench.js';
+
+vi.mock(import('strategl'), async (original) => ({
+  ...(await original()),
+  mount: vi.fn<typeof mount>(),
+}));
+
+const original = location.href;
+const query = '?scene=mermaid-flowchart&drawer=controls';
+const renamed = a.replace('No|', 'Check|').replace('Issue refund', 'Confirm refund');
+const inserted = a.replace('C[Issue refund]', 'X[Check order]\n  X --> C[Issue refund]');
+
+afterEach(() => {
+  cleanup();
+  vi.mocked(mount).mockReset();
+  delete window.__observeWorkbench;
+  history.replaceState(null, '', original);
+});
+
+function renderer() {
+  let options: Parameters<typeof mount>[1];
+  let frameId = 0;
+  let state: RenderBackendState = 'ready';
+  const targets = new Map<string, { kind: 'container' } | { kind: 'node'; containerId: string }>();
+  const scenes: Array<string | number | undefined> = [];
+  const highlight = vi.fn();
+  const setPreviews = vi.fn();
+  const flyTo = vi.fn();
+  const setTheme = vi.fn();
+  const interaction = {
+    subscribe: () => () => {},
+    selection: ['A'],
+    select: vi.fn<(id: string) => void>(),
+    focusedId: 'A' as string | null,
+    hoveredId: 'A' as string | null,
+    clearSelection() {
+      this.selection = [];
+    },
+    setFocus(id: string | null) {
+      this.focusedId = id;
+    },
+    setHover(id: string | null) {
+      this.hoveredId = id;
+    },
+    getTarget: vi.fn((id: string) =>
+      targets.has(id)
+        ? {
+            ...targets.get(id),
+            storage: 'snapshot',
+            bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+          }
+        : null,
+    ),
+  };
+  interaction.select.mockImplementation((id) => {
+    interaction.selection = [id];
+  });
+  function install(scene: PlanDiagram | SceneSnapshot | null) {
+    targets.clear();
+    if (!scene) {
+      interaction.selection = [];
+      interaction.focusedId = null;
+      interaction.hoveredId = null;
+      return;
+    }
+    if ('steps' in scene) {
+      targets.set(scene.containerId, { kind: 'container' });
+      for (const { id } of scene.steps) {
+        targets.set(id, { kind: 'node', containerId: scene.containerId });
+      }
+    } else {
+      for (const { id } of scene.containers) {
+        targets.set(id, { kind: 'container' });
+      }
+    }
+  }
+  const setScene = vi.fn(install);
+  window.__observeWorkbench = (event) => {
+    if (event.type === 'scene') {
+      scenes.push(event.revision);
+    }
+  };
+  vi.mocked(mount).mockImplementation((host, initial) => {
+    host.append(document.createElement('canvas'));
+    options = initial;
+    install(initial.scene as PlanDiagram);
+    return {
+      getStats: () => ({ state, frameId, frameAtMs: null, idle: true }),
+      project: (u: number) => ({ x: u * 48, y: 0 }),
+      interaction,
+      flyTo,
+      setScene,
+      setDiagramHighlight: highlight,
+      setPreviews,
+      fitBounds() {},
+      setViewMode() {},
+      setLabelsVisible() {},
+      setTheme,
+      setReducedMotion() {},
+      dispose() {},
+    } as unknown as Engine;
+  });
+  return {
+    scenes,
+    setScene,
+    install,
+    interaction,
+    targets,
+    highlight,
+    setPreviews,
+    flyTo,
+    setTheme,
+    state(next: RenderBackendState) {
+      state = next;
+      options.onStateChange!(next);
+    },
+    frame(id = frameId + 1) {
+      frameId = id;
+      options.onFrame!(id);
+    },
+  };
+}
+
+function button(name: string) {
+  return screen.getByRole<HTMLButtonElement>('button', { name });
+}
+
+async function editor() {
+  const mock = renderer();
+  history.replaceState(null, '', query);
+  render(<Workbench />);
+  const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Mermaid source' });
+  Object.defineProperty(field, 'scrollIntoView', { value: vi.fn() });
+  vi.spyOn(screen.getByRole('complementary'), 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(1000, 0, 350, 720),
+  );
+  return {
+    ...mock,
+    field,
+    input(text: string) {
+      fireEvent.change(field, { target: { value: text } });
+    },
+    apply() {
+      fireEvent.click(button('Apply'));
+    },
+    notice() {
+      return document.querySelector('.plan-notice')?.textContent;
+    },
+  };
+}
+
+it('keeps the previous sheet and commands on a rejected edit, even with identical step IDs', async () => {
+  const app = await editor();
+  expect(button('Apply').disabled).toBe(true);
+  expect(app.notice()).toMatch(/Installed revision 1.*Waiting/);
+  act(() => app.frame());
+  expect(app.notice()).toBeUndefined();
+  fireEvent.click(button('No → C'));
+  app.input(renamed);
+  expect(app.setScene).not.toHaveBeenCalled();
+  expect(app.notice()).toBe('Unapplied draft. Showing revision 1.');
+  app.setScene.mockImplementationOnce(() => {
+    throw new RangeError('Rejected geometry');
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1]);
+  expect(app.flyTo).toHaveBeenCalledOnce();
+  expect(app.notice()).toBe('Draft rejected. Showing revision 1.');
+  expect(screen.getByRole('alert').textContent).toContain('Rejected geometry');
+  expect(document.activeElement).toBe(app.field);
+  expect(button('No → C').getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(button('Yes → D'));
+  expect(app.highlight).toHaveBeenLastCalledWith(['A:B', 'B:D', 'D:E']);
+  app.apply();
+  expect(app.scenes).toEqual([1, 3]);
+  expect(app.notice()).toMatch(/Installed revision 3/);
+  expect(button('Clear').getAttribute('aria-pressed')).toBe('true');
+  expect(button('Apply').disabled).toBe(true);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('adopts a published candidate after a notification throws and ignores nested Apply', async () => {
+  const app = await editor();
+  fireEvent.click(button('Yes → D'));
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    app.apply();
+    throw new Error('test listener');
+  });
+  app.apply();
+  expect(app.setScene).toHaveBeenCalledOnce();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(screen.getByRole('alert').textContent).toMatch(/Notification failed.*test listener/);
+  expect(app.field.getAttribute('aria-invalid')).toBe('false');
+  act(() => app.frame());
+  expect(app.notice()).toBe('Notification failed. Showing revision 2.');
+  expect(button('Clear').getAttribute('aria-pressed')).toBe('true');
+  expect(button('Confirm refund · C')).toBeTruthy();
+  fireEvent.click(button('Check → C'));
+  expect(app.highlight).toHaveBeenLastCalledWith(['A:B', 'B:C', 'C:E']);
+  fireEvent.click(button('Close panel'));
+  expect(app.notice()).toBe('Notification failed. Showing revision 2.');
+});
+
+it('checks publication even when the thrown value has no readable message', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    throw Object.defineProperty(new Error(), 'message', {
+      get() {
+        throw new Error('Unreadable message');
+      },
+    });
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(screen.getByRole('alert').textContent).toBe('Notification failed. No details available.');
+  expect(button('Check → C')).toBeTruthy();
+  expect(button('Apply').disabled).toBe(true);
+});
+
+it('keeps a rejected draft distinct from a pending frame across loss and restoration', async () => {
+  const app = await editor();
+  act(() => app.frame());
+  app.input(inserted);
+  app.apply();
+  fireEvent.click(button('No → X'));
+  expect(app.highlight).toHaveBeenLastCalledWith(['A:B', 'B:X', 'X:C', 'C:E']);
+  app.input(inserted + '\n%% unsupported');
+  app.interaction.getTarget.mockClear();
+  app.apply();
+  expect(app.interaction.getTarget).not.toHaveBeenCalled();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(app.setScene).toHaveBeenCalledOnce();
+  const alert = screen.getByRole('alert');
+  expect(alert.textContent).toContain('Line 8.');
+  expect(app.field.getAttribute('aria-invalid')).toBe('true');
+  expect(app.field.getAttribute('aria-describedby')).toBe(alert.id);
+  expect(app.notice()).toMatch(/Draft rejected.*Installed revision 2.*Waiting/);
+  for (const state of ['lost', 'pending'] as const) {
+    act(() => app.state(state));
+    expect(button('Apply').matches(':disabled')).toBe(true);
+    expect(app.notice()).toMatch(/Draft rejected.*Image unavailable/);
+  }
+  act(() => app.state('ready'));
+  act(() => app.frame(1));
+  expect(app.notice()).toMatch(/Installed revision 2.*Waiting/);
+  act(() => app.frame(2));
+  expect(app.notice()).toBe('Draft rejected. Showing revision 2.');
+  expect(button('No → X').getAttribute('aria-pressed')).toBe('true');
+  act(() => app.state('lost'));
+  act(() => app.state('ready'));
+  expect(app.notice()).toMatch(/Waiting/);
+  app.input(inserted);
+  expect(button('Apply').disabled).toBe(true);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(app.field.getAttribute('aria-invalid')).toBe('false');
+  expect(app.field.hasAttribute('aria-describedby')).toBe(false);
+  act(() => app.state('failed'));
+  expect(app.notice()).toBe('Diagram unavailable.');
+  expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+});
+
+it.each(['neither', 'both', 'node', 'failed'] as const)(
+  'withdraws commands and keeps the text when installation returns %s',
+  async (outcome) => {
+    const app = await editor();
+    app.input(renamed);
+    app.setScene.mockImplementationOnce((next) => {
+      app.install(next);
+      if (outcome === 'failed') {
+        app.state('failed');
+      }
+      if (outcome === 'both') {
+        app.targets.set('mermaid:1', { kind: 'container' });
+      }
+      if (outcome === 'node') {
+        app.targets.set('mermaid:2', { kind: 'node', containerId: 'other' });
+      }
+      if (outcome === 'neither') {
+        app.targets.delete('mermaid:2');
+      }
+    });
+    app.apply();
+    expect(app.scenes).toEqual([1]);
+    expect(app.notice()).toBe('Diagram unavailable.');
+    expect(button('Run benchmark').disabled).toBe(true);
+    expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+    const field = screen.getByRole<HTMLTextAreaElement>('textbox');
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe(renamed);
+    if (outcome !== 'failed') {
+      expect(app.targets.has('A')).toBe(true);
+      fireEvent.change(screen.getByLabelText('Scene preset'), {
+        target: { value: 'spatial-summaries' },
+      });
+      expect(app.targets.has('A')).toBe(true);
+      expect(app.interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+    }
+  },
+);
+
+it.each(['installed', 'revoked'])(
+  'leaves the %s sheet without notifying its interaction listeners',
+  async (state) => {
+    const app = await editor();
+    if (state === 'revoked') {
+      app.input(renamed);
+      app.setScene.mockImplementationOnce(() => app.install(null));
+      app.apply();
+    }
+    const clear = vi.spyOn(app.interaction, 'clearSelection');
+    const focus = vi.spyOn(app.interaction, 'setFocus');
+    const hover = vi.spyOn(app.interaction, 'setHover');
+    fireEvent.change(screen.getByLabelText('Scene preset'), {
+      target: { value: 'spatial-summaries' },
+    });
+    expect(app.targets.has('A')).toBe(true);
+    expect(app.targets.has('mermaid:1')).toBe(false);
+    expect(clear).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(hover).not.toHaveBeenCalled();
+    expect(app.interaction).toMatchObject({ selection: [], focusedId: null, hoveredId: null });
+  },
+);
+
+it.each(['selection', 'focus'])(
+  'stops a step command when %s opens a map with the same ID',
+  async (event) => {
+    const app = await editor();
+    const navigate = () => {
+      history.replaceState(null, '', '?scene=spatial-summaries&drawer=controls');
+      fireEvent.popState(window);
+    };
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce(navigate);
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce(navigate);
+    }
+    fireEvent.click(button('Request refund · A'));
+    expect(screen.getByLabelText<HTMLSelectElement>('Scene preset').value).toBe(
+      'spatial-summaries',
+    );
+    expect(app.targets.has('A')).toBe(true);
+    expect(app.interaction.focusedId).toBeNull();
+    expect(app.flyTo).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(['selection', 'focus'])(
+  'withdraws commands and keeps the text when %s revokes the sheet',
+  async (event) => {
+    const app = await editor();
+    app.input(renamed);
+    const revoke = () => app.install(null);
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce(revoke);
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce(revoke);
+    }
+    fireEvent.click(button('Issue refund · C'));
+    expect(app.flyTo).toHaveBeenCalledOnce();
+    expect(app.notice()).toBe('Diagram unavailable.');
+    expect(screen.queryByRole('group', { name: 'Trace path' })).toBeNull();
+    expect(button('Run benchmark').disabled).toBe(true);
+    const field = screen.getByRole<HTMLTextAreaElement>('textbox');
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe(renamed);
+  },
+);
+
+it.each(['selection', 'focus'])(
+  'finishes a step change when a listener throws after %s',
+  async (event) => {
+    const app = await editor();
+    act(() => app.frame());
+    app.input(renamed);
+    if (event === 'selection') {
+      app.interaction.select.mockImplementationOnce((id) => {
+        app.interaction.selection = [id];
+        throw new Error('test selection');
+      });
+    } else {
+      vi.spyOn(app.interaction, 'setFocus').mockImplementationOnce((id) => {
+        app.interaction.focusedId = id;
+        throw new Error('test focus');
+      });
+    }
+    fireEvent.click(button('Issue refund · C'));
+    expect(app.interaction).toMatchObject({ selection: ['C'], focusedId: 'C' });
+    expect(app.flyTo).toHaveBeenCalledTimes(2);
+    expect(app.notice()).toBe('Notification failed. Unapplied draft. Showing revision 1.');
+    expect(screen.getByRole('alert').textContent).toContain('test ' + event);
+    expect(app.field.getAttribute('aria-invalid')).toBe('false');
+  },
+);
+
+it('applies history settings during publication without fitting the outgoing sheet', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    history.replaceState(null, '', query + '&night=0');
+    fireEvent.popState(window);
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1, 2]);
+  expect(app.flyTo).toHaveBeenCalledTimes(2);
+  fireEvent.click(button('Dark'));
+  expect(app.setTheme.mock.calls).toEqual([
+    ['light', false],
+    ['dark', false],
+  ]);
+});
+
+it('lets navigation inside setScene supersede an edit', async () => {
+  const app = await editor();
+  app.input(renamed);
+  app.setScene.mockImplementationOnce((next) => {
+    app.install(next);
+    history.replaceState(null, '', '?scene=routed-plan&drawer=controls');
+    fireEvent.popState(window);
+    throw new Error('old notification');
+  });
+  app.apply();
+  expect(app.scenes).toEqual([1, 'A']);
+  expect(button('Switch to B')).toBeTruthy();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+function directSession() {
+  const app = renderer();
+  const settings = parseSettings(query);
+  const changes: SourceState[] = [];
+  const session = openSession(
+    document.createElement('div'),
+    settings,
+    new PerfMonitor(),
+    () => {},
+    (next) => changes.push(next),
+  );
+  return { app, session, settings, changes };
+}
+
+it.each(['scene', 'frame', 'state', 'previews'] as const)(
+  'withdraws the document when the %s observer revokes the edited sheet',
+  (phase) => {
+    const { app, session, changes } = directSession();
+    try {
+      session.updateDraft(inserted);
+      window.__observeWorkbench = (event) => {
+        if (event.type === phase) {
+          app.install(null);
+        }
+      };
+      session.editPlan();
+      if (phase === 'frame') {
+        app.frame();
+      } else if (phase === 'state') {
+        app.state('lost');
+        app.state('ready');
+      } else if (phase === 'previews') {
+        session.setPreviews([]);
+      }
+      expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+      app.setPreviews.mockClear();
+      session.setPreviews([]);
+      expect(app.setPreviews).not.toHaveBeenCalled();
+      expect(changes).not.toContainEqual(expect.objectContaining({ shown: true }));
+      session.tracePlan(0);
+      expect(app.highlight).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  },
+);
+
+it('preserves the draft through loading and failure of a map outside the preset', async () => {
+  const { app, session, changes } = directSession();
+  try {
+    const notify = vi.mocked(mount).mock.calls[0]![1].onPyramidStateChange!;
+    session.updateDraft(inserted);
+    app.install(null);
+    notify({ state: 'loading', error: null });
+    await Promise.resolve();
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+    notify({ state: 'error', error: new Error('Map failed') });
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+    expect(changes.map((source) => source?.kind)).not.toContain('precomputed');
+  } finally {
+    session.dispose();
+  }
+});
+
+it('checks the live sheet before a trace can run inside an interaction callback', () => {
+  const { app, session, changes } = directSession();
+  try {
+    app.frame();
+    session.updateDraft(renamed);
+    app.install(null);
+    session.tracePlan(0);
+    expect(app.highlight).not.toHaveBeenCalled();
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: renamed });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('does not poll targets on ordinary frames after confirming the sheet', () => {
+  const { app, session, changes } = directSession();
+  try {
+    app.frame();
+    expect(changes.at(-1)).toMatchObject({ shown: true });
+    app.interaction.getTarget.mockClear();
+    app.frame();
+    app.frame();
+    expect(app.interaction.getTarget).not.toHaveBeenCalled();
+  } finally {
+    session.dispose();
+  }
+});
+
+it('never confirms a different document or a benchmark frame, including between samples', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    session.editPlan();
+    session.updateDraft(renamed);
+    window.__observeWorkbench = (event) => {
+      if (event.type === 'frame') {
+        session.editPlan();
+      }
+    };
+    app.frame();
+    expect(changes.at(-1)).toMatchObject({ shown: false, plan: { revision: 3 } });
+    delete window.__observeWorkbench;
+    const stop = session.subscribeState(() => {});
+    const end = session.subscribeFrame(() => {});
+    app.frame();
+    end();
+    app.frame();
+    expect(changes.at(-1)).toMatchObject({ shown: false });
+    stop();
+    session.apply(settings, 'restore');
+    expect(changes.at(-1)).toMatchObject({ shown: false, plan: { revision: 3 } });
+    app.frame();
+    expect(changes.at(-1)).toMatchObject({ shown: true });
+  } finally {
+    session.dispose();
+  }
+});
+
+it.each(['refused', 'failed'] as const)(
+  'keeps the draft readable when restoring the sheet is %s',
+  (outcome) => {
+    const { app, session, settings, changes } = directSession();
+    try {
+      session.updateDraft(inserted);
+      app.targets.clear();
+      app.setScene.mockImplementationOnce(() => {
+        if (outcome === 'failed') {
+          app.state('failed');
+        }
+        throw new Error('test restore');
+      });
+      session.apply(settings, 'restore');
+      expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+      session.tracePlan(0);
+      expect(app.highlight).not.toHaveBeenCalled();
+      expect(app.scenes).toEqual([1]);
+    } finally {
+      session.dispose();
+    }
+  },
+);
+
+it.each([false, true])(
+  'preserves the draft when a restore listener throws (rejected = %s)',
+  (rejected) => {
+    const { app, session, settings, changes } = directSession();
+    try {
+      const draft = rejected ? a + '\nBAD' : renamed;
+      session.updateDraft(draft);
+      if (rejected) {
+        session.editPlan();
+      }
+      app.setScene.mockImplementationOnce((next) => {
+        app.install(next);
+        throw new Error('test listener');
+      });
+      session.apply(settings, 'restore');
+      app.frame();
+      expect(changes.at(-1)).toMatchObject({
+        kind: 'diagram',
+        draft,
+        editError: rejected
+          ? 'Edit rejected. Line 7. Expected one arrow per line using A --> B or A -->|label| B.'
+          : null,
+        notificationError: 'Notification failed. test listener',
+        shown: true,
+      });
+    } finally {
+      session.dispose();
+    }
+  },
+);

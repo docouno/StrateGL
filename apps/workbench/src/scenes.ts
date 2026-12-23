@@ -18,6 +18,8 @@ import {
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import { regionNames, streetMap } from './label-presets.js';
+import { mermaidPlan } from './mermaid-plan.js';
+import { refundExample } from './mermaid-source.js';
 import { routedPlan } from './routed-plan.js';
 import { precomputedScene } from './precomputed.js';
 import type { PlacedPreset, Settings } from './settings.js';
@@ -64,6 +66,9 @@ function mixedGraph(): LayoutGraph {
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
 export function prepareSource({ scene, lod }: Settings, access: number, onMapAbort: () => void) {
+  if (scene === 'mermaid-flowchart') {
+    return mermaidPlan(refundExample, access);
+  }
   if (scene === 'routed-plan') {
     return routedPlan('A', access);
   }

@@ -16,7 +16,7 @@ afterEach(() => {
   history.replaceState(null, '', original);
 });
 
-async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
+async function session(failure: 'before' | 'after' | 'failed' | 'unknown' | 'foreign') {
   const highlight = vi.fn();
   const flyTo = vi.fn();
   const descriptions: string[] = [];
@@ -28,10 +28,16 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
     let state: RenderBackendState = 'ready';
     let current = options.scene as PlanDiagram | null;
     const interaction = {
+      subscribe: () => () => {},
       getTarget(id: string) {
         return current &&
           (current.containerId === id || current.steps.some((step) => step.id === id))
-          ? { bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 } }
+          ? {
+              kind: current.containerId === id ? 'container' : 'node',
+              storage: 'snapshot',
+              containerId: current.containerId,
+              bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+            }
           : null;
       },
       focusedId: 'apply',
@@ -50,7 +56,7 @@ async function session(failure: 'before' | 'after' | 'failed' | 'unknown') {
             steps: layout.steps.map((s) => (s.id === 'apply' ? { ...s, text: '🙂' } : s)),
           }));
         }
-        current = next;
+        current = failure === 'foreign' ? { ...next, containerId: 'other' } : next;
         descriptions.push(current.steps.find((s) => s.id === 'apply')!.text);
         if (failure === 'failed') {
           state = 'failed';
@@ -94,7 +100,7 @@ it('publishes the installed steps and traces the new path after a failed notific
   expect(highlight).toHaveBeenLastCalledWith(['check-hold', 'hold-join', 'join-end']);
 });
 
-it.each(['unknown', 'failed'] as const)(
+it.each(['unknown', 'foreign', 'failed'] as const)(
   'withdraws actions when the sheet is %s',
   async (failure) => {
     const { highlight, control } = await session(failure);

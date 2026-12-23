@@ -1,12 +1,19 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test as base, type Page } from '@playwright/test';
-import type { Engine, EngineStats, RenderBackendState, SpecimenPreview } from 'strategl';
+import type {
+  Engine,
+  EngineStats,
+  PlanDiagram,
+  RenderBackendState,
+  SpecimenPreview,
+} from 'strategl';
 import type { WorkbenchObservation } from '../src/observations.js';
 
 type Frame = Extract<WorkbenchObservation, { type: 'frame' }>;
 type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
 
 interface AppTrace {
+  engine?: Engine;
   readStats?: () => EngineStats;
   flyTo?: Engine['flyTo'];
   readTarget?: Engine['interaction']['getTarget'];
@@ -68,6 +75,7 @@ function observeApp(observe: boolean): void {
   const record = (event: WorkbenchObservation) => {
     switch (event.type) {
       case 'mount':
+        trace.engine = event.engine;
         trace.readStats = () => event.engine.getStats();
         trace.flyTo = (pose, ms) => event.engine.flyTo(pose, ms);
         trace.readTarget = (id) => event.engine.interaction.getTarget(id);
@@ -316,6 +324,30 @@ async function imageStats(page: Page, first: Buffer, second?: Buffer): Promise<n
     },
     [first.toString('base64'), second?.toString('base64')],
   );
+}
+
+// Observe the actual host document without extending its lifetime. Restore
+// the original method before the engine publishes to any listeners.
+export async function applyMermaid(page: Page, text: string) {
+  await page.getByRole('textbox', { name: 'Mermaid source' }).fill(text);
+  const sheet = await page
+    .getByRole('button', { name: 'Apply', exact: true })
+    .evaluateHandle((apply: HTMLButtonElement) => {
+      const engine = window.appTrace.engine!;
+      const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
+      let diagram: PlanDiagram | undefined;
+      Object.defineProperty(engine, 'setScene', {
+        value(next: PlanDiagram) {
+          Object.defineProperty(engine, 'setScene', original);
+          diagram = next;
+          engine.setScene(next);
+        },
+      });
+      apply.click();
+      return new WeakRef(diagram!);
+    });
+  await waitIdle(page);
+  return sheet;
 }
 
 export function pixelDiff(page: Page, first: Buffer, second: Buffer): Promise<number> {

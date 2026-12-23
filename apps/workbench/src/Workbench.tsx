@@ -1,22 +1,60 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { flushSync } from 'react-dom';
 import type { RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
+import { errorMessage } from './error-message.js';
 import { MapActions } from './MapActions.js';
 import { PlacementActions } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { openSession, type SourceState, type WorkbenchSession } from './session.js';
-import { defaultSettings, parseSettings, serializeSettings, type Settings } from './settings.js';
+import { planStatus } from './plan-view.js';
+import {
+  defaultSettings,
+  isPlan,
+  parseSettings,
+  serializeSettings,
+  type Settings,
+} from './settings.js';
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
+// Leave room for both the 350 px drawer and the metrics table.
+const sideBySideWidth = 600;
 
 function visibleDrawer({ drawer }: Settings, failed: boolean) {
   return failed && drawer === 'assets' ? 'closed' : drawer;
+}
+
+function flowchartNotice(source: SourceState, backend: RenderBackendState) {
+  if (source?.kind === 'unavailable') {
+    return 'Diagram unavailable.';
+  }
+  if (source?.kind !== 'diagram') {
+    return null;
+  }
+  if (source.notificationError) {
+    return 'Notification failed. ' + planStatus(source, backend);
+  }
+  return source.draft !== null || !source.shown || backend !== 'ready'
+    ? planStatus(source, backend)
+    : null;
+}
+
+// Let React finish tracking the selection before a focused editor is removed.
+// A detached textarea can otherwise keep its entire draft alive.
+function blurEditor(panel: HTMLElement | null) {
+  const field = document.activeElement;
+  if (field instanceof HTMLTextAreaElement && panel?.contains(field)) {
+    field.blur();
+  }
 }
 
 function writeLocation(settings: Settings) {
@@ -83,7 +121,7 @@ export function Workbench({
       }
       try {
         const initial = latest.current;
-        if (initial.scene === 'routed-plan') {
+        if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
         owned = openSession(
@@ -98,6 +136,9 @@ export function Workbench({
             }
           },
           (next) => {
+            if (next?.kind === 'unavailable') {
+              blurEditor(panel.current);
+            }
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
@@ -137,6 +178,14 @@ export function Workbench({
     [report],
   );
 
+  const updateSettings = useCallback((next: Settings) => {
+    if (next.drawer !== latest.current.drawer || next.scene !== latest.current.scene) {
+      blurEditor(panel.current);
+    }
+    latest.current = next;
+    setSettings(next);
+  }, []);
+
   const change = useCallback(
     (patch: Partial<Settings>) => {
       if (measurement.current) {
@@ -144,10 +193,10 @@ export function Workbench({
       }
       const previous = latest.current;
       const next = { ...previous, ...patch };
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         next.mode = 'plan';
       } else {
-        if (previous.scene === 'routed-plan' && !patch.mode) {
+        if (isPlan(previous.scene) && !patch.mode) {
           next.mode = mapMode.current;
         }
         mapMode.current = next.mode;
@@ -156,12 +205,11 @@ export function Workbench({
         next.edit = defaultSettings.edit;
         next.lod = defaultSettings.lod;
       }
-      latest.current = next;
-      setSettings(next);
+      updateSettings(next);
       writeLocation(next);
       session?.apply(next);
     },
-    [session],
+    [session, updateSettings],
   );
 
   const returnFocus = useCallback(() => {
@@ -173,13 +221,12 @@ export function Workbench({
     function restoreLocation() {
       measurement.current?.abort();
       const next = parseSettings(location.search);
-      if (next.scene === 'routed-plan') {
+      if (isPlan(next.scene)) {
         writeLocation(next);
       } else {
         mapMode.current = next.mode;
       }
-      latest.current = next;
-      setSettings(next);
+      updateSettings(next);
       if (!measurement.current) {
         session?.apply(next, 'navigate');
       }
@@ -237,7 +284,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session]);
+  }, [change, failed, returnFocus, session, updateSettings]);
 
   function closeNarrowPanel() {
     if (panel.current && panel.current.getBoundingClientRect().left <= window.innerWidth / 2) {
@@ -291,6 +338,7 @@ export function Workbench({
     let started = false;
     let nextReport: typeof report = null;
     measurement.current = controller;
+    blurEditor(panel.current);
     flushSync(() => {
       setRunning(true);
       setReport(null);
@@ -345,17 +393,64 @@ export function Workbench({
           session.engine.getStats().state === 'ready' && !runButton.current?.disabled
             ? runButton.current
             : null;
-        (run ?? controlsButton.current)?.focus({ preventScroll: true });
+        (run ?? controlsButton.current)?.focus();
       }
     }
   }
-  const available =
-    settings.scene === 'routed-plan'
-      ? source?.kind === 'diagram'
-      : settings.scene !== 'precomputed' || mapState === 'ready';
+  // Drawer callbacks can share a closure with the cleanup for a longer-lived report.
+  // Capture the source kind without retaining the document and its draft.
+  const sourceKind = source?.kind;
+  const available = isPlan(settings.scene)
+    ? sourceKind === 'diagram'
+    : settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
     !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+
+  function specimenMessage() {
+    if (isPlan(settings.scene)) {
+      return available ? null : 'Diagram unavailable.';
+    }
+    if (settings.scene === 'precomputed') {
+      if (available) {
+        return null;
+      }
+      return mapLoading
+        ? 'Specimens will appear when the precomputed overview is ready.'
+        : 'Precomputed overview is unavailable.';
+    }
+    if (session?.specimenSource && (sourceKind === 'placed' || graph?.stage === 'ready')) {
+      return null;
+    }
+    return (sourceKind === 'graph' && !graph) ||
+      graph?.stage === 'overview' ||
+      graph?.stage === 'loading'
+      ? 'Specimens will appear when the graph is ready.'
+      : 'Reopen the graph in Controls to inspect specimens.';
+  }
+
+  const flowchart = !running && settings.scene === 'mermaid-flowchart';
+  const notice = flowchart && flowchartNotice(source, backend);
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  const waiting = drawer === 'assets' && specimenMessage();
+
+  // Opening the drawer or resizing can displace an already open metrics table.
+  useLayoutEffect(() => {
+    if (!flowchart || drawer === 'closed' || !metricsOpen) {
+      return;
+    }
+    function fitTools() {
+      if (window.innerWidth < sideBySideWidth) {
+        setMetricsOpen(false);
+      }
+    }
+    fitTools();
+    window.addEventListener('resize', fitTools);
+    return () => window.removeEventListener('resize', fitTools);
+  }, [drawer, flowchart, metricsOpen]);
+
+  // Keep the failure beside the saved text or in the footer, clear of the metrics.
+  const savedSource = flowchart && sourceKind === 'unavailable';
+  const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   const placementActions = !running &&
     !failed &&
@@ -373,7 +468,7 @@ export function Workbench({
       />
     );
   return (
-    <main aria-label="StrateGL Workbench">
+    <main aria-label="StrateGL Workbench" className={flowchart ? 'flowchart' : undefined}>
       <div className="graph-host" ref={host} inert={running || failed} />
       <h1 className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
         <span className="brand-symbol" aria-hidden="true">
@@ -384,12 +479,18 @@ export function Workbench({
       {drawer !== 'controls' && placementActions && (
         <div className="placement-panel">{placementActions}</div>
       )}
-      {!running && !failed && source?.kind === 'diagram' && source.overview && (
+      {notice && (
+        <span className="plan-notice" role={showRecovery ? 'alert' : 'status'}>
+          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : notice}
+        </span>
+      )}
+      {!running && backend === 'ready' && source?.kind === 'diagram' && source.overview && (
         <button
           className="plan-overview"
           onClick={() => {
-            if (session) {
-              focusPlan(session.readPlan());
+            const width = session?.readPlan();
+            if (width !== undefined) {
+              focusPlan(width);
             }
           }}
         >
@@ -436,47 +537,17 @@ export function Workbench({
           </nav>
           {drawer === 'assets' &&
             session &&
-            (settings.scene === 'precomputed' || settings.scene === 'routed-plan' ? (
-              available ? (
-                <Assets
-                  engine={session.engine}
-                  scene={null}
-                  surface={session.surface}
-                  settings={settings}
-                  onChange={change}
-                  onFocusEntity={focusEntity}
-                />
-              ) : (
-                <div className="controls-scroll">
-                  <p className="assets-wait">
-                    {settings.scene === 'routed-plan'
-                      ? 'Diagram unavailable.'
-                      : mapLoading
-                        ? 'Specimens will appear when the precomputed overview is ready.'
-                        : 'Precomputed overview is unavailable.'}
-                  </p>
-                </div>
-              )
-            ) : session.specimenSource &&
-              (source?.kind === 'placed' || graph?.stage === 'ready') ? (
+            (waiting ? (
+              <div className="controls-scroll">
+                <p className="assets-wait">{waiting}</p>
+              </div>
+            ) : (
               <Assets
-                engine={session.engine}
-                scene={session.specimenSource}
-                surface={session.surface}
+                session={session}
                 settings={settings}
                 onChange={change}
                 onFocusEntity={focusEntity}
               />
-            ) : (
-              <div className="controls-scroll">
-                <p className="assets-wait">
-                  {(source?.kind === 'graph' && !graph) ||
-                  graph?.stage === 'overview' ||
-                  graph?.stage === 'loading'
-                    ? 'Specimens will appear when the graph is ready.'
-                    : 'Reopen the graph in Controls to inspect specimens.'}
-                </p>
-              </div>
             ))}
           {drawer === 'controls' && (
             <div className="controls-scroll">
@@ -528,9 +599,14 @@ export function Workbench({
         monitor={hud}
         graph={running ? null : graph}
         expanded={metricsOpen}
-        onExpandedChange={setMetricsOpen}
+        onExpandedChange={(open) => {
+          if (open && flowchart && drawer !== 'closed' && window.innerWidth < sideBySideWidth) {
+            change({ drawer: 'closed' });
+          }
+          setMetricsOpen(open);
+        }}
       />
-      {message && (
+      {message && !savedSource && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
           <span>{message}</span>
