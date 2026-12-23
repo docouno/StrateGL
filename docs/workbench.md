@@ -32,7 +32,9 @@ The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record u
 
 ### How the links follow the map
 
-The card and its SVG lines share the drawing area's coordinate system. Near an edge the action can move to the other side of the handle. The handle stays at the same map point, including when you Tab to the action. Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. If the card cannot fit in the remaining strip, close the drawer to use it again.
+The card and its SVG lines share the drawing area's coordinate system. Near an edge the action can move to the other side of the handle. The handle stays at the same map point, including when you Tab to the action. If the handle leaves the window, the card and lines disappear until it returns.
+
+Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. Dropping on a specimen cancels the move. If the card cannot fit in the remaining strip or the drawer covers its action, close the drawer to use it again.
 
 A benchmark suspends the question until the map returns. If the scene is withdrawn, the question, route controls and specimen previews go away together. Choose a different preset and return to **Shared corridors** to reopen the saved question.
 

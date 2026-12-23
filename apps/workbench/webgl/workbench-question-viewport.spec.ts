@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
-import { button, center, drag, enable } from './question-fixture.js';
+import { button, center, drag, enable, saved } from './question-fixture.js';
 
 const details = (page: Page) => button(page, 'Check deadlines · Details');
 
@@ -232,18 +232,33 @@ test('tracks the specimen boundary on a static transformed host and after collap
   await waitIdle(page);
   const host = page.locator('.graph-host');
   const before = (await frame(page)).stats.frameId;
-  await host.evaluate((el: HTMLElement) => {
-    el.style.transform = 'translate(155px,0)';
-  });
+  await page.addStyleTag({ content: 'main.shift .graph-host { transform: translateX(155px) }' });
   const clip = (await page.locator('[data-preview-mode]').first().boundingBox())!;
-  const visible = await page.screenshot({ clip });
-  const clear = await page.screenshot({
-    clip,
-    style: '.question-layer {visibility:hidden!important}',
-  });
-  expect(await pixelDiff(page, visible, clear)).toBe(0);
-  expect((await frame(page)).stats.frameId).toBe(before);
+  const prior = await saved(page);
+  await drag(page, await center(page), { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 });
+  expect(await saved(page)).toEqual(prior);
+  for (const transition of [false, true]) {
+    await host.evaluate(async (el: HTMLElement, animate) => {
+      if (animate) {
+        el.parentElement!.classList.remove('shift');
+        void el.offsetWidth;
+        el.style.transition = 'transform 120ms linear';
+        void el.offsetWidth;
+      }
+      el.parentElement!.classList.add('shift');
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    }, transition);
+    const visible = await page.screenshot({ clip });
+    const clear = await page.screenshot({
+      clip,
+      style: '.question-layer {visibility:hidden!important}',
+    });
+    expect(await pixelDiff(page, visible, clear)).toBe(0);
+    expect((await frame(page)).stats.frameId).toBe(before);
+  }
   await host.evaluate((el: HTMLElement) => {
+    el.style.transition = '';
+    el.parentElement!.classList.remove('shift');
     el.style.transform = 'scale(0)';
     window.appTrace.engine!.panBy(25, 4);
   });
@@ -253,6 +268,68 @@ test('tracks the specimen boundary on a static transformed host and after collap
   });
   await expect(details(page)).toBeInViewport({ ratio: 0.98 });
   await checkLink(page, { x: 875, y: 302 });
+});
+
+test('includes the left and top edges of a partially exposed map', async ({ page }) => {
+  await enable(page);
+  for (const [transform, x, y] of [
+    ['translateX(-395.125px) scale(.93)', 0, 210],
+    ['translateY(-23.25px) scale(1.1)', 300, 0],
+  ] as const) {
+    await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
+      host.style.transformOrigin = '0 0';
+      host.style.transform = transform;
+    }, transform);
+    await button(page, 'Place').click();
+    await page.mouse.click(x, y);
+    await expect(details(page)).toBeVisible();
+    const pin = await center(page);
+    expect(pin.x).toBeCloseTo(x, 1);
+    expect(pin.y).toBeCloseTo(y, 1);
+  }
+});
+
+test('withdraws the action and lines when their source leaves the window', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await button(page, 'Close panel').click();
+  const prior = await saved(page);
+  const host = page.locator('.graph-host');
+  const action = page.locator('.question-card button');
+  for (const transform of ['scaleY(0)', 'translateX(-395px)']) {
+    await action.focus();
+    await host.evaluate((el: HTMLElement, transform) => {
+      el.style.transform = transform;
+    }, transform);
+    await expect(action).not.toBeFocused();
+    await expect(page.locator('.question-lines line')).toHaveCount(0);
+    await button(page, 'Assets').focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(action).not.toBeFocused();
+    await host.evaluate((el: HTMLElement) => {
+      el.style.transform = '';
+    });
+    await expect(page.locator('.question-lines line')).toHaveCount(1);
+    expect(await saved(page)).toEqual(prior);
+  }
+});
+
+test('keeps keyboard focus out from under Controls on a transformed surface', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Close panel').click();
+  await drag(page, await center(page), { x: 1040, y: 360 });
+  await button(page, 'Controls').click();
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transform = 'scale(1)';
+  });
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('.question-card button')).not.toBeFocused();
+  await button(page, 'Close panel').click();
+  await page.keyboard.press('Tab');
+  await expect(details(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog')).toBeVisible();
 });
 
 test('excludes a clipped action from keyboard navigation until Assets closes', async ({ page }) => {

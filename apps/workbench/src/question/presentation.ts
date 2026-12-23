@@ -1,7 +1,13 @@
 import { createViewportCamera, type CameraView, type ScreenPoint } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { inside, type Frame } from './anchors.js';
+import type { Frame } from './anchors.js';
 import type { Question } from './state.js';
+
+type Area = Pick<DOMRect, 'left' | 'top' | 'right' | 'bottom'>;
+
+export function within({ left, top, right, bottom }: Area, { x, y }: ScreenPoint) {
+  return x >= left && y >= top && x < right && y < bottom;
+}
 
 export function samePose(a: CameraView, b: CameraView) {
   return (
@@ -16,6 +22,7 @@ export function samePose(a: CameraView, b: CameraView) {
 
 export function presentation(session: WorkbenchSession, visit: QuestionVisit, layer: HTMLElement) {
   const { engine, surface } = session;
+  const hostStyle = getComputedStyle(session.host);
   const pin = layer.querySelector<HTMLElement>('.question-pin')!;
   const card = layer.querySelector<HTMLElement>('.question-card')!;
   const columnPanel = layer.querySelector<HTMLElement>('.question-column')!;
@@ -68,28 +75,34 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     return true;
   }
 
-  function clipToMap(widthCss: number, assets: HTMLElement | null) {
-    // Specimens use transparent windows onto the same canvas. Leave
-    // the whole strip clear, including the space between its previews.
-    if (!assets) {
-      layer.style.clipPath = '';
-      return widthCss;
-    }
+  // Express the portion of the map exposed in the window in the same
+  // local CSS coordinates as the camera. Assets shares the canvas.
+  function area({ camera }: Frame, assets?: HTMLElement | null): Area {
     const rect = surface.getBoundingClientRect();
-    const edge = assets.getBoundingClientRect().left - rect.left;
-    const visible = rect.width ? Math.max(0, Math.min(1, edge / rect.width)) : 0;
-    layer.style.clipPath = 'inset(0 ' + (100 - 100 * visible) + '% 0 0)';
-    return widthCss * visible;
+    if (
+      !rect.width ||
+      !rect.height ||
+      !surface.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    ) {
+      return { left: 0, top: 0, right: 0, bottom: 0 };
+    }
+    const edge = Math.min(window.innerWidth, assets?.getBoundingClientRect().left ?? Infinity);
+    const { widthCss, heightCss } = camera;
+    return {
+      left: Math.max(0, (-rect.left * widthCss) / rect.width),
+      top: Math.max(0, (-rect.top * heightCss) / rect.height),
+      right: Math.min(widthCss, ((edge - rect.left) * widthCss) / rect.width),
+      bottom: Math.min(heightCss, ((window.innerHeight - rect.top) * heightCss) / rect.height),
+    };
   }
 
   function positionCard(
     { camera }: Frame,
     { placement, column, orientation }: Question,
     drag: ScreenPoint | null,
-    right: number,
+    visible: Area,
   ) {
-    // The marker rotates around this point. Use it for both DOM and SVG,
-    // even while a CSS transform collapses the host to zero visual size.
+    // The marker rotates around this point. Use it for both DOM and SVG.
     const { widthCss, heightCss } = camera;
     if (drag) {
       origin.x = drag.x;
@@ -106,18 +119,18 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
             heightCss +
             camera.zoom * (Math.abs(camera.centerU) + Math.abs(camera.centerV))),
       );
-      if (origin.x < 0 && origin.x >= -error) {
-        origin.x = 0;
+      if (origin.x < visible.left && origin.x >= visible.left - error) {
+        origin.x = visible.left;
       }
-      if (origin.y < 0 && origin.y >= -error) {
-        origin.y = 0;
+      if (origin.y < visible.top && origin.y >= visible.top - error) {
+        origin.y = visible.top;
       }
     } else {
       origin.x = 54;
       origin.y = Math.min(column ? 148 : 100, Math.max(66, heightCss - 88));
     }
     const { x, y } = origin;
-    pin.hidden = !drag && (!inside(camera, origin) || x >= right);
+    pin.hidden = !drag && !within(visible, origin);
     if (pin.hidden) {
       return;
     }
@@ -127,16 +140,21 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const width = card.offsetWidth;
     // Clip paths do not remove the action from the tab order. Withdraw
     // the whole pin if the exposed strip cannot accommodate the card.
-    if (!drag && right < widthCss && right < width) {
+    const { right, bottom } = visible;
+    const half = card.offsetHeight / 2;
+    if (!drag && (right - visible.left < width || bottom - visible.top < half * 2)) {
       pin.hidden = true;
       return;
     }
-    const half = card.offsetHeight / 2;
-    const left = x > right / 2 && x + width > right;
-    const up = y > heightCss / 2 && y + half + width / 2 > heightCss;
-    const shift = Math.max(half + 4 - y, 0) - Math.max(y + half + 4 - heightCss, 0);
+    const left = x - visible.left > right - x && x + width > right;
+    const up = y - visible.top > bottom - y && y + half + width / 2 > bottom;
+    const shift = Math.max(visible.top + half + 4 - y, 0) - Math.max(y + half + 4 - bottom, 0);
     // A vertical move in screen space follows a 1:2 slope inside a tilted card.
     const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
+    const transformed =
+      hostStyle.transform !== 'none' ||
+      hostStyle.translate !== 'none' ||
+      hostStyle.scale !== 'none';
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
     pin.toggleAttribute('data-lower', y > heightCss / 2);
@@ -144,6 +162,19 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     pin.toggleAttribute('data-reverse', left !== up);
     pin.style.setProperty('--shift-x', across + 'px');
     pin.style.setProperty('--shift-y', shift + 'px');
+    // A transform can trap the action below Controls even on keyboard
+    // focus. Leave the handle available when just the action is covered.
+    const action = card.lastElementChild as HTMLElement;
+    if (transformed && !drag) {
+      const rect = action.getBoundingClientRect();
+      const front = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      action.inert = !!front?.closest('aside');
+    } else {
+      action.inert = false;
+    }
   }
 
   function draw(
@@ -157,7 +188,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const { camera } = frame;
     layer.hidden = false;
     layer.style.visibility = '';
-    positionCard(frame, question, drag, clipToMap(camera.widthCss, assets));
+    const visible = area(frame, assets);
+    layer.style.clipPath = assets
+      ? 'inset(0 ' + (100 - (100 * Math.max(0, visible.right)) / camera.widthCss) + '% 0 0)'
+      : '';
+    positionCard(frame, question, drag, visible);
     if (focused && !pin.hidden) {
       const rect = surface.getBoundingClientRect();
       const x = rect.left + (focused.x * rect.width) / camera.widthCss;
@@ -181,7 +216,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       }
       return true;
     }
-    svg.style.visibility = inside(camera, origin) ? '' : 'hidden';
+    svg.style.visibility = within(visible, origin) ? '' : 'hidden';
     // Dragging or changing the card on a stationary map only moves the origins.
     if (linkedFrame !== frame || linkedTargets !== question.targets) {
       ends.clear();
@@ -230,6 +265,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   return {
     read,
+    area,
     unchanged,
     local,
     origin,

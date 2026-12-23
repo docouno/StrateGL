@@ -1,8 +1,8 @@
 import type { CameraView, ScreenPoint } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { ground, inside, type Frame } from './anchors.js';
+import { ground, type Frame } from './anchors.js';
 import { targetFocus } from './focus.js';
-import { presentation, samePose } from './presentation.js';
+import { presentation, samePose, within } from './presentation.js';
 import type { Question } from './state.js';
 
 type Mode = 'box' | 'place';
@@ -53,6 +53,7 @@ export function connectQuestion(
   let gesture: Gesture | null = null;
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
+  let transforming = false;
 
   function selected(frame: Frame) {
     const ids = engine.interaction.selection;
@@ -102,7 +103,7 @@ export function connectQuestion(
     if (abort.signal.aborted || !question) {
       return;
     }
-    const frame = view.read();
+    const frame = transforming ? null : view.read();
     const selection = frame && selected(frame);
     if (abort.signal.aborted) {
       return;
@@ -293,7 +294,8 @@ export function connectQuestion(
       return cancel();
     }
     const at = view.local(frame, event.clientX, event.clientY);
-    if (!inside(frame.camera, at)) {
+    const area = view.area(frame, assets);
+    if (!within(area, at)) {
       return cancel();
     }
     const { kind } = action;
@@ -303,7 +305,7 @@ export function connectQuestion(
       return refresh();
     }
     const anchor = { x: at.x + offset.x, y: at.y + offset.y };
-    if (!inside(frame.camera, anchor)) {
+    if (!within(area, anchor)) {
       return cancel();
     }
     const targets = kind === 'box' ? anchors.inBox(frame, start, at) : null;
@@ -415,8 +417,29 @@ export function connectQuestion(
   observer.observe(view.card);
   // A translation or scale can move the host relative to Assets without
   // changing any layout size or submitting a new frame.
-  const transform = new MutationObserver(refresh);
-  transform.observe(session.host, { attributeFilter: ['class', 'style'] });
+  const host = session.host;
+  const root = host.parentElement!;
+  function geometryChanged() {
+    // During a CSS transition the map can slide under the stationary
+    // specimen strip. Withdraw the layer until the coordinates settle.
+    transforming = host.getAnimations().some((animation) => animation.playState === 'running');
+    refresh();
+  }
+  const transform = new MutationObserver(geometryChanged);
+  for (const element of [host, root]) {
+    transform.observe(element, { attributeFilter: ['class', 'style'] });
+  }
+  for (const event of [
+    'transitionrun',
+    'transitionend',
+    'transitioncancel',
+    'animationstart',
+    'animationend',
+    'animationcancel',
+  ]) {
+    host.addEventListener(event, geometryChanged, { signal: abort.signal });
+  }
+  window.addEventListener('resize', geometryChanged, options);
   const stop = session.watchPresentation(visit, {
     frame() {
       clearedHover = false;

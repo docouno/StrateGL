@@ -202,7 +202,15 @@ test('checks the live destination and accessible item after synchronous focus li
   await button(page, 'Focus hall').click();
   await expect(page.locator('.question-message')).toContainText('Cannot focus');
   await expect(surface).not.toBeFocused();
-  for (const change of ['aria-hidden', 'hidden', 'inert', 'visibility', 'other']) {
+  for (const change of [
+    'aria-hidden',
+    'hidden',
+    'inert',
+    'visibility',
+    'parent',
+    'interactivity',
+    'other',
+  ]) {
     await surface.evaluate((element, change) => {
       element.addEventListener(
         'focus',
@@ -210,6 +218,10 @@ test('checks the live destination and accessible item after synchronous focus li
           const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
           if (change === 'visibility') {
             active.style.visibility = 'hidden';
+          } else if (change === 'parent') {
+            active.parentElement!.setAttribute('aria-hidden', 'True');
+          } else if (change === 'interactivity') {
+            active.parentElement!.style.setProperty('interactivity', 'inert');
           } else if (change === 'other') {
             const other = active.cloneNode() as HTMLElement;
             other.id = 'other';
@@ -232,6 +244,8 @@ test('checks the live destination and accessible item after synchronous focus li
     await surface.evaluate((element, change) => {
       const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
       active.style.visibility = '';
+      active.parentElement!.removeAttribute('aria-hidden');
+      active.parentElement!.style.removeProperty('interactivity');
       active.removeAttribute(change);
     }, change);
   }
@@ -319,6 +333,26 @@ test('does not focus a map whose visual extent collapsed', async ({ page }) => {
   await waitIdle(page);
   await expect(page.getByRole('application')).not.toBeFocused();
   await expect(page.locator('.question-message')).toHaveText('Target unavailable.');
+});
+
+test('requires a target in the window even when its local hit is exact', async ({ page }) => {
+  await linkAll(page);
+  const surface = page.getByRole('application');
+  const status = page.locator('.question-message');
+  for (const x of [-1200, -500]) {
+    await page.locator('.graph-host').evaluate((host: HTMLElement, x) => {
+      host.style.transform = 'translateX(' + x + 'px)';
+    }, x);
+    await button(page, 'Focus hall').press('Enter');
+    await waitIdle(page);
+    if (x === -1200) {
+      await expect(surface).not.toBeFocused();
+      await expect(status).toContainText('Cannot focus hall');
+    } else {
+      await expect(surface).toBeFocused();
+      await expect(status).toHaveText('Focused hall.');
+    }
+  }
 });
 
 test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {

@@ -1,6 +1,6 @@
 import { createViewportCamera, type CameraView } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { samePose, type Presentation } from './presentation.js';
+import { samePose, within, type Presentation } from './presentation.js';
 
 interface Destination {
   id: string;
@@ -55,7 +55,8 @@ export function targetFocus(
       item.getAttribute('role') === 'treeitem' &&
       item.getAttribute('aria-label') === label &&
       !item.hasAttribute('aria-labelledby') &&
-      !item.closest('[aria-hidden="true"], [hidden], [inert]') &&
+      !item.closest('[aria-hidden="true" i], [hidden], [inert]') &&
+      getComputedStyle(item).getPropertyValue('interactivity') !== 'inert' &&
       item.checkVisibility({ visibilityProperty: true })
       ? item
       : null;
@@ -74,7 +75,13 @@ export function targetFocus(
       return;
     }
     const { id, destination, initiator, label } = attempt;
-    if (!visible() || !samePose(frame.camera, destination) || !visit.anchors.exact(frame, id)) {
+    const point = visit.anchors.exact(frame, id);
+    if (
+      !point ||
+      !visible() ||
+      !samePose(frame.camera, destination) ||
+      !within(view.area(frame), point)
+    ) {
       return fail(attempt);
     }
     if (view.read() !== frame || pending !== attempt) {
@@ -82,6 +89,7 @@ export function targetFocus(
     }
     const current = () =>
       visible() &&
+      within(view.area(frame), point) &&
       view.read() === frame &&
       pending === attempt &&
       engine.interaction.focusedId === id &&
