@@ -429,7 +429,8 @@ export function openSession(
     if (next.kind === 'placed') {
       engine.setScene(next.snapshot, sceneOptions(next, settings));
     } else {
-      prepared = next;
+      // The outgoing map still owns its abort callbacks during setGraph.
+      // The new graph starts asynchronously after the handoff.
       engine.setGraph(next.graph, next.options);
     }
     if (!active || engine.getStats().state === 'failed') {
