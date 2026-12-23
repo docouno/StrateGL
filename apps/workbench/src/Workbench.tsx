@@ -19,7 +19,12 @@ import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
 import { MapQuestion } from './question/MapQuestion.js';
 import { questionStore } from './question/state.js';
-import { openSession, type SourceState, type WorkbenchSession } from './session.js';
+import {
+  openSession,
+  type QuestionVisit,
+  type SourceState,
+  type WorkbenchSession,
+} from './session.js';
 import { FollowAddress } from './ReviewControls.js';
 import { planStatus, type Plan } from './plan-view.js';
 import { isPlan, parseSettings, serializeSettings, type Settings } from './settings.js';
@@ -380,8 +385,9 @@ export function Workbench({
     }
   }
 
-  async function benchmark() {
-    const visit = source?.kind === 'placed' ? source.question : null;
+  // Only the active run needs the visit. Capturing the source in this
+  // render would keep the map alive through the report URL cleanup.
+  async function benchmark(visit: QuestionVisit | undefined) {
     if (!session || measurement.current || (visit && !visit.ownsScene())) {
       return;
     }
@@ -673,8 +679,8 @@ export function Workbench({
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}
-                onRun={() => {
-                  benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
+                onRun={(visit) => {
+                  benchmark(visit).catch((failure: unknown) => setError(errorMessage(failure)));
                 }}
                 status={report?.summary ?? null}
                 download={report?.url ?? null}

@@ -2,7 +2,7 @@ import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref
 import { flushSync } from 'react-dom';
 import type { EdgeEnd, RenderBackendState } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
-import type { SourceState, WorkbenchSession } from './session.js';
+import type { QuestionVisit, SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
 import { planStatus, type ForkView } from './plan-view.js';
 import { isPlan, sceneLabels, type Settings, type ScenePreset } from './settings.js';
@@ -214,13 +214,14 @@ export function Controls({
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
-  onRun: () => void;
+  onRun: (visit: QuestionVisit | undefined) => void;
   download: string | null;
   status: string | null;
 }) {
   const statusId = useId();
   const isGraph = source?.kind === 'graph';
   const graph = isGraph ? source.state : null;
+  const question = source?.kind === 'placed' ? source.question : undefined;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
   const preparing =
@@ -285,7 +286,7 @@ export function Controls({
         {session && source?.kind === 'placed' && source.routes && (
           <EdgeControls session={session} monitor={monitor} source={source} />
         )}
-        {source?.kind === 'placed' && source.question && <div ref={questionTools} />}
+        {question && <div ref={questionTools} />}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>
@@ -361,7 +362,7 @@ export function Controls({
           disabled={!canRun && !preparing}
           aria-disabled={preparing || undefined}
           aria-describedby={status ? statusId : undefined}
-          onClick={canRun ? onRun : undefined}
+          onClick={canRun ? () => onRun(question) : undefined}
         >
           Run benchmark
         </button>

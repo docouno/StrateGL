@@ -1,3 +1,5 @@
+import type { SceneOptions } from 'strategl';
+import type { SceneSnapshot } from 'strategl/layout';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 import {
   key,
@@ -175,6 +177,44 @@ test('withdraws the field across import cancellation and restores it after a ben
   expect(await saved(page)).toEqual(before);
   await lines(page).check();
   expect(await links(page)).toEqual(before.targets);
+});
+
+test('releases the map when a benchmark report outlives the question', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'prisms-100'));
+  const preset = page.getByLabel('Scene preset');
+  const installed = await page.evaluateHandle(() => {
+    const engine = window.appTrace.engine!;
+    const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
+    let ref: WeakRef<SceneSnapshot>;
+    Object.defineProperty(engine, 'setScene', {
+      value(snapshot: SceneSnapshot, options: SceneOptions) {
+        Object.defineProperty(engine, 'setScene', original);
+        ref = new WeakRef(snapshot);
+        engine.setScene(snapshot, options);
+      },
+    });
+    return () => !!ref.deref();
+  });
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await show(page).check();
+  await button(page, 'Run benchmark').evaluate((run: HTMLButtonElement) => {
+    run.click();
+    document.hasFocus = () => false;
+  });
+  await expect(page.getByText(/Benchmark tab is not active/)).toBeVisible();
+  await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
+  await expect(marker(page)).toBeVisible();
+  expect(await installed.evaluate((alive) => alive())).toBe(true);
+  for (const scene of ['prisms-100', 'spatial-summaries']) {
+    await preset.selectOption(scene);
+    await waitIdle(page);
+  }
+  await expect(page.getByRole('link', { name: 'Download report' })).toBeVisible();
+  const client = await page.context().newCDPSession(page);
+  await client.send('HeapProfiler.collectGarbage');
+  await client.detach();
+  expect(await installed.evaluate((alive) => alive())).toBe(false);
 });
 
 test('keeps the original frame when a benchmark preflight temporarily resizes the map', async ({
