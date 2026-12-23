@@ -1902,7 +1902,7 @@ export function installEngine(
     // Both the device query and layout measurement can run host code.
     // Finish with live buffer dimensions and the publication's own state.
     const renderer = backend;
-    if (!renderer || renderer.contextLost || !surfaceSize?.measurementUnchanged()) {
+    if (!renderer || renderer.contextLost || !confirmSurfaceSize()) {
       return null;
     }
     return renderer.hasDrawingBuffer() &&

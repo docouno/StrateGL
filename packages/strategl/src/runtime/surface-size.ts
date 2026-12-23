@@ -42,7 +42,6 @@ export function observeRuntimeSurface(
   readSize(this: void): Readonly<SurfaceSize>;
   readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
   sizeIsCurrent(this: void): boolean;
-  measurementUnchanged(this: void): boolean;
   writeBackingSize(this: void, dpr: number, out: SurfaceSize): void;
 } {
   const document = surface.ownerDocument;
@@ -96,7 +95,12 @@ export function observeRuntimeSurface(
     }
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
-    hasLayout = sensor.checkVisibility(layoutVisibility) && sensor.isConnected;
+    // The sensor can retain its lengths if the surface is skipped while
+    // resolving layout. Check the drawing area before using those lengths.
+    hasLayout =
+      sensor.checkVisibility(layoutVisibility) &&
+      sensor.isConnected &&
+      surface.checkVisibility(layoutVisibility);
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
@@ -195,7 +199,8 @@ export function observeRuntimeSurface(
       return false;
     }
     const measured = readSize();
-    if (signal.aborted) {
+    // A nested measurement can already have requested a new observation.
+    if (signal.aborted || task !== null || awaitingObservation) {
       return false;
     }
     if (measured.width === width && measured.height === height) {
@@ -208,25 +213,6 @@ export function observeRuntimeSurface(
       task = view.setTimeout(publish, 0);
     }
     return false;
-  }
-
-  // A device query can change layout after sizeIsCurrent. Skipped content
-  // can retain its old SVG lengths even though it has no layout box.
-  function measurementUnchanged(): boolean {
-    if (signal.aborted || !sensor.checkVisibility(layoutVisibility) || !sensor.isConnected) {
-      return false;
-    }
-    void surface.offsetWidth;
-    return (
-      task === null &&
-      !awaitingObservation &&
-      size.width === width &&
-      size.height === height &&
-      localWidth.value === measuredWidth &&
-      localHeight.value === measuredHeight &&
-      (surface.currentCSSZoom ?? 0) === measuredZoom &&
-      !signal.aborted
-    );
   }
 
   function writeBackingSize(dpr: number, out: SurfaceSize): void {
@@ -246,5 +232,5 @@ export function observeRuntimeSurface(
     { once: true },
   );
   observe();
-  return { readSize, readInputScale, sizeIsCurrent, measurementUnchanged, writeBackingSize };
+  return { readSize, readInputScale, sizeIsCurrent, writeBackingSize };
 }
