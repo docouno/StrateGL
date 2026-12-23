@@ -17,6 +17,8 @@ For a small diagram with explicit paths, try `/?scene=routed-plan&mode=plan&draw
 
 Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.
 
+In the same preset, turn on **Show question** to [link a card to map objects](docs/workbench.md#link-a-question-to-map-objects). Move the card, reload the page and follow a link back to a node. Workbench keeps the card and its targets in the browser.
+
 To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=controls`, enter `n1` in **Map ID** and choose **List edges**. Choose **Next page**, select `e14` and follow it with **Go to n14**. Toggle **Labels** to compare the same view. The host can publish titles and names with the map so they arrive as each region loads. The [precomputed map guide](docs/precomputed-maps.md) covers building a host index, opening from one packet, tracing a link to an unloaded region, returning to an ID after eviction and revoking access. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.
 
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.

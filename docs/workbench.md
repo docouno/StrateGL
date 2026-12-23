@@ -18,6 +18,32 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+### Link a question to map objects
+
+Open `/?scene=shared-corridors&mode=plan&drawer=controls`. Turn on **Show question** in Controls. On a new visit **Check deadlines** starts at the top left with no targets.
+
+1. Select the lower left node (`hall`). Press **+ hall**. Selecting another node or moving the card over it leaves the list alone. Press **+** again to add the new selection. You can also focus the map, use Home and the bracket keys to reach a node, press Enter or Space to select it, then Tab to the controls.
+2. Choose **Box select** and drag across the centers of several nodes. A nonempty box result replaces the list. An empty result keeps it. Use **Clear** to remove all links. Escape cancels a box or a move before it changes the question.
+3. Drag the dotted handle with a mouse or one finger. Alternatively, choose **Place** and tap the map, or pan with the arrow keys and choose **Center**. The handle stays at that ground point when you pan, zoom or switch projections. **Column** puts the same question beside the map. **Return** restores its previous position. Use **Auto** to recover a card that has gone off screen.
+4. Try **Icon** or **Card** and either orientation in both projections. **Details** opens the question and its target list. **External link** makes the question open this guide in a new tab. Reload the page to check the saved position, appearance, action and target IDs.
+5. Turn on **Show lines** and switch between edge highlights **A** and **B**. The dashed lines leave the routes and map input intact. Zoom out until the line to a target disappears. Click its name under **Targets**, or press Enter or Space on the button. The camera frames that node and transfers keyboard focus to it if its center is visible. The selection stays put. A status message reports success or explains why the jump failed.
+
+The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record under `strategl.workbench.shared-corridors.question` in local storage on this origin. Turning the question off keeps the record. Lines start off each time you reopen it. An invalid record is ignored until you explicitly edit the question. If the browser denies storage, Workbench warns you and keeps your changes for the page's lifetime.
+
+### How the links follow the map
+
+The application owns the DOM card, SVG lines and stable target IDs. It builds a spatial index before lending the packed scene to the engine. A box queries the chunks under the rectangle once on release. The [anchor check](../apps/workbench/src/question/anchors.ts) projects the footprint center in plan and the center of the actual Prisms roof in isometric. The height envelope can extend above that roof. A center qualifies only when a [CPU hit on the presented frame](picking-and-focus.md#read-a-mounted-frame) returns the same node. A covering prism, summary, preview or viewport edge can hide a line without removing the target. During a blend the active side supplies the hit.
+
+To check the example, run `make test-webgl group=workbench`. The question and edge tests compare the installed map, both routes, blocked edge, visible and submitted counts, and pointer hits on a painted dash. They exercise both projections at DPR 1 and 2, recovery from context loss, a held animation frame and return to **IDLE 0 FPS**. Run `make test-webgl group=engine` for direct checks of frame ownership and picking.
+
+#### Check how much work a link needs
+
+The [box tests](../apps/workbench/src/question/anchors.test.ts) use `buildFlatScene({ nodeCount, seed: 0 })` with 100 and 10,000 nodes. To repeat the browser probe, give the same question component each packed scene in a test build, without routing or adaptive detail. Prepare the host index before mounting. Use a 384 × 144 CSS surface at DPR 1, center (6.5, 1.5) and zoom 32 in plan or 64 in isometric. Drag from (187, 10) to (357, 78). In both sizes the box visits one chunk, checks 12 nodes and picks two centers, `node-1` and `node-2`. Turn on both lines. Moving the handle on the same frame reuses the endpoints. A pan checks the two targets again.
+
+Measure setup separately. The packed host index used 3,808 and 340,568 bytes respectively, plus one ID reference and an anchor record per node. In Chromium with SwiftShader, the handle move, box release and line toggle each took zero extra WebGL frames or buffer writes. To verify idle, sample the frame ID, RAF requests and buffer writes over 300 ms using a timer after **IDLE 0 FPS**.
+
+Compare first use on separate fresh mounts. Restore both IDs before any input and compare the focus button with `flyToEntity` (duration 0, padding 36 CSS px), followed by `setFocus` on arrival and DOM focus on the surface. Both paths can scan all siblings for the accessible tree position and later build a traversal table. For adaptive picking, use a chain of 100 or 10,000 nested containers with one node in the deepest, one active root summary and a 64 × 64 plan view centered at (1.5, 1.5), zoom 1. Try `pickPresented` at (32, 32) before pointer input and repeat in reverse order. The first hit through the overview builds the shared ranges once. These checks describe work and cache ownership. Hardware frame times require a separate measurement.
+
 ## Edit a Mermaid flowchart
 
 Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the entire refund example fits beside the drawer at reading size. Follow **Expired?** to **Issue refund** or **Explain refusal**. Both routes end at **Notify buyer**.
