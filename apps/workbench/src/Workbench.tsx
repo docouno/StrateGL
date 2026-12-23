@@ -169,7 +169,7 @@ export function Workbench({
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
-  const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction } | null>(null);
+  const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
   const applying = useRef(false);
 
   // Root reads and cancellations can synchronously navigate again. Compare
@@ -177,17 +177,17 @@ export function Workbench({
   const applyPending = useCallback((target: WorkbenchSession) => {
     // Keep ownership here until the sheet edit finishes. A queued
     // navigation can still fail when the engine installs the map.
-    if (applying.current || !pending.current || target.editing) {
+    const queue = pending.current;
+    if (applying.current || !queue.length || target.editing) {
       return;
     }
     applying.current = true;
     setError(null);
     try {
-      while (pending.current) {
-        // A control triggered during rollback must not retry the rejected
-        // preset. Resolve its changes only once the previous request settles.
-        const { patch, action } = pending.current;
-        pending.current = null;
+      while (queue.length) {
+        // A rejected navigation must neither discard a separate control
+        // nor be retried by it. Resolve each command against its predecessor.
+        const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
         try {
           // A sheet fits beside the incoming drawer. Commit its width first.
@@ -199,7 +199,7 @@ export function Workbench({
           if (!isPlan(next.scene)) {
             mapMode.current = next.mode;
           }
-          if (!pending.current && (action === 'change' || isPlan(next.scene))) {
+          if (!queue.length && (action === 'change' || isPlan(next.scene))) {
             writeLocation(next);
           }
         } catch (failure) {
@@ -213,10 +213,10 @@ export function Workbench({
               message = errorMessage(restoreFailure);
             }
           }
-          // A nested control can replace a history visit or defer the
-          // previous write. Preserve an already matching URL verbatim.
+          // A nested control can defer the previous write. Preserve an
+          // already matching URL verbatim.
           if (
-            !pending.current &&
+            !queue.length &&
             serializeSettings(parseSettings(location.search)) !== serializeSettings(latest.current)
           ) {
             writeLocation(latest.current);
@@ -259,17 +259,18 @@ export function Workbench({
         }
         return;
       }
-      const previous = pending.current?.patch;
-      const incoming = { patch: { ...previous, ...patch }, action };
-      pending.current = incoming;
+      if (measurement.current) {
+        // Only the final history location survives a cancelled benchmark.
+        pending.current.length = 0;
+      }
+      pending.current.push({ patch, action });
       if (
-        (patch.drawer !== undefined &&
-          patch.drawer !== (previous?.drawer ?? latest.current.drawer)) ||
-        (patch.scene !== undefined && patch.scene !== (previous?.scene ?? latest.current.scene))
+        (patch.drawer !== undefined && patch.drawer !== latest.current.drawer) ||
+        (patch.scene !== undefined && patch.scene !== latest.current.scene)
       ) {
         blurEditor(panel.current);
       }
-      if (pending.current === incoming && session && !measurement.current) {
+      if (session && !measurement.current) {
         applyPending(session);
       }
     },
@@ -332,15 +333,17 @@ export function Workbench({
           },
           (rightEdge) => revealPlan(rightEdge),
           {
-            incomingScene: () =>
-              pending.current ? (pending.current.patch.scene ?? latest.current.scene) : undefined,
+            incomingScene: (current) =>
+              pending.current.length
+                ? (pending.current.find(({ patch }) => patch.scene)?.patch.scene ?? current)
+                : undefined,
             flush() {
-              const request = pending.current;
-              if (!owned || !request || measurement.current) {
+              if (!owned || measurement.current) {
                 return;
               }
               // The edit has already positioned this revision.
-              if (request.action === 'navigate' && request.patch.scene === latest.current.scene) {
+              const request = pending.current.find(({ patch }) => patch.scene);
+              if (request?.action === 'navigate' && request.patch.scene === latest.current.scene) {
                 request.action = 'change';
               }
               applyPending(owned);
@@ -499,10 +502,12 @@ export function Workbench({
         });
         measurement.current = null;
         if (restore) {
-          pending.current = {
-            patch: pending.current?.patch ?? latest.current,
-            action: 'restore',
-          };
+          const visit = pending.current[0];
+          if (visit) {
+            visit.action = 'restore';
+          } else {
+            pending.current.push({ patch: latest.current, action: 'restore' });
+          }
         }
         applyPending(session);
         if (started) {

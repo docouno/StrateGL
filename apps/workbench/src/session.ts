@@ -99,7 +99,10 @@ export function openSession(
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
   onPlanReveal: (rightEdge: number) => void,
-  editQueue?: { incomingScene: () => Settings['scene'] | undefined; flush: () => void },
+  editQueue?: {
+    incomingScene: (current: Settings['scene']) => Settings['scene'] | undefined;
+    flush: () => void;
+  },
 ) {
   let grant = 1;
   let applied = initial;
@@ -236,7 +239,7 @@ export function openSession(
     publish(view);
     // A listener can navigate during installation. Keep the accepted
     // revision for rollback without announcing an outgoing sheet.
-    const incoming = editQueue?.incomingScene();
+    const incoming = editQueue?.incomingScene(plan.preset);
     if (current(plan) && (!incoming || incoming === plan.preset)) {
       observePlan(plan);
     }
@@ -1292,7 +1295,7 @@ export function openSession(
       } finally {
         changing = resume;
         applyPending();
-        if (active && editQueue?.incomingScene()) {
+        if (active && editQueue?.incomingScene(plan.preset)) {
           // A queued visit owns the drawer, including on the same sheet.
           ++revealRequest;
           editQueue.flush();

@@ -454,7 +454,7 @@ for (const scene of ['drakon', 'mermaid-flowchart']) {
       await editor.fill((await editor.inputValue()).replace('Issue refund', 'Send refund'));
     }
     await refuseNextMap(page);
-    await page.evaluate(() => {
+    await button(page, 'Light').evaluate((light: HTMLButtonElement, changeTheme) => {
       const stop = window.appTrace.engine!.interaction.subscribe(() => {
         stop();
         history.replaceState(
@@ -463,12 +463,21 @@ for (const scene of ['drakon', 'mermaid-flowchart']) {
           '?scene=placement-modes&placement=docked&mode=plan&drawer=controls&motion=reduce',
         );
         window.dispatchEvent(new PopStateEvent('popstate'));
+        if (changeTheme) {
+          light.click();
+        }
       });
-    });
+    }, scene === 'mermaid-flowchart');
     await button(page, scene === 'drakon' ? 'Guarded' : 'Apply').click();
     await expect(page.getByRole('alert')).toBeVisible();
     await waitIdle(page);
-    expect(page.url()).toBe(original);
+    const actual = new URL(page.url());
+    if (scene === 'mermaid-flowchart') {
+      expect(actual.searchParams.get('night')).toBe('0');
+      actual.searchParams.delete('night');
+      await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+    }
+    expect(actual.href).toBe(original);
     const picker = page.getByLabel('Scene preset');
     await expect(picker).toHaveValue(scene);
     if (scene === 'drakon') {

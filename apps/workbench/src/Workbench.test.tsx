@@ -288,6 +288,44 @@ it('keeps the placement control, history and active session in sync across failu
   }
 });
 
+it.each([true, false])(
+  'keeps queued controls independent of a rejected placement (theme first=%s)',
+  async (themeFirst) => {
+    const original = location.href;
+    const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
+    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+      onState('ready');
+      onSource({ kind: 'placed', routes: null });
+      return { apply, dispose() {} } as unknown as ReturnType<typeof openSession>;
+    });
+    try {
+      history.replaceState(null, '', '?scene=placement-modes&placement=docked&drawer=controls');
+      render(<Workbench />);
+      await screen.findByRole('button', { name: 'Docked', pressed: true });
+      const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+      apply
+        .mockImplementationOnce(() => {
+          click(themeFirst ? 'Light' : 'Separated');
+          click(themeFirst ? 'Separated' : 'Light');
+        })
+        .mockImplementation((next) => {
+          if (next.placement === 'separated') {
+            throw new Error('Placement failed');
+          }
+        });
+      click('Continuous');
+      expect(screen.getByRole('alert').textContent).toContain('Placement failed');
+      expect(screen.getByRole('button', { name: 'Light', pressed: true })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Continuous', pressed: true })).toBeTruthy();
+      expect(location.search).toBe(
+        '?scene=placement-modes&placement=continuous&drawer=controls&night=0',
+      );
+    } finally {
+      history.replaceState(null, '', original);
+    }
+  },
+);
+
 it('keeps startup failures visible and the performance pill out of idle', async () => {
   openSessionMock.mockImplementation(() => {
     throw new Error('WebGL 2 is unavailable');
