@@ -157,18 +157,20 @@ export function Workbench({
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
   const pending = useRef<{ settings: Settings; action: SettingsAction } | null>(null);
-  const applying = useRef(false);
+  const applying = useRef<Settings | null>(null);
 
   // Root reads and cancellations can synchronously navigate again. Compare
   // each request against the last installed scene, including on failure.
   const applyPending = useCallback((target: WorkbenchSession) => {
-    if (applying.current || !pending.current) {
+    // Keep ownership here until the sheet edit finishes. A queued
+    // navigation can still fail when the engine installs the map.
+    if (applying.current || !pending.current || target.editing) {
       return;
     }
-    applying.current = true;
     try {
       while (pending.current) {
         const { settings: next, action } = pending.current;
+        applying.current = next;
         pending.current = null;
         try {
           // A sheet fits beside the incoming drawer. Commit its width first.
@@ -202,7 +204,7 @@ export function Workbench({
         }
       }
     } finally {
-      applying.current = false;
+      applying.current = null;
       setSettings(latest.current);
     }
   }, []);
@@ -223,7 +225,7 @@ export function Workbench({
       if (measurement.current && action !== 'navigate') {
         return;
       }
-      const previous = pending.current?.settings ?? latest.current;
+      const previous = pending.current?.settings ?? applying.current ?? latest.current;
       const next = { ...previous, ...patch };
       if (isPlan(next.scene)) {
         next.mode = 'plan';
@@ -312,6 +314,11 @@ export function Workbench({
             }
           },
           (rightEdge) => revealPlan(rightEdge),
+          () => {
+            if (owned && !measurement.current) {
+              applyPending(owned);
+            }
+          },
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since

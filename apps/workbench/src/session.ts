@@ -99,6 +99,7 @@ export function openSession(
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
   onPlanReveal: (rightEdge: number) => void,
+  onEditEnd?: () => void,
 ) {
   let grant = 1;
   let applied = initial;
@@ -1035,6 +1036,25 @@ export function openSession(
     }
   }
 
+  // Each command can notify a listener that installs another scene.
+  function restoreInteraction(
+    selection: readonly string[],
+    focus: string | null,
+    valid: () => boolean,
+  ) {
+    let notice: string | null = null;
+    for (const id of selection) {
+      if (!valid()) {
+        return notice;
+      }
+      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
+    }
+    if (focus !== null && valid()) {
+      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
+    }
+    return notice;
+  }
+
   // A map can fail after detaching a sheet. Restore the reading state
   // even if drawing is suspended until the WebGL context returns.
   function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
@@ -1048,16 +1068,7 @@ export function openSession(
     }
     const owner = engine.interaction;
     const valid = () => current(sheet.plan) && verifyPlan(view, owner) !== null;
-    let notice: string | null = null;
-    for (const id of selection) {
-      if (!valid()) {
-        return;
-      }
-      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
-    }
-    if (focus !== null && valid()) {
-      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
-    }
+    const notice = restoreInteraction(selection, focus, valid);
     if (valid()) {
       readPlan(engine, host, sheet.plan);
     }
@@ -1095,16 +1106,9 @@ export function openSession(
     if (replace || restoreSource) {
       const previous = source;
       const saved = prepared;
-      // Leaving a sheet revokes its controller before a map can reuse
-      // its IDs. Keep the reading position in case the map is rejected.
-      const sheet =
-        !restoreScene && previous?.kind === 'diagram'
-          ? {
-              state: previous,
-              selection: engine.interaction.selection,
-              focus: engine.interaction.focusedId,
-            }
-          : null;
+      // Different presets may reuse IDs. Keep the outgoing reading
+      // position until the replacement has been accepted.
+      const { selection, focusedId } = engine.interaction;
       try {
         installSource(settings, replace, restoreScene);
       } catch (error) {
@@ -1119,8 +1123,20 @@ export function openSession(
             publish({ kind: 'restore-failed', saved: savedPlan(previous) });
             engine.setScene(null);
             hud.clearFrame();
-          } else if (sheet && source !== previous) {
-            resumeSheet(sheet.state, sheet.selection, sheet.focus);
+          } else if (source !== previous && previous?.kind === 'diagram') {
+            resumeSheet(previous, selection, focusedId);
+          } else if (
+            source !== previous &&
+            previous?.kind === 'placed' &&
+            saved?.kind === 'placed'
+          ) {
+            const valid = () => live() && installedSnapshot(saved.snapshot);
+            const notice = restoreInteraction(selection, focusedId, valid);
+            if (valid()) {
+              publish(notice ? { ...previous, error: 'Notification failed. ' + notice } : previous);
+            } else if (live()) {
+              unavailable();
+            }
           } else if (source !== previous) {
             publish(previous);
           }
@@ -1189,6 +1205,9 @@ export function openSession(
     engine,
     canvas,
     surface,
+    get editing() {
+      return changing === 'edit';
+    },
     // A native focus listener can withdraw the sheet without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
@@ -1265,6 +1284,9 @@ export function openSession(
       } finally {
         changing = resume;
         applyPending();
+        if (active) {
+          onEditEnd?.();
+        }
       }
       // Navigation during publication may already have opened a different sheet.
       if (!result || !canRead(result.plan)) {

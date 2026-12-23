@@ -359,19 +359,126 @@ test('keeps edited flowcharts and map placements independent', async ({ page }) 
   expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
 });
 
-async function rejectPlacedMap(page: Page, previous = 'mermaid-flowchart') {
+async function refuseNextMap(page: Page) {
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
     const install = engine.setScene.bind(engine);
     engine.setScene = (...args: unknown[]) => {
       const scene = args[0];
-      if (scene && typeof scene === 'object' && 'geometryRevision' in scene) {
+      if (scene && typeof scene === 'object' && 'branches' in scene) {
         engine.setScene = install;
         args[0] = { ...scene, geometryRevision: -1 };
       }
       Reflect.apply(install, engine, args);
     };
   });
+}
+
+test('retains the selection and focus only on the confirmed map after a rejected preset', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const old = page.url();
+  const picker = page.getByLabel('Scene preset');
+  const current = () => page.evaluate(() => window.appTrace.scene!.geometryRevision);
+  const revision = await current();
+  await refuseNextMap(page);
+  await picker.selectOption('nested-graph');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await waitIdle(page);
+  expect(page.url()).toBe(old);
+  await expect(picker).toHaveValue('placement-modes');
+  expect(await current()).toBe(revision);
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    focusedId: 'marker',
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  await expect(page.getByRole('application')).toHaveAttribute('aria-activedescendant', /.+/);
+  await picker.selectOption('nested-graph');
+  await waitIdle(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget!('marker'))).toBe(true);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+});
+
+test('applies a nested theme command to the incoming placement without a second layout', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await button(page, 'Inner').click();
+  await waitIdle(page);
+  const before = await page.evaluate(() => window.appTrace.sceneChanges);
+  await button(page, 'Light').evaluate((light: HTMLButtonElement) => {
+    const stop = window.appTrace.engine!.interaction.subscribe(() => {
+      stop();
+      light.click();
+    });
+  });
+  await button(page, 'Continuous').click();
+  await waitIdle(page);
+  await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Continuous')).toHaveAttribute('aria-pressed', 'true');
+  expect(new URL(page.url()).searchParams.get('placement')).toBe('continuous');
+  expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(before + 1);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
+});
+
+for (const scene of ['drakon', 'mermaid-flowchart']) {
+  test('rolls back a rejected map requested during an edit in ' + scene, async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&mode=plan&drawer=controls&motion=reduce');
+    const original = page.url();
+    const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+    if (scene === 'drakon') {
+      await button(page, 'Late').click();
+    } else {
+      await editor.fill((await editor.inputValue()).replace('Issue refund', 'Send refund'));
+    }
+    await refuseNextMap(page);
+    await page.evaluate(() => {
+      const stop = window.appTrace.engine!.interaction.subscribe(() => {
+        stop();
+        history.replaceState(
+          null,
+          '',
+          '?scene=placement-modes&placement=docked&mode=plan&drawer=controls&motion=reduce',
+        );
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+    });
+    await button(page, scene === 'drakon' ? 'Guarded' : 'Apply').click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await waitIdle(page);
+    expect(page.url()).toBe(original);
+    const picker = page.getByLabel('Scene preset');
+    await expect(picker).toHaveValue(scene);
+    if (scene === 'drakon') {
+      await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+      await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+      await button(page, 'Current').click();
+    } else {
+      await expect(editor).toHaveValue(/Send refund/);
+      await button(page, 'Send refund · C').click();
+    }
+    await button(page, 'Light').click();
+    await waitIdle(page);
+    await expect(picker).toHaveValue(scene);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.readTarget!('gate'))).toBeNull();
+    expect(
+      await page.evaluate(
+        (id) => !!window.appTrace.readTarget!(id),
+        scene === 'drakon' ? 'guard' : 'C',
+      ),
+    ).toBe(true);
+  });
+}
+
+async function rejectPlacedMap(page: Page, previous = 'mermaid-flowchart') {
+  await refuseNextMap(page);
   await page.getByLabel('Scene preset').selectOption('placement-modes');
   await expect(page.getByRole('alert')).toBeVisible();
   await expect(page.getByLabel('Scene preset')).toHaveValue(previous);
