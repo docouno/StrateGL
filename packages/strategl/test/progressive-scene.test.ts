@@ -461,6 +461,7 @@ function graphSurface() {
       readSize: () => size,
       readInputScale: () => null,
       sizeIsCurrent: () => true,
+      measurementUnchanged: () => true,
       writeBackingSize: (_, out) => Object.assign(out, size),
     };
   });
