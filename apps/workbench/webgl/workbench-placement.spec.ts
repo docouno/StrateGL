@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
-import type { ScreenPoint } from 'strategl';
+import type { PlacementEditor, ScreenPoint } from 'strategl';
 import type { LayoutTransaction, PlacementState } from 'strategl/layout';
 import { layoutGraph, packScene } from 'strategl/layout';
 import {
@@ -10,6 +10,7 @@ import {
   pixelDiff,
   projection,
   test,
+  waitForMapDetails,
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
@@ -292,6 +293,52 @@ test('chooses a destination without diagnostics and restores automatic mode afte
   });
 });
 
+// The replacement can accept the same saved pin under the same key.
+function foreignHarbor() {
+  return packScene(
+    layoutGraph(
+      {
+        containers: [{ id: 'Harbor', parentId: null }],
+        nodes: Array.from({ length: 65 }, (_, i) => ({
+          id: i ? 'n' + i : 'A',
+          containerId: 'Harbor',
+        })),
+        edges: [],
+        landmarks: [],
+      },
+      { minFreeSlots: 16 },
+    ),
+  );
+}
+
+async function expectWithdrawn(page: Page, record: string | null) {
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(actions(page)).toHaveCount(0);
+  await expect(named(page, 'Reset placement')).toHaveCount(0);
+  await expect(named(page, 'Link')).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.readTarget!('A'))).toBeNull();
+  expect(await raw(page)).toBe(record);
+}
+
+async function undoAfterNotice(page: Page) {
+  await position(page, 5, 17, true);
+  const warning = page.getByRole('alert');
+  const message = 'Notification failed. Listener interrupted';
+  await expect(warning).toContainText(message);
+  await expect(named(page, 'Undo')).toBeEnabled();
+  const { floor } = points(await frame(page));
+  await select(page, floor(5, 17));
+  await named(page, 'Choose destination').click();
+  const next = floor(5, 15);
+  await page.mouse.move(next.x, next.y);
+  await expect(status(page)).toContainText('Free slot');
+  await expect(warning).toContainText(message);
+  await page.keyboard.press('Escape');
+  await named(page, 'Undo').click();
+  await position(page, 1, 1, false);
+  await expect(warning).toContainText(message);
+}
+
 for (const replacement of ['read-only', 'editable', 'notification'] as const) {
   test(
     'checks the restored grid after interruption by a listener, case=' + replacement,
@@ -302,21 +349,6 @@ for (const replacement of ['read-only', 'editable', 'notification'] as const) {
       const preset = page.getByLabel('Scene preset');
       await preset.selectOption('prisms-100');
       await waitIdle(page);
-      // The replacement can even accept the same saved pin under the same key.
-      const snapshot = packScene(
-        layoutGraph(
-          {
-            containers: [{ id: 'Harbor', parentId: null }],
-            nodes: Array.from({ length: 65 }, (_, i) => ({
-              id: i ? 'n' + i : 'A',
-              containerId: 'Harbor',
-            })),
-            edges: [],
-            landmarks: [],
-          },
-          { minFreeSlots: 16 },
-        ),
-      );
       const seen = await page.evaluateHandle(
         ({ snapshot, replacement }) => {
           const engine = window.appTrace.engine!;
@@ -340,27 +372,152 @@ for (const replacement of ['read-only', 'editable', 'notification'] as const) {
           });
           return revisions;
         },
-        { snapshot, replacement },
+        { snapshot: foreignHarbor(), replacement },
       );
       await preset.selectOption('placement');
       expect(await raw(page)).toBe(record);
       if (replacement === 'notification') {
         expect(await seen.jsonValue()).toEqual([1]);
-        await position(page, 5, 17, true);
-        await expect(page.getByRole('alert')).toContainText(
-          'Notification failed. Listener interrupted',
-        );
-        await named(page, 'Undo').click();
-        await position(page, 1, 1, false);
+        await undoAfterNotice(page);
       } else {
         expect(await seen.jsonValue()).toEqual([1, replacement === 'editable' ? 1 : -1]);
-        await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-        await expect(actions(page)).toHaveCount(0);
-        expect(await page.evaluate(() => window.appTrace.readTarget!('A'))).toBeNull();
+        await expectWithdrawn(page, record);
       }
     },
   );
 }
+
+for (const timing of ['subscriber', 'idle']) {
+  test(
+    'withdraws reset and routing when a blocked grid is replaced at ' + timing,
+    async ({ page }) => {
+      await openApp(page, 'scene=prisms-100' + controls);
+      await page.evaluate((name) => localStorage.setItem(name, '{'), key);
+      if (timing === 'subscriber') {
+        await page.evaluate((snapshot) => {
+          const engine = window.appTrace.engine!;
+          const stop = engine.interaction.subscribe(() => {
+            if (engine.interaction.getTarget('Harbor')) {
+              stop();
+              engine.setScene(snapshot);
+            }
+          });
+        }, foreignHarbor());
+      }
+      await page.getByLabel('Scene preset').selectOption('placement');
+      if (timing === 'idle') {
+        await position(page, 1, 1, false);
+        await expect(named(page, 'Reset placement')).toBeEnabled();
+        await expect(named(page, 'Link')).toBeEnabled();
+        await page.evaluate(
+          (snapshot) => window.appTrace.engine!.setScene(snapshot),
+          foreignHarbor(),
+        );
+      }
+      await expectWithdrawn(page, '{');
+    },
+  );
+}
+
+for (const [source, action] of [
+  ['preclear', 'replace'],
+  ['drakon', 'replace'],
+  ['preclear', 'notify'],
+  ['drakon', 'notify'],
+  ['upload', 'replace'],
+] as const) {
+  test(`checks grid ownership during the first upload, ${source} / ${action}`, async ({ page }) => {
+    await openApp(page, plan + controls);
+    await moveAcross(page);
+    const record = await raw(page);
+    const preset = page.getByLabel('Scene preset');
+    await preset.selectOption(source === 'drakon' ? 'drakon' : 'prisms-100');
+    await waitIdle(page);
+    const revision = await page.evaluateHandle(
+      ({ source, action, snapshot }) => {
+        const engine = window.appTrace.engine!;
+        if (source === 'preclear') {
+          engine.setScene(null);
+        }
+        let foreign: PlacementEditor | null = null;
+        const [gl] = window.appTrace.contexts;
+        const write = gl!.bufferData.bind(gl);
+        Object.defineProperty(gl!, 'bufferData', {
+          configurable: true,
+          value(...args: Parameters<typeof write>) {
+            write(...args);
+            if (!engine.placement) {
+              return;
+            }
+            Object.defineProperty(gl!, 'bufferData', { value: write });
+            const initial = engine.placement.save();
+            function replace() {
+              foreign = engine.setScene(snapshot, {
+                placement: { baseKey: initial.baseKey, initial, canMove: () => true },
+              });
+            }
+            if (source === 'upload') {
+              replace();
+              return;
+            }
+            // Subscribe to the new controller before it announces the restored grid.
+            const stop = engine.interaction.subscribe(() => {
+              stop();
+              if (action === 'notify') {
+                throw new RangeError('Listener interrupted');
+              }
+              replace();
+            });
+          },
+        });
+        return () => foreign?.revision;
+      },
+      { source, action, snapshot: foreignHarbor() },
+    );
+    await preset.selectOption('placement');
+    if (action === 'notify') {
+      expect(await raw(page)).toBe(record);
+      await undoAfterNotice(page);
+    } else {
+      await expectWithdrawn(page, record);
+      expect(await revision.evaluate((read) => read())).toBe(1);
+    }
+  });
+}
+
+test('withdraws grid commands when a map abort installs a matching foreign editor', async ({
+  page,
+}) => {
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  const record = await raw(page);
+  const revision = await page.evaluateHandle(
+    ({ snapshot, initial }) => {
+      let foreign: PlacementEditor | null = null;
+      const observe = window.__observeWorkbench!;
+      window.__observeWorkbench = (event) => {
+        observe(event);
+        if (event.type === 'part') {
+          window.__observeWorkbench = observe;
+          event.signal.addEventListener('abort', () => {
+            foreign = window.appTrace.engine!.setScene(snapshot, {
+              placement: { baseKey: initial.baseKey, initial, canMove: () => true },
+            });
+          });
+        }
+      };
+      return () => foreign?.revision;
+    },
+    { snapshot: foreignHarbor(), initial: (await saved(page)).state },
+  );
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('precomputed');
+  await waitForMapDetails(page);
+  await waitIdle(page);
+  await preset.selectOption('placement');
+  await expectWithdrawn(page, record);
+  expect(await revision.evaluate((read) => read())).toBe(1);
+});
 
 test('retires a focused Undo if the grid was revoked before the keypress', async ({ page }) => {
   await openApp(page, plan + controls);
@@ -631,6 +788,66 @@ test('keeps a focused Reset and its refusal visible in a short window', async ({
   }
 });
 
+for (const width of [320, 760]) {
+  test(`keeps every line of the Undo warning above expanded metrics at ${width}×150`, async ({
+    page,
+  }) => {
+    await openApp(page, plan);
+    await moveAcross(page);
+    await page.evaluate((name) => localStorage.removeItem(name), key);
+    const toggle = named(page, 'Performance and state');
+    await toggle.click();
+    if (width === 760) {
+      await named(page, 'Assets').click();
+    }
+    await page.setViewportSize({ width, height: 150 });
+    await waitIdle(page);
+    await named(page, 'Undo').press('Enter');
+    await position(page, 1, 1, false);
+    await expect(page.getByRole('application', { name: 'Spatial graph' })).toBeFocused();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const warning = actions(page).getByRole('alert');
+    await expect(warning).toContainText('Unsaved changes.');
+    const lines = await warning.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return Array.from(range.getClientRects(), ({ x, y, width, height }) =>
+        element.contains(document.elementFromPoint(x + width / 2, y + height / 2)),
+      );
+    });
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines).not.toContain(false);
+    await toggle.focus();
+    await expect(toggle).toBeFocused();
+    expect(
+      await page.getByRole('region', { name: 'Renderer metrics' }).evaluate((element) => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }),
+    ).toBe(true);
+  });
+}
+
+test('returns focus to the map only when narrowing beside Assets hides the focused command', async ({
+  page,
+}) => {
+  await openApp(page, plan);
+  await moveAcross(page);
+  const assets = named(page, 'Assets');
+  await assets.click();
+  for (const control of [named(page, 'Reset placement'), assets]) {
+    await page.setViewportSize({ width: 760, height: 320 });
+    await expect(actions(page)).toBeVisible();
+    await control.focus();
+    await expect(control).toBeFocused();
+    await page.setViewportSize({ width: 697, height: 320 });
+    await expect(actions(page)).toBeHidden();
+    await expect(
+      control === assets ? assets : page.getByRole('application', { name: 'Spatial graph' }),
+    ).toBeFocused();
+  }
+});
+
 test('keeps focused placement actions clear of expanded metrics', async ({ page }) => {
   await openApp(page, plan);
   await select(page, points(await frame(page)).roof(1, 1));
@@ -772,6 +989,27 @@ test('keeps the first successful move visible when Reset appears', async ({ page
   await moveAcross(page);
   await expect(status(page)).toBeInViewport({ ratio: 1 });
   expect((await saved(page)).state.revision).toBe(1);
+});
+
+test('keeps Controls scrolled when selection changes without new placement feedback', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 760, height: 320 });
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
+  const scroll = page.locator('.controls-scroll');
+  const before = await scroll.evaluate((element) => element.scrollTop);
+  await expect(status(page)).not.toBeInViewport();
+  const { frameId } = (await frame(page)).stats;
+  await page.setViewportSize({ width: 760, height: 300 });
+  await expect.poll(async () => (await frame(page)).stats.frameId).toBeGreaterThan(frameId);
+  await waitIdle(page);
+  expect(await scroll.evaluate((element) => element.scrollTop)).toBe(before);
+  await select(page, points(await frame(page)).floor(5, 17));
+  await expect(status(page)).toContainText('A · (5, 17) · Pinned');
+  await expect(status(page)).toContainText('Moved A to (5, 17).');
+  expect(await scroll.evaluate((element) => element.scrollTop)).toBe(before);
 });
 
 test('reveals a new destination after scrolling during a move', async ({ page }) => {
@@ -969,14 +1207,22 @@ test('rejects a stale undo independently and preserves the record until an expli
       { key, text },
     );
     await page.reload();
-    await waitIdle(page);
+    await position(page, 1, 1, false);
     await expect(actions(page).getByRole('alert')).toContainText('Showing the original layout.');
+    await expect(page.getByLabel('Edit placement')).toHaveCount(0);
     await expect(named(page, 'Undo')).toHaveCount(0);
     await expect(named(page, 'Choose destination')).toHaveCount(0);
+    const before = await frame(page);
+    const { floor } = points(before);
+    await drag(page, floor(1, 1), floor(5, 17));
+    await page.mouse.up();
+    await position(page, 1, 1, false);
+    expect((await frame(page)).origin).not.toEqual(before.origin);
+    expect(await page.evaluate(() => window.appTrace.engine!.placement!.revision)).toBe(0);
     expect(await raw(page)).toBe(text);
-    expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
     await named(page, 'Reset placement').click();
     await position(page, 1, 1, false);
+    await expect(page.getByLabel('Edit placement')).toBeChecked();
     expect(await raw(page)).toBeNull();
     expect(await page.evaluate(() => localStorage.getItem('another-preset'))).toBe('untouched');
   }

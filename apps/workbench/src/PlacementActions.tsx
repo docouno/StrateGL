@@ -1,13 +1,5 @@
-import { type TouchEvent, useEffectEvent, useLayoutEffect, useRef } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef } from 'react';
 import { describeSlot, movable, type PlacementControls } from './placement.js';
-
-// A tap on the row can synthesize a click on a button that was disabled
-// at touch start and became enabled when the placement was cancelled.
-function preventRetargetedTap(event: TouchEvent) {
-  if (event.target === event.currentTarget) {
-    event.preventDefault();
-  }
-}
 
 export function PlacementFeedback({
   actions,
@@ -49,34 +41,58 @@ export function PlacementActions({
   onReset: () => void;
   onFinish: () => void;
 }) {
-  const { active, blocked, canUndo, error, hasChanges, id, message, place } = actions;
+  const { active, blocked, canUndo, error, feedbackRevision, hasChanges, id, message, place } =
+    actions;
   const group = useRef<HTMLFieldSetElement>(null);
-  const reveal = useEffectEvent(() => {
+  const hadFocus = useRef(false);
+  const revealFeedback = useEffectEvent(() => {
     const fieldset = group.current!;
     if (message || error) {
       fieldset.querySelector('.placement-feedback')!.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  const revealFocused = useEffectEvent(() => {
+    const fieldset = group.current!;
+    if (fieldset.getClientRects().length === 0) {
+      // Narrow viewports hide the panel beside Assets. Return lost focus to the map.
+      if (hadFocus.current || fieldset.contains(document.activeElement)) {
+        hadFocus.current = false;
+        if (document.activeElement === document.body || fieldset.contains(document.activeElement)) {
+          onFinish();
+        }
+      }
+      return;
     }
     const focused = document.activeElement;
     if (focused && fieldset.contains(focused) && !focused.matches(':disabled')) {
       focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   });
-  // Follow each published result, even if a repeated action produced the
-  // same warning after the user scrolled the panel.
+  // Follow each new feedback message or warning without yanking scroll on selection changes.
   useLayoutEffect(() => {
-    reveal();
+    revealFeedback();
+  }, [feedbackRevision]);
+  useLayoutEffect(() => {
+    revealFocused();
   }, [actions]);
   useLayoutEffect(() => {
     const fieldset = group.current!;
-    const resize = new ResizeObserver(reveal);
+    const container = fieldset.closest('.placement-panel, .controls-scroll')!;
+    const resize = new ResizeObserver(revealFocused);
     resize.observe(fieldset);
-    resize.observe(fieldset.closest('.placement-panel, .controls-scroll')!);
-    return () => resize.disconnect();
+    resize.observe(container);
+    const narrow = window.matchMedia('(max-width: 697px)');
+    narrow.addEventListener('change', revealFocused);
+    return () => {
+      resize.disconnect();
+      narrow.removeEventListener('change', revealFocused);
+    };
   }, []);
   // A successful action removes or disables its button. Keep keyboard
   // navigation on the map unless the user has already moved elsewhere.
   function finish(button: HTMLButtonElement) {
     if (document.activeElement === button || document.activeElement === document.body) {
+      hadFocus.current = false;
       onFinish();
     }
   }
@@ -92,8 +108,20 @@ export function PlacementActions({
       data-placing={active}
       aria-label="Node placement"
       disabled={disabled}
+      onFocusCapture={() => {
+        hadFocus.current = true;
+      }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          const hidden = event.currentTarget.getClientRects().length === 0;
+          hadFocus.current = false;
+          if (hidden && event.relatedTarget === null) {
+            onFinish();
+          }
+        }
+      }}
     >
-      <div className="placement-options" onTouchEnd={preventRetargetedTap}>
+      <div className="placement-options">
         {!blocked && (
           <label>
             <input
@@ -120,7 +148,7 @@ export function PlacementActions({
       </div>
       <PlacementFeedback actions={actions} editing={editing} summary={summary} />
       {!blocked && editing && (
-        <div className="choices" onTouchEnd={preventRetargetedTap}>
+        <div className="choices">
           <button
             disabled={active || !id || !place || !movable(id)}
             onClick={() => {

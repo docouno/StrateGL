@@ -5,6 +5,9 @@ import { runtimePage, startFrames } from './runtime-fixture.js';
 
 test.afterEach(checkErrors);
 
+const started = { ok: true };
+const unavailable = { ok: false, reason: 'unavailable' };
+
 test('keeps hidden port markers out of a chunk exposed by a taller neighbor', async ({ page }) => {
   await runtimePage(page, { manual: true });
   // One more port than an ordinary decoration page can hold.
@@ -204,7 +207,7 @@ for (const adaptive of [false, true]) {
     const hole = await point(page, 1.5, 1.5);
     await page.mouse.click(hole.x, hole.y);
     await step(page);
-    expect(begin).toBe('unavailable');
+    expect(begin).toEqual(unavailable);
     const result = await page.evaluate(
       (target) => {
         const { engine, step } = window.runtimeLab;
@@ -223,7 +226,7 @@ for (const adaptive of [false, true]) {
       },
       slot(1, 1),
     );
-    expect(result).toEqual({ before: 1, visible: null, undone: true, hidden: 'unavailable' });
+    expect(result).toEqual({ before: 1, visible: started, undone: true, hidden: unavailable });
   });
 
   test(`clips the actual stage and detail at the viewport edge, adaptive=${adaptive}`, async ({
@@ -334,27 +337,27 @@ for (const adaptive of [false, true]) {
         cut: { begin, before, after, tail, active: editor.cancel() },
       };
     }, adaptive);
-    expect(result.low).toMatchObject({ hit: 'root', begin: 'unavailable' });
-    expect(result.high).toMatchObject({ hit: 'n0', begin: null });
-    expect(result.roofTangent).toMatchObject({ detail: 'full', begin: 'unavailable' });
-    expect(result.subpixel.begin).toBe('unavailable');
+    expect(result.low).toMatchObject({ hit: 'root', begin: unavailable });
+    expect(result.high).toMatchObject({ hit: 'n0', begin: started });
+    expect(result.roofTangent).toMatchObject({ detail: 'full', begin: unavailable });
+    expect(result.subpixel.begin).toEqual(unavailable);
     expect(result.lastPixel).toEqual([
-      { plan: 'unavailable', roof: 'unavailable' },
-      { plan: null, roof: null },
+      { plan: unavailable, roof: unavailable },
+      { plan: started, roof: started },
     ]);
     for (const [i, edge] of result.edges.entries()) {
       const detail = i === 0 ? 'coarse' : 'full';
       expect(edge).toMatchObject({
-        tangent: { begin: 'unavailable' },
-        plan: { detail, begin: null },
-        shell: { detail, begin: i === 0 ? null : 'unavailable' },
-        roof: { detail, begin: null },
-        corner: { begin: 'unavailable' },
+        tangent: { begin: unavailable },
+        plan: { detail, begin: started },
+        shell: { detail, begin: i === 0 ? started : unavailable },
+        roof: { detail, begin: started },
+        corner: { begin: unavailable },
       });
     }
     if (adaptive) {
       expect(result.cut).toMatchObject({
-        begin: null,
+        begin: started,
         before: 'coarse',
         after: 'full',
         tail: [{ reason: 'cancelled' }, null],
@@ -429,10 +432,10 @@ for (const adaptive of [false, true]) {
       return { hidden, exposed, restored, tip, revision: editor.revision };
     }, adaptive);
     expect(result).toEqual({
-      hidden: 'unavailable',
-      exposed: null,
-      restored: 'unavailable',
-      tip: ['unavailable', null],
+      hidden: unavailable,
+      exposed: started,
+      restored: unavailable,
+      tip: [unavailable, started],
       revision: 2,
     });
   });
@@ -482,7 +485,7 @@ for (const adaptive of [false, true]) {
       step();
       return { moved: moved.ok, blocked, exposed: editor.begin('n0') };
     }, adaptive);
-    expect(result).toEqual({ moved: true, blocked: 'unavailable', exposed: null });
+    expect(result).toEqual({ moved: true, blocked: unavailable, exposed: started });
   });
 
   test(`checks the whole subpixel margin on a narrow mast, adaptive=${adaptive}`, async ({
@@ -554,8 +557,8 @@ for (const adaptive of [false, true]) {
       }
       return [probe(true, false), probe(false, true), probe(false, false)];
     }, adaptive);
-    const hidden = { visible: false, restored: true, begin: 'unavailable' };
-    expect(result).toEqual([hidden, hidden, { visible: true, restored: true, begin: null }]);
+    const hidden = { visible: false, restored: true, begin: unavailable };
+    expect(result).toEqual([hidden, hidden, { visible: true, restored: true, begin: started }]);
   });
 
   test(`publishes a new hover proposal only when a move changes the hit, adaptive=${adaptive}`, async ({
@@ -773,7 +776,7 @@ test('reopens the moved peak after a summary cut and cancels a stale detail tran
     },
     slot(1, 19),
   );
-  expect(result.hidden).toBe('unavailable');
+  expect(result.hidden).toEqual(unavailable);
   for (const frame of [result.overview, result.moved]) {
     expect(frame).toMatchObject({
       detail: 'summary',

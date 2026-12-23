@@ -46,6 +46,19 @@ export interface PlacementState {
   readonly undoOf: { readonly nodeId: string; readonly from: NodePlace } | null;
 }
 
+export type PlacementErrorCode = 'invalid-initial';
+
+export class PlacementError extends RangeError {
+  constructor(
+    readonly code: PlacementErrorCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'PlacementError';
+  }
+}
+
 export type PlacementReason =
   | 'unknown'
   | 'unsupported'
@@ -308,7 +321,9 @@ export function createPlacement(
     try {
       restore(initial);
     } catch (cause) {
-      throw new RangeError('Invalid initial placement state for this base', { cause });
+      throw new PlacementError('invalid-initial', 'Invalid initial placement state for this base', {
+        cause,
+      });
     }
   }
 

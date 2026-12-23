@@ -1,10 +1,18 @@
-import type { PlacementChange, PlacementEditor, PlacementPreview } from 'strategl';
+import type {
+  PlacementBeginResult,
+  PlacementChange,
+  PlacementEditor,
+  PlacementError,
+  PlacementPreview,
+} from 'strategl';
 
 // Compile this ESM consumer alone. Importing strategl/layout can make hidden types nameable.
 export function placementParts(
   editor: PlacementEditor,
   preview: PlacementPreview,
   { transaction }: PlacementChange,
+  started: PlacementBeginResult,
+  error: PlacementError,
 ) {
   const state = editor.save();
   return [
@@ -16,5 +24,7 @@ export function placementParts(
     transaction,
     transaction.forward,
     transaction.inverse,
+    started,
+    error.code,
   ] as const;
 }

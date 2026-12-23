@@ -91,6 +91,9 @@ export function attachRuntimeInput(
   const native = getNativeInput(controller);
   const { hover } = native;
   let proposed: string | null | undefined;
+  let hoverSample = 0;
+  let preparedHoverRevision = -1;
+  let preparedHoverSample = -1;
 
   function resolve(
     source: HitSource,
@@ -212,6 +215,9 @@ export function attachRuntimeInput(
     if (index?.view === null && !isResident(index.snapshot)) {
       return;
     }
+    if (pointerKnown !== known || pointerX !== x || pointerY !== y) {
+      hoverSample++;
+    }
     pointerKnown = known;
     pointerX = x;
     pointerY = y;
@@ -332,7 +338,7 @@ export function attachRuntimeInput(
     view: options.view,
     canPick: options.canPick,
     shapeRevision: options.shapeRevision,
-    exposed(camera, x, y, candidate) {
+    exposed(camera, x, y, candidate, measured) {
       const { widthCss, heightCss } = camera;
       if (
         x < 0 ||
@@ -343,7 +349,7 @@ export function attachRuntimeInput(
       ) {
         return null;
       }
-      const { left, top, width, height } = surface.getBoundingClientRect();
+      const { left, top, width, height } = measured ?? surface.getBoundingClientRect();
       return width > 0 &&
         height > 0 &&
         surfaceOwnsPoint(left + (pixel.x * width) / widthCss, top + (pixel.y * height) / heightCss)
@@ -351,12 +357,13 @@ export function attachRuntimeInput(
         : null;
     },
     sample(clientX, clientY) {
-      if (!allowsPoint(clientX, clientY, surface.getBoundingClientRect())) {
+      const rect = surface.getBoundingClientRect();
+      if (!allowsPoint(clientX, clientY, rect)) {
         return null;
       }
       const { x, y } = local;
       const hit = resolve('displayed', x, y);
-      return hit && { x, y, hit };
+      return hit && { x, y, hit, rect };
     },
     owns(x, y, sample) {
       // A centered resize can leave the local point unchanged. The layout
@@ -405,16 +412,18 @@ export function attachRuntimeInput(
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
-      if (mouse) {
-        placement.hover(x, y, accepted);
-      }
+      const sampled = mouse ? placement.hover(x, y, accepted) : undefined;
       if (disposed || intent !== hover.revision) {
         return;
       }
-      if (accepted) {
-        refreshHover();
-      } else {
+      if (!accepted) {
         publishHover(null);
+      } else if (sampled !== undefined) {
+        if (options.canResolve()) {
+          publishHover(sampled);
+        }
+      } else {
+        refreshHover();
       }
     },
     clearHover() {
@@ -446,6 +455,8 @@ export function attachRuntimeInput(
       hover.pending = false;
     },
     prepareHover(candidate, detail, visibilityChanged) {
+      preparedHoverRevision = hover.revision;
+      preparedHoverSample = hoverSample;
       if (!pointerKnown) {
         return hover.pending ? null : undefined;
       }
@@ -461,7 +472,16 @@ export function attachRuntimeInput(
     },
     commit(): void {
       placement.commit();
-      hover.pending = false;
+      if (preparedHoverRevision !== -1) {
+        if (preparedHoverRevision === hover.revision && preparedHoverSample === hoverSample) {
+          hover.pending = false;
+        } else if (preparedHoverSample !== hoverSample) {
+          hover.pending = true;
+          options.placement.invalidate();
+        }
+        preparedHoverRevision = -1;
+        preparedHoverSample = -1;
+      }
       navigation.recheck();
       if (taps.length) {
         const rect = surface.getBoundingClientRect();
@@ -515,6 +535,8 @@ export function attachRuntimeInput(
     reset(clearPointer = false) {
       clearPress();
       proposed = undefined;
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
       if (clearPointer) {
         pointerKnown = false;
         hover.pending = false;

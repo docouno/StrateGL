@@ -573,6 +573,30 @@ test('separates many transferable columns and resets attachment tracking on an e
   expect(() => controller.setHover(null)).toThrow(/detached/);
 });
 
+test('clears or replaces a large selection without sorting the outgoing highlights', () => {
+  const snapshot = field(10_000);
+  const defaultSelection = snapshot.nodes.map((node) => node.id);
+  const snapshots = vi.spyOn(PlacementHighlights.prototype, 'targets', 'get');
+  try {
+    for (const clear of [true, false]) {
+      const { controller } = placed(snapshot, { defaultSelection });
+      expect(controller.selection).toHaveLength(defaultSelection.length);
+      snapshots.mockClear();
+      if (clear) {
+        controller.clearSelection();
+      } else {
+        controller.select('0', 'replace');
+      }
+      expect(snapshots).not.toHaveBeenCalled();
+      expect(controller.selection).toEqual(clear ? [] : ['0']);
+      expect(controller.getHighlights()).toHaveLength(clear ? 0 : 1);
+      expect(snapshots).toHaveBeenCalledOnce();
+    }
+  } finally {
+    snapshots.mockRestore();
+  }
+});
+
 test(
   'keeps frame role updates and rollback local across a large offscreen selection',
   { timeout: 30_000 },

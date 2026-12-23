@@ -520,7 +520,7 @@ main:has(> .placement-panel) {
 }
 @media (max-height: 239px) {
   /* Use the heading's space for the HUD toggle. Keep its popover behind
-     the placement panel while a command there has focus. */
+     the placement panel unless the user focuses the HUD itself. */
   main:has(> .placement-panel) .brand {
     display: none;
   }
@@ -533,10 +533,11 @@ main:has(> .placement-panel) {
     grid-row: 1;
   }
   .placement-panel {
+    z-index: 3;
     max-height: 100%;
   }
-  .placement-panel:focus-within {
-    z-index: 3;
+  .placement-panel ~ .perf-hud:focus-within {
+    z-index: 4;
   }
   .controls .placement-actions,
   .placement-actions .placement-feedback [role='status'] {

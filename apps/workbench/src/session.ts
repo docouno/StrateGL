@@ -7,9 +7,10 @@ import {
   type GraphInstallation,
   type GraphState,
   type GraphVersion,
+  type PlacementEditor,
+  type PlacementOptions,
   type PyramidState,
   type RenderBackendState,
-  type SceneOptions,
   type SceneSnapshot,
 } from 'strategl';
 import { diagramReadingZoom } from 'strategl/layout';
@@ -130,7 +131,7 @@ export function openSession(
       () => {
         if (active && demo === own && source?.kind === 'placed') {
           if (own.installed) {
-            publishInstalled();
+            publishInstalled(source.error ?? null);
           } else {
             onInteractionChange();
           }
@@ -139,8 +140,12 @@ export function openSession(
     );
     return own;
   }
-  function install<T>(open: (options: Pick<SceneOptions, 'placement'>) => T): T {
-    return demo ? demo.install(open) : open({});
+  function install<T>(
+    open: (placement?: PlacementOptions) => T,
+    resolve: (result: T) => PlacementEditor | null,
+    recover?: () => PlacementEditor | null,
+  ): T {
+    return demo ? demo.install(open, resolve, recover) : open();
   }
 
   function publish(next: SourceState) {
@@ -496,21 +501,28 @@ export function openSession(
       }
     },
   } satisfies Omit<EngineOptions, 'scene' | 'graph'>;
-  const engine: Engine = install((placement) => {
-    const first = prepared!;
-    if (first.kind === 'diagram') {
-      return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
-    }
-    return mount(host, {
-      ...engineSettings,
-      viewMode: initial.mode,
-      ...(first.kind === 'graph'
-        ? { graph: first.graph, ...first.options }
-        : first.kind === 'precomputed'
-          ? { scene: first.scene, ...first.options }
-          : { scene: first.snapshot, ...sceneOptions(first, initial), ...placement }),
-    });
-  });
+  const engine: Engine = install(
+    (placement) => {
+      const first = prepared!;
+      if (first.kind === 'diagram') {
+        return mount(host, { ...engineSettings, scene: first.diagram, viewMode: 'plan' });
+      }
+      return mount(host, {
+        ...engineSettings,
+        viewMode: initial.mode,
+        ...(first.kind === 'graph'
+          ? { graph: first.graph, ...first.options }
+          : first.kind === 'precomputed'
+            ? { scene: first.scene, ...first.options }
+            : {
+                scene: first.snapshot,
+                ...sceneOptions(first, initial),
+                ...(placement && { placement }),
+              }),
+      });
+    },
+    (mounted) => mounted.placement,
+  );
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 
@@ -550,7 +562,6 @@ export function openSession(
   if (prepared.kind !== 'precomputed') {
     watchSource();
   }
-  demo?.observe();
   window.__observeWorkbench?.({ type: 'mount', engine });
   hud.attach(engine, host);
   backend = engine.getStats().state;
@@ -770,13 +781,29 @@ export function openSession(
     }
     const token = engine.interaction.installation;
     let graph: GraphInstallation | undefined;
+    if (demo) {
+      // Watch any live replacement controller so a throwing listener that
+      // also replaces the scene cannot claim the first editor handle.
+      try {
+        watchSource();
+      } catch {
+        // No active interaction controller yet; setScene returns the handle directly.
+      }
+    }
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
       } else {
         const { snapshot } = next;
         const options = sceneOptions(next, settings);
-        install((placement) => engine.setScene(snapshot, { ...options, ...placement }));
+        install(
+          (placement) =>
+            placement
+              ? engine.setScene(snapshot, { ...options, placement })
+              : engine.setScene(snapshot, options),
+          (result) => result ?? null,
+          () => engine.placement,
+        );
       }
     } catch (reason) {
       notice = errorMessage(reason);
@@ -790,9 +817,6 @@ export function openSession(
     const { installation, getTarget } = engine.interaction;
     const fragment = next.kind === 'placed' ? next.snapshot.fragments.at(-1)! : null;
     const target = fragment && getTarget(fragment.logicalContainerId);
-    // A new controller or a deferred notification can leave the first
-    // editor unobserved until setScene returns.
-    demo?.observe();
     const installed = fragment
       ? !installation &&
         target?.kind === 'container' &&
@@ -1144,7 +1168,8 @@ export function openSession(
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
       if (!syncQueued && demo) {
-        queueMicrotask(verifyGrid);
+        syncQueued = true;
+        queueMicrotask(syncInteraction);
       } else if (!syncQueued && currentPlan()) {
         queueMicrotask(verifyPlan);
       }

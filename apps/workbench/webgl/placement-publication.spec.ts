@@ -91,7 +91,7 @@ test('starts the incoming map before notifying a cancelled grid gesture', async 
     }
     return results;
   }, graph.input);
-  const opened = { begin: null, loading: true, reads: 1, state: 'ready', visible: true };
+  const opened = { begin: { ok: true }, loading: true, reads: 1, state: 'ready', visible: true };
   expect(result).toEqual([
     { ...opened, action: 'subscribe', error: null },
     { ...opened, action: 'pack', error: 'Pyramid scenes require a matching WorldPack' },
@@ -183,7 +183,7 @@ for (const [phase, gestures] of [
       { source: graph, phase, gestures },
     );
     expect(result).toMatchObject({
-      starts: gestures === 1 ? [null] : [null, null],
+      starts: gestures === 1 ? [{ ok: true }] : [{ ok: true }, { ok: true }],
       endings: [gestures === 1 ? 'n0' : 'n1', null],
       error: 'Preview cleanup',
       installed: true,
@@ -235,7 +235,7 @@ test('frees the surface if ending a second gesture throws during disposal', asyn
     return { starts, error, buffers, removed };
   }, graph);
   expect(result).toEqual({
-    starts: [null, null],
+    starts: [{ ok: true }, { ok: true }],
     error: 'Gesture ended',
     buffers: 0,
     removed: true,

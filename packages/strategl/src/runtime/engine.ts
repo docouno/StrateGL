@@ -284,6 +284,10 @@ export interface Engine {
   revokeGraph(): void;
   /** Validate and copy the sheet, enter plan view and clear the highlighted path. */
   setScene(scene: PlanDiagram): void;
+  setScene(
+    scene: SceneSnapshot,
+    options: SceneOptions & { readonly placement: PlacementOptions },
+  ): PlacementEditor | null;
   setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   setScene(scene: null): void;
@@ -2367,7 +2371,7 @@ export function installEngine(
     next: ExplicitSceneBinding,
     action: 'open' | 'replace' | 'worldPack',
     expectedPatch = patchGeneration,
-  ): void {
+  ): PlacementEditor | null {
     const changingPack = action === 'worldPack';
     const token = lifetime;
     const revision = generation;
@@ -2392,7 +2396,7 @@ export function installEngine(
       { debug, lod: !!next.lod, editable: !!next.placement, stepContours: next.drawing?.contours },
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
-      return;
+      return null;
     }
     check(
       generation === revision &&
@@ -2464,6 +2468,7 @@ export function installEngine(
       }
     }
 
+    let installed: PlacementEditor | null = null;
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.source);
@@ -2475,7 +2480,7 @@ export function installEngine(
       detachInput(resetInput);
       scene = next;
       if (!changingPack) {
-        placement.install();
+        installed = placement.install();
       }
       if (next.drawing && replacingSnapshot) {
         camera.setViewMode('plan');
@@ -2543,6 +2548,7 @@ export function installEngine(
         presentation!.publishScene,
       );
     });
+    return installed;
   }
 
   function readyPyramid(): PyramidState {
@@ -3043,13 +3049,17 @@ export function installEngine(
   }
 
   function setScene(scene: PlanDiagram): void;
+  function setScene(
+    scene: SceneSnapshot,
+    options: SceneOptions & { readonly placement: PlacementOptions },
+  ): PlacementEditor | null;
   function setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   function setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   function setScene(scene: null): void;
   function setScene(
     inputScene: SceneSnapshot | PyramidScene | PlanDiagram | null,
     sceneOptions?: SceneOptions | PyramidSceneOptions,
-  ): void {
+  ): PlacementEditor | null | void {
     alive();
     if (inputScene === null) {
       check(sceneOptions?.placement === undefined, 'Placement requires a packed grid snapshot');
@@ -3097,12 +3107,14 @@ export function installEngine(
     const previous = current?.kind === 'explicit' && next === current.source ? current : undefined;
     check(!!previous || !borrowed.has(next), 'Scene is already mounted');
     const settings = readSceneOptions(snapshotOptions);
+    const wantsEditor = settings.placement !== undefined;
+    const none = (): null | undefined => (wantsEditor ? null : undefined);
     const names = sceneLabels(snapshotOptions);
     if (disposed || token !== lifetime || backendFailed()) {
-      return;
+      return none();
     }
     check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
-    if (previous && !previous.placement && !settings.placement && sameStyle(previous, settings)) {
+    if (previous && !previous.placement && !wantsEditor && sameStyle(previous, settings)) {
       // Scheduling the new labels can reenter setScene. Finish replacing
       // the installation first, even when it can reuse every page.
       mutate(() => {
@@ -3131,7 +3143,7 @@ export function installEngine(
       assertSnapshotUnchanged(prepared);
     }
     if (disposed || token !== lifetime || backendFailed()) {
-      return;
+      return none();
     }
     check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
     generation++;
@@ -3146,35 +3158,35 @@ export function installEngine(
           !clearGraph(detached, undefined, fit?.automatic ? autoFit(null) : null, false) ||
           backendFailed()
         ) {
-          return;
+          return none();
         }
         if (disposed || token !== lifetime || world !== currentWorld || backendFailed()) {
-          return;
+          return none();
         }
         check(
           scene === null && !graphHost.active && controller !== null && world === currentWorld,
           'Scene changed during preparation',
         );
         check(!borrowed.has(next), 'Scene is already mounted');
-        publishScene(null, prepared, 'replace');
+        const installed = publishScene(null, prepared, 'replace');
+        return wantsEditor ? installed : undefined;
       } finally {
         if (detached && !scene && !graphHost.active) {
           presentation?.flush();
         }
       }
-      return;
     }
     if (current?.kind === 'explicit') {
-      publishScene(current, prepared, 'replace', expectedPatch);
-      return;
+      const installed = publishScene(current, prepared, 'replace', expectedPatch);
+      return wantsEditor ? installed : undefined;
     }
     if (controller !== null && pyramid === null && current === null) {
       check(
         scene === null && !graphHost.active && world === currentWorld,
         'Scene changed during preparation',
       );
-      publishScene(null, prepared, 'replace');
-      return;
+      const installed = publishScene(null, prepared, 'replace');
+      return wantsEditor ? installed : undefined;
     }
     check(
       world === currentWorld && scene === current && !graphHost.active,
@@ -3182,11 +3194,11 @@ export function installEngine(
     );
     const id = revoke();
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
-      return;
+      return none();
     }
     assertSnapshotUnchanged(prepared);
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
-      return;
+      return none();
     }
     check(scene === null && !graphHost.active, 'Scene changed during preparation');
     check(!borrowed.has(next), 'Scene is already mounted');
@@ -3204,8 +3216,10 @@ export function installEngine(
       throw error;
     }
     if (!disposed && id === lifetime && revision === generation && !backendFailed()) {
-      publishScene(null, prepared, 'open');
+      const installed = publishScene(null, prepared, 'open');
+      return wantsEditor ? installed : undefined;
     }
+    return none();
   }
 
   let terminalError: Error | null = null;

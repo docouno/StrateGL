@@ -972,6 +972,32 @@ export class PlacementHighlights {
     this.validate();
   }
 
+  equals(other: PlacementHighlights): boolean {
+    if (this.byId.size !== other.byId.size) {
+      return false;
+    }
+    for (const [id, left] of this.byId) {
+      const right = other.byId.get(id);
+      if (!right || !sameHighlightTarget(left, right)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  equalsTargets(other: readonly HighlightTarget[]): boolean {
+    if (this.byId.size !== other.length) {
+      return false;
+    }
+    for (const right of other) {
+      const left = this.byId.get(right.id);
+      if (!left || !sameHighlightTarget(left, right)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   get targets(): readonly HighlightTarget[] {
     if (!this.ordered) {
       const values = [...this.byId.values()];
@@ -1503,6 +1529,45 @@ export function sameArray<T>(a: readonly T[], b: readonly T[]): boolean {
   return true;
 }
 
+function sameHighlightTarget(left: HighlightTarget, right: HighlightTarget): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (
+    left.kind !== right.kind ||
+    left.id !== right.id ||
+    left.roles !== right.roles ||
+    !sameBounds(left.bounds, right.bounds)
+  ) {
+    return false;
+  }
+  if (left.storage === 'pyramid' || right.storage === 'pyramid') {
+    return (
+      left.storage === 'pyramid' &&
+      right.storage === 'pyramid' &&
+      left.partId === right.partId &&
+      samePyramidVersion(left.version, right.version) &&
+      (left.kind === 'container' ||
+        (right.kind !== 'container' && sameRow(left.address, right.address)))
+    );
+  }
+  if (left.kind === 'container' || right.kind === 'container') {
+    return (
+      left.kind === 'container' &&
+      right.kind === 'container' &&
+      sameArray(left.fragmentIndices, right.fragmentIndices)
+    );
+  }
+  return (
+    left.fragmentIndex === right.fragmentIndex &&
+    left.address?.chunk === right.address?.chunk &&
+    left.address?.kind === right.address?.kind &&
+    left.address?.row === right.address?.row &&
+    (left.kind === 'node' ||
+      (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
+  );
+}
+
 export function sameHighlights(
   a: readonly HighlightTarget[],
   b: readonly HighlightTarget[],
@@ -1510,46 +1575,21 @@ export function sameHighlights(
   if (a === b) {
     return true;
   }
-  return (
-    a.length === b.length &&
-    a.every((left, i) => {
-      const right = b[i]!;
-      if (left === right) {
-        return true;
-      }
-      if (
-        left.kind !== right.kind ||
-        left.id !== right.id ||
-        left.roles !== right.roles ||
-        !sameBounds(left.bounds, right.bounds)
-      ) {
-        return false;
-      }
-      if (left.storage === 'pyramid' || right.storage === 'pyramid') {
-        return (
-          left.storage === 'pyramid' &&
-          right.storage === 'pyramid' &&
-          left.partId === right.partId &&
-          samePyramidVersion(left.version, right.version) &&
-          (left.kind === 'container' ||
-            (right.kind !== 'container' && sameRow(left.address, right.address)))
-        );
-      }
-      if (left.kind === 'container' || right.kind === 'container') {
-        return (
-          left.kind === 'container' &&
-          right.kind === 'container' &&
-          sameArray(left.fragmentIndices, right.fragmentIndices)
-        );
-      }
-      return (
-        left.fragmentIndex === right.fragmentIndex &&
-        left.address?.chunk === right.address?.chunk &&
-        left.address?.kind === right.address?.kind &&
-        left.address?.row === right.address?.row &&
-        (left.kind === 'node' ||
-          (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
-      );
-    })
-  );
+  return a.length === b.length && a.every((left, i) => sameHighlightTarget(left, b[i]!));
+}
+
+export function sameHighlightState(a: HighlightState, b: HighlightState): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a instanceof PlacementHighlights && b instanceof PlacementHighlights) {
+    return a.equals(b);
+  }
+  if (a instanceof PlacementHighlights) {
+    return a.equalsTargets(b.targets);
+  }
+  if (b instanceof PlacementHighlights) {
+    return b.equalsTargets(a.targets);
+  }
+  return sameHighlights(a.targets, b.targets);
 }

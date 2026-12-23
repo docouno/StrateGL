@@ -87,7 +87,7 @@ function targetBuffer(index: TargetIndex) {
  * every keyboard address and parent, even when the hit silhouettes change. */
 export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
-  let partRanges = overview.sections ? buildPartRanges(overview.index) : undefined;
+  let partRanges: ReturnType<typeof buildPartRanges> | undefined;
   const { containerCount, snapshot } = index;
   const pyramid = index.storage === 'pyramid' ? index.snapshot : undefined;
   const peak = index.peak;

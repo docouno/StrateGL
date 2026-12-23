@@ -85,7 +85,7 @@ for (const adaptive of [false, true]) {
       step();
       return { begin, labels, pixels };
     });
-    expect(before.begin).toBeNull();
+    expect(before.begin).toEqual({ ok: true });
     expect(before.labels).toBeGreaterThan(0);
     await page.mouse.move(target.x + 1, target.y);
     const proof = await page.evaluate((prior) => {

@@ -380,7 +380,9 @@ test('holding Escape after cancellation preserves the current active item and se
   await placementPage(page, { controlled: true });
   await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n1'));
   const before = await active(page);
-  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+    ok: true,
+  });
   await page.keyboard.down('Escape');
   await page.keyboard.down('Escape');
   await page.keyboard.up('Escape');

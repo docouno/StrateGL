@@ -291,12 +291,9 @@ export function createPlacementGeometry(
       const addresses = new Map<number, RowAddress>();
       for (const [ci, chunk] of changed) {
         sections.push(prepareSection(ci, chunk));
-        for (const kind of ['nodes', 'landmarks'] as const) {
-          const offset = kind === 'landmarks' ? targets.nodeCount : 0;
-          const ids = chunk[kind].entityIndex;
-          for (let row = 0, count = typedArrayLength(ids); row < count; row++) {
-            addresses.set(offset + ids[row]!, { chunk: ci, kind, row });
-          }
+        const ids = chunk.nodes.entityIndex;
+        for (let row = 0, count = typedArrayLength(ids); row < count; row++) {
+          addresses.set(ids[row]!, { chunk: ci, kind: 'nodes', row });
         }
       }
       return {

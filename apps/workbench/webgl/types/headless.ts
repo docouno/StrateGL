@@ -42,8 +42,11 @@ import {
   type MapLabel,
   type PickFace,
   type PickResult,
+  PlacementError,
+  type PlacementBeginResult,
   type PlacementChange,
   type PlacementEditor,
+  type PlacementErrorCode,
   type PlacementOptions,
   type PlacementPreview,
   type PlacementReason,
@@ -107,11 +110,13 @@ import {
   packScene,
   type EdgeRouteResult as LayoutEdgeRouteResult,
   type EdgeRouter as LayoutEdgeRouter,
+  PlacementError as LayoutPlacementError,
   type LayoutPatch,
   type LayoutTransaction,
   type NodePin,
   type NodePlace,
   type NodeSlot,
+  type PlacementErrorCode as LayoutPlacementErrorCode,
   type PlacementState,
   type PlacementStep,
   type SceneSnapshot,
@@ -233,13 +238,20 @@ const placement: PlacementOptions = {
   baseKey: 'fixed-grid',
   canMove: (id) => id !== 'locked',
   onPreview: (value: PlacementPreview | null) => void value?.target,
-  onChange: (value: PlacementChange) => void value.transaction.inverse,
+  onChange: (value: PlacementChange, active: PlacementEditor) =>
+    void [value.transaction.inverse, active.revision],
 };
-runtime.setScene(snapshot, { placement });
-const editor: PlacementEditor | null = runtime.placement;
+const placementErrorCode: PlacementErrorCode = 'invalid-initial';
+const layoutPlacementErrorCode: LayoutPlacementErrorCode = placementErrorCode;
+const placementErrorCheck: boolean = PlacementError === LayoutPlacementError;
+void [layoutPlacementErrorCode, placementErrorCheck];
+const installedEditor: PlacementEditor | null = runtime.setScene(snapshot, { placement });
+const editor: PlacementEditor | null = installedEditor ?? runtime.placement;
 if (editor) {
-  const place: NodePlace | null = editor.get('node');
-  const reason: PlacementReason | null = editor.begin('node');
+  const getUnbound: (id: string) => NodePlace | null = editor.get;
+  const beginUnbound: (id: string) => PlacementBeginResult = editor.begin;
+  const place: NodePlace | null = getUnbound('node');
+  const started: PlacementBeginResult = beginUnbound('node');
   const cancelled: boolean = editor.cancel();
   const result: PlacementResult = editor.move('node', destination);
   if (result.ok) {
@@ -258,7 +270,7 @@ if (editor) {
     const rejection: PlacementReason = result.reason;
     void rejection;
   }
-  void [place, reason, cancelled];
+  void [place, started, cancelled];
 }
 const frameId: number = runtime.getStats().frameId;
 const edgeHighlight: EdgeHighlight | null = runtime.getStats().edgeHighlight;

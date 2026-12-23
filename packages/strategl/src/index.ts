@@ -12,14 +12,16 @@ export type {
   LayoutStrategy,
   PlanDiagram,
 } from './layout/diagram-model.js';
-export type {
-  LayoutPatch,
-  LayoutTransaction,
-  NodePin,
-  NodePlace,
-  NodeSlot,
-  PlacementState,
-  PlacementStep,
+export {
+  PlacementError,
+  type LayoutPatch,
+  type LayoutTransaction,
+  type NodePin,
+  type NodePlace,
+  type NodeSlot,
+  type PlacementErrorCode,
+  type PlacementState,
+  type PlacementStep,
 } from './layout/placement.js';
 export type {
   Bounds,
@@ -109,6 +111,7 @@ export {
 } from './runtime/engine.js';
 export type { MapLabel } from './labels/owners.js';
 export type {
+  PlacementBeginResult,
   PlacementChange,
   PlacementEditor,
   PlacementOptions,

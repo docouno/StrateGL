@@ -19,7 +19,7 @@ test('validates replacement data before revoking the current editor, even on the
 }) => {
   await placementPage(page);
   const proof = await page.evaluate((target) => {
-    const { engine, step, layout } = window.runtimeLab;
+    const { engine, step, layout, api } = window.runtimeLab;
     const { scene, options, graph } = window.placementLab;
     const original = engine.placement!;
     const moved = original.move('n0', target);
@@ -33,7 +33,12 @@ test('validates replacement data before revoking the current editor, even on the
         run();
         return false;
       } catch (error) {
-        return error instanceof RangeError && engine.placement === original;
+        if (!(error instanceof RangeError) || engine.placement !== original) {
+          throw error;
+        }
+        return error instanceof api.PlacementError && error instanceof layout.PlacementError
+          ? error.code
+          : 'range';
       }
     }
     const invalid = [
@@ -65,8 +70,8 @@ test('validates replacement data before revoking the current editor, even on the
         throw new Error('Permission lookup failed');
       },
     };
-    engine.setScene(scene, { placement: policy });
-    const locked = engine.placement!;
+    const locked = engine.setScene(scene, { placement: policy })!;
+    const installed = locked === engine.placement;
     const beforeFrame = locked.undo(moved.transaction);
     step();
     const readOnly = locked.get('n0');
@@ -75,19 +80,18 @@ test('validates replacement data before revoking the current editor, even on the
     const failed = locked.undo(moved.transaction);
     const preserved = locked.save();
     const old = {
+      revision: original.revision,
       move: original.move('n0', target),
       begin: original.begin('n0'),
       get: original.get('n0'),
       undo: original.undo(moved.transaction),
       cancel: original.cancel(),
     };
-    let errors = 0;
-    for (const read of [() => original.save(), () => original.revision]) {
-      try {
-        read();
-      } catch (error) {
-        errors += Number(error instanceof RangeError);
-      }
+    let saveRejected = false;
+    try {
+      original.save();
+    } catch (error) {
+      saveRejected = error instanceof RangeError;
     }
     engine.setScene(scene);
     step();
@@ -99,7 +103,11 @@ test('validates replacement data before revoking the current editor, even on the
     step();
     const after = fresh.get('n0');
     engine.setScene(null);
-    const cleared = { editor: engine.placement, prior: fresh.move('n0', target) };
+    const cleared = {
+      editor: engine.placement,
+      prior: fresh.move('n0', target),
+      revision: fresh.revision,
+    };
     engine.setScene(scene, { placement: options });
     step();
     const last = engine.placement!;
@@ -116,7 +124,8 @@ test('validates replacement data before revoking the current editor, even on the
       failed,
       preserved,
       old,
-      errors,
+      installed,
+      saveRejected,
       plain,
       undo,
       after,
@@ -124,10 +133,18 @@ test('validates replacement data before revoking the current editor, even on the
       disposed: last.move('n0', target),
     };
   }, destination);
-  expect(proof.invalid).toEqual([true, true, true]);
+  expect(proof.invalid).toEqual(['invalid-initial', 'invalid-initial', 'range']);
   expect(proof.retained).toEqual(proof.initial);
-  expect(proof.old).toEqual({ move: stale, begin: 'stale', get: null, undo: stale, cancel: false });
-  expect(proof.errors).toBe(2);
+  expect(proof.installed).toBe(true);
+  expect(proof.old).toEqual({
+    revision: 1,
+    move: stale,
+    begin: stale,
+    get: null,
+    undo: stale,
+    cancel: false,
+  });
+  expect(proof.saveRejected).toBe(true);
   expect(proof.beforeFrame).toEqual(unavailable);
   expect(proof.readOnly).toEqual(pinned);
   expect(proof.restoreChecks).toBe(0);
@@ -138,8 +155,61 @@ test('validates replacement data before revoking the current editor, even on the
   expect(proof.plain).toMatchObject({ editor: null, target: { bounds: { minU: 1, minV: 1 } } });
   expect(proof.undo).toMatchObject({ ok: true, kind: 'undo' });
   expect(proof.after).toEqual({ slot: slot(1, 1), pinned: false });
-  expect(proof.cleared).toEqual({ editor: null, prior: stale });
+  expect(proof.cleared).toEqual({ editor: null, prior: stale, revision: 2 });
   expect(proof.disposed).toEqual(stale);
+});
+
+test('propagates a subscriber RangeError after accepting a valid initial placement', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate((target) => {
+    const { engine, api, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const original = engine.placement!;
+    original.move('n0', target);
+    step();
+    const initial = original.save();
+    const failure = new RangeError('Listener interrupted');
+    const stop = engine.interaction.subscribe(() => {
+      stop();
+      throw failure;
+    });
+    try {
+      engine.setScene(scene, { placement: { ...options, initial } });
+    } catch (error) {
+      return {
+        reported: error === failure && !(error instanceof api.PlacementError),
+        restored: engine.placement !== original && engine.placement?.get('n0'),
+      };
+    }
+  }, destination);
+  expect(result).toEqual({ reported: true, restored: pinned });
+});
+
+test('returns null when the outgoing map installs another grid during revocation', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const result = await page.evaluate(() => {
+    const { engine, layout } = window.runtimeLab;
+    const grid = layout.packScene(
+      layout.layoutGraph({
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'a', containerId: 'root' }],
+        landmarks: [],
+        edges: [],
+      }),
+    );
+    const placement = { baseKey: 'outer', canMove: () => true };
+    window.pyramidLab.calls[0]!.signal.addEventListener('abort', () => {
+      engine.setScene(grid, { placement: { ...placement, baseKey: 'inner' } });
+    });
+    const installed = engine.setScene(grid, { placement });
+    return { installed, current: engine.placement?.save().baseKey };
+  });
+  expect(result).toEqual({ installed: null, current: 'inner' });
 });
 
 test('rejects placement on progressive and precomputed sources before changing installation', async ({
@@ -306,13 +376,14 @@ test('saves the accepted drop before the final preview callback replaces its sce
   await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
     const { scene, options, changes } = window.placementLab;
-    engine.setScene(scene, {
+    const editor = engine.setScene(scene, {
       placement: {
         ...options,
-        onChange(change) {
+        onChange(change, active) {
           if (
-            editor === engine.placement &&
-            editor.save().revision === change.transaction.revision
+            active === editor &&
+            active === engine.placement &&
+            active.save().revision === change.transaction.revision
           ) {
             changes.push(change);
           }
@@ -324,7 +395,6 @@ test('saves the accepted drop before the final preview callback replaces its sce
         },
       },
     });
-    const editor = engine.placement!;
     step();
   });
   await drag(page, await point(page, 1.5, 1.5), await point(page, 1.5, 19.5));
@@ -518,7 +588,7 @@ for (const initiator of ['GL call', 'subscriber'] as const) {
           interaction.select('n2');
           step();
           selections.length = 0;
-          if (engine.placement!.begin('n0') !== null) {
+          if (!engine.placement!.begin('n0').ok) {
             throw new Error('Expected an active preview');
           }
           const read = () => ({
@@ -630,7 +700,9 @@ for (const observer of ['upload', 'frame request'] as const) {
           engine.interaction.getTarget('n0')!.bounds.minV,
         ];
         let during: number[] | undefined;
+        let published = engine.placement;
         function replace() {
+          published = engine.placement;
           during = position();
           engine.setScene(scene, { placement: { ...options, baseKey: 'nested' } });
         }
@@ -653,7 +725,7 @@ for (const observer of ['upload', 'frame request'] as const) {
         }
         const { trace } = window.runtimeLab;
         const before = trace.requests;
-        engine.setScene(scene, { placement: { ...options, initial } });
+        const installed = engine.setScene(scene, { placement: { ...options, initial } });
         const requests = trace.requests - before;
         step();
         const current = engine.placement!;
@@ -661,6 +733,8 @@ for (const observer of ['upload', 'frame request'] as const) {
         step();
         return {
           during,
+          minted: installed === published,
+          revision: installed!.revision,
           requests,
           after: position(),
           key: current.save().baseKey,
@@ -672,6 +746,8 @@ for (const observer of ['upload', 'frame request'] as const) {
     );
     expect(result).toEqual({
       during: [19, 19],
+      minted: true,
+      revision: 1,
       requests: 1,
       after: [1, 1],
       key: 'nested',
@@ -737,7 +813,7 @@ test('does not resume a press withdrawn during initial capture', async ({ page }
     };
   });
   await page.mouse.up();
-  expect(result).toEqual({ focused: false, begin: null });
+  expect(result).toEqual({ focused: false, begin: { ok: true } });
 });
 
 test('keeps pages restored from the cancellation of an outgoing frame', async ({ page }) => {
@@ -801,7 +877,7 @@ test('preserves a newer camera request from the cancellation callback during pan
     return { started, requests, changes, pending, actual, reference: center() };
   });
   expect(result).toMatchObject({
-    started: null,
+    started: { ok: true },
     requests: 1,
     changes: [],
     reference: { x: 320, y: 260 },

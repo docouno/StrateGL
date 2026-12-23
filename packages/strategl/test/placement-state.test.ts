@@ -1,8 +1,10 @@
 import { expect, it, vi } from 'vitest';
+import { compileWorldPack, Prisms } from '../src/index.js';
 import {
   createEdgeRouter,
   layoutGraph,
   packScene,
+  PlacementError,
   type GraphLayout,
   type LayoutTransaction,
   type NodePlace,
@@ -15,6 +17,8 @@ import {
   type PlacementReason,
 } from '../src/layout/placement.js';
 import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
+import { createPlacementRuntime, type PlacementOptions } from '../src/runtime/placement.js';
+import { prepareScene } from '../src/runtime/scene.js';
 
 const root = { id: 'root', parentId: null };
 const baseKey = 'grid';
@@ -263,9 +267,16 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
     ...invalidPins.map((nodePins) => ({ ...saved, patch: { nodePins } })),
     ...invalidUndo.map((undoOf) => ({ ...saved, undoOf })),
   ]) {
-    expect(() => createPlacement(validated, baseKey, raw as PlacementState)).toThrow(RangeError);
+    expect(() => createPlacement(validated, baseKey, raw as PlacementState)).toThrow(
+      PlacementError,
+    );
   }
-  expect(() => createPlacement(validated, '')).toThrow(RangeError);
+  const invalid = () => createPlacement(validated, baseKey, { ...saved, baseKey: 'other' });
+  expect(invalid).toThrow(RangeError);
+  expect(invalid).toThrow(expect.objectContaining({ code: 'invalid-initial' }));
+  const empty = () => createPlacement(validated, '');
+  expect(empty).toThrow(RangeError);
+  expect(empty).not.toThrow(PlacementError);
   for (const raw of [
     null,
     {},
@@ -293,6 +304,47 @@ it('rejects malformed, stale or inconsistent host records without consuming the 
   expect(model.save()).toStrictEqual(saved);
   accepted(model.undo(tx));
   expect(model.get('0')).toEqual({ slot: first, pinned: false });
+});
+
+it('freezes command results and retains the last revision on the editor that accepted the move', () => {
+  const onChange = vi.fn<NonNullable<PlacementOptions['onChange']>>();
+  const scene = prepareScene(packScene(grid()), compileWorldPack(Prisms), 'test', {
+    placement: { baseKey, canMove: () => true, onChange },
+  });
+  const runtime = createPlacementRuntime({
+    scene: () => scene,
+    ready: () => true,
+    active: () => false,
+    begin: () => null,
+    cancel: () => false,
+    publish(_binding, draft, accepted) {
+      draft.commit();
+      accepted();
+    },
+  });
+  const editor = runtime.install()!;
+  const started = editor.begin('0');
+  expect(started).toEqual({ ok: true });
+  const move = editor.move('0', x);
+  if (!move.ok) {
+    throw new Error(move.reason);
+  }
+  expect(onChange.mock.calls[0]![0]).toEqual({ kind: 'move', transaction: move.transaction });
+  expect(onChange.mock.calls[0]![1]).toBe(editor);
+  const next = runtime.install()!;
+  const undo = next.undo(move.transaction);
+  expect(undo).toMatchObject({ ok: true, kind: 'undo' });
+  expect(onChange.mock.calls[1]![1]).toBe(next);
+  expect(next.revision).toBe(2);
+  expect(editor.revision).toBe(1);
+  expect(editor.save).toThrow(RangeError);
+  const stale = editor.begin('0');
+  const refused = editor.move('0', y);
+  expect(stale).toEqual({ ok: false, reason: 'stale' });
+  expect(refused).toEqual(stale);
+  for (const result of [started, move, undo, stale, refused]) {
+    expect(Object.isFrozen(result)).toBe(true);
+  }
 });
 
 it('captures host data once and keeps exposed places, pins and transactions immutable', () => {

@@ -73,7 +73,10 @@ function renderer() {
     interaction.selection = [id];
   });
   let placement: object | null = null;
-  function install(scene: PlanDiagram | SceneSnapshot | null, settings?: SceneOptions) {
+  function install(
+    scene: PlanDiagram | SceneSnapshot | null,
+    settings?: SceneOptions,
+  ): object | void {
     placement = settings?.placement ? {} : null;
     targets.clear();
     if (!scene) {
@@ -94,6 +97,9 @@ function renderer() {
           .map((fragment) => fragment.fragmentId);
         targets.set(id, { kind: 'container', fragmentIds });
       }
+    }
+    if (placement) {
+      return placement;
     }
   }
   const setScene = vi.fn(install);

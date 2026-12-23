@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { pickScene } from '../src/interaction/pick.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
-import { layoutGraph, packScene } from '../src/layout.js';
+import { layoutGraph, packScene, type GraphLayout } from '../src/layout.js';
 import { FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
@@ -17,7 +17,7 @@ const world = compileWorldPack(Prisms);
 const first = { explicitContainerId: 'root', localU: 1, localV: 3 };
 const second = { ...first, localU: 3 };
 
-function mountInput(origin = 0, adaptive = false, reserve = 1) {
+function mountInput(origin = 0, adaptive = false, reserve = 1, layout?: GraphLayout) {
   const events: (PlacementPreview | 'change' | null)[] = [];
   const host = {
     visible: true,
@@ -27,15 +27,17 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
       events.push(p);
     },
   };
-  const graph = layoutGraph(
-    {
-      containers: [{ id: 'root', parentId: null }],
-      nodes: Array.from({ length: 4 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
-      landmarks: [],
-      edges: [],
-    },
-    { origin: { u: origin, v: origin }, minFreeSlots: reserve },
-  );
+  const graph =
+    layout ??
+    layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: Array.from({ length: 4 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+        landmarks: [],
+        edges: [],
+      },
+      { origin: { u: origin, v: origin }, minFreeSlots: reserve },
+    );
   const scene = prepareScene(packScene(graph), world, 'test', {
     ...(adaptive && { lod: { maxInstances: 500 } }),
     placement: {
@@ -87,6 +89,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
   function sample(x: number, y: number) {
     return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
   }
+  const pick = vi.fn((x: number, y: number) => (host.visible ? sample(x, y) : null));
   const input: ReturnType<typeof createPlacementInput> = createPlacementInput(
     {
       scene: () => scene,
@@ -105,7 +108,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
         x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
           ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
           : null,
-      sample: (x, y) => (host.visible ? sample(x, y) : null),
+      sample: pick,
       owns: () => host.visible,
       remember() {},
       needsHover: () => false,
@@ -168,6 +171,7 @@ function mountInput(origin = 0, adaptive = false, reserve = 1) {
     input,
     camera,
     events,
+    pick,
     press,
     frame,
     invalidate,
@@ -211,11 +215,11 @@ it('distinguishes a tangent hit from an exposed part of the node for both gestur
   camera.flyTo({ centerU: 7, centerV: 3, zoom: 60 }, 0);
   frame();
   // Picking includes a boundary, but a node ending at x=0 is not visible.
-  expect(editor.begin('n0')).toBe('unavailable');
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
   expect(press(0, 210)).toBeUndefined();
   camera.panBy(1, 0);
   frame();
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   editor.cancel();
   press(0, 210)!.release(91, 330, true);
   frame();
@@ -237,9 +241,61 @@ it('gives both indicators their full price or refuses the whole hint', () => {
   expect(editor.revision).toBe(0);
 });
 
+it('reuses the same-slot hover hit and samples a displayed destination once on release', () => {
+  const { editor, input, pick, frame, press } = mountInput();
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(210, 330, true);
+  frame();
+  pick.mockClear();
+  const hit = input.hover(211, 330, true);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(hit).toMatchObject({ kind: 'container', id: 'root' });
+  expect(pick).toHaveReturnedWith({ x: 211, y: 330, hit });
+  const choice = press(211, 330)!;
+  pick.mockClear();
+  choice.release(211, 330, false);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+});
+
+it('refuses a sibling roof as unavailable only over a slot of the source grid', () => {
+  const ids = ['a', 'b', 'c', 'd'];
+  const layout = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }, ...ids.map((id) => ({ id, parentId: 'root' }))],
+      nodes: ids.map((containerId, i) => ({
+        id: 'n' + i,
+        containerId,
+        heightEnvelope: i === 3 ? 3.3 : 1,
+        attributes: { metric: 1 },
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { gap: 1, padding: 1 },
+  );
+  const { editor, input, camera, events, pick } = mountInput(0, false, 1, layout);
+  camera.flyTo({ centerU: 5.5, centerV: 4.5, zoom: 40 }, 0);
+  for (const mode of ['plan', 'isometric'] as const) {
+    camera.setViewMode(mode);
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    // The roof of n3 projects onto the free slot at (4, 2) in container a.
+    const { x, y } = camera.project(8.5, 6.5, 3.3 * 0.995, { x: 0, y: 0 });
+    input.hover(x, y, true);
+    expect(pick.mock.results.at(-1)).toMatchObject({
+      value: { hit: { kind: 'node', id: 'n3', ...(mode === 'isometric' && { face: 'top' }) } },
+    });
+    expect(events.at(-1)).toMatchObject({
+      target: null,
+      reason: mode === 'plan' ? 'outside' : 'unavailable',
+    });
+    editor.cancel();
+  }
+});
+
 it('binds a destination click to the same revealed slot throughout the contact', () => {
   const { press, editor, input, events, frame, abandon } = mountInput(0, true);
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(210, 330, true);
   expect(frame()).toBe(8);
   const choice = press(210, 330)!;
@@ -250,7 +306,7 @@ it('binds a destination click to the same revealed slot throughout the contact',
   expect(abandon).toHaveBeenCalledWith(7);
   expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
   expect(editor.revision).toBe(0);
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   press(210, 330)!.release(210, 330, false);
   expect(frame()).toBe(8);
   expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
@@ -261,7 +317,7 @@ it('cancels a release when a later frame promotes the source as a summary peak',
   press(210, 210)!.release(210, 330, true);
   expect(frame(Infinity, true)).toBe(0);
   expect(input.active).toBe(false);
-  expect(editor.begin('n0')).toBe('unavailable');
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
   frame();
   expect(editor.revision).toBe(0);
 });
@@ -332,12 +388,12 @@ it.each(['revoked', 'covered', 'cancelled', 'camera'])(
 it('keeps focus and notification reentry from reviving an old gesture', () => {
   const { host, input, editor, press, frame } = mountInput();
   host.focus = () => editor.cancel();
-  expect(editor.begin('n0')).toBe('unavailable');
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
   host.focus = () => true;
   host.onPreview = (value) => {
     if (value?.reason === null) {
       expect(editor.cancel()).toBe(true);
-      expect(editor.begin('n1')).toBeNull();
+      expect(editor.begin('n1')).toEqual({ ok: true });
     }
   };
   press(210, 210)!.release(210, 330, true);
@@ -360,13 +416,13 @@ it('clears capture and leaves input reusable when onPreview throws', () => {
   expect(input.active).toBe(false);
   expect(abandon).toHaveBeenCalledWith(7);
   host.onPreview = report;
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   expect(editor.cancel()).toBe(true);
 });
 
 it('preserves local fractions at a large origin and does not snap across a lane', () => {
   const { editor, input, events, frame, chunks } = mountInput(2 ** 52);
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(239, 330, true);
   expect(events.at(-1)).toMatchObject({ target: first, reason: null });
   expect(frame()).toBe(8);
@@ -380,7 +436,7 @@ it('preserves local fractions at a large origin and does not snap across a lane'
 it('reserves both projected footprints for labels at a distant isometric origin', () => {
   const { editor, input, camera, renderer } = mountInput(2 ** 52);
   camera.setViewMode('isometric');
-  expect(editor.begin('n0')).toBeNull();
+  expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(180, 270, true);
   const hint = input.prepare(renderer, camera, undefined, Infinity, 'full')!;
   // One tile covers 120 by 60 CSS pixels at this zoom, plus the stroke on each side.

@@ -25,7 +25,7 @@ import {
   resolveVisibleFocus,
   restagePyramidHighlights,
   sameArray,
-  sameHighlights,
+  sameHighlightState,
   sourceAddress,
   targetFor,
   type HighlightPatch,
@@ -1037,7 +1037,7 @@ export function createInteractionControllerWithLifetime(
       nextHighlightState = frame.patch
         ? applyHighlightPatch(staged.highlights, frame.patch)
         : staged.highlights;
-      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+      highlightsChanged = !sameHighlightState(highlightState, nextHighlightState);
     } else if (frame) {
       highlightPatch = frame.patch;
       highlightsChanged = highlightPatch !== null;
@@ -1055,7 +1055,7 @@ export function createInteractionControllerWithLifetime(
       highlightsChanged = highlightPatch !== null;
     } else {
       nextHighlightState = buildHighlights(nextIndex, nextSelection, nextDisplayedHover, nextFocus);
-      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+      highlightsChanged = !sameHighlightState(highlightState, nextHighlightState);
     }
 
     const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);

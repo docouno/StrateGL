@@ -368,7 +368,7 @@ export function createLodFrame(
       ? undefined
       : lazy
         ? new Array<ReturnType<typeof indexPages> | null | undefined>(regions.length)
-        : summary.blocks.map((pages) => indexPages(pages ?? EMPTY_BLOCKS));
+        : summary.blocks.map((pages) => indexPages(pages ?? EMPTY_BLOCKS) ?? null);
   let pass = 0;
   let stroke = 0;
   let band = 0;

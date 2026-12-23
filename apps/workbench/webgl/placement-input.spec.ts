@@ -72,7 +72,9 @@ for (const mode of ['plan', 'isometric'] as const) {
 
       // Simulate the host's destination button, then point at another cell.
       await page.locator('#sentinel').focus();
-      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+        ok: true,
+      });
       await expect(page.getByRole('application')).toBeFocused();
       await page.mouse.move(next.x, next.y);
       await step(page);
@@ -105,6 +107,39 @@ for (const mode of ['plan', 'isometric'] as const) {
   }
 }
 
+test('measures the surface once when pointing within an armed destination', async ({ page }) => {
+  await placementPage(page, { count: 4 });
+  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+    ok: true,
+  });
+  const { x, y } = await point(page, 1.5, 3.5);
+  await page.mouse.move(x, y);
+  await step(page);
+  expect((await state(page)).preview).toMatchObject({ target: slot(1, 3), reason: null });
+  const reads = await page.evaluate(
+    ({ x, y }) => {
+      const surface = window.runtimeLab.canvas.parentElement!;
+      const measure = surface.getBoundingClientRect.bind(surface);
+      let reads = 0;
+      surface.getBoundingClientRect = () => {
+        reads++;
+        return measure();
+      };
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          pointerType: 'mouse',
+          clientX: x + 1,
+          clientY: y,
+        }),
+      );
+      surface.getBoundingClientRect = measure;
+      return reads;
+    },
+    { x, y },
+  );
+  expect(reads).toBe(1);
+});
+
 test('clears hover on leaving a lane without repeating the outside preview', async ({ page }) => {
   await placementPage(page, { count: 4 });
   await drag(page, await point(page, 1.5, 1.5), await point(page, 2.5, 3.5));
@@ -123,6 +158,34 @@ test('clears hover on leaving a lane without repeating the outside preview', asy
   expect(await state(page)).toMatchObject(original);
 });
 
+async function siblings(page: Page, adaptive: boolean) {
+  return page.evaluate((adaptive) => {
+    const { engine, layout, step } = window.runtimeLab;
+    const ids = ['s', 'a', 'b', 'c'];
+    const graph = layout.layoutGraph({
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'left', parentId: 'root' },
+        { id: 'right', parentId: 'root' },
+      ],
+      nodes: ids.map((id) => ({ id, containerId: id === 's' ? 'left' : 'right' })),
+      landmarks: [],
+      edges: [],
+    });
+    const scene = layout.packScene(graph);
+    engine.setScene(scene, {
+      placement: window.placementLab.options,
+      ...(adaptive && { lod: { maxInstances: 48_000 } }),
+    });
+    engine.fitBounds(scene.fragments[0]!.bounds, { paddingCss: 20, durationMs: 0 });
+    step();
+    return ids.map((id) => {
+      const { minU, minV } = engine.interaction.getTarget(id)!.bounds;
+      return engine.project(minU + 0.5, minV + 0.5, 0, { x: 0, y: 0 });
+    });
+  }, adaptive);
+}
+
 for (const [adaptive, controlledHover] of [
   [false, false],
   [true, false],
@@ -132,34 +195,11 @@ for (const [adaptive, controlledHover] of [
     page,
   }) => {
     await placementPage(page, { controlledHover, count: 4 });
-    const [start, a, b] = await page.evaluate((adaptive) => {
-      const { engine, layout, step } = window.runtimeLab;
-      const graph = layout.layoutGraph({
-        containers: [
-          { id: 'root', parentId: null },
-          { id: 'left', parentId: 'root' },
-          { id: 'right', parentId: 'root' },
-        ],
-        nodes: ['s', 'a', 'b'].map((id) => ({ id, containerId: id === 's' ? 'left' : 'right' })),
-        landmarks: [],
-        edges: [],
-      });
-      const scene = layout.packScene(graph);
-      engine.setScene(scene, {
-        placement: window.placementLab.options,
-        ...(adaptive && { lod: { maxInstances: 48_000 } }),
-      });
-      engine.fitBounds(scene.fragments[0]!.bounds, { paddingCss: 20, durationMs: 0 });
-      step();
-      return ['s', 'a', 'b'].map((id) => {
-        const { minU, minV } = engine.interaction.getTarget(id)!.bounds;
-        return engine.project(minU + 0.5, minV + 0.5, 0, { x: 0, y: 0 });
-      });
-    }, adaptive);
+    const [start, a, b] = await siblings(page, adaptive);
     await drag(page, start!, a!);
     await step(page);
     const held = await state(page);
-    expect(held.preview).toMatchObject({ nodeId: 's', target: null, reason: 'unavailable' });
+    expect(held.preview).toMatchObject({ nodeId: 's', target: null, reason: 'outside' });
     for (const [id, point] of [
       ['b', b!],
       ['a', a!],
@@ -181,6 +221,41 @@ for (const [adaptive, controlledHover] of [
   });
 }
 
+test('keeps the last pointer move during a draw across equally refused destinations', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  const [start, a, b, c] = await siblings(page, false);
+  await drag(page, start!, a!);
+  await step(page);
+  const held = await state(page);
+  expect(held).toMatchObject({ hover: 'a', preview: { reason: 'outside', target: null } });
+  await page.mouse.move(b!.x, b!.y);
+  const settled = await page.evaluate(({ x, y }) => {
+    const { gl, canvas, step } = window.runtimeLab;
+    const draw = gl.drawElementsInstanced.bind(gl);
+    gl.drawElementsInstanced = (...args) => {
+      gl.drawElementsInstanced = draw;
+      draw(...args);
+      canvas.parentElement!.dispatchEvent(
+        new PointerEvent('pointermove', {
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          buttons: 1,
+          clientX: x,
+          clientY: y,
+        }),
+      );
+    };
+    step();
+    return step();
+  }, c!);
+  expect(await state(page)).toMatchObject({ hover: 'c', preview: held.preview, count: held.count });
+  expect(await step(page)).toMatchObject({ frameId: settled.frameId, idle: true });
+  await page.mouse.up();
+});
+
 for (const gesture of ['begin', 'release']) {
   test(`a specimen click interrupts a pending ${gesture} before the next frame`, async ({
     page,
@@ -200,7 +275,9 @@ for (const gesture of ['begin', 'release']) {
     });
     const end = await point(page, 1.5, 3.5);
     if (gesture === 'begin') {
-      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+        ok: true,
+      });
       await page.mouse.move(end.x, end.y);
     } else {
       await drag(page, await point(page, 1.5, 1.5), end);
@@ -271,7 +348,7 @@ test('distinguishes a destination in a closed shadow root from an outside click'
     document.body.append(cover);
   }, end);
   for (const { x, y } of [end, { x: 16, y: 16 }]) {
-    expect(await begin()).toBeNull();
+    expect(await begin()).toEqual({ ok: true });
     await page.mouse.click(x, y);
     expect(await state(page)).toMatchObject({
       revision: 0,
@@ -280,7 +357,7 @@ test('distinguishes a destination in a closed shadow root from an outside click'
     });
   }
   await page.locator('#cover').evaluate((button) => button.remove());
-  expect(await begin()).toBeNull();
+  expect(await begin()).toEqual({ ok: true });
   await page.mouse.move(end.x, end.y);
   await step(page);
   expect((await state(page)).preview).toMatchObject({ reason: null, target: slot(1, 3) });
@@ -489,7 +566,11 @@ test('requires a visible source before and after specimen changes', async ({ pag
     cover(80);
     return { hidden, partial, active: editor.cancel() };
   });
-  expect(result).toEqual({ hidden: 'unavailable', partial: null, active: false });
+  expect(result).toEqual({
+    hidden: { ok: false, reason: 'unavailable' },
+    partial: { ok: true },
+    active: false,
+  });
   expect(await state(page)).toMatchObject({
     ...original,
     last: { reason: 'cancelled' },
@@ -560,10 +641,10 @@ for (const dpr of [0.75, 1]) {
       );
       const open = dpr === 1;
       expect(result).toEqual({
-        first: null,
+        first: { ok: true },
         visible: open,
-        began: open ? null : 'unavailable',
-        armed: null,
+        began: open ? { ok: true } : { ok: false, reason: 'unavailable' },
+        armed: { ok: true },
       });
       const to = await point(page, 1.5, 3.5);
       await page.mouse.move(to.x, to.y);
@@ -611,7 +692,9 @@ test('requires an exposed edge even when a specimen leaves the destination click
       await page.evaluate(() => window.runtimeLab.engine.setPreviews([]));
       await step(page);
     }
-    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+      ok: true,
+    });
     await page.mouse.move(40, 210);
     await step(page);
     expect((await state(page)).preview).toMatchObject({
@@ -756,7 +839,9 @@ test('does not click through the moving prism to its own vacated slot', async ({
     if (direct) {
       await drag(page, roof, to);
     } else {
-      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+      expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+        ok: true,
+      });
     }
     await page.mouse.move(roof.x, roof.y);
     await step(page);
@@ -874,7 +959,10 @@ test('rejects a revoked permission on release and leaves the next gesture usable
     window.placementLab.allowed = false;
     return [editor.begin('n1'), editor.move('n1', target)];
   }, moved.slot);
-  expect(conflicts).toEqual(['unavailable', { ok: false, reason: 'unavailable' }]);
+  expect(conflicts).toEqual([
+    { ok: false, reason: 'unavailable' },
+    { ok: false, reason: 'unavailable' },
+  ]);
   await page.mouse.up();
   await step(page);
   expect(await state(page)).toMatchObject({
@@ -923,7 +1011,9 @@ for (const action of ['releases', 'takes']) {
     expect(await point(page, 1.5, 1.5)).toEqual(start);
 
     // The first event after the press may be the release itself.
-    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toBeNull();
+    expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+      ok: true,
+    });
     await page.mouse.move(end.x, end.y);
     await step(page);
     await intercept();
@@ -1001,7 +1091,7 @@ test('does not turn a rejected destination click into a ground selection', async
     await page.evaluate(() => {
       const { engine } = window.runtimeLab;
       window.placementLab.allowed = true;
-      if (engine.placement!.begin('n0') !== null) {
+      if (!engine.placement!.begin('n0').ok) {
         throw new Error('Destination input did not start');
       }
     });

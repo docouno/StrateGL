@@ -274,14 +274,30 @@ export function prepareBlocks(
     reusePlan?: Tile,
     stage = register,
   ): Tile {
-    const bounds: Bounds = {
-      minU: Math.min(...cells.map((c) => c.bounds.minU)),
-      minV: Math.min(...cells.map((c) => c.bounds.minV)),
-      minZ: 0,
-      maxU: Math.max(...cells.map((c) => c.bounds.maxU)),
-      maxV: Math.max(...cells.map((c) => c.bounds.maxV)),
-      maxHeightZ: Math.max(...cells.map((c) => c.bounds.maxHeightZ)),
-    };
+    let minU = Infinity;
+    let minV = Infinity;
+    let maxU = -Infinity;
+    let maxV = -Infinity;
+    let maxHeightZ = -Infinity;
+    for (const cell of cells) {
+      const b = cell.bounds;
+      if (b.minU < minU) {
+        minU = b.minU;
+      }
+      if (b.minV < minV) {
+        minV = b.minV;
+      }
+      if (b.maxU > maxU) {
+        maxU = b.maxU;
+      }
+      if (b.maxV > maxV) {
+        maxV = b.maxV;
+      }
+      if (b.maxHeightZ > maxHeightZ) {
+        maxHeightZ = b.maxHeightZ;
+      }
+    }
+    const bounds: Bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
     // Runs are relative to the primary. Retain the same page-local offset
     // when an editable grid changes its winner.
     const { minU: originU, minV: originV } = bounds;

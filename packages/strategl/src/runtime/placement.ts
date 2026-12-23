@@ -17,6 +17,9 @@ export interface PlacementChange {
   readonly transaction: LayoutTransaction;
 }
 
+export type PlacementBeginResult =
+  { readonly ok: true } | { readonly ok: false; readonly reason: PlacementReason };
+
 export type PlacementResult =
   | ({ readonly ok: true } & PlacementChange)
   | { readonly ok: false; readonly reason: PlacementReason };
@@ -36,23 +39,33 @@ export interface PlacementOptions {
   readonly canMove: (nodeId: string) => boolean;
   /** Receives the latest preview, or null when it clears. A preview never moves a node. */
   readonly onPreview?: (preview: PlacementPreview | null) => void;
-  /** Called once per accepted step, with the new state available to save before preview cleanup. */
-  readonly onChange?: (change: PlacementChange) => void;
+  /** Called once per accepted step, with the active editor available to save before preview cleanup. */
+  readonly onChange?: (change: PlacementChange, editor: PlacementEditor) => void;
 }
 
 /** One installation. Replacing or clearing its scene retires the handle. */
 export interface PlacementEditor {
   readonly revision: number;
   /** Current place of a unit node, even when moving it is forbidden. */
-  get(nodeId: string): NodePlace | null;
-  /** Wait for a destination click on the map. A null result means the gesture started. */
-  begin(nodeId: string): PlacementReason | null;
-  cancel(): boolean;
+  get(this: void, nodeId: string): NodePlace | null;
+  /** Wait for a destination click on the map. */
+  begin(this: void, nodeId: string): PlacementBeginResult;
+  cancel(this: void): boolean;
   /** A known destination can be offscreen. Wait for a draw between steps. */
-  move(nodeId: string, destination: NodeSlot): PlacementResult;
+  move(this: void, nodeId: string, destination: NodeSlot): PlacementResult;
   /** Restore the previous place and pin status of the latest accepted move. */
-  undo(transaction: LayoutTransaction): PlacementResult;
-  save(): PlacementState;
+  undo(this: void, transaction: LayoutTransaction): PlacementResult;
+  save(this: void): PlacementState;
+}
+
+const OK_BEGIN: PlacementBeginResult = Object.freeze({ ok: true as const });
+
+function refuse(reason: PlacementReason): PlacementResult {
+  return Object.freeze({ ok: false as const, reason });
+}
+
+function refuseBegin(reason: PlacementReason): PlacementBeginResult {
+  return Object.freeze({ ok: false as const, reason });
 }
 
 export function readPlacementOptions(value?: PlacementOptions): PlacementOptions | undefined {
@@ -87,7 +100,7 @@ export interface PlacementCommands {
 
 interface PlacementRuntime extends PlacementCommands {
   readonly editor: PlacementEditor | null;
-  install(): void;
+  install(): PlacementEditor | null;
 }
 
 interface PlacementRuntimeHost {
@@ -111,6 +124,7 @@ function allowed(canMove: PlacementOptions['canMove'], nodeId: string): boolean 
  * Handles point back to the installation, never to its borrowed snapshot. */
 export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRuntime {
   let editor: PlacementEditor | null = null;
+  let setRevision: ((revision: number) => void) | null = null;
   let checking = false;
 
   function allow(nodeId: string): boolean {
@@ -135,13 +149,14 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
     const scene = host.scene();
     const model = scene?.placement;
     if (!owner || owner !== editor || !scene || !model) {
-      return { ok: false, reason: 'stale' };
+      return refuse('stale');
     }
     if (checking || (!drop && host.active())) {
-      return { ok: false, reason: 'unavailable' };
+      return refuse('unavailable');
     }
     const { canMove, onChange } = scene.placementOptions!;
     const revision = model.revision;
+    const updateRevision = setRevision;
     const invalid = (final = false): PlacementReason | undefined => {
       // A context query can itself release or replace the installation.
       const ready = host.ready() && (drop ? drop.current(final) : !host.active());
@@ -156,59 +171,68 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
     try {
       const unavailable = invalid();
       if (unavailable) {
-        return { ok: false, reason: unavailable };
+        return refuse(unavailable);
       }
       const draft = prepare(model);
       const changed = invalid();
       if (changed) {
-        return { ok: false, reason: changed };
+        return refuse(changed);
       }
       if (typeof draft === 'string') {
-        return { ok: false, reason: draft };
+        return refuse(draft);
       }
       const { transaction } = draft;
       const permitted = allowed(canMove, transaction.forward.nodeId);
       const reason = invalid(true);
       if (reason || !permitted) {
-        return { ok: false, reason: reason ?? 'denied' };
+        return refuse(reason ?? 'denied');
       }
       host.publish(scene, draft, () => {
+        updateRevision?.(transaction.revision);
         const notify = drop?.accepted();
         // The last preview callback and the first GPU upload can both
         // retire this editor. Let the host save the committed state first.
         checking = false;
         try {
-          onChange?.(Object.freeze({ kind, transaction }));
+          onChange?.(Object.freeze({ kind, transaction }), owner);
         } finally {
           notify?.();
         }
       });
-      return { ok: true, kind, transaction };
+      return Object.freeze({ ok: true as const, kind, transaction });
     } finally {
       checking = false;
     }
   }
 
-  function createEditor(): PlacementEditor {
+  function createEditor(initialRevision: number): {
+    readonly handle: PlacementEditor;
+    readonly setRevision: (revision: number) => void;
+  } {
+    let lastRevision = initialRevision;
     function current() {
       check(owner === editor, 'Stale placement editor');
       return host.scene()!.placement!;
     }
     const owner: PlacementEditor = {
       get revision() {
-        return current().revision;
+        return owner === editor ? current().revision : lastRevision;
       },
       get(nodeId) {
         return owner === editor ? current().get(nodeId) : null;
       },
       begin(nodeId) {
         if (owner !== editor) {
-          return 'stale';
+          return refuseBegin('stale');
         }
         if (checking || host.active() || !host.ready()) {
-          return 'unavailable';
+          return refuseBegin('unavailable');
         }
-        return owner === editor ? host.begin(nodeId) : 'stale';
+        if (owner !== editor) {
+          return refuseBegin('stale');
+        }
+        const reason = host.begin(nodeId);
+        return reason ? refuseBegin(reason) : OK_BEGIN;
       },
       cancel() {
         return owner === editor && host.cancel();
@@ -223,7 +247,12 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         return current().save();
       },
     };
-    return Object.freeze(owner);
+    return {
+      handle: Object.freeze(owner),
+      setRevision(next) {
+        lastRevision = next;
+      },
+    };
   }
 
   return {
@@ -231,7 +260,16 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       return editor;
     },
     install() {
-      editor = host.scene()?.placement ? createEditor() : null;
+      const model = host.scene()?.placement;
+      if (model) {
+        const next = createEditor(model.revision);
+        editor = next.handle;
+        setRevision = next.setRevision;
+      } else {
+        editor = null;
+        setRevision = null;
+      }
+      return editor;
     },
     allow,
     move(nodeId, target, drop) {

@@ -1,9 +1,9 @@
-import type {
-  Engine,
-  PlacementEditor,
-  PlacementOptions,
-  PlacementReason,
-  SceneOptions,
+import {
+  PlacementError,
+  type Engine,
+  type PlacementEditor,
+  type PlacementOptions,
+  type PlacementReason,
 } from 'strategl';
 import type { LayoutTransaction, NodeSlot, PlacementState } from 'strategl/layout';
 
@@ -63,12 +63,15 @@ function readPair(text: string | null): SavedPlacement | null {
 export function createPlacementDemo(editing: boolean, engine: () => Engine, refresh: () => void) {
   let current: SavedPlacement | null = null;
   let editor: PlacementEditor | null = null;
+  let previous: PlacementEditor | null = null;
+  let observed: PlacementEditor | null = null;
   let stored: string | null | undefined;
   let unsaved = false;
   let active = false;
   let message = '';
   let error = '';
   let blocked = false;
+  let feedbackRevision = 0;
   try {
     stored = window.localStorage.getItem(placementKey);
     current = readPair(stored);
@@ -87,6 +90,7 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
       // Only an explicit reset after a failed initial read has no baseline.
       if (stored !== undefined && storage.getItem(placementKey) !== stored) {
         error = 'Saved placement changed. Reload to use the latest layout.';
+        feedbackRevision++;
         return false;
       }
       if (text === null) {
@@ -97,15 +101,21 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
       stored = text;
       unsaved = false;
       error = '';
+      feedbackRevision++;
       return true;
     } catch {
       error =
         pair === null ? 'Cannot clear saved placement.' : 'Browser storage could not be updated.';
+      feedbackRevision++;
       return false;
     }
   }
 
   function options(): PlacementOptions {
+    if (blocked) {
+      // Keep a read-only editor handle so foreign replacements are still detected.
+      return { baseKey, canMove: () => false };
+    }
     return {
       baseKey,
       ...(current && { initial: current.state }),
@@ -116,12 +126,13 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
           const { nodeId, target, reason } = preview;
           const destination = target ? ' → ' + describeSlot(target) : '';
           message = nodeId + destination + ' · ' + (reason ? reasonText[reason] : 'Free slot');
+          feedbackRevision++;
         }
         refresh();
       },
-      onChange({ kind, transaction }) {
+      onChange({ kind, transaction }, activeEditor) {
         current = {
-          state: editor!.save(),
+          state: activeEditor.save(),
           transaction: kind === 'move' ? transaction : null,
         };
         const { nodeId, to } = transaction.forward;
@@ -140,30 +151,53 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
   }
 
   return {
-    install<T>(open: (options: Pick<SceneOptions, 'placement'>) => T): T {
+    install<T>(
+      open: (placement: PlacementOptions) => T,
+      resolve: (result: T) => PlacementEditor | null,
+      recover?: () => PlacementEditor | null,
+    ): T {
+      previous = recover?.() ?? null;
       editor = null;
+      observed = null;
+      const run = () => {
+        const result = open(options());
+        editor = resolve(result);
+        return result;
+      };
+      const adopt = () => {
+        const live = recover?.() ?? null;
+        editor = observed ?? (live !== previous ? live : null);
+      };
       if (!blocked) {
         try {
-          return open({ placement: options() });
+          return run();
         } catch (failure) {
-          // A subscriber may throw after the editor has already accepted the pins.
-          if (!current || !(failure instanceof RangeError) || editor) {
+          if (!(failure instanceof PlacementError)) {
+            adopt();
             throw failure;
           }
           blocked = true;
           message = '';
           error = 'Cannot restore saved placement. Showing the original layout.';
+          feedbackRevision++;
         }
       }
-      return open({});
+      try {
+        return run();
+      } catch (failure) {
+        adopt();
+        throw failure;
+      }
     },
     observe() {
-      // Remember the first editor even if another listener reopens the same
-      // layout with the same pins but a different policy or change handler.
-      editor ??= engine().placement;
+      // If a later subscriber replaces the scene and also throws, keep the first handle seen.
+      const next = engine().placement;
+      if (next && next !== previous) {
+        observed ??= next;
+      }
     },
     get installed() {
-      return engine().placement === editor && (blocked ? !editor : !!editor);
+      return editor !== null && engine().placement === editor;
     },
     selected,
     setEditing(enabled: boolean) {
@@ -177,39 +211,42 @@ export function createPlacementDemo(editing: boolean, engine: () => Engine, refr
       const id = selected();
       return {
         id,
-        place: id ? owner?.get(id) : null,
+        place: id && !blocked ? owner?.get(id) : null,
         active,
         message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
+        feedbackRevision,
         hasChanges: !!current || blocked,
-        canUndo: current !== null && current.transaction !== null,
+        canUndo: !blocked && current !== null && current.transaction !== null,
         begin(id: string) {
           // A successful begin already reported its first preview. That
           // reason can be the final one if the pointer never enters a slot.
-          const reason = owner ? owner.begin(id) : 'unavailable';
-          if (reason) {
-            message = reasonText[reason];
+          const result = owner ? owner.begin(id) : ({ ok: false, reason: 'unavailable' } as const);
+          if (!result.ok) {
+            message = reasonText[result.reason];
+            feedbackRevision++;
             refresh();
           }
-          return !reason;
+          return result.ok;
         },
         cancel() {
           return owner?.cancel();
         },
         undo() {
-          if (!owner || !current || current.transaction === null) {
+          if (!owner || blocked || !current || current.transaction === null) {
             return false;
           }
           const result = owner.undo(current.transaction);
           if (!result.ok) {
             message = reasonText[result.reason];
+            feedbackRevision++;
             refresh();
           }
           return result.ok;
         },
         reset() {
-          if (owner !== engine().placement) {
+          if (!owner || owner !== engine().placement) {
             refresh();
             return false;
           }

@@ -40,13 +40,20 @@ interface SurfaceSample {
   readonly x: number;
   readonly y: number;
   readonly hit: PickResult;
+  readonly rect?: DOMRectReadOnly;
 }
 
 interface SurfaceInput {
   view(): CameraView | null;
   canPick(): boolean;
   shapeRevision(): number;
-  exposed(camera: CameraView, x: number, y: number, candidate: boolean): ExposedPixel | null;
+  exposed(
+    camera: CameraView,
+    x: number,
+    y: number,
+    candidate: boolean,
+    rect?: DOMRectReadOnly,
+  ): ExposedPixel | null;
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
@@ -68,7 +75,7 @@ interface PlacementInput {
   cancel(this: void): boolean;
   detach(): Notice;
   release(renderer: MarkerBackend): void;
-  hover(x: number, y: number, allowed: boolean): void;
+  hover(x: number, y: number, allowed: boolean): PickResult | null | undefined;
   prepare(
     renderer: MarkerBackend,
     camera: CameraView,
@@ -200,11 +207,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let invalid: Gesture | undefined;
   const point = { u: 0, v: 0, z: 0 };
 
-  function targetVisible(s: Gesture, target: NodeSlot, candidate = false): boolean {
+  function targetVisible(
+    s: Gesture,
+    target: NodeSlot,
+    candidate = false,
+    rect?: DOMRectReadOnly,
+  ): boolean {
     return visibleMarker(
       s.camera,
       s.model.world(target),
-      (x, y) => input.exposed(s.camera, x, y, candidate) !== null,
+      (x, y) => input.exposed(s.camera, x, y, candidate, rect) !== null,
     );
   }
 
@@ -236,7 +248,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // The visible face wins even when its roof projects over a free slot.
       const target = model.slotFor(hit.id);
       if (!target || target.explicitContainerId !== s.from.slot.explicitContainerId) {
-        return UNAVAILABLE;
+        unprojectView(s.camera, sample.x, sample.y, 0, point, origin.u, origin.v);
+        const under = model.slotAt(
+          nodeId,
+          origin.u + Math.floor(point.u),
+          origin.v + Math.floor(point.v),
+        );
+        return under ? UNAVAILABLE : OUTSIDE;
       }
       const { slots, containerCount } = s.scene.targets;
       if (view && !concrete(view, slots.get(hit.id)! - containerCount)) {
@@ -264,7 +282,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return UNAVAILABLE;
     }
     const reason = model.check(nodeId, target);
-    return { target, reason: reason ?? (targetVisible(s, target) ? null : 'unavailable') };
+    return {
+      target,
+      reason: reason ?? (targetVisible(s, target, false, sample.rect) ? null : 'unavailable'),
+    };
   }
 
   function covers(intent: PlacementPreview, budget: number): boolean {
@@ -297,9 +318,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
   }
 
-  function show(s: Gesture, next: Destination, over?: SurfaceSample | null): void {
+  function show(s: Gesture, next: Destination, over?: SurfaceSample | null): boolean {
     if (!current(s)) {
-      return;
+      return false;
     }
     if (sameDestination(s.intent, next)) {
       // Captured moves bypass normal hover handling. Different objects can
@@ -307,7 +328,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (over !== undefined && s.phase !== 'armed' && input.needsHover(over?.hit ?? null)) {
         host.invalidate();
       }
-      return;
+      return false;
     }
     s.intent = Object.freeze({
       nodeId: s.nodeId,
@@ -321,6 +342,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (current(s)) {
       report(s);
     }
+    return true;
   }
 
   // The host can replace a scene in a callback. Retire this gesture before
@@ -446,7 +468,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return current(s) ? null : 'cancelled';
   }
 
-  function accept(s: Gesture): void {
+  function accept(s: Gesture, fresh?: SurfaceSample | null): void {
     const intent = s.intent!;
     const target = intent.target;
     if (s.shown !== intent || s.phase !== 'released' || !target || !host.previewsReady()) {
@@ -457,8 +479,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     // A control may have covered the destination after the button went up.
-    const release = sample(s, s.x!, s.y!);
-    const hit = locate(s, release);
+    const release = fresh !== undefined ? fresh : sample(s, s.x!, s.y!);
+    const hit = fresh !== undefined ? intent : locate(s, release);
     if (!release || !current(s) || !sameDestination(intent, hit)) {
       finish(s, hit.reason ?? 'cancelled');
       return;
@@ -486,7 +508,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
   }
 
-  function travel(s: Gesture, x: number, y: number, dragging: boolean): void {
+  function travel(
+    s: Gesture,
+    x: number,
+    y: number,
+    dragging: boolean,
+  ): { readonly over: SurfaceSample | null; readonly notified: boolean } | undefined {
     if (!current(s)) {
       return;
     }
@@ -523,7 +550,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       finish(s, 'cancelled');
       return;
     }
-    show(s, next, over);
+    const notified = show(s, next, over);
+    return { over, notified };
   }
 
   function press(
@@ -579,7 +607,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           detach();
           return;
         }
-        travel(s, x, y, dragging);
+        const sampled = travel(s, x, y, dragging);
         if (!current(s)) {
           return;
         }
@@ -588,7 +616,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return;
         }
         s.phase = 'released';
-        accept(s);
+        accept(s, sampled && !sampled.notified ? sampled.over : undefined);
       },
     };
   }
@@ -612,11 +640,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       if (s?.phase === 'armed') {
         if (allowed) {
-          travel(s, x, y, false);
+          const sampled = travel(s, x, y, false);
+          if (sampled && !sampled.notified && current(s)) {
+            return sampled.over?.hit ?? null;
+          }
         } else {
           show(s, OUTSIDE);
         }
       }
+      return undefined;
     },
     prepare(
       renderer: MarkerBackend,
