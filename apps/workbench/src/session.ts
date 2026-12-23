@@ -445,7 +445,11 @@ export function openSession(
         onState(state);
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
-        verifyPlan();
+        // Reinstalling the sheet while WebGL was unavailable can clear
+        // its path without changing the controller. Reconcile on return.
+        if (verifyPlan()) {
+          onPlanChange();
+        }
       }
     },
   });

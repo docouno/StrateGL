@@ -151,6 +151,9 @@ test('disables review commands during context loss and restores the active trace
   await button('Guarded').press('Enter');
   await button('Retry').press('Enter');
   await waitIdle(page);
+  // Exclude the drawer and HUD so only the drawing can account for a change.
+  const drawing = () => page.screenshot({ clip: { x: 0, y: 64, width: 900, height: 592 } });
+  const traced = await drawing();
   const visits = page.getByRole('list', { name: 'Visits' }).getByRole('listitem');
   const enabled = page.locator('.review-actions button:enabled');
   const active = await enabled.count();
@@ -159,12 +162,22 @@ test('disables review commands during context loss and restores the active trace
     await expect(visits).toHaveCount(16);
     await expect(page.locator('.review-actions button:disabled')).toHaveCount(active);
   });
+  expect(await pixelDiff(page, traced, await drawing())).toBe(0);
+  await cycleContext(page, () =>
+    page.evaluate(() => {
+      const { engine, scene } = window.appTrace;
+      engine!.setScene(scene!.diagram!);
+    }),
+  );
+  expect(await pixelDiff(page, traced, await drawing())).toBe(0);
   await expect(enabled).toHaveCount(active);
   await expect(button('Guarded')).toHaveAttribute('aria-pressed', 'true');
   await expect(button('Retry')).toHaveAttribute('aria-pressed', 'true');
   await expect(visits).toHaveCount(16);
   await button('Off').press('Enter');
   await expect(visits).toHaveCount(0);
+  await waitIdle(page);
+  expect(await pixelDiff(page, traced, await drawing())).toBeGreaterThan(0);
 });
 
 for (const width of [1280, 360]) {
