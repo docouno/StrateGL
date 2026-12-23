@@ -232,7 +232,9 @@ function space({ scene, leaves, branches }: GraphLayout, edge: Edge, input: Layo
         a[axis] === b[axis] ||
         along <= start ||
         along >= end ||
-        (closed && along - start !== half) ||
+        // A rounded world midpoint cannot stand in for a missing half step.
+        (closed &&
+          (along !== start + half || Number.isInteger(along) !== Number.isInteger(half))) ||
         (closed &&
           equal(a, source.point) &&
           source.port[other] !== start - source.box[other] + half) ||

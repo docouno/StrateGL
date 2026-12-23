@@ -1194,6 +1194,45 @@ function expectBlocked(layout: GraphLayout) {
 }
 
 it.each(['u', 'v'] as const)(
+  'distinguishes a port just off a door from its center along %s',
+  (axis) => {
+    // Both walls start at -2. Subtracting that offset can erase the
+    // difference between the port and the door at 0 or 0.5.
+    const horizontal = axis === 'u';
+    // Immediately below zero the port would round onto the far edge of
+    // the previous chunk, so exercise both offsets at the half step.
+    for (const delta of horizontal ? [0, -Number.EPSILON, Number.EPSILON] : [0, Number.EPSILON]) {
+      const offset = (horizontal ? 1.5 : 1) + delta;
+      const graph: LayoutGraph = {
+        containers: [root, ...rooms(2)],
+        nodes: horizontal
+          ? [site(0, 'a', 1, 3, ['uMax', 1, offset]), site(1, 'b', 1, 3, ['uMin', 0, offset])]
+          : [site(0, 'a', 2, 2, ['vMax', offset, 2]), site(1, 'b', 2, 2, ['vMin', offset, 0])],
+        landmarks: [],
+        edges: connect('a', 'b'),
+      };
+      for (const shift of [0, 2 ** 52, -(2 ** 52) - 64]) {
+        const options = { ...tight, padding: 14, origin: { u: -16, v: -16, [axis]: shift } };
+        const open = layoutGraph(graph, { ...options, placementMode: () => 'continuous' });
+        const straight = route(open, [2, 0]);
+        const layout = layoutGraph(graph, { ...options, placementMode: () => 'docked' });
+        if (!delta) {
+          expect(route(layout, [2, 0])).toEqual(straight);
+          continue;
+        }
+        expect(() => checkGeometry(layout, graph.edges[0]!, straight)).toThrow('boundary crossing');
+        if (shift) {
+          // The unit margin before the wall has no representable turn.
+          expectBlocked(layout);
+        } else {
+          expect(route(layout, [3, 4])).toHaveLength(6);
+        }
+      }
+    }
+  },
+);
+
+it.each(['u', 'v'] as const)(
   'keeps the normal along %s through the open gap in a transit grid',
   (axis) => {
     // Before the last row of the grid there is no representable turn.

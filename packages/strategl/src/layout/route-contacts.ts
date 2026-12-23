@@ -72,8 +72,12 @@ export function through(tile: Tile, face: Face, at: number): boolean {
   if (!(at > face.start && at < face.end)) {
     return false;
   }
-  const length = face.end - face.start;
-  return !face.contact?.portal || at - face.start === length / 2;
+  // Only integral and half-integral world coordinates can be doors.
+  // Subtracting the wall start first can round a near miss onto the center.
+  return (
+    !face.contact?.portal ||
+    (Number.isInteger(2 * at) && at - face.start === (face.end - face.start) / 2)
+  );
 }
 
 // At an exposed corner the normal can follow a tile edge. Both sides
