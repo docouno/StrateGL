@@ -500,6 +500,7 @@ function graphSurface() {
     setTemplate() {},
     setMaterialAtlas() {},
     patchInstances() {},
+    hasDrawingBuffer: () => true,
     resizeDrawingBuffer() {
       return false;
     },

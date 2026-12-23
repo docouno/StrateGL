@@ -1899,10 +1899,16 @@ export function installEngine(
     if (!binding || frameId !== sample.frameId || !canPick()) {
       return null;
     }
-    // The device can be lost during layout, before the loss event. The
-    // final context query can itself resize the host or replace the scene.
-    return canResolve() &&
-      surfaceSize?.measurementUnchanged() &&
+    // Both the device query and layout measurement can run host code.
+    // Finish with live buffer dimensions and the publication's own state.
+    const renderer = backend;
+    if (!renderer || renderer.contextLost || !surfaceSize?.measurementUnchanged()) {
+      return null;
+    }
+    return renderer.hasDrawingBuffer() &&
+      renderer.state === 'ready' &&
+      shown &&
+      shownShape === shapeRevision &&
       !awaitingSurfaceSize &&
       scene === binding &&
       frameId === sample.frameId &&

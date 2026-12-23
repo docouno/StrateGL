@@ -86,12 +86,14 @@ export function observeRuntimeSurface(
 
   const localWidth = sensor.width.baseVal;
   const localHeight = sensor.height.baseVal;
-  const hasLayoutBox = sensor.checkVisibility.bind(sensor, layoutVisibility);
   // A percentage of a unit viewport exposes the coordinate basis, including
   // engines that return SVG lengths in zoomed units.
   const basis = unit.width.baseVal;
 
   function readSize(): Readonly<SurfaceSize> {
+    if (signal.aborted) {
+      return size;
+    }
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
     hasLayout = sensor.checkVisibility(layoutVisibility) && sensor.isConnected;
@@ -208,17 +210,18 @@ export function observeRuntimeSurface(
     return false;
   }
 
-  // A device query can change layout after sizeIsCurrent. Use the handles
-  // captured at setup for the final check. Skipped content can retain its
-  // old SVG lengths even though it no longer participates in layout.
+  // A device query can change layout after sizeIsCurrent. Skipped content
+  // can retain its old SVG lengths even though it has no layout box.
   function measurementUnchanged(): boolean {
+    if (signal.aborted || !sensor.checkVisibility(layoutVisibility) || !sensor.isConnected) {
+      return false;
+    }
     void surface.offsetWidth;
     return (
       task === null &&
       !awaitingObservation &&
       size.width === width &&
       size.height === height &&
-      hasLayoutBox() &&
       localWidth.value === measuredWidth &&
       localHeight.value === measuredHeight &&
       (surface.currentCSSZoom ?? 0) === measuredZoom &&

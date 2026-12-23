@@ -261,6 +261,58 @@ test('withdraws reads during shape edits, resize and reentrant replacement with 
   expect(replaced.current!.frameId).toBeGreaterThan(replaced.shown!.frameId);
 });
 
+test('rejects shape changes and device loss during the last layout check', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const probe = await page.evaluateHandle(() => {
+    const { mount, layout, scene, pack } = window.runtimeLab;
+    const check = Reflect.get(Element.prototype, 'checkVisibility');
+    let onMeasure: (() => void) | undefined;
+    Element.prototype.checkVisibility = function (options) {
+      if (this instanceof SVGSVGElement) {
+        onMeasure?.();
+      }
+      return check.call(this, options);
+    };
+    const engine = mount({
+      scene: layout.packScene(scene()),
+      worldPack: pack(),
+      viewMode: 'isometric',
+    });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 128 }, 0);
+    return () => {
+      const { gl, step } = window.runtimeLab;
+      const { frameId } = engine.getPresentedCamera()!;
+      const { x, y } = engine.project(1.5, 1.5, 2.1, { x: 0, y: 0 });
+      const before = engine.pickPresented(frameId, x, y);
+      function onLastCheck(change: () => void) {
+        let count = 0;
+        onMeasure = () => {
+          if (++count === 2) {
+            onMeasure = undefined;
+            change();
+          }
+        };
+      }
+      onLastCheck(() => engine.patchAttribute('test-0', 'metric', 1));
+      const duringEdit = engine.pickPresented(frameId, x, y);
+      const after = engine.pickPresented(step().frameId, x, y);
+      const extension = gl.getExtension('WEBGL_lose_context')!;
+      onLastCheck(() => extension.loseContext());
+      const duringLoss = engine.getPresentedCamera();
+      Element.prototype.checkVisibility = check;
+      return { before, duringEdit, after, duringLoss, lost: gl.isContextLost() };
+    };
+  });
+  await startFrames(page);
+  expect(await probe.evaluate((read) => read())).toMatchObject({
+    before: { kind: 'background' },
+    duringEdit: null,
+    after: { id: 'test-0', kind: 'node' },
+    duringLoss: null,
+    lost: true,
+  });
+});
+
 test.describe('live size measurement', () => {
   test.beforeEach(async ({ page }) => {
     await runtimePage(page, { manual: true });
@@ -332,7 +384,7 @@ test.describe('live size measurement', () => {
     });
   }
 
-  for (const boundary of ['measurement', 'unobserve']) {
+  for (const boundary of ['measurement', 'unobserve', 'deferred measurement']) {
     test(`does not rearm the sensor after disposal during ${boundary}`, async ({ page }) => {
       const result = await page.evaluate(async (boundary) => {
         const { engine, host, ticks } = window.runtimeLab;
@@ -350,12 +402,13 @@ test.describe('live size measurement', () => {
             observations++;
           };
         }
+        function stop() {
+          dispose();
+          return check();
+        }
         if (boundary === 'measurement') {
-          sensor.checkVisibility = (options) => {
-            dispose();
-            return check(options);
-          };
-        } else {
+          sensor.checkVisibility = stop;
+        } else if (boundary === 'unobserve') {
           const prototype = ResizeObserver.prototype;
           const original = Object.getOwnPropertyDescriptor(prototype, 'unobserve')!;
           prototype.unobserve = function (element) {
@@ -365,9 +418,12 @@ test.describe('live size measurement', () => {
               dispose();
             }
           };
-          host.style.width = '620px';
         }
+        host.style.width = '620px';
         const value = engine.getPresentedCamera();
+        if (boundary === 'deferred measurement') {
+          sensor.checkVisibility = stop;
+        }
         await ticks(2);
         return { value, state: engine.getStats().state, observations, lateChecks };
       }, boundary);
