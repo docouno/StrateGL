@@ -238,11 +238,20 @@ for (const dpr of [1, 2]) {
           const seam = project(0.5, 16);
           const overlap = project(7.5, 8.5);
           // Keep the entire route in the sample with Controls open. Exclude the buttons.
-          const image = () => page.screenshot({ clip: { x: 0, y: 0, width: 900, height: 720 } });
+          const image = (mapOnly = false) =>
+            page.screenshot({
+              clip: { x: 0, y: 0, width: 900, height: 720 },
+              ...(mapOnly && { style: '.question-layer, .question-message { visibility:hidden }' }),
+            });
           const off = await image();
           const active = await surface.getAttribute('aria-activedescendant');
           expect(active).toBeTruthy();
-          async function choose(id: string, label: string, key?: 'Enter' | 'Space') {
+          async function choose(
+            id: string,
+            label: string,
+            key?: 'Enter' | 'Space',
+            mapOnly = false,
+          ) {
             const control = button(id);
             if (key) {
               await control.focus();
@@ -270,7 +279,7 @@ for (const dpr of [1, 2]) {
             });
             expect(await surface.getAttribute('aria-activedescendant')).toBe(active);
             expect(page.url()).toBe(url);
-            return image();
+            return image(mapOnly);
           }
 
           const label = 'A · tower.west → hall.west · shown';
@@ -301,6 +310,28 @@ for (const dpr of [1, 2]) {
           const blocked = await choose('Blocked', 'Blocked · root → tower.west · blocked');
           expect(await pixelDiff(page, off, blocked)).toBe(0);
           expect(await pixelDiff(page, a, await choose('A', label))).toBe(0);
+          // Keep the selected node, route and frame. Only hide the application
+          // ink for the pixel comparison with the two traced branches above.
+          const before = await frame(page);
+          const show = page.getByRole('checkbox', { name: 'Show question' });
+          await show.check();
+          await page.getByRole('button', { name: '+ annex' }).click();
+          await page.getByRole('checkbox', { name: 'Show lines' }).check();
+          const line = page.locator('.question-lines line[data-target="annex"]');
+          await expect(line).toBeVisible();
+          expect(await frame(page)).toEqual(before);
+          expect(await pixelDiff(page, a, await image())).toBeGreaterThan(0);
+          expect(await pixelDiff(page, a, await image(true))).toBe(0);
+          expect(await pixelDiff(page, b, await choose('B', labelB, 'Enter', true))).toBe(0);
+          const withQuestion = await choose(
+            'Blocked',
+            'Blocked · root → tower.west · blocked',
+            'Space',
+            true,
+          );
+          expect(await pixelDiff(page, off, withQuestion)).toBe(0);
+          await expect(line).toBeVisible();
+          await show.uncheck();
           expect(
             await pixelDiff(page, off, await choose('Off', 'Choose an edge to trace its route.')),
           ).toBe(0);
