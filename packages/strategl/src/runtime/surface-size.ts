@@ -140,10 +140,13 @@ export function observeRuntimeSurface(
 
   function publish(): void {
     task = null;
-    if (awaitingObservation && sensor.checkVisibility(layoutVisibility)) {
+    if ((awaitingObservation && sensor.checkVisibility(layoutVisibility)) || signal.aborted) {
       return;
     }
     const measured = readSize();
+    if (signal.aborted) {
+      return;
+    }
     if (!hasLayout && !awaitingObservation && observedNonempty) {
       // The last delivery was visible. A reveal at that same size must be
       // observable again even if the browser skipped the intervening layout.
@@ -182,6 +185,9 @@ export function observeRuntimeSurface(
       return false;
     }
     const measured = readSize();
+    if (signal.aborted) {
+      return false;
+    }
     if (measured.width === width && measured.height === height) {
       return true;
     }

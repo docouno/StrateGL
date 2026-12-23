@@ -260,3 +260,67 @@ test('withdraws reads during shape edits, resize and reentrant replacement with 
   });
   expect(replaced.current!.frameId).toBeGreaterThan(replaced.shown!.frameId);
 });
+
+test.describe('live size measurement', () => {
+  test.beforeEach(async ({ page }) => {
+    await runtimePage(page, { manual: true });
+    await page.evaluate(() => {
+      const { mount, layout, scene } = window.runtimeLab;
+      const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+    });
+    await startFrames(page);
+  });
+
+  for (const read of ['camera', 'pick']) {
+    test(`withdraws the ${read} when the context is lost before the event`, async ({ page }) => {
+      const result = await page.evaluate((read) => {
+        const { engine, gl, host } = window.runtimeLab;
+        const { frameId } = engine.getPresentedCamera()!;
+        const before = engine.pickPresented(frameId, 320, 210);
+        const sensor = host.querySelector('svg')!;
+        const check = sensor.checkVisibility.bind(sensor);
+        const extension = gl.getExtension('WEBGL_lose_context')!;
+        sensor.checkVisibility = (options) => {
+          sensor.checkVisibility = check;
+          extension.loseContext();
+          return check(options);
+        };
+        const value =
+          read === 'camera' ? engine.getPresentedCamera() : engine.pickPresented(frameId, 320, 210);
+        return { before, value, lost: gl.isContextLost(), state: engine.getStats().state };
+      }, read);
+      expect(result).toMatchObject({
+        before: { id: 'test-0' },
+        lost: true,
+        state: 'ready',
+        value: null,
+      });
+    });
+  }
+
+  test('does not rearm the sensor after disposal during a read', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { engine, host, ticks } = window.runtimeLab;
+      const sensor = host.querySelector('svg')!;
+      const check = sensor.checkVisibility.bind(sensor);
+      let observations = 0;
+      let lateChecks = 0;
+      sensor.checkVisibility = (options) => {
+        sensor.checkVisibility = (options) => {
+          lateChecks++;
+          return check(options);
+        };
+        engine.dispose();
+        ResizeObserver.prototype.observe = () => {
+          observations++;
+        };
+        return check(options);
+      };
+      const value = engine.getPresentedCamera();
+      await ticks(2);
+      return { value, state: engine.getStats().state, observations, lateChecks };
+    });
+    expect(result).toEqual({ value: null, state: 'disposed', observations: 0, lateChecks: 0 });
+  });
+});

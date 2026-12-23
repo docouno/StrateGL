@@ -1899,11 +1899,11 @@ export function installEngine(
     if (!binding || frameId !== sample.frameId || !canPick()) {
       return null;
     }
-    // Both context loss detection and live size measurement can reenter the host.
-    return scene === binding &&
+    // The device can be lost during layout, before the loss event. The
+    // context query itself can also reenter and replace the scene.
+    return canResolve() &&
+      scene === binding &&
       frameId === sample.frameId &&
-      shown &&
-      shownShape === shapeRevision &&
       !regions?.targets.unsupported
       ? binding
       : null;
