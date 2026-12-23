@@ -44,6 +44,8 @@ export function connectQuestion(
   let mode: Mode | null = null;
   let gesture: Gesture | null = null;
   let drag: ScreenPoint | null = null;
+  let hover = engine.interaction.hoveredId;
+  let clearedHover = false;
 
   function selected(frame: Frame) {
     const ids = engine.interaction.selection;
@@ -114,7 +116,11 @@ export function connectQuestion(
   function stable() {
     const frame = view.read();
     const stats = engine.getStats();
-    if (!frame || !stats.idle || stats.detailTransition) {
+    if (
+      !frame ||
+      stats.detailTransition ||
+      (!stats.idle && !(clearedHover && view.unchanged(frame)))
+    ) {
       notify('Wait for a stable map.');
       return null;
     }
@@ -188,7 +194,12 @@ export function connectQuestion(
       return;
     }
     const frame = view.read();
-    if (!frame || !samePose(frame.camera, action.pose) || engine.getStats().detailTransition) {
+    if (
+      !frame ||
+      !samePose(frame.camera, action.pose) ||
+      engine.getStats().detailTransition ||
+      !view.unchanged(frame)
+    ) {
       return cancel();
     }
     const at = view.local(frame, event.clientX, event.clientY);
@@ -265,6 +276,7 @@ export function connectQuestion(
     options,
   );
   window.addEventListener('wheel', () => focus.cancel(), { ...options, passive: true });
+  surface.addEventListener('blur', refresh, options);
   window.addEventListener(
     'focusin',
     (event) => {
@@ -278,10 +290,18 @@ export function connectQuestion(
   observer.observe(surface);
   observer.observe(marker);
   const stop = session.watchPresentation(() => {
+    clearedHover = false;
     refresh();
     focus.presented();
   });
-  const unsubscribe = engine.interaction.subscribe(refresh);
+  const unsubscribe = engine.interaction.subscribe(() => {
+    const current = engine.interaction.hoveredId;
+    if (hover !== current) {
+      clearedHover = current === null;
+      hover = current;
+    }
+    refresh();
+  });
   return {
     display(next: Question, showLines: boolean) {
       question = next;
@@ -303,7 +323,7 @@ export function connectQuestion(
     arm(next: Mode) {
       const close = mode === next;
       cancel();
-      if (close || contacts.size || !stable()) {
+      if (close || contacts.size || !view.read()) {
         return;
       }
       mode = next;
@@ -339,6 +359,7 @@ export function connectQuestion(
     },
     dispose() {
       abort.abort();
+      focus.cancel(false);
       view.dispose();
       stop();
       unsubscribe();

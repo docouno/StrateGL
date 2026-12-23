@@ -17,15 +17,23 @@ export function samePose(a: CameraView, b: CameraView) {
 export function presentation(session: WorkbenchSession, visit: QuestionVisit, layer: HTMLElement) {
   const { engine, surface } = session;
   const pin = layer.querySelector<HTMLElement>('.question-pin')!;
+  const card = layer.querySelector<HTMLElement>('.question-card')!;
+  const columnPanel = layer.querySelector<HTMLElement>('.question-column')!;
   const marker = layer.querySelector<HTMLElement>('.question-marker')!;
   const field = layer.querySelector<HTMLElement>('.question-field')!;
   const box = layer.querySelector<HTMLElement>('.question-box')!;
   const svg = layer.querySelector('svg')!;
   const lines = new Map<string, SVGLineElement>();
+  const ends = new Map<string, ScreenPoint>();
+  let linkedFrame: Frame | undefined;
+  let linkedTargets: readonly string[] | undefined;
   let last: Frame | undefined;
   let alive = true;
 
   function read(): Frame | null {
+    if (!alive) {
+      return null;
+    }
     const view = engine.getPresentedCamera();
     if (!alive || !view || !visit.current(view.frameId)) {
       return null;
@@ -48,6 +56,20 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   function origin(frame: Frame) {
     const rect = marker.getBoundingClientRect();
     return local(frame, rect.left + rect.width / 2, rect.top + rect.height / 2);
+  }
+
+  // A camera command can precede its submission. Compare its basis, but
+  // always use the presented camera itself to place the question.
+  function unchanged({ camera }: Frame) {
+    const { centerU, centerV } = camera;
+    for (const u of [centerU, centerU + 1]) {
+      const current = engine.project(u, centerV, 0, { x: 0, y: 0 });
+      const shown = camera.project(u, centerV, 0, { x: 0, y: 0 });
+      if (current.x !== shown.x || current.y !== shown.y) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function draw(
@@ -78,15 +100,24 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         ? camera.project(placement.u, placement.v, 0, { x: 0, y: 0 })
         : null);
     pin.hidden = !!point && !drag && !inside(camera, point);
+    layer.style.visibility = '';
     if (!pin.hidden) {
       pin.style.left = point ? (point.x * 100) / camera.widthCss + '%' : '54px';
       pin.style.top = point ? (point.y * 100) / camera.heightCss + '%' : column ? '148px' : '100px';
       if (focused) {
-        const card = pin.getBoundingClientRect();
         const x = rect.left + (focused.x * rect.width) / camera.widthCss;
         const y = rect.top + (focused.y * rect.height) / camera.heightCss;
-        pin.hidden =
-          x >= card.left - 8 && x <= card.right + 8 && y >= card.top - 8 && y <= card.bottom + 8;
+        const covers = (bounds: DOMRect) =>
+          x >= bounds.left - 8 &&
+          x <= bounds.right + 8 &&
+          y >= bounds.top - 8 &&
+          y <= bounds.bottom + 8;
+        if (
+          covers(card.getBoundingClientRect()) ||
+          (column && covers(columnPanel.getBoundingClientRect()))
+        ) {
+          layer.style.visibility = 'hidden';
+        }
       }
     }
     if (!showLines || pin.hidden || !question.targets.length) {
@@ -97,17 +128,21 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       return;
     }
     const from = origin(frame);
-    const ends = new Map<string, ScreenPoint>();
-    if (inside(camera, from)) {
+    svg.style.visibility = inside(camera, from) ? '' : 'hidden';
+    // Dragging or changing the card on a stationary map only moves the origins.
+    if (linkedFrame !== frame || linkedTargets !== question.targets) {
+      ends.clear();
       for (const id of question.targets) {
         const to = visit.anchors.exact(frame, id);
         if (to) {
           ends.set(id, to);
         }
       }
-    }
-    if (read() !== frame) {
-      return;
+      if (read() !== frame) {
+        return;
+      }
+      linkedFrame = frame;
+      linkedTargets = question.targets;
     }
     svg.setAttribute('viewBox', '0 0 ' + camera.widthCss + ' ' + camera.heightCss);
     for (const [id, line] of lines) {
@@ -141,6 +176,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   return {
     read,
+    unchanged,
     local,
     origin,
     draw,

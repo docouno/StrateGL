@@ -781,7 +781,9 @@ export function openSession(
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
     }
-    if (next.kind === 'placed') {
+    // Cancelling a benchmark before it changes the scene can leave the
+    // original frame on screen, with no new submission to wait for.
+    if (next.kind === 'placed' && (next !== previous || !engine.getPresentedCamera())) {
       sceneFrameId = engine.getStats().frameId;
     }
     publishInstalled(notice && 'Notification failed. ' + notice);

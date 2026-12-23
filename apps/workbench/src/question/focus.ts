@@ -18,8 +18,8 @@ export function targetFocus(
   let pending: Attempt | null = null;
   let shown: Attempt | null = null;
 
-  function cancel() {
-    if (pending) {
+  function cancel(announce = true) {
+    if (announce && pending) {
       notify('Focus cancelled.');
     }
     pending = shown = null;
@@ -55,11 +55,16 @@ export function targetFocus(
       attempt.focusing = true;
       try {
         engine.interaction.setFocus(id);
-        if (pending !== attempt || view.read() !== frame || engine.interaction.focusedId !== id) {
+        if (
+          pending !== attempt ||
+          view.read() !== frame ||
+          engine.interaction.focusedId !== id ||
+          !view.unchanged(frame)
+        ) {
           return fail(attempt);
         }
         revealMap();
-        if (pending !== attempt || view.read() !== frame) {
+        if (pending !== attempt || view.read() !== frame || !view.unchanged(frame)) {
           return fail(attempt);
         }
         surface.focus({ preventScroll: true });
@@ -83,7 +88,9 @@ export function targetFocus(
       document.activeElement !== surface ||
       engine.interaction.focusedId !== id ||
       !active ||
-      active.getAttribute('role') !== 'treeitem'
+      !surface.contains(active) ||
+      active.getAttribute('role') !== 'treeitem' ||
+      active.closest('[aria-hidden="true"]')
     ) {
       return fail(attempt);
     }
