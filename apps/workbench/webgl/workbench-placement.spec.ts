@@ -438,6 +438,53 @@ test('skips placement actions covered by Assets in the tab order', async ({ page
   expect(await raw(page)).toBeNull();
 });
 
+test('keeps focused placement actions clear of expanded metrics', async ({ page }) => {
+  await openApp(page, plan);
+  await select(page, points(await frame(page)).roof(1, 1));
+  const surface = page.getByRole('application');
+  const edit = page.getByRole('checkbox', { name: 'Edit placement' });
+  const choose = named(page, 'Choose destination');
+  const metrics = named(page, 'Performance and state');
+  await metrics.click();
+  await surface.focus();
+  await page.keyboard.press('d');
+  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
+
+  async function expectExposed(control: typeof choose) {
+    await expect(control).toBeFocused();
+    await expect(metrics).toHaveAttribute('aria-expanded', 'true');
+    await expect(metrics).toBeInViewport({ ratio: 1 });
+    await expect(control).toBeInViewport({ ratio: 1 });
+    expect(
+      await control.evaluate((element) => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }),
+    ).toBe(true);
+  }
+
+  await page.setViewportSize({ width: 760, height: 320 });
+  await page.keyboard.press('Tab');
+  await expectExposed(edit);
+  await page.keyboard.press('Space');
+  await expect(edit).not.toBeChecked();
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Tab');
+  await expectExposed(choose);
+
+  await page.keyboard.press('d');
+  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'false');
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await surface.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await expectExposed(choose);
+  // Resizing an already focused action does not scroll it back into view.
+  await page.setViewportSize({ width: 360, height: 300 });
+  await expectExposed(choose);
+  expect(await raw(page)).toBeNull();
+});
+
 test('cancels the preview or pending release before giving Escape to Controls', async ({
   page,
 }) => {

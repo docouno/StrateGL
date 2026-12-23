@@ -305,10 +305,20 @@ a:focus-visible {
 .graph-actions {
   margin-top: 12px;
 }
+/* Share the available height when actions and metrics occupy the same side. */
+main:has(> .placement-panel) {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 66px 16px max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
 .placement-panel {
-  position: absolute;
-  top: 66px;
-  right: 16px;
+  position: relative;
+  align-self: flex-end;
+  flex: none;
+  /* Reserve the 34px HUD toggle, 30px of metrics and both gaps. */
+  max-height: calc(100% - 82px);
+  overflow: auto;
   width: min(300px, calc(100vw - 32px));
   padding: 12px;
   font-size: 13px;
@@ -317,8 +327,18 @@ a:focus-visible {
   border-radius: 9px;
 }
 .placement-panel:has(+ .panel.open) {
-  left: 16px;
-  right: auto;
+  align-self: flex-start;
+}
+.placement-panel ~ .perf-hud {
+  position: static;
+  align-self: flex-start;
+  min-height: 0;
+  margin-top: auto;
+}
+@media (min-width: 600px) {
+  .placement-panel:has(+ .panel.closed) ~ .perf-hud {
+    position: absolute;
+  }
 }
 .placement-panel .placement-actions,
 .controls .placement-actions {
@@ -427,6 +447,18 @@ a:focus-visible {
 @media (max-height: 480px) {
   .brand.editing .brand-product {
     display: none;
+  }
+  main:has(> .placement-panel) {
+    padding-block: 60px max(8px, env(safe-area-inset-bottom));
+  }
+  .placement-panel {
+    padding-block: 6px;
+  }
+  .placement-panel .placement-actions {
+    gap: 4px;
+  }
+  .placement-panel ~ .perf-hud .perf-hud-metrics {
+    padding-block: 4px;
   }
 }
 @media (max-width: 560px) {
