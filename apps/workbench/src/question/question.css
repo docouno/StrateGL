@@ -18,7 +18,28 @@
 .panel:has(.question-tools) > .workbench-error {
   flex-shrink: 1;
 }
+@media (width < 300px) {
+  /* Keep the symbol when the tabs would cover part of the name. */
+  main:has(.question-layer) .brand h1 {
+    font-size: 0;
+    gap: 0;
+  }
+}
 @media (height <= 220px) {
+  main:has(.question-layer) .panel.closed {
+    top: 0;
+  }
+  main:has(.question-layer) .panel.closed nav {
+    padding-block: 0;
+  }
+  main:has(.question-layer) .perf-hud {
+    bottom: max(4px, env(safe-area-inset-bottom));
+    left: max(4px, env(safe-area-inset-left));
+  }
+  main:has(.question-layer) .perf-hud-toggle {
+    min-height: 30px;
+    padding-inline: 8px;
+  }
   .panel.open:has(.question-tools) {
     top: 4px;
     bottom: 4px;
@@ -144,6 +165,9 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 }
 .question-card :is(button, a) {
   display: flex;
+  min-width: min-content;
+  /* The fixed grip can extend behind the shifted link. */
+  z-index: 1;
   align-items: center;
   gap: 9px;
   padding: 9px var(--end-padding) 9px 0;
@@ -181,9 +205,15 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 .question-pin[data-compact] .question-card:has(small) .question-symbol {
   display: none;
 }
-.question-pin[data-compact][data-orientation='upright'] .question-card:has(small) {
+.question-pin[data-compact] .question-card:has(small) {
   --end-padding: 4px;
+  line-height: 1.12;
+  letter-spacing: -0.025em;
   text-wrap: balance;
+}
+/* Wrap the title and action into two lines each on a short diagonal. */
+.question-pin[data-compact][data-orientation='isometric'] span:has(small) {
+  max-width: 5.5em;
 }
 .question-column {
   position: absolute;
@@ -223,6 +253,7 @@ main > .question-message:not(:empty) {
   position: absolute;
   z-index: 1;
   width: max-content;
+  min-width: 3em;
   pointer-events: none;
   max-width: clamp(112px, 100vw - 164px, 420px);
   overflow-wrap: anywhere;
@@ -246,21 +277,22 @@ main:has(.question-layer[data-preview]) > .question-message {
     font-size: 12px;
   }
   .question-card:has(small) :is(button, a) {
-    padding-block: 6px;
+    padding-block: 4px;
     gap: 4px;
   }
-}
-@media (height < 480px) {
   .question-column {
     max-width: 230px;
   }
   main > .question-message:not(:empty) {
     max-width: clamp(65px, 50vw - 96px, 420px);
-    padding: 1px 2px;
+    padding: 1px;
     font-size: 11px;
     line-height: 12px;
+    letter-spacing: -0.025em;
     text-align: center;
   }
+}
+@media (height < 480px) {
   /* Keep the live update available to assistive technology while the
      visible space goes to the warning about losing the edit. */
   .question-message [role='alert'] > span,

@@ -42,9 +42,11 @@ The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record u
 
 ### How the links follow the map
 
-The card and its SVG lines share the drawing area's coordinate system. Scaling the map with CSS moves the anchor and line endpoints together. The handle and caption keep their size in screen CSS pixels. Near an edge the action can move to the other side of the handle, and an upright caption can wrap. The handle stays at the same map point, including when you Tab to the action. If the handle leaves the window, the card and lines disappear until it returns.
+The card and its SVG lines share the drawing area's coordinate system. Scaling the map with CSS moves a placed handle and the line endpoints together. The handle and text keep their size in screen CSS pixels. In either orientation the caption can wrap or move to the other side of the handle. A placed handle stays at the same map point, including when you Tab to the action. If it leaves the window, the card and lines disappear until it returns.
 
-Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. **Auto** and **Column** adjust the position to fit the caption, including its tilt. If the remaining strip is too narrow for the card, the card and lines disappear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
+**Auto** and **Column** start from the visible part of the map and adjust the position to fit the caption, including its tilt. A status message can wrap beside the card. If the card cannot fit or would cover the only space for feedback, Workbench hides the card and lines until there is room again.
+
+Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
 
 The drawer and performance HUD take precedence over the card. If either covers the center of the action, Tab skips it. Close the drawer, collapse the HUD or use **Auto** to reach it again. When a jump lands under the card or column, Workbench hides the question while the map holds focus at that point. You can drag a visible card across a focused node without hiding the card or moving focus.
 

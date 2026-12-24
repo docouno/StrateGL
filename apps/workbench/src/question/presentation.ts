@@ -88,43 +88,66 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     }
     // The map can be scaled independently of the feedback. Check both
     // extents in window coordinates before exposing a click-through status.
-    const { width, height } = feedback.getBoundingClientRect();
-    const gap = window.innerHeight < 480 ? 4 : 16;
-    const right = window.innerWidth - width - gap;
-    const bottom = window.innerHeight - height;
-    const middle = (window.innerHeight - height) / 2;
+    const element = feedback;
+    const gap = window.innerHeight < 480 || window.innerWidth < 300 ? 4 : 16;
     const tools = panel.getBoundingClientRect();
     const stats = hud.getBoundingClientRect();
     const error = notice?.getBoundingClientRect();
-    function fit(left: number, top: number) {
-      const box = { left, top, right: left + width, bottom: top + height };
-      if (
-        top < 0 ||
-        box.bottom > window.innerHeight ||
-        overlaps(box, tools) ||
-        overlaps(box, stats) ||
-        (error && overlaps(box, error)) ||
-        (target && overlaps(box, target)) ||
-        (bounds && overlaps(box, bounds))
-      ) {
-        return;
+    function place(card: Area | undefined, limit = '') {
+      element.style.maxWidth = limit;
+      const { width, height } = element.getBoundingClientRect();
+      const right = window.innerWidth - width - gap;
+      const bottom = window.innerHeight - height;
+      const middle = bottom / 2;
+      function fit(left: number, top: number) {
+        const box = { left, top, right: left + width, bottom: top + height };
+        if (
+          top < 0 ||
+          box.bottom > window.innerHeight ||
+          overlaps(box, tools) ||
+          overlaps(box, stats) ||
+          (error && overlaps(box, error)) ||
+          (target && overlaps(box, target)) ||
+          (card && overlaps(box, card))
+        ) {
+          return;
+        }
+        return box;
       }
-      return box;
+      const slot =
+        fit(right, bottom - gap) ??
+        fit(gap, middle) ??
+        fit(right, middle) ??
+        fit(right, tools.bottom + gap) ??
+        fit(gap, gap) ??
+        fit(right, bottom);
+      if (slot || !card || !field.hidden) {
+        element.style.left = (slot?.left ?? right) + 'px';
+        element.style.top =
+          (slot?.top ?? (target && target.bottom > bottom ? middle : bottom)) + 'px';
+      }
+      return slot;
     }
-    const slot =
-      fit(right, bottom - gap) ??
-      fit(gap, middle) ??
-      fit(right, middle) ??
-      fit(right, tools.bottom + gap) ??
-      fit(gap, gap) ??
-      fit(right, bottom);
-    if (!slot && field.hidden) {
-      // The confirmed target and feedback have priority over the card.
-      layer.style.visibility = 'hidden';
+    const slot = place(bounds);
+    if (slot || !bounds || !field.hidden) {
+      return slot;
     }
-    feedback.style.left = (slot?.left ?? right) + 'px';
-    feedback.style.top = (slot?.top ?? (target && target.bottom > bottom ? middle : bottom)) + 'px';
-    return slot;
+    // A wrapped status can fit beside a tilted card. Its height changes
+    // with its width, so check the same clearances again after wrapping.
+    const natural = element.offsetWidth;
+    const side = Math.max(bounds.left, window.innerWidth - bounds.right);
+    for (const edge of [tools.left, side]) {
+      const width = Math.floor(edge - gap);
+      if (width > 0 && width < natural) {
+        const wrapped = place(bounds, width + 'px');
+        if (wrapped) {
+          return wrapped;
+        }
+      }
+    }
+    // The confirmed target and feedback have priority over the card.
+    layer.style.visibility = 'hidden';
+    return place(undefined);
   }
 
   // A camera command can precede its submission. Compare its basis, but
@@ -181,6 +204,10 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const { left: start, top, right, bottom, scaleX, scaleY } = visible;
     const room = (right - start) / scaleX;
     const height = (bottom - top) / scaleY;
+    const tilted = orientation === 'isometric';
+    const columnY = 148;
+    const short = height < 2 * columnY;
+    const diagonal = tilted && size === 'card' && short;
     if (drag) {
       origin.x = drag.x;
       origin.y = drag.y;
@@ -198,10 +225,9 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     } else {
       // Automatic placement is relative to the visible corner of the map.
       // On short maps the drawer and HUD leave a diagonal gap in the middle.
-      const diagonal = orientation === 'isometric' && size === 'card' && height < 236;
-      const offset = Math.min(column ? 148 : 100, Math.max(height / 2, height - 88));
-      origin.x = start + (diagonal ? 88 : 54) * scaleX;
-      origin.y = top + (diagonal ? height / 2 - 24 : offset) * scaleY;
+      const offset = Math.min(column ? columnY : 100, height / 2);
+      origin.x = start + (diagonal ? Math.min(110, room / 2) : 54) * scaleX;
+      origin.y = top + (diagonal ? height / 2 : offset) * scaleY;
     }
     pin.hidden = !drag && !within(visible, origin);
     if (pin.hidden) {
@@ -212,7 +238,6 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     // and the line endpoints follow a transform of the drawing area.
     pin.style.scale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
     if (column) {
-      const short = height < 236;
       const gap = short ? 50 : 70;
       columnPanel.toggleAttribute('data-short', short);
       columnPanel.style.scale = pin.style.scale;
@@ -221,61 +246,69 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       columnPanel.style.width = Math.max(0, room - 32) + 'px';
       columnPanel.style.height = Math.max(0, height - 2 * gap) + 'px';
     }
-    pin.toggleAttribute('data-compact', room < 400 || height < 200);
+    pin.toggleAttribute('data-compact', room < 400 || short);
     const automatic = !drag && (column || placement.kind === 'auto');
-    const tilted = orientation === 'isometric';
     const handle = marker.offsetWidth;
     const action = card.lastElementChild as HTMLElement;
     // A placed handle cannot move to make room for the label.
-    const space = Math.max(origin.x - visible.left, right - origin.x) / scaleX;
-    action.style.maxWidth =
-      !automatic && !tilted && size === 'card' ? Math.max(0, space - handle / 2) + 'px' : '';
+    const space = automatic
+      ? room - handle
+      : Math.max(origin.x - start, right - origin.x) / scaleX - handle / 2;
+    action.style.maxWidth = size === 'card' ? Math.max(0, space) + 'px' : '';
     const width = card.offsetWidth;
-    const half = card.offsetHeight / 2;
+    const cardHeight = card.offsetHeight;
+    // Let an unbreakable word borrow space from the grip. The grip's
+    // center must still be a drag target.
+    const extra = Math.max(0, width - handle - Math.ceil(space));
     // At a 2:1 tilt, a local (x, y) contributes (2x - y) / sqrt(5)
     // across the map. Include both corners when fitting the whole card.
-    const span = tilted ? Math.ceil((2 * (width + half)) / Math.sqrt(5)) : width;
-    const rise = tilted ? Math.ceil((width + 4 * half) / Math.sqrt(5)) : half * 2;
+    const sin = tilted ? 1 / Math.sqrt(5) : 0;
+    const cos = tilted ? 2 * sin : 1;
+    const span = Math.ceil(width * cos + cardHeight * sin);
+    const rise = Math.ceil(width * sin + cardHeight * cos);
     // Keep measuring the card while it cannot fit. A smaller font can
     // restore it without any change to the map, the drawer or the window.
-    pin.toggleAttribute('inert', !drag && (room < span || height < rise));
+    pin.toggleAttribute('inert', !drag && (room < span || height < rise || extra >= handle / 2));
     if (pin.inert) {
       return;
     }
-    const inset = tilted ? (handle + half) / Math.sqrt(5) : handle / 2;
+    const inset = (handle * cos + cardHeight * sin) / 2;
+    const near = (handle * sin + cardHeight * cos) / 2;
+    const far = rise - near;
     const extent = (span - inset) * scaleX;
     // Only an automatic position can move to make room for the caption.
     if (automatic) {
-      const move = Math.max(0, origin.x + extent - right);
-      origin.x -= move;
-      if (tilted) {
-        // Slide along the caption's slope to keep it clear of the HUD.
-        origin.y = Math.max(
-          visible.top + (half + 4) * scaleY,
-          origin.y - ((move / scaleX) * scaleY) / 2,
-        );
+      origin.x = Math.min(origin.x, right - extent);
+      if (!short) {
+        // Keep a taller, wrapped caption below the brand or column title.
+        origin.y = Math.max(origin.y, top + ((column ? 108 : 60) + near) * scaleY);
+      } else if (diagonal && panel.classList.contains('open')) {
+        // Beside the drawer the top of the strip is free of tabs.
+        origin.y = top + near * scaleY;
       }
     }
 
     // Turn the action into the available space. The equal and opposite
     // translation of the handle keeps its center on the same ground point.
     const { x, y } = origin;
-    const above = (y - visible.top) / scaleY;
+    const above = (y - top) / scaleY;
     const below = (bottom - y) / scaleY;
-    const up = above > below && half + width / 2 > below;
+    // Keep the preferred direction on a subpixel tie at the map center.
+    const up = above > below + 0.5 && far > below;
     // Prefer the diagonal away from the drawer and HUD when it fits.
     const left =
-      (x - visible.left > right - x && x + extent > right) ||
-      (tilted && up && x - visible.left >= extent);
-    const shift = Math.max(half + 4 - above, 0) - Math.max(half + 4 - below, 0);
-    // A vertical move in screen space follows a 1:2 slope inside a tilted card.
-    const across = tilted ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
+      (x - start > right - x + 0.5 * scaleX && x + extent > right) ||
+      (tilted && up && x - start >= extent);
+    const shift = Math.max((up ? far : near) - above, 0) - Math.max((up ? near : far) - below, 0);
+    // Express the vertical move in the rotated axes of the caption.
+    const reverse = left !== up;
+    const across = (reverse ? -shift : shift) * sin;
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
     pin.toggleAttribute('data-left', left);
-    pin.toggleAttribute('data-reverse', left !== up);
-    pin.style.setProperty('--shift-x', across + 'px');
-    pin.style.setProperty('--shift-y', shift + 'px');
+    pin.toggleAttribute('data-reverse', reverse);
+    pin.style.setProperty('--shift-x', across + (left ? extra : -extra) + 'px');
+    pin.style.setProperty('--shift-y', shift * cos + 'px');
     // Keep the action below the tools even on keyboard focus. A modal
     // dialog can temporarily own the hit, so compare the actual rectangles.
     const rect = action.getBoundingClientRect();
