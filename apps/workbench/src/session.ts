@@ -1296,9 +1296,12 @@ export function openSession(
   }
 
   function previewOwner() {
-    return source?.kind === 'graph' && source.state?.stage === 'revoked'
-      ? undefined
-      : (engine.pyramid ?? engine.interaction);
+    // Navigation can unmount Assets after clearing the published source.
+    // A revoked graph retains its controller but has no installation.
+    if (!prepared || (prepared.kind === 'graph' && !engine.interaction.installation)) {
+      return;
+    }
+    return engine.pyramid ?? engine.interaction;
   }
 
   // Revocation hides the old canvas immediately. No future submission

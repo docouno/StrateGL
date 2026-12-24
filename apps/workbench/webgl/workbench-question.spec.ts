@@ -237,7 +237,12 @@ test('releases the incoming snapshot if disposal interrupts its installation', a
   expect(await installed.evaluate((read) => !!read())).toBe(false);
 });
 
-for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene withdrawal']) {
+for (const visit of [
+  'Back from a pyramid',
+  'Back from a revoked graph',
+  'navigation during graph revocation',
+  'scene withdrawal',
+]) {
   test('drops the previous preview boundary after ' + visit, async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 720 });
     await openApp(page, query);
@@ -248,8 +253,10 @@ for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene 
     await button(page, 'Controls').click();
     await button(page, '+ hall').click();
     const preset = page.getByLabel('Scene preset');
-    const graph = visit === 'Back from a revoked graph';
+    const nested = visit === 'navigation during graph revocation';
+    const graph = visit === 'Back from a revoked graph' || nested;
     const back = visit !== 'scene withdrawal';
+    const previous = page.url();
     if (back) {
       await button(page, 'Close panel').click();
       await page.evaluate(() => history.pushState(null, '', location.href));
@@ -260,7 +267,20 @@ for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene 
     await button(page, 'Assets').click();
     await page.waitForFunction(() => window.appTrace.previews.length > 0);
     await waitIdle(page);
-    if (back) {
+    if (nested) {
+      await page.evaluate((url) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const stop = interaction.subscribe(() => {
+          if (!interaction.installation) {
+            stop();
+            history.replaceState(null, '', url);
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }
+        });
+        engine.revokeGraph();
+      }, previous);
+    } else if (back) {
       if (graph) {
         await page.evaluate(() => window.appTrace.engine!.revokeGraph());
         await expect(page.locator('.assets-wait')).toBeVisible();
@@ -277,6 +297,7 @@ for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene 
     }
     await waitIdle(page);
     await expect(preset).toHaveValue('shared-corridors');
+    expect(await page.evaluate(() => window.appTrace.previews)).toEqual([]);
     await lines(page).check();
     await button(page, 'Center').click();
     await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
