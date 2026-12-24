@@ -1744,6 +1744,247 @@ test('keeps demo ownership consistent across rejected preset rollbacks, foreign 
   });
 });
 
+test('rejects foreign editable grids on non-editable presets/diagrams, refreshes Harbor rollback, and preserves focus on rejected popstate and Reset OOM', async ({
+  page,
+}) => {
+  // 1. Foreign editable grid on placement -> placement-modes is not accepted or cleared as placement-modes.
+  await openApp(page, plan + controls);
+  const preset = page.getByLabel('Scene preset');
+  const foreignModes = packScene(
+    layoutGraph({
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'west', parentId: 'root' },
+        { id: 'east', parentId: 'root' },
+        { id: 'inner', parentId: 'west' },
+        { id: 'wing', parentId: 'east' },
+      ],
+      nodes: [
+        { id: 'tower', containerId: 'inner' },
+        { id: 'gate', containerId: 'west' },
+        { id: 'wing-0', containerId: 'wing' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const foreignModesCheck = await page.evaluateHandle((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    let foreignEditor: PlacementEditor | null = null;
+    let clearedWhileForeign = false;
+    let matchedFragment = false;
+    engine.setScene = (...args: unknown[]) => {
+      const result = Reflect.apply(real, engine, args) as PlacementEditor | null;
+      const first = args[0] as {
+        geometryRevision?: number;
+        fragments?: readonly { logicalContainerId: string; fragmentId: string }[];
+      } | null;
+      if (
+        first &&
+        typeof first === 'object' &&
+        typeof first.geometryRevision === 'number' &&
+        first.fragments?.at(-1)?.logicalContainerId === 'wing'
+      ) {
+        engine.setScene = real;
+        const rev = first.geometryRevision;
+        const matching = {
+          ...snapshot,
+          geometryRevision: rev,
+          chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+        };
+        matchedFragment =
+          matching.fragments.at(-1)?.fragmentId === first.fragments.at(-1)?.fragmentId;
+        foreignEditor = real(matching, {
+          placement: { baseKey: 'foreign-modes', canMove: () => true },
+        });
+        engine.interaction.select('gate');
+        engine.interaction.setFocus('gate');
+        engine.interaction.subscribe(() => {
+          if (engine.placement === foreignEditor && engine.interaction.selection.length === 0) {
+            clearedWhileForeign = true;
+          }
+        });
+      }
+      return result;
+    };
+    return () => ({
+      matchedFragment,
+      clearedWhileForeign,
+      withdrawn: engine.placement === null,
+    });
+  }, foreignModes);
+  await preset.selectOption('placement-modes');
+  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+  await expect(named(page, 'Cross')).toHaveCount(0);
+  expect(await foreignModesCheck.evaluate((read) => read())).toEqual({
+    matchedFragment: true,
+    clearedWhileForeign: false,
+    withdrawn: true,
+  });
+
+  // 2. Foreign editable grid reusing a DRAKON container ID withdraws DRAKON commands.
+  await preset.selectOption('drakon');
+  await waitIdle(page);
+  const drakonSheetId = await page.evaluate(() => {
+    const { interaction } = window.appTrace.engine!;
+    for (let i = 1; i < 64; i++) {
+      const id = 'sheet/' + i;
+      if (interaction.getTarget(id)?.kind === 'container') {
+        return id;
+      }
+    }
+    return null;
+  });
+  expect(drakonSheetId).not.toBeNull();
+  const foreignDrakon = packScene(
+    layoutGraph({
+      containers: [{ id: drakonSheetId!, parentId: null }],
+      nodes: [
+        { id: 'processAddr', containerId: drakonSheetId! },
+        { id: 'process', containerId: drakonSheetId! },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    engine.setScene(snapshot, {
+      placement: { baseKey: 'foreign-drakon', canMove: () => true },
+    });
+    engine.interaction.select('processAddr');
+  }, foreignDrakon);
+  await expect(page.getByRole('button', { name: 'Follow to Process' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Address to Process' })).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+
+  // 2b. Foreign editable grid reusing a Mermaid container ID withdraws diagram and keeps recovery draft.
+  await preset.selectOption('mermaid-flowchart');
+  await waitIdle(page);
+  const draftField = page.getByRole('textbox', { name: 'Mermaid source' });
+  await expect(draftField).toBeVisible();
+  const originalMermaid = await draftField.inputValue();
+  const editedMermaid = originalMermaid + '\n  A --> Z';
+  await draftField.fill(editedMermaid);
+  const mermaidSheetId = await page.evaluate(() => {
+    const { interaction } = window.appTrace.engine!;
+    for (let i = 1; i < 64; i++) {
+      const id = 'mermaid:' + i;
+      if (interaction.getTarget(id)?.kind === 'container') {
+        return id;
+      }
+    }
+    return null;
+  });
+  expect(mermaidSheetId).not.toBeNull();
+  const foreignMermaid = packScene(
+    layoutGraph({
+      containers: [{ id: mermaidSheetId!, parentId: null }],
+      nodes: [{ id: 'A', containerId: mermaidSheetId! }],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    engine.setScene(snapshot, {
+      placement: { baseKey: 'foreign-mermaid', canMove: () => true },
+    });
+    engine.interaction.select('A');
+  }, foreignMermaid);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await expect(draftField).toHaveJSProperty('readOnly', true);
+  await expect(draftField).toHaveValue(editedMermaid);
+
+  // 3. Rejected placement -> nested-graph refreshes PlacementControls if selection/move changed during the switch.
+  await openApp(page, plan + controls);
+  await select(page, points(await frame(page)).roof(1, 1), 'A');
+  await expect(page.locator('.controls .placement-feedback strong')).toContainText('A · (1, 1)');
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      engine.setScene = real;
+      engine.placement!.move('A', { explicitContainerId: 'Harbor', localU: 5, localV: 17 });
+      engine.interaction.select('B');
+      engine.interaction.setFocus('B');
+      const first = args[0];
+      if (first && typeof first === 'object' && 'geometryRevision' in first) {
+        args[0] = { ...(first as Record<string, unknown>), geometryRevision: -1 };
+      }
+      return Reflect.apply(real, engine, args) as null;
+    };
+  });
+  await page.getByLabel('Scene preset').selectOption('nested-graph');
+  await expect(page.getByRole('alert').first()).toContainText('Could not apply settings');
+  await expect(page.locator('.controls .placement-feedback strong')).toContainText(
+    'B · (3, 1) · Automatic',
+  );
+  await expect(named(page, 'Undo')).toBeEnabled();
+  await expect(named(page, 'Reset placement')).toBeVisible();
+  await named(page, 'Choose destination').click();
+  await expect(status(page)).toContainText('B · Point inside a grid slot.');
+  await named(page, 'Cancel').click();
+
+  // 4. Rejected popstate while Choose destination is focused restores DOM focus to Controls instead of BODY.
+  const choose = named(page, 'Choose destination');
+  await choose.focus();
+  await expect(choose).toBeFocused();
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      engine.setScene = real;
+      const first = args[0];
+      if (first && typeof first === 'object' && 'geometryRevision' in first) {
+        args[0] = { ...(first as Record<string, unknown>), geometryRevision: -1 };
+      }
+      return Reflect.apply(real, engine, args) as null;
+    };
+    history.replaceState(
+      history.state,
+      '',
+      location.pathname + '?scene=nested-graph&drawer=controls',
+    );
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(page.getByRole('alert').first()).toContainText('Could not apply settings');
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
+
+  // 5. Synchronous OUT_OF_MEMORY during Reset placement returns focus to Controls instead of inert surface.
+  const reset = named(page, 'Reset placement');
+  await reset.focus();
+  await expect(reset).toBeFocused();
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    const realGetError = gl!.getError.bind(gl);
+    let armed = true;
+    Object.defineProperty(gl!, 'getError', {
+      configurable: true,
+      value() {
+        if (armed) {
+          armed = false;
+          return gl!.OUT_OF_MEMORY;
+        }
+        return realGetError();
+      },
+    });
+  });
+  await reset.click();
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getStats().state))
+    .toBe('failed');
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
+  await page.evaluate(() => {
+    window.appTrace.errors.length = 0;
+  });
+});
+
 test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({
   page,
 }) => {

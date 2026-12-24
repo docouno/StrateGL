@@ -1021,6 +1021,19 @@ export function installEngine(
     }
   }
 
+  function releaseFailedExplicitScene(): void {
+    if (
+      !disposed &&
+      !graphHost.active &&
+      pyramid === null &&
+      request === undefined &&
+      scene &&
+      scene.storage !== 'pyramid'
+    ) {
+      releaseScene(undefined, undefined, null, true);
+    }
+  }
+
   function notifyState(state: RenderBackendState): void {
     if (state === 'ready') {
       graphHost.onBackendReady();
@@ -1036,6 +1049,9 @@ export function installEngine(
       attachment.canvas.style.visibility = 'hidden';
     }
     if (!published || (disposed && state !== 'disposed')) {
+      if (state === 'failed') {
+        releaseFailedExplicitScene();
+      }
       return;
     }
     if (state === 'disposed') {
@@ -1050,7 +1066,11 @@ export function installEngine(
         // A subscriber can issue fresh GPU writes only after this handoff.
         publishPendingScene();
       } else if (state === 'failed') {
-        graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
+        if (graphHost.active) {
+          graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
+        } else {
+          releaseFailedExplicitScene();
+        }
       }
     });
   }
@@ -3685,11 +3705,7 @@ export function installEngine(
     },
     dispose() {
       if (!disposed) {
-        try {
-          flushStateNotification();
-        } finally {
-          close();
-        }
+        runBoth(flushStateNotification, close);
       }
     },
   };

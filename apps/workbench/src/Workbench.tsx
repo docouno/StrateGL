@@ -195,6 +195,9 @@ export function Workbench({
         // nor be retried by it. Resolve each command against its predecessor.
         const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
+        const hadPlacementFocus =
+          document.activeElement instanceof Element &&
+          !!document.activeElement.closest('.placement-actions');
         try {
           // Only the overview measures the incoming panel. Keep its contents
           // and the live map's commands mounted until installation succeeds.
@@ -230,6 +233,12 @@ export function Workbench({
             serializeSettings(parseSettings(location.search)) !== serializeSettings(latest.current)
           ) {
             writeLocation(latest.current);
+          }
+          if (
+            hadPlacementFocus &&
+            (!document.activeElement || document.activeElement === document.body)
+          ) {
+            controlsButton.current?.focus({ preventScroll: true });
           }
           setError(message);
         }
@@ -289,7 +298,9 @@ export function Workbench({
   );
 
   const returnFocus = useCallback(() => {
-    const target = controlsOnly ? controlsButton.current : session?.surface;
+    const unavailableSurface =
+      controlsOnly || !!host.current?.inert || session?.engine.getStats().state === 'failed';
+    const target = unavailableSurface ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
   }, [controlsOnly, session]);
 

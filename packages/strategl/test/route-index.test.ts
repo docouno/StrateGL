@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createEdgeRouter,
   layoutGraph,
@@ -580,4 +580,22 @@ it('validates dense and sparse reserve slots independently across multiple leave
   expect(() => prepareRouteIndex(withPlacements({ b1: { u: gridB.u, v: gridB.v } }))).toThrow(
     'Invalid routing slot',
   );
+});
+
+it('validates dense slots with zero Set insertions and uses Set only for sparse reserve slots', () => {
+  const dense = unitLayout(2_000, 4);
+  const grid = dense.leaves[0]!.grid!;
+  const lastU = grid.u + 2 * (grid.columns - 1);
+  const lastV = grid.v + 2 * (grid.rows - 1);
+  const sparse = move(move(dense, '0', lastU, lastV), '1', lastU - 2, lastV);
+  const addSpy = vi.spyOn(Set.prototype, 'add');
+  try {
+    prepareRouteIndex(dense);
+    expect(addSpy).toHaveBeenCalledTimes(0);
+    addSpy.mockClear();
+    prepareRouteIndex(sparse);
+    expect(addSpy).toHaveBeenCalledTimes(2);
+  } finally {
+    addSpy.mockRestore();
+  }
 });

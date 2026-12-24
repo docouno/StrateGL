@@ -269,14 +269,18 @@ export function openSession(
     return active && !changingSheet() && !frameListener && !stateListener && backend === 'ready';
   }
 
+  function ownsPlacedSource(map: PlacedSource) {
+    return installedSnapshot(map.snapshot) && (map.demo ? map.demo.installed : !engine.placement);
+  }
+
   function ownsPlaced() {
-    if (!active || prepared?.kind !== 'placed' || source?.kind !== 'placed') {
-      return false;
-    }
-    if (prepared.demo) {
-      return sourceWatch?.owner === engine.interaction && prepared.demo.installed;
-    }
-    return sourceWatch?.owner === engine.interaction && installedSnapshot(prepared.snapshot);
+    return (
+      active &&
+      prepared?.kind === 'placed' &&
+      source?.kind === 'placed' &&
+      sourceWatch?.owner === engine.interaction &&
+      ownsPlacedSource(prepared)
+    );
   }
 
   function verifyGrid() {
@@ -749,8 +753,7 @@ export function openSession(
     const current = () =>
       live() &&
       engine.interaction === interaction &&
-      (!map ||
-        (prepared === map && installedSnapshot(map.snapshot) && (!map.demo || map.demo.installed)));
+      (!map || (prepared === map && ownsPlacedSource(map)));
     let notice: string | null = null;
     for (const clear of [
       () => interaction.selection.length && interaction.clearSelection(),
@@ -886,7 +889,7 @@ export function openSession(
     // normally. Verify the map before and after restoring interaction.
     const installed = () => {
       if (next.kind === 'placed') {
-        return installedSnapshot(next.snapshot) && (!next.demo || next.demo.installed);
+        return ownsPlacedSource(next);
       }
       const { installation } = engine.interaction;
       return installation && installation !== token && (!graph || graph === installation);
@@ -925,9 +928,7 @@ export function openSession(
             engine.interaction === owner &&
             !engine.placement &&
             !engine.interaction.installation) ||
-          (previous?.kind === 'placed' &&
-            installedSnapshot(previous.snapshot) &&
-            (!previous.demo || previous.demo.installed)) ||
+          (previous?.kind === 'placed' && ownsPlacedSource(previous)) ||
           ((previous?.kind === 'graph' || wasPrecomputed) &&
             token &&
             engine.interaction.installation === token) ||
@@ -1268,6 +1269,8 @@ export function openSession(
             hud.clearFrame();
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
+          } else if (saved?.kind === 'placed' && saved.demo && previous?.kind === 'placed') {
+            publishInstalled(previous.error ?? null);
           } else if (source !== previous) {
             publish(previous);
           }

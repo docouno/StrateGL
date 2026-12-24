@@ -170,4 +170,96 @@ for (const adaptive of [false, true]) {
     expect(shown[0]).toEqual(base[0]);
     expect(shown[1]).not.toEqual(base[1]);
   });
+
+  test(`stops isometric probing when elementFromPoint releases and transfers the snapshot, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, mode: 'isometric', adaptive });
+    const prepareResult = await page.evaluate(() => {
+      const { engine, layout, step } = window.runtimeLab;
+      const { scene } = window.placementLab;
+      const began = engine.placement!.begin('n0');
+      const original = document.elementFromPoint.bind(document);
+      let transferred = false;
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        transferred = true;
+        engine.setScene(null);
+        structuredClone(scene, { transfer: layout.getTransferList(scene) });
+        return hit;
+      };
+      step();
+      return { began, transferred };
+    });
+    expect(prepareResult).toEqual({ began: { ok: true }, transferred: true });
+
+    await placementPage(page, { count: 4, mode: 'isometric', adaptive });
+    const beginResult = await page.evaluate(() => {
+      const { engine, layout } = window.runtimeLab;
+      const { scene } = window.placementLab;
+      const original = document.elementFromPoint.bind(document);
+      let transferred = false;
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        transferred = true;
+        engine.setScene(null);
+        structuredClone(scene, { transfer: layout.getTransferList(scene) });
+        return hit;
+      };
+      const outer = engine.placement!.begin('n0');
+      return { outer, transferred };
+    });
+    expect(beginResult).toEqual({ outer: { ok: false, reason: 'stale' }, transferred: true });
+  });
+
+  test(`preserves a nested begin started during elementFromPoint when the outer node is denied, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, adaptive });
+    const base = await page.evaluate(() => {
+      const { engine, area, step } = window.runtimeLab;
+      step();
+      return [1.5, 3.5].map((u) => {
+        const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+        return area(x - 28, y - 28, 56, 56);
+      });
+    });
+    const outcome = await page.evaluate(() => {
+      const { engine, area, step } = window.runtimeLab;
+      const { previews } = window.placementLab;
+      const editor = engine.placement!;
+      previews.length = 0;
+      let inner: unknown = null;
+      const original = document.elementFromPoint.bind(document);
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        inner = editor.begin('n1');
+        return hit;
+      };
+      const outer = editor.begin('n2');
+      step();
+      const shown = [1.5, 3.5].map((u) => {
+        const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+        return area(x - 28, y - 28, 56, 56);
+      });
+      const cancelled = editor.cancel();
+      step();
+      return {
+        inner,
+        outer,
+        shown,
+        cancelled,
+        previewIds: previews.map((p) => (p ? `${p.nodeId}:${p.reason}` : null)),
+      };
+    });
+    expect(outcome.inner).toEqual({ ok: true });
+    expect(outcome.outer).toEqual({ ok: false, reason: 'unavailable' });
+    expect(outcome.shown[0]).toEqual(base[0]);
+    expect(outcome.shown[1]).not.toEqual(base[1]);
+    expect(outcome.cancelled).toBe(true);
+    expect(outcome.previewIds).toEqual(['n1:outside', 'n1:cancelled', null]);
+  });
 }

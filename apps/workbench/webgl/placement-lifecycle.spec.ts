@@ -837,12 +837,19 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     const nestedLostAfterRestore = nestedLost.slice();
     const nestedLostKeptInner = innerReturned !== null && engine.placement === innerReturned;
 
-    // 2. Nested setScene inside onInstall hitting OUT_OF_MEMORY never publishes inner editor/targets.
+    // 2. Nested setScene inside onInstall hitting OUT_OF_MEMORY immediately revokes inner editor/targets.
     const oomHost = document.createElement('div');
     oomHost.style.width = '320px';
     oomHost.style.height = '240px';
     host.parentElement!.append(oomHost);
     const oomScene = layout.packScene(graph);
+    const oomGraphB = layout.layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'onlyB', containerId: 'root', attributes: { metric: 0.25 } }],
+      landmarks: [],
+      edges: [],
+    });
+    const oomSceneB = layout.packScene(oomGraphB);
     let resolveOomReady: (() => void) | undefined;
     const oomReady = new Promise<void>((resolve) => {
       resolveOomReady = resolve;
@@ -867,11 +874,15 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     let armOom = false;
     oomEngine.interaction.subscribe(() => {
       const key = oomEngine.placement ? oomEngine.placement.save().baseKey : 'none';
-      const target = oomEngine.interaction.getTarget('n0') ? 'n0' : 'none';
+      const target = oomEngine.interaction.getTarget('onlyB') ? 'onlyB' : 'none';
       oomEvents.push(`sub:${oomEngine.getStats().state}:${key}:${target}`);
     });
     let nestedOomReturned: unknown = 'unset';
     let nestedOomInstall = false;
+    let oomImmediatePlacementNull = false;
+    let oomImmediateTargetNull = false;
+    let oomImmediateSelectThrew = false;
+    let oomImmediatePatchThrew = false;
     oomEngine.setScene(oomScene, {
       placement: {
         baseKey: 'outer-oom',
@@ -889,7 +900,7 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
               return realGetError();
             },
           });
-          nestedOomReturned = oomEngine.setScene(oomScene, {
+          nestedOomReturned = oomEngine.setScene(oomSceneB, {
             placement: {
               baseKey: 'inner-oom',
               canMove: () => true,
@@ -898,9 +909,22 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
               },
             },
           });
+          oomImmediatePlacementNull = oomEngine.placement === null;
+          oomImmediateTargetNull = oomEngine.interaction.getTarget('onlyB') === null;
+          try {
+            oomEngine.interaction.select('onlyB');
+          } catch {
+            oomImmediateSelectThrew = true;
+          }
+          try {
+            oomEngine.patchAttribute('onlyB', 'metric', 0.75);
+          } catch {
+            oomImmediatePatchThrew = true;
+          }
         },
       },
     });
+    const oomMetricUnchanged = oomSceneB.nodes[0]!.attributes.metric === 0.25;
     oomEngine.dispose();
     oomHost.remove();
 
@@ -1008,19 +1032,90 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     }
     disposeHost.remove();
 
+    // 5. dispose() preserves primary error from flushStateNotification() over close().
+    const flushDisposeHost = document.createElement('div');
+    flushDisposeHost.style.width = '320px';
+    flushDisposeHost.style.height = '240px';
+    host.parentElement!.append(flushDisposeHost);
+    const failedPrimary = new Error('failed-primary');
+    let flushDisposeCaughtPrimary = false;
+    let resolveFlushReady: (() => void) | undefined;
+    const flushReady = new Promise<void>((resolve) => {
+      resolveFlushReady = resolve;
+    });
+    const flushScene = layout.packScene(graph);
+    const flushEngine = api.mount(flushDisposeHost, {
+      scene: flushScene,
+      onStateChange(state) {
+        if (state === 'ready') {
+          resolveFlushReady?.();
+        }
+        if (state === 'failed') {
+          throw failedPrimary;
+        }
+        if (state === 'disposed') {
+          throw new Error('disposed-secondary');
+        }
+      },
+    });
+    if (flushEngine.getStats().state !== 'ready') {
+      await flushReady;
+    }
+    const flushGl = flushDisposeHost.querySelector('canvas')!.getContext('webgl2')!;
+    const realFlushGetError = flushGl.getError.bind(flushGl);
+    let armFlushOom = false;
+    try {
+      flushEngine.setScene(flushScene, {
+        placement: {
+          baseKey: 'outer-flush-dispose',
+          canMove: () => true,
+          onInstall() {
+            armFlushOom = true;
+            Object.defineProperty(flushGl, 'getError', {
+              configurable: true,
+              value() {
+                if (armFlushOom) {
+                  armFlushOom = false;
+                  return flushGl.OUT_OF_MEMORY;
+                }
+                return realFlushGetError();
+              },
+            });
+            flushEngine.setScene(layout.packScene(graph), {
+              placement: { baseKey: 'inner-flush-dispose', canMove: () => true },
+            });
+            flushEngine.dispose();
+          },
+        },
+      });
+    } catch (error) {
+      flushDisposeCaughtPrimary = error === failedPrimary;
+    }
+    const flushDisposeCleaned = flushDisposeHost.childElementCount === 0;
+    flushDisposeHost.remove();
+
     return {
       nestedLostBeforeRestore,
       nestedLostAfterRestore,
       nestedLostKeptInner,
       nestedOomReturnedNull: nestedOomReturned === null,
       nestedOomInstall,
-      oomSawInner: oomEvents.some((entry) => entry.includes('inner-oom')),
+      oomImmediatePlacementNull,
+      oomImmediateTargetNull,
+      oomImmediateSelectThrew,
+      oomImmediatePatchThrew,
+      oomMetricUnchanged,
+      oomSawInner: oomEvents.some(
+        (entry) => entry.includes('inner-oom') || entry.includes('onlyB'),
+      ),
       abortReason,
       abortedClean,
       adoptFailed,
       beganOk: began.ok,
       previewNullRan,
       disposeCaughtPrimary,
+      flushDisposeCaughtPrimary,
+      flushDisposeCleaned,
     };
   });
 
@@ -1030,6 +1125,11 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     nestedLostKeptInner: true,
     nestedOomReturnedNull: true,
     nestedOomInstall: false,
+    oomImmediatePlacementNull: true,
+    oomImmediateTargetNull: true,
+    oomImmediateSelectThrew: true,
+    oomImmediatePatchThrew: true,
+    oomMetricUnchanged: true,
     oomSawInner: false,
     abortReason: 'cancelled-in-install',
     abortedClean: true,
@@ -1037,6 +1137,8 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     beganOk: true,
     previewNullRan: true,
     disposeCaughtPrimary: true,
+    flushDisposeCaughtPrimary: true,
+    flushDisposeCleaned: true,
   });
 });
 

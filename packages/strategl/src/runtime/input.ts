@@ -84,6 +84,7 @@ export function attachRuntimeInput(
   const elements: EventTarget[] = [];
   let disposed = false;
   let generation = 0;
+  let pointerClears = 0;
   let draining = false;
   let pointerKnown = false;
   let pointerX = 0;
@@ -335,6 +336,46 @@ export function attachRuntimeInput(
     taps.length = 0;
   }
 
+  function runBoth(first: () => void, second: () => void): void {
+    let failed = false;
+    let primary: unknown;
+    try {
+      first();
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
+      second();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        primary = error;
+      }
+    }
+    if (failed) {
+      throw primary;
+    }
+  }
+
+  function exitHover(notifyPlacement: boolean): void {
+    const hoverToken = hover.revision - generation;
+    const clearToken = pointerClears;
+    pointerKnown = false;
+    hover.pending = true;
+    settledHoverSample = hoverSample;
+    const clear = () => {
+      if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
+        publishHover(null);
+      }
+    };
+    if (notifyPlacement) {
+      runBoth(() => placement.hover(0, 0, false), clear);
+    } else {
+      clear();
+    }
+  }
+
   const placement = createPlacementInput(options.placement, {
     view: options.view,
     canPick: options.canPick,
@@ -410,36 +451,14 @@ export function attachRuntimeInput(
         deferHover(accepted, x, y);
         return;
       }
+      if (!accepted) {
+        exitHover(mouse);
+        return;
+      }
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
       settledHoverSample = hoverSample;
-      if (!accepted) {
-        let failed = false;
-        let primary: unknown;
-        if (mouse) {
-          try {
-            placement.hover(x, y, false);
-          } catch (error) {
-            failed = true;
-            primary = error;
-          }
-        }
-        if (!disposed && intent === hover.revision) {
-          try {
-            publishHover(null);
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              primary = error;
-            }
-          }
-        }
-        if (failed) {
-          throw primary;
-        }
-        return;
-      }
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
       if (disposed || intent !== hover.revision) {
         return;
@@ -453,34 +472,12 @@ export function attachRuntimeInput(
       }
     },
     clearHover() {
-      const intent = ++hover.revision;
+      ++hover.revision;
       if (!options.view()) {
         deferHover(false);
         return;
       }
-      pointerKnown = false;
-      settledHoverSample = hoverSample;
-      let failed = false;
-      let primary: unknown;
-      try {
-        placement.hover(0, 0, false);
-      } catch (error) {
-        failed = true;
-        primary = error;
-      }
-      if (!disposed && intent === hover.revision) {
-        try {
-          publishHover(null);
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            primary = error;
-          }
-        }
-      }
-      if (failed) {
-        throw primary;
-      }
+      exitHover(true);
     },
   });
 
@@ -587,6 +584,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       if (clearPointer) {
+        pointerClears++;
         pointerKnown = false;
         settledHoverSample = hoverSample;
         hover.pending = false;
