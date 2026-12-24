@@ -32,7 +32,10 @@ export function connectQuestion(
   session: WorkbenchSession,
   visit: QuestionVisit,
   layer: HTMLElement,
-  { read, save }: { read: () => Question; save: (patch: Partial<Question>) => void },
+  {
+    read,
+    save,
+  }: { read: () => Question; save: (before: Question, patch: Partial<Question>) => boolean },
   revealMap: () => void,
   setAvailable: (state: Availability) => void,
   notify: (message: string) => void,
@@ -266,7 +269,7 @@ export function connectQuestion(
 
   function finish(frame: Frame, kind: Gesture['kind'], write: () => void) {
     end();
-    if (!canEdit(kind)) {
+    if (!visit.ownsScene() || !canEdit(kind)) {
       return refresh();
     }
     if (engine.getStats().idle) {
@@ -296,7 +299,7 @@ export function connectQuestion(
     if (action !== gesture) {
       return;
     }
-    if (frame && matches(frame, action) && engine.getStats().idle) {
+    if (frame && matches(frame, action) && engine.getStats().idle && visit.ownsScene()) {
       end();
       write();
     } else {
@@ -310,6 +313,7 @@ export function connectQuestion(
     if (action?.contact?.pointer !== event.pointerId) {
       return;
     }
+    const before = read();
     const frame = view.read();
     if (!frame || !matches(frame, action)) {
       return cancel();
@@ -344,19 +348,19 @@ export function connectQuestion(
     }
     finish(frame, kind, () => {
       if (targets) {
-        if (targets.length) {
-          save({ targets });
+        if (!targets.length) {
+          notify('No visible centers.');
+        } else if (save(before, { targets })) {
           notify(
             targets.length === 1 ? 'Linked one target.' : 'Linked ' + targets.length + ' targets.',
           );
-        } else {
-          notify('No visible centers.');
         }
       } else {
         // A release can be the first event at the new point.
-        focus.releaseMarker();
-        save({ placement: ground(frame.camera, anchor) });
-        notify('Placed on the map.');
+        if (save(before, { placement: ground(frame.camera, anchor) })) {
+          focus.releaseMarker();
+          notify('Placed on the map.');
+        }
       }
     });
   }
@@ -490,6 +494,7 @@ export function connectQuestion(
     },
     cancel,
     add(id: string | null) {
+      const before = read();
       cancel();
       const frame = view.read();
       // The mounted button names the requested target. A subscriber may
@@ -503,20 +508,20 @@ export function connectQuestion(
       ) {
         return;
       }
-      const { enabled, targets } = read();
-      if (!enabled) {
+      if (!before.enabled || read() !== before) {
         return;
       }
-      if (!targets.includes(id)) {
-        save({ targets: [...targets, id].sort() });
+      const { targets } = before;
+      if (targets.includes(id) || save(before, { targets: [...targets, id].sort() })) {
+        notify('Linked ' + id + '.');
       }
-      notify('Linked ' + id + '.');
     },
     arm(next: Mode) {
       const close = gesture?.kind === next && !gesture.pending;
+      const before = read();
       cancel();
       const frame = stable();
-      if (close || pointers.count || !frame || !canEdit(next)) {
+      if (close || pointers.count || !frame || read() !== before || !canEdit(next)) {
         return;
       }
       gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
@@ -531,12 +536,10 @@ export function connectQuestion(
       refresh();
     },
     center() {
+      const before = read();
       cancel();
       const frame = stable();
       if (!frame || pointers.count || !canEdit('place')) {
-        return;
-      }
-      if (view.read() !== frame) {
         return;
       }
       const { centerU: u, centerV: v, widthCss, heightCss } = frame.camera;
@@ -548,9 +551,13 @@ export function connectQuestion(
         notify('Center unavailable.');
         return;
       }
+      if (view.read() !== frame || read() !== before) {
+        return;
+      }
       finish(frame, 'place', () => {
-        save({ placement: { kind: 'map', u, v } });
-        notify('Placed at the center.');
+        if (save(before, { placement: { kind: 'map', u, v } })) {
+          notify('Placed at the center.');
+        }
       });
     },
     focus(id: string) {
@@ -564,7 +571,7 @@ export function connectQuestion(
       focus.request(id);
       refresh();
     },
-    dispose() {
+    dispose(this: void) {
       abort.abort();
       focus.cancel(false);
       view.dispose();

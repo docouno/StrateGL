@@ -87,6 +87,37 @@ test('only links the named selection if it survives the anchor check', async ({ 
   expect((await saved(page)).targets).toEqual(['tower']);
 });
 
+test('confirms the named selection after the last scene check', async ({ page }) => {
+  await enable(page);
+  const add = button(page, '+ tower');
+  // Interrupt each owner check in turn until a click runs uninterrupted.
+  for (let step = 1; ; step++) {
+    await page.evaluate(() => window.appTrace.engine!.interaction.select('tower'));
+    await waitIdle(page);
+    const changed = await add.evaluate((element: HTMLButtonElement, step) => {
+      const { interaction } = window.appTrace.engine!;
+      const get = interaction.getTarget;
+      let reads = 0;
+      interaction.getTarget = (id) => {
+        if (++reads === step) {
+          interaction.getTarget = get;
+          interaction.select('hall');
+        }
+        return get(id);
+      };
+      element.click();
+      interaction.getTarget = get;
+      return reads === step;
+    }, step);
+    if (!changed) {
+      break;
+    }
+    await expect(button(page, '+ hall')).toBeEnabled();
+    expect((await saved(page)).targets).toEqual([]);
+  }
+  expect((await saved(page)).targets).toEqual(['tower']);
+});
+
 test('accepts only explicit edits and commits once after a successful release', async ({
   page,
 }) => {

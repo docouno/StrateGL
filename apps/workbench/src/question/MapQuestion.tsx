@@ -53,35 +53,45 @@ function QuestionView({
   const [available, setAvailable] = useState<Availability>({ ready: false, add: null, mode: null });
   const layer = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const mounted = useRef(false);
   const commands = useRef<ReturnType<typeof connectQuestion> | null>(null);
   const save = useCallback(
-    (patch: Partial<Question>) => {
-      if (!visit.ownsScene()) {
-        return;
+    (before: Question, patch: Partial<Question>) => {
+      // The command already checked its scene and selection. Calling the
+      // engine again here could change them before the edit is stored.
+      // A benchmark can unmount this view without replacing the scene.
+      if (
+        !mounted.current ||
+        store.read(visit.anchors.has).question !== before ||
+        (!before.enabled && !patch.enabled)
+      ) {
+        return false;
       }
-      const current = store.read(visit.anchors.has).question;
-      setRecord(store.save({ ...current, ...patch }));
+      setRecord(store.save({ ...before, ...patch }));
+      return true;
     },
     [store, visit],
   );
 
   useLayoutEffect(() => {
-    if (!enabled) {
-      return session.watchPresentation(visit);
-    }
-    const connection = connectQuestion(
-      session,
-      visit,
-      layer.current!,
-      { read: () => store.read(visit.anchors.has).question, save },
-      revealMap,
-      setAvailable,
-      setMessage,
-    );
+    const connection = enabled
+      ? connectQuestion(
+          session,
+          visit,
+          layer.current!,
+          { read: () => store.read(visit.anchors.has).question, save },
+          revealMap,
+          setAvailable,
+          setMessage,
+        )
+      : null;
+    const stop = connection?.dispose ?? session.watchPresentation(visit);
+    mounted.current = true;
     commands.current = connection;
     return () => {
+      mounted.current = false;
       commands.current = null;
-      connection.dispose();
+      stop();
     };
   }, [enabled, revealMap, save, session, store, visit]);
 
@@ -98,9 +108,11 @@ function QuestionView({
   }, [message, warning, tools]);
 
   function change(patch: Partial<Question>) {
+    const before = store.read(visit.anchors.has).question;
     commands.current?.cancel();
-    setMessage('');
-    save(patch);
+    if (visit.ownsScene() && save(before, patch)) {
+      setMessage('');
+    }
   }
 
   const card = size === 'card';

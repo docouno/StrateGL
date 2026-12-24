@@ -139,6 +139,101 @@ test('can continue in memory after denied storage and reject malformed reloads',
   expect(await saved(page)).toEqual({ enabled: true });
 });
 
+test('rejects activation when a benchmark unmounts the switch during scene confirmation', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  const removed = await show(page).evaluate((toggle: HTMLInputElement) => {
+    const { interaction } = window.appTrace.engine!;
+    const get = interaction.getTarget;
+    let removed = false;
+    interaction.getTarget = (id) => {
+      interaction.getTarget = get;
+      Array.from(document.querySelectorAll('button'))
+        .find((button) => button.textContent === 'Run benchmark')!
+        .click();
+      removed = !toggle.isConnected;
+      document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+      return get(id);
+    };
+    toggle.click();
+    return removed;
+  });
+  expect(removed).toBe(true);
+  await expect(show(page)).not.toBeChecked();
+  await expect(marker(page)).toHaveCount(0);
+  expect(await saved(page)).toBeNull();
+});
+
+for (const command of ['Clear', 'Center']) {
+  test('drops ' + command + ' if the question closes during its map read', async ({ page }) => {
+    await enable(page);
+    await page.mouse.click(562, 606);
+    await waitIdle(page);
+    await button(page, '+ hall').click();
+    const before = await saved(page);
+    const action = button(page, command);
+    for (const reason of ['benchmark', 'toggle']) {
+      await action.focus();
+      const observed = await action.evaluateHandle(
+        (target, { command, reason, key }) => {
+          const engine = window.appTrace.engine!;
+          const result = { interrupted: false };
+          function interrupt() {
+            if (reason === 'benchmark') {
+              const run = Array.from(document.querySelectorAll('button')).find(
+                (button) => button.textContent === 'Run benchmark',
+              )!;
+              run.click();
+              result.interrupted =
+                !target.isConnected && !document.querySelector('.question-layer');
+              document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+            } else {
+              const toggle = document.querySelector<HTMLInputElement>('.question-tools input')!;
+              toggle.click();
+              result.interrupted = !(JSON.parse(localStorage.getItem(key)!) as { enabled: boolean })
+                .enabled;
+              toggle.click();
+            }
+          }
+          target.addEventListener(
+            'click',
+            () => {
+              if (command === 'Clear') {
+                const read = engine.getPresentedCamera.bind(engine);
+                engine.getPresentedCamera = () => {
+                  engine.getPresentedCamera = read;
+                  interrupt();
+                  return read();
+                };
+              } else {
+                const pick = engine.pickPresented.bind(engine);
+                engine.pickPresented = (...args) => {
+                  engine.pickPresented = pick;
+                  interrupt();
+                  return pick(...args);
+                };
+              }
+            },
+            { once: true },
+          );
+          return result;
+        },
+        { command, reason, key },
+      );
+      await page.keyboard.press('Enter');
+      expect(await observed.jsonValue()).toEqual({ interrupted: true });
+      await expect(marker(page)).toBeVisible();
+      await expect(button(page, 'Focus hall')).toBeEnabled();
+      expect(await saved(page)).toEqual(before);
+    }
+    await action.press('Enter');
+    expect(await saved(page)).toMatchObject(
+      command === 'Clear' ? { targets: [] } : { placement: { kind: 'map' } },
+    );
+  });
+}
+
 test('withdraws the field across import cancellation and restores it after a benchmark visit', async ({
   page,
 }) => {
