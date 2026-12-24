@@ -329,34 +329,36 @@ test.describe('live size measurement', () => {
       const results = await page.evaluate(async (read) => {
         const { engine, host, ticks } = window.runtimeLab;
         const sensor = host.querySelector('svg')!;
-        const check = sensor.checkVisibility.bind(sensor);
         const frame = engine.getPresentedCamera()!;
         const answers = [];
-        for (const property of ['contentVisibility', 'width'] as const) {
-          const previous = host.style[property];
-          let checks = 0;
-          sensor.checkVisibility = (options) => {
-            const visible = check(options);
-            if (++checks === 2) {
-              // Skipped content can keep the last SVG lengths.
-              host.style[property] = property === 'width' ? '600px' : 'hidden';
-            }
-            return visible;
-          };
-          const value =
-            read === 'camera'
-              ? engine.getPresentedCamera()
-              : engine.pickPresented(frame.frameId, 320, 210);
-          sensor.checkVisibility = check;
-          host.style[property] = previous;
-          const pending = engine.getPresentedCamera();
-          await ticks(4);
-          answers.push({ checks, value, pending, restored: engine.getPresentedCamera() });
+        for (const element of [sensor, sensor.parentElement!]) {
+          const check = element.checkVisibility.bind(element);
+          for (const property of ['contentVisibility', 'width'] as const) {
+            const previous = host.style[property];
+            let checks = 0;
+            element.checkVisibility = (options) => {
+              const visible = check(options);
+              if (++checks === 2) {
+                // Skipped content can keep the last SVG lengths.
+                host.style[property] = property === 'width' ? '600px' : 'hidden';
+              }
+              return visible;
+            };
+            const value =
+              read === 'camera'
+                ? engine.getPresentedCamera()
+                : engine.pickPresented(frame.frameId, 320, 210);
+            element.checkVisibility = check;
+            host.style[property] = previous;
+            const pending = engine.getPresentedCamera();
+            await ticks(4);
+            answers.push({ checks, value, pending, restored: engine.getPresentedCamera() });
+          }
         }
         return { frame, answers };
       }, read);
       expect(results.answers).toEqual(
-        Array(2).fill({ checks: 2, value: null, pending: null, restored: results.frame }),
+        Array(4).fill({ checks: 2, value: null, pending: null, restored: results.frame }),
       );
     });
 

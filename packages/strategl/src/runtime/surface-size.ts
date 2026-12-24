@@ -85,6 +85,9 @@ export function observeRuntimeSurface(
 
   const localWidth = sensor.width.baseVal;
   const localHeight = sensor.height.baseVal;
+  // Keep the live style of the mount, whose children can be skipped
+  // without changing either its own box or the sensor's last lengths.
+  const hostStyle = view.getComputedStyle(surface.parentElement!);
   // A percentage of a unit viewport exposes the coordinate basis, including
   // engines that return SVG lengths in zoomed units.
   const basis = unit.width.baseVal;
@@ -95,12 +98,12 @@ export function observeRuntimeSurface(
     }
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
-    // The sensor can retain its lengths if the surface is skipped while
-    // resolving layout. Check the drawing area before using those lengths.
+    // The host can hide its contents while the drawing area is measured.
     hasLayout =
       sensor.checkVisibility(layoutVisibility) &&
       sensor.isConnected &&
-      surface.checkVisibility(layoutVisibility);
+      surface.checkVisibility(layoutVisibility) &&
+      hostStyle.contentVisibility !== 'hidden';
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
