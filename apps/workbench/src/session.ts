@@ -243,7 +243,7 @@ export function openSession(
         replacedSheet = true;
         return;
       }
-    } else if (!currentPlan() && !(currentDemo() && source?.kind === 'placed')) {
+    } else if (!currentPlan() && !(prepared?.kind === 'placed' && source?.kind === 'placed')) {
       // A benchmark can release its listeners before a queued check runs.
       return;
     }
@@ -283,12 +283,11 @@ export function openSession(
     );
   }
 
-  function verifyGrid() {
-    const activeDemo = currentDemo();
-    if (activeDemo && source?.kind === 'placed' && canSync()) {
-      if (sourceWatch?.owner !== engine.interaction || !activeDemo.installed) {
-        unavailable('The grid was replaced.');
-      } else if (source.placement?.id !== activeDemo.selected()) {
+  function verifyPlaced() {
+    if (prepared?.kind === 'placed' && source?.kind === 'placed' && canSync()) {
+      if (!ownsPlaced()) {
+        unavailable(prepared.demo ? 'The grid was replaced.' : 'The scene was replaced.');
+      } else if (prepared.demo && source.placement?.id !== prepared.demo.selected()) {
         publishInstalled(source.error ?? null);
       }
     }
@@ -296,8 +295,8 @@ export function openSession(
 
   function syncInteraction() {
     syncQueued = false;
-    if (currentDemo()) {
-      verifyGrid();
+    if (prepared?.kind === 'placed') {
+      verifyPlaced();
       return;
     }
     const current = verifyPlan();
@@ -806,7 +805,7 @@ export function openSession(
       !restoring &&
       settings.scene === 'placement-modes' &&
       applied.scene === settings.scene &&
-      source?.kind === 'placed';
+      ownsPlaced();
     const edge = keep ? engine.highlightedEdgeId : null;
     if (!replace && savedPlan(source)) {
       // Hide commands while keeping the document and its unpublished draft.
@@ -1269,11 +1268,13 @@ export function openSession(
             hud.clearFrame();
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
-          } else if (saved?.kind === 'placed' && saved.demo && previous?.kind === 'placed') {
-            if (ownsPlacedSource(saved)) {
-              publishInstalled(previous.error ?? null);
-            } else {
+          } else if (saved?.kind === 'placed' && previous?.kind === 'placed') {
+            if (!ownsPlacedSource(saved)) {
               unavailable(errorMessage(error));
+            } else if (saved.demo) {
+              publishInstalled(previous.error ?? null);
+            } else if (source !== previous) {
+              publish(previous);
             }
           } else if (source !== previous) {
             publish(previous);
@@ -1352,7 +1353,7 @@ export function openSession(
     // A native focus listener can withdraw the scene without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
-      if (!syncQueued && currentDemo()) {
+      if (!syncQueued && prepared?.kind === 'placed') {
         syncQueued = true;
         queueMicrotask(syncInteraction);
       } else if (!syncQueued && currentPlan()) {
@@ -1364,6 +1365,10 @@ export function openSession(
     },
     focusSpecimen(id: string) {
       const owner = prepared;
+      if (source?.kind === 'placed' && !ownsPlaced()) {
+        unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
+        return false;
+      }
       if (
         (source?.kind !== 'placed' && source?.kind !== 'graph') ||
         !live() ||
@@ -1371,12 +1376,16 @@ export function openSession(
       ) {
         return false;
       }
+      if (source.kind === 'placed' && !ownsPlaced()) {
+        unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
+        return false;
+      }
       // Cancel any pending return to a hidden graph target. A focus
       // subscriber may navigate while the card is still handling the click.
       const { interaction } = engine;
       if (interaction.focusedId !== id) {
         const notice = interactionError(() => interaction.setFocus(null));
-        if (!live() || prepared !== owner) {
+        if (!live() || prepared !== owner || (source.kind === 'placed' && !ownsPlaced())) {
           return false;
         }
         if (notice) {

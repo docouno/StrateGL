@@ -189,16 +189,18 @@ export function attachRuntimeInput(
       return;
     }
     const intent = hover.revision;
+    const owner = generation;
     hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
-      publishHover(null);
+      if (!disposed && owner === generation && intent === hover.revision) {
+        publishHover(null);
+      }
       return;
     }
-    if (!options.canPick()) {
+    if (owner !== generation || intent !== hover.revision || !options.canPick()) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
-    const owner = generation;
     const hit = resolve('displayed', local.x, local.y, needsHover);
     if (owner !== generation || intent !== hover.revision || !options.canResolve()) {
       return;
@@ -223,6 +225,9 @@ export function attachRuntimeInput(
     pointerKnown = known;
     pointerX = x;
     pointerY = y;
+    if (!known) {
+      settledHoverSample = hoverSample;
+    }
     hover.pending = true;
   }
 
@@ -264,7 +269,11 @@ export function attachRuntimeInput(
     return matches(x, y) && ((x === press.x && y === press.y) || matches(press.x, press.y));
 
     function matches(clientX: number, clientY: number): boolean {
-      if (!allowsPoint(clientX, clientY, rect)) {
+      if (
+        !allowsPoint(clientX, clientY, rect) ||
+        press.generation !== generation ||
+        !options.view()
+      ) {
         return false;
       }
       const { x, y } = local;
@@ -296,7 +305,12 @@ export function attachRuntimeInput(
         // Remove the release before invoking a callback with reentrant input.
         const tap = taps.shift()!;
         const { press, x, y, toggle } = tap;
-        if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
+        if (
+          press.generation === generation &&
+          allowsPoint(x, y, surface.getBoundingClientRect()) &&
+          press.generation === generation &&
+          options.canPick()
+        ) {
           const hit = resolve('displayed', local.x, local.y);
           if (!hit || press.generation !== generation) {
             continue;
@@ -390,13 +404,14 @@ export function attachRuntimeInput(
         : null;
     },
     sample(clientX, clientY) {
+      const owner = generation;
       const rect = surface.getBoundingClientRect();
-      if (!allowsPoint(clientX, clientY, rect)) {
+      if (!allowsPoint(clientX, clientY, rect) || owner !== generation || !options.canResolve()) {
         return null;
       }
       const { x, y } = local;
       const hit = resolve('displayed', x, y);
-      return hit && { x, y, hit, rect };
+      return hit && owner === generation ? { x, y, hit, rect } : null;
     },
     owns(x, y, sample) {
       // A centered resize can leave the local point unchanged. The layout
@@ -496,13 +511,16 @@ export function attachRuntimeInput(
       if (!pointerKnown) {
         return hover.pending ? null : undefined;
       }
+      const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
-        return visibilityChanged || needsHover(null) ? null : undefined;
+        return owner === generation && (visibilityChanged || needsHover(null)) ? null : undefined;
+      }
+      if (owner !== generation) {
+        return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
-      const owner = generation;
       const hit = resolve('candidate', local.x, local.y, needsHit, detail);
       return owner === generation && hit ? hit : undefined;
     },
@@ -512,7 +530,7 @@ export function attachRuntimeInput(
         if (preparedHoverRevision === hover.revision && preparedHoverSample === hoverSample) {
           settledHoverSample = hoverSample;
           hover.pending = false;
-        } else if (preparedHoverSample !== hoverSample) {
+        } else if (preparedHoverSample !== hoverSample && (pointerKnown || hover.pending)) {
           hover.pending = true;
           options.placement.invalidate();
         }

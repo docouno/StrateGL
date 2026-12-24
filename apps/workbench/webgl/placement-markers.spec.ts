@@ -262,4 +262,117 @@ for (const adaptive of [false, true]) {
     expect(outcome.cancelled).toBe(true);
     expect(outcome.previewIds).toEqual(['n1:outside', 'n1:cancelled', null]);
   });
+
+  test(`guards sample/prepareHover against setScene(null)+transfer and rechecks canStart after final canPick, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    // 1. elementFromPoint clearing and transferring the snapshot during armed pointermove must not throw.
+    await placementPage(page, { count: 4, adaptive });
+    const target = await point(page, 1.5, 3.5);
+    await page.evaluate(() => {
+      const { engine, layout, step } = window.runtimeLab;
+      const { scene } = window.placementLab;
+      engine.placement!.begin('n0');
+      step();
+      const original = document.elementFromPoint.bind(document);
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        engine.setScene(null);
+        structuredClone(scene, { transfer: layout.getTransferList(scene) });
+        return hit;
+      };
+    });
+    await page.mouse.move(target.x, target.y);
+    await step(page);
+
+    // 2. elementFromPoint clearing and transferring during prepareHover after a programmatic move must not throw.
+    await placementPage(page, { count: 4, adaptive });
+    const over = await point(page, 3.5, 1.5);
+    await page.mouse.move(over.x, over.y);
+    await step(page);
+    await page.evaluate(() => {
+      const { engine, layout, step } = window.runtimeLab;
+      const { scene } = window.placementLab;
+      engine.placement!.move('n0', { explicitContainerId: 'root', localU: 1, localV: 3 });
+      const original = document.elementFromPoint.bind(document);
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        engine.setScene(null);
+        structuredClone(scene, { transfer: layout.getTransferList(scene) });
+        return hit;
+      };
+      step();
+    });
+
+    // 3. Reentrant begin('n1') and blur inside gl.isContextLost() during begin('n0')'s final canPick().
+    await placementPage(page, { count: 4, adaptive });
+    const glReentry = await page.evaluate(() => {
+      const { engine, gl, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const realLost = gl.isContextLost.bind(gl);
+      let inner: unknown = null;
+      let armed = false;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          canMove(id) {
+            if (id === 'n0' && !armed) {
+              armed = true;
+              Object.defineProperty(gl, 'isContextLost', {
+                configurable: true,
+                value() {
+                  Object.defineProperty(gl, 'isContextLost', { value: realLost });
+                  inner = engine.placement!.begin('n1');
+                  return realLost();
+                },
+              });
+            }
+            return true;
+          },
+        },
+      });
+      step();
+      const outer = engine.placement!.begin('n0');
+      const cancelledInner = engine.placement!.cancel();
+      step();
+
+      // Variant: focus lost to external button inside final gl.isContextLost().
+      const external = document.createElement('button');
+      external.textContent = 'ext';
+      document.body.append(external);
+      external.focus();
+      const surface = window.runtimeLab.canvas.parentElement!;
+      let blurred = false;
+      surface.addEventListener(
+        'focus',
+        () => {
+          Object.defineProperty(gl, 'isContextLost', {
+            configurable: true,
+            value() {
+              Object.defineProperty(gl, 'isContextLost', { value: realLost });
+              blurred = true;
+              external.focus();
+              return realLost();
+            },
+          });
+        },
+        { once: true },
+      );
+      const blurOuter = engine.placement!.begin('n0');
+      const blurActive = engine.placement!.cancel();
+      external.remove();
+      step();
+      return { inner, outer, cancelledInner, blurred, blurOuter, blurActive };
+    });
+    expect(glReentry).toEqual({
+      inner: { ok: true },
+      outer: { ok: false, reason: 'unavailable' },
+      cancelledInner: true,
+      blurred: true,
+      blurOuter: { ok: false, reason: 'unavailable' },
+      blurActive: false,
+    });
+  });
 }

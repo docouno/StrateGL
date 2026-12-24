@@ -1328,61 +1328,326 @@ test('commits nested pointerup destination over stale drag move and aborts start
     active: false,
   });
 
-  // A synchronous pointercancel during pointerdown's sourceVisible probe leaves no zombie gesture.
-  await page.evaluate(() => {
-    const { canvas } = window.runtimeLab;
+  // 2. Denied or throwing canMove with a nested pointerup must still retire the gesture (revision stays 1).
+  for (const mode of ['deny', 'throw'] as const) {
+    await page.evaluate(
+      ({ mode, releaseSlot }) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        const { scene, options } = window.placementLab;
+        const surface = canvas.parentElement!;
+        let allowCount = 0;
+        let activePointerId = 1;
+        const captureId = (event: PointerEvent) => {
+          activePointerId = event.pointerId;
+        };
+        surface.addEventListener('pointerdown', captureId, { capture: true });
+        (window as unknown as { __nestedCleanup: () => void }).__nestedCleanup = () =>
+          surface.removeEventListener('pointerdown', captureId, { capture: true });
+        engine.setScene(scene, {
+          placement: {
+            ...options,
+            canMove() {
+              allowCount++;
+              if (allowCount === 2) {
+                surface.dispatchEvent(
+                  new PointerEvent('pointerup', {
+                    bubbles: true,
+                    cancelable: true,
+                    button: 0,
+                    buttons: 0,
+                    clientX: releaseSlot.x,
+                    clientY: releaseSlot.y,
+                    pointerId: activePointerId,
+                    pointerType: 'mouse',
+                    isPrimary: true,
+                  }),
+                );
+                if (mode === 'throw') {
+                  throw new Error('denied boom');
+                }
+                return false;
+              }
+              return true;
+            },
+          },
+        });
+        step();
+      },
+      { mode, releaseSlot },
+    );
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(moveSlot.x, moveSlot.y);
+    await page.mouse.up();
+    const denied = await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      (window as unknown as { __nestedCleanup: () => void }).__nestedCleanup();
+      step();
+      step();
+      return { revision: engine.placement!.revision, active: engine.placement!.cancel() };
+    });
+    expect(denied).toEqual({ revision: 0, active: false });
+  }
+
+  // 3. Nested background pointerdown inside canMove during drag start leaves no zombie pressed gesture.
+  const background = await point(page, 0.25, 0.25);
+  await page.evaluate((bg) => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
     const surface = canvas.parentElement!;
     let pointerId = 1;
-    const recordId = (event: PointerEvent) => {
+    let nestedFired = false;
+    const captureId = (event: PointerEvent) => {
       pointerId = event.pointerId;
     };
-    surface.addEventListener('pointerdown', recordId, { capture: true, once: true });
-    const original = document.elementFromPoint.bind(document);
-    let armed = false;
-    (window as unknown as { __cancelledProbe: boolean }).__cancelledProbe = false;
-    document.elementFromPoint = (x: number, y: number) => {
-      const hit = original(x, y);
-      if (armed) {
-        document.elementFromPoint = original;
-        (window as unknown as { __cancelledProbe: boolean }).__cancelledProbe = true;
-        surface.dispatchEvent(
-          new PointerEvent('pointercancel', {
-            bubbles: true,
-            pointerId,
-            pointerType: 'mouse',
-            isPrimary: true,
-          }),
-        );
-      }
-      return hit;
-    };
-    surface.addEventListener(
-      'pointerdown',
-      () => {
-        armed = true;
+    surface.addEventListener('pointerdown', captureId, { capture: true });
+    (window as unknown as { __nestedBgCleanup: () => void }).__nestedBgCleanup = () =>
+      surface.removeEventListener('pointerdown', captureId, { capture: true });
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (!nestedFired) {
+            nestedFired = true;
+            surface.dispatchEvent(
+              new PointerEvent('pointerdown', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                clientX: bg.x,
+                clientY: bg.y,
+                pointerId,
+                pointerType: 'mouse',
+                isPrimary: true,
+              }),
+            );
+          }
+          return true;
+        },
       },
-      { capture: true, once: true },
-    );
-  });
-  await page.mouse.move(releaseSlot.x, releaseSlot.y);
+    });
+    step();
+  }, background);
+  await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   await page.mouse.up();
-  const cancelledStart = await page.evaluate(() => {
+  const nestedBg = await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
-    const cancelled = (window as unknown as { __cancelledProbe: boolean }).__cancelledProbe;
+    (window as unknown as { __nestedBgCleanup: () => void }).__nestedBgCleanup();
     const staleActive = engine.placement!.cancel();
     const nextBegin = engine.placement!.begin('n1');
     const nextCancel = engine.placement!.cancel();
     step();
-    return { cancelled, staleActive, nextBegin, nextCancel };
+    return { staleActive, nextBegin, nextCancel };
   });
-  expect(cancelledStart).toEqual({
-    cancelled: true,
-    staleActive: false,
-    nextBegin: { ok: true },
-    nextCancel: true,
+  expect(nestedBg).toEqual({ staleActive: false, nextBegin: { ok: true }, nextCancel: true });
+
+  // 4. Uncaught throw from onPreview('cancelled') during Shift-pointerdown does not leak startingId.
+  const throwCancel = await page.evaluate((pt) => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const surface = canvas.parentElement!;
+    let armedThrow = true;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove: () => true,
+        onPreview(p) {
+          options.onPreview?.(p);
+          if (armedThrow && p?.reason === 'cancelled') {
+            armedThrow = false;
+            throw new Error('cancel preview boom');
+          }
+        },
+      },
+    });
+    step();
+    const began = engine.placement!.begin('n0');
+    step();
+    let caught = 0;
+    const onError = (event: ErrorEvent) => {
+      caught++;
+      event.preventDefault();
+    };
+    window.addEventListener('error', onError);
+    try {
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          shiftKey: true,
+          clientX: pt.x,
+          clientY: pt.y,
+          pointerId: 12,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+    } finally {
+      window.removeEventListener('error', onError);
+    }
+    const afterBegin = engine.placement!.begin('n0');
+    const afterCancel = engine.placement!.cancel();
+    step();
+    return { began, caught, afterBegin, afterCancel };
+  }, start);
+  expect(throwCancel).toEqual({
+    began: { ok: true },
+    caught: 1,
+    afterBegin: { ok: true },
+    afterCancel: true,
   });
+
+  // 5. Synchronous pointercancel in BOTH allowsPoint (1st probe) and sourceVisible (2nd probe)
+  //    aborts pointerdown completely: zero canMove calls, zero drag commit, zero zombie gesture.
+  for (const probeIndex of [1, 2] as const) {
+    await page.evaluate((targetProbe) => {
+      const { engine, canvas, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const surface = canvas.parentElement!;
+      let canMoveCalls = 0;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          canMove() {
+            canMoveCalls++;
+            return true;
+          },
+        },
+      });
+      step();
+      let pointerId = 1;
+      let armed = false;
+      let calls = 0;
+      const original = document.elementFromPoint.bind(document);
+      (
+        window as unknown as {
+          __cancelProbeState: () => { cancelled: boolean; canMoveCalls: number };
+        }
+      ).__cancelProbeState = () => ({ cancelled: calls >= targetProbe, canMoveCalls });
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        if (armed && ++calls === targetProbe) {
+          document.elementFromPoint = original;
+          surface.dispatchEvent(
+            new PointerEvent('pointercancel', {
+              bubbles: true,
+              pointerId,
+              pointerType: 'mouse',
+              isPrimary: true,
+            }),
+          );
+        }
+        return hit;
+      };
+      surface.addEventListener(
+        'pointerdown',
+        (event: PointerEvent) => {
+          pointerId = event.pointerId;
+          armed = true;
+        },
+        { capture: true, once: true },
+      );
+    }, probeIndex);
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(releaseSlot.x, releaseSlot.y);
+    await page.mouse.up();
+    const cancelledStart = await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      step();
+      step();
+      const probe = (
+        window as unknown as {
+          __cancelProbeState: () => { cancelled: boolean; canMoveCalls: number };
+        }
+      ).__cancelProbeState();
+      const staleActive = engine.placement!.cancel();
+      const nextBegin = engine.placement!.begin('n1');
+      const nextCancel = engine.placement!.cancel();
+      step();
+      return {
+        ...probe,
+        revision: engine.placement!.revision,
+        staleActive,
+        nextBegin,
+        nextCancel,
+      };
+    });
+    expect(cancelledStart).toEqual({
+      cancelled: true,
+      canMoveCalls: 0,
+      revision: 0,
+      staleActive: false,
+      nextBegin: { ok: true },
+      nextCancel: true,
+    });
+  }
 });
+
+for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
+  test(`preserves explicit setHover after deferred ${trigger} before the first frame of a replaced scene`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4 });
+    const over = await point(page, 3.5, 1.5);
+    await page.mouse.move(over.x, over.y);
+    await step(page);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n1');
+
+    const result = await page.evaluate(
+      ({ trigger, over }) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        const { scene, options } = window.placementLab;
+        const surface = canvas.parentElement!;
+        engine.setScene(scene, { placement: options });
+        const prevent = (event: PointerEvent) => event.preventDefault();
+        if (trigger === 'rejected-pointermove') {
+          surface.addEventListener('pointermove', prevent, { capture: true });
+        }
+        try {
+          if (trigger === 'pointerleave') {
+            surface.dispatchEvent(
+              new PointerEvent('pointerleave', {
+                bubbles: false,
+                pointerId: 1,
+                pointerType: 'mouse',
+                isPrimary: true,
+              }),
+            );
+          } else {
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                clientX: over.x,
+                clientY: over.y,
+                buttons: 0,
+                pointerId: 1,
+                pointerType: 'mouse',
+                isPrimary: true,
+              }),
+            );
+          }
+        } finally {
+          if (trigger === 'rejected-pointermove') {
+            surface.removeEventListener('pointermove', prevent, { capture: true });
+          }
+        }
+        engine.interaction.setHover('n2');
+        const beforeFrame = engine.interaction.hoveredId;
+        step();
+        step();
+        return { beforeFrame, afterFrame: engine.interaction.hoveredId };
+      },
+      { trigger, over },
+    );
+    expect(result).toEqual({ beforeFrame: 'n2', afterFrame: 'n2' });
+  });
+}
 
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });

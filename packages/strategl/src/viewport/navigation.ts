@@ -293,9 +293,26 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       event.preventDefault();
       return;
     }
+    if (startingId !== undefined) {
+      interruptStart(startingId);
+      if (disposed) {
+        return;
+      }
+    }
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
-    if (!usable(rect) || !allowsPoint(x, y, rect)) {
+    startingId = event.pointerId;
+    let allowed: boolean;
+    try {
+      allowed = usable(rect) && allowsPoint(x, y, rect);
+    } catch (error) {
+      interruptStart(event.pointerId);
+      throw error;
+    }
+    if (!allowed || startingId !== event.pointerId) {
+      if (startingId === event.pointerId) {
+        startingId = undefined;
+      }
       return;
     }
     // Suppress native focus even if a hit getter hands focus to a control.
@@ -303,12 +320,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const intent = pointer?.hoverRevision;
     // A hit getter can end the gesture before capture. A host hover
     // command supersedes only the hover report, not the press or pan.
-    startingId = event.pointerId;
-    const tap =
-      pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
-        ? startTap(event)
-        : null;
+    let tap: Press | null;
+    try {
+      tap =
+        pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
+          ? startTap(event)
+          : null;
+    } catch (error) {
+      interruptStart(event.pointerId);
+      throw error;
+    }
     if (startingId !== event.pointerId) {
+      if (tap?.action) {
+        pointer!.interrupt();
+      }
       return;
     }
     try {

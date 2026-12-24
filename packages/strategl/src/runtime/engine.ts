@@ -3042,8 +3042,12 @@ export function installEngine(
           },
           resolve(source, xCss, yCss, needsHit, detail) {
             const next = source === 'candidate';
+            const binding = next ? (staging ?? graphHost.pending?.binding ?? scene) : scene;
+            if (!binding) {
+              return null;
+            }
             return pickScene(
-              (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
+              binding,
               next ? frameCamera : presented,
               xCss,
               yCss,

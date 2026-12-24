@@ -177,6 +177,7 @@ export function Workbench({
   const measurement = useRef<AbortController | null>(null);
   const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
   const applying = useRef(false);
+  const restorePlacementFocus = useRef(false);
 
   // Root reads and cancellations can synchronously navigate again. Compare
   // each request against the last installed scene, including on failure.
@@ -188,6 +189,7 @@ export function Workbench({
       return;
     }
     applying.current = true;
+    restorePlacementFocus.current = false;
     setError(null);
     try {
       while (queue.length) {
@@ -196,6 +198,7 @@ export function Workbench({
         const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
         const hadPlacementFocus =
+          action !== 'reopen' &&
           document.activeElement instanceof Element &&
           !!document.activeElement.closest('.placement-actions');
         try {
@@ -214,6 +217,13 @@ export function Workbench({
           }
           if (!queue.length && (action === 'change' || isPlan(next.scene))) {
             writeLocation(next);
+          }
+          if (hadPlacementFocus) {
+            if (!document.activeElement || document.activeElement === document.body) {
+              controlsButton.current?.focus({ preventScroll: true });
+            } else {
+              restorePlacementFocus.current = true;
+            }
           }
         } catch (failure) {
           let message = errorMessage(failure);
@@ -260,6 +270,16 @@ export function Workbench({
       panel.current?.querySelector('.controls-scroll :focus')?.scrollIntoView({ block: 'nearest' });
     }
   }, [notice]);
+
+  useLayoutEffect(() => {
+    if (!restorePlacementFocus.current) {
+      return;
+    }
+    restorePlacementFocus.current = false;
+    if (!document.activeElement || document.activeElement === document.body) {
+      controlsButton.current?.focus({ preventScroll: true });
+    }
+  }, [backend, settings, source]);
 
   const change = useCallback(
     (patch: Partial<Settings>, action: SettingsAction = 'change') => {

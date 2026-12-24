@@ -495,8 +495,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.shape === input.shapeRevision();
     if (
       !sourceVisible(input, s, camera, host.regions(), host.directDetail(), canStart) ||
-      !canStart() ||
-      !input.canPick()
+      !input.canPick() ||
+      !canStart()
     ) {
       return 'unavailable';
     }
@@ -512,7 +512,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // A denied source remains a normal click or camera drag.
       return 'denied';
     }
-    if ((!press && !input.focus()) || !canStart() || !input.canPick()) {
+    if ((!press && !input.focus()) || !canStart() || !input.canPick() || !canStart()) {
       return 'unavailable';
     }
     gesture = s;
@@ -607,7 +607,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       s.phase = 'drag';
       if (!host.allow(s.nodeId)) {
-        if (stillStep()) {
+        if (current(s)) {
           s.intent = Object.freeze({
             nodeId: s.nodeId,
             from: s.from,
@@ -673,7 +673,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       if (!host.allow(s.nodeId)) {
-        if (stillStep()) {
+        if (current(s)) {
           finish(s, 'denied');
         }
         return;

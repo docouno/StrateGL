@@ -29,6 +29,7 @@ function mountInput(
     visible: true,
     allowed: true,
     canMove: undefined as ((id: string) => boolean) | undefined,
+    canPick: () => true,
     focus: () => true,
     onPreview: (p: PlacementPreview | null) => {
       events.push(p);
@@ -109,7 +110,7 @@ function mountInput(
     },
     {
       view: () => camera,
-      canPick: () => true,
+      canPick: () => host.canPick(),
       shapeRevision: () => 1,
       exposed: (view, x, y) =>
         x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
@@ -584,5 +585,44 @@ it('keeps gesture unpublished during canMove and focus, and retires denied drags
     'n1:denied',
     'n0:outside',
   ]);
+  expect(editor.cancel()).toBe(true);
+});
+
+it('retires denied or throwing drag when release nests inside canMove, and rechecks canStart after final canPick', () => {
+  for (const mode of ['deny', 'throw'] as const) {
+    const { host, editor, input, press, frame } = mountInput();
+    let calls = 0;
+    const ref: { drag?: NonNullable<ReturnType<typeof press>> } = {};
+    host.canMove = () => {
+      if (++calls === 2) {
+        ref.drag!.release(330, 330, true);
+        if (mode === 'throw') {
+          throw new Error('denied');
+        }
+        return false;
+      }
+      return true;
+    };
+    ref.drag = press(210, 210)!;
+    ref.drag.move(210, 330, true);
+    frame();
+    frame();
+    expect(editor.revision).toBe(0);
+    expect(input.active).toBe(false);
+  }
+
+  const { host, editor, input } = mountInput();
+  let pickCalls = 0;
+  let inner: unknown = null;
+  host.canPick = () => {
+    // 1st: initial check, 2nd: after sourceVisible, 3rd: final check after focus()
+    if (++pickCalls === 3) {
+      inner = editor.begin('n1');
+    }
+    return true;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  expect(inner).toEqual({ ok: true });
+  expect(input.active).toBe(true);
   expect(editor.cancel()).toBe(true);
 });

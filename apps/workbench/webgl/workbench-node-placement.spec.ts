@@ -1983,6 +1983,130 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   await page.evaluate(() => {
     window.appTrace.errors.length = 0;
   });
+
+  // 6. Delayed (queueMicrotask) foreign editable grid on placement-modes is withdrawn and does not carry into Docked.
+  await openApp(page, plan + controls);
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    let rev = -1;
+    engine.setScene = (...args: unknown[]) => {
+      const first = args[0] as {
+        geometryRevision?: number;
+        fragments?: readonly { logicalContainerId: string }[];
+      } | null;
+      if (
+        first &&
+        typeof first === 'object' &&
+        typeof first.geometryRevision === 'number' &&
+        first.fragments?.at(-1)?.logicalContainerId === 'wing'
+      ) {
+        rev = first.geometryRevision;
+        engine.setScene = real;
+      }
+      return Reflect.apply(real, engine, args) as PlacementEditor | null;
+    };
+    const stop = engine.interaction.subscribe(() => {
+      if (rev >= 0 && engine.interaction.getTarget('wing')) {
+        stop();
+        const matching = {
+          ...snapshot,
+          geometryRevision: rev,
+          chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+        };
+        queueMicrotask(() => {
+          real(matching, { placement: { baseKey: 'delayed-foreign-modes', canMove: () => true } });
+          engine.interaction.select('gate');
+          engine.interaction.setFocus('gate');
+        });
+      }
+    });
+  }, foreignModes);
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+  await expect(named(page, 'Cross')).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+
+  // 7. Already-focused Assets card after setScene(null) + foreign editable grid does not mutate foreign grid.
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
+  const card = page.getByRole('button', { name: /Focus prism/ }).first();
+  await card.focus();
+  await expect(card).toBeFocused();
+  const foreignAsset = await page.evaluateHandle((snapshot) => {
+    const engine = window.appTrace.engine!;
+    engine.setScene(null);
+    engine.setScene(snapshot, {
+      placement: { baseKey: 'foreign-assets-harbor', canMove: () => true },
+    });
+    engine.interaction.setFocus('n1');
+    return () => ({
+      focusedId: engine.interaction.focusedId,
+      placementNull: engine.placement === null,
+    });
+  }, foreignHarbor());
+  await card.press('Enter');
+  await expect(
+    page.getByText('Scene unavailable. Choose another preset in Controls.'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: /Focus prism/ })).toHaveCount(0);
+  expect(await foreignAsset.evaluate((read) => read())).toEqual({
+    focusedId: null,
+    placementNull: true,
+  });
+
+  // 8. history.back() to edit=0 and popstate hitting OUT_OF_MEMORY both move lost placement focus to Controls.
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=controls&edit=0');
+  await page.evaluate(() => {
+    history.pushState(history.state, '', location.pathname + location.search + '#step');
+  });
+  await page.getByLabel('Edit placement').check();
+  await select(page, points(await frame(page)).roof(1, 1), 'A');
+  const chooseBack = named(page, 'Choose destination');
+  await chooseBack.focus();
+  await expect(chooseBack).toBeFocused();
+  await page.evaluate(() => {
+    history.back();
+  });
+  await expect(named(page, 'Choose destination')).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
+
+  await page.getByLabel('Edit placement').check();
+  await select(page, points(await frame(page)).roof(1, 1), 'A');
+  const chooseOom = named(page, 'Choose destination');
+  await chooseOom.focus();
+  await expect(chooseOom).toBeFocused();
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    const realGetError = gl!.getError.bind(gl);
+    let armed = true;
+    Object.defineProperty(gl!, 'getError', {
+      configurable: true,
+      value() {
+        if (armed) {
+          armed = false;
+          return gl!.OUT_OF_MEMORY;
+        }
+        return realGetError();
+      },
+    });
+    history.replaceState(
+      history.state,
+      '',
+      location.pathname + '?scene=placement-modes&drawer=controls',
+    );
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getStats().state))
+    .toBe('failed');
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
+  await page.evaluate(() => {
+    window.appTrace.errors.length = 0;
+  });
 });
 
 test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({
