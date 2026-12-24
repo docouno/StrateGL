@@ -29,6 +29,8 @@ function mountInput(
     visible: true,
     allowed: true,
     canMove: undefined as ((id: string) => boolean) | undefined,
+    onView: undefined as (() => void) | undefined,
+    onSample: undefined as (() => void) | undefined,
     canPick: () => true,
     focus: () => true,
     onPreview: (p: PlacementPreview | null) => {
@@ -97,7 +99,10 @@ function mountInput(
   function sample(x: number, y: number) {
     return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
   }
-  const pick = vi.fn((x: number, y: number) => (host.visible ? sample(x, y) : null));
+  const pick = vi.fn((x: number, y: number) => {
+    host.onSample?.();
+    return host.visible ? sample(x, y) : null;
+  });
   const input: ReturnType<typeof createPlacementInput> = createPlacementInput(
     {
       scene: () => scene,
@@ -109,7 +114,10 @@ function mountInput(
       invalidate,
     },
     {
-      view: () => camera,
+      view: () => {
+        host.onView?.();
+        return camera;
+      },
       canPick: () => host.canPick(),
       shapeRevision: () => 1,
       exposed: (view, x, y) =>
@@ -625,4 +633,53 @@ it('retires denied or throwing drag when release nests inside canMove, and reche
   expect(inner).toEqual({ ok: true });
   expect(input.active).toBe(true);
   expect(editor.cancel()).toBe(true);
+
+  // Early cancellation during initial view() or first canPick() aborts start before canMove().
+  for (const stage of ['view', 'first-pick'] as const) {
+    const early = mountInput();
+    let allowCalls = 0;
+    early.host.canMove = () => {
+      allowCalls++;
+      return true;
+    };
+    if (stage === 'view') {
+      let fired = false;
+      early.host.onView = () => {
+        if (!fired) {
+          fired = true;
+          early.input.cancel();
+        }
+      };
+    } else {
+      let fired = false;
+      early.host.canPick = () => {
+        if (!fired) {
+          fired = true;
+          early.input.cancel();
+        }
+        return true;
+      };
+    }
+    expect(early.editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+    expect(allowCalls).toBe(0);
+    expect(early.input.active).toBe(false);
+  }
+
+  // Throwing sample() inside release() retires the active drag without wedging the editor.
+  const broken = mountInput();
+  const drag = broken.press(210, 210)!;
+  drag.move(210, 330, true);
+  broken.frame();
+  let threw = false;
+  broken.host.onSample = () => {
+    if (!threw) {
+      threw = true;
+      throw new Error('release sample boom');
+    }
+  };
+  expect(() => drag.release(210, 330, true)).toThrow('release sample boom');
+  expect(broken.input.active).toBe(false);
+  expect(broken.editor.revision).toBe(0);
+  expect(broken.editor.begin('n1')).toEqual({ ok: true });
+  expect(broken.editor.cancel()).toBe(true);
 });

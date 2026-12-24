@@ -576,6 +576,9 @@ test('retires a focused Undo if the grid was revoked before the keypress', async
   await page.keyboard.press('Enter');
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(actions(page)).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
   expect(await raw(page)).toBe(record);
   const preset = page.getByLabel('Scene preset');
   await preset.selectOption('prisms-100');
@@ -628,6 +631,9 @@ test('retires a focused Link after revocation or foreign replacement during cont
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   expect(await page.evaluate(() => window.appTrace.engine!.highlightedEdgeId)).toBeNull();
   await extension.evaluate((ext) => ext.restoreContext());
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('ready');
   await page.evaluate(() => {
     const trace = window.appTrace;
     const [gl] = trace.contexts;
@@ -1984,74 +1990,123 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
     window.appTrace.errors.length = 0;
   });
 
-  // 6. Delayed (queueMicrotask) foreign editable grid on placement-modes is withdrawn and does not carry into Docked.
-  await openApp(page, plan + controls);
-  await page.evaluate((snapshot) => {
-    const engine = window.appTrace.engine!;
-    const real = engine.setScene.bind(engine);
-    let rev = -1;
-    engine.setScene = (...args: unknown[]) => {
-      const first = args[0] as {
-        geometryRevision?: number;
-        fragments?: readonly { logicalContainerId: string }[];
-      } | null;
-      if (
-        first &&
-        typeof first === 'object' &&
-        typeof first.geometryRevision === 'number' &&
-        first.fragments?.at(-1)?.logicalContainerId === 'wing'
-      ) {
-        rev = first.geometryRevision;
-        engine.setScene = real;
-      }
-      return Reflect.apply(real, engine, args) as PlacementEditor | null;
-    };
-    const stop = engine.interaction.subscribe(() => {
-      if (rev >= 0 && engine.interaction.getTarget('wing')) {
-        stop();
-        const matching = {
-          ...snapshot,
-          geometryRevision: rev,
-          chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+  // 6. Delayed (queueMicrotask) foreign editable grid on placement-modes (including setScene(null) controller swap)
+  //    is withdrawn and does not carry foreign IDs when switching to Docked.
+  for (const clearFirst of [false, true]) {
+    await openApp(page, plan + controls);
+    await page.evaluate(
+      ({ snapshot, clearFirst }) => {
+        const engine = window.appTrace.engine!;
+        const real = engine.setScene.bind(engine);
+        let rev = -1;
+        engine.setScene = (...args: unknown[]) => {
+          const first = args[0] as {
+            geometryRevision?: number;
+            fragments?: readonly { logicalContainerId: string }[];
+          } | null;
+          if (
+            first &&
+            typeof first === 'object' &&
+            typeof first.geometryRevision === 'number' &&
+            first.fragments?.at(-1)?.logicalContainerId === 'wing'
+          ) {
+            rev = first.geometryRevision;
+            engine.setScene = real;
+          }
+          return Reflect.apply(real, engine, args) as PlacementEditor | null;
         };
-        queueMicrotask(() => {
-          real(matching, { placement: { baseKey: 'delayed-foreign-modes', canMove: () => true } });
-          engine.interaction.select('gate');
-          engine.interaction.setFocus('gate');
+        const stop = engine.interaction.subscribe(() => {
+          if (rev >= 0 && engine.interaction.getTarget('wing')) {
+            stop();
+            const matching = {
+              ...snapshot,
+              geometryRevision: rev,
+              chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+            };
+            queueMicrotask(() => {
+              if (clearFirst) {
+                real(null);
+              }
+              real(matching, {
+                placement: { baseKey: 'delayed-foreign-modes', canMove: () => true },
+              });
+              engine.interaction.select('gate');
+              engine.interaction.setFocus('gate');
+            });
+          }
         });
-      }
-    });
-  }, foreignModes);
-  await page.getByLabel('Scene preset').selectOption('placement-modes');
-  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
-  await expect(named(page, 'Cross')).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+      },
+      { snapshot: foreignModes, clearFirst },
+    );
+    await page.getByLabel('Scene preset').selectOption('placement-modes');
+    await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+    await expect(named(page, 'Cross')).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+    // Switching to Docked mounts cleanly without carrying the foreign selection/focus.
+    await page.getByRole('button', { name: 'Docked' }).click();
+    await expect(named(page, 'Cross')).toBeVisible();
+    expect(
+      await page.evaluate(() => ({
+        selection: window.appTrace.engine!.interaction.selection,
+        focusedId: window.appTrace.engine!.interaction.focusedId,
+        placementNull: window.appTrace.engine!.placement === null,
+      })),
+    ).toEqual({ selection: [], focusedId: null, placementNull: true });
+  }
 
-  // 7. Already-focused Assets card after setScene(null) + foreign editable grid does not mutate foreign grid.
+  // 7. Already-focused Assets card (Stage 6 targeting shared ID 'A') after setScene(null) + foreign editable grid
+  //    does not call flyToEntity or mutate foreign focus, withdraws cards, and moves focus to Controls.
   await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
-  const card = page.getByRole('button', { name: /Focus prism/ }).first();
-  await card.focus();
-  await expect(card).toBeFocused();
-  const foreignAsset = await page.evaluateHandle((snapshot) => {
+  const stage6Card = page.getByRole('button', {
+    name: 'Focus prism · node · Stage 6 · 1 × 1 in scene',
+  });
+  await stage6Card.focus();
+  await expect(stage6Card).toBeFocused();
+  const foreignAsset = await page.evaluate((snapshot) => {
     const engine = window.appTrace.engine!;
+    const hadAOriginally = engine.interaction.getTarget('A') !== null;
+    const focusedCard = document.activeElement as HTMLButtonElement;
     engine.setScene(null);
     engine.setScene(snapshot, {
       placement: { baseKey: 'foreign-assets-harbor', canMove: () => true },
     });
+    const hasAInForeign = engine.interaction.getTarget('A') !== null;
     engine.interaction.setFocus('n1');
-    return () => ({
-      focusedId: engine.interaction.focusedId,
-      placementNull: engine.placement === null,
+    let flyCalls = 0;
+    let focusChangedBeforeWithdraw = false;
+    const foreignController = engine.interaction;
+    foreignController.subscribe(() => {
+      if (engine.interaction === foreignController && foreignController.focusedId !== 'n1') {
+        focusChangedBeforeWithdraw = true;
+      }
     });
+    const realFly = engine.flyToEntity.bind(engine);
+    engine.flyToEntity = (...args) => {
+      flyCalls++;
+      return realFly(...args);
+    };
+    // Trigger the already-focused card synchronously before the next frame auto-withdraws it.
+    focusedCard.click();
+    return {
+      hadAOriginally,
+      hasAInForeign,
+      flyCalls,
+      focusChangedBeforeWithdraw,
+      placementNull: engine.placement === null,
+      activeText: document.activeElement?.textContent?.trim() ?? null,
+    };
   }, foreignHarbor());
-  await card.press('Enter');
   await expect(
     page.getByText('Scene unavailable. Choose another preset in Controls.'),
   ).toBeVisible();
   await expect(page.getByRole('button', { name: /Focus prism/ })).toHaveCount(0);
-  expect(await foreignAsset.evaluate((read) => read())).toEqual({
-    focusedId: null,
+  expect(foreignAsset).toEqual({
+    hadAOriginally: true,
+    hasAInForeign: true,
+    flyCalls: 0,
+    focusChangedBeforeWithdraw: false,
     placementNull: true,
+    activeText: 'Controls',
   });
 
   // 8. history.back() to edit=0 and popstate hitting OUT_OF_MEMORY both move lost placement focus to Controls.
@@ -2104,6 +2159,116 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
     'Controls',
   );
+  await page.evaluate(() => {
+    window.appTrace.errors.length = 0;
+  });
+
+  // 9. Foreign ownership symmetry: history.back() after setScene(null)+foreignHarbor, WebGL context loss on
+  //    placement-modes, reentrant popstate inside Assets flyToEntity(), and read-only foreignModes rollback.
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=controls&edit=0');
+  await page.evaluate(() => {
+    history.pushState(history.state, '', location.pathname + location.search + '#back-foreign');
+  });
+  await page.getByLabel('Edit placement').check();
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    engine.setScene(null);
+    engine.setScene(snapshot, {
+      placement: { baseKey: 'foreign-back-harbor', canMove: () => true },
+    });
+    history.back();
+  }, foreignHarbor());
+  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+
+  await openApp(page, 'scene=placement-modes&mode=plan&motion=reduce&drawer=controls');
+  await expect(named(page, 'Cross')).toBeVisible();
+  const lostModesExt = await page.evaluateHandle(() => {
+    const [gl] = window.appTrace.contexts;
+    const ext = gl!.getExtension('WEBGL_lose_context')!;
+    ext.loseContext();
+    return ext;
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('lost');
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    engine.setScene(null);
+    engine.setScene(snapshot, {
+      placement: { baseKey: 'lost-foreign-modes', canMove: () => true },
+    });
+  }, foreignModes);
+  await lostModesExt.evaluate((ext) => ext.restoreContext());
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('ready');
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.losses = 0;
+    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+  });
+  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+  await expect(named(page, 'Cross')).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
+
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
+  const stage6Nav = page.getByRole('button', {
+    name: 'Focus prism · node · Stage 6 · 1 × 1 in scene',
+  });
+  await stage6Nav.focus();
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const realFly = engine.flyToEntity.bind(engine);
+    let navigated = false;
+    engine.flyToEntity = (...args) => {
+      if (!navigated) {
+        navigated = true;
+        engine.flyToEntity = realFly;
+        const ok = realFly(...args);
+        history.replaceState(
+          history.state,
+          '',
+          location.pathname + '?scene=placement&mode=plan&lod=0&motion=reduce&drawer=controls',
+        );
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        window.appTrace.engine!.interaction.setFocus('B');
+        return ok;
+      }
+      return realFly(...args);
+    };
+  });
+  await stage6Nav.press('Enter');
+  expect(await page.evaluate(() => window.appTrace.engine!.interaction.focusedId)).toBe('B');
+
+  await openApp(page, 'scene=placement-modes&mode=plan&motion=reduce&drawer=controls');
+  await expect(named(page, 'Cross')).toBeVisible();
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const wing = engine.interaction.getTarget('wing');
+    if (wing?.kind !== 'container' || wing.storage !== 'snapshot') {
+      throw new Error('Expected snapshot wing container');
+    }
+    const rev = wing.geometryRevision;
+    const readOnlyForeign = {
+      ...snapshot,
+      geometryRevision: rev,
+      chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+    };
+    let armed = true;
+    const stop = engine.interaction.subscribe(() => {
+      if (armed && engine.interaction.getTarget('Harbor')) {
+        armed = false;
+        stop();
+        engine.setScene(readOnlyForeign, { routing: true });
+        throw new Error('rollback foreign modes');
+      }
+    });
+  }, foreignModes);
+  await page.getByLabel('Scene preset').selectOption('placement');
+  await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
+  await expect(named(page, 'Cross')).toHaveCount(0);
   await page.evaluate(() => {
     window.appTrace.errors.length = 0;
   });

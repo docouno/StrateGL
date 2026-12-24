@@ -1401,6 +1401,12 @@ test('commits nested pointerup destination over stale drag move and aborts start
       pointerId = event.pointerId;
     };
     surface.addEventListener('pointerdown', captureId, { capture: true });
+    (
+      window as unknown as {
+        __nestedBgState: () => { nestedFired: boolean };
+        __nestedBgCleanup: () => void;
+      }
+    ).__nestedBgState = () => ({ nestedFired });
     (window as unknown as { __nestedBgCleanup: () => void }).__nestedBgCleanup = () =>
       surface.removeEventListener('pointerdown', captureId, { capture: true });
     engine.setScene(scene, {
@@ -1431,6 +1437,13 @@ test('commits nested pointerup destination over stale drag move and aborts start
   }, background);
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
+  const nestedBgDown = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const state = (
+      window as unknown as { __nestedBgState: () => { nestedFired: boolean } }
+    ).__nestedBgState();
+    return { ...state, activeRightAfterDown: engine.placement!.cancel() };
+  });
   await page.mouse.up();
   const nestedBg = await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
@@ -1441,7 +1454,52 @@ test('commits nested pointerup destination over stale drag move and aborts start
     step();
     return { staleActive, nextBegin, nextCancel };
   });
+  expect(nestedBgDown).toEqual({ nestedFired: true, activeRightAfterDown: false });
   expect(nestedBg).toEqual({ staleActive: false, nextBegin: { ok: true }, nextCancel: true });
+
+  // 3b. Second touch pointerdown on document.body during canMove() aborts direct drag start.
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let touchSent = false;
+    (window as unknown as { __touchSent: () => boolean }).__touchSent = () => touchSent;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          if (!touchSent) {
+            touchSent = true;
+            document.body.dispatchEvent(
+              new PointerEvent('pointerdown', {
+                bubbles: true,
+                cancelable: true,
+                pointerId: 99,
+                pointerType: 'touch',
+                isPrimary: false,
+              }),
+            );
+          }
+          return true;
+        },
+      },
+    });
+    step();
+  });
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(releaseSlot.x, releaseSlot.y);
+  await page.mouse.up();
+  const touchInterrupt = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    return {
+      touchSent: (window as unknown as { __touchSent: () => boolean }).__touchSent(),
+      revision: engine.placement!.revision,
+      staleActive: engine.placement!.cancel(),
+    };
+  });
+  expect(touchInterrupt).toEqual({ touchSent: true, revision: 0, staleActive: false });
 
   // 4. Uncaught throw from onPreview('cancelled') during Shift-pointerdown does not leak startingId.
   const throwCancel = await page.evaluate((pt) => {
@@ -1648,6 +1706,677 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
     expect(result).toEqual({ beforeFrame: 'n2', afterFrame: 'n2' });
   });
 }
+
+test('guards armed capture probes, early rect/focus shifts, release throws, hover exit reentry, and WorldPack drain', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  const start = await point(page, 1.5, 1.5);
+  const freeSlot = await point(page, 1.5, 3.5);
+  const overN1 = await point(page, 3.5, 1.5);
+
+  // 1. Armed begin(): surface capture externalButton.focus() keeps selection ['n1'] and external focus.
+  await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    engine.interaction.select('n1');
+    const began = engine.placement!.begin('n0');
+    if (!began.ok) {
+      throw new Error('Expected begin(n0) to succeed');
+    }
+    step();
+    const ext = document.createElement('button');
+    ext.id = 'ext-capture-focus';
+    ext.textContent = 'ext';
+    document.body.append(ext);
+    surface.addEventListener(
+      'pointerdown',
+      () => {
+        ext.focus();
+      },
+      { capture: true, once: true },
+    );
+  });
+  await page.mouse.move(freeSlot.x, freeSlot.y);
+  await page.mouse.down();
+  await page.mouse.up();
+  const armedFocusShift = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    const activeId = (document.activeElement as HTMLElement | null)?.id ?? null;
+    document.getElementById('ext-capture-focus')?.remove();
+    return {
+      revision: engine.placement!.revision,
+      selection: engine.interaction.selection,
+      activeId,
+      staleActive: engine.placement!.cancel(),
+    };
+  });
+  expect(armedFocusShift).toEqual({
+    revision: 0,
+    selection: ['n1'],
+    activeId: 'ext-capture-focus',
+    staleActive: false,
+  });
+
+  // 2. Armed begin(): synchronous pointercancel in 1st elementFromPoint (window capture targetsSurface) aborts commit.
+  await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const began = engine.placement!.begin('n0');
+    if (!began.ok) {
+      throw new Error('Expected begin(n0) to succeed');
+    }
+    step();
+    let pointerId = 1;
+    let armed = false;
+    let fired = false;
+    const original = document.elementFromPoint.bind(document);
+    (window as unknown as { __armedCancelFired: () => boolean }).__armedCancelFired = () => fired;
+    window.addEventListener(
+      'pointerdown',
+      (event: PointerEvent) => {
+        pointerId = event.pointerId;
+        armed = true;
+      },
+      { capture: true, once: true },
+    );
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = original(x, y);
+      if (armed && !fired) {
+        fired = true;
+        document.elementFromPoint = original;
+        surface.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            bubbles: true,
+            pointerId,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+      }
+      return hit;
+    };
+  });
+  await page.mouse.move(freeSlot.x, freeSlot.y);
+  await page.mouse.down();
+  await page.mouse.up();
+  const armedCancel = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    return {
+      fired: (window as unknown as { __armedCancelFired: () => boolean }).__armedCancelFired(),
+      revision: engine.placement!.revision,
+      staleActive: engine.placement!.cancel(),
+    };
+  });
+  expect(armedCancel).toEqual({ fired: true, revision: 0, staleActive: false });
+
+  // 3. Direct drag: pointercancel and nested pointerdown inside 1st getBoundingClientRect() abort cleanly.
+  for (const mode of ['cancel', 'nested-down'] as const) {
+    await page.evaluate((m) => {
+      const { engine, canvas, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const surface = canvas.parentElement!;
+      let canMoveCalls = 0;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          canMove() {
+            canMoveCalls++;
+            return true;
+          },
+        },
+      });
+      step();
+      const origRect = surface.getBoundingClientRect.bind(surface);
+      let pointerId = 1;
+      let armed = false;
+      let fired = false;
+      (
+        window as unknown as {
+          __rectState: () => { fired: boolean; canMoveCalls: number };
+        }
+      ).__rectState = () => ({ fired, canMoveCalls });
+      surface.addEventListener(
+        'pointerdown',
+        (event: PointerEvent) => {
+          pointerId = event.pointerId;
+          armed = true;
+        },
+        { capture: true, once: true },
+      );
+      Object.defineProperty(surface, 'getBoundingClientRect', {
+        configurable: true,
+        value() {
+          const rect = origRect();
+          if (armed && !fired) {
+            fired = true;
+            delete (surface as unknown as Record<string, unknown>).getBoundingClientRect;
+            if (m === 'cancel') {
+              surface.dispatchEvent(
+                new PointerEvent('pointercancel', {
+                  bubbles: true,
+                  pointerId,
+                  pointerType: 'mouse',
+                  isPrimary: true,
+                }),
+              );
+            } else {
+              surface.dispatchEvent(
+                new PointerEvent('pointerdown', {
+                  bubbles: true,
+                  cancelable: true,
+                  button: 0,
+                  buttons: 1,
+                  clientX: rect.left + 10,
+                  clientY: rect.top + 10,
+                  pointerId: pointerId + 10,
+                  pointerType: 'mouse',
+                  isPrimary: true,
+                }),
+              );
+            }
+          }
+          return rect;
+        },
+      });
+    }, mode);
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(freeSlot.x, freeSlot.y);
+    await page.mouse.up();
+    const rectOutcome = await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      step();
+      step();
+      const info = (
+        window as unknown as {
+          __rectState: () => { fired: boolean; canMoveCalls: number };
+        }
+      ).__rectState();
+      const nextBegin = engine.placement!.begin('n1');
+      const nextCancel = engine.placement!.cancel();
+      step();
+      return { ...info, revision: engine.placement!.revision, nextBegin, nextCancel };
+    });
+    expect(rectOutcome).toEqual({
+      fired: true,
+      canMoveCalls: 0,
+      revision: 0,
+      nextBegin: { ok: true },
+      nextCancel: true,
+    });
+  }
+
+  // 4. Direct drag starting unfocused: externalButton.focus() in 1st elementFromPoint aborts drag and keeps focus.
+  await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const surface = canvas.parentElement!;
+    let canMoveCalls = 0;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove() {
+          canMoveCalls++;
+          return true;
+        },
+      },
+    });
+    step();
+    surface.blur();
+    const ext = document.createElement('button');
+    ext.id = 'ext-first-probe';
+    ext.textContent = 'ext';
+    document.body.append(ext);
+    let armed = false;
+    let fired = false;
+    const original = document.elementFromPoint.bind(document);
+    (
+      window as unknown as {
+        __firstProbeFocus: () => { fired: boolean; canMoveCalls: number };
+      }
+    ).__firstProbeFocus = () => ({ fired, canMoveCalls });
+    surface.addEventListener(
+      'pointerdown',
+      () => {
+        armed = true;
+      },
+      { capture: true, once: true },
+    );
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = original(x, y);
+      if (armed && !fired) {
+        fired = true;
+        document.elementFromPoint = original;
+        ext.focus();
+      }
+      return hit;
+    };
+  });
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(freeSlot.x, freeSlot.y);
+  await page.mouse.up();
+  const firstProbeFocus = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    const info = (
+      window as unknown as {
+        __firstProbeFocus: () => { fired: boolean; canMoveCalls: number };
+      }
+    ).__firstProbeFocus();
+    const activeId = (document.activeElement as HTMLElement | null)?.id ?? null;
+    document.getElementById('ext-first-probe')?.remove();
+    return { ...info, revision: engine.placement!.revision, activeId };
+  });
+  expect(firstProbeFocus).toEqual({
+    fired: true,
+    canMoveCalls: 0,
+    revision: 0,
+    activeId: 'ext-first-probe',
+  });
+
+  // 5. button.blur() in canMove() -> interruptOnFocusChange -> clearHover -> onHoverChange -> begin('n1') survives.
+  await page.mouse.move(start.x, start.y);
+  await step(page);
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const ext = document.createElement('button');
+    ext.id = 'ext-blur-hover';
+    ext.textContent = 'ext';
+    document.body.append(ext);
+    ext.focus();
+    let blurred = false;
+    let beganFromHover: unknown = null;
+    (
+      window as unknown as {
+        __hoverBeginState: () => { blurred: boolean; beganFromHover: unknown };
+      }
+    ).__hoverBeginState = () => ({ blurred, beganFromHover });
+    const stop = engine.interaction.subscribe(() => {
+      if (blurred && engine.interaction.hoveredId === null && beganFromHover === null) {
+        stop();
+        beganFromHover = engine.placement!.begin('n1');
+      }
+    });
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove(id) {
+          if (id === 'n0' && !blurred) {
+            blurred = true;
+            ext.blur();
+          }
+          return true;
+        },
+      },
+    });
+    step();
+  });
+  await page.mouse.move(start.x, start.y);
+  await step(page);
+  await page.mouse.down();
+  const hoverBegin = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const info = (
+      window as unknown as {
+        __hoverBeginState: () => { blurred: boolean; beganFromHover: unknown };
+      }
+    ).__hoverBeginState();
+    const n1StillActive = engine.placement!.cancel();
+    document.getElementById('ext-blur-hover')?.remove();
+    step();
+    return { ...info, n1StillActive };
+  });
+  await page.mouse.up();
+  expect(hoverBegin).toEqual({
+    blurred: true,
+    beganFromHover: { ok: true },
+    n1StillActive: true,
+  });
+
+  // 6. onPreview(null) during pointercancel/blur setting hover 'n2' or begin('n1') is not wiped by clearHover().
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    let mode: 'hover' | 'begin' = 'hover';
+    (window as unknown as { __setCancelMode: (m: 'hover' | 'begin') => void }).__setCancelMode = (
+      m,
+    ) => {
+      mode = m;
+    };
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove: () => true,
+        onPreview(value) {
+          options.onPreview?.(value);
+          if (value === null) {
+            if (mode === 'hover') {
+              engine.interaction.setHover('n2');
+            } else if (mode === 'begin') {
+              mode = 'hover';
+              engine.placement!.begin('n1');
+            }
+          }
+        },
+      },
+    });
+    step();
+  });
+  await drag(page, start, overN1);
+  await step(page);
+  const cancelPreservesHover = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    canvas.parentElement!.blur();
+    step();
+    step();
+    return engine.interaction.hoveredId;
+  });
+  await page.mouse.up();
+  expect(cancelPreservesHover).toBe('n2');
+
+  await page.evaluate(() => {
+    (window as unknown as { __setCancelMode: (m: 'hover' | 'begin') => void }).__setCancelMode(
+      'begin',
+    );
+  });
+  await drag(page, start, overN1);
+  await step(page);
+  const cancelPreservesBegin = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    canvas.parentElement!.blur();
+    step();
+    const stillActive = engine.placement!.cancel();
+    step();
+    return stillActive;
+  });
+  await page.mouse.up();
+  expect(cancelPreservesBegin).toBe(true);
+
+  // 7. exitHover() via gl.isContextLost() calling move()+setHover('n2') keeps 'n2'; prepareHover checks hover.revision.
+  await page.mouse.move(overN1.x, overN1.y);
+  await step(page);
+  const exitAndPrepare = await page.evaluate((pt) => {
+    const { engine, canvas, gl, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const surface = canvas.parentElement!;
+    let setHoverOnMove = false;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove: () => true,
+        onChange() {
+          if (setHoverOnMove) {
+            setHoverOnMove = false;
+            engine.interaction.setHover('n2');
+          }
+        },
+      },
+    });
+    step();
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        clientX: pt.x,
+        clientY: pt.y,
+        pointerId: 1,
+        pointerType: 'mouse',
+      }),
+    );
+    step();
+    const realLost = gl.isContextLost.bind(gl);
+    let armedLost = true;
+    Object.defineProperty(gl, 'isContextLost', {
+      configurable: true,
+      value() {
+        if (armedLost) {
+          armedLost = false;
+          Object.defineProperty(gl, 'isContextLost', { value: realLost });
+          setHoverOnMove = true;
+          engine.placement!.move('n0', { explicitContainerId: 'root', localU: 1, localV: 3 });
+        }
+        return realLost();
+      },
+    });
+    surface.dispatchEvent(
+      new PointerEvent('pointerleave', { bubbles: false, pointerId: 1, pointerType: 'mouse' }),
+    );
+    step();
+    step();
+    const afterExitHover = engine.interaction.hoveredId;
+
+    // prepareHover: elementFromPoint firing pointerleave (not stuck) and setHover('n2') (preserved).
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        clientX: pt.x,
+        clientY: pt.y,
+        pointerId: 1,
+        pointerType: 'mouse',
+      }),
+    );
+    step();
+    engine.setScene(scene, { placement: { ...options, canMove: () => true } });
+    const origEfp = document.elementFromPoint.bind(document);
+    let firedLeave = false;
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = origEfp(x, y);
+      if (!firedLeave) {
+        firedLeave = true;
+        document.elementFromPoint = origEfp;
+        surface.dispatchEvent(
+          new PointerEvent('pointerleave', { bubbles: false, pointerId: 1, pointerType: 'mouse' }),
+        );
+      }
+      return hit;
+    };
+    step();
+    step();
+    const afterPrepareLeave = engine.interaction.hoveredId;
+
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        clientX: pt.x,
+        clientY: pt.y,
+        pointerId: 1,
+        pointerType: 'mouse',
+      }),
+    );
+    step();
+    engine.setScene(scene, { placement: { ...options, canMove: () => true } });
+    let firedSetHover = false;
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = origEfp(x, y);
+      if (!firedSetHover) {
+        firedSetHover = true;
+        document.elementFromPoint = origEfp;
+        surface.dispatchEvent(
+          new PointerEvent('pointerleave', { bubbles: false, pointerId: 1, pointerType: 'mouse' }),
+        );
+        engine.interaction.setHover('n2');
+      }
+      return hit;
+    };
+    step();
+    const afterPrepareStep1 = engine.interaction.hoveredId;
+    step();
+    const afterPrepareSetHover = engine.interaction.hoveredId;
+    return {
+      afterExitHover,
+      firedLeave,
+      afterPrepareLeave,
+      firedSetHover,
+      afterPrepareStep1,
+      afterPrepareSetHover,
+    };
+  }, overN1);
+  expect(exitAndPrepare).toEqual({
+    afterExitHover: 'n2',
+    firedLeave: true,
+    afterPrepareLeave: null,
+    firedSetHover: true,
+    afterPrepareStep1: 'n2',
+    afterPrepareSetHover: 'n2',
+  });
+
+  // 8. Throwing elementFromPoint on pointerup retires drag cleanly without wedging begin('n1').
+  await drag(page, start, freeSlot);
+  await step(page);
+  await page.evaluate(() => {
+    const origEfp = document.elementFromPoint.bind(document);
+    let threw = false;
+    let caught = 0;
+    const onError = (event: ErrorEvent) => {
+      caught++;
+      event.preventDefault();
+    };
+    window.addEventListener('error', onError);
+    (
+      window as unknown as { __releaseThrowDone: () => { threw: boolean; caught: number } }
+    ).__releaseThrowDone = () => {
+      window.removeEventListener('error', onError);
+      return { threw, caught };
+    };
+    document.elementFromPoint = (x: number, y: number) => {
+      if (!threw) {
+        threw = true;
+        document.elementFromPoint = origEfp;
+        throw new Error('release efp boom');
+      }
+      return origEfp(x, y);
+    };
+  });
+  await page.mouse.up();
+  const releaseThrow = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    const info = (
+      window as unknown as { __releaseThrowDone: () => { threw: boolean; caught: number } }
+    ).__releaseThrowDone();
+    const nextBegin = engine.placement!.begin('n1');
+    const nextCancel = engine.placement!.cancel();
+    step();
+    return { ...info, revision: engine.placement!.revision, nextBegin, nextCancel };
+  });
+  expect(releaseThrow).toEqual({
+    threw: true,
+    caught: 1,
+    revision: 0,
+    nextBegin: { ok: true },
+    nextCancel: true,
+  });
+
+  // 9. drain(): setWorldPack(Prisms) inside elementFromPoint preserves click; canPick() clearing queue does not throw.
+  await placementPage(page, { mode: 'isometric', count: 4, enabled: false });
+  const isoN0 = await point(page, 1.5, 1.5, 1.64175);
+  await page.mouse.move(isoN0.x, isoN0.y);
+  await page.mouse.down();
+  await page.evaluate(() => {
+    const { engine, api } = window.runtimeLab;
+    const origEfp = document.elementFromPoint.bind(document);
+    let calls = 0;
+    let swapped = false;
+    (window as unknown as { __packSwap: () => boolean }).__packSwap = () => swapped;
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = origEfp(x, y);
+      // 1st probe is checkTap; 2nd probe is drain().
+      if (++calls === 2) {
+        swapped = true;
+        document.elementFromPoint = origEfp;
+        engine.setWorldPack(api.Prisms);
+      }
+      return hit;
+    };
+  });
+  await page.mouse.up();
+  const packDrain = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    step();
+    return {
+      swapped: (window as unknown as { __packSwap: () => boolean }).__packSwap(),
+      selection: engine.interaction.selection,
+    };
+  });
+  expect(packDrain).toEqual({ swapped: true, selection: ['n0'] });
+
+  await placementPage(page, { count: 4 });
+  const n2Info = await page.evaluate(() => {
+    const slot = window.runtimeLab.engine.placement!.get('n2')!.slot;
+    const occupied = new Set(
+      ['n0', 'n1', 'n2', 'n3'].map((id) => {
+        const s = window.runtimeLab.engine.placement!.get(id)!.slot;
+        return `${s.localU},${s.localV}`;
+      }),
+    );
+    let free = { localU: 1, localV: 3 };
+    for (const candidate of [
+      { localU: 1, localV: 3 },
+      { localU: 3, localV: 3 },
+      { localU: 5, localV: 3 },
+    ]) {
+      if (!occupied.has(`${candidate.localU},${candidate.localV}`)) {
+        free = candidate;
+        break;
+      }
+    }
+    return { u: slot.localU + 0.5, v: slot.localV + 0.5, free };
+  });
+  const n2Pt = await point(page, n2Info.u, n2Info.v);
+  await page.mouse.move(n2Pt.x, n2Pt.y);
+  await page.mouse.down();
+  await page.evaluate((free) => {
+    const { engine, gl } = window.runtimeLab;
+    const realLost = gl.isContextLost.bind(gl);
+    let movedOk = false;
+    let armed = false;
+    let lostAfterTap = 0;
+    const origEfp = document.elementFromPoint.bind(document);
+    (window as unknown as { __drainMoved: () => boolean }).__drainMoved = () => movedOk;
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = origEfp(x, y);
+      if (!armed) {
+        armed = true;
+        document.elementFromPoint = origEfp;
+        Object.defineProperty(gl, 'isContextLost', {
+          configurable: true,
+          value() {
+            // 1st call after checkTap's elementFromPoint is checkTap's post-resolve view();
+            // 2nd call is drain()'s while-condition options.canPick() right before taps.shift().
+            if (++lostAfterTap === 2) {
+              Object.defineProperty(gl, 'isContextLost', { value: realLost });
+              movedOk = engine.placement!.move('n0', {
+                explicitContainerId: 'root',
+                ...free,
+              }).ok;
+            }
+            return realLost();
+          },
+        });
+      }
+      return hit;
+    };
+  }, n2Info.free);
+  await page.mouse.up();
+  const drainCleared = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    return {
+      movedOk: (window as unknown as { __drainMoved: () => boolean }).__drainMoved(),
+      revision: engine.placement!.revision,
+    };
+  });
+  expect(drainCleared).toEqual({ movedOk: true, revision: 1 });
+});
 
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });

@@ -69,6 +69,7 @@ type MousePress = Pick<
 
 interface PlacementInput {
   readonly active: boolean;
+  readonly token: number;
   readonly revision: number;
   begin(nodeId: string): PlacementReason | null;
   press(event: MousePress, hit: PickResult, x: number, y: number): PointerAction | undefined;
@@ -93,6 +94,7 @@ interface Destination {
 }
 
 interface Gesture {
+  readonly token: number;
   readonly scene: ExplicitSceneBinding;
   readonly model: PlacementModel;
   readonly shape: number;
@@ -465,13 +467,22 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (reason) {
       return reason;
     }
+    const startAttempt = ++attempt;
     const camera = input.view();
-    if (!camera || !input.canPick() || scene !== host.scene() || gesture) {
+    if (
+      attempt !== startAttempt ||
+      !camera ||
+      !input.canPick() ||
+      attempt !== startAttempt ||
+      scene !== host.scene() ||
+      gesture
+    ) {
       return 'unavailable';
     }
     const from = model.get(nodeId)!;
     const { slots, containerCount, primaryFragments } = scene.targets;
     const s: Gesture = {
+      token: startAttempt,
       scene,
       model,
       nodeId,
@@ -487,7 +498,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       pointer: press?.pointerId,
       shown: undefined,
     };
-    const startAttempt = ++attempt;
     const canStart = () =>
       attempt === startAttempt &&
       !gesture &&
@@ -539,14 +549,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     const stillShown = () => current(s) && s.shown === intent;
-    // A control may have covered the destination after the button went up.
-    const release = fresh !== undefined ? fresh : sample(s, s.x!, s.y!);
-    const hit = fresh !== undefined ? intent : locate(s, release, stillShown);
-    if (!release || !stillShown() || !sameDestination(intent, hit)) {
-      finish(s, hit.reason ?? 'cancelled');
-      return;
-    }
     try {
+      // A control may have covered the destination after the button went up.
+      const release = fresh !== undefined ? fresh : sample(s, s.x!, s.y!);
+      const hit = fresh !== undefined ? intent : locate(s, release, stillShown);
+      if (!release || !stillShown() || !sameDestination(intent, hit)) {
+        finish(s, hit.reason ?? 'cancelled');
+        return;
+      }
       const result = host.move(s.nodeId, target, {
         // A policy callback can cover either end of the move.
         current: (final) =>
@@ -563,7 +573,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, result.reason);
       }
     } catch (error) {
-      finish(s, 'cancelled');
+      if (current(s)) {
+        try {
+          finish(s, 'cancelled');
+        } catch {
+          // Preserve the original failure that interrupted acceptance.
+        }
+      }
       throw error;
     }
   }
@@ -725,7 +741,19 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           detach();
           return;
         }
-        const sampled = travel(s, x, y, dragging, true);
+        let sampled: ReturnType<typeof travel>;
+        try {
+          sampled = travel(s, x, y, dragging, true);
+        } catch (error) {
+          if (current(s)) {
+            try {
+              finish(s, 'cancelled');
+            } catch {
+              // Preserve the original failure that interrupted release.
+            }
+          }
+          throw error;
+        }
         if (!sampled || !currentStep(s, sampled.step)) {
           return;
         }
@@ -742,6 +770,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   return {
     get active() {
       return !!gesture;
+    },
+    get token() {
+      return gesture ? gesture.token : 0;
     },
     get revision() {
       return revision;

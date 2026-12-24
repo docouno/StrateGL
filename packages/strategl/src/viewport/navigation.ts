@@ -27,7 +27,9 @@ export interface PointerAction {
 interface PointerNavigation<Press> {
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
+  readonly hoverToken: number;
   readonly active: boolean;
+  readonly gestureToken: number;
   readonly keys: SurfaceKeys;
   canNavigate(): boolean;
   size(): { readonly width: number; readonly height: number };
@@ -77,6 +79,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   pointer?: PointerNavigation<Press>,
 ): {
   readonly trackingPress: boolean;
+  starting(id: number): boolean;
   detachContacts(): (() => void) | undefined;
   reset(): void;
   focus(): boolean;
@@ -98,6 +101,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let dragging = false;
   let startingId: number | undefined;
   let secondaryDown: WeakSet<PointerEvent> | undefined;
+  let armedDown: WeakMap<PointerEvent, number> | undefined;
   let press: Press | null = null;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
@@ -232,24 +236,29 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function startTap(event: PointerEvent): Press | null {
+  function watchFocus<T>(fn: () => T): T {
     const root = focusScope();
     const previous = root.activeElement;
     if (previous === surface) {
-      return pointer!.startTap(event);
+      return fn();
     }
     // Before the first surface focus there is no surface blur. Catch even
     // a temporary transfer, then check for blur without a new focus target.
     root.addEventListener('focusin', interruptOnFocusChange, true);
     try {
-      const tap = pointer!.startTap(event);
+      const result = fn();
       if (root.activeElement !== previous) {
         interruptOnFocusChange();
       }
-      return tap;
+      return result;
     } finally {
       root.removeEventListener('focusin', interruptOnFocusChange, true);
     }
+  }
+
+  function startTap(event: PointerEvent): Press | null {
+    const tap = watchFocus(() => pointer!.startTap(event));
+    return startingId === event.pointerId ? tap : null;
   }
 
   // A parent can release or take the pending capture later in pointerdown.
@@ -287,9 +296,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     ) {
       return;
     }
-    if (secondaryDown?.has(event)) {
-      // Capture already interrupted the drag. This contact cannot start
-      // a new tap on the object underneath it.
+    const expectedToken = armedDown?.get(event);
+    if (
+      secondaryDown?.has(event) ||
+      (expectedToken !== undefined && pointer?.gestureToken !== expectedToken)
+    ) {
+      // Capture or an earlier listener already interrupted the gesture.
+      // This contact cannot start a new tap on the object underneath it.
       event.preventDefault();
       return;
     }
@@ -299,19 +312,28 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return;
       }
     }
-    const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     startingId = event.pointerId;
     let allowed: boolean;
     try {
-      allowed = usable(rect) && allowsPoint(x, y, rect);
+      allowed = watchFocus(() => {
+        const rect = surface.getBoundingClientRect();
+        return startingId === event.pointerId && usable(rect) && allowsPoint(x, y, rect);
+      });
     } catch (error) {
       interruptStart(event.pointerId);
       throw error;
     }
-    if (!allowed || startingId !== event.pointerId) {
+    if (
+      !allowed ||
+      startingId !== event.pointerId ||
+      (expectedToken !== undefined && pointer?.gestureToken !== expectedToken)
+    ) {
       if (startingId === event.pointerId) {
         startingId = undefined;
+      } else {
+        // An interruption or focus transfer ended this press before capture.
+        event.preventDefault();
       }
       return;
     }
@@ -331,9 +353,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       throw error;
     }
     if (startingId !== event.pointerId) {
-      if (tap?.action) {
-        pointer!.interrupt();
-      }
       return;
     }
     try {
@@ -649,6 +668,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
+  function clearIfCurrent(hoverToken: number | undefined, gestureToken: number): void {
+    if (
+      pointer &&
+      hoverToken !== undefined &&
+      pointer.hoverToken === hoverToken &&
+      (pointer.gestureToken === 0 || pointer.gestureToken === gestureToken)
+    ) {
+      pointer.clearHover();
+    }
+  }
+
   function cancel(event: PointerEvent): void {
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
@@ -656,9 +686,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       const action = contacts[index]!.action;
       end(index);
       if (action) {
+        const hoverToken = pointer!.hoverToken;
+        const gestureToken = pointer!.gestureToken;
         runBoth(
           () => pointer!.interrupt(),
-          () => pointer?.clearHover(),
+          () => clearIfCurrent(hoverToken, gestureToken),
         );
       } else {
         pointer?.clearHover();
@@ -690,7 +722,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function blur(): void {
-    runBoth(reset, () => pointer?.clearHover());
+    const hoverToken = pointer?.hoverToken;
+    const gestureToken = pointer?.gestureToken ?? 0;
+    runBoth(reset, () => clearIfCurrent(hoverToken, gestureToken));
   }
 
   function wheel(event: WheelEvent): void {
@@ -778,10 +812,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   surface.addEventListener(
     'pointerleave',
     (event) => {
-      interruptStart(event.pointerId);
-      if (contacts.length === 0 && event.pointerType !== 'touch') {
-        pointer?.clearHover();
-      }
+      const hoverToken = pointer?.hoverToken;
+      const gestureToken = pointer?.gestureToken ?? 0;
+      runBoth(
+        () => interruptStart(event.pointerId),
+        () => {
+          if (contacts.length === 0 && event.pointerType !== 'touch') {
+            clearIfCurrent(hoverToken, gestureToken);
+          }
+        },
+      );
     },
     options,
   );
@@ -803,14 +843,49 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     view.addEventListener(
       'pointerdown',
       (event) => {
-        if (pointer.active) {
-          if (contacts.length || startingId !== undefined) {
+        if (startingId !== undefined) {
+          (secondaryDown ??= new WeakSet()).add(event);
+          interruptStart(startingId);
+        } else if (pointer.active) {
+          if (contacts.length || event.pointerType !== 'mouse') {
             (secondaryDown ??= new WeakSet()).add(event);
             pointer.interrupt();
-          } else if (event.pointerType !== 'mouse' || !targetsSurface(event)) {
-            if (event.pointerType !== 'mouse') {
+          } else if (
+            !event.defaultPrevented &&
+            event.button === 0 &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey
+          ) {
+            const token = pointer.gestureToken;
+            startingId = event.pointerId;
+            let hit: boolean;
+            try {
+              hit = watchFocus(() => targetsSurface(event));
+            } catch (error) {
               (secondaryDown ??= new WeakSet()).add(event);
+              try {
+                interruptStart(event.pointerId);
+              } catch {
+                // Preserve the original failure from the capture probe.
+              }
+              throw error;
             }
+            const intact = startingId === event.pointerId && pointer.gestureToken === token;
+            if (startingId === event.pointerId) {
+              startingId = undefined;
+            }
+            if (!intact) {
+              (secondaryDown ??= new WeakSet()).add(event);
+              if (pointer.gestureToken === token) {
+                pointer.interrupt();
+              }
+            } else if (!hit) {
+              pointer.interrupt();
+            } else {
+              (armedDown ??= new WeakMap()).set(event, token);
+            }
+          } else {
             pointer.interrupt();
           }
         }
@@ -828,6 +903,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   return {
     get trackingPress() {
       return press !== null;
+    },
+    starting(id: number) {
+      return startingId === id;
     },
     detachContacts,
     reset,

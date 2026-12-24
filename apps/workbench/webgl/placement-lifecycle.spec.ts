@@ -1094,6 +1094,166 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     const flushDisposeCleaned = flushDisposeHost.childElementCount === 0;
     flushDisposeHost.remove();
 
+    // 6. Pending RAF cancelAnimationFrame during OOM sees revoked explicit scene, and throws still deliver 'failed' and unborrow snapshot.
+    const rafCases: Record<string, unknown> = {};
+    for (const shouldThrow of [false, true]) {
+      const rafHost = document.createElement('div');
+      rafHost.style.width = '320px';
+      rafHost.style.height = '240px';
+      host.parentElement!.append(rafHost);
+      const rafSceneA = layout.packScene(graph);
+      const rafSceneB = layout.packScene(oomGraphB);
+      let resolveRafReady: (() => void) | undefined;
+      const rafReady = new Promise<void>((resolve) => {
+        resolveRafReady = resolve;
+      });
+      let sawFailedState = false;
+      const rafEngine = api.mount(rafHost, {
+        scene: rafSceneA,
+        onStateChange(state) {
+          if (state === 'ready') {
+            resolveRafReady?.();
+          }
+          if (state === 'failed') {
+            sawFailedState = true;
+          }
+        },
+      });
+      if (rafEngine.getStats().state !== 'ready') {
+        await rafReady;
+      }
+      await ticks(2);
+      rafEngine.panBy(1, 0);
+      const rafGl = rafHost.querySelector('canvas')!.getContext('webgl2')!;
+      const realRafErr = rafGl.getError.bind(rafGl);
+      const origCancel = window.cancelAnimationFrame.bind(window);
+      let inspected = false;
+      let cancelSawPlacementNull = false;
+      let cancelSawTargetNull = false;
+      let cancelPatchThrew = false;
+      let threwFromCancel = false;
+      const cancelBoom = new Error('cancel-raf-oom');
+      window.cancelAnimationFrame = (id: number) => {
+        origCancel(id);
+        if (!inspected) {
+          inspected = true;
+          window.cancelAnimationFrame = origCancel;
+          cancelSawPlacementNull = rafEngine.placement === null;
+          cancelSawTargetNull = rafEngine.interaction.getTarget('onlyB') === null;
+          try {
+            rafEngine.patchAttribute('onlyB', 'metric', 0.75);
+          } catch {
+            cancelPatchThrew = true;
+          }
+          if (shouldThrow) {
+            throw cancelBoom;
+          }
+        }
+      };
+      let armRafOom = true;
+      Object.defineProperty(rafGl, 'getError', {
+        configurable: true,
+        value() {
+          if (armRafOom) {
+            armRafOom = false;
+            return rafGl.OUT_OF_MEMORY;
+          }
+          return realRafErr();
+        },
+      });
+      let returnedNull = false;
+      try {
+        returnedNull =
+          rafEngine.setScene(rafSceneB, {
+            placement: { baseKey: 'raf-oom-B', canMove: () => true },
+          }) === null;
+      } catch (error) {
+        threwFromCancel = error === cancelBoom;
+      } finally {
+        window.cancelAnimationFrame = origCancel;
+      }
+      const remountHost = document.createElement('div');
+      remountHost.style.width = '320px';
+      remountHost.style.height = '240px';
+      host.parentElement!.append(remountHost);
+      const remounted = api.mount(remountHost, { scene: rafSceneB });
+      const remountOk = remounted.interaction.getTarget('onlyB') !== null;
+      remounted.dispose();
+      remountHost.remove();
+      rafEngine.dispose();
+      rafHost.remove();
+      rafCases[shouldThrow ? 'throw' : 'inspect'] = {
+        inspected,
+        cancelSawPlacementNull,
+        cancelSawTargetNull,
+        cancelPatchThrew,
+        metricUnchanged: rafSceneB.nodes[0]!.attributes.metric === 0.25,
+        sawFailedState,
+        returnedOrThrew: shouldThrow ? threwFromCancel : returnedNull,
+        remountOk,
+      };
+    }
+
+    // 7. Throwing cancelAnimationFrame inside dispose() still detaches surface, ends preview, and frees host.
+    const disposeRafHost = document.createElement('div');
+    disposeRafHost.style.width = '320px';
+    disposeRafHost.style.height = '240px';
+    host.parentElement!.append(disposeRafHost);
+    let resolveDrReady: (() => void) | undefined;
+    const drReady = new Promise<void>((resolve) => {
+      resolveDrReady = resolve;
+    });
+    let drPreviewNull = false;
+    const drEngine = api.mount(disposeRafHost, {
+      scene: layout.packScene(graph),
+      onStateChange(state) {
+        if (state === 'ready') {
+          resolveDrReady?.();
+        }
+      },
+      placement: {
+        baseKey: 'dispose-raf',
+        canMove: () => true,
+        onPreview(p) {
+          if (p === null) {
+            drPreviewNull = true;
+          }
+        },
+      },
+    });
+    if (drEngine.getStats().state !== 'ready') {
+      await drReady;
+    }
+    await ticks(2);
+    step();
+    step();
+    const drBegan = drEngine.placement!.begin('n0').ok;
+    const origCancelDr = window.cancelAnimationFrame.bind(window);
+    const drBoom = new Error('dispose-cancel-raf');
+    let drArmed = true;
+    let drCaught = false;
+    window.cancelAnimationFrame = (id: number) => {
+      origCancelDr(id);
+      if (drArmed) {
+        drArmed = false;
+        window.cancelAnimationFrame = origCancelDr;
+        throw drBoom;
+      }
+    };
+    try {
+      drEngine.dispose();
+    } catch (error) {
+      drCaught = error === drBoom;
+    } finally {
+      window.cancelAnimationFrame = origCancelDr;
+    }
+    const drState = drEngine.getStats().state;
+    const drEmpty = disposeRafHost.childElementCount === 0;
+    const drRemount = api.mount(disposeRafHost, { scene: layout.packScene(graph) });
+    const drRemountOk = drRemount.getStats().state !== 'disposed';
+    drRemount.dispose();
+    disposeRafHost.remove();
+
     return {
       nestedLostBeforeRestore,
       nestedLostAfterRestore,
@@ -1116,6 +1276,8 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
       disposeCaughtPrimary,
       flushDisposeCaughtPrimary,
       flushDisposeCleaned,
+      rafCases,
+      disposeRaf: { drBegan, drCaught, drPreviewNull, drState, drEmpty, drRemountOk },
     };
   });
 
@@ -1139,6 +1301,36 @@ test('keeps nested onInstall replacements unpublished on loss or OOM, validates 
     disposeCaughtPrimary: true,
     flushDisposeCaughtPrimary: true,
     flushDisposeCleaned: true,
+    rafCases: {
+      inspect: {
+        inspected: true,
+        cancelSawPlacementNull: true,
+        cancelSawTargetNull: true,
+        cancelPatchThrew: true,
+        metricUnchanged: true,
+        sawFailedState: true,
+        returnedOrThrew: true,
+        remountOk: true,
+      },
+      throw: {
+        inspected: true,
+        cancelSawPlacementNull: true,
+        cancelSawTargetNull: true,
+        cancelPatchThrew: true,
+        metricUnchanged: true,
+        sawFailedState: true,
+        returnedOrThrew: true,
+        remountOk: true,
+      },
+    },
+    disposeRaf: {
+      drBegan: true,
+      drCaught: true,
+      drPreviewNull: true,
+      drState: 'disposed',
+      drEmpty: true,
+      drRemountOk: true,
+    },
   });
 });
 

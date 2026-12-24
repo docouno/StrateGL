@@ -174,6 +174,8 @@ export function openSession(
   let previewOwner: EngineInteraction | PyramidNavigation | undefined;
   let syncQueued = false;
   let replacedSheet = false;
+  let replacingPlaced: PlacedSource | null = null;
+  let replacedPlaced = false;
   // Scheduling a frame can run another command on the same document.
   // Moving the camera and choosing a path are independent.
   let revealRequest = 0;
@@ -243,6 +245,11 @@ export function openSession(
         replacedSheet = true;
         return;
       }
+    } else if (changing === 'source' && replacingPlaced) {
+      if (!ownsPlacedSource(replacingPlaced)) {
+        replacedPlaced = true;
+      }
+      return;
     } else if (!currentPlan() && !(prepared?.kind === 'placed' && source?.kind === 'placed')) {
       // A benchmark can release its listeners before a queued check runs.
       return;
@@ -459,6 +466,8 @@ export function openSession(
           if (!current.shown || overview !== current.overview) {
             publish({ ...current, shown: true, overview });
           }
+        } else if (prepared?.kind === 'placed' && canSync() && !ownsPlaced()) {
+          verifyPlaced();
         }
         hud.frame(
           prepared?.kind === 'diagram' ? null : (prepared?.options.lod?.maxInstances ?? null),
@@ -540,7 +549,7 @@ export function openSession(
         observe({ type: 'state', state });
         stateListener?.(state);
         // The selection or path may have changed while WebGL was unavailable.
-        if (verifyPlan() || (currentDemo() && state === 'ready')) {
+        if (verifyPlan() || (prepared?.kind === 'placed' && state === 'ready')) {
           onInteractionChange();
         }
       }
@@ -613,7 +622,10 @@ export function openSession(
     (sourceWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
   ) {
     withdrawPlan(prepared);
-  } else if (currentDemo() && !currentDemo()!.installed) {
+  } else if (
+    prepared.kind === 'placed' &&
+    (sourceWatch?.owner !== engine.interaction || !ownsPlacedSource(prepared))
+  ) {
     unavailable('The scene changed during installation.');
   } else {
     publishInstalled();
@@ -866,6 +878,8 @@ export function openSession(
     const token = owner.installation;
     let graph: GraphInstallation | undefined;
     let notice: string | null = null;
+    replacingPlaced = previous?.kind === 'placed' ? previous : null;
+    replacedPlaced = false;
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
@@ -880,6 +894,8 @@ export function openSession(
       }
     } catch (reason) {
       notice = errorMessage(reason);
+    } finally {
+      replacingPlaced = null;
     }
     if (!live() || prepared !== next) {
       return;
@@ -927,7 +943,10 @@ export function openSession(
             engine.interaction === owner &&
             !engine.placement &&
             !engine.interaction.installation) ||
-          (previous?.kind === 'placed' && ownsPlacedSource(previous)) ||
+          (previous?.kind === 'placed' &&
+            !replacedPlaced &&
+            engine.interaction === owner &&
+            ownsPlacedSource(previous)) ||
           ((previous?.kind === 'graph' || wasPrecomputed) &&
             token &&
             engine.interaction.installation === token) ||
@@ -1269,7 +1288,7 @@ export function openSession(
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
           } else if (saved?.kind === 'placed' && previous?.kind === 'placed') {
-            if (!ownsPlacedSource(saved)) {
+            if (sourceWatch?.owner !== engine.interaction || !ownsPlacedSource(saved)) {
               unavailable(errorMessage(error));
             } else if (saved.demo) {
               publishInstalled(previous.error ?? null);
@@ -1291,6 +1310,8 @@ export function openSession(
         hud.state('unavailable');
         publish({ kind: 'precomputed', state: 'error' });
       }
+    } else if (prepared?.kind === 'placed' && !ownsPlaced()) {
+      unavailable(prepared.demo ? 'The grid was replaced.' : 'The scene was replaced.');
     } else if (renamed && prepared?.kind === 'placed') {
       engine.setLabels(dictionary[settings.names]);
       observeScene(settings, prepared);
@@ -1376,7 +1397,10 @@ export function openSession(
       ) {
         return false;
       }
-      if (source.kind === 'placed' && !ownsPlaced()) {
+      if (!live() || prepared !== owner) {
+        return false;
+      }
+      if (source?.kind === 'placed' && !ownsPlaced()) {
         unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
         return false;
       }
@@ -1385,10 +1409,14 @@ export function openSession(
       const { interaction } = engine;
       if (interaction.focusedId !== id) {
         const notice = interactionError(() => interaction.setFocus(null));
-        if (!live() || prepared !== owner || (source.kind === 'placed' && !ownsPlaced())) {
+        if (!live() || prepared !== owner) {
           return false;
         }
-        if (notice) {
+        if (source?.kind === 'placed' && !ownsPlaced()) {
+          unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
+          return false;
+        }
+        if (notice && source) {
           publish({ ...source, error: 'Notification failed. ' + notice });
         }
       }

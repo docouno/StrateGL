@@ -240,7 +240,12 @@ export function attachRuntimeInput(
     const owner = generation;
     const { x, y } = local;
     const hit = resolve('displayed', x, y);
-    if (!hit || owner !== generation || !options.canResolve()) {
+    if (
+      !hit ||
+      owner !== generation ||
+      !options.canResolve() ||
+      !navigation.starting(event.pointerId)
+    ) {
       return null;
     }
     const id = targetId(hit);
@@ -302,15 +307,27 @@ export function attachRuntimeInput(
     let firstError: unknown;
     try {
       while (!disposed && taps.length && options.canPick()) {
-        // Remove the release before invoking a callback with reentrant input.
-        const tap = taps.shift()!;
+        // canPick() can measure layout and synchronously clear the queue.
+        const tap = taps.shift();
+        if (!tap) {
+          break;
+        }
         const { press, x, y, toggle } = tap;
         if (
           press.generation === generation &&
           allowsPoint(x, y, surface.getBoundingClientRect()) &&
-          press.generation === generation &&
-          options.canPick()
+          press.generation === generation
         ) {
+          if (!options.canPick()) {
+            if (press.generation === generation) {
+              taps.unshift(tap);
+              break;
+            }
+            continue;
+          }
+          if (press.generation !== generation) {
+            continue;
+          }
           const hit = resolve('displayed', local.x, local.y);
           if (!hit || press.generation !== generation) {
             continue;
@@ -350,12 +367,17 @@ export function attachRuntimeInput(
     taps.length = 0;
   }
 
-  function exitHover(notifyPlacement: boolean): void {
-    const hoverToken = hover.revision - generation;
-    const clearToken = pointerClears;
-    pointerKnown = false;
-    hover.pending = true;
+  function clearPointerLocation(): void {
+    if (pointerKnown) {
+      hoverSample++;
+      pointerKnown = false;
+    }
     settledHoverSample = hoverSample;
+  }
+
+  function exitHover(notifyPlacement: boolean, hoverToken: number, clearToken: number): void {
+    clearPointerLocation();
+    hover.pending = true;
     let failed = false;
     let primary: unknown;
     if (notifyPlacement) {
@@ -435,6 +457,9 @@ export function attachRuntimeInput(
     get hoverRevision() {
       return hover.revision;
     },
+    get hoverToken() {
+      return hover.revision - generation;
+    },
     keys,
     canNavigate: () => options.view() !== null,
     size: options.size,
@@ -446,6 +471,9 @@ export function attachRuntimeInput(
     get active() {
       return placement.active;
     },
+    get gestureToken() {
+      return placement.token;
+    },
     checkTap,
     tap(press, x, y, toggle) {
       taps.push({ press, x, y, toggle });
@@ -453,12 +481,32 @@ export function attachRuntimeInput(
     },
     hover(x, y, accepted, mouse) {
       const intent = ++hover.revision;
+      const hoverToken = intent - generation;
+      const clearToken = pointerClears;
+      if (!accepted) {
+        clearPointerLocation();
+      }
       if (!options.view()) {
-        deferHover(accepted, x, y);
+        if (
+          !disposed &&
+          hoverToken === hover.revision - generation &&
+          clearToken === pointerClears
+        ) {
+          deferHover(accepted, x, y);
+        }
         return;
       }
       if (!accepted) {
-        exitHover(mouse);
+        if (
+          !disposed &&
+          hoverToken === hover.revision - generation &&
+          clearToken === pointerClears
+        ) {
+          exitHover(mouse, hoverToken, clearToken);
+        }
+        return;
+      }
+      if (disposed || intent !== hover.revision) {
         return;
       }
       pointerKnown = true;
@@ -478,12 +526,23 @@ export function attachRuntimeInput(
       }
     },
     clearHover() {
-      ++hover.revision;
+      const intent = ++hover.revision;
+      const hoverToken = intent - generation;
+      const clearToken = pointerClears;
+      clearPointerLocation();
       if (!options.view()) {
-        deferHover(false);
+        if (
+          !disposed &&
+          hoverToken === hover.revision - generation &&
+          clearToken === pointerClears
+        ) {
+          deferHover(false);
+        }
         return;
       }
-      exitHover(true);
+      if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
+        exitHover(true, hoverToken, clearToken);
+      }
     },
   });
 
@@ -513,16 +572,22 @@ export function attachRuntimeInput(
       }
       const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
-        return owner === generation && (visibilityChanged || needsHover(null)) ? null : undefined;
+        return owner === generation &&
+          preparedHoverRevision === hover.revision &&
+          (visibilityChanged || needsHover(null))
+          ? null
+          : undefined;
       }
-      if (owner !== generation) {
+      if (owner !== generation || preparedHoverRevision !== hover.revision) {
         return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
       const hit = resolve('candidate', local.x, local.y, needsHit, detail);
-      return owner === generation && hit ? hit : undefined;
+      return owner === generation && preparedHoverRevision === hover.revision && hit
+        ? hit
+        : undefined;
     },
     commit(): void {
       placement.commit();

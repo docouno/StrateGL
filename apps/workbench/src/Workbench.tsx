@@ -349,13 +349,13 @@ export function Workbench({
         if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
-        function focusControlsIfPlacementLost(update: () => void) {
-          const hadPlacementFocus =
+        function focusControlsIfSourceLost(update: () => void) {
+          const hadSourceFocus =
             document.activeElement instanceof Element &&
-            !!document.activeElement.closest('.placement-actions');
+            !!document.activeElement.closest('.placement-actions, .specimen-card');
           flushSync(update);
           if (
-            hadPlacementFocus &&
+            hadSourceFocus &&
             (!document.activeElement || document.activeElement === document.body)
           ) {
             controlsButton.current?.focus({ preventScroll: true });
@@ -367,7 +367,7 @@ export function Workbench({
           hud,
           (state) => {
             if (state === 'failed') {
-              focusControlsIfPlacementLost(() => setBackend(state));
+              focusControlsIfSourceLost(() => setBackend(state));
             } else {
               setBackend(state);
             }
@@ -375,8 +375,8 @@ export function Workbench({
           (next) => {
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
-            if (next?.kind === 'restore-failed') {
-              focusControlsIfPlacementLost(() => setSource(next));
+            if (next?.kind === 'restore-failed' || (!applying.current && !next)) {
+              focusControlsIfSourceLost(() => setSource(next));
             } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               flushSync(() => setSource(next));
             } else {

@@ -1035,6 +1035,25 @@ export function installEngine(
   }
 
   function notifyState(state: RenderBackendState): void {
+    if (state === 'failed') {
+      detachInput(true);
+      discardPresentation();
+      if (attachment) {
+        attachment.canvas.style.visibility = 'hidden';
+      }
+      if (!published || disposed) {
+        runBoth(releaseFailedExplicitScene, stopFrames);
+        return;
+      }
+      mutate(() => {
+        stateNotification = 'failed';
+        runBoth(() => {
+          graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
+          releaseFailedExplicitScene();
+        }, stopFrames);
+      });
+      return;
+    }
     if (state === 'ready') {
       graphHost.onBackendReady();
     } else {
@@ -1045,13 +1064,10 @@ export function installEngine(
         pauseNavigation();
       }
     }
-    if (attachment && (state === 'failed' || (graphHost.active && state !== 'ready'))) {
+    if (attachment && graphHost.active && state !== 'ready') {
       attachment.canvas.style.visibility = 'hidden';
     }
     if (!published || (disposed && state !== 'disposed')) {
-      if (state === 'failed') {
-        releaseFailedExplicitScene();
-      }
       return;
     }
     if (state === 'disposed') {
@@ -1065,9 +1081,6 @@ export function installEngine(
         // A replacement may have arrived before startup or during replay.
         // A subscriber can issue fresh GPU writes only after this handoff.
         publishPendingScene();
-      } else if (state === 'failed') {
-        graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
-        releaseFailedExplicitScene();
       }
     });
   }
@@ -3124,7 +3137,7 @@ export function installEngine(
     placer = undefined;
     pyramid = null;
     detachController().remove();
-    loop.dispose();
+    const activeLoop = loop;
     frameStatus = 'idle';
     deferredSurfaceFrame = false;
     lifecycle.abort('Engine disposed');
@@ -3138,50 +3151,59 @@ export function installEngine(
     }
     onFrame = undefined;
     motion = null;
-    view = null;
     const renderer = backend;
     backend = null;
     runBoth(
       () => {
-        runBoth(
-          () => {
-            if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
-              renderer.batchSceneChunks(() => {
-                edge?.release(renderer);
-                disposeHighlights();
-                previous.release(renderer);
-              }, true);
-            }
-          },
-          () => {
-            const releasingPyramid = revoking.size > 0;
-            runBoth(finishRevocations, () => {
-              // Removing a focused surface fires blur and focusout synchronously.
-              // Its observers must see a disposed engine and a fully revoked map.
-              attached?.surface.remove();
-              if (releasingPyramid) {
-                attached?.canvas.remove();
-              }
-            });
-          },
-        );
+        try {
+          activeLoop.dispose();
+        } finally {
+          view = null;
+        }
       },
-      () => {
+      () =>
         runBoth(
-          () => opening?.stop(),
           () => {
-            terminalError = renderer?.error ?? null;
             runBoth(
-              () => renderer?.dispose(),
-              () =>
-                runBoth(
-                  () => pendingHighlights?.dispose(),
-                  () => runBoth(disposeHighlights, flushInput),
-                ),
+              () => {
+                if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
+                  renderer.batchSceneChunks(() => {
+                    edge?.release(renderer);
+                    disposeHighlights();
+                    previous.release(renderer);
+                  }, true);
+                }
+              },
+              () => {
+                const releasingPyramid = revoking.size > 0;
+                runBoth(finishRevocations, () => {
+                  // Removing a focused surface fires blur and focusout synchronously.
+                  // Its observers must see a disposed engine and a fully revoked map.
+                  attached?.surface.remove();
+                  if (releasingPyramid) {
+                    attached?.canvas.remove();
+                  }
+                });
+              },
             );
           },
-        );
-      },
+          () => {
+            runBoth(
+              () => opening?.stop(),
+              () => {
+                terminalError = renderer?.error ?? null;
+                runBoth(
+                  () => renderer?.dispose(),
+                  () =>
+                    runBoth(
+                      () => pendingHighlights?.dispose(),
+                      () => runBoth(disposeHighlights, flushInput),
+                    ),
+                );
+              },
+            );
+          },
+        ),
     );
   }
 
