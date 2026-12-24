@@ -698,3 +698,9 @@ it('touches the same number of entries for move and undo with 0, 100 or 9000 unr
   expect(trial(100)).toEqual(baseline);
   expect(trial(9000)).toEqual(baseline);
 });
+
+it('normalizes negative-zero initial revision to positive zero', () => {
+  const model = open({ baseKey, revision: -0, patch: { nodePins: [] }, undoOf: null });
+  expect(Object.is(model.revision, 0)).toBe(true);
+  expect(Object.is(model.save().revision, 0)).toBe(true);
+});

@@ -64,8 +64,15 @@ export function PlacementActions({
       return;
     }
     const focused = document.activeElement;
-    if (focused && fieldset.contains(focused) && !focused.matches(':disabled')) {
-      focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (focused && fieldset.contains(focused)) {
+      if (focused.matches(':disabled')) {
+        if (!disabled) {
+          hadFocus.current = false;
+          onFinish();
+        }
+      } else {
+        focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     }
   });
   // Follow each new feedback message or warning without yanking scroll on selection changes.

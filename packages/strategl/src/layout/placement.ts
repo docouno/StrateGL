@@ -315,7 +315,7 @@ export function createPlacement(
       );
       undoOf = Object.freeze({ nodeId, from });
     }
-    revision = saved;
+    revision = saved || 0;
   }
 
   if (initial !== undefined) {

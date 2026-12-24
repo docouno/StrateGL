@@ -1450,7 +1450,9 @@ test('keeps Harbor usable across pre-event context loss, pack switch with nested
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return ext;
   });
-  await page.waitForTimeout(80);
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('lost');
   await extension.evaluate((ext) => ext.restoreContext());
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
@@ -1748,9 +1750,6 @@ test('keeps demo ownership consistent across rejected preset rollbacks, foreign 
   expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
     'Controls',
   );
-  await page.evaluate(() => {
-    window.appTrace.errors.length = 0;
-  });
 });
 
 test('rejects foreign editable grids on non-editable presets/diagrams, refreshes Harbor rollback, and preserves focus on rejected popstate and Reset OOM', async ({
@@ -1990,7 +1989,9 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
     'Controls',
   );
   await page.evaluate(() => {
-    window.appTrace.errors.length = 0;
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.errors = trace.errors.filter((error) => error !== gl!.OUT_OF_MEMORY);
   });
 
   // 6. Delayed (queueMicrotask) foreign editable grid on placement-modes (including setScene(null) controller swap)
@@ -2163,7 +2164,9 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
     'Controls',
   );
   await page.evaluate(() => {
-    window.appTrace.errors.length = 0;
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.errors = trace.errors.filter((error) => error !== gl!.OUT_OF_MEMORY);
   });
 
   // 9. Foreign ownership symmetry: synchronous popstate edit=0 after setScene(null)+foreignHarbor, bare setScene(null)
@@ -2277,9 +2280,6 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   await page.getByLabel('Scene preset').selectOption('placement');
   await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
   await expect(named(page, 'Cross')).toHaveCount(0);
-  await page.evaluate(() => {
-    window.appTrace.errors.length = 0;
-  });
 
   // Assets scroll / setPreviews after engine.setScene(null) withdraws cleanly without uncaught RangeError.
   await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
@@ -2325,4 +2325,119 @@ test('refuses to delete a newer tab layout on Reset after an unreadable startup'
   await named(page, 'Reset placement').click();
   await expect(warning).toContainText('Saved placement changed. Reload to use the latest layout.');
   expect(await raw(page)).toBe('{"newer":true}');
+});
+
+test('recovers DOM focus when edge actions, placement actions, or Assets controls disable or unmount', async ({
+  page,
+}) => {
+  // 1. Focused Choose destination button recovers to map when selection clears, and to Controls on context loss.
+  await openApp(page, plan + controls);
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  const choose = named(page, 'Choose destination');
+  await expect(choose).toBeEnabled();
+  await choose.focus();
+  await page.evaluate(() => window.appTrace.engine!.interaction.clearSelection());
+  await expect(choose).toBeDisabled();
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.getAttribute('role') ?? null))
+    .toBe('application');
+
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('A'));
+  await expect(choose).toBeEnabled();
+  await choose.focus();
+  const ext = await page.evaluateHandle(() => {
+    const [gl] = window.appTrace.contexts;
+    const lost = gl!.getExtension('WEBGL_lose_context')!;
+    lost.loseContext();
+    return lost;
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('lost');
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
+    .toBe('Controls');
+  await ext.evaluate((lost) => lost.restoreContext());
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('ready');
+  await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [gl] = trace.contexts;
+    trace.losses = 0;
+    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+  });
+
+  // 2. Focused .edge-actions button recovers to Controls on terminal WebGL failure (disabled, still mounted).
+  const linkBtn = named(page, 'Link');
+  await linkBtn.focus();
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'clear', {
+      configurable: true,
+      value() {
+        throw new Error('edge fail gl clear');
+      },
+    });
+    window.appTrace.engine!.setTheme('light');
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
+    .toBe('failed');
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
+    .toBe('Controls');
+
+  // 3. Focused Assets <select> recovers to Controls on foreign scene withdrawal,
+  //    and Reset placement encountering foreign replacement lands on Controls (not stripped surface).
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
+  const foreignReset = packScene(
+    layoutGraph({
+      containers: [{ id: 'other', parentId: null }],
+      nodes: [{ id: 'x0', containerId: 'other' }],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const projSelect = page.getByLabel('Preview projection');
+  await projSelect.focus();
+  await page.evaluate((snapshot) => {
+    window.appTrace.engine!.setScene(snapshot, {
+      placement: { baseKey: 'foreign-assets', canMove: () => true },
+    });
+  }, foreignReset);
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
+    .toBe('Controls');
+
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  const foreignReset2 = packScene(
+    layoutGraph({
+      containers: [{ id: 'other', parentId: null }],
+      nodes: [{ id: 'x0', containerId: 'other' }],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    let armed = true;
+    engine.setScene = ((...args: unknown[]) => {
+      const result = real(...(args as Parameters<typeof real>));
+      if (armed && args[0] !== null) {
+        armed = false;
+        engine.setScene = real;
+        real(snapshot, { placement: { baseKey: 'foreign-reset', canMove: () => true } });
+      }
+      return result;
+    }) as typeof engine.setScene;
+  }, foreignReset2);
+  const resetBtn = named(page, 'Reset placement');
+  await resetBtn.focus();
+  await page.keyboard.press('Enter');
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
+    .toBe('Controls');
 });

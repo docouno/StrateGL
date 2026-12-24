@@ -735,6 +735,7 @@ export function attachRuntimeAccessibility(
     targets = index?.view;
     placement = placementVersion(index);
     traversal = undefined;
+    cancelledWithEscape = false;
     fallbackIndex = undefined;
     fallbackScanWork = 0;
     focusedId = null;
@@ -1029,11 +1030,13 @@ export function attachRuntimeAccessibility(
 
   function resetIntent(): void {
     pending = null;
+    cancelledWithEscape = false;
   }
 
   function resetKeyIntent(event: KeyboardEvent): void {
     if (!event.repeat) {
       pending = null;
+      cancelledWithEscape = false;
     }
   }
 

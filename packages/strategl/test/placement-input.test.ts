@@ -615,6 +615,7 @@ it('retires denied or throwing drag when release nests inside canMove, and reche
     ref.drag.move(210, 330, true);
     frame();
     frame();
+    expect(calls).toBe(2);
     expect(editor.revision).toBe(0);
     expect(input.active).toBe(false);
   }
@@ -682,4 +683,50 @@ it('retires denied or throwing drag when release nests inside canMove, and reche
   expect(broken.editor.revision).toBe(0);
   expect(broken.editor.begin('n1')).toEqual({ ok: true });
   expect(broken.editor.cancel()).toBe(true);
+});
+
+it('abandons armed press on Shift or non-primary mouse and resyncs blocked previews on cover or summary collapse', () => {
+  for (const mod of [{ shiftKey: true }, { isPrimary: false }] as const) {
+    const { editor, input, pick, abandon } = mountInput();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    const action = input.press(
+      {
+        pointerId: 11,
+        isPrimary: true,
+        pointerType: 'mouse',
+        shiftKey: false,
+        clientX: 330,
+        clientY: 210,
+        ...mod,
+      },
+      pick(330, 210)!.hit,
+      330,
+      210,
+    );
+    expect(action).toBeUndefined();
+    expect(abandon).toHaveBeenCalledWith(11);
+    expect(input.active).toBe(false);
+  }
+
+  // Stationary blocked target resyncs to unavailable when covered, and drops the X when collapsed to SUMMARY.
+  const { host, editor, input, events, frame, invalidate } = mountInput(0, true);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(330, 210, true);
+  expect(frame()).toBe(10);
+  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  host.visible = false;
+  frame();
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  expect(frame()).toBe(4);
+  invalidate.mockClear();
+  expect(frame()).toBe(4);
+  expect(invalidate).not.toHaveBeenCalled();
+
+  // Leaving surface clears stale coordinates so a subsequent frame stays quiet at 0 FPS.
+  input.hover(330, 210, false);
+  expect(frame()).toBe(4);
+  invalidate.mockClear();
+  expect(frame()).toBe(4);
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(editor.cancel()).toBe(true);
 });

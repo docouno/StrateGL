@@ -1365,7 +1365,12 @@ export function openSession(
     // Both a theme update and the final camera move can revoke the sheet or map.
     if (active && source?.kind === 'diagram' && source.plan === prepared) {
       verifyPlan(source);
-    } else if (active && prepared?.kind === 'placed' && !ownsPlaced()) {
+    } else if (
+      active &&
+      source?.kind === 'placed' &&
+      prepared?.kind === 'placed' &&
+      !ownsPlaced()
+    ) {
       unavailable(prepared.demo ? 'The grid was replaced.' : 'The scene was replaced.');
     }
   }

@@ -54,6 +54,7 @@ interface RuntimeInput {
   readonly hoverPending: boolean;
   recordHover(id: string | null | undefined): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
+  discardHover(): void;
   commit(): void;
   commitMove(notify: () => void): void;
   detach(resetPress: boolean, pending: (() => void)[]): void;
@@ -150,16 +151,21 @@ export function attachRuntimeInput(
       return false;
     }
     const { widthCss, heightCss } = displayed;
-    local.x = ((x - rect.left) * widthCss) / rect.width;
-    local.y = ((y - rect.top) * heightCss) / rect.height;
-    return (
-      local.x >= 0 &&
-      local.y >= 0 &&
-      local.x < widthCss &&
-      local.y < heightCss &&
-      !options.previews.contains(local.x, local.y, candidate !== undefined) &&
-      surfaceOwnsPoint(x, y)
-    );
+    const localX = ((x - rect.left) * widthCss) / rect.width;
+    const localY = ((y - rect.top) * heightCss) / rect.height;
+    if (
+      localX < 0 ||
+      localY < 0 ||
+      localX >= widthCss ||
+      localY >= heightCss ||
+      options.previews.contains(localX, localY, candidate !== undefined) ||
+      !surfaceOwnsPoint(x, y)
+    ) {
+      return false;
+    }
+    local.x = localX;
+    local.y = localY;
+    return true;
   }
 
   function needsHover(id: string | null): boolean {
@@ -197,11 +203,12 @@ export function attachRuntimeInput(
       }
       return;
     }
+    const { x, y } = local;
     if (owner !== generation || intent !== hover.revision || !options.canPick()) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
-    const hit = resolve('displayed', local.x, local.y, needsHover);
+    const hit = resolve('displayed', x, y, needsHover);
     if (owner !== generation || intent !== hover.revision || !options.canResolve()) {
       return;
     }
@@ -231,20 +238,25 @@ export function attachRuntimeInput(
     hover.pending = true;
   }
 
-  function startTap(event: PointerEvent): Press | null {
-    if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
+  function startTap(event: PointerEvent, expectedToken?: number): Press | null {
+    const { x, y } = local;
+    if (
+      !options.canResolve() ||
+      getControllerTargetIndex(controller)?.view?.unsupported ||
+      (expectedToken !== undefined && placement.token !== expectedToken)
+    ) {
       return null;
     }
     // Navigation drops a replaced scene's contact. A shape edit alone
     // still permits panning but leaves no reliable tap target.
     const owner = generation;
-    const { x, y } = local;
     const hit = resolve('displayed', x, y);
     if (
       !hit ||
       owner !== generation ||
       !options.canResolve() ||
-      !navigation.starting(event.pointerId)
+      !navigation.starting(event.pointerId) ||
+      (expectedToken !== undefined && placement.token !== expectedToken)
     ) {
       return null;
     }
@@ -429,10 +441,13 @@ export function attachRuntimeInput(
     sample(clientX, clientY) {
       const owner = generation;
       const rect = surface.getBoundingClientRect();
-      if (!allowsPoint(clientX, clientY, rect) || owner !== generation || !options.canResolve()) {
+      if (!allowsPoint(clientX, clientY, rect)) {
         return null;
       }
       const { x, y } = local;
+      if (owner !== generation || !options.canResolve()) {
+        return null;
+      }
       const hit = resolve('displayed', x, y);
       return hit && owner === generation ? { x, y, hit, rect } : null;
     },
@@ -475,7 +490,10 @@ export function attachRuntimeInput(
     get gestureToken() {
       return placement.token;
     },
-    clearPointer: clearPointerLocation,
+    clearPointer() {
+      pointerClears++;
+      clearPointerLocation();
+    },
     checkTap,
     tap(press, x, y, toggle) {
       taps.push({ press, x, y, toggle });
@@ -524,7 +542,7 @@ export function attachRuntimeInput(
         return;
       }
       if (sampled !== undefined) {
-        if (options.canResolve()) {
+        if (options.canResolve() && !disposed && afterView === hover.revision) {
           publishHover(sampled);
         }
       } else {
@@ -584,16 +602,21 @@ export function attachRuntimeInput(
           ? null
           : undefined;
       }
+      const { x, y } = local;
       if (owner !== generation || preparedHoverRevision !== hover.revision) {
         return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
-      const hit = resolve('candidate', local.x, local.y, needsHit, detail);
+      const hit = resolve('candidate', x, y, needsHit, detail);
       return owner === generation && preparedHoverRevision === hover.revision && hit
         ? hit
         : undefined;
+    },
+    discardHover(): void {
+      preparedHoverRevision = -1;
+      preparedHoverSample = -1;
     },
     commit(): void {
       placement.commit();
@@ -610,17 +633,22 @@ export function attachRuntimeInput(
       }
       navigation.recheck();
       if (taps.length) {
-        const rect = surface.getBoundingClientRect();
-        let kept = 0;
-        for (const tap of taps) {
-          if (checkTap(tap.press, tap.x, tap.y, rect)) {
-            taps[kept++] = tap;
-          } else if (tap.press.generation !== generation) {
-            // A reset already emptied the queue, including earlier kept taps.
-            return;
+        draining = true;
+        try {
+          const rect = surface.getBoundingClientRect();
+          let kept = 0;
+          for (const tap of taps) {
+            if (checkTap(tap.press, tap.x, tap.y, rect)) {
+              taps[kept++] = tap;
+            } else if (tap.press.generation !== generation) {
+              // A reset already emptied the queue, including earlier kept taps.
+              return;
+            }
           }
+          taps.length = kept;
+        } finally {
+          draining = false;
         }
-        taps.length = kept;
       }
     },
     commitMove(notify) {

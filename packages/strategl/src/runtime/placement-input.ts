@@ -108,8 +108,8 @@ interface Gesture {
   phase: 'pressed' | 'drag' | 'armed' | 'choice' | 'released';
   step: number;
   pointer: number | undefined;
-  x?: number;
-  y?: number;
+  x?: number | undefined;
+  y?: number | undefined;
   choice?: Destination;
   intent?: PlacementPreview;
   reported?: PlacementPreview;
@@ -669,6 +669,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
   ): PointerAction | undefined {
     if (event.pointerType !== 'mouse' || !event.isPrimary || event.shiftKey) {
+      if (gesture) {
+        input.abandon(event.pointerId);
+      }
       cancel();
       return;
     }
@@ -795,6 +798,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
         } else {
           s.step++;
+          s.x = s.y = undefined;
           show(s, OUTSIDE);
         }
       }
@@ -825,8 +829,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         ) {
           prepared = s;
           preparedIntent = intent;
-          if (intent && covers(intent, budget)) {
-            const to = intent.target ? s.model.world(intent.target) : undefined;
+          const to =
+            intent?.target && (!intent.reason || openSlot(s, intent.target, view))
+              ? s.model.world(intent.target)
+              : undefined;
+          if (intent && markerCost(!!to, !!intent.reason) <= budget) {
             overlay ??= createPlacementOverlay();
             return overlay(renderer, camera, s.origin, to, !!intent.reason);
           }
@@ -857,15 +864,20 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, 'cancelled');
       } else if (s.shown === s.intent && s.intent) {
         // A later detail cut or a control can hide the stationary target
-        // without pointer travel. Losing it ends this attempt for good.
+        // without pointer travel. Losing a valid target ends this attempt,
+        // while a blocked or outside preview resyncs to what is visible now.
         const intent = s.intent;
-        if (!intent.reason && s.phase !== 'released') {
-          const hit = locate(s, sample(s, s.x!, s.y!), () => current(s) && s.intent === intent);
+        if (s.phase !== 'released' && s.x !== undefined && s.y !== undefined) {
+          const hit = locate(s, sample(s, s.x, s.y), () => current(s) && s.intent === intent);
           if (!current(s) || intent !== s.intent) {
             return;
           }
           if (!sameDestination(intent, hit)) {
-            finish(s, 'cancelled');
+            if (!intent.reason || s.choice) {
+              finish(s, 'cancelled');
+            } else {
+              show(s, hit);
+            }
             return;
           }
         }

@@ -877,8 +877,17 @@ export function createInteractionControllerWithLifetime(
       if (isLive()) {
         flushHighlights();
         if (dirtySubscribe) {
-          for (const refresh of accessibilityListeners) {
-            refresh();
+          for (const refresh of [...accessibilityListeners]) {
+            try {
+              refresh();
+            } catch (error) {
+              try {
+                rejectScene();
+              } catch {
+                // Keep the original description error.
+              }
+              throw error;
+            }
           }
         }
       }

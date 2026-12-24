@@ -141,6 +141,13 @@ async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSigna
   }
 }
 
+const SOURCE_CONTROLS = '.placement-actions, .specimens, .edge-actions';
+
+function focusLost(): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body || active.matches(':disabled');
+}
+
 export function Workbench({
   loadBenchmark = importBenchmark,
 }: {
@@ -154,6 +161,7 @@ export function Workbench({
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [source, setSource] = useState<SourceState>(null);
+  const latestSource = useRef<SourceState>(null);
   const restoreFailed = source?.kind === 'restore-failed';
   const controlsOnly = failed || restoreFailed;
   const graph = source?.kind === 'graph' ? source.state : null;
@@ -200,7 +208,7 @@ export function Workbench({
         const hadPlacementFocus =
           action !== 'reopen' &&
           document.activeElement instanceof Element &&
-          !!document.activeElement.closest('.placement-actions, .specimen-card, .edge-actions');
+          !!document.activeElement.closest(SOURCE_CONTROLS);
         try {
           // Only the overview measures the incoming panel. Keep its contents
           // and the live map's commands mounted until installation succeeds.
@@ -219,7 +227,7 @@ export function Workbench({
             writeLocation(next);
           }
           if (hadPlacementFocus) {
-            if (!document.activeElement || document.activeElement === document.body) {
+            if (focusLost()) {
               controlsButton.current?.focus({ preventScroll: true });
             } else {
               restorePlacementFocus.current = true;
@@ -244,10 +252,7 @@ export function Workbench({
           ) {
             writeLocation(latest.current);
           }
-          if (
-            hadPlacementFocus &&
-            (!document.activeElement || document.activeElement === document.body)
-          ) {
+          if (hadPlacementFocus && focusLost()) {
             controlsButton.current?.focus({ preventScroll: true });
           }
           setError(message);
@@ -276,7 +281,7 @@ export function Workbench({
       return;
     }
     restorePlacementFocus.current = false;
-    if (!document.activeElement || document.activeElement === document.body) {
+    if (focusLost()) {
       controlsButton.current?.focus({ preventScroll: true });
     }
   }, [backend, settings, source]);
@@ -319,7 +324,10 @@ export function Workbench({
 
   const returnFocus = useCallback(() => {
     const unavailableSurface =
-      controlsOnly || !!host.current?.inert || session?.engine.getStats().state === 'failed';
+      controlsOnly ||
+      !!host.current?.inert ||
+      latestSource.current?.kind === 'unavailable' ||
+      session?.engine.getStats().state === 'failed';
     const target = unavailableSurface ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
   }, [controlsOnly, session]);
@@ -352,12 +360,9 @@ export function Workbench({
         function focusControlsIfSourceLost(update: () => void) {
           const hadSourceFocus =
             document.activeElement instanceof Element &&
-            !!document.activeElement.closest('.placement-actions, .specimen-card, .edge-actions');
+            !!document.activeElement.closest(SOURCE_CONTROLS);
           flushSync(update);
-          if (
-            hadSourceFocus &&
-            (!document.activeElement || document.activeElement === document.body)
-          ) {
+          if (hadSourceFocus && focusLost()) {
             controlsButton.current?.focus({ preventScroll: true });
           }
         }
@@ -366,13 +371,14 @@ export function Workbench({
           initial,
           hud,
           (state) => {
-            if (state === 'failed') {
+            if (state === 'failed' || state === 'lost') {
               focusControlsIfSourceLost(() => setBackend(state));
             } else {
               setBackend(state);
             }
           },
           (next) => {
+            latestSource.current = next;
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (next?.kind === 'restore-failed' || (!applying.current && !next)) {

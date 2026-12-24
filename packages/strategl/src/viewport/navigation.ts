@@ -37,7 +37,7 @@ interface PointerNavigation<Press> {
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   /** A null press still allows a drag. */
-  startTap(event: PointerEvent): Press | null;
+  startTap(event: PointerEvent, expectedToken?: number): Press | null;
   interrupt(): void;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
@@ -257,8 +257,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function startTap(event: PointerEvent): Press | null {
-    const tap = watchFocus(() => pointer!.startTap(event));
+  function startTap(event: PointerEvent, expectedToken?: number): Press | null {
+    const tap = watchFocus(() => pointer!.startTap(event, expectedToken));
     return startingId === event.pointerId ? tap : null;
   }
 
@@ -356,7 +356,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     try {
       tap =
         pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
-          ? startTap(event)
+          ? startTap(event, expectedToken)
           : null;
     } catch (error) {
       try {
@@ -369,8 +369,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     if (startingId !== event.pointerId) {
       return;
     }
-    if (expectedToken !== undefined && pointer?.gestureToken === expectedToken && !tap?.action) {
-      interruptStart(event.pointerId);
+    if (expectedToken !== undefined && (!tap?.action || pointer?.gestureToken !== expectedToken)) {
+      if (pointer?.gestureToken === expectedToken || tap?.action) {
+        interruptStart(event.pointerId);
+      } else {
+        startingId = undefined;
+      }
       return;
     }
     try {
@@ -465,7 +469,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
 
   function move(event: PointerEvent): void {
     interruptStart(event.pointerId);
-    const index = contactIndex(event.pointerId);
+    let index = contactIndex(event.pointerId);
     if (index < 0) {
       reportHover(event);
       return;
@@ -474,6 +478,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const valid = usable(rect);
+    index = contacts.indexOf(c);
+    if (index < 0) {
+      return;
+    }
     const oldX = c.x,
       oldY = c.y,
       hadBase = c.valid;
@@ -488,6 +496,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     updateScale(rect);
+    index = contacts.indexOf(c);
+    if (index < 0 || index > 1) {
+      return;
+    }
     const sx = scaleX,
       sy = scaleY;
     if (contacts.length === 1) {
@@ -636,14 +648,22 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       pointer!.checkTap(press, x, y, rect)
         ? press
         : null;
-    if (contacts[index] !== contact) {
+    const live = contacts.indexOf(contact);
+    if (live < 0) {
+      return;
+    }
+    if (live !== index) {
+      end(live);
+      if (contact.action) {
+        pointer!.interrupt();
+      }
       return;
     }
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
     const travel = dragging || crossed;
-    end(index);
+    end(live);
     if (contact.action) {
       if (
         !accepted ||
@@ -874,7 +894,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           (secondaryDown ??= new WeakSet()).add(event);
           interruptStart(startingId);
         } else if (pointer.active) {
-          if (contacts.length || event.pointerType !== 'mouse') {
+          if (
+            contacts.length ||
+            event.pointerType !== 'mouse' ||
+            !event.isPrimary ||
+            event.shiftKey
+          ) {
             (secondaryDown ??= new WeakSet()).add(event);
             pointer.interrupt();
           } else if (

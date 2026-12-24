@@ -64,6 +64,7 @@ vi.mock('../src/runtime/input.js', () => ({
     detach() {},
     reset() {},
     prepareHover() {},
+    discardHover() {},
     recordHover() {},
     commit() {},
     flush() {},

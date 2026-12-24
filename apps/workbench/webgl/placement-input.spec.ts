@@ -1018,9 +1018,15 @@ for (const trigger of ['blur', 'pointercancel'] as const) {
     const result = await page.evaluate((trigger) => {
       const { engine, canvas, step } = window.runtimeLab;
       const surface = canvas.parentElement!;
-      // Catch uncaught DOM listener error so pageerror does not fail the test.
-      const ignore = (event: ErrorEvent) => event.preventDefault();
-      window.addEventListener('error', ignore);
+      // Catch only the injected onPreview error so unexpected errors still fail via pageerror.
+      let caughtCount = 0;
+      const onError = (event: ErrorEvent) => {
+        if (event.error instanceof Error && event.error.message === 'preview threw') {
+          caughtCount++;
+          event.preventDefault();
+        }
+      };
+      window.addEventListener('error', onError);
       try {
         if (trigger === 'blur') {
           const button = document.createElement('button');
@@ -1038,7 +1044,7 @@ for (const trigger of ['blur', 'pointercancel'] as const) {
           );
         }
       } finally {
-        window.removeEventListener('error', ignore);
+        window.removeEventListener('error', onError);
       }
       step();
       step();
@@ -1046,9 +1052,10 @@ for (const trigger of ['blur', 'pointercancel'] as const) {
         hoveredId: engine.interaction.hoveredId,
         active: engine.placement!.cancel(),
         throws: (window as unknown as { __previewThrows: number }).__previewThrows,
+        caughtCount,
       };
     }, trigger);
-    expect(result).toEqual({ hoveredId: null, active: false, throws: 2 });
+    expect(result).toEqual({ hoveredId: null, active: false, throws: 2, caughtCount: 1 });
   });
 }
 
@@ -1119,8 +1126,10 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
           win.__movedResult = null;
           const caught: string[] = [];
           const onError = (event: ErrorEvent) => {
-            caught.push(event.message);
-            event.preventDefault();
+            if (event.error instanceof Error && event.error.message === 'outside threw') {
+              caught.push(event.error.message);
+              event.preventDefault();
+            }
           };
           const prevent = (event: PointerEvent) => event.preventDefault();
           window.addEventListener('error', onError);
@@ -1209,11 +1218,18 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
             outerEscapes++;
           }
         };
-        const onError = (event: ErrorEvent) => event.preventDefault();
+        let caughtEscape = 0;
+        const onError = (event: ErrorEvent) => {
+          if (event.error instanceof Error && event.error.message === 'escape threw') {
+            caughtEscape++;
+            event.preventDefault();
+          }
+        };
         window.addEventListener('keydown', onKey);
         window.addEventListener('error', onError);
         let prevented: boolean;
         let repeatPrevented: boolean;
+        let shiftRepeatPrevented: boolean;
         try {
           const first = new KeyboardEvent('keydown', {
             key: 'Escape',
@@ -1230,6 +1246,24 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
           });
           surface.dispatchEvent(rep);
           repeatPrevented = rep.defaultPrevented;
+          // Non-repeat Shift+Escape resets cancelledWithEscape so a later Escape repeat does not swallow outer keys.
+          engine.interaction.setFocus(null);
+          surface.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'Escape',
+              shiftKey: true,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          const afterShift = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+            repeat: true,
+          });
+          surface.dispatchEvent(afterShift);
+          shiftRepeatPrevented = afterShift.defaultPrevented;
         } finally {
           window.removeEventListener('keydown', onKey);
           window.removeEventListener('error', onError);
@@ -1239,6 +1273,8 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
         return {
           prevented,
           repeatPrevented,
+          shiftRepeatPrevented,
+          caughtEscape,
           outerEscapes,
           active: engine.placement!.cancel(),
           focusedId: engine.interaction.focusedId,
@@ -1247,9 +1283,11 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
       expect(escapeResult).toEqual({
         prevented: true,
         repeatPrevented: true,
-        outerEscapes: 0,
+        shiftRepeatPrevented: false,
+        caughtEscape: 1,
+        outerEscapes: 2,
         active: false,
-        focusedId: 'n0',
+        focusedId: null,
       });
     }
   });
@@ -1328,7 +1366,7 @@ test('commits nested pointerup destination over stale drag move and aborts start
     active: false,
   });
 
-  // 2. Denied or throwing canMove with a nested pointerup must still retire the gesture (revision stays 1).
+  // 2. Denied or throwing canMove with a nested pointerup must still retire the gesture (revision stays 0).
   for (const mode of ['deny', 'throw'] as const) {
     await page.evaluate(
       ({ mode, releaseSlot }) => {
@@ -1341,8 +1379,10 @@ test('commits nested pointerup destination over stale drag move and aborts start
           activePointerId = event.pointerId;
         };
         surface.addEventListener('pointerdown', captureId, { capture: true });
-        (window as unknown as { __nestedCleanup: () => void }).__nestedCleanup = () =>
+        (window as unknown as { __nestedCleanup: () => number }).__nestedCleanup = () => {
           surface.removeEventListener('pointerdown', captureId, { capture: true });
+          return allowCount;
+        };
         engine.setScene(scene, {
           placement: {
             ...options,
@@ -1381,12 +1421,16 @@ test('commits nested pointerup destination over stale drag move and aborts start
     await page.mouse.up();
     const denied = await page.evaluate(() => {
       const { engine, step } = window.runtimeLab;
-      (window as unknown as { __nestedCleanup: () => void }).__nestedCleanup();
+      const allowCount = (window as unknown as { __nestedCleanup: () => number }).__nestedCleanup();
       step();
       step();
-      return { revision: engine.placement!.revision, active: engine.placement!.cancel() };
+      return {
+        allowCount,
+        revision: engine.placement!.revision,
+        active: engine.placement!.cancel(),
+      };
     });
-    expect(denied).toEqual({ revision: 0, active: false });
+    expect(denied).toEqual({ allowCount: 2, revision: 0, active: false });
   }
 
   // 3. Nested background pointerdown inside canMove during drag start leaves no zombie pressed gesture.
@@ -1525,8 +1569,10 @@ test('commits nested pointerup destination over stale drag move and aborts start
     step();
     let caught = 0;
     const onError = (event: ErrorEvent) => {
-      caught++;
-      event.preventDefault();
+      if (event.error instanceof Error && event.error.message === 'cancel preview boom') {
+        caught++;
+        event.preventDefault();
+      }
     };
     window.addEventListener('error', onError);
     try {
@@ -2287,8 +2333,10 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
     let threw = false;
     let caught = 0;
     const onError = (event: ErrorEvent) => {
-      caught++;
-      event.preventDefault();
+      if (event.error instanceof Error && event.error.message === 'release efp boom') {
+        caught++;
+        event.preventDefault();
+      }
     };
     window.addEventListener('error', onError);
     (
@@ -2453,27 +2501,28 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
   });
   expect(drainCleared).toEqual({ movedOk: true, hadCaptureAtHook: false, revision: 1 });
 
-  // 10. Additional fix-21 guards:
-  // (a) Reentrant pointermove during prepareHover() under camera pan schedules follow-up hover against new camera.
+  // 10. Reentrant hover, armed handoff, aborted-frame hover and preview click-through guards:
+  // (a) Same-coordinate reentrant pointermove during prepareHover() under camera pan schedules follow-up hover.
   // (b) Accepted pointermove over n2 when gl.isContextLost() inside options.view() calls move() still hovers n2.
   // (c) Armed begin() cancels on intermediate document capture preventDefault(), and canvas preview !hit marks
   //     secondaryDown so clearing previews in onPreview(null) cannot click through onto n1.
   // (d) Nested pointermove during drain()'s post-allowsPoint canPick() does not clobber local click coordinates.
+  // (e) Armed Shift+Click, non-primary mouse click, and reentrant cancel in startTap() never click through;
+  //     aborted frame prepareHover(), blocked preview cover, and contact removal in move()/up() preserve invariants.
   await placementPage(page, { count: 4 });
   const bgA = await point(page, 0.25, 0.25);
-  const bgB = await point(page, 0.35, 0.35);
   const n0Center = await point(page, 1.5, 1.5);
   const n1Center = await point(page, 3.5, 1.5);
   const n2Loc = await page.evaluate(() => window.runtimeLab.engine.placement!.get('n2')!.slot);
   const n2Center = await point(page, n2Loc.localU + 0.5, n2Loc.localV + 0.5);
 
-  const fix21 = await page.evaluate(
-    ({ bgA, bgB, n0Center, n1Center, n2Center, n2Free }) => {
+  const reentryGuards = await page.evaluate(
+    ({ bgA, n0Center, n1Center, n2Center, n2Free }) => {
       const { engine, canvas, gl, step } = window.runtimeLab;
       const { scene, options } = window.placementLab;
       const surface = canvas.parentElement!;
 
-      // (a) Reentrant pointermove during prepareHover() under pan.
+      // (a) Same-coordinate reentrant pointermove during prepareHover() under pan exercises preparedHoverRevision.
       surface.dispatchEvent(
         new PointerEvent('pointermove', {
           bubbles: true,
@@ -2484,8 +2533,8 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
         }),
       );
       step();
-      // Pan so n0 moves under bgB.
-      engine.panBy(bgB.x - n0Center.x, bgB.y - n0Center.y);
+      // Pan so n0 moves under the exact same bgA coordinates.
+      engine.panBy(bgA.x - n0Center.x, bgA.y - n0Center.y);
       const origEfp = document.elementFromPoint.bind(document);
       let movedDuringPrepare = false;
       document.elementFromPoint = (x: number, y: number) => {
@@ -2496,8 +2545,8 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
           surface.dispatchEvent(
             new PointerEvent('pointermove', {
               bubbles: true,
-              clientX: bgB.x,
-              clientY: bgB.y,
+              clientX: bgA.x,
+              clientY: bgA.y,
               pointerId: 1,
               pointerType: 'mouse',
             }),
@@ -2508,7 +2557,7 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
       step();
       step();
       const hoverAfterPanReentry = engine.interaction.hoveredId;
-      engine.panBy(n0Center.x - bgB.x, n0Center.y - bgB.y);
+      engine.panBy(n0Center.x - bgA.x, n0Center.y - bgA.y);
       step();
 
       // (b) Accepted pointermove over n2 when gl.isContextLost() inside options.view() calls move().
@@ -2644,9 +2693,9 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
         activeAfterPreviewCancel,
       };
     },
-    { bgA, bgB, n0Center, n1Center, n2Center, n2Free: n2Info.free },
+    { bgA, n0Center, n1Center, n2Center, n2Free: n2Info.free },
   );
-  expect(fix21).toEqual({
+  expect(reentryGuards).toEqual({
     movedDuringPrepare: true,
     hoverAfterPanReentry: 'n0',
     moveInViewFired: true,
@@ -2712,6 +2761,347 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
     };
   });
   expect(drainLocal).toEqual({ movedInDrainPick: true, selection: ['n0'] });
+
+  // (e) Armed Shift+Click / non-primary mouse / reentrant startTap cancel, aborted-frame discardHover,
+  //     covered blocked preview resync, and move()/up() contact liveness.
+  await placementPage(page, { count: 4 });
+  const n0Pt = await point(page, 1.5, 1.5);
+  const n1Pt = await point(page, 3.5, 1.5);
+  const n2Pos = await page.evaluate(() => window.runtimeLab.engine.placement!.get('n2')!.slot);
+  const n2Point = await point(page, n2Pos.localU + 0.5, n2Pos.localV + 0.5);
+  const extraGuards = await page.evaluate(
+    ({ n0Pt, n1Pt, n2Point }) => {
+      const { engine, canvas, gl, step } = window.runtimeLab;
+      const surface = canvas.parentElement!;
+      const realLost = gl.isContextLost.bind(gl);
+      const origEfp = document.elementFromPoint.bind(document);
+
+      // 1. Armed Shift+Click and non-primary mouse click on n1 cancel without toggling selection.
+      engine.interaction.select('n0');
+      step();
+      const armedResults: { sel: readonly string[]; active: boolean }[] = [];
+      for (const mod of [{ shiftKey: true }, { isPrimary: false }] as const) {
+        engine.placement!.begin('n0');
+        step();
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n1Pt.x,
+            clientY: n1Pt.y,
+            pointerId: 31,
+            pointerType: 'mouse',
+            isPrimary: true,
+            ...mod,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 0,
+            clientX: n1Pt.x,
+            clientY: n1Pt.y,
+            pointerId: 31,
+            pointerType: 'mouse',
+            isPrimary: true,
+            ...mod,
+          }),
+        );
+        step();
+        armedResults.push({
+          sel: [...engine.interaction.selection],
+          active: engine.placement!.cancel(),
+        });
+      }
+
+      // 2. Reentrant cancel inside startTap() canResolve() aborts armed click without selecting/dragging n1.
+      engine.placement!.begin('n0');
+      step();
+      let cancelInStartTap = false;
+      let lostCalls = 0;
+      Object.defineProperty(gl, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!cancelInStartTap && ++lostCalls === 5) {
+            cancelInStartTap = true;
+            delete (gl as unknown as Record<string, unknown>).isContextLost;
+            engine.placement!.cancel();
+          }
+          return realLost();
+        },
+      });
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          clientX: n1Pt.x,
+          clientY: n1Pt.y,
+          pointerId: 32,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+      delete (gl as unknown as Record<string, unknown>).isContextLost;
+      surface.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 0,
+          clientX: n1Pt.x,
+          clientY: n1Pt.y,
+          pointerId: 32,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+      step();
+      const selectionAfterStartTapCancel = [...engine.interaction.selection];
+      const activeAfterStartTapCancel = engine.placement!.cancel();
+
+      // 3. Aborted frame clears preparedHoverRevision so later programmatic setHover('n2') sticks.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: n0Pt.x,
+          clientY: n0Pt.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      step();
+      engine.panBy(10, 0);
+      let aborted = false;
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = origEfp(x, y);
+        if (!aborted) {
+          aborted = true;
+          document.elementFromPoint = origEfp;
+          engine.panBy(-10, 0);
+        }
+        return hit;
+      };
+      step();
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: n0Pt.x,
+          clientY: n0Pt.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      engine.interaction.setHover('n2');
+      step();
+      step();
+      const hoverAfterAbortedFrame = engine.interaction.hoveredId;
+
+      // 4. Stationary blocked preview over occupied n1 resyncs to unavailable when covered by a preview.
+      const seenReasons: (string | null)[] = [];
+      const { scene, options } = window.placementLab;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          onPreview(p) {
+            options.onPreview?.(p);
+            if (p) {
+              seenReasons.push(p.reason);
+            }
+          },
+        },
+      });
+      step();
+      engine.placement!.begin('n0');
+      step();
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: n1Pt.x,
+          clientY: n1Pt.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      step();
+      const rect = surface.getBoundingClientRect();
+      engine.setPreviews([
+        {
+          key: 'cover-n1',
+          specimenId: engine.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: {
+            x: n1Pt.x - rect.left - 30,
+            y: n1Pt.y - rect.top - 30,
+            width: 60,
+            height: 60,
+          },
+        },
+      ]);
+      step();
+      step();
+      const lastCoverReason = seenReasons.at(-1) ?? null;
+      const idleAfterCover = engine.getStats().idle;
+      engine.setPreviews([]);
+      engine.placement!.cancel();
+      step();
+
+      // 5. Contact removal inside move() getBoundingClientRect() does not throw TypeError,
+      //    and shifted index in up() releases remaining contact capture cleanly.
+      const origRect = surface.getBoundingClientRect.bind(surface);
+      const origSetCap = surface.setPointerCapture.bind(surface);
+      const origRelCap = surface.releasePointerCapture.bind(surface);
+      const origHasCap = surface.hasPointerCapture.bind(surface);
+      const capturedIds = new Set<number>();
+      surface.setPointerCapture = (id: number) => {
+        capturedIds.add(id);
+      };
+      surface.releasePointerCapture = (id: number) => {
+        capturedIds.delete(id);
+      };
+      surface.hasPointerCapture = (id: number) => capturedIds.has(id);
+      let moveRemoved = false;
+      let upShifted = false;
+      let capture52AfterUp: boolean;
+      try {
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n2Point.x,
+            clientY: n2Point.y,
+            pointerId: 41,
+            pointerType: 'touch',
+            isPrimary: true,
+          }),
+        );
+        surface.getBoundingClientRect = () => {
+          if (!moveRemoved) {
+            moveRemoved = true;
+            surface.getBoundingClientRect = origRect;
+            surface.dispatchEvent(
+              new PointerEvent('pointercancel', {
+                bubbles: true,
+                pointerId: 41,
+                pointerType: 'touch',
+                isPrimary: true,
+              }),
+            );
+          }
+          return origRect();
+        };
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            clientX: n2Point.x + 12,
+            clientY: n2Point.y,
+            pointerId: 41,
+            pointerType: 'touch',
+            isPrimary: true,
+          }),
+        );
+        // Shifted contact in up(): press 51 & 52, cancel 51 inside 52's up() getBoundingClientRect().
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n0Pt.x,
+            clientY: n0Pt.y,
+            pointerId: 51,
+            pointerType: 'touch',
+            isPrimary: true,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n1Pt.x,
+            clientY: n1Pt.y,
+            pointerId: 52,
+            pointerType: 'touch',
+            isPrimary: false,
+          }),
+        );
+        surface.getBoundingClientRect = () => {
+          if (!upShifted) {
+            upShifted = true;
+            surface.getBoundingClientRect = origRect;
+            surface.dispatchEvent(
+              new PointerEvent('pointercancel', {
+                bubbles: true,
+                pointerId: 51,
+                pointerType: 'touch',
+                isPrimary: true,
+              }),
+            );
+          }
+          return origRect();
+        };
+        surface.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 0,
+            clientX: n1Pt.x,
+            clientY: n1Pt.y,
+            pointerId: 52,
+            pointerType: 'touch',
+            isPrimary: false,
+          }),
+        );
+        capture52AfterUp = capturedIds.has(52);
+      } finally {
+        surface.getBoundingClientRect = origRect;
+        surface.setPointerCapture = origSetCap;
+        surface.releasePointerCapture = origRelCap;
+        surface.hasPointerCapture = origHasCap;
+      }
+
+      return {
+        armedResults,
+        cancelInStartTap,
+        selectionAfterStartTapCancel,
+        activeAfterStartTapCancel,
+        aborted,
+        hoverAfterAbortedFrame,
+        lastCoverReason,
+        idleAfterCover,
+        moveRemoved,
+        upShifted,
+        capture52AfterUp,
+      };
+    },
+    { n0Pt, n1Pt, n2Point },
+  );
+  expect(extraGuards).toEqual({
+    armedResults: [
+      { sel: ['n0'], active: false },
+      { sel: ['n0'], active: false },
+    ],
+    cancelInStartTap: true,
+    selectionAfterStartTapCancel: ['n0'],
+    activeAfterStartTapCancel: false,
+    aborted: true,
+    hoverAfterAbortedFrame: 'n2',
+    lastCoverReason: 'unavailable',
+    idleAfterCover: true,
+    moveRemoved: true,
+    upShifted: true,
+    capture52AfterUp: false,
+  });
 });
 
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {

@@ -2181,3 +2181,193 @@ test('drops queued releases across a change of view, pack or installation', asyn
     expect(check, change).toEqual({ changes: 0, active: false, revision: 0 });
   }
 });
+
+test('fits offline installs after onInstall throw, revokes failing offline describeTarget once, and flushes cancelled previews before deferred resize frames', async ({
+  page,
+}) => {
+  // 1. Offline setScene with throwing onInstall still applies fitBounds for sceneB after restore.
+  await placementPage(page);
+  const offlineFit = await page.evaluate(async () => {
+    const { engine, gl, layout, step, ticks } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const farLayout = layout.layoutGraph(
+      {
+        containers: [{ id: 'far', parentId: null }],
+        nodes: [{ id: 'f0', containerId: 'far' }],
+        landmarks: [],
+        edges: [],
+      },
+      { origin: { u: 200, v: 200 }, minFreeSlots: 4 },
+    );
+    const farScene = layout.packScene(farLayout);
+    engine.setScene(null);
+    ext.loseContext();
+    await ticks(3);
+    let threwInstall = false;
+    try {
+      engine.setScene(farScene, {
+        placement: {
+          baseKey: 'far-offline',
+          canMove: () => true,
+          onInstall() {
+            throw new Error('offline onInstall boom');
+          },
+        },
+      });
+    } catch (error) {
+      threwInstall = error instanceof Error && error.message === 'offline onInstall boom';
+    }
+    ext.restoreContext();
+    for (let i = 0; i < 60 && engine.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    step();
+    const projected = engine.project(201.5, 201.5, 0, { x: 0, y: 0 });
+    engine.setScene(scene, { placement: options });
+    step();
+    return { threwInstall, x: projected.x, y: projected.y };
+  });
+  expect(offlineFit.threwInstall).toBe(true);
+  expect(offlineFit.x).toBeGreaterThan(50);
+  expect(offlineFit.x).toBeLessThan(590);
+  expect(offlineFit.y).toBeGreaterThan(50);
+  expect(offlineFit.y).toBeLessThan(370);
+
+  // 2. Offline reopen with throwing accessibility.describeTarget revokes immediately and calls describeTarget once.
+  const offlineDescribe = await page.evaluate(async () => {
+    const { api, host, layout, ticks } = window.runtimeLab;
+    const { graph } = window.placementLab;
+    const localScene = layout.packScene(graph, { geometryRevision: 18 });
+    const box = document.createElement('div');
+    box.style.width = '320px';
+    box.style.height = '240px';
+    host.parentElement!.append(box);
+    let describeCalls = 0;
+    const local = api.mount(box, {
+      scene: localScene,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          if (target.id === 'n0') {
+            describeCalls++;
+            throw new Error('offline describe boom');
+          }
+          return target.id;
+        },
+      },
+    });
+    const canvas = box.querySelector('canvas')!;
+    const gl = canvas.getContext('webgl2')!;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local.setScene(null);
+    ext.loseContext();
+    await ticks(3);
+    let threw = false;
+    try {
+      local.setScene(localScene, {
+        placement: {
+          baseKey: 'offline-describe',
+          canMove: () => true,
+          onInstall() {
+            local.interaction.setFocus('n0');
+          },
+        },
+      });
+    } catch (error) {
+      threw = error instanceof Error && error.message === 'offline describe boom';
+    }
+    const placementAfterThrow = local.placement;
+    ext.restoreContext();
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(4);
+    const finalCalls = describeCalls;
+    local.dispose();
+    box.remove();
+    return { threw, revoked: placementAfterThrow === null, finalCalls };
+  });
+  expect(offlineDescribe).toEqual({ threw: true, revoked: true, finalCalls: 1 });
+
+  // 3. Deferred resize frame flushes cancelled preview BEFORE onFrame (and even when onFrame throws).
+  const resizeOrder = await page.evaluate(async () => {
+    const { api, host, layout, step, ticks } = window.runtimeLab;
+    const small = layout.layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    });
+    const localScene = layout.packScene(small, { geometryRevision: 19 });
+    const box = document.createElement('div');
+    Object.assign(box.style, {
+      position: 'fixed',
+      left: '0',
+      top: '0',
+      width: '400px',
+      height: '300px',
+      zIndex: '10',
+    });
+    host.parentElement!.append(box);
+    const order: string[] = [];
+    let throwOnFrame = false;
+    const local = api.mount(box, {
+      scene: localScene,
+      viewMode: 'plan',
+      placement: {
+        baseKey: 'resize-order',
+        canMove: () => true,
+        onPreview(p) {
+          if (p === null) {
+            order.push('preview:null');
+          } else if (p.reason === 'cancelled') {
+            order.push('preview:cancelled');
+          }
+        },
+      },
+      onFrame() {
+        if (throwOnFrame) {
+          order.push('frame');
+          throwOnFrame = false;
+          throw new Error('resize frame boom');
+        }
+      },
+    });
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    const began = local.placement!.begin('n0');
+    // Resize synchronously to trigger deferredSurfaceFrame on the next tick, then let ResizeObserver fire.
+    box.style.width = '340px';
+    step();
+    throwOnFrame = true;
+    let caughtFrame = 0;
+    const onError = (event: ErrorEvent) => {
+      if (event.error instanceof Error && event.error.message === 'resize frame boom') {
+        caughtFrame++;
+        event.preventDefault();
+      }
+    };
+    window.addEventListener('error', onError);
+    for (let i = 0; i < 10 && order.length < 3; i++) {
+      await ticks(1);
+    }
+    window.removeEventListener('error', onError);
+    local.dispose();
+    box.remove();
+    return { began, order, caughtFrame };
+  });
+  expect(resizeOrder.began).toEqual({ ok: true });
+  expect(resizeOrder.order.slice(0, 3)).toEqual(['preview:cancelled', 'preview:null', 'frame']);
+  expect(resizeOrder.caughtFrame).toBe(1);
+});

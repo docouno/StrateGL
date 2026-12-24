@@ -1293,28 +1293,37 @@ export function installEngine(
     }
     resizeAnchor = null;
     camera.resize(width, height);
-    if (!width || !height) {
-      discardPresentation();
-      stopFrames();
-      pauseNavigation();
-      if (graphHost.active) {
-        attachment!.canvas.style.visibility = 'hidden';
+    function afterResize(): void {
+      if (disposed) {
+        return;
+      }
+      if (deferredSurfaceFrame) {
+        deferredSurfaceFrame = false;
+        frame(clock.now());
+      } else if (wasAwaiting && frameStatus !== 'idle') {
+        invalidate();
+      } else if (wasAwaiting && presentedView()) {
+        input?.flush(true);
       }
     }
-    try {
-      applyFit();
-    } finally {
-      awaitingSurfaceSize = false;
-    }
-    if (deferredSurfaceFrame) {
-      deferredSurfaceFrame = false;
-      frame(clock.now());
-    } else if (wasAwaiting && frameStatus !== 'idle') {
-      invalidate();
-    } else if (wasAwaiting && presentedView()) {
-      input?.flush(true);
-    }
-    flushInput();
+    runBoth(
+      () => {
+        try {
+          if (!width || !height) {
+            discardPresentation();
+            stopFrames();
+            pauseNavigation();
+            if (graphHost.active) {
+              attachment!.canvas.style.visibility = 'hidden';
+            }
+          }
+          applyFit();
+        } finally {
+          awaitingSurfaceSize = false;
+        }
+      },
+      () => runBoth(flushInput, afterResize),
+    );
   }
 
   function applyMotion(): void {
@@ -2084,6 +2093,7 @@ export function installEngine(
       }
       if (!committedFrame) {
         placer?.discard();
+        input?.discardHover();
       }
       if (nextMap && staging === nextMap) {
         // A text-only interruption leaves immutable pages valid for the retry.
@@ -2578,6 +2588,7 @@ export function installEngine(
       if (!targets) {
         nextHighlights.sync(getHighlightTargets(controller));
       }
+      let notifyOffline: (() => void) | undefined;
       if (!changingPack) {
         // Contours belong to the same upload. When the renderer is still
         // starting or its context is already lost, update the active item
@@ -2590,7 +2601,7 @@ export function installEngine(
           presentation!.flushHighlights();
         } else {
           const active = presentation!;
-          runBoth(deliverInstalled, () => active.flush());
+          notifyOffline = () => runBoth(deliverInstalled, () => active.flush());
         }
       }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
@@ -2598,6 +2609,9 @@ export function installEngine(
       }
       if (current()) {
         invalidate();
+      }
+      if (notifyOffline && current()) {
+        notifyOffline();
       }
     }
 

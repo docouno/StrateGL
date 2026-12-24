@@ -45,6 +45,9 @@ it('scopes placement to one preset independently of the projection', () => {
     ...defaultSettings,
     scene: 'shared-corridors',
   });
+  expect(
+    serializeSettings({ ...parseSettings('?scene=placement&edit=0&lod=0'), scene: 'nested-graph' }),
+  ).toBe('?scene=nested-graph');
 });
 
 it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed'])(

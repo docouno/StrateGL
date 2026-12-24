@@ -389,6 +389,28 @@ it('still applies a queued navigation after a rejected snapshot', () => {
   session.dispose();
 });
 
+it('does not mark a superseded placed installation unavailable before applying the queued scene', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockClear();
+  engine.setScene.mockImplementationOnce((scene) => {
+    present(scene as runtime.SceneSnapshot | null);
+    session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+    return null;
+  });
+  session.apply({ ...settings, scene: 'multi-footprint' });
+  expect(onSource.mock.calls.flatMap(([source]) => (source ? [source.kind] : []))).toEqual([
+    'placed',
+  ]);
+  expect(engine.setScene.mock.calls.some(([scene]) => scene === null)).toBe(false);
+  expect(engine.setScene.mock.lastCall![1]).toHaveProperty('labels.0');
+  session.dispose();
+});
+
 it('rejects a graph whose token changed before setGraph returned', () => {
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));

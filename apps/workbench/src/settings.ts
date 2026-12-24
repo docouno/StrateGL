@@ -150,7 +150,10 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
-    if (key === 'placement' && settings.scene !== 'placement-modes') {
+    if (
+      (key === 'placement' && settings.scene !== 'placement-modes') ||
+      ((key === 'edit' || key === 'lod') && settings.scene !== 'placement')
+    ) {
       continue;
     }
     const value = encode(key === 'mode' && isPlan(settings.scene) ? 'plan' : settings[key]);
