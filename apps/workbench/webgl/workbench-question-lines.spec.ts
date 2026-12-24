@@ -296,6 +296,47 @@ test('discards all stale endpoints when the surface changes during a hit', async
   expect((await frame(page)).stats.frameId).toBe(current.stats.frameId);
 });
 
+function displayedEnd(line: SVGLineElement) {
+  const point = line.getPointAtLength(line.getTotalLength()).matrixTransform(line.getScreenCTM()!);
+  return { x: point.x, y: point.y };
+}
+
+test('shares the map content box with lines, the selection and the handle', async ({ page }) => {
+  await enable(page);
+  const host = page.locator('.graph-host');
+  await host.evaluate((el: HTMLElement) => {
+    el.style.padding = '12px 0 12px 120px';
+  });
+  await page.waitForFunction(() => window.appTrace.engine!.getPresentedCamera()?.widthCss === 1160);
+  await waitIdle(page);
+  await button(page, 'Box select').click();
+  await page.mouse.move(660, 580);
+  await page.mouse.down();
+  await page.mouse.move(710, 630);
+  const box = (await page.locator('.question-box').boundingBox())!;
+  await page.mouse.up();
+  expect((await saved(page)).targets).toEqual(['depot']);
+  await lines(page).check();
+  const end = await page.locator('.question-lines line').evaluate(displayedEnd);
+  await page.mouse.click(end.x, end.y);
+  await waitIdle(page);
+  expect(await page.evaluate(() => window.appTrace.lastHit?.id)).toBe('depot');
+  expect(box.x).toBeCloseTo(660, 1);
+  expect(box.y).toBeCloseTo(580, 1);
+  await drag(page, await center(page), { x: 180, y: 200 });
+  const pin = await center(page);
+  expect(pin.x).toBeCloseTo(180, 1);
+  expect(pin.y).toBeCloseTo(200, 1);
+  await host.evaluate((el: HTMLElement) => {
+    el.hidden = true;
+  });
+  await expect(host).toBeHidden();
+  await host.evaluate((el: HTMLElement) => {
+    el.hidden = false;
+  });
+  await expect(marker(page)).toBeVisible();
+});
+
 test('keeps links aligned through host transforms and a withdrawn resize without a new frame', async ({
   page,
 }) => {
@@ -315,10 +356,7 @@ test('keeps links aligned through host transforms and a withdrawn resize without
   const pin = await center(page);
   expect(pin.x).toBeCloseTo(594, 1);
   expect(pin.y).toBeCloseTo(390, 1);
-  const end = await page.locator('.question-lines line').evaluate((el: SVGLineElement) => {
-    const point = el.getPointAtLength(el.getTotalLength()).matrixTransform(el.getScreenCTM()!);
-    return { x: point.x, y: point.y };
-  });
+  const end = await page.locator('.question-lines line').evaluate(displayedEnd);
   expect(end.x).toBeCloseTo(rect.x + hall.x * 0.7, 1);
   expect(end.y).toBeCloseTo(rect.y + hall.y * 0.8, 1);
   async function withdrawResize() {

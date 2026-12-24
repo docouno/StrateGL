@@ -90,6 +90,12 @@ main:has(.question-layer[data-short]) {
   border-radius: 6px;
   padding: 6px 10px;
 }
+/* Use the surface's grid cell as the containing block. Absolute insets
+   against the host alone would include its padding. */
+.graph-host:not([hidden]):has(> .question-layer) {
+  display: grid;
+  grid-template: 100% / 100%;
+}
 .question-layer,
 .question-lines,
 .question-field {
@@ -99,6 +105,7 @@ main:has(.question-layer[data-short]) {
   pointer-events: none;
 }
 .question-layer {
+  grid-area: 1 / 1 / 2 / 2;
   z-index: 1;
   --paper: #ffdfa3;
   --ink: #342913;
