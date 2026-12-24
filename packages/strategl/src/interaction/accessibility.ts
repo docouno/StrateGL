@@ -1152,7 +1152,13 @@ export function attachRuntimeAccessibility(
       case 'Escape': {
         if (unmodified && cancelPlacement) {
           if (!repeat) {
-            cancelledWithEscape = cancelPlacement();
+            try {
+              cancelledWithEscape = cancelPlacement();
+            } catch (error) {
+              cancelledWithEscape = true;
+              event.preventDefault();
+              throw error;
+            }
           }
           if (cancelledWithEscape) {
             event.preventDefault();

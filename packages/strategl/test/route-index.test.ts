@@ -540,3 +540,44 @@ describe('deep separated paths at a large origin', () => {
     expect(exercise(24, 'v', sizes, true).cost).toEqual([118, 4]);
   });
 });
+
+it('validates dense and sparse reserve slots independently across multiple leaves', () => {
+  const layout = layoutGraph(
+    {
+      containers: [
+        { id: 'r', parentId: null },
+        { id: 'a', parentId: 'r' },
+        { id: 'b', parentId: 'r' },
+      ],
+      nodes: [
+        { id: 'a0', containerId: 'a' },
+        { id: 'a1', containerId: 'a' },
+        { id: 'b0', containerId: 'b' },
+        { id: 'b1', containerId: 'b' },
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 4 },
+  );
+  const gridA = layout.leaves.find((leaf) => leaf.logicalContainerId === 'a')!.grid!;
+  const gridB = layout.leaves.find((leaf) => leaf.logicalContainerId === 'b')!.grid!;
+  const reserveA = { u: gridA.u + 2 * (gridA.columns - 1), v: gridA.v + 2 * (gridA.rows - 1) };
+  const reserveB = { u: gridB.u + 2 * (gridB.columns - 1), v: gridB.v + 2 * (gridB.rows - 1) };
+  const withPlacements = (patches: Record<string, { u: number; v: number }>) => ({
+    ...layout,
+    scene: {
+      ...layout.scene,
+      placements: layout.scene.placements.map((row) =>
+        patches[row.entityId] ? { ...row, ...patches[row.entityId] } : row,
+      ),
+    },
+  });
+  expect(() => prepareRouteIndex(withPlacements({ a1: reserveA, b1: reserveB }))).not.toThrow();
+  expect(() => prepareRouteIndex(withPlacements({ a0: reserveA, a1: reserveA }))).toThrow(
+    'Invalid routing slot',
+  );
+  expect(() => prepareRouteIndex(withPlacements({ b1: { u: gridB.u, v: gridB.v } }))).toThrow(
+    'Invalid routing slot',
+  );
+});

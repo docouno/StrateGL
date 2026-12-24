@@ -705,12 +705,22 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       prepared = undefined;
       preparedIntent = undefined;
-      if (s && current(s) && sourceVisible(input, s, camera, view, detail, true)) {
+      if (
+        s &&
+        current(s) &&
+        sourceVisible(input, s, camera, view, detail, true) &&
+        gesture === s &&
+        current(s)
+      ) {
         const intent = s.intent;
         if (
           !intent?.target ||
           intent.reason ||
-          (openSlot(s, intent.target, view) && targetVisible(s, intent.target, true))
+          (openSlot(s, intent.target, view) &&
+            targetVisible(s, intent.target, true) &&
+            gesture === s &&
+            current(s) &&
+            s.intent === intent)
         ) {
           prepared = s;
           preparedIntent = intent;
@@ -721,7 +731,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
         }
       }
-      overlay?.(renderer);
+      if (!gesture || gesture === s) {
+        overlay?.(renderer);
+      }
       return;
     },
     commit() {

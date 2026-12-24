@@ -318,13 +318,25 @@ export function Workbench({
         if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
+        function focusControlsIfPlacementLost(update: () => void) {
+          const hadPlacementFocus =
+            document.activeElement instanceof Element &&
+            !!document.activeElement.closest('.placement-actions');
+          flushSync(update);
+          if (
+            hadPlacementFocus &&
+            (!document.activeElement || document.activeElement === document.body)
+          ) {
+            controlsButton.current?.focus({ preventScroll: true });
+          }
+        }
         owned = openSession(
           host.current,
           initial,
           hud,
           (state) => {
             if (state === 'failed') {
-              flushSync(() => setBackend(state));
+              focusControlsIfPlacementLost(() => setBackend(state));
             } else {
               setBackend(state);
             }
@@ -332,7 +344,9 @@ export function Workbench({
           (next) => {
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
-            if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
+            if (next?.kind === 'restore-failed') {
+              focusControlsIfPlacementLost(() => setSource(next));
+            } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               flushSync(() => setSource(next));
             } else {
               setSource(next);
@@ -409,13 +423,20 @@ export function Workbench({
       ) {
         return;
       }
-      if (
-        event.key === 'Escape' &&
-        session?.engine.placement &&
-        (event.repeat || session.engine.placement.cancel())
-      ) {
-        event.preventDefault();
-        return;
+      if (event.key === 'Escape' && session?.engine.placement) {
+        if (event.repeat) {
+          event.preventDefault();
+          return;
+        }
+        try {
+          if (session.engine.placement.cancel()) {
+            event.preventDefault();
+            return;
+          }
+        } catch (error) {
+          event.preventDefault();
+          throw error;
+        }
       }
       const drawer = visibleDrawer(latest.current, controlsOnly);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
@@ -619,7 +640,7 @@ export function Workbench({
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
       onBegin={closeNarrowPanel}
-      onReset={() => session.apply(latest.current, 'reopen')}
+      onReset={() => change({}, 'reopen')}
       onFinish={returnFocus}
     />
   );

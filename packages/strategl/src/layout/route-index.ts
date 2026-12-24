@@ -341,6 +341,7 @@ export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, u: number, v:
 
 interface LeafCheck {
   readonly leaf: LayoutLeaf;
+  readonly offset: number;
   units: number;
   seen?: Set<number>;
   sites?: Box[];
@@ -371,7 +372,7 @@ export function buildRouteEnds(
     const id = leaf.logicalContainerId;
     check(getPrimary(id) !== undefined, 'Unknown leaf owner');
     check(!blocks.has(id), `Duplicate physical block: ${id}`);
-    blocks.set(id, { leaf, units: 0 });
+    blocks.set(id, { leaf, offset: slotCount, units: 0 });
     slotCount += leaf.grid?.occupied ?? 0;
   }
   // Bound the slot table by actual objects before allocating from grid metadata.
@@ -509,6 +510,7 @@ export function buildRouteEnds(
     }
   }
 
+  const occupied = new Uint8Array(slotCount);
   visitObjects((id, containerId, u, v, spanU, spanV, baseZ, ports) => {
     const block = blocks.get(containerId);
     check(block !== undefined && baseZ === 0, 'Expected a grounded object in a leaf');
@@ -528,9 +530,16 @@ export function buildRouteEnds(
     const grid = block.leaf.grid;
     check(grid !== null, 'Missing routing grid');
     const slot = routingSlot(grid, u, v);
-    const seen = (block.seen ??= new Set());
-    check(slot >= 0 && !seen.has(slot), 'Invalid routing slot');
-    seen.add(slot);
+    check(slot >= 0, 'Invalid routing slot');
+    if (slot < grid.occupied) {
+      const index = block.offset + slot;
+      check(occupied[index] === 0, 'Invalid routing slot');
+      occupied[index] = 1;
+    } else {
+      const seen = (block.seen ??= new Set());
+      check(!seen.has(slot), 'Invalid routing slot');
+      seen.add(slot);
+    }
     block.units++;
   });
 

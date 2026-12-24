@@ -119,3 +119,55 @@ for (const adaptive of [false, true]) {
     expect(result.labels).toBeGreaterThan(0);
   });
 }
+
+for (const adaptive of [false, true]) {
+  test(`does not register a stale marker when visibility probing replaces the scene, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, adaptive });
+    const base = await page.evaluate(() => {
+      const { engine, area, step } = window.runtimeLab;
+      step();
+      return [1.5, 3.5].map((u) => {
+        const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+        return area(x - 28, y - 28, 56, 56);
+      });
+    });
+    const replaced = await page.evaluate((adaptive) => {
+      const { engine, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const root = scene.fragments[0]!;
+      let triggered = false;
+      engine.placement!.begin('n0');
+      const original = document.elementFromPoint.bind(document);
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = original(x, y);
+        document.elementFromPoint = original;
+        triggered = true;
+        engine.setScene(null);
+        engine.setScene(scene, {
+          placement: options,
+          routing: true,
+          ...(adaptive && { lod: { maxInstances: 18_000 } }),
+        });
+        engine.flyTo({ centerU: root.spanU / 2, centerV: root.spanV / 2, zoom: 48 }, 0);
+        return hit;
+      };
+      step();
+      step();
+      const begin = engine.placement!.begin('n1');
+      step();
+      return { triggered, begin };
+    }, adaptive);
+    expect(replaced).toEqual({ triggered: true, begin: { ok: true } });
+    const shown = await page.evaluate(() => {
+      const { engine, area } = window.runtimeLab;
+      return [1.5, 3.5].map((u) => {
+        const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+        return area(x - 28, y - 28, 56, 56);
+      });
+    });
+    expect(shown[0]).toEqual(base[0]);
+    expect(shown[1]).not.toEqual(base[1]);
+  });
+}

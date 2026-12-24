@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import type { PlacementResult } from 'strategl';
+import type { PlacementEditor, PlacementResult } from 'strategl';
 import type { PlacementState } from 'strategl/layout';
 import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
 import { pyramidPage, ready } from './pyramid-fixture.js';
@@ -563,6 +563,7 @@ test('keeps onInstall delivery exact across WorldPack, context loss, revocation 
       },
     });
     const lostImmediate = lostReturned !== null && lostReturned === engine.placement;
+    const lostBeforeRestore = lostOrder.slice();
     await lostEvent1;
     await ticks(2);
     const restoredEvent1 = new Promise((resolve) =>
@@ -602,6 +603,7 @@ test('keeps onInstall delivery exact across WorldPack, context loss, revocation 
       },
     });
     const midLostImmediate = midLostReturned !== null && midLostReturned === engine.placement;
+    const midLostBeforeRestore = midLostOrder.slice();
     await lostEvent2;
     await ticks(2);
     const restoredEvent2 = new Promise((resolve) =>
@@ -737,9 +739,11 @@ test('keeps onInstall delivery exact across WorldPack, context loss, revocation 
       installPrimaryWon,
       deferredSubRan,
       changePrimaryWon,
+      lostBeforeRestore,
       lostOrder,
       lostImmediate,
       lostAfterRestore,
+      midLostBeforeRestore,
       midLostOrder,
       midLostImmediate,
       midLostAfterRestore,
@@ -765,9 +769,11 @@ test('keeps onInstall delivery exact across WorldPack, context loss, revocation 
     installPrimaryWon: true,
     deferredSubRan: true,
     changePrimaryWon: true,
+    lostBeforeRestore: ['install:true'],
     lostOrder: ['install:true', 'sub:pre-event-lost'],
     lostImmediate: true,
     lostAfterRestore: true,
+    midLostBeforeRestore: ['install:true'],
     midLostOrder: ['install:true', 'sub:mid-upload-lost'],
     midLostImmediate: true,
     midLostAfterRestore: true,
@@ -776,6 +782,261 @@ test('keeps onInstall delivery exact across WorldPack, context loss, revocation 
     oomState: 'failed',
     mountStates: [],
     mountPrimaryWon: true,
+  });
+});
+
+test('keeps nested onInstall replacements unpublished on loss or OOM, validates mountAsync after onInstall, and preserves primary dispose errors', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  const result = await page.evaluate(async () => {
+    const { engine, host, canvas, gl, layout, api, step, ticks } = window.runtimeLab;
+    const { scene, options, graph } = window.placementLab;
+    const { mountAsync } = await import('strategl/start');
+
+    // 1. Nested setScene inside onInstall after loseContext() stays unpublished until restore.
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const nestedLost: string[] = [];
+    const stopNestedLost = engine.interaction.subscribe(() => {
+      nestedLost.push('sub:' + (engine.placement?.save().baseKey ?? 'none'));
+    });
+    const lostEvent = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    let innerReturned: unknown = null;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        baseKey: 'outer-lost',
+        onInstall() {
+          nestedLost.push('install:outer');
+          ext.loseContext();
+          innerReturned = engine.setScene(scene, {
+            placement: {
+              ...options,
+              baseKey: 'inner-lost',
+              onInstall() {
+                nestedLost.push('install:inner');
+              },
+            },
+          });
+        },
+      },
+    });
+    const nestedLostBeforeRestore = nestedLost.slice();
+    await lostEvent;
+    await ticks(2);
+    const restoredEvent = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    ext.restoreContext();
+    await restoredEvent;
+    await ticks(2);
+    step();
+    stopNestedLost();
+    const nestedLostAfterRestore = nestedLost.slice();
+    const nestedLostKeptInner = innerReturned !== null && engine.placement === innerReturned;
+
+    // 2. Nested setScene inside onInstall hitting OUT_OF_MEMORY never publishes inner editor/targets.
+    const oomHost = document.createElement('div');
+    oomHost.style.width = '320px';
+    oomHost.style.height = '240px';
+    host.parentElement!.append(oomHost);
+    const oomScene = layout.packScene(graph);
+    let resolveOomReady: (() => void) | undefined;
+    const oomReady = new Promise<void>((resolve) => {
+      resolveOomReady = resolve;
+    });
+    const oomEvents: string[] = [];
+    const oomEngine = api.mount(oomHost, {
+      scene: oomScene,
+      onStateChange(state) {
+        if (state === 'ready') {
+          resolveOomReady?.();
+        }
+        if (state === 'failed') {
+          oomEvents.push('state:failed');
+        }
+      },
+    });
+    if (oomEngine.getStats().state !== 'ready') {
+      await oomReady;
+    }
+    const oomGl = oomHost.querySelector('canvas')!.getContext('webgl2')!;
+    const realGetError = oomGl.getError.bind(oomGl);
+    let armOom = false;
+    oomEngine.interaction.subscribe(() => {
+      const key = oomEngine.placement ? oomEngine.placement.save().baseKey : 'none';
+      const target = oomEngine.interaction.getTarget('n0') ? 'n0' : 'none';
+      oomEvents.push(`sub:${oomEngine.getStats().state}:${key}:${target}`);
+    });
+    let nestedOomReturned: unknown = 'unset';
+    let nestedOomInstall = false;
+    oomEngine.setScene(oomScene, {
+      placement: {
+        baseKey: 'outer-oom',
+        canMove: () => true,
+        onInstall() {
+          oomEvents.push('install:outer');
+          armOom = true;
+          Object.defineProperty(oomGl, 'getError', {
+            configurable: true,
+            value() {
+              if (armOom) {
+                armOom = false;
+                return oomGl.OUT_OF_MEMORY;
+              }
+              return realGetError();
+            },
+          });
+          nestedOomReturned = oomEngine.setScene(oomScene, {
+            placement: {
+              baseKey: 'inner-oom',
+              canMove: () => true,
+              onInstall() {
+                nestedOomInstall = true;
+              },
+            },
+          });
+        },
+      },
+    });
+    oomEngine.dispose();
+    oomHost.remove();
+
+    // 3. mountAsync re-validates abort and host adoption after onInstall.
+    const asyncHost = document.createElement('div');
+    asyncHost.style.width = '320px';
+    asyncHost.style.height = '240px';
+    host.parentElement!.append(asyncHost);
+    const asyncScene = layout.packScene(graph);
+    const abort = new AbortController();
+    let abortedEditor: PlacementEditor | null = null;
+    let abortReason = 'none';
+    try {
+      await mountAsync(
+        asyncHost,
+        {
+          scene: asyncScene,
+          placement: {
+            baseKey: 'async-abort',
+            canMove: () => true,
+            onInstall(editor) {
+              abortedEditor = editor;
+              abort.abort('cancelled-in-install');
+            },
+          },
+        },
+        abort.signal,
+      );
+    } catch (error) {
+      abortReason = String(error);
+    }
+    const abortedClean =
+      asyncHost.childElementCount === 0 &&
+      abortedEditor !== null &&
+      !(abortedEditor as PlacementEditor).move('n0', {
+        explicitContainerId: 'root',
+        localU: 1,
+        localV: 3,
+      }).ok;
+
+    let adoptFailed = false;
+    try {
+      await mountAsync(asyncHost, {
+        scene: layout.packScene(graph),
+        placement: {
+          baseKey: 'async-adopt',
+          canMove: () => true,
+          onInstall() {
+            document.implementation.createHTMLDocument().adoptNode(asyncHost);
+          },
+        },
+      });
+    } catch (error) {
+      adoptFailed = error instanceof RangeError;
+    }
+    document.adoptNode(asyncHost);
+    host.parentElement!.append(asyncHost);
+    const remount = await mountAsync(asyncHost, { scene: layout.packScene(graph) });
+    remount.dispose();
+    asyncHost.remove();
+
+    // 4. dispose() preserves primary error from onStateChange('disposed') over onPreview(null).
+    const disposeHost = document.createElement('div');
+    disposeHost.style.cssText = 'position:fixed;left:0;top:0;width:320px;height:240px;z-index:10';
+    document.body.append(disposeHost);
+    const disposePrimary = new Error('disposed-primary');
+    let previewNullRan = false;
+    let disposeCaughtPrimary = false;
+    let resolveDisposeReady: (() => void) | undefined;
+    const disposeReady = new Promise<void>((resolve) => {
+      resolveDisposeReady = resolve;
+    });
+    const disposeEngine = api.mount(disposeHost, {
+      scene: layout.packScene(graph),
+      onStateChange(state) {
+        if (state === 'ready') {
+          resolveDisposeReady?.();
+        }
+        if (state === 'disposed') {
+          throw disposePrimary;
+        }
+      },
+      placement: {
+        baseKey: 'dispose-order',
+        canMove: () => true,
+        onPreview(p) {
+          if (p === null) {
+            previewNullRan = true;
+            throw new Error('preview-secondary');
+          }
+        },
+      },
+    });
+    if (disposeEngine.getStats().state !== 'ready') {
+      await disposeReady;
+    }
+    await ticks(2);
+    step();
+    step();
+    const began = disposeEngine.placement!.begin('n0');
+    try {
+      disposeEngine.dispose();
+    } catch (error) {
+      disposeCaughtPrimary = error === disposePrimary;
+    }
+    disposeHost.remove();
+
+    return {
+      nestedLostBeforeRestore,
+      nestedLostAfterRestore,
+      nestedLostKeptInner,
+      nestedOomReturnedNull: nestedOomReturned === null,
+      nestedOomInstall,
+      oomSawInner: oomEvents.some((entry) => entry.includes('inner-oom')),
+      abortReason,
+      abortedClean,
+      adoptFailed,
+      beganOk: began.ok,
+      previewNullRan,
+      disposeCaughtPrimary,
+    };
+  });
+
+  expect(result).toEqual({
+    nestedLostBeforeRestore: ['install:outer', 'install:inner'],
+    nestedLostAfterRestore: ['install:outer', 'install:inner', 'sub:inner-lost'],
+    nestedLostKeptInner: true,
+    nestedOomReturnedNull: true,
+    nestedOomInstall: false,
+    oomSawInner: false,
+    abortReason: 'cancelled-in-install',
+    abortedClean: true,
+    adoptFailed: true,
+    beganOk: true,
+    previewNullRan: true,
+    disposeCaughtPrimary: true,
   });
 });
 

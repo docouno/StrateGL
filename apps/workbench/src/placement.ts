@@ -167,17 +167,16 @@ export function createPlacementDemo(
       if (!blocked) {
         const activeEngine = engine();
         const hadInitial = current !== null;
+        const beforeInteraction = activeEngine?.interaction;
         const beforePlacement = activeEngine?.placement ?? null;
-        const beforeInstallation = activeEngine?.interaction.installation ?? null;
-        let hasBeforeInteraction = false;
+        const beforeInstallation = beforeInteraction?.installation ?? null;
         let notified = false;
         let stop: (() => void) | undefined;
-        if (activeEngine) {
+        if (beforeInteraction) {
           try {
-            stop = activeEngine.interaction.subscribe(() => {
+            stop = beforeInteraction.subscribe(() => {
               notified = true;
             });
-            hasBeforeInteraction = true;
           } catch {
             // No current interaction yet (e.g. cleared or diagram scene).
           }
@@ -185,21 +184,16 @@ export function createPlacementDemo(
         try {
           return open(options());
         } catch (failure) {
-          let hasAfterInteraction = hasBeforeInteraction;
-          if (!hasBeforeInteraction && activeEngine) {
-            try {
-              activeEngine.interaction.subscribe(() => undefined)();
-              hasAfterInteraction = true;
-            } catch {
-              // Still no current interaction.
-            }
-          }
+          const afterInteraction = activeEngine?.interaction;
+          const afterState = activeEngine?.getStats().state;
           const replaced =
             notified ||
-            hasAfterInteraction !== hasBeforeInteraction ||
             (activeEngine !== undefined &&
-              (activeEngine.placement !== beforePlacement ||
-                activeEngine.interaction.installation !== beforeInstallation));
+              (afterInteraction !== beforeInteraction ||
+                activeEngine.placement !== beforePlacement ||
+                afterInteraction?.installation !== beforeInstallation ||
+                afterState === 'disposed' ||
+                afterState === 'failed'));
           if (
             !hadInitial ||
             editor !== null ||

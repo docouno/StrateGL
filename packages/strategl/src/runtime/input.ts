@@ -414,13 +414,37 @@ export function attachRuntimeInput(
       pointerX = x;
       pointerY = y;
       settledHoverSample = hoverSample;
-      const sampled = mouse ? placement.hover(x, y, accepted) : undefined;
+      if (!accepted) {
+        let failed = false;
+        let primary: unknown;
+        if (mouse) {
+          try {
+            placement.hover(x, y, false);
+          } catch (error) {
+            failed = true;
+            primary = error;
+          }
+        }
+        if (!disposed && intent === hover.revision) {
+          try {
+            publishHover(null);
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              primary = error;
+            }
+          }
+        }
+        if (failed) {
+          throw primary;
+        }
+        return;
+      }
+      const sampled = mouse ? placement.hover(x, y, true) : undefined;
       if (disposed || intent !== hover.revision) {
         return;
       }
-      if (!accepted) {
-        publishHover(null);
-      } else if (sampled !== undefined) {
+      if (sampled !== undefined) {
         if (options.canResolve()) {
           publishHover(sampled);
         }
@@ -436,9 +460,26 @@ export function attachRuntimeInput(
       }
       pointerKnown = false;
       settledHoverSample = hoverSample;
-      placement.hover(0, 0, false);
+      let failed = false;
+      let primary: unknown;
+      try {
+        placement.hover(0, 0, false);
+      } catch (error) {
+        failed = true;
+        primary = error;
+      }
       if (!disposed && intent === hover.revision) {
-        publishHover(null);
+        try {
+          publishHover(null);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            primary = error;
+          }
+        }
+      }
+      if (failed) {
+        throw primary;
       }
     },
   });

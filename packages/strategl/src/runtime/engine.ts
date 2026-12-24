@@ -1008,10 +1008,14 @@ export function installEngine(
     }
   }
 
-  function publishPendingScene(publish?: () => void): void {
+  function publishPendingScene(expected: SceneBinding | null = scene, publish?: () => void): void {
     const active = publish ?? presentation?.publishScene;
     if (active) {
-      runBoth(flushPendingInstall, active);
+      runBoth(flushPendingInstall, () => {
+        if (!disposed && !backendFailed() && scene === expected) {
+          active();
+        }
+      });
     } else {
       flushPendingInstall();
     }
@@ -2653,7 +2657,7 @@ export function installEngine(
           }
         },
         false,
-        () => publishPendingScene(publish),
+        () => publishPendingScene(next, publish),
       );
       if (!changingPack) {
         deliverInstalled();
@@ -3116,48 +3120,48 @@ export function installEngine(
     view = null;
     const renderer = backend;
     backend = null;
-    try {
-      try {
-        try {
-          if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
-            renderer.batchSceneChunks(() => {
-              edge?.release(renderer);
-              disposeHighlights();
-              previous.release(renderer);
-            }, true);
-          }
-        } finally {
-          const releasingPyramid = revoking.size > 0;
-          try {
-            finishRevocations();
-          } finally {
-            // Removing a focused surface fires blur and focusout synchronously.
-            // Its observers must see a disposed engine and a fully revoked map.
-            attached?.surface.remove();
-            if (releasingPyramid) {
-              attached?.canvas.remove();
+    runBoth(
+      () => {
+        runBoth(
+          () => {
+            if (previous && renderer && (previous.storage === 'pyramid' || edge)) {
+              renderer.batchSceneChunks(() => {
+                edge?.release(renderer);
+                disposeHighlights();
+                previous.release(renderer);
+              }, true);
             }
-          }
-        }
-      } finally {
-        opening?.stop();
-      }
-    } finally {
-      terminalError = renderer?.error ?? null;
-      try {
-        renderer?.dispose();
-      } finally {
-        try {
-          pendingHighlights?.dispose();
-        } finally {
-          try {
-            disposeHighlights();
-          } finally {
-            flushInput();
-          }
-        }
-      }
-    }
+          },
+          () => {
+            const releasingPyramid = revoking.size > 0;
+            runBoth(finishRevocations, () => {
+              // Removing a focused surface fires blur and focusout synchronously.
+              // Its observers must see a disposed engine and a fully revoked map.
+              attached?.surface.remove();
+              if (releasingPyramid) {
+                attached?.canvas.remove();
+              }
+            });
+          },
+        );
+      },
+      () => {
+        runBoth(
+          () => opening?.stop(),
+          () => {
+            terminalError = renderer?.error ?? null;
+            runBoth(
+              () => renderer?.dispose(),
+              () =>
+                runBoth(
+                  () => pendingHighlights?.dispose(),
+                  () => runBoth(disposeHighlights, flushInput),
+                ),
+            );
+          },
+        );
+      },
+    );
   }
 
   function setScene(scene: PlanDiagram): void;
@@ -3757,8 +3761,14 @@ export function installEngine(
     // User-supplied options and DOM hooks can cancel or move the host
     // during installation. Roll back before exposing any live callbacks.
     startup?.validate();
-    if (scene?.kind === 'explicit' && placement.editor && !backendFailed()) {
-      scene.placementOptions?.onInstall?.(placement.editor);
+    if (
+      scene?.kind === 'explicit' &&
+      placement.editor &&
+      !backendFailed() &&
+      scene.placementOptions?.onInstall
+    ) {
+      scene.placementOptions.onInstall(placement.editor);
+      startup?.validate();
     }
     if (!disposed) {
       published = true;

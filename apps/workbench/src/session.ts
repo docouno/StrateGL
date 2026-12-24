@@ -125,8 +125,49 @@ export function openSession(
   let cancellingSource = false;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
-  let demo = placementFor(initial);
+  type RawSource = ReturnType<typeof prepareSource>;
+  type PlacedSource = Extract<RawSource, { kind: 'placed' }> & {
+    readonly demo: ReturnType<typeof createPlacementDemo> | null;
+  };
+  type PreparedSource = PlacedSource | Exclude<RawSource, { kind: 'placed' }>;
+
+  let mountedEngine: Engine | undefined;
+
+  function currentDemo() {
+    return prepared?.kind === 'placed' ? prepared.demo : null;
+  }
+
+  function placementFor(settings: Settings) {
+    if (settings.scene !== 'placement') {
+      return null;
+    }
+    const own = createPlacementDemo(
+      settings.edit,
+      () => mountedEngine,
+      () => {
+        if (active && currentDemo() === own && source?.kind === 'placed') {
+          if (own.installed) {
+            publishInstalled(source.error ?? null);
+          } else {
+            onInteractionChange();
+          }
+        }
+      },
+    );
+    return own;
+  }
+
+  function prepare(settings: Settings, revision: number): PreparedSource {
+    const next = prepareSource(settings, revision, onMapAbort);
+    return next.kind === 'placed' ? { ...next, demo: placementFor(settings) } : next;
+  }
+
+  function install<T>(open: (placement?: PlacementOptions) => T): T {
+    const activeDemo = currentDemo();
+    return activeDemo ? activeDemo.install(open) : open();
+  }
+
+  let prepared: PreparedSource | null = prepare(initial, grant);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let sourceWatch: { owner: EngineInteraction; stop: () => void } | undefined;
@@ -138,31 +179,6 @@ export function openSession(
   let revealRequest = 0;
   let selecting: { plan: Plan; step: string | undefined; request: number } | undefined;
   let highlighting: PlanState | undefined;
-
-  let mountedEngine: Engine | undefined;
-
-  function placementFor(settings: Settings) {
-    if (settings.scene !== 'placement') {
-      return null;
-    }
-    const own = createPlacementDemo(
-      settings.edit,
-      () => mountedEngine,
-      () => {
-        if (active && demo === own && source?.kind === 'placed') {
-          if (own.installed) {
-            publishInstalled(source.error ?? null);
-          } else {
-            onInteractionChange();
-          }
-        }
-      },
-    );
-    return own;
-  }
-  function install<T>(open: (placement?: PlacementOptions) => T): T {
-    return demo ? demo.install(open) : open();
-  }
 
   function publish(next: SourceState) {
     if (
@@ -227,7 +243,7 @@ export function openSession(
         replacedSheet = true;
         return;
       }
-    } else if (!currentPlan() && !(demo && source?.kind === 'placed')) {
+    } else if (!currentPlan() && !(currentDemo() && source?.kind === 'placed')) {
       // A benchmark can release its listeners before a queued check runs.
       return;
     }
@@ -257,24 +273,18 @@ export function openSession(
     if (!active || prepared?.kind !== 'placed' || source?.kind !== 'placed') {
       return false;
     }
-    if (demo) {
-      return sourceWatch?.owner === engine.interaction && demo.installed;
+    if (prepared.demo) {
+      return sourceWatch?.owner === engine.interaction && prepared.demo.installed;
     }
-    const fragment = prepared.snapshot.fragments.at(-1)!;
-    const target = engine.interaction.getTarget(fragment.logicalContainerId);
-    return (
-      sourceWatch?.owner === engine.interaction &&
-      !engine.interaction.installation &&
-      target?.kind === 'container' &&
-      target.fragmentIds[0] === fragment.fragmentId
-    );
+    return sourceWatch?.owner === engine.interaction && installedSnapshot(prepared.snapshot);
   }
 
   function verifyGrid() {
-    if (demo && source?.kind === 'placed' && canSync()) {
-      if (sourceWatch?.owner !== engine.interaction || !demo.installed) {
+    const activeDemo = currentDemo();
+    if (activeDemo && source?.kind === 'placed' && canSync()) {
+      if (sourceWatch?.owner !== engine.interaction || !activeDemo.installed) {
         unavailable('The grid was replaced.');
-      } else if (source.placement?.id !== demo.selected()) {
+      } else if (source.placement?.id !== activeDemo.selected()) {
         publishInstalled(source.error ?? null);
       }
     }
@@ -282,7 +292,7 @@ export function openSession(
 
   function syncInteraction() {
     syncQueued = false;
-    if (demo) {
+    if (currentDemo()) {
       verifyGrid();
       return;
     }
@@ -348,7 +358,7 @@ export function openSession(
       publish({
         kind: 'placed',
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
-        ...(demo && { placement: demo.controls }),
+        ...(prepared.demo && { placement: prepared.demo.controls }),
         ...(error && { error }),
       });
     } else if (prepared?.kind === 'graph') {
@@ -527,7 +537,7 @@ export function openSession(
         observe({ type: 'state', state });
         stateListener?.(state);
         // The selection or path may have changed while WebGL was unavailable.
-        if (verifyPlan() || (demo && state === 'ready')) {
+        if (verifyPlan() || (currentDemo() && state === 'ready')) {
           onInteractionChange();
         }
       }
@@ -600,7 +610,7 @@ export function openSession(
     (sourceWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
   ) {
     withdrawPlan(prepared);
-  } else if (demo && !demo.installed) {
+  } else if (currentDemo() && !currentDemo()!.installed) {
     unavailable('The scene changed during installation.');
   } else {
     publishInstalled();
@@ -734,12 +744,13 @@ export function openSession(
   // A listener can install another scene or put a cleared ID back.
   // In the latter case retire its controller. Only a map has already
   // been installed, so reuse that snapshot without repeating layout.
-  function clearInteraction(settings: Settings, map?: ReturnType<typeof preparePreset>) {
+  function clearInteraction(settings: Settings, map?: PlacedSource) {
     const { interaction } = engine;
     const current = () =>
       live() &&
       engine.interaction === interaction &&
-      (!map || (prepared === map && installedSnapshot(map.snapshot)));
+      (!map ||
+        (prepared === map && installedSnapshot(map.snapshot) && (!map.demo || map.demo.installed)));
     let notice: string | null = null;
     for (const clear of [
       () => interaction.selection.length && interaction.clearSelection(),
@@ -773,8 +784,7 @@ export function openSession(
     const wasPrecomputed = prepared?.kind === 'precomputed';
     let next = prepared;
     if (replace) {
-      next = prepareSource(settings, ++grant, onMapAbort);
-      demo = placementFor(settings);
+      next = prepare(settings, ++grant);
     } else if (next?.kind === 'diagram') {
       // A benchmark ends the old commands. Text edits keep their applied
       // revision and unpublished draft, even if the restoration fails.
@@ -876,7 +886,7 @@ export function openSession(
     // normally. Verify the map before and after restoring interaction.
     const installed = () => {
       if (next.kind === 'placed') {
-        return installedSnapshot(next.snapshot) && (!demo || demo.installed);
+        return installedSnapshot(next.snapshot) && (!next.demo || next.demo.installed);
       }
       const { installation } = engine.interaction;
       return installation && installation !== token && (!graph || graph === installation);
@@ -890,7 +900,8 @@ export function openSession(
       !keep &&
       previous?.kind === 'placed' &&
       next.kind === 'placed' &&
-      previous !== next
+      previous !== next &&
+      installed()
     ) {
       // Preserve the old controller's focus return until the new map
       // is accepted. Clear shared IDs before publishing this preset.
@@ -914,7 +925,9 @@ export function openSession(
             engine.interaction === owner &&
             !engine.placement &&
             !engine.interaction.installation) ||
-          (previous?.kind === 'placed' && installedSnapshot(previous.snapshot)) ||
+          (previous?.kind === 'placed' &&
+            installedSnapshot(previous.snapshot) &&
+            (!previous.demo || previous.demo.installed)) ||
           ((previous?.kind === 'graph' || wasPrecomputed) &&
             token &&
             engine.interaction.installation === token) ||
@@ -1278,7 +1291,7 @@ export function openSession(
       return;
     }
     if (settings.edit !== applied.edit) {
-      demo?.setEditing(settings.edit);
+      currentDemo()?.setEditing(settings.edit);
     }
     if (toggled || restoreScene) {
       engine.setLabelsVisible(settings.labels);
@@ -1332,7 +1345,7 @@ export function openSession(
     // A native focus listener can withdraw the scene without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
-      if (!syncQueued && demo) {
+      if (!syncQueued && currentDemo()) {
         syncQueued = true;
         queueMicrotask(syncInteraction);
       } else if (!syncQueued && currentPlan()) {
@@ -1371,7 +1384,7 @@ export function openSession(
     setEdgeHighlight(edgeId: string | null) {
       if (!ownsPlaced()) {
         if (active && source?.kind === 'placed') {
-          unavailable(demo ? 'The grid was replaced.' : 'The scene was replaced.');
+          unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
         }
         return false;
       }

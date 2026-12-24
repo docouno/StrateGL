@@ -1385,39 +1385,47 @@ test('keeps the original view read-only when browser storage is inaccessible', a
   await expect(actions(page)).toHaveCount(0);
 });
 
-test('keeps summary, alert and focused command visible simultaneously in open Controls at 760×150', async ({
-  page,
-}) => {
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  await select(page, points(await frame(page)).roof(3, 1), 'B');
-  await page.evaluate((name) => localStorage.removeItem(name), key);
-  await page.setViewportSize({ width: 760, height: 150 });
-  await waitIdle(page);
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-  const choose = named(page, 'Choose destination');
-  await choose.focus();
-  await expect(choose).toBeFocused();
-  const visible = await page.evaluate(() => {
-    const scroll = document.querySelector('.controls-scroll')!.getBoundingClientRect();
-    const summary = document
-      .querySelector('.controls .placement-feedback strong')!
-      .getBoundingClientRect();
-    const alert = document
-      .querySelector('.controls .placement-feedback [role="alert"]')!
-      .getBoundingClientRect();
-    const button = document.activeElement!.getBoundingClientRect();
-    const inside = (rect: DOMRect) =>
-      rect.height > 0 && rect.top >= scroll.top - 0.5 && rect.bottom <= scroll.bottom + 0.5;
-    return {
-      summary: inside(summary),
-      alert: inside(alert),
-      button: inside(button),
-    };
+for (const width of [320, 760]) {
+  test(`keeps summary, 2-line alert and focused command visible simultaneously in open Controls at ${width}×150`, async ({
+    page,
+  }) => {
+    await openApp(page, plan + controls);
+    await moveAcross(page);
+    await select(page, points(await frame(page)).roof(3, 1), 'B');
+    await page.evaluate((name) => localStorage.removeItem(name), key);
+    await page.setViewportSize({ width, height: 150 });
+    await waitIdle(page);
+    await named(page, 'Undo').click();
+    await position(page, 1, 1, false);
+    const choose = named(page, 'Choose destination');
+    await choose.focus();
+    await expect(choose).toBeFocused();
+    const visible = await page.evaluate(() => {
+      const scroll = document.querySelector('.controls-scroll')!.getBoundingClientRect();
+      const summary = document
+        .querySelector('.controls .placement-feedback strong')!
+        .getBoundingClientRect();
+      const alertEl = document.querySelector('.controls .placement-feedback [role="alert"]')!;
+      const alert = alertEl.getBoundingClientRect();
+      const lineHeight = parseFloat(getComputedStyle(alertEl).lineHeight) || 12;
+      const button = document.activeElement!.getBoundingClientRect();
+      const inside = (rect: DOMRect) =>
+        rect.height > 0 && rect.top >= scroll.top - 0.5 && rect.bottom <= scroll.bottom + 0.5;
+      return {
+        summary: inside(summary),
+        alert: inside(alert),
+        button: inside(button),
+        multiline: alert.height > lineHeight * 1.4,
+        text: alertEl.textContent,
+      };
+    });
+    expect(visible.summary).toBe(true);
+    expect(visible.alert).toBe(true);
+    expect(visible.button).toBe(true);
+    expect(visible.multiline).toBe(true);
+    expect(visible.text).toContain('Unsaved changes.');
   });
-  expect(visible).toEqual({ summary: true, alert: true, button: true });
-});
+}
 
 test('keeps Harbor usable across pre-event context loss, pack switch with nested error, and foreign error', async ({
   page,
@@ -1536,6 +1544,204 @@ test('keeps Harbor usable across pre-event context loss, pack switch with nested
   await preset.selectOption('placement');
   await expectWithdrawn(page, record);
   expect(await foreignCheck.evaluate((read) => read())).toEqual({ withdrawn: true, revision: 1 });
+});
+
+test('keeps demo ownership consistent across rejected preset rollbacks, foreign clearInteraction, interaction rotation, and terminal focus loss', async ({
+  page,
+}) => {
+  // 1. Rejected placement -> nested-graph preserves Harbor demo, edit toggle and selection binding.
+  await openApp(page, plan + controls);
+  await moveAcross(page);
+  const preset = page.getByLabel('Scene preset');
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      engine.setScene = real;
+      const first = args[0];
+      if (first && typeof first === 'object' && 'geometryRevision' in first) {
+        args[0] = { ...(first as Record<string, unknown>), geometryRevision: -1 };
+      }
+      return Reflect.apply(real, engine, args) as null;
+    };
+  });
+  await preset.selectOption('nested-graph');
+  await expect(page.getByRole('alert').first()).toContainText('Could not apply settings');
+  await select(page, points(await frame(page)).roof(3, 1), 'B');
+  await expect(page.locator('.controls .placement-feedback strong')).toContainText('B ·');
+  await page.getByLabel('Edit placement').uncheck();
+  const blockedMove = await page.evaluate(() =>
+    window.appTrace.engine!.placement!.move('A', {
+      explicitContainerId: 'Harbor',
+      localU: 5,
+      localV: 15,
+    }),
+  );
+  expect(blockedMove).toEqual({ ok: false, reason: 'denied' });
+  await page.getByLabel('Edit placement').check();
+  await named(page, 'Choose destination').click();
+  await expect(named(page, 'Cancel')).toBeEnabled();
+  await named(page, 'Cancel').click();
+
+  // 2. Rejected placement-modes -> placement keeps placement-modes live on focus and edge commands.
+  await preset.selectOption('placement-modes');
+  await waitIdle(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      engine.setScene = real;
+      const first = args[0];
+      if (first && typeof first === 'object' && 'geometryRevision' in first) {
+        args[0] = { ...(first as Record<string, unknown>), geometryRevision: -1 };
+      }
+      return Reflect.apply(real, engine, args) as null;
+    };
+  });
+  await preset.selectOption('placement');
+  await expect(page.getByRole('alert').first()).toContainText('Could not apply settings');
+  await page.getByRole('application').focus();
+  await waitIdle(page);
+  await named(page, 'Cross').click();
+  await waitIdle(page);
+  expect(await page.evaluate(() => window.appTrace.engine!.highlightedEdgeId)).toBe('Cross');
+
+  // 3. Rejected drakon -> placement keeps DRAKON interaction tracking intact.
+  await preset.selectOption('drakon');
+  await waitIdle(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const real = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const first = args[0];
+      if (first && typeof first === 'object' && 'geometryRevision' in first) {
+        engine.setScene = real;
+        args[0] = { ...(first as Record<string, unknown>), geometryRevision: -1 };
+      }
+      return Reflect.apply(real, engine, args) as null;
+    };
+  });
+  await preset.selectOption('placement');
+  await expect(page.getByRole('alert').first()).toContainText('Could not apply settings');
+  await page.getByRole('button', { name: 'Address to Process' }).click();
+  await waitIdle(page);
+  await expect(page.getByRole('button', { name: 'Follow to Process' })).toBeVisible();
+
+  // 4. Interaction rotation + foreign PlacementError during prisms-100 -> placement does not enter blocked fallback.
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  const record = await raw(page);
+  const savedState = (JSON.parse(record!) as { state: PlacementState }).state;
+  await page.evaluate(
+    ({ snapshot, saved }) => {
+      const engine = window.appTrace.engine!;
+      const [gl] = window.appTrace.contexts;
+      const write = gl!.bufferData.bind(gl);
+      Object.defineProperty(gl!, 'bufferData', {
+        configurable: true,
+        value(...args: Parameters<typeof write>) {
+          write(...args);
+          Object.defineProperty(gl!, 'bufferData', { value: write });
+          engine.setScene(null);
+          engine.setScene(snapshot);
+          const stop = engine.interaction.subscribe(() => {
+            stop();
+            engine.setScene(snapshot, {
+              placement: {
+                baseKey: 'wrong-key-after-rotation',
+                initial: saved,
+                canMove: () => true,
+              },
+            });
+          });
+        },
+      });
+    },
+    { snapshot: foreignHarbor(), saved: savedState },
+  );
+  await preset.selectOption('placement');
+  await expectWithdrawn(page, record);
+  await expect(page.locator('.placement-actions')).toHaveCount(0);
+
+  // 4b. Foreign editable grid matching Harbor/geometryRevision during prisms-100 -> placement is not mutated by clearInteraction.
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  const foreignClear = await page.evaluateHandle(
+    ({ snapshot, saved }) => {
+      const engine = window.appTrace.engine!;
+      const real = engine.setScene.bind(engine);
+      let foreignEditor: PlacementEditor | null = null;
+      let clearedForeign = false;
+      engine.setScene = (...args: unknown[]) => {
+        const result = Reflect.apply(real, engine, args) as PlacementEditor | null;
+        const first = args[0] as { geometryRevision?: number } | null;
+        if (
+          first &&
+          typeof first === 'object' &&
+          typeof first.geometryRevision === 'number' &&
+          result
+        ) {
+          engine.setScene = real;
+          const rev = first.geometryRevision;
+          const matching = {
+            ...snapshot,
+            geometryRevision: rev,
+            chunks: snapshot.chunks.map((chunk) => ({ ...chunk, geometryRevision: rev })),
+          };
+          foreignEditor = real(matching, {
+            placement: { baseKey: saved.baseKey, initial: saved, canMove: () => true },
+          });
+          engine.interaction.select('A');
+          engine.interaction.subscribe(() => {
+            if (engine.placement === foreignEditor && engine.interaction.selection.length === 0) {
+              clearedForeign = true;
+              engine.interaction.select('A');
+            }
+          });
+        }
+        return result;
+      };
+      return () => ({
+        clearedForeign,
+        keptForeign: engine.placement === null,
+        foreignRevision: foreignEditor?.revision ?? -1,
+      });
+    },
+    { snapshot: foreignHarbor(), saved: savedState },
+  );
+  await preset.selectOption('placement');
+  await expectWithdrawn(page, record);
+  expect(await foreignClear.evaluate((read) => read())).toEqual({
+    clearedForeign: false,
+    keptForeign: true,
+    foreignRevision: 1,
+  });
+
+  // 5. Terminal render failure while Choose destination is focused returns focus to Controls button.
+  await openApp(page, plan + controls);
+  await select(page, points(await frame(page)).roof(5, 17), 'A');
+  const choose = named(page, 'Choose destination');
+  await choose.focus();
+  await expect(choose).toBeFocused();
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'clear', {
+      configurable: true,
+      value() {
+        throw new Error('fatal gl clear');
+      },
+    });
+    window.appTrace.engine!.setTheme('light');
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getStats().state))
+    .toBe('failed');
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
+  await page.evaluate(() => {
+    window.appTrace.errors.length = 0;
+  });
 });
 
 test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({

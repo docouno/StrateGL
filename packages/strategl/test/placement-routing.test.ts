@@ -199,8 +199,13 @@ it.each(['continuous', 'docked'] as const)(
       lod: { maxInstances: 2_048 },
     });
     const routing = binding.routing!;
+    const contact = binding.snapshot.branches[0]?.contacts[0];
     const before = prepareHighlight(routing, binding.targets, 'cross', Infinity);
     expect(before.doors?.size ?? 0).toBe(mode === 'docked' ? 1 : 0);
+    if (mode === 'docked') {
+      expect(contact).toBeDefined();
+      expect(before.doors?.has(contact!)).toBe(true);
+    }
     const leftLeaf = layout.leaves.find((leaf) => leaf.logicalContainerId === 'left')!;
     const leftOrigin = routing.ends.get('left')!;
     const targetSlot = {
@@ -224,7 +229,13 @@ it.each(['continuous', 'docked'] as const)(
     draft.commit();
     const movedRoute = routeEdgePath(routing, 'cross');
     expect(movedRoute.route).toBeDefined();
+    const freshMoved = prepareHighlight(routing, binding.targets, 'cross', Infinity);
+    const movedSections = sections(movedEdge);
+    expect(movedSections).toEqual(sections(freshMoved));
     expect(movedEdge.doors?.size ?? 0).toBe(mode === 'docked' ? 1 : 0);
+    if (mode === 'docked') {
+      expect(movedEdge.doors?.has(contact!)).toBe(true);
+    }
     const saved = binding.placement!.save();
     expect(saved.revision).toBe(1);
     expect(saved.patch.nodePins).toEqual([{ nodeId: 'a1', ...targetSlot }]);
@@ -235,9 +246,14 @@ it.each(['continuous', 'docked'] as const)(
       lod: { maxInstances: 2_048 },
     });
     expect(routeEdgePath(reopened.routing!, 'cross').route).toEqual(movedRoute.route);
-    expect(
-      prepareHighlight(reopened.routing!, reopened.targets, 'cross', Infinity).doors?.size ?? 0,
-    ).toBe(mode === 'docked' ? 1 : 0);
+    const reopenedEdge = prepareHighlight(reopened.routing!, reopened.targets, 'cross', Infinity);
+    expect(sections(reopenedEdge)).toEqual(movedSections);
+    expect(reopenedEdge.doors?.size ?? 0).toBe(mode === 'docked' ? 1 : 0);
+    if (mode === 'docked') {
+      const reopenedContact = reopened.snapshot.branches[0]?.contacts[0];
+      expect(reopenedContact).toBeDefined();
+      expect(reopenedEdge.doors?.has(reopenedContact!)).toBe(true);
+    }
     expect(reopened.docked?.size ?? 0).toBe(binding.docked?.size ?? 0);
     expect(reopened.docked?.size ?? 0).toBeGreaterThanOrEqual(mode === 'docked' ? 2 : 0);
     const undo = reopened.placement!.undo(draft.transaction);

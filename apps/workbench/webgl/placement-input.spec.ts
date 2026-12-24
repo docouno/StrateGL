@@ -1052,6 +1052,132 @@ for (const trigger of ['blur', 'pointercancel'] as const) {
   });
 }
 
+test('clears hover on pointerleave and suppresses Escape propagation when onPreview throws', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const prev = options.onPreview;
+    (window as unknown as { __throwMode: string }).__throwMode = 'none';
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onPreview(p) {
+          prev?.(p);
+          const mode = (window as unknown as { __throwMode: string }).__throwMode;
+          if (mode === 'outside' && p?.reason === 'outside') {
+            throw new Error('outside threw');
+          }
+          if (mode === 'escape' && (p?.reason === 'cancelled' || p === null)) {
+            throw new Error('escape threw');
+          }
+        },
+      },
+    });
+    step();
+  });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.placement!.begin('n0');
+    step();
+  });
+  const over = await point(page, 3.5, 1.5);
+  await page.mouse.move(over.x, over.y);
+  await step(page);
+  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n1');
+
+  const leaveResult = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    (window as unknown as { __throwMode: string }).__throwMode = 'outside';
+    const caught: string[] = [];
+    const onError = (event: ErrorEvent) => {
+      caught.push(event.message);
+      event.preventDefault();
+    };
+    window.addEventListener('error', onError);
+    try {
+      surface.dispatchEvent(
+        new PointerEvent('pointerleave', {
+          bubbles: false,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+    } finally {
+      window.removeEventListener('error', onError);
+      (window as unknown as { __throwMode: string }).__throwMode = 'none';
+    }
+    step();
+    return {
+      hoveredId: engine.interaction.hoveredId,
+      active: engine.placement!.cancel(),
+      caughtCount: caught.length,
+    };
+  });
+  expect(leaveResult).toEqual({ hoveredId: null, active: false, caughtCount: 1 });
+
+  const escapeResult = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    surface.focus();
+    engine.interaction.setFocus('n0');
+    engine.placement!.begin('n0');
+    step();
+    (window as unknown as { __throwMode: string }).__throwMode = 'escape';
+    let outerEscapes = 0;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        outerEscapes++;
+      }
+    };
+    const onError = (event: ErrorEvent) => event.preventDefault();
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('error', onError);
+    let prevented: boolean;
+    let repeatPrevented: boolean;
+    try {
+      const first = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      surface.dispatchEvent(first);
+      prevented = first.defaultPrevented;
+      const rep = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+        repeat: true,
+      });
+      surface.dispatchEvent(rep);
+      repeatPrevented = rep.defaultPrevented;
+    } finally {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('error', onError);
+      (window as unknown as { __throwMode: string }).__throwMode = 'none';
+    }
+    step();
+    return {
+      prevented,
+      repeatPrevented,
+      outerEscapes,
+      active: engine.placement!.cancel(),
+      focusedId: engine.interaction.focusedId,
+    };
+  });
+  expect(escapeResult).toEqual({
+    prevented: true,
+    repeatPrevented: true,
+    outerEscapes: 0,
+    active: false,
+    focusedId: 'n0',
+  });
+});
+
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {
   await placementPage(page, { mode: 'isometric', count: 4 });
   const from = await point(page, 1.5, 1.5, 1.64175);
