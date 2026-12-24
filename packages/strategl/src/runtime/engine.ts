@@ -1900,7 +1900,7 @@ export function installEngine(
       return null;
     }
     // canPick already measured layout after the host's device query.
-    // Finish with the captured loss check and the publication's own state.
+    // Finish with the platform loss check and the publication's own state.
     return backend?.canPresent() &&
       shown &&
       shownShape === shapeRevision &&

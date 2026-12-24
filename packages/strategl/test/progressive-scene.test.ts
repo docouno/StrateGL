@@ -73,8 +73,21 @@ vi.mock(import('../src/interaction/accessibility.js'), () => ({
 const world = assemblies.compileWorldPack(Prisms);
 const lod = { maxInstances: 10_000 };
 
+class TestContext {
+  readonly NO_ERROR = 0;
+  lost = true;
+
+  getError() {
+    return this.NO_ERROR;
+  }
+
+  isContextLost() {
+    return this.lost;
+  }
+}
+
 it('keeps frame interruption and resolve tracking on the engine-owned backend', () => {
-  const gl = { isContextLost: () => true };
+  const gl = new TestContext();
   for (const create of [webgl.createWebGL2Backend, webgl.createExperimentalLodBackend]) {
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = create(canvas as unknown as HTMLCanvasElement);
@@ -90,17 +103,15 @@ it('stays disposed when a renderer query disposes the backend', () => {
   const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
   try {
     const states: string[] = [];
-    const gl = {
-      NO_ERROR: 0,
-      getError: () => 0,
-      isContextLost: () => false,
+    const gl = Object.assign(new TestContext(), {
+      lost: false,
       getExtension(name: string) {
         if (name === 'WEBGL_debug_renderer_info') {
           backend.dispose();
         }
         return null;
       },
-    };
+    });
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement, {
       onStateChange: (state) => states.push(state),
@@ -118,21 +129,17 @@ it('stays disposed when a renderer query disposes the backend', () => {
 it('does not restart shader polling after disposal during a context restore', () => {
   vi.useFakeTimers();
   try {
-    let lost = true;
-    const gl = {
-      NO_ERROR: 0,
-      getError: () => 0,
-      isContextLost: () => lost,
+    const gl = Object.assign(new TestContext(), {
       getExtension(name: string) {
         if (name === 'KHR_parallel_shader_compile') {
           backend.dispose();
         }
         return null;
       },
-    };
+    });
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement);
-    lost = false;
+    gl.lost = false;
     canvas.dispatchEvent(new Event('webglcontextrestored'));
     expect(backend.state).toBe('disposed');
     expect(vi.getTimerCount()).toBe(0);
@@ -151,7 +158,7 @@ function container(): HTMLElement {
     remove() {}
     setAttribute() {}
     getContext() {
-      return { isContextLost: () => true };
+      return new TestContext();
     }
   }
   const doc = {

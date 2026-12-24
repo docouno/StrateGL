@@ -261,7 +261,7 @@ test('withdraws reads during shape edits, resize and reentrant replacement with 
   expect(replaced.current!.frameId).toBeGreaterThan(replaced.shown!.frameId);
 });
 
-test('rejects shape changes and device loss during the last layout check', async ({ page }) => {
+test('rejects shape changes and device loss during surface measurement', async ({ page }) => {
   await runtimePage(page, { manual: true });
   const probe = await page.evaluateHandle(() => {
     const { mount, layout, scene, pack, host } = window.runtimeLab;
@@ -276,21 +276,21 @@ test('rejects shape changes and device loss during the last layout check', async
       const { frameId } = engine.getPresentedCamera()!;
       const { x, y } = engine.project(1.5, 1.5, 2.1, { x: 0, y: 0 });
       const before = engine.pickPresented(frameId, x, y);
-      const unit = host.querySelector('svg rect')!;
-      const check = unit.checkVisibility.bind(unit);
-      function onLastCheck(change: () => void) {
-        unit.checkVisibility = (options) => {
-          unit.checkVisibility = check;
+      const surface = host.querySelector('[role=application]')!;
+      const check = surface.checkVisibility.bind(surface);
+      function onMeasurement(change: () => void) {
+        surface.checkVisibility = (options) => {
+          surface.checkVisibility = check;
           const visible = check(options);
           change();
           return visible;
         };
       }
-      onLastCheck(() => engine.patchAttribute('test-0', 'metric', 1));
+      onMeasurement(() => engine.patchAttribute('test-0', 'metric', 1));
       const duringEdit = engine.pickPresented(frameId, x, y);
       const after = engine.pickPresented(step().frameId, x, y);
       const extension = gl.getExtension('WEBGL_lose_context')!;
-      onLastCheck(() => extension.loseContext());
+      onMeasurement(() => extension.loseContext());
       const duringLoss = engine.getPresentedCamera();
       return { before, duringEdit, after, duringLoss, lost: gl.isContextLost() };
     };
@@ -303,6 +303,56 @@ test('rejects shape changes and device loss during the last layout check', async
     duringLoss: null,
     lost: true,
   });
+});
+
+test('releases temporary device instrumentation when asynchronous setup finishes', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const observed = await page.evaluate(async () => {
+    const { mountAsync } = await import('strategl/start');
+    const { host, layout, scene, contexts } = window.runtimeLab;
+    let posted!: (frameId: number) => void;
+    const first = new Promise<number>((resolve) => {
+      posted = resolve;
+    });
+    const pending = mountAsync(host, {
+      scene: layout.packScene(scene()),
+      viewMode: 'plan',
+      onFrame: posted,
+    });
+    const [gl] = contexts;
+    if (!gl) {
+      throw new Error('Missing prepared context');
+    }
+    const platform = WebGL2RenderingContext.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(platform, 'isContextLost')!;
+    const query = gl.isContextLost.bind(gl);
+    let detached = false;
+    function trace() {
+      if (detached) {
+        host.style.width = '140px';
+      }
+      return query();
+    }
+    platform.isContextLost = trace;
+    gl.isContextLost = trace;
+    const engine = await pending;
+    Reflect.deleteProperty(gl, 'isContextLost');
+    Object.defineProperty(platform, 'isContextLost', descriptor);
+    detached = true;
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+    await first;
+    const frame = engine.getStats().frameId;
+    const view = engine.getPresentedCamera();
+    const hit = engine.pickPresented(frame, 320, 210);
+    const width = host.getBoundingClientRect().width;
+    engine.dispose();
+    return { view, hit, width, frame };
+  });
+  expect(observed.width).toBe(640);
+  expect(observed.view).toMatchObject({ widthCss: 640, frameId: observed.frame });
+  expect(observed.hit).toMatchObject({ kind: 'node', id: 'test-0' });
 });
 
 test.describe('live size measurement', () => {
@@ -360,9 +410,7 @@ test.describe('live size measurement', () => {
     ]);
   });
 
-  test('measures a stable view once per read without consulting drawing buffer size hooks', async ({
-    page,
-  }) => {
+  test('measures a stable view once without reentering host hooks at the end', async ({ page }) => {
     const result = await page.evaluate(() => {
       const { engine, gl, host } = window.runtimeLab;
       const frame = engine.getPresentedCamera()!;
@@ -372,6 +420,15 @@ test.describe('live size measurement', () => {
       sensor.checkVisibility = (options) => {
         measurements++;
         return check(options);
+      };
+      // The final visibility check must not call a wrapper that hides
+      // the map after obtaining its answer.
+      const unit = sensor.querySelector('rect')!;
+      const original = unit.checkVisibility.bind(unit);
+      unit.checkVisibility = (options) => {
+        const visible = original(options);
+        host.style.contentVisibility = 'hidden';
+        return visible;
       };
       // Reading a buffer dimension can itself cause a host resize, even
       // when the instrumentation returns the actual WebGL value.
@@ -388,11 +445,21 @@ test.describe('live size measurement', () => {
       const afterHit = measurements;
       const view = engine.getPresentedCamera();
       sensor.checkVisibility = check;
+      Reflect.deleteProperty(unit, 'checkVisibility');
       Reflect.deleteProperty(gl, 'drawingBufferWidth');
       Reflect.deleteProperty(gl, 'drawingBufferHeight');
-      return { frame, view, hit, width: host.clientWidth, afterHit, measurements };
+      return {
+        frame,
+        view,
+        hit,
+        visible: check(),
+        width: host.clientWidth,
+        afterHit,
+        measurements,
+      };
     });
     expect(result.afterHit).toBe(1);
+    expect(result.visible).toBe(true);
     expect(result.measurements).toBe(2);
     expect(result.width).toBe(640);
     expect(result.view).toEqual(result.frame);

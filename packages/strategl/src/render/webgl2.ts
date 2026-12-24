@@ -161,12 +161,9 @@ function createBackend(
 ) {
   const size = ownsContext ? options.initialSize : undefined;
   const sizeKnown = canPrepare(size);
-  const context = pending?.context ?? openContext(canvas, ownsContext, size);
+  const { context, deviceLost } = pending ?? openContext(canvas, ownsContext, size);
   pending?.assertLive();
-  // Keep the device query captured at installation for the last check after
-  // layout. Later instance hooks can themselves resize or replace the scene.
-  const deviceLost = context.isContextLost.bind(context);
-  let state: RenderBackendState = deviceLost() ? 'lost' : 'pending';
+  let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let gpuRenderer: string | null = null;
   let renderer: WebGLRenderer | null = null;
@@ -713,7 +710,7 @@ function createBackend(
 
   const scene = {
     canPresent() {
-      return !deviceLost() && state === 'ready';
+      return state === 'ready' && !deviceLost();
     },
     didEnterResolve() {
       return enteredResolve;

@@ -85,6 +85,9 @@ export function observeRuntimeSurface(
   reference.setAttribute('height', '1');
   unit.style.setProperty('display', 'inline', 'important');
   unit.setAttribute('width', '100%');
+  // The final visibility check must observe any layout changes made by
+  // the surface and sensor hooks without calling another instance hook.
+  const unitHasLayout = view.Element.prototype.checkVisibility.bind(unit, layoutVisibility);
   reference.append(unit);
   sensor.append(reference);
   surface.append(sensor);
@@ -107,9 +110,9 @@ export function observeRuntimeSurface(
     hasLayout =
       sensor.checkVisibility(layoutVisibility) &&
       surface.checkVisibility(layoutVisibility) &&
-      unit.checkVisibility(layoutVisibility) &&
       !signal.aborted &&
-      sensor.isConnected;
+      sensor.isConnected &&
+      unitHasLayout();
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;

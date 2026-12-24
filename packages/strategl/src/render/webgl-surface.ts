@@ -26,7 +26,7 @@ export function openContext(
   canvas: HTMLCanvasElement,
   ownsContext: boolean,
   size?: Size,
-): WebGL2RenderingContext {
+): { context: WebGL2RenderingContext; deviceLost: () => boolean } {
   if (size && canPrepare(size)) {
     canvas.width = size.width;
     canvas.height = size.height;
@@ -47,20 +47,25 @@ export function openContext(
   if (!gl) {
     throw new WebGL2Error('WEBGL2_UNAVAILABLE', 'A WebGL 2 canvas context is required');
   }
-  return gl;
+  // Capture the platform check as soon as the context is ours. Temporary
+  // instrumentation during async setup must not run after a layout read.
+  const platform = Object.getPrototypeOf(gl) as WebGL2RenderingContext;
+  return { context: gl, deviceLost: platform.isContextLost.bind(gl) };
 }
 
 /** Exclusive ownership of a detached canvas until the engine accepts it. */
 export class PendingSurface {
   private renderer: WebGLRenderer | undefined;
   readonly context: WebGL2RenderingContext;
+  readonly deviceLost: () => boolean;
 
   constructor(
     readonly canvas: HTMLCanvasElement,
     size: Size,
   ) {
-    const gl = openContext(canvas, true, size);
+    const { context: gl, deviceLost } = openContext(canvas, true, size);
     this.context = gl;
+    this.deviceLost = deviceLost;
     try {
       gl.getExtension('KHR_parallel_shader_compile');
       this.renderer = new WebGLRenderer(gl, true, false, true);
