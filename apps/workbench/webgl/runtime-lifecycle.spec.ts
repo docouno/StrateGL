@@ -1006,6 +1006,41 @@ test('resolves an entity fit against a scene installed while reading fit options
   ).toEqual({ x: 320, y: 210 });
 });
 
+for (const stage of ['before', 'after']) {
+  test(`drops an entity fit if its lookup loses the scene ${stage} reading options`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const accepted = await page.evaluate((stage) => {
+      const { layout, mount, scene } = window.runtimeLab;
+      const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+      const { interaction } = engine;
+      const resolve = interaction.getTarget;
+      let phase = 'before';
+      interaction.getTarget = (id) => {
+        const target = resolve(id);
+        if (phase === stage) {
+          interaction.getTarget = resolve;
+          engine.setScene(layout.packScene(scene(1000, 1)));
+          engine.flyTo({ centerU: 1000, centerV: -1000, zoom: 5 }, 0);
+        }
+        return target;
+      };
+      return engine.flyToEntity('test-0', {
+        get durationMs() {
+          phase = 'after';
+          return 0;
+        },
+      });
+    }, stage);
+    await rendered(page);
+    const center = await page.evaluate(() =>
+      window.runtimeLab.engine.project(1000, -1000, 0, { x: 0, y: 0 }),
+    );
+    expect({ accepted, center }).toEqual({ accepted: false, center: { x: 320, y: 210 } });
+  });
+}
+
 test('returns false for a missing fit target without reading options', async ({ page }) => {
   await runtimePage(page);
   const accepted = await page.evaluate(() => {

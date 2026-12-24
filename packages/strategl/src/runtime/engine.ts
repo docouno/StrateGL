@@ -1022,17 +1022,13 @@ export function installEngine(
     token: number,
     bounds: Bounds,
     options: Required<FitOptions>,
-    rev?: number,
-  ): void {
+    rev: number,
+  ): boolean {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     alive();
-    if (
-      token !== lifetime ||
-      (rev !== undefined && rev !== generation) ||
-      (!scene && !graphHost.active)
-    ) {
-      return;
+    if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
+      return false;
     }
     if (camera.mode === 'isometric') {
       validateIsometricFitBounds(next);
@@ -1043,6 +1039,7 @@ export function installEngine(
       applyFit();
     }
     navigation?.cancel();
+    return true;
   }
 
   function resize(width: number, height: number): void {
@@ -3287,22 +3284,20 @@ export function installEngine(
     flyToEntity(id, fitOptions) {
       alive();
       const token = lifetime;
-      if (!interaction.api.getTarget(id)) {
+      // Options may install another scene in the same lifetime. Each ID
+      // lookup must still start and finish in a single scene.
+      const initial = generation;
+      if (!interaction.api.getTarget(id) || initial !== generation) {
         return false;
       }
       const settings = readFitOptions(fitOptions);
       alive();
-      // Same-lifetime scene replacements keep the controller and resolve the ID
-      // against the newly installed scene. A new lifetime revokes the fit.
       if (token !== lifetime || (!scene && !graphHost.active)) {
         return false;
       }
+      const rev = generation;
       const target = interaction.api.getTarget(id);
-      if (!target) {
-        return false;
-      }
-      requestFit(token, target.bounds, settings);
-      return true;
+      return target !== null && requestFit(token, target.bounds, settings, rev);
     },
     project(u, v, z, out) {
       return camera.project(u, v, z, out);
