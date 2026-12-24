@@ -544,6 +544,57 @@ test('disarms the field if the map rejects a new command or first point', async 
   expect(await saved(page)).toEqual(original);
 });
 
+for (const interrupt of ['blur', 'pointercancel', 'new box']) {
+  test('drops a press interrupted before capture by ' + interrupt, async ({ page }) => {
+    await page.addInitScript((interrupt) => {
+      window.addEventListener(
+        'pointerdown',
+        (event) => {
+          if (
+            !(event.target instanceof Element) ||
+            !event.target.matches('.question-marker, .question-field')
+          ) {
+            return;
+          }
+          const { interaction } = window.appTrace.engine!;
+          const get = interaction.getTarget;
+          interaction.getTarget = (id) => {
+            interaction.getTarget = get;
+            if (interrupt === 'pointercancel') {
+              window.dispatchEvent(
+                new PointerEvent('pointercancel', { pointerId: event.pointerId }),
+              );
+            } else {
+              window.dispatchEvent(new Event('blur'));
+              if (interrupt === 'new box') {
+                Array.from(document.querySelectorAll('button'))
+                  .find((button) => button.textContent === 'Box select')!
+                  .click();
+              }
+            }
+            return get(id);
+          };
+        },
+        true,
+      );
+    }, interrupt);
+    await enable(page);
+    const before = await saved(page);
+    if (interrupt === 'pointercancel') {
+      await button(page, 'Box select').click();
+      await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+    } else {
+      await drag(page, await center(page), { x: 400, y: 200 });
+    }
+    expect(await saved(page)).toEqual(before);
+    await expect(page.locator('.question-field')).toBeVisible({ visible: interrupt === 'new box' });
+    await page.keyboard.press('Escape');
+    await page.mouse.click(562, 606);
+    await waitIdle(page);
+    expect((await frame(page)).selection).toEqual(['hall']);
+  });
+}
+
 for (const release of ['pending', 'immediate']) {
   test('keeps a newer box during ' + release + ' confirmation of a release', async ({ page }) => {
     await enable(page);

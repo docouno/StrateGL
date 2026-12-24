@@ -24,7 +24,6 @@ interface Gesture {
 interface Contact {
   start: ScreenPoint;
   offset: ScreenPoint;
-  pointer: number;
   capture: HTMLElement;
 }
 
@@ -54,6 +53,7 @@ export function connectQuestion(
   let assets: HTMLElement | null = null;
   let available: Availability | undefined;
   let gesture: Gesture | null = null;
+  let pointer: number | undefined;
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
   let transforming = false;
@@ -84,12 +84,14 @@ export function connectQuestion(
   }
 
   function end() {
-    const held = gesture?.contact;
+    const capture = gesture?.contact?.capture;
+    const held = pointer;
+    pointer = undefined;
     gesture = null;
     field.hidden = box.hidden = true;
     view.card.inert = false;
-    if (held?.capture.hasPointerCapture(held.pointer)) {
-      held.capture.releasePointerCapture(held.pointer);
+    if (held !== undefined && capture?.hasPointerCapture(held)) {
+      capture.releasePointerCapture(held);
     }
   }
 
@@ -109,7 +111,7 @@ export function connectQuestion(
     const { bounds, contact } = action;
     return (
       canEdit(action.kind) &&
-      (!contact || contact.capture.hasPointerCapture(contact.pointer)) &&
+      (!contact || (pointer !== undefined && contact.capture.hasPointerCapture(pointer))) &&
       rect.width > 0 &&
       rect.height > 0 &&
       rect.x === bounds.x &&
@@ -171,7 +173,7 @@ export function connectQuestion(
 
   function cancel() {
     focus.cancel();
-    if (gesture) {
+    if (gesture || pointer !== undefined) {
       end();
       notify('Cancelled.');
     }
@@ -179,14 +181,19 @@ export function connectQuestion(
   }
 
   function stable() {
+    const action = gesture;
+    const held = pointer;
     const frame = view.read();
     const stats = engine.getStats();
+    if (held !== pointer || action !== gesture) {
+      return null;
+    }
     if (
       !frame ||
       stats.detailTransition ||
       (!stats.idle && !(clearedHover && view.unchanged(frame)))
     ) {
-      if (gesture) {
+      if (gesture || pointer !== undefined) {
         cancel();
       }
       notify('Wait for a stable map.');
@@ -199,11 +206,13 @@ export function connectQuestion(
     const { pointerId, target } = event;
     focus.cancel();
     if (gesture?.pending) {
-      cancel();
+      // Retire the last release without reading the map before this press.
+      end();
+      notify('Cancelled.');
     }
     const busy = pointers.count > 1;
     if (
-      gesture?.contact ||
+      pointer !== undefined ||
       (busy && target instanceof Element && target.closest('.question-layer, .question-tools'))
     ) {
       pointers.consume(event);
@@ -220,22 +229,29 @@ export function connectQuestion(
     if (busy || !event.isPrimary || event.button !== 0) {
       return;
     }
+    // The press owns this contact before resolving the frame. A blur or
+    // another pointer during that read must be able to cancel it.
+    pointer = pointerId;
     const frame = stable();
     if (!frame) {
       return;
     }
-    if (drag) {
-      gesture = { kind: 'drag', pose: frame.camera, bounds: surface.getBoundingClientRect() };
-    }
-    if (!gesture || !matches(frame, gesture)) {
-      return cancel();
-    }
+    const action: Gesture | null = drag
+      ? { kind: 'drag', pose: frame.camera, bounds: surface.getBoundingClientRect() }
+      : gesture;
     const capture = drag ? marker : field;
     const start = view.local(frame, event.clientX, event.clientY);
     const anchor = drag ? view.origin : start;
+    const valid = action && matches(frame, action);
+    if (pointer !== pointerId) {
+      return;
+    }
+    if (!valid) {
+      return cancel();
+    }
+    gesture = action;
     gesture.contact = {
       start,
-      pointer: pointerId,
       capture,
       offset: { x: anchor.x - start.x, y: anchor.y - start.y },
     };
@@ -258,7 +274,7 @@ export function connectQuestion(
 
   function move(event: PointerEvent) {
     const action = gesture;
-    if (action?.contact?.pointer !== event.pointerId) {
+    if (pointer !== event.pointerId || !action?.contact) {
       return;
     }
     const frame = contactFrame(action);
@@ -326,8 +342,11 @@ export function connectQuestion(
 
   function up(event: PointerEvent) {
     const action = gesture;
-    if (action?.contact?.pointer !== event.pointerId) {
+    if (pointer !== event.pointerId) {
       return;
+    }
+    if (!action?.contact) {
+      return cancel();
     }
     const before = read();
     const frame = contactFrame(action);
@@ -388,7 +407,7 @@ export function connectQuestion(
   window.addEventListener(
     'pointercancel',
     (event) => {
-      if (gesture?.contact?.pointer === event.pointerId) {
+      if (pointer === event.pointerId) {
         cancel();
       }
     },
@@ -397,10 +416,7 @@ export function connectQuestion(
   window.addEventListener(
     'lostpointercapture',
     (event) => {
-      if (
-        gesture?.contact?.pointer === event.pointerId &&
-        gesture.contact.capture === event.target
-      ) {
+      if (pointer === event.pointerId && gesture?.contact?.capture === event.target) {
         cancel();
       }
     },
@@ -415,7 +431,7 @@ export function connectQuestion(
         return;
       }
       const interrupted = focus.cancel();
-      if (event.key === 'Escape' && (gesture || interrupted)) {
+      if (event.key === 'Escape' && (gesture || pointer !== undefined || interrupted)) {
         event.preventDefault();
         event.stopPropagation();
         cancel();
@@ -581,7 +597,7 @@ export function connectQuestion(
       if (!current.enabled || !current.targets.includes(id)) {
         return;
       }
-      if (gesture) {
+      if (gesture || pointer !== undefined) {
         end();
       }
       focus.request(id);

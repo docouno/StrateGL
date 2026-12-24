@@ -34,8 +34,8 @@ export function observePointers() {
 
   function release({ pointerId, type }: PointerEvent) {
     active.delete(pointerId);
-    if (type === 'pointercancel') {
-      presses.delete(pointerId);
+    if (type === 'pointercancel' && presses.has(pointerId)) {
+      presses.set(pointerId, null);
     }
   }
 
