@@ -511,7 +511,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           for (const { clientX, clientY } of samples) {
             if (clientX !== c.x || clientY !== c.y) {
               trackTravel(clientX, clientY, rect);
-              if (!dragging && c.action?.blocksTap && contacts[0] === c) {
+              if (
+                !dragging &&
+                !event.defaultPrevented &&
+                c.action?.blocksTap &&
+                contacts[0] === c
+              ) {
                 c.action.move(clientX, clientY, false);
               }
               if (dragging || contacts[0] !== c) {
@@ -520,7 +525,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             }
           }
         }
-        if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) {
+        if (
+          contacts.length !== 1 ||
+          contacts[0] !== c ||
+          c.x !== event.clientX ||
+          c.y !== event.clientY
+        ) {
           return;
         }
       }
@@ -710,13 +720,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function clearIfCurrent(hoverToken: number | undefined, gestureToken: number): void {
-    if (
-      pointer &&
-      hoverToken !== undefined &&
-      pointer.hoverToken === hoverToken &&
-      (pointer.gestureToken === 0 || pointer.gestureToken === gestureToken)
-    ) {
+  function clearIfCurrent(hoverToken: number | undefined): void {
+    if (pointer && hoverToken !== undefined && pointer.hoverToken === hoverToken) {
       pointer.clearHover();
     }
   }
@@ -729,11 +734,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       end(index);
       if (action) {
         const hoverToken = pointer!.hoverToken;
-        const gestureToken = pointer!.gestureToken;
         pointer!.clearPointer();
         runBoth(
           () => pointer!.interrupt(),
-          () => clearIfCurrent(hoverToken, gestureToken),
+          () => clearIfCurrent(hoverToken),
         );
       } else {
         pointer?.clearHover();
@@ -766,9 +770,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
 
   function blur(): void {
     const hoverToken = pointer?.hoverToken;
-    const gestureToken = pointer?.gestureToken ?? 0;
     pointer?.clearPointer();
-    runBoth(reset, () => clearIfCurrent(hoverToken, gestureToken));
+    runBoth(reset, () => clearIfCurrent(hoverToken));
   }
 
   function wheel(event: WheelEvent): void {
@@ -857,7 +860,6 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     'pointerleave',
     (event) => {
       const hoverToken = pointer?.hoverToken;
-      const gestureToken = pointer?.gestureToken ?? 0;
       if (contacts.length === 0 && event.pointerType !== 'touch') {
         pointer?.clearPointer();
       }
@@ -865,7 +867,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         () => interruptStart(event.pointerId),
         () => {
           if (contacts.length === 0 && event.pointerType !== 'touch') {
-            clearIfCurrent(hoverToken, gestureToken);
+            clearIfCurrent(hoverToken);
           }
         },
       );

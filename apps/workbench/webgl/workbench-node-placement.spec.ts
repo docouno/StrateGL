@@ -2440,4 +2440,53 @@ test('recovers DOM focus when edge actions, placement actions, or Assets control
   await expect
     .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
     .toBe('Controls');
+
+  // 4. Non-null onSource unmount of Assets on Mermaid sheet withdrawal recovers focus to Controls,
+  //    and Escape does not cancel a foreign PlacementEditor not owned by Workbench.
+  await openApp(page, 'scene=mermaid-flowchart&mode=plan&motion=reduce&drawer=assets');
+  const foreignMermaid = packScene(
+    layoutGraph({
+      containers: [{ id: 'other', parentId: null }],
+      nodes: [{ id: 'x0', containerId: 'other' }],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const mermaidSelect = page.getByLabel('Preview projection');
+  await mermaidSelect.focus();
+  await page.evaluate((snapshot) => window.appTrace.engine!.setScene(snapshot), foreignMermaid);
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? null))
+    .toBe('Controls');
+  // Close the drawer while the session is already unavailable, then mount a foreign editable grid.
+  await page.keyboard.press('Escape');
+  const foreignEsc = packScene(
+    layoutGraph({
+      containers: [{ id: 'other', parentId: null }],
+      nodes: [{ id: 'x0', containerId: 'other' }],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const beforeFrame = await page.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const prev = engine.getStats().frameId;
+    const editor = engine.setScene(snapshot, {
+      placement: { baseKey: 'foreign-esc', canMove: () => true },
+    });
+    return { installed: !!editor, prev };
+  }, foreignEsc);
+  expect(beforeFrame.installed).toBe(true);
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getStats().frameId))
+    .toBeGreaterThan(beforeFrame.prev);
+  const escapeForeign = await page.evaluate(() => {
+    const editor = window.appTrace.engine!.placement!;
+    const began = editor.begin('x0');
+    // Dispatch Escape on document.body so Workbench's window shortcut sees it without blurring surface.
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return { began, prevented: ev.defaultPrevented, stillActive: editor.cancel() };
+  });
+  expect(escapeForeign).toEqual({ began: { ok: true }, prevented: false, stillActive: true });
 });

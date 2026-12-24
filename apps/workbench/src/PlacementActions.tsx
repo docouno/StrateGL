@@ -73,6 +73,11 @@ export function PlacementActions({
       } else {
         focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
+    } else if (hadFocus.current && (!focused || focused === document.body)) {
+      hadFocus.current = false;
+      if (!disabled) {
+        onFinish();
+      }
     }
   });
   // Follow each new feedback message or warning without yanking scroll on selection changes.

@@ -1229,6 +1229,8 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
         window.addEventListener('error', onError);
         let prevented: boolean;
         let repeatPrevented: boolean;
+        let focusedAfterRepeat: string | null;
+        let plainRepeatPrevented: boolean;
         let shiftRepeatPrevented: boolean;
         try {
           const first = new KeyboardEvent('keydown', {
@@ -1246,8 +1248,24 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
           });
           surface.dispatchEvent(rep);
           repeatPrevented = rep.defaultPrevented;
-          // Non-repeat Shift+Escape resets cancelledWithEscape so a later Escape repeat does not swallow outer keys.
+          focusedAfterRepeat = engine.interaction.focusedId;
+
+          // Now verify Shift+Escape resets cancelledWithEscape with NO focus/selection mutation in between.
+          (window as unknown as { __throwMode: string }).__throwMode = 'none';
           engine.interaction.setFocus(null);
+          engine.placement!.begin('n0');
+          step();
+          surface.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+          );
+          const beforeShift = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+            repeat: true,
+          });
+          surface.dispatchEvent(beforeShift);
+          plainRepeatPrevented = beforeShift.defaultPrevented;
           surface.dispatchEvent(
             new KeyboardEvent('keydown', {
               key: 'Escape',
@@ -1273,6 +1291,8 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
         return {
           prevented,
           repeatPrevented,
+          focusedAfterRepeat,
+          plainRepeatPrevented,
           shiftRepeatPrevented,
           caughtEscape,
           outerEscapes,
@@ -1283,6 +1303,8 @@ for (const trigger of ['pointerleave', 'rejected-pointermove'] as const) {
       expect(escapeResult).toEqual({
         prevented: true,
         repeatPrevented: true,
+        focusedAfterRepeat: 'n0',
+        plainRepeatPrevented: true,
         shiftRepeatPrevented: false,
         caughtEscape: 1,
         outerEscapes: 2,
@@ -3070,6 +3092,138 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
         surface.hasPointerCapture = origHasCap;
       }
 
+      // 6. clearIfCurrent clears stale hover when onPreview(null) calls begin('n1') on pointercancel,
+      //    and checkTap() snapshots local before options.view() so a reentrant wheel(deltaY:0) cannot clobber it.
+      let rearmOnNull = false;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          onPreview(p) {
+            options.onPreview?.(p);
+            if (p === null && rearmOnNull) {
+              rearmOnNull = false;
+              engine.placement!.begin('n1');
+            }
+          },
+        },
+      });
+      step();
+      surface.focus();
+      const origSet2 = surface.setPointerCapture.bind(surface);
+      const origRel2 = surface.releasePointerCapture.bind(surface);
+      const origHas2 = surface.hasPointerCapture.bind(surface);
+      const cap2 = new Set<number>();
+      surface.setPointerCapture = (id: number) => {
+        cap2.add(id);
+      };
+      surface.releasePointerCapture = (id: number) => {
+        cap2.delete(id);
+      };
+      surface.hasPointerCapture = (id: number) => cap2.has(id);
+      let hoverAfterRearmCancel: string | null;
+      let rearmedActive: boolean;
+      let wheelInCheckTap = false;
+      let selAfterWheelCheckTap: string[];
+      try {
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n0Pt.x,
+            clientY: n0Pt.y,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            clientX: n1Pt.x,
+            clientY: n1Pt.y,
+            buttons: 1,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+        step();
+        rearmOnNull = true;
+        surface.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            bubbles: true,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+        step();
+        hoverAfterRearmCancel = engine.interaction.hoveredId;
+        rearmedActive = engine.placement!.cancel();
+        step();
+
+        // checkTap() local snapshot across reentrant wheel(deltaY: 0) inside options.view().
+        engine.interaction.clearSelection();
+        step();
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            clientX: n0Pt.x,
+            clientY: n0Pt.y,
+            pointerId: 62,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+        let upLostCalls = 0;
+        Object.defineProperty(gl, 'isContextLost', {
+          configurable: true,
+          value() {
+            // Up path: usable(rect) -> checkTap -> allowsPoint(view) -> matches(!options.view()).
+            if (!wheelInCheckTap && ++upLostCalls === 3) {
+              wheelInCheckTap = true;
+              delete (gl as unknown as Record<string, unknown>).isContextLost;
+              surface.dispatchEvent(
+                new WheelEvent('wheel', {
+                  bubbles: true,
+                  cancelable: true,
+                  clientX: n1Pt.x,
+                  clientY: n1Pt.y,
+                  deltaY: 0,
+                }),
+              );
+            }
+            return realLost();
+          },
+        });
+        surface.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 0,
+            clientX: n0Pt.x,
+            clientY: n0Pt.y,
+            pointerId: 62,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        );
+        delete (gl as unknown as Record<string, unknown>).isContextLost;
+        step();
+        selAfterWheelCheckTap = [...engine.interaction.selection];
+      } finally {
+        delete (gl as unknown as Record<string, unknown>).isContextLost;
+        surface.setPointerCapture = origSet2;
+        surface.releasePointerCapture = origRel2;
+        surface.hasPointerCapture = origHas2;
+      }
+
       return {
         armedResults,
         cancelInStartTap,
@@ -3082,6 +3236,10 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
         moveRemoved,
         upShifted,
         capture52AfterUp,
+        hoverAfterRearmCancel,
+        rearmedActive,
+        wheelInCheckTap,
+        selAfterWheelCheckTap,
       };
     },
     { n0Pt, n1Pt, n2Point },
@@ -3101,6 +3259,10 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
     moveRemoved: true,
     upShifted: true,
     capture52AfterUp: false,
+    hoverAfterRearmCancel: null,
+    rearmedActive: true,
+    wheelInCheckTap: true,
+    selAfterWheelCheckTap: ['n0'],
   });
 });
 

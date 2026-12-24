@@ -411,6 +411,44 @@ it('does not mark a superseded placed installation unavailable before applying t
   session.dispose();
 });
 
+it('publishes and retains a superseded placed installation when the queued scene is rejected, and ignores foreign placement on Escape', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=nested-graph');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+  onSource.mockClear();
+  engine.setScene.mockClear();
+  engine.setScene
+    .mockImplementationOnce((scene) => {
+      present(scene as runtime.SceneSnapshot | null);
+      session.apply({ ...settings, scene: 'labels-sparse' }, 'navigate');
+      return null;
+    })
+    .mockImplementationOnce(() => {
+      throw new Error('Queued scene rejected');
+    });
+  expect(() => session.apply({ ...settings, scene: 'multi-footprint' })).toThrow(
+    'Queued scene rejected',
+  );
+  expect(onSource.mock.lastCall?.[0]?.kind).toBe('placed');
+  // A subsequent display change keeps the recovered placed scene instead of withdrawing it.
+  session.apply({ ...settings, scene: 'multi-footprint', night: false });
+  expect(onSource.mock.lastCall?.[0]?.kind).toBe('placed');
+  expect(engine.setScene.mock.calls.some(([scene]) => scene === null)).toBe(false);
+
+  // Foreign engine.placement is not cancelled by session.cancelPlacement().
+  const foreignCancel = vi.fn(() => true);
+  (engine as unknown as { placement: { cancel: () => boolean } | null }).placement = {
+    cancel: foreignCancel,
+  };
+  expect(session.hasPlacement).toBe(false);
+  expect(session.cancelPlacement()).toBe(false);
+  expect(foreignCancel).not.toHaveBeenCalled();
+  (engine as unknown as { placement: null }).placement = null;
+  session.dispose();
+});
+
 it('rejects a graph whose token changed before setGraph returned', () => {
   const host = document.createElement('div');
   host.append(document.createElement('canvas'));

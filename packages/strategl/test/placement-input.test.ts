@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { pickScene } from '../src/interaction/pick.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
-import { layoutGraph, packScene, type GraphLayout } from '../src/layout.js';
+import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
 import { FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
@@ -23,6 +23,7 @@ function mountInput(
   reserve = 1,
   layout?: GraphLayout,
   withPreview = true,
+  initial?: PlacementState,
 ) {
   const events: (PlacementPreview | 'change' | null)[] = [];
   const host = {
@@ -52,6 +53,7 @@ function mountInput(
     ...(adaptive && { lod: { maxInstances: 500 } }),
     placement: {
       baseKey: 'fixture',
+      ...(initial && { initial }),
       canMove: (id) => (host.canMove ? host.canMove(id) : host.allowed),
       ...(withPreview && { onPreview: (p: PlacementPreview | null) => host.onPreview(p) }),
       onChange: () => events.push('change'),
@@ -135,17 +137,23 @@ function mountInput(
   runtime.install();
   const editor = runtime.editor!;
 
-  function frame(budget = Infinity, summary = false) {
+  function frame(budget = Infinity, summary: boolean | number = false) {
     if (scene.overview) {
       const index = buildTargetIndex(scene.snapshot, scene.targets);
       const { regions: parts } = scene.overview.model;
       const level = Uint8Array.from(parts, (part) =>
         part.children.length ? OPEN : part.count ? FULL : SUMMARY,
       );
-      const active = summary ? [0] : Array.from(level.keys());
-      if (summary) {
+      let active: number[];
+      if (summary === true) {
         level.fill(0);
         level[0] = SUMMARY;
+        active = [0];
+      } else {
+        if (typeof summary === 'number') {
+          level[summary] = SUMMARY;
+        }
+        active = Array.from(level.keys());
       }
       regions = createRegionView(index, scene.overview).prepare(camera, {
         level,
@@ -182,6 +190,7 @@ function mountInput(
   }
   frame();
   return {
+    scene,
     editor,
     host,
     input,
@@ -708,7 +717,7 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
     expect(input.active).toBe(false);
   }
 
-  // Stationary blocked target resyncs to unavailable when covered, and drops the X when collapsed to SUMMARY.
+  // Stationary blocked target resyncs to unavailable when covered, and stays quiet after hover exit.
   const { host, editor, input, events, frame, invalidate } = mountInput(0, true);
   expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(330, 210, true);
@@ -722,11 +731,80 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   expect(frame()).toBe(4);
   expect(invalidate).not.toHaveBeenCalled();
 
-  // Leaving surface clears stale coordinates so a subsequent frame stays quiet at 0 FPS.
+  // Leaving surface with host visible clears stale coordinates so even the first post-exit frame stays quiet.
+  host.visible = true;
   input.hover(330, 210, false);
-  expect(frame()).toBe(4);
   invalidate.mockClear();
+  expect(frame()).toBe(4);
+  expect(events.at(-1)).toMatchObject({ target: null, reason: 'outside' });
+  expect(invalidate).not.toHaveBeenCalled();
   expect(frame()).toBe(4);
   expect(invalidate).not.toHaveBeenCalled();
   expect(editor.cancel()).toBe(true);
+
+  // Split adaptive grid: collapsing only the target's terminal to SUMMARY drops the blocked X on that frame.
+  const split = mountInput(0, true, 256, undefined, true, {
+    baseKey: 'fixture',
+    revision: 1,
+    patch: { nodePins: [{ nodeId: 'n1', ...first, localU: 17, localV: 1 }] },
+    undoOf: null,
+  });
+  split.camera.flyTo({ centerU: 10, centerV: 3, zoom: 20 }, 0);
+  split.frame();
+  const rightRegion = split.scene.overview!.model.regions.findIndex(
+    (part, i) =>
+      i > 0 &&
+      part.children.length === 0 &&
+      part.count > 0 &&
+      part.bounds.minU <= 17 &&
+      part.bounds.maxU >= 18,
+  );
+  expect(rightRegion).toBeGreaterThan(0);
+  expect(split.editor.begin('n0')).toEqual({ ok: true });
+  split.input.hover(450, 270, true);
+  expect(split.frame()).toBe(10);
+  expect(split.events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(split.frame(Infinity, rightRegion)).toBe(4);
+  expect(split.events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
+  expect(split.editor.cancel()).toBe(true);
+
+  // Oscillating onPreview coverage (e.g. a panel growing on occupied and shrinking on unavailable) cancels in <= 2 frames.
+  const osc = mountInput();
+  let oscillating = false;
+  osc.host.onPreview = (p) => {
+    osc.events.push(p);
+    if (!oscillating || !p) {
+      return;
+    }
+    if (p.reason === 'occupied') {
+      osc.host.visible = false;
+    } else if (p.reason === 'unavailable') {
+      osc.host.visible = true;
+    }
+  };
+  expect(osc.editor.begin('n0')).toEqual({ ok: true });
+  osc.input.hover(330, 210, true);
+  osc.frame();
+  oscillating = true;
+  osc.host.visible = false;
+  osc.frame();
+  expect(osc.input.active).toBe(true);
+  osc.frame();
+  expect(osc.input.active).toBe(false);
+  expect(osc.events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  expect(osc.events.at(-1)).toBeNull();
+  osc.invalidate.mockClear();
+  expect(osc.frame()).toBe(0);
+  expect(osc.invalidate).not.toHaveBeenCalled();
+
+  // Tight LOD budget keeps 'unavailable' on blocked release instead of flipping to raw 'occupied'.
+  const tight = mountInput();
+  const tightDrag = tight.press(210, 210)!;
+  tightDrag.move(330, 210, true);
+  expect(tight.frame(5)).toBe(0);
+  expect(tight.events.at(-1)).toMatchObject({ reason: 'unavailable' });
+  const beforeRelease = tight.events.length;
+  tightDrag.release(330, 210, true);
+  expect(tight.events.slice(beforeRelease)).toEqual([null]);
+  expect(tight.editor.revision).toBe(0);
 });

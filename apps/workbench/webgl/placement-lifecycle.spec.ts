@@ -2370,4 +2370,123 @@ test('fits offline installs after onInstall throw, revokes failing offline descr
   expect(resizeOrder.began).toEqual({ ok: true });
   expect(resizeOrder.order.slice(0, 3)).toEqual(['preview:cancelled', 'preview:null', 'frame']);
   expect(resizeOrder.caughtFrame).toBe(1);
+
+  // 4. Mid-upload context loss clears outgoing aria-activedescendant synchronously, and offline
+  //    onInstall replacing the scene does not double-invoke describeTarget on the replacement.
+  const offlineAria = await page.evaluate(async () => {
+    const { api, host, layout, ticks } = window.runtimeLab;
+    const makeScene = (nodeId: string, rev: number) =>
+      layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: nodeId, containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        }),
+        { geometryRevision: rev },
+      );
+    const sceneA = makeScene('n0', 21);
+    const sceneB = makeScene('m0', 22);
+    const box = document.createElement('div');
+    box.style.width = '320px';
+    box.style.height = '240px';
+    host.parentElement!.append(box);
+    const local = api.mount(box, { scene: sceneA, viewMode: 'plan' });
+    const canvas = box.querySelector('canvas')!;
+    const surface = canvas.parentElement!;
+    const gl = canvas.getContext('webgl2')!;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local.interaction.setFocus('n0');
+    const beforeDesc = surface.getAttribute('aria-activedescendant');
+    const realBufferData = gl.bufferData.bind(gl);
+    let lostMidUpload = false;
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof realBufferData>) {
+        if (!lostMidUpload) {
+          lostMidUpload = true;
+          delete (gl as unknown as Record<string, unknown>).bufferData;
+          ext.loseContext();
+        }
+        return realBufferData(...args);
+      },
+    });
+    local.setScene(sceneB);
+    delete (gl as unknown as Record<string, unknown>).bufferData;
+    const afterMidLossDesc = surface.getAttribute('aria-activedescendant');
+    local.dispose();
+    box.remove();
+
+    // Offline onInstall scene replacement must call describeTarget on replacement only once.
+    const box2 = document.createElement('div');
+    box2.style.width = '320px';
+    box2.style.height = '240px';
+    host.parentElement!.append(box2);
+    const s1 = makeScene('n0', 23);
+    const s2 = makeScene('n0', 24);
+    let throwOnS2 = false;
+    let s2DescribeCalls = 0;
+    const local2 = api.mount(box2, {
+      scene: s1,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          if (throwOnS2 && target.id === 'n0') {
+            s2DescribeCalls++;
+            throw new Error('s2 describe boom');
+          }
+          return target.id;
+        },
+      },
+    });
+    const gl2 = box2.querySelector('canvas')!.getContext('webgl2')!;
+    const ext2 = gl2.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local2.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local2.interaction.setFocus('n0');
+    ext2.loseContext();
+    await ticks(3);
+    let caughtInner = false;
+    let outerThrew = false;
+    try {
+      local2.setScene(s1, {
+        placement: {
+          baseKey: 'offline-replace',
+          canMove: () => true,
+          onInstall() {
+            throwOnS2 = true;
+            try {
+              local2.setScene(s2);
+            } catch (error) {
+              caughtInner = error instanceof Error && error.message === 's2 describe boom';
+            }
+          },
+        },
+      });
+    } catch {
+      outerThrew = true;
+    }
+    local2.dispose();
+    box2.remove();
+    return {
+      hadBeforeDesc: !!beforeDesc,
+      lostMidUpload,
+      afterMidLossDesc,
+      caughtInner,
+      outerThrew,
+      s2DescribeCalls,
+    };
+  });
+  expect(offlineAria).toEqual({
+    hadBeforeDesc: true,
+    lostMidUpload: true,
+    afterMidLossDesc: null,
+    caughtInner: true,
+    outerThrew: false,
+    s2DescribeCalls: 1,
+  });
 });

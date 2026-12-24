@@ -2537,6 +2537,14 @@ export function installEngine(
     let installed: PlacementEditor | null = null;
     let bound = false;
     let delivered = false;
+    let offlineNotified = false;
+    let handedOff = false;
+    const stillOwned = () =>
+      !disposed &&
+      !backendFailed() &&
+      scene?.kind === 'explicit' &&
+      scene.snapshot === next.snapshot &&
+      (!installed || placement.editor === installed);
     function deliverInstalled(): void {
       if (
         delivered ||
@@ -2601,7 +2609,14 @@ export function installEngine(
           presentation!.flushHighlights();
         } else {
           const active = presentation!;
-          notifyOffline = () => runBoth(deliverInstalled, () => active.flush());
+          notifyOffline = () => {
+            offlineNotified = true;
+            runBoth(deliverInstalled, () => {
+              if (stillOwned()) {
+                active.flush();
+              }
+            });
+          };
         }
       }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
@@ -2701,10 +2716,29 @@ export function installEngine(
           }
         },
         false,
-        () => publishPendingScene(next, publish),
+        () => {
+          handedOff = true;
+          publishPendingScene(next, publish);
+        },
       );
       if (!changingPack) {
-        deliverInstalled();
+        if (
+          !handedOff &&
+          !offlineNotified &&
+          bound &&
+          !renderer.hasBindings() &&
+          (renderer.state !== 'ready' || renderer.contextLost) &&
+          stillOwned()
+        ) {
+          const active = presentation!;
+          runBoth(deliverInstalled, () => {
+            if (stillOwned()) {
+              active.flush();
+            }
+          });
+        } else {
+          deliverInstalled();
+        }
       }
     });
     return delivered ? installed : null;

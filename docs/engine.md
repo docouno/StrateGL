@@ -118,7 +118,7 @@ export function dispose() {
 
 Use `mount(host, { scene: diagram })` or `mountAsync` with a [checked sheet](plan-diagrams.md). The default projection for this input is `plan`. `engine.setScene(diagram)` enters plan as part of installation. Returning to a map keeps plan until you change it. While a diagram is active, requesting isometric view throws.
 
-Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels` and `setEdgeHighlight` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
+Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `placement`, `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels` and `setEdgeHighlight` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
 
 Use `engine.setDiagramHighlight(connectionIds)` to [trace supplied connections](plan-diagrams.md#trace-a-path). Theme, monochrome, world pack and camera changes preserve the request. Context restoration uses the latest valid request. A new scene clears it. For edits, build a new diagram and [replace the sheet](plan-diagrams.md#replace-a-sheet). The installed data is a private copy.
 

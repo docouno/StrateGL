@@ -965,16 +965,16 @@ export function openSession(
       unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
       return;
     }
-    if (superseded) {
-      return;
-    }
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
+    }
+    watchSource();
+    if (superseded) {
+      return;
     }
     if (next.kind === 'placed') {
       sceneFrameId = engine.getStats().frameId;
     }
-    watchSource();
     publishInstalled(notice && 'Notification failed. ' + notice);
     if (next.kind === 'placed') {
       observeScene(settings, next);
@@ -1291,9 +1291,17 @@ export function openSession(
             hud.clearFrame();
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
-          } else if (saved?.kind === 'placed' && previous?.kind === 'placed') {
+          } else if (
+            saved?.kind === 'placed' &&
+            (previous?.kind === 'placed' || previous === null)
+          ) {
             if (sourceWatch?.owner !== engine.interaction || !ownsPlacedSource(saved)) {
               unavailable(errorMessage(error));
+            } else if (previous === null) {
+              sceneFrameId = engine.getStats().frameId;
+              publishInstalled();
+              observeScene(applied, saved);
+              resetView(applied);
             } else if (saved.demo) {
               publishInstalled(previous.error ?? null);
             } else if (source !== previous) {
@@ -1381,6 +1389,14 @@ export function openSession(
     surface,
     get editing() {
       return changing === 'edit';
+    },
+    get hasPlacement() {
+      return ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo;
+    },
+    cancelPlacement() {
+      return (
+        ownsPlaced() && prepared?.kind === 'placed' && !!prepared.demo && prepared.demo.cancel()
+      );
     },
     // A native focus listener can withdraw the scene without another
     // controller event or frame. Focus alone never changes the path.

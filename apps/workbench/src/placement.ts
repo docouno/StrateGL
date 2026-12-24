@@ -224,6 +224,9 @@ export function createPlacementDemo(
         editor?.cancel();
       }
     },
+    cancel() {
+      return editor?.cancel() ?? false;
+    },
     get controls() {
       const owner = editor;
       const id = selected();

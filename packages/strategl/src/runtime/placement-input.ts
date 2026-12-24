@@ -110,6 +110,7 @@ interface Gesture {
   pointer: number | undefined;
   x?: number | undefined;
   y?: number | undefined;
+  resynced?: boolean;
   choice?: Destination;
   intent?: PlacementPreview;
   reported?: PlacementPreview;
@@ -643,6 +644,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     s.x = x;
     s.y = y;
+    s.resynced = false;
     const over = sample(s, x, y);
     if (!stillStep()) {
       return;
@@ -761,7 +763,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return;
         }
         if (s.intent!.reason) {
-          finish(s, s.intent!.reason);
+          finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
           return;
         }
         s.phase = 'released';
@@ -799,6 +801,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         } else {
           s.step++;
           s.x = s.y = undefined;
+          s.resynced = false;
           show(s, OUTSIDE);
         }
       }
@@ -873,13 +876,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
             return;
           }
           if (!sameDestination(intent, hit)) {
-            if (!intent.reason || s.choice) {
+            if (!intent.reason || s.choice || s.resynced) {
               finish(s, 'cancelled');
             } else {
+              s.resynced = true;
               show(s, hit);
             }
             return;
           }
+          s.resynced = false;
         }
         report(s);
         if (current(s)) {

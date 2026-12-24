@@ -381,11 +381,24 @@ export function Workbench({
             latestSource.current = next;
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
-            if (next?.kind === 'restore-failed' || (!applying.current && !next)) {
+            if (
+              next?.kind === 'restore-failed' ||
+              (!applying.current &&
+                (!next || (next.kind === 'precomputed' && next.state === 'loading')))
+            ) {
               focusControlsIfSourceLost(() => setSource(next));
             } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               flushSync(() => setSource(next));
             } else {
+              if (
+                !applying.current &&
+                next.kind !== 'placed' &&
+                next.kind !== 'diagram' &&
+                document.activeElement instanceof Element &&
+                document.activeElement.closest(SOURCE_CONTROLS)
+              ) {
+                restorePlacementFocus.current = true;
+              }
               setSource(next);
               // A blur handler can publish a different source synchronously.
               if (next.kind === 'unavailable') {
@@ -460,13 +473,13 @@ export function Workbench({
       ) {
         return;
       }
-      if (event.key === 'Escape' && session?.engine.placement) {
+      if (event.key === 'Escape' && session?.hasPlacement) {
         if (event.repeat) {
           event.preventDefault();
           return;
         }
         try {
-          if (session.engine.placement.cancel()) {
+          if (session.cancelPlacement()) {
             event.preventDefault();
             return;
           }

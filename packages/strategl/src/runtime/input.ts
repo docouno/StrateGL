@@ -286,14 +286,13 @@ export function attachRuntimeInput(
     return matches(x, y) && ((x === press.x && y === press.y) || matches(press.x, press.y));
 
     function matches(clientX: number, clientY: number): boolean {
-      if (
-        !allowsPoint(clientX, clientY, rect) ||
-        press.generation !== generation ||
-        !options.view()
-      ) {
+      if (!allowsPoint(clientX, clientY, rect)) {
         return false;
       }
       const { x, y } = local;
+      if (press.generation !== generation || !options.view()) {
+        return false;
+      }
       // An edit during resolution saves the displayed shape for this press.
       // Retry once against it, even if an earlier edit was already pending.
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -538,11 +537,16 @@ export function attachRuntimeInput(
       settledHoverSample = hoverSample;
       const afterView = hover.revision;
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
-      if (disposed || afterView !== hover.revision) {
+      if (disposed || afterView !== hover.revision || clearToken !== pointerClears) {
         return;
       }
       if (sampled !== undefined) {
-        if (options.canResolve() && !disposed && afterView === hover.revision) {
+        if (
+          options.canResolve() &&
+          !disposed &&
+          afterView === hover.revision &&
+          clearToken === pointerClears
+        ) {
           publishHover(sampled);
         }
       } else {
