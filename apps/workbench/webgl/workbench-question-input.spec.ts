@@ -1,7 +1,40 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
-import { expect, frame, projection, test, waitIdle } from './app-fixture.js';
-import { key, button, show, marker, saved, center, drag, enable } from './question-fixture.js';
+import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
+import {
+  key,
+  button,
+  show,
+  marker,
+  saved,
+  center,
+  drag,
+  enable,
+  query,
+} from './question-fixture.js';
+
+test.describe('question checkbox labels', () => {
+  test.use({ hasTouch: true });
+
+  for (const action of ['click', 'tap'] as const) {
+    test(`accepts a ${action} on the label for its own checkbox`, async ({ page }) => {
+      await openApp(page, query);
+      const question = page.getByText('Show question', { exact: true });
+      await question[action]();
+      await expect(show(page)).toBeChecked();
+      await button(page, 'Box select').click();
+      await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+      const lines = page.getByText('Show lines', { exact: true });
+      await lines[action]();
+      await expect(page.locator('.question-lines line')).toHaveCount(7);
+      await lines[action]();
+      await expect(page.locator('.question-lines line')).toHaveCount(0);
+      await question[action]();
+      await expect(show(page)).not.toBeChecked();
+      expect((await saved(page)).targets).toHaveLength(7);
+    });
+  }
+});
 
 test('accepts only explicit edits and commits once after a successful release', async ({
   page,

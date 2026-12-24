@@ -1,7 +1,10 @@
 function questionControl({ target }: MouseEvent) {
-  return target instanceof Element
-    ? target.closest('.question-layer :is(button, a), .question-tools :is(button, input, label)')
-    : null;
+  const control =
+    target instanceof Element
+      ? target.closest('.question-layer :is(button, a), .question-tools :is(button, input, label)')
+      : null;
+  // The label forwards the same press to its checkbox as a second click.
+  return control instanceof HTMLLabelElement ? control.control : control;
 }
 
 // A gesture or its controls can disappear before the browser delivers
