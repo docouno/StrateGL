@@ -457,19 +457,31 @@ test('keeps the storage warning clear of a history error on the map', async ({ p
   await drag(page, await center(page), { x: 162, y: 658 });
   const warning = page.locator('.question-message [role=alert]');
   await expect(warning).toContainText('lost on reload');
-  await expect(warning).toBeInViewport({ ratio: 0.99 });
-  expect(
-    await warning.evaluate((alert) => {
-      const r = alert.getBoundingClientRect();
-      const error = document.querySelector('.workbench-error')!.getBoundingClientRect();
-      return (
-        r.bottom <= error.top ||
-        r.top >= error.bottom ||
-        r.right <= error.left ||
-        r.left >= error.right
-      );
-    }),
-  ).toBe(true);
+  for (const [width, height] of [
+    [360, 720],
+    [220, 150],
+    [400, 150],
+    [220, 480],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await waitIdle(page);
+    await expect(warning).toBeInViewport({ ratio: 0.99 });
+    await expect(page.locator('.workbench-error')).toBeInViewport({ ratio: 0.99 });
+    expect(
+      await warning.evaluate((alert) => {
+        const r = alert.getBoundingClientRect();
+        const error = document.querySelector('.workbench-error')!.getBoundingClientRect();
+        return (
+          r.bottom <= error.top ||
+          r.top >= error.bottom ||
+          r.right <= error.left ||
+          r.left >= error.right
+        );
+      }),
+    ).toBe(true);
+  }
+  await button(page, 'Controls').click();
+  await expect(page.locator('.workbench-error')).toHaveCount(0);
 });
 
 test('leaves room for keyboard commands between two notices in a short drawer', async ({

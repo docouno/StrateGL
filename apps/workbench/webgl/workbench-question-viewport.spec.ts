@@ -246,6 +246,7 @@ for (const denied of [true, false]) {
       }
       await linkHall(page);
       for (const [width, height] of [
+        [220, 150],
         [320, 150],
         [600, 174],
       ] as const) {
@@ -469,6 +470,7 @@ test('includes the left and top edges of a partially exposed map', async ({ page
   await enable(page);
   for (const [transform, x, y] of [
     ['translateX(-395.125px) scale(.93)', 0, 210],
+    ['translateX(-97.25px) scale(1.25)', 0, 210],
     ['translateY(-23.25px) scale(1.1)', 300, 0],
   ] as const) {
     await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
@@ -701,6 +703,95 @@ async function checkCaption(page: Page) {
     }),
   ).toBe(true);
 }
+
+test('fits the automatic caption between the closed drawer and the HUD', async ({ page }) => {
+  await page.setViewportSize({ width: 220, height: 150 });
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  for (const mode of ['Auto', 'Column']) {
+    await button(page, mode).click();
+    await button(page, 'Close panel').click();
+    await checkCaption(page);
+    const panel = (await page.locator('.panel').boundingBox())!;
+    const hud = (await page.locator('.perf-hud').boundingBox())!;
+    const title = (await page.locator('.question-card strong').boundingBox())!;
+    const cue = (await page.locator('.question-card small').boundingBox())!;
+    expect(title.y).toBeGreaterThanOrEqual(panel.y + panel.height);
+    expect(cue.y + cue.height).toBeLessThanOrEqual(hud.y);
+    await button(page, 'Controls').click();
+  }
+});
+
+for (const denied of [false, true]) {
+  test(
+    'keeps the link and status usable at 220px with storage ' + (denied ? 'full' : 'available'),
+    async ({ page }) => {
+      await page.setViewportSize({ width: 220, height: 150 });
+      await enable(page);
+      await button(page, 'External link ↗').click();
+      if (denied) {
+        await denyWrites(page);
+      }
+      await button(page, 'Center').click();
+      await button(page, 'Close panel').click();
+      const status = page.locator('.question-message');
+      await expect(status).toContainText(denied ? 'lost on reload' : 'Placed at the center.');
+      for (const height of [150, 720]) {
+        await resize(page, 220, height);
+        await checkCaption(page);
+        await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+        expect(await status.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      }
+      if (denied) {
+        await resize(page, 220, 150);
+        await button(page, 'Controls').click();
+        await button(page, 'Box select').click();
+        const prompt = page.locator('.question-message > span');
+        await expect(prompt).toContainText('Drag a box');
+        const panel = (await page.locator('.panel').boundingBox())!;
+        expect((await prompt.boundingBox())!.y).toBeGreaterThanOrEqual(panel.y + panel.height);
+        await expect(page.getByRole('alert')).toBeInViewport({ ratio: 0.99 });
+      }
+    },
+  );
+}
+
+test('wraps the caption within the scaled map without moving the handle', async ({ page }) => {
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await button(page, 'Center').click();
+  await button(page, 'Close panel').click();
+  const record = await saved(page);
+  for (const [width, height, scale, font] of [
+    [300, 720, 1, '16px'],
+    [400, 720, 1, '17px'],
+    [300, 720, 1.25, ''],
+    [220, 150, 1.5, ''],
+    [220, 720, 2, ''],
+  ] as const) {
+    await resize(page, width, height);
+    await page.locator('.graph-host').evaluate(
+      (host: HTMLElement, { scale, font }) => {
+        host.style.transform = 'scale(' + scale + ')';
+        host.querySelector<HTMLElement>('.question-card')!.style.fontSize = font;
+      },
+      { scale, font },
+    );
+    await checkCaption(page);
+    expect(await center(page)).toEqual({ x: width / 2, y: height / 2 });
+    expect(await saved(page)).toEqual(record);
+  }
+  await resize(page, 300, 720);
+  await button(page, 'Controls').click();
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  await button(page, 'Close panel').click();
+  await checkCaption(page);
+  const point = await center(page);
+  expect(point.x).toBeCloseTo(150, 1);
+  expect(point.y).toBeCloseTo(360, 1);
+});
 
 test('keeps the external caption on the screen at the center of a narrow map', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });

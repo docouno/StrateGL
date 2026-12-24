@@ -98,6 +98,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   visibility: hidden;
 }
 .question-card {
+  --end-padding: 13px;
   display: flex;
   align-items: stretch;
   background: var(--paper);
@@ -145,7 +146,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 9px 13px 9px 0;
+  padding: 9px var(--end-padding) 9px 0;
   border: none;
   background: transparent;
   cursor: pointer;
@@ -156,9 +157,10 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 }
 .question-card :is(button, a):focus-visible {
   outline: 3px solid var(--ink);
+  outline-offset: 0;
 }
 .question-pin[data-left] .question-card :is(button, a) {
-  padding-inline: 13px 0;
+  padding-inline: var(--end-padding) 0;
 }
 .question-card small {
   display: block;
@@ -178,6 +180,10 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 /* Keep the action text and its external link indicator on narrow maps. */
 .question-pin[data-compact] .question-card:has(small) .question-symbol {
   display: none;
+}
+.question-pin[data-compact][data-orientation='upright'] .question-card:has(small) {
+  --end-padding: 4px;
+  text-wrap: balance;
 }
 .question-column {
   position: absolute;
@@ -221,22 +227,24 @@ main > .question-message:not(:empty) {
   z-index: 1;
   width: max-content;
   pointer-events: none;
-  max-width: min(calc(100vw - 164px), 420px);
+  max-width: clamp(112px, 100vw - 164px, 420px);
+  overflow-wrap: anywhere;
   border-radius: 8px;
   border: 1px solid var(--stroke);
 }
 main:has(.question-layer[data-preview]) > .question-message {
   clip-path: inset(50%);
 }
-@media (width < 300px) {
-  /* At center, reserve half the handle and the outer padding. Keep a
-     readable line length so enlarged type still participates in fitting. */
-  .question-pin[data-orientation='upright'] span:has(small) {
-    max-width: max(8em, calc(50vw - 31px));
-    text-wrap: balance;
-  }
-}
 @media (height < 480px) or (width < 300px) {
+  /* A failed navigation and a storage warning can coexist on the map. */
+  main:has(> .question-message) > .workbench-error {
+    width: min(360px, 100% - 16px);
+    max-height: calc(100% - 100px);
+    overflow: auto;
+    gap: 0;
+    padding: 2px 6px;
+    font: 12px/14px system-ui;
+  }
   .question-card:has(small) {
     font-size: 12px;
   }
@@ -249,12 +257,11 @@ main:has(.question-layer[data-preview]) > .question-message {
   .question-column {
     max-width: 230px;
   }
-  main > .question-message:not(:empty):not([data-armed]) {
-    max-width: min(calc(50vw - 96px), 420px);
+  main > .question-message:not(:empty) {
+    max-width: clamp(65px, 50vw - 96px, 420px);
     padding: 1px 2px;
     font-size: 11px;
     line-height: 12px;
-    overflow-wrap: anywhere;
     text-align: center;
   }
   /* Keep the live update available to assistive technology while the
@@ -267,8 +274,7 @@ main:has(.question-layer[data-preview]) > .question-message {
     overflow: hidden;
     clip-path: inset(50%);
   }
-  .panel .question-message:not(:empty),
-  main > .question-message[data-armed] {
+  .panel .question-message:not(:empty) {
     padding: 4px 8px;
     font-size: 12px;
   }

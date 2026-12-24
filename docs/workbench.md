@@ -42,7 +42,7 @@ The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record u
 
 ### How the links follow the map
 
-The card and its SVG lines share the drawing area's coordinate system. Near an edge the action can move to the other side of the handle. The handle stays at the same map point, including when you Tab to the action. If the handle leaves the window, the card and lines disappear until it returns.
+The card and its SVG lines share the drawing area's coordinate system. Scaling the map with CSS moves the anchor and line endpoints together. The handle and caption keep their size in screen CSS pixels. Near an edge the action can move to the other side of the handle, and an upright caption can wrap. The handle stays at the same map point, including when you Tab to the action. If the handle leaves the window, the card and lines disappear until it returns.
 
 Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. **Auto** and **Column** adjust the position to fit the caption, including its tilt. If the remaining strip is too narrow for the card, the card and lines disappear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
 

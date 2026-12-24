@@ -3,6 +3,8 @@ import type { QuestionVisit, WorkbenchSession } from '../session.js';
 import { projectionError, within, type Area, type Frame } from './anchors.js';
 import type { Question } from './state.js';
 
+type VisibleMap = Area & { scaleX: number; scaleY: number };
+
 function overlaps(a: Area, b: Area) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
@@ -141,18 +143,22 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   // Express the portion of the map exposed in the window in the same
   // local CSS coordinates as the camera. Assets shares the canvas.
-  function area({ camera, id }: Frame, assets?: HTMLElement | null): Area {
+  function area({ camera, id }: Frame, assets?: HTMLElement | null): VisibleMap {
     const rect = surface.getBoundingClientRect();
     if (
       !rect.width ||
       !rect.height ||
       !surface.checkVisibility({ opacityProperty: true, visibilityProperty: true })
     ) {
-      return { left: 0, top: 0, right: 0, bottom: 0 };
+      return { left: 0, top: 0, right: 0, bottom: 0, scaleX: 1, scaleY: 1 };
     }
     const edge = Math.min(window.innerWidth, assets?.getBoundingClientRect().left ?? Infinity);
     const { widthCss, heightCss } = camera;
+    // Match the operation order in local() so clicks on included edges
+    // round to the same coordinates as the edges themselves.
     return {
+      scaleX: widthCss / rect.width,
+      scaleY: heightCss / rect.height,
       left: Math.max(0, (-rect.left * widthCss) / rect.width),
       top: Math.max(0, (-rect.top * heightCss) / rect.height),
       right: Math.min(
@@ -168,7 +174,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     { camera }: Frame,
     { placement, column, orientation, size }: Question,
     drag: ScreenPoint | null,
-    visible: Area,
+    visible: VisibleMap,
   ) {
     // The marker rotates around this point. Use it for both DOM and SVG.
     const { widthCss, heightCss } = camera;
@@ -192,21 +198,31 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       origin.y = heightCss / 2 - 24;
     } else {
       origin.x = 54;
-      origin.y = Math.min(column ? 148 : 100, Math.max(66, heightCss - 88));
+      // On short maps the drawer tabs and HUD leave a gap in the middle.
+      origin.y = Math.min(column ? 148 : 100, Math.max(heightCss / 2, heightCss - 88));
     }
     pin.hidden = !drag && !within(visible, origin);
     if (pin.hidden) {
       return;
     }
 
-    const { right, bottom } = visible;
-    const room = right - visible.left;
-    const height = bottom - visible.top;
+    // Keep the action and handle in screen pixels. Only their origin
+    // and the line endpoints follow a transform of the drawing area.
+    const { right, bottom, scaleX, scaleY } = visible;
+    const room = (right - visible.left) / scaleX;
+    const height = (bottom - visible.top) / scaleY;
+    pin.style.scale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
     pin.toggleAttribute('data-compact', room < 400 || height < 200);
-    const width = card.offsetWidth;
-    const half = card.offsetHeight / 2;
     const automatic = !drag && (column || placement.kind === 'auto');
     const tilted = orientation === 'isometric';
+    const handle = marker.offsetWidth;
+    const action = card.lastElementChild as HTMLElement;
+    // A placed handle cannot move to make room for the label.
+    const space = Math.max(origin.x - visible.left, right - origin.x) / scaleX;
+    action.style.maxWidth =
+      !automatic && !tilted && size === 'card' ? Math.max(0, space - handle / 2) + 'px' : '';
+    const width = card.offsetWidth;
+    const half = card.offsetHeight / 2;
     // At a 2:1 tilt, a local (x, y) contributes (2x - y) / sqrt(5)
     // across the map. Include both corners when fitting the whole card.
     const span = tilted ? Math.ceil((2 * (width + half)) / Math.sqrt(5)) : width;
@@ -217,29 +233,32 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     if (pin.inert) {
       return;
     }
-    const handle = marker.offsetWidth;
     const inset = tilted ? (handle + half) / Math.sqrt(5) : handle / 2;
-    const extent = span - inset;
+    const extent = (span - inset) * scaleX;
     // Only an automatic position can move to make room for the caption.
     if (automatic) {
       const move = Math.max(0, origin.x + extent - right);
       origin.x -= move;
       if (tilted) {
         // Slide along the caption's slope to keep it clear of the HUD.
-        origin.y = Math.max(visible.top + half + 4, origin.y - move / 2);
+        origin.y = Math.max(
+          visible.top + (half + 4) * scaleY,
+          origin.y - ((move / scaleX) * scaleY) / 2,
+        );
       }
     }
 
     // Turn the action into the available space. The equal and opposite
     // translation of the handle keeps its center on the same ground point.
     const { x, y } = origin;
-    const reach = half + width / 2;
-    const up = y - visible.top > bottom - y && y + reach > bottom;
+    const above = (y - visible.top) / scaleY;
+    const below = (bottom - y) / scaleY;
+    const up = above > below && half + width / 2 > below;
     // Prefer the diagonal away from the drawer and HUD when it fits.
     const left =
       (x - visible.left > right - x && x + extent > right) ||
       (tilted && up && x - visible.left >= extent);
-    const shift = Math.max(visible.top + half + 4 - y, 0) - Math.max(y + half + 4 - bottom, 0);
+    const shift = Math.max(half + 4 - above, 0) - Math.max(half + 4 - below, 0);
     // A vertical move in screen space follows a 1:2 slope inside a tilted card.
     const across = tilted ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
     pin.style.left = (x * 100) / widthCss + '%';
@@ -250,7 +269,6 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     pin.style.setProperty('--shift-y', shift + 'px');
     // Keep the action below the tools even on keyboard focus. A modal
     // dialog can temporarily own the hit, so compare the actual rectangles.
-    const action = card.lastElementChild as HTMLElement;
     const rect = action.getBoundingClientRect();
     const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     const bounds = card.getBoundingClientRect();
