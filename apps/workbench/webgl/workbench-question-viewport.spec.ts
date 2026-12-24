@@ -581,16 +581,19 @@ test('keeps an active icon visible at the title on a composited map', async ({ p
   await waitIdle(page);
   await expect(page.locator('.brand')).toBeHidden();
   const clip = (await details(page).boundingBox())!;
-  const shown = await page.screenshot({ clip });
-  const clear = await page.screenshot({ clip, style: '.brand {visibility:hidden!important}' });
-  const forced = await page.screenshot({ clip, style: '.brand {visibility:visible!important}' });
+  const shown = await page.screenshot({ clip, path: info.outputPath('shown.png') });
+  const clear = await page.screenshot({
+    clip,
+    path: info.outputPath('clear.png'),
+    style: '.brand {visibility:hidden!important}',
+  });
+  const forced = await page.screenshot({
+    clip,
+    path: info.outputPath('forced.png'),
+    style: '.brand {visibility:visible!important}',
+  });
   const difference = await pixelDiff(page, shown, clear);
   const occluded = await pixelDiff(page, forced, clear);
-  if (difference || occluded < 500) {
-    for (const [name, body] of Object.entries({ shown, clear, forced })) {
-      await info.attach(name, { body, contentType: 'image/png' });
-    }
-  }
   expect(occluded).toBeGreaterThan(500);
   // Allow isolated compositor noise below one percent of a real occlusion.
   expect(difference).toBeLessThan(occluded / 100);
