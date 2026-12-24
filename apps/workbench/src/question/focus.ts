@@ -5,12 +5,13 @@ import { samePose, within, type Presentation } from './presentation.js';
 interface Destination {
   id: string;
   destination: CameraView;
+  label: string;
 }
 
-interface Attempt extends Destination {
+interface Attempt {
   initiator: Element | null;
-  focusRevision: number;
-  label: string;
+  waiting?: { from: string | null; movedTo?: string | null };
+  goal?: Destination;
   item?: HTMLElement;
 }
 
@@ -37,8 +38,17 @@ export function targetFocus(
   function fail(attempt: Attempt) {
     if (pending === attempt) {
       pending = shown = null;
-      notify('Cannot focus ' + attempt.id + ' here.');
+      notify(attempt.goal ? 'Cannot focus ' + attempt.goal.id + ' here.' : 'Target unavailable.');
     }
+  }
+
+  function waitingHere({ initiator, waiting }: Attempt) {
+    return (
+      document.activeElement === initiator &&
+      waiting &&
+      waiting.movedTo === undefined &&
+      engine.interaction.focusedId === waiting.from
+    );
   }
 
   function visible() {
@@ -65,7 +75,7 @@ export function targetFocus(
   }
 
   function advance(attempt: Attempt) {
-    if (pending !== attempt) {
+    if (pending !== attempt || !attempt.goal) {
       return;
     }
     const frame = view.read();
@@ -76,7 +86,8 @@ export function targetFocus(
     if (!stats.idle || stats.detailTransition) {
       return;
     }
-    const { id, destination, initiator, label } = attempt;
+    const { id, destination, label } = attempt.goal;
+    const { initiator } = attempt;
     const point = visit.anchors.exact(frame, id);
     if (
       !point ||
@@ -99,14 +110,14 @@ export function targetFocus(
     if (!attempt.item) {
       // Until this attempt starts the transfer, even a move to the map
       // belongs to a later action.
-      const left = () => document.activeElement !== initiator;
-      if (left() || session.focusRevision !== attempt.focusRevision) {
+      if (!waitingHere(attempt)) {
         return cancel();
       }
+      delete attempt.waiting;
       try {
         engine.interaction.setFocus(id);
         const item = activeItem(label);
-        if (!item || !current() || left()) {
+        if (!item || !current() || document.activeElement !== initiator) {
           return fail(attempt);
         }
         attempt.item = item;
@@ -143,20 +154,30 @@ export function targetFocus(
       return fail(attempt);
     }
     pending = null;
-    shown = { id, destination };
+    shown = attempt.goal;
     notify('Focused ' + id + '.');
   }
 
   return {
     cancel,
     request(id: string) {
-      cancel();
+      // A host measurement can itself issue a newer command.
+      const attempt: Attempt = {
+        initiator: document.activeElement,
+        waiting: { from: engine.interaction.focusedId },
+      };
+      pending = attempt;
       shown = null;
       const frame = view.read();
       const target = engine.interaction.getTarget(id);
       if (!frame || !visible() || target?.kind !== 'node' || !visit.anchors.has(id)) {
-        notify('Target unavailable.');
+        return fail(attempt);
+      }
+      if (pending !== attempt) {
         return;
+      }
+      if (!waitingHere(attempt)) {
+        return cancel();
       }
       const paddingCss = Math.min(64, Math.min(frame.camera.widthCss, frame.camera.heightCss) / 4);
       const options = { paddingCss, durationMs: 0 };
@@ -164,14 +185,7 @@ export function targetFocus(
       destination.fitBounds(target.bounds, options);
       // Shared corridors uses the default accessible names for unlabelled nodes.
       const label = `Node ${id}, in ${target.containerId}`;
-      const attempt: Attempt = {
-        id,
-        destination,
-        label,
-        initiator: document.activeElement,
-        focusRevision: session.focusRevision,
-      };
-      pending = attempt;
+      attempt.goal = { id, destination, label };
       notify('Finding ' + id + '…');
       try {
         if (!engine.flyToEntity(id, options)) {
@@ -183,6 +197,27 @@ export function targetFocus(
       // A repeated command at the same pose may produce no new frame.
       advance(attempt);
     },
+    // Subscribers see committed focus before the optional focus event.
+    // That event can arrive late or be lost if a subscriber throws.
+    interaction() {
+      const waiting = pending?.waiting;
+      if (waiting) {
+        const { focusedId } = engine.interaction;
+        if (waiting.movedTo !== undefined) {
+          if (focusedId !== waiting.movedTo) {
+            cancel();
+          }
+        } else if (focusedId !== waiting.from) {
+          waiting.movedTo = focusedId;
+        }
+      }
+    },
+    // Only the scene can confirm that a move came from a change of detail.
+    restored(this: void, from: string | null, to: string | null) {
+      if (pending?.waiting?.from === from && pending.waiting.movedTo === to) {
+        pending.waiting = { from: to };
+      }
+    },
     presented() {
       const current = pending;
       // EngineStats.idle is false throughout onFrame, even on the last submission.
@@ -191,7 +226,7 @@ export function targetFocus(
       }
     },
     marker(frame: CameraView) {
-      const target = shown ?? (pending?.item ? pending : null);
+      const target = shown ?? (pending?.item ? pending.goal : null);
       if (
         target &&
         document.activeElement === surface &&

@@ -435,6 +435,7 @@ export function connectQuestion(
       focus.presented();
     },
     interaction() {
+      focus.interaction();
       const current = engine.interaction.hoveredId;
       if (hover !== current) {
         clearedHover = current === null;
@@ -442,6 +443,7 @@ export function connectQuestion(
       }
       refresh();
     },
+    restored: focus.restored,
   });
   return {
     display(next: Question, showLines: boolean, panel: HTMLElement | null) {
@@ -511,7 +513,9 @@ export function connectQuestion(
       if (!question.targets.includes(id)) {
         return;
       }
-      cancel();
+      if (gesture) {
+        end();
+      }
       focus.request(id);
       refresh();
     },

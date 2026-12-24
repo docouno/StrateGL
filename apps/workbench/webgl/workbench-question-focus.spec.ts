@@ -138,6 +138,74 @@ test('does not steal focus after another command or a subscriber veto', async ({
   await expect(lines(page)).not.toBeChecked();
 });
 
+test('follows the newest command during measurement or focus publication', async ({ page }) => {
+  await linkAll(page);
+  const hall = button(page, 'Focus hall');
+  for (const phase of ['measurement', 'subscriber', 'return']) {
+    await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      engine.interaction.setFocus(null);
+      engine.panBy(20, 0);
+    });
+    await waitIdle(page);
+    await hall.evaluate((first: HTMLButtonElement, phase) => {
+      const engine = window.appTrace.engine!;
+      const tower = document.querySelector<HTMLButtonElement>('[aria-label="Focus tower"]')!;
+      first.focus();
+      if (phase === 'measurement') {
+        const read = engine.getPresentedCamera.bind(engine);
+        engine.getPresentedCamera = () => {
+          const value = read();
+          engine.getPresentedCamera = read;
+          tower.click();
+          return value;
+        };
+      } else {
+        const stop = engine.interaction.subscribe(() => {
+          if (engine.interaction.focusedId === 'hall') {
+            stop();
+            tower.click();
+            if (phase === 'return') {
+              first.click();
+            }
+          }
+        });
+      }
+      first.click();
+    }, phase);
+    await waitIdle(page);
+    const id = phase === 'return' ? 'hall' : 'tower';
+    await expect(page.locator('.question-message'), phase).toHaveText('Focused ' + id + '.');
+    await expect(page.getByRole('application')).toBeFocused();
+    expect((await frame(page)).focusedId).toBe(id);
+  }
+});
+
+test('respects a committed focus even if a subscriber prevents notification', async ({ page }) => {
+  await linkAll(page);
+  const hall = button(page, 'Focus hall');
+  const result = await hall.evaluate((first: HTMLButtonElement) => {
+    const { interaction } = window.appTrace.engine!;
+    first.focus();
+    first.click();
+    const stop = interaction.subscribe(() => {
+      stop();
+      throw new Error('Interrupted');
+    });
+    try {
+      interaction.setFocus('depot');
+    } catch {
+      return interaction.focusedId;
+    }
+    return null;
+  });
+  expect(result).toBe('depot');
+  await waitIdle(page);
+  await expect(hall).toBeFocused();
+  expect((await frame(page)).focusedId).toBe('depot');
+  await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+});
+
 for (const move of ['map', 'item', 'both']) {
   test('respects a later focus command during a jump (' + move + ')', async ({ page }) => {
     await linkAll(page);

@@ -80,6 +80,12 @@ export interface QuestionVisit {
   ownsScene(): boolean;
 }
 
+interface PresentationListener {
+  frame(this: void): void;
+  interaction(this: void): void;
+  restored(this: void, from: string | null, to: string | null): void;
+}
+
 // Commands belong to the installed source. A prepared replacement may still
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
@@ -121,7 +127,6 @@ export function openSession(
   let grant = 1;
   let applied = initial;
   let sceneFrameId = 0;
-  let focusRevision = 0;
   let backend: RenderBackendState = 'pending';
   let active = true;
   // Display settings keep the sheet live. Editing replaces the sheet
@@ -130,7 +135,7 @@ export function openSession(
   let cancellingSource = false;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
-  let presentationListener: (() => void) | null = null;
+  let presentationListener: PresentationListener | null = null;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
@@ -376,10 +381,9 @@ export function openSession(
           observe({ type: 'selection', event });
         },
       }),
-      onFocusChange({ source: origin, next }) {
-        // Automatic focus restoration as detail returns is part of the jump.
-        if (origin !== 'scene') {
-          focusRevision++;
+      onFocusChange({ source: origin, previous, next }) {
+        if (origin === 'scene') {
+          presentationListener?.restored(previous?.id ?? null, next?.id ?? null);
         }
         if (
           origin === 'keyboard' &&
@@ -409,7 +413,7 @@ export function openSession(
           return;
         }
         frameListener?.(submittedAt);
-        presentationListener?.();
+        presentationListener?.frame();
         // An observer can replace the sheet or navigate before we return.
         const current = plan && currentPlan();
         if (
@@ -476,7 +480,7 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         backend = state;
-        presentationListener?.();
+        presentationListener?.frame();
         if (source?.kind === 'diagram' && state !== 'failed') {
           sceneFrameId = engine.getStats().frameId;
           publish(source.shown ? { ...source, shown: false } : source);
@@ -1347,9 +1351,6 @@ export function openSession(
     get sceneFrameId() {
       return sceneFrameId;
     },
-    get focusRevision() {
-      return focusRevision;
-    },
     highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
       if (source !== owner || !live() || (owner.question && !owner.question.ownsScene())) {
         return;
@@ -1517,11 +1518,8 @@ export function openSession(
       pending = { settings, action, request: revealRequest };
       applyPending();
     },
-    watchPresentation(
-      visit: QuestionVisit,
-      events?: { frame(this: void): void; interaction(this: void): void },
-    ) {
-      presentationListener = events?.frame ?? null;
+    watchPresentation(visit: QuestionVisit, events?: PresentationListener) {
+      presentationListener = events ?? null;
       // Replacement can reuse a controller without hiding the canvas.
       // Wait until its subscribers have finished before clearing the scene.
       const unsubscribe = verifyVisit(visit)
@@ -1546,7 +1544,7 @@ export function openSession(
       return () => {
         unsubscribe?.();
         visibility.disconnect();
-        if (presentationListener === events?.frame) {
+        if (presentationListener === events) {
           presentationListener = null;
         }
       };
