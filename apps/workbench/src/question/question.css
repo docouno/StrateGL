@@ -53,13 +53,11 @@
 }
 .question-layer {
   z-index: 1;
-  container-type: size;
   --paper: #ffdfa3;
   --ink: #342913;
 }
-/* The title passes clicks through. A composited map can put it over
-   a live link, so make room while the card occupies the same space. */
-main:has(.question-layer:not([hidden]) .question-pin[data-over-title]:not([hidden])) > .brand {
+/* A composited map can put the title over a live link or warning. */
+main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   visibility: hidden;
 }
 .question-lines {
@@ -76,6 +74,9 @@ main:has(.question-layer:not([hidden]) .question-pin[data-over-title]:not([hidde
   top: 0;
   left: 0;
   width: max-content;
+}
+.question-pin[inert] {
+  visibility: hidden;
 }
 .question-card {
   display: flex;
@@ -156,10 +157,8 @@ main:has(.question-layer:not([hidden]) .question-pin[data-over-title]:not([hidde
   line-height: 26px;
 }
 /* Keep the action text and its external link indicator on narrow maps. */
-@container (width < 400px) or (height < 200px) {
-  .question-card:has(small) .question-symbol {
-    display: none;
-  }
+.question-pin[data-compact] .question-card:has(small) .question-symbol {
+  display: none;
 }
 .question-column {
   position: absolute;
@@ -201,19 +200,14 @@ main:has(.question-layer:not([hidden]) .question-pin[data-over-title]:not([hidde
 main > .question-message:not(:empty) {
   position: absolute;
   z-index: 1;
-  bottom: 16px;
-  right: 16px;
+  width: max-content;
   pointer-events: none;
   max-width: min(calc(100vw - 164px), 420px);
   border-radius: 8px;
   border: 1px solid var(--stroke);
 }
-/* Keep feedback opposite the card and out of the center of the map. */
-@media (min-height: 480px) {
-  main:has(.question-pin[data-lower]) > .question-message:not(:empty) {
-    top: 64px;
-    bottom: auto;
-  }
+main:has(.question-layer[data-preview]) > .question-message {
+  clip-path: inset(50%);
 }
 @media (height < 480px) {
   .question-card:has(small) {
@@ -227,20 +221,12 @@ main > .question-message:not(:empty) {
     max-width: 230px;
   }
   main > .question-message:not(:empty):not([data-armed]) {
-    top: 50%;
-    bottom: auto;
-    translate: 0 -50%;
-    right: 3px;
     max-width: min(calc(50vw - 96px), 420px);
     padding: 1px 2px;
     font-size: 11px;
     line-height: 12px;
     overflow-wrap: anywhere;
     text-align: center;
-  }
-  main:has(.question-pin[data-right]) > .question-message:not(:empty):not([data-armed]) {
-    left: 3px;
-    right: auto;
   }
   /* Keep the live update available to assistive technology while the
      visible space goes to the warning about losing the edit. */
@@ -259,8 +245,6 @@ main > .question-message:not(:empty) {
   }
   main > .question-message[data-armed] {
     z-index: 2;
-    bottom: 4px;
-    right: 4px;
     max-width: calc(100vw - 152px);
   }
 }

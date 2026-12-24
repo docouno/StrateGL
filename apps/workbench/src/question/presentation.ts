@@ -40,6 +40,8 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   const lines = new Map<string, SVGLineElement>();
   const ends = new Map<string, ScreenPoint>();
   const origin = { x: 0, y: 0 };
+  let feedback: HTMLElement | null = null;
+  let notice: HTMLElement | null = null;
   let linkedFrame: Frame | undefined;
   let linkedTargets: readonly string[] | undefined;
   let last: Frame | undefined;
@@ -78,13 +80,53 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
   function covered(point: ScreenPoint) {
     return (
-      within(panel.getBoundingClientRect(), point) || within(hud.getBoundingClientRect(), point)
+      within(panel.getBoundingClientRect(), point) ||
+      within(hud.getBoundingClientRect(), point) ||
+      (!!notice && within(notice.getBoundingClientRect(), point))
     );
   }
 
-  function alignFeedback({ x, y }: ScreenPoint) {
-    pin.toggleAttribute('data-right', x > window.innerWidth / 2);
-    pin.toggleAttribute('data-lower', y > window.innerHeight / 2);
+  function alignFeedback(bounds: Area | undefined, target: Area | undefined) {
+    if (!feedback?.childElementCount) {
+      return;
+    }
+    // The map can be scaled independently of the feedback. Check both
+    // extents in window coordinates before exposing a click-through status.
+    const { width, height } = feedback.getBoundingClientRect();
+    const gap = window.innerHeight < 480 ? 4 : 16;
+    const right = window.innerWidth - width - gap;
+    const bottom = window.innerHeight - height;
+    const middle = (window.innerHeight - height) / 2;
+    const tools = panel.getBoundingClientRect();
+    const stats = hud.getBoundingClientRect();
+    function fit(left: number, top: number) {
+      const box = { left, top, right: left + width, bottom: top + height };
+      if (
+        top < 0 ||
+        box.bottom > window.innerHeight ||
+        overlaps(box, tools) ||
+        overlaps(box, stats) ||
+        (target && overlaps(box, target)) ||
+        (bounds && overlaps(box, bounds))
+      ) {
+        return;
+      }
+      return box;
+    }
+    const slot =
+      fit(right, bottom - gap) ??
+      fit(gap, middle) ??
+      fit(right, middle) ??
+      fit(right, tools.bottom + gap) ??
+      fit(gap, gap) ??
+      fit(right, bottom);
+    if (!slot && field.hidden) {
+      // The confirmed target and feedback have priority over the card.
+      layer.style.visibility = 'hidden';
+    }
+    feedback.style.left = (slot?.left ?? right) + 'px';
+    feedback.style.top = (slot?.top ?? (target && target.bottom > bottom ? middle : bottom)) + 'px';
+    return slot;
   }
 
   // A camera command can precede its submission. Compare its basis, but
@@ -163,25 +205,37 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       origin.x = 54;
       origin.y = Math.min(column ? 148 : 100, Math.max(66, heightCss - 88));
     }
-    const { x, y } = origin;
     pin.hidden = !drag && !within(visible, origin);
     if (pin.hidden) {
       return;
     }
 
-    // Turn the action into the available space. The equal and opposite
-    // translation of the handle keeps its center on the same ground point.
-    const width = card.offsetWidth;
-    // Clip paths do not remove the action from the tab order. Withdraw
-    // the whole pin if the exposed strip cannot accommodate the card.
     const { right, bottom } = visible;
+    const room = right - visible.left;
+    const height = bottom - visible.top;
+    pin.toggleAttribute('data-compact', room < 400 || height < 200);
+    const width = card.offsetWidth;
     const half = card.offsetHeight / 2;
-    if (!drag && (right - visible.left < width || bottom - visible.top < half * 2)) {
-      pin.hidden = true;
+    // Keep measuring the card while it cannot fit. A smaller font can
+    // restore it without any change to the map, the drawer or the window.
+    pin.toggleAttribute('inert', !drag && (room < width || height < half * 2));
+    if (pin.inert) {
       return;
     }
-    const left = x - visible.left > right - x && x + width > right;
-    const up = y - visible.top > bottom - y && y + half + width / 2 > bottom;
+    // Only an automatic position can move to make room for the caption.
+    if (!drag && (column || placement.kind === 'auto') && orientation === 'upright') {
+      origin.x = Math.min(origin.x, right - width + marker.offsetWidth / 2);
+    }
+
+    // Turn the action into the available space. The equal and opposite
+    // translation of the handle keeps its center on the same ground point.
+    const { x, y } = origin;
+    const reach = half + width / 2;
+    const up = y - visible.top > bottom - y && y + reach > bottom;
+    // When neither slope fits, prefer the diagonal away from the drawer.
+    const left =
+      (x - visible.left > right - x && x + width > right) ||
+      (orientation === 'isometric' && up && y - visible.top < reach && x - visible.left >= width);
     const shift = Math.max(visible.top + half + 4 - y, 0) - Math.max(y + half + 4 - bottom, 0);
     // A vertical move in screen space follows a 1:2 slope inside a tilted card.
     const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
@@ -197,10 +251,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const rect = action.getBoundingClientRect();
     const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     const bounds = card.getBoundingClientRect();
-    const overTitle = overlaps(bounds, brand.getBoundingClientRect());
     action.inert = !!drag || covered(center);
-    pin.toggleAttribute('data-over-title', overTitle);
-    alignFeedback(center);
     return bounds;
   }
 
@@ -215,23 +266,20 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const { camera } = frame;
     layer.hidden = false;
     layer.style.visibility = '';
+    // Moving the status out of the drawer must not paint it over a
+    // specimen still on the canvas. Keep the live region available.
+    layer.toggleAttribute('data-preview', session.previewEdge(frame.id) !== Infinity);
     const visible = area(frame, assets);
     layer.style.clipPath =
       visible.right < camera.widthCss
         ? 'inset(0 ' + (100 - (100 * Math.max(0, visible.right)) / camera.widthCss) + '% 0 0)'
         : '';
     const bounds = positionCard(frame, question, drag, visible);
-    columnPanel.hidden = !question.column || pin.hidden;
+    columnPanel.hidden = !question.column || !bounds;
+    let target: Area | undefined;
     if (focused) {
       const { x, y } = client(frame, focused);
-      const target = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
-      const message = root.querySelector(':scope > .question-message');
-      if (message && overlaps(target, message.getBoundingClientRect())) {
-        alignFeedback({ x, y });
-        if (bounds && overlaps(bounds, message.getBoundingClientRect())) {
-          layer.style.visibility = 'hidden';
-        }
-      }
+      target = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
       if (
         (bounds && overlaps(target, bounds)) ||
         (!columnPanel.hidden && overlaps(target, columnPanel.getBoundingClientRect()))
@@ -239,7 +287,13 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         layer.style.visibility = 'hidden';
       }
     }
-    if (!showLines || pin.hidden || !question.targets.length) {
+    const title = brand.getBoundingClientRect();
+    const message = alignFeedback(bounds, target);
+    layer.toggleAttribute(
+      'data-over-title',
+      (!!bounds && overlaps(bounds, title)) || (!!message && overlaps(message, title)),
+    );
+    if (!showLines || !bounds || !question.targets.length) {
       if (lines.size) {
         svg.replaceChildren();
         lines.clear();
@@ -304,6 +358,24 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     area,
     panel,
     hud,
+    // Messages move between the drawer and the map on a React commit.
+    // Their sizes can also change later, independently of camera frames.
+    watchMessages(observer: ResizeObserver) {
+      function current(previous: HTMLElement | null, selector: string) {
+        const next = root.querySelector<HTMLElement>(selector);
+        if (previous !== next) {
+          if (previous) {
+            observer.unobserve(previous);
+          }
+          if (next) {
+            observer.observe(next);
+          }
+        }
+        return next;
+      }
+      feedback = current(feedback, ':scope > .question-message');
+      notice = current(notice, ':scope > .workbench-error');
+    },
     exposed(frame: Frame, point: ScreenPoint) {
       const at = client(frame, point);
       return !covered(at) && !within(brand.getBoundingClientRect(), at);

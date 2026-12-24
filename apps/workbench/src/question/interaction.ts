@@ -450,6 +450,7 @@ export function connectQuestion(
       question = next;
       lines = showLines;
       assets = panel;
+      view.watchMessages(observer);
       if (assets && gesture && !gesture.contact && !gesture.pending) {
         return cancel();
       }

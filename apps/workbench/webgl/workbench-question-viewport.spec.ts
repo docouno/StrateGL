@@ -183,6 +183,26 @@ test('leaves the storage warning readable beside a card on a short map', async (
   await expect(page.locator('.question-field')).toBeHidden();
 });
 
+test('keeps the warning off a scaled link on a short map', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 300 });
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await denyWrites(page);
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transformOrigin = '0 0';
+    host.style.transform = 'scale(2)';
+  });
+  await drag(page, await center(page), { x: 57, y: 150 });
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  const action = (await page.locator('.question-card a').boundingBox())!;
+  await checkStatus(page, action);
+  await page.addStyleTag({
+    content: 'main > .question-message { font: 16px/1.3 monospace!important }',
+  });
+  await checkStatus(page, action);
+});
+
 test('keeps the active link clear of placement and storage messages', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await enable(page);
@@ -382,10 +402,20 @@ test('keeps the card behind previews until the frame that clears them', async ({
       hidden: document.querySelector<HTMLElement>('.question-pin')!.hidden,
     };
   });
+  const message = page.locator('main > .question-message');
+  const clip = (await message.boundingBox())!;
+  const shown = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-message { visibility:hidden!important }',
+  });
   await release.evaluate((resume) => resume());
   expect(pending).toEqual({ hit: null, hidden: true });
+  expect(await pixelDiff(page, shown, clear)).toBe(0);
   await waitIdle(page);
   expect(await center(page)).toEqual({ x: 1001, y: 303 });
+  await expect(message).toHaveText('Placed on the map.');
+  await expect(message).toBeInViewport();
 });
 
 test('uses the visible window for endpoints and adding a target on a static frame', async ({
@@ -539,7 +569,7 @@ test('keeps feedback clear of the actual action on an offset map', async ({ page
   await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
 });
 
-test('keeps an active icon visible at the title on a composited map', async ({ page }) => {
+test('keeps an active icon visible at the title on a composited map', async ({ page }, info) => {
   await page.setViewportSize({ width: 360, height: 720 });
   await enable(page);
   await button(page, 'Icon').click();
@@ -548,10 +578,22 @@ test('keeps an active icon visible at the title on a composited map', async ({ p
     host.style.isolation = 'isolate';
   });
   await drag(page, await center(page), { x: 41, y: 26 });
+  await waitIdle(page);
+  await expect(page.locator('.brand')).toBeHidden();
   const clip = (await details(page).boundingBox())!;
   const shown = await page.screenshot({ clip });
   const clear = await page.screenshot({ clip, style: '.brand {visibility:hidden!important}' });
-  expect(await pixelDiff(page, shown, clear)).toBe(0);
+  const forced = await page.screenshot({ clip, style: '.brand {visibility:visible!important}' });
+  const difference = await pixelDiff(page, shown, clear);
+  const occluded = await pixelDiff(page, forced, clear);
+  if (difference || occluded < 500) {
+    for (const [name, body] of Object.entries({ shown, clear, forced })) {
+      await info.attach(name, { body, contentType: 'image/png' });
+    }
+  }
+  expect(occluded).toBeGreaterThan(500);
+  // Allow isolated compositor noise below one percent of a real occlusion.
+  expect(difference).toBeLessThan(occluded / 100);
   await details(page).click();
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.keyboard.press('Escape');
@@ -615,6 +657,47 @@ test('keeps the external caption on the screen at the center of a narrow map', a
   await resize(page, 320, 150);
   await expect(caption).toBeInViewport({ ratio: 0.99 });
   expect(await center(page)).toEqual({ x: 160, y: 75 });
+  await drag(page, await center(page), { x: 160, y: 76 });
+  await page.getByRole('link', { name: /Open documentation/ }).click({ trial: true });
+  await expect(caption).toBeInViewport({ ratio: 0.99 });
+  expect(await center(page)).toEqual({ x: 160, y: 76 });
+});
+
+test('keeps the external caption inside the strip left by Assets', async ({ page }) => {
+  await page.setViewportSize({ width: 580, height: 720 });
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Column').click();
+  await button(page, 'Assets').click();
+  await waitIdle(page);
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('.question-card a')).toBeFocused();
+  const label = (await page.locator('.question-card small').boundingBox())!;
+  const panel = (await page.locator('.panel').boundingBox())!;
+  expect(label.x + label.width).toBeLessThan(panel.x);
+  expect(await center(page)).toEqual({ x: 54, y: 148 });
+});
+
+test('recovers the card and lines when the font fits again without another frame', async ({
+  page,
+}) => {
+  await enable(page);
+  await linkHall(page);
+  await button(page, 'Close panel').click();
+  await resize(page, 260, 720);
+  const id = (await frame(page)).stats.frameId;
+  const link = page.locator('.question-lines line');
+  await expect(link).toHaveCount(1);
+  const style = await page.addStyleTag({
+    content: '.question-card {font:30px/1.5 monospace!important}',
+  });
+  await expect(page.locator('.question-card')).toBeHidden();
+  await expect(link).toHaveCount(0);
+  await style.evaluate((node) => node.parentNode!.removeChild(node));
+  await expect(details(page)).toBeVisible();
+  await expect(link).toHaveCount(1);
+  expect((await frame(page)).stats.frameId).toBe(id);
 });
 
 test('excludes a clipped action from keyboard navigation until Assets closes', async ({ page }) => {

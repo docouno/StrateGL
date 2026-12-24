@@ -407,6 +407,34 @@ test('keeps the visible question links when placement is rejected', async ({ pag
   await expect(button(page, 'Focus hall')).toBeEnabled();
 });
 
+test('skips the covered question action while a history error is over the map', async ({
+  page,
+}) => {
+  await enableQuestion(page);
+  await button(page, 'Center').click();
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await page.evaluate(() => {
+    const url = location.href;
+    history.replaceState(null, '', '?scene=placement-modes&mode=plan&motion=reduce');
+    history.pushState(null, '', url);
+  });
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await waitIdle(page);
+  const link = page.locator('.question-card a');
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(link).not.toBeFocused();
+  await button(page, 'Controls').click();
+  await button(page, 'Close panel').click();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(link).toBeFocused();
+});
+
 test('retains the selection and focus only on the confirmed map after a rejected preset', async ({
   page,
 }) => {
