@@ -533,3 +533,56 @@ it('reserves both projected footprints for labels at a distant isometric origin'
     { left: 117.5, top: 237.5, right: 242.5, bottom: 302.5 },
   ]);
 });
+
+it('keeps gesture unpublished during canMove and focus, and retires denied drags before onPreview', () => {
+  const { host, editor, input, press, frame, events, abandon } = mountInput();
+
+  // 1. Synchronous hover during a denied begin()'s canMove emits no preview and leaves no active gesture.
+  host.canMove = () => {
+    input.hover(210, 330, true);
+    return false;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'denied' });
+  expect(input.active).toBe(false);
+  expect(events).toEqual([]);
+
+  // 2. Synchronous drag press+release inside begin()'s focus() cannot turn begin into a zombie released gesture.
+  host.canMove = () => true;
+  host.focus = () => {
+    press(210, 210)?.release(210, 330, true);
+    return true;
+  };
+  expect(editor.begin('n0')).toEqual({ ok: false, reason: 'unavailable' });
+  expect(frame()).toBe(8);
+  expect(editor.get('n0')).toEqual({ slot: first, pinned: true });
+  expect(input.active).toBe(false);
+
+  // 3. Denied drag retires capture and gesture before onPreview(denied), so reentrant release cannot revive it
+  //    and the callback can immediately start another gesture.
+  host.focus = () => true;
+  events.length = 0;
+  let allowCalls = 0;
+  host.canMove = () => {
+    allowCalls++;
+    return allowCalls !== 2;
+  };
+  const drag = press(330, 210)!;
+  let nestedBegin: unknown = null;
+  const report = host.onPreview;
+  host.onPreview = (value) => {
+    report(value);
+    if (value?.reason === 'denied') {
+      drag.release(210, 210, true);
+      nestedBegin = editor.begin('n0');
+    }
+  };
+  drag.move(210, 210, true);
+  expect(abandon).toHaveBeenCalledWith(7);
+  expect(nestedBegin).toEqual({ ok: true });
+  expect(input.active).toBe(true);
+  expect(events.map((e) => (e && e !== 'change' ? `${e.nodeId}:${e.reason}` : e))).toEqual([
+    'n1:denied',
+    'n0:outside',
+  ]);
+  expect(editor.cancel()).toBe(true);
+});

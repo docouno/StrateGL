@@ -1066,11 +1066,8 @@ export function installEngine(
         // A subscriber can issue fresh GPU writes only after this handoff.
         publishPendingScene();
       } else if (state === 'failed') {
-        if (graphHost.active) {
-          graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
-        } else {
-          releaseFailedExplicitScene();
-        }
+        graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
+        releaseFailedExplicitScene();
       }
     });
   }
@@ -2375,7 +2372,7 @@ export function installEngine(
       pyramid = null;
       cameraMap = undefined;
     } else {
-      presentation?.clear(next?.installation ?? null, !previous && !next);
+      presentation?.clear(next?.installation ?? null, published && !previous && !next);
     }
     if (pose) {
       camera.flyTo(pose, 0);

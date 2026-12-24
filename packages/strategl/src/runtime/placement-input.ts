@@ -270,7 +270,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   function locate(
     s: Gesture,
     sample: SurfaceSample | null,
-    stillCurrent: () => boolean = () => current(s),
+    stillCurrent: () => boolean,
   ): Destination {
     if (!sample || !stillCurrent()) {
       return UNAVAILABLE;
@@ -504,17 +504,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.x = press.clientX;
       s.y = press.clientY;
     }
-    gesture = s;
     const allowed = host.allow(nodeId);
-    if (!current(s)) {
-      finish(s, 'cancelled');
+    if (!canStart()) {
       return 'cancelled';
     }
     if (!allowed) {
       // A denied source remains a normal click or camera drag.
-      gesture = undefined;
       return 'denied';
     }
+    if ((!press && !input.focus()) || !canStart() || !input.canPick()) {
+      return 'unavailable';
+    }
+    gesture = s;
     return s;
   }
 
@@ -522,10 +523,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     const s = start(nodeId);
     if (typeof s === 'string') {
       return s;
-    }
-    if (!input.focus() || !current(s)) {
-      finish(s, 'cancelled');
-      return 'unavailable';
     }
     show(s, OUTSIDE);
     return current(s) ? null : 'cancelled';
@@ -611,10 +608,13 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.phase = 'drag';
       if (!host.allow(s.nodeId)) {
         if (stillStep()) {
-          show(s, { target: null, reason: 'denied' });
-          if (stillStep()) {
-            finish(s, 'denied');
-          }
+          s.intent = Object.freeze({
+            nodeId: s.nodeId,
+            from: s.from,
+            target: null,
+            reason: 'denied',
+          });
+          finish(s, 'denied');
         }
         return;
       }

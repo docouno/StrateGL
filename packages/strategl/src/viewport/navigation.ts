@@ -811,7 +811,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         return false;
       }
       surface.focus({ preventScroll: true });
-      return !disposed && focusScope().activeElement === surface;
+      return (
+        !disposed &&
+        !contacts.length &&
+        startingId === undefined &&
+        focusScope().activeElement === surface
+      );
     },
     abandon(id: number) {
       if (startingId === id) {

@@ -1270,7 +1270,11 @@ export function openSession(
           } else if (sheet && source !== previous) {
             resumeSheet(sheet.state, sheet.selection, sheet.focus);
           } else if (saved?.kind === 'placed' && saved.demo && previous?.kind === 'placed') {
-            publishInstalled(previous.error ?? null);
+            if (ownsPlacedSource(saved)) {
+              publishInstalled(previous.error ?? null);
+            } else {
+              unavailable(errorMessage(error));
+            }
           } else if (source !== previous) {
             publish(previous);
           }

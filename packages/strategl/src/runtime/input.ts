@@ -336,43 +336,34 @@ export function attachRuntimeInput(
     taps.length = 0;
   }
 
-  function runBoth(first: () => void, second: () => void): void {
-    let failed = false;
-    let primary: unknown;
-    try {
-      first();
-    } catch (error) {
-      failed = true;
-      primary = error;
-    }
-    try {
-      second();
-    } catch (error) {
-      if (!failed) {
-        failed = true;
-        primary = error;
-      }
-    }
-    if (failed) {
-      throw primary;
-    }
-  }
-
   function exitHover(notifyPlacement: boolean): void {
     const hoverToken = hover.revision - generation;
     const clearToken = pointerClears;
     pointerKnown = false;
     hover.pending = true;
     settledHoverSample = hoverSample;
-    const clear = () => {
-      if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
-        publishHover(null);
-      }
-    };
+    let failed = false;
+    let primary: unknown;
     if (notifyPlacement) {
-      runBoth(() => placement.hover(0, 0, false), clear);
-    } else {
-      clear();
+      try {
+        placement.hover(0, 0, false);
+      } catch (error) {
+        failed = true;
+        primary = error;
+      }
+    }
+    if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
+      try {
+        publishHover(null);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          primary = error;
+        }
+      }
+    }
+    if (failed) {
+      throw primary;
     }
   }
 
