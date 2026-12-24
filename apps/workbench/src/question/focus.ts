@@ -28,6 +28,7 @@ export function targetFocus(
   let lastFrame: number | undefined;
   let lastFocus: string | null | undefined;
   let pending: Attempt | null = null;
+  let flying = false;
   let shown: Destination | null = null;
 
   function cancel(announce = true) {
@@ -159,6 +160,43 @@ export function targetFocus(
     notify('Focused ' + id + '.');
   }
 
+  function start(attempt: Attempt, id: string) {
+    if (pending !== attempt) {
+      return;
+    }
+    const frame = view.read();
+    const target = engine.interaction.getTarget(id);
+    if (!frame || !visible() || target?.kind !== 'node' || !visit.anchors.has(id)) {
+      return fail(attempt);
+    }
+    if (pending !== attempt) {
+      return;
+    }
+    if (!waitingHere(attempt)) {
+      return cancel();
+    }
+    const paddingCss = Math.min(64, Math.min(frame.camera.widthCss, frame.camera.heightCss) / 4);
+    const options = { paddingCss, durationMs: 0 };
+    const destination = createViewportCamera(frame.camera);
+    destination.fitBounds(target.bounds, options);
+    // Shared corridors uses the default accessible names for unlabelled nodes.
+    const label = `Node ${id}, in ${target.containerId}`;
+    attempt.goal = { id, destination, label };
+    notify('Finding ' + id + '…');
+    flying = true;
+    try {
+      if (!engine.flyToEntity(id, options)) {
+        return fail(attempt);
+      }
+    } catch {
+      return fail(attempt);
+    } finally {
+      flying = false;
+    }
+    // A repeated command at the same pose may produce no new frame.
+    advance(attempt);
+  }
+
   return {
     cancel,
     request(id: string) {
@@ -169,34 +207,13 @@ export function targetFocus(
       };
       pending = attempt;
       shown = null;
-      const frame = view.read();
-      const target = engine.interaction.getTarget(id);
-      if (!frame || !visible() || target?.kind !== 'node' || !visit.anchors.has(id)) {
-        return fail(attempt);
+      // The current flyToEntity can still move the camera after resolving
+      // its target. Let it return before issuing the newest request.
+      if (flying) {
+        queueMicrotask(() => start(attempt, id));
+      } else {
+        start(attempt, id);
       }
-      if (pending !== attempt) {
-        return;
-      }
-      if (!waitingHere(attempt)) {
-        return cancel();
-      }
-      const paddingCss = Math.min(64, Math.min(frame.camera.widthCss, frame.camera.heightCss) / 4);
-      const options = { paddingCss, durationMs: 0 };
-      const destination = createViewportCamera(frame.camera);
-      destination.fitBounds(target.bounds, options);
-      // Shared corridors uses the default accessible names for unlabelled nodes.
-      const label = `Node ${id}, in ${target.containerId}`;
-      attempt.goal = { id, destination, label };
-      notify('Finding ' + id + '…');
-      try {
-        if (!engine.flyToEntity(id, options)) {
-          return fail(attempt);
-        }
-      } catch {
-        return fail(attempt);
-      }
-      // A repeated command at the same pose may produce no new frame.
-      advance(attempt);
     },
     // Subscribers see committed focus before the optional focus event.
     // That event can arrive late or be lost if a subscriber throws.

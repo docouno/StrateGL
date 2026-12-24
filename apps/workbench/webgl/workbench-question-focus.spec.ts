@@ -216,10 +216,10 @@ test('does not steal focus after another command or a subscriber veto', async ({
   await expect(lines(page)).not.toBeChecked();
 });
 
-test('follows the newest command during measurement or focus publication', async ({ page }) => {
+test('follows the newest focus command even from inside an earlier one', async ({ page }) => {
   await linkAll(page);
   const hall = button(page, 'Focus hall');
-  for (const phase of ['measurement', 'subscriber', 'return']) {
+  for (const phase of ['measurement', 'camera', 'subscriber', 'return']) {
     await page.evaluate(() => {
       const engine = window.appTrace.engine!;
       engine.interaction.setFocus(null);
@@ -237,6 +237,13 @@ test('follows the newest command during measurement or focus publication', async
           engine.getPresentedCamera = read;
           tower.click();
           return value;
+        };
+      } else if (phase === 'camera') {
+        const fly = engine.flyToEntity.bind(engine);
+        engine.flyToEntity = (...args) => {
+          engine.flyToEntity = fly;
+          tower.click();
+          return fly(...args);
         };
       } else {
         const stop = engine.interaction.subscribe(() => {
