@@ -239,8 +239,10 @@ test('releases the incoming snapshot if disposal interrupts its installation', a
 
 for (const visit of [
   'Back from a pyramid',
+  'Back from a graph',
   'Back from a revoked graph',
   'navigation during graph revocation',
+  'navigation while releasing graph buffers',
   'scene withdrawal',
 ]) {
   test('drops the previous preview boundary after ' + visit, async ({ page }) => {
@@ -253,35 +255,56 @@ for (const visit of [
     await button(page, 'Controls').click();
     await button(page, '+ hall').click();
     const preset = page.getByLabel('Scene preset');
-    const nested = visit === 'navigation during graph revocation';
-    const graph = visit === 'Back from a revoked graph' || nested;
     const back = visit !== 'scene withdrawal';
     const previous = page.url();
     if (back) {
       await button(page, 'Close panel').click();
       await page.evaluate(() => history.pushState(null, '', location.href));
       await button(page, 'Controls').click();
-      await preset.selectOption(graph ? 'progressive-mixed' : 'precomputed');
+      await preset.selectOption(
+        visit === 'Back from a pyramid' ? 'precomputed' : 'progressive-mixed',
+      );
       await waitIdle(page);
     }
     await button(page, 'Assets').click();
     await page.waitForFunction(() => window.appTrace.previews.length > 0);
     await waitIdle(page);
-    if (nested) {
-      await page.evaluate((url) => {
-        const engine = window.appTrace.engine!;
-        const { interaction } = engine;
-        const stop = interaction.subscribe(() => {
-          if (!interaction.installation) {
-            stop();
+    if (
+      visit === 'navigation during graph revocation' ||
+      visit === 'navigation while releasing graph buffers'
+    ) {
+      await page.evaluate(
+        ({ url, duringRelease }) => {
+          const engine = window.appTrace.engine!;
+          const navigate = () => {
             history.replaceState(null, '', url);
             window.dispatchEvent(new PopStateEvent('popstate'));
+          };
+          if (duringRelease) {
+            // The controller can lose its installation before the graph
+            // has reported revocation to the application.
+            const gl = window.appTrace.contexts.values().next().value!;
+            const remove = gl.deleteBuffer.bind(gl);
+            gl.deleteBuffer = (buffer) => {
+              gl.deleteBuffer = remove;
+              remove(buffer);
+              navigate();
+            };
+          } else {
+            const { interaction } = engine;
+            const stop = interaction.subscribe(() => {
+              if (!interaction.installation) {
+                stop();
+                navigate();
+              }
+            });
           }
-        });
-        engine.revokeGraph();
-      }, previous);
+          engine.revokeGraph();
+        },
+        { url: previous, duringRelease: visit === 'navigation while releasing graph buffers' },
+      );
     } else if (back) {
-      if (graph) {
+      if (visit === 'Back from a revoked graph') {
         await page.evaluate(() => window.appTrace.engine!.revokeGraph());
         await expect(page.locator('.assets-wait')).toBeVisible();
       }

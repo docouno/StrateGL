@@ -639,6 +639,30 @@ function directSession() {
   return { app, session, settings, changes, plan };
 }
 
+it('keeps new specimen windows when the old drawer finishes closing', async () => {
+  const { app, session } = directSession();
+  const view = {
+    key: 'first',
+    specimenId: 'node',
+    mode: 'plan' as const,
+    rectCss: { x: 640, y: 0, width: 80, height: 80 },
+  };
+  try {
+    session.setPreviews([view]);
+    session.setPreviews([]);
+    session.setPreviews([{ ...view, key: 'second' }]);
+    await Promise.resolve();
+    expect(app.setPreviews).toHaveBeenCalledTimes(2);
+    expect(session.previewEdge(1)).toBe(640);
+    session.setPreviews([]);
+    await Promise.resolve();
+    expect(app.setPreviews).toHaveBeenLastCalledWith([]);
+    expect(session.previewEdge(1)).toBe(Infinity);
+  } finally {
+    session.dispose();
+  }
+});
+
 it.each(['scene', 'frame', 'state', 'previews'] as const)(
   'withdraws the document when the %s observer revokes the edited sheet',
   (phase) => {

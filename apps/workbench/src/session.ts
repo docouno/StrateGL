@@ -342,13 +342,16 @@ export function openSession(
     }
     const graph = 'stage' in event;
     const kind = graph ? 'graph' : 'precomputed';
+    // Revocation drops the previews but can leave the controller in place.
+    // Retire the batch before notifying anyone who could unmount Assets.
+    if (graph && event.stage === 'revoked' && previewBatch) {
+      forgetPreviews();
+    }
     if (prepared?.kind === kind || source?.kind === kind) {
       return true;
     }
     onPlanChange();
-    // Opening a map or revoking a graph already cleared the previews.
-    // The controller can survive a revocation with no scene to write to.
-    if (previewBatch && (!graph || event.stage === 'revoked')) {
+    if (!graph && previewBatch) {
       forgetPreviews();
     }
     return false;
@@ -1310,11 +1313,6 @@ export function openSession(
   }
 
   function previewOwner() {
-    // Navigation can unmount Assets after clearing the published source.
-    // A revoked graph retains its controller but has no installation.
-    if (!prepared || (prepared.kind === 'graph' && !engine.interaction.installation)) {
-      return;
-    }
     return engine.pyramid ?? engine.interaction;
   }
 
@@ -1324,6 +1322,39 @@ export function openSession(
     previewBatch = undefined;
     shownEdge = Infinity;
     observePreviews([]);
+  }
+
+  function applyPreviews(views: SpecimenPreview[]) {
+    const { state, pyramid, frameId } = engine.getStats();
+    if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
+      return;
+    }
+    // Uploading or scheduling a preview can revoke its scene or start
+    // another batch before the command returns.
+    const owner = previewOwner();
+    const batch = {
+      owner,
+      edge: views.reduce(
+        (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
+        Infinity,
+      ),
+    };
+    shownEdge = previewEdge(frameId);
+    previewChangeFrame = frameId;
+    previewBatch = batch;
+    engine.setPreviews(views);
+    if (previewBatch !== batch) {
+      return;
+    }
+    if (!live() || previewOwner() !== owner) {
+      forgetPreviews();
+    } else {
+      if (!views.length) {
+        previewBatch = undefined;
+      }
+      observePreviews(views);
+    }
+    verifyPlan();
   }
 
   const pointers = observePointers();
@@ -1388,56 +1419,36 @@ export function openSession(
       }
     },
     setPreviews(views: SpecimenPreview[]) {
-      // Replacement can retain previews. Revocation clears them before
-      // unmount and a revoked graph can also keep its controller.
-      const clearingOwner = views.length === 0 ? previewBatch?.owner : undefined;
-      if (!active || (!clearingOwner && !prepared)) {
+      if (!active) {
         return;
       }
-      const owner = previewOwner();
-      if (!owner || (clearingOwner && clearingOwner !== owner)) {
-        forgetPreviews();
+      const batch = previewBatch;
+      if (!views.length && batch) {
+        // Assets can unmount while a scene is being released. A replacement
+        // on the same controller can retain these previews. Wait for the
+        // handoff to finish and leave any newer batch alone.
+        queueMicrotask(() => {
+          if (!active || previewBatch !== batch) {
+            return;
+          }
+          if (previewOwner() === batch.owner) {
+            applyPreviews([]);
+          } else {
+            forgetPreviews();
+          }
+        });
+        return;
+      }
+      if (!prepared || (prepared.kind === 'graph' && !engine.interaction.installation)) {
         return;
       }
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
         return;
       }
-      if (
-        !clearingOwner &&
-        prepared?.kind === 'diagram' &&
-        (source?.kind !== 'diagram' || !verifyPlan(source))
-      ) {
+      if (prepared.kind === 'diagram' && (source?.kind !== 'diagram' || !verifyPlan(source))) {
         return;
       }
-      const { state, pyramid, frameId } = engine.getStats();
-      if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
-        return;
-      }
-      // Uploading or scheduling a preview can revoke its scene or start
-      // another batch before the command returns.
-      const batch = {
-        owner,
-        edge: views.reduce(
-          (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
-          Infinity,
-        ),
-      };
-      shownEdge = previewEdge(frameId);
-      previewChangeFrame = frameId;
-      previewBatch = batch;
-      engine.setPreviews(views);
-      if (previewBatch !== batch) {
-        return;
-      }
-      if (!live() || previewOwner() !== owner) {
-        forgetPreviews();
-      } else {
-        if (!views.length) {
-          previewBatch = undefined;
-        }
-        observePreviews(views);
-      }
-      verifyPlan();
+      applyPreviews(views);
     },
     editPlan(plan: Plan, revision?: Edition, probe?: Probe) {
       const previous = currentPlan();

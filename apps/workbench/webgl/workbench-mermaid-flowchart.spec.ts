@@ -598,6 +598,12 @@ test('clears the specimen windows if another sheet replaces the diagram', async 
   await page.mouse.click(point.x, point.y);
   await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
   await press(page, 'Close panel');
+  const hit = await page.evaluate(({ x, y, width, height }) => {
+    const engine = window.appTrace.engine!;
+    const { frameId } = engine.getPresentedCamera()!;
+    return engine.pickPresented(frameId, x + width / 2, y + height / 2);
+  }, clip);
+  expect(hit?.kind).toBe('background');
   const closed = await page.screenshot({ clip });
   await page.evaluate(() => window.appTrace.engine!.setPreviews([]));
   await waitIdle(page);
