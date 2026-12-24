@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
-import { expect, frame, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
-import { button, center, drag, enable, saved } from './question-fixture.js';
+import { expect, frame, openApp, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
+import { button, center, drag, enable, query, saved, show } from './question-fixture.js';
 
 const details = (page: Page) => button(page, 'Check deadlines · Details');
 
@@ -256,6 +256,37 @@ async function denyWrites(page: Page) {
     };
   });
 }
+
+test('shows an empty box result alongside the storage warning on a short map', async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 360 });
+  await openApp(page, query);
+  await denyWrites(page);
+  await show(page).check();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Box select').click();
+  await drag(page, { x: 20, y: 170 }, { x: 80, y: 210 });
+  await waitIdle(page);
+  const status = page.locator('.question-message');
+  await expect(status.locator('> span')).toHaveText('No visible centers.');
+  await expect(page.getByRole('alert')).toContainText('lost on reload');
+  await expect(status).toBeInViewport({ ratio: 0.99 });
+  const clip = (await status.boundingBox())!;
+  const shown = await page.screenshot({ clip });
+  for (const part of ['> span', '[role=alert]']) {
+    const hidden = await page.screenshot({
+      clip,
+      style: `.question-message ${part} {visibility:hidden!important}`,
+    });
+    expect(await pixelDiff(page, shown, hidden)).toBeGreaterThan(0);
+  }
+
+  await resize(page, 220, 150);
+  await page.locator('.question-card').evaluate((card: HTMLElement) => {
+    card.style.fontSize = '18px';
+  });
+  await checkCaption(page);
+  await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+});
 
 test('leaves the storage warning readable beside a card on a short map', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 150 });

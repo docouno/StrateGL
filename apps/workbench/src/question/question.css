@@ -315,7 +315,8 @@ main:has(.question-layer[data-preview]) > .question-message {
     max-width: 230px;
   }
   main > .question-message:not(:empty) {
-    max-width: clamp(65px, 50vw - 96px, 420px);
+    /* Fit a result and a warning beside the compact HUD before wrapping further. */
+    max-width: clamp(108px, 50vw - 96px, 420px);
     padding: 1px;
     font-size: 11px;
     line-height: 12px;
@@ -324,10 +325,8 @@ main:has(.question-layer[data-preview]) > .question-message {
   }
 }
 @media (height < 480px) {
-  /* Keep the live update available to assistive technology while the
-     visible space goes to the warning about losing the edit. */
-  .question-message [role='alert'] > span,
-  main > .question-message:has([role='alert']):not([data-armed]) > span {
+  /* Shorten the warning without losing its cause for screen readers. */
+  .question-message [role='alert'] > span {
     position: absolute;
     width: 1px;
     height: 1px;
