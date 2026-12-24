@@ -100,7 +100,15 @@ export function prepareAnchors(
     if (left >= right || top >= bottom) {
       return [];
     }
-    const box = { left, top, right, bottom };
+    // The same pan split across pointer events can project a boundary
+    // center a few ulps either way. Only the closed box needs this margin.
+    const error = 4 * Number.EPSILON * (camera.widthCss + camera.heightCss);
+    const box = {
+      left: left - error,
+      top: top - error,
+      right: right + error,
+      bottom: bottom + error,
+    };
     const center = ground(camera, { x: (left + right) / 2, y: (top + bottom) / 2 });
     const candidates = queryFrustumChunks(
       index,

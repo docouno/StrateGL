@@ -87,6 +87,34 @@ it('includes exact boundary centers in either direction and rejects a different 
   expect(anchors!.exact(f, 'hall')).toBeNull();
 });
 
+it.each([1, 3, 4])('includes an edge center after panning (event count %i)', (steps) => {
+  const { anchors } = preparePreset('shared-corridors');
+  const view = createViewportCamera({
+    mode: 'plan',
+    centerU: 7.5,
+    centerV: 15,
+    widthCss: 1280,
+    heightCss: 720,
+    zoom: 22.4,
+  });
+  for (let i = 0; i < steps; i++) {
+    view.panBy(0, 94 / steps);
+  }
+  const pickPresented = vi.fn(() => hit('court'));
+  const frame = { engine: { pickPresented }, id: 2, camera: view };
+  const point = view.project(5, 10, 0, { x: 0, y: 0 });
+  const corner = { x: 584, y: 342 };
+  for (const sign of [-1, 1]) {
+    const far = { x: corner.x + sign * 20, y: corner.y + sign * 20 };
+    expect(anchors!.inBox(frame, corner, far)).toEqual(['court']);
+    expect(anchors!.inBox(frame, far, corner)).toEqual(['court']);
+    expect(pickPresented).toHaveBeenLastCalledWith(2, point.x, point.y);
+    const outside = { ...corner, y: corner.y + sign * 1e-9 };
+    expect(anchors!.inBox(frame, outside, far)).toEqual([]);
+  }
+  expect(pickPresented).toHaveBeenCalledTimes(4);
+});
+
 for (const mode of ['plan', 'isometric'] as const) {
   it('keeps the same local box as unrelated ' + mode + ' data grows', () => {
     for (const nodeCount of [100, 10000]) {
