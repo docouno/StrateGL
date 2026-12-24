@@ -221,6 +221,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 /* Wrap the title and action into two lines each on a short diagonal. */
 .question-pin[data-compact][data-orientation='isometric'] span:has(small) {
   max-width: 5.5em;
+  text-align: center;
 }
 .question-column {
   position: absolute;

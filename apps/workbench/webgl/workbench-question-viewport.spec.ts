@@ -100,10 +100,14 @@ test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
   for (const [mode, orientation, width, height, transform, font] of [
     ['Auto', 'Isometric', 220, 150, 'translateX(-65px)', ''],
+    ['Auto', 'Isometric', 220, 150, 'translate(20px, -48px)', ''],
+    ['Column', 'Isometric', 220, 150, 'translate(-35px, 0px)', '18px'],
+    ['Auto', 'Isometric', 220, 150, 'translate(-50px, 10px)', '18px'],
     ['Column', 'Isometric', 240, 320, 'translateY(-200px)', ''],
     ['Auto', 'Isometric', 220, 150, 'translate(-80px, 40px)', ''],
     ['Column', 'Isometric', 260, 150, 'scale(1.25)', '18px'],
     ['Column', 'Upright', 220, 150, 'translate(80px, -40px)', '16px'],
+    ['Column', 'Upright', 375, 200, 'translateY(148px)', ''],
   ] as const) {
     test('keeps the ' + mode + ' caption clear of the tools at ' + transform, async ({ page }) => {
       await enable(page);
@@ -148,6 +152,28 @@ test.describe('fractional display scale', () => {
       expect(Math.hypot(start.x - marker.x, start.y - marker.y)).toBeLessThan(1);
     });
   }
+
+  test('keeps the caption clear of the tabs without moving a placed handle', async ({ page }) => {
+    await enable(page);
+    await button(page, 'External link ↗').click();
+    await button(page, 'Box select').click();
+    await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+    await page.getByLabel('Show lines').check();
+    await button(page, 'Center').click();
+    await button(page, 'Close panel').click();
+    const record = await saved(page);
+    await page.getByRole('application').focus();
+    for (const key of ['ArrowLeft', 'ArrowDown']) {
+      for (let step = 0; step < 7; step++) {
+        await page.keyboard.press(key);
+      }
+    }
+    await waitIdle(page);
+    await checkCaption(page);
+    expect(await center(page)).toEqual({ x: 976, y: 24 });
+    expect(await saved(page)).toEqual(record);
+    await expect(page.locator('.question-lines line')).toHaveCount(4);
+  });
 
   test('keeps the scaled map stationary when tabbing to a tilted link', async ({ page }) => {
     await enable(page);
@@ -804,9 +830,11 @@ test('rejects a jump if the collapsed drawer still covers the target', async ({ 
 });
 
 async function checkCaption(page: Page) {
+  // A font change can resize the card without submitting a map frame.
+  const action = page.getByRole('link', { name: /Open documentation/ });
+  await expect(action).toBeInViewport();
   await button(page, 'Assets').focus();
   await page.keyboard.press('Shift+Tab');
-  const action = page.getByRole('link', { name: /Open documentation/ });
   await expect(action).toBeFocused();
   await expect(action).toContainText('Open docs ↗');
   expect(
@@ -984,23 +1012,40 @@ for (const orientation of ['Upright', 'Isometric']) {
   );
 }
 
-test('keeps the tilted link readable when it turns to the left of a placed handle', async ({
-  page,
-}) => {
-  await enable(page);
-  await button(page, 'External link ↗').click();
-  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
-  await button(page, 'Center').click();
-  await button(page, 'Close panel').click();
-  await resize(page, 220, 150);
-  await drag(page, await center(page), { x: 132, y: 75 });
-  const record = await saved(page);
-  await checkCaption(page);
-  const handle = await center(page);
-  expect(handle.x).toBeCloseTo(132, 1);
-  expect(handle.y).toBeCloseTo(75, 1);
-  expect(await saved(page)).toEqual(record);
-});
+for (const [orientation, x, y, font] of [
+  ['Isometric', 132, 75, ''],
+  ['Isometric', 180, 60, '18px'],
+  ['Upright', 52, 35, ''],
+  ['Upright', 200, 130, ''],
+] as const) {
+  test(`keeps the ${orientation} link readable beside a placed handle at ${x}, ${y}`, async ({
+    page,
+  }) => {
+    await enable(page);
+    await button(page, 'External link ↗').click();
+    await page.getByRole('group', { name: 'Orientation' }).getByText(orientation).click();
+    await button(page, 'Center').click();
+    await button(page, 'Close panel').click();
+    await resize(page, 220, 150);
+    await drag(page, await center(page), { x, y });
+    const record = await saved(page);
+    if (font) {
+      await page.locator('.question-card').evaluate((card, size) => {
+        card.style.fontSize = size;
+      }, font);
+    }
+    await checkCaption(page);
+    const handle = await center(page);
+    expect(handle.x).toBeCloseTo(x, 1);
+    expect(handle.y).toBeCloseTo(y, 1);
+    expect(await saved(page)).toEqual(record);
+    await drag(page, handle, { x: 110, y: 75 });
+    const moved = await center(page);
+    expect(moved.x).toBeCloseTo(110, 1);
+    expect(moved.y).toBeCloseTo(75, 1);
+    expect((await saved(page)).placement).not.toEqual(record.placement);
+  });
+}
 
 test('keeps the external caption on the screen at the center of a narrow map', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });

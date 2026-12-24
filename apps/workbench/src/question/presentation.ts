@@ -5,6 +5,10 @@ import type { Question } from './state.js';
 
 type VisibleMap = Area & { scaleX: number; scaleY: number };
 
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(value, max));
+}
+
 function overlaps(a: Area, b: Area) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
@@ -248,7 +252,8 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       columnPanel.style.width = Math.max(0, room - 32) + 'px';
       columnPanel.style.height = Math.max(0, height - 2 * gap) + 'px';
     }
-    pin.toggleAttribute('data-compact', room < 400 || short);
+    const compact = room < 400 || short;
+    pin.toggleAttribute('data-compact', compact);
     const automatic = !drag && (column || placement.kind === 'auto');
     const handle = marker.offsetWidth;
     const action = card.lastElementChild as HTMLElement;
@@ -277,103 +282,155 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const inset = (handle * cos + cardHeight * sin) / 2;
     const near = (handle * sin + cardHeight * cos) / 2;
     const far = rise - near;
-    const extent = (span - inset) * scaleX;
-    // Measure the caption itself only when it can meet the closed tools.
-    // Expanded controls own their space and can cover a placed card.
-    const fitText =
-      size === 'card' &&
-      !drag &&
-      (automatic ? short : tilted) &&
-      !panel.classList.contains('open') &&
-      !hud.querySelector('.perf-hud-metrics');
-    const text = action.lastElementChild as HTMLElement;
-    const half = fitText ? text.offsetHeight / 2 : 0;
-    const foot = fitText ? (handle / 2 - extra + text.offsetWidth) * sin + half * cos : 0;
-    let fromRight = false;
-    // Only an automatic position can move to make room for the caption.
+    const reach = span - inset;
+    // Keep at least the compact padding in contact on each axis.
+    const padding = 4;
+    const maxX = handle - padding;
+    const maxY = cardHeight - padding;
+    const collapsed = !panel.classList.contains('open');
     if (automatic) {
-      origin.x = Math.min(origin.x, right - extent);
+      origin.x = Math.min(origin.x, right - reach * scaleX);
       if (!short) {
         // Keep a taller, wrapped caption below the brand or column title.
         origin.y = Math.max(origin.y, top + ((column ? 108 : 60) + near) * scaleY);
-      } else if (diagonal && panel.classList.contains('open')) {
-        // Beside the drawer the top of the strip is free of tabs.
+      } else if (diagonal && !collapsed) {
         origin.y = top + near * scaleY;
-      } else if (fitText) {
-        const corner = client(frame, { x: start, y: top });
-        const stats = hud.getBoundingClientRect();
-        const floor = stats.top - corner.y;
-        if (tilted) {
-          // Prefer the left margin, keeping a handle's width on one
-          // side of the window for feedback on very narrow screens.
-          const end = room - span + inset;
-          let x = Math.min(handle / 2 + inset, end);
-          const margin = corner.x + x - inset;
-          // At the right edge of the HUD, the bottom of the caption is
-          // on the 2:1 diagonal or already past its lowest corner.
-          const edge = stats.right - corner.x;
-          const limit = (x: number) =>
-            x >= edge + inset ? height : floor - Math.min(foot, (edge - x) / 2 + half / cos);
-          if (limit(x) < near || Math.max(margin, window.innerWidth - margin - span) < handle) {
-            // Move beside the HUD or put the grip at the far end to
-            // keep the text higher on the same diagonal.
-            x = Math.min(end, Math.max(x, edge + inset));
-            fromRight = limit(x) < near;
-          }
-          origin.x = start + (fromRight ? room - inset : x) * scaleX;
-          origin.y =
-            top + (fromRight ? far : Math.min(height / 2, height - far, limit(x))) * scaleY;
-        } else {
-          const tabs = panel.getBoundingClientRect();
-          const y = Math.max((origin.y - top) / scaleY, tabs.bottom - corner.y + half);
-          origin.y = top + Math.max(near, Math.min(height - far, y, floor - half)) * scaleY;
-        }
       }
     }
 
-    // Turn the action into the available space. The equal and opposite
-    // translation of the handle keeps its center on the same ground point.
-    const { x, y } = origin;
-    const above = (y - top) / scaleY;
-    const below = (bottom - y) / scaleY;
-    // Keep the preferred direction on a subpixel tie at the map center.
-    let up = fromRight || (above > below + 0.5 && far > below);
-    // Prefer the diagonal away from the drawer and HUD when it fits.
-    const left =
-      fromRight ||
-      (!automatic && x - start > right - x + 0.5 * scaleX && x + extent > right) ||
-      (tilted && up && x - start >= extent);
-    let shift = 0;
-    if (!automatic && fitText) {
-      const point = client(frame, origin);
-      const stats = hud.getBoundingClientRect();
+    // Work in screen pixels relative to the visible corner of the map.
+    const acrossMap = (origin.x - start) / scaleX;
+    const above = (origin.y - top) / scaleY;
+    const below = height - above;
+    let up = above > below + 0.5 && far > below;
+    let left =
+      (!automatic && acrossMap > room - acrossMap + 0.5 && acrossMap + reach > room) ||
+      (tilted && up && acrossMap >= reach);
+    let shift = clamp(0, (up ? far : near) - above, below - (up ? near : far));
+
+    // Expanded controls own their space. Closed tabs and the HUD leave
+    // opposite corners free, sometimes only along the 2:1 diagonal.
+    if (
+      size === 'card' &&
+      !drag &&
+      (!automatic || short) &&
+      collapsed &&
+      !hud.querySelector('.perf-hud-metrics')
+    ) {
       const tabs = panel.getBoundingClientRect();
-      const head = (handle / 2 - extra) * sin - half * cos;
-      // Keep a left turn from running into the HUD below the grip.
-      if (left && point.y + foot > stats.top && point.x - (span - inset) < stats.right) {
-        up = true;
+      const stats = hud.getBoundingClientRect();
+      const corner = client(frame, { x: start, y: top });
+      const caption = action.lastElementChild as HTMLElement;
+      const half = caption.offsetHeight / 2;
+      const from = handle / 2 - extra;
+      const to = from + (compact ? caption.offsetWidth : width - handle);
+      const head = from * sin - half * cos;
+      const foot = to * sin + half * cos;
+      const first = from * cos - half * sin;
+      const last = to * cos + half * sin;
+      const travel = Math.min(maxY / cos, maxX / sin);
+      let overlap = Infinity;
+
+      function fit(x: number, turn: boolean, lift: boolean) {
+        if (!overlap) {
+          return;
+        }
+        // Leave an uninterrupted side for the message on narrow screens.
+        if (automatic) {
+          const edge = turn ? reach : inset;
+          const margin = corner.x + x - edge;
+          if (Math.max(margin, window.innerWidth - margin - span) < handle) {
+            x = edge;
+          }
+        }
+        const px = corner.x + x;
+        const x1 = px + (turn ? -last : first);
+        const x2 = px + (turn ? -first : last);
+        // Vertical clearance at the closest corner of each tool. The
+        // projected text cannot extend beyond its own first or last line.
+        const slope = (turn === lift ? sin : -sin) / cos;
+        const topEdge = Math.max(
+          lift ? -foot : head,
+          ((slope < 0 ? tabs.right : tabs.left) - px) * slope - half / cos,
+        );
+        const bottomEdge = Math.min(
+          lift ? -head : foot,
+          ((slope < 0 ? stats.left : stats.right) - px) * slope + half / cos,
+        );
+        // The map and the fixed grip set hard limits. Prefer keeping
+        // the caption between the tools whenever the interval allows.
+        const low = Math.max(lift ? far : near, automatic ? 0 : above - travel);
+        const high = Math.min(height - (lift ? near : far), automatic ? height : above + travel);
+        const min = Math.max(
+          low,
+          x1 < tabs.right && x2 > tabs.left ? tabs.bottom - corner.y - topEdge : -Infinity,
+          automatic && px > tabs.left ? tabs.bottom - corner.y + 1 : -Infinity,
+        );
+        const max = Math.min(
+          high,
+          x1 < stats.right && x2 > stats.left ? stats.top - corner.y - bottomEdge : Infinity,
+          automatic && px < stats.right ? stats.top - corner.y - 1 : Infinity,
+        );
+        // If a downward tilt runs into the HUD even at the top of
+        // the map, put the handle at the lower end of that diagonal.
+        if (min - max >= overlap || high < low || (automatic && !turn && tilted && max < low)) {
+          return;
+        }
+        overlap = Math.max(0, min - max);
+        left = turn;
+        up = lift;
+        const y = overlap ? clamp((min + max) / 2, low, high) : clamp(above, min, max);
+        if (automatic) {
+          origin.x = start + x * scaleX;
+          origin.y = top + y * scaleY;
+          shift = 0;
+        } else {
+          shift = y - above;
+        }
       }
-      // Check each edge at the closest corner of the tools. Limit
-      // movement so the caption stays attached to the handle.
-      const high = left === up ? tabs.left - point.x : point.x - tabs.right;
-      const low = left === up ? stats.right - point.x : point.x - stats.left;
-      const leading = Math.max(up ? -foot : head, high / 2 - half / cos);
-      const trailing = Math.min(up ? -head : foot, low / 2 + half / cos);
-      const min = tabs.bottom - point.y - leading;
-      const max = stats.top - point.y - trailing;
-      shift = min > max ? (min + max) / 2 : Math.max(min, Math.min(0, max));
-      shift = Math.max(-near, Math.min(near, shift));
+
+      if (automatic) {
+        const end = room - reach;
+        const x = tilted ? Math.min(inset + handle / 2, end) : acrossMap;
+        fit(x, false, false);
+        fit(inset, false, false);
+        fit(clamp(stats.right - corner.x + inset, inset, end), false, false);
+        fit(room - inset, true, true);
+      } else {
+        // A placed grip cannot move. Try the other side only if it fits.
+        const turn = left;
+        const lift = up;
+        fit(acrossMap, turn, lift);
+        if (tilted) {
+          fit(acrossMap, turn, !lift);
+        }
+        if ((turn ? room - acrossMap : acrossMap) >= reach) {
+          fit(acrossMap, !turn, lift);
+          if (tilted) {
+            fit(acrossMap, !turn, !lift);
+          }
+        }
+      }
     }
-    shift = Math.max((up ? far : near) - above, Math.min(shift, below - (up ? near : far)));
+    const { x, y } = origin;
     // Express the vertical move in the rotated axes of the caption.
     const reverse = left !== up;
-    const across = (reverse ? -shift : shift) * sin;
+    const along = (up ? -shift : shift) * sin - extra;
+    const vertical = shift * cos;
+    // A tilted link can slide over the handle. Leave its center free
+    // and pull the caption in at a window edge. Compensate on the
+    // other axis so a sideways adjustment preserves the screen height.
+    const edge = inset - (left ? room - acrossMap : acrossMap);
+    const clearance = Math.abs(vertical) < cardHeight / 2 + 1 ? padding - handle / 2 - along : 0;
+    const slide = Math.min(maxX - along, handle / 2, Math.max(0, edge * cos, clearance));
+    const across = (left ? -1 : 1) * (along + slide);
+    const down = clamp(vertical + ((up ? slide : -slide) * sin) / cos, -maxY, maxY);
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
     pin.toggleAttribute('data-left', left);
     pin.toggleAttribute('data-reverse', reverse);
-    pin.style.setProperty('--shift-x', across + (left ? extra : -extra) + 'px');
-    pin.style.setProperty('--shift-y', shift * cos + 'px');
+    pin.style.setProperty('--shift-x', across + 'px');
+    pin.style.setProperty('--shift-y', down + 'px');
     // Keep the action below the tools even on keyboard focus. A modal
     // dialog can temporarily own the hit, so compare the actual rectangles.
     const rect = action.getBoundingClientRect();
