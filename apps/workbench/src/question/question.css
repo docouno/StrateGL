@@ -228,7 +228,15 @@ main > .question-message:not(:empty) {
 main:has(.question-layer[data-preview]) > .question-message {
   clip-path: inset(50%);
 }
-@media (height < 480px) {
+@media (width < 300px) {
+  /* At center, reserve half the handle and the outer padding. Keep a
+     readable line length so enlarged type still participates in fitting. */
+  .question-pin[data-orientation='upright'] span:has(small) {
+    max-width: max(8em, calc(50vw - 31px));
+    text-wrap: balance;
+  }
+}
+@media (height < 480px) or (width < 300px) {
   .question-card:has(small) {
     font-size: 12px;
   }
@@ -236,6 +244,8 @@ main:has(.question-layer[data-preview]) > .question-message {
     padding-block: 6px;
     gap: 4px;
   }
+}
+@media (height < 480px) {
   .question-column {
     max-width: 230px;
   }

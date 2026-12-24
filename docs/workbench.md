@@ -44,9 +44,11 @@ The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record u
 
 The card and its SVG lines share the drawing area's coordinate system. Near an edge the action can move to the other side of the handle. The handle stays at the same map point, including when you Tab to the action. If the handle leaves the window, the card and lines disappear until it returns.
 
-Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. If the remaining strip is too narrow for the card, the card and lines disappear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
+Opening **Assets** clips the question layer at the drawer so the specimen previews stay clear. **Auto** and **Column** adjust the position to fit the caption, including its tilt. If the remaining strip is too narrow for the card, the card and lines disappear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
 
 The drawer and performance HUD take precedence over the card. If either covers the center of the action, Tab skips it. Close the drawer, collapse the HUD or use **Auto** to reach it again. When a jump lands under the card or column, Workbench hides the question while the map holds focus at that point.
+
+The camera can move before keyboard focus reaches the map. A later focus change can cancel the jump during that interval. If a subscriber sets and clears focus in one update and the order of the commands is ambiguous, Workbench reports **Focus cancelled** and leaves keyboard focus with the current control.
 
 A benchmark suspends the question until the map returns. If the scene is withdrawn, the question, route controls and specimen previews go away together. Choose a different preset and return to **Shared corridors** to reopen the saved question.
 

@@ -205,15 +205,29 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     pin.toggleAttribute('data-compact', room < 400 || height < 200);
     const width = card.offsetWidth;
     const half = card.offsetHeight / 2;
+    const automatic = !drag && (column || placement.kind === 'auto');
+    const tilted = orientation === 'isometric';
+    // At a 2:1 tilt, a local (x, y) contributes (2x - y) / sqrt(5)
+    // across the map. Include both corners when fitting the whole card.
+    const span = tilted ? Math.ceil((2 * (width + half)) / Math.sqrt(5)) : width;
+    const rise = tilted ? Math.ceil((width + 4 * half) / Math.sqrt(5)) : half * 2;
     // Keep measuring the card while it cannot fit. A smaller font can
     // restore it without any change to the map, the drawer or the window.
-    pin.toggleAttribute('inert', !drag && (room < width || height < half * 2));
+    pin.toggleAttribute('inert', !drag && (room < span || height < rise));
     if (pin.inert) {
       return;
     }
+    const handle = marker.offsetWidth;
+    const inset = tilted ? (handle + half) / Math.sqrt(5) : handle / 2;
+    const extent = span - inset;
     // Only an automatic position can move to make room for the caption.
-    if (!drag && (column || placement.kind === 'auto') && orientation === 'upright') {
-      origin.x = Math.min(origin.x, right - width + marker.offsetWidth / 2);
+    if (automatic) {
+      const move = Math.max(0, origin.x + extent - right);
+      origin.x -= move;
+      if (tilted) {
+        // Slide along the caption's slope to keep it clear of the HUD.
+        origin.y = Math.max(visible.top + half + 4, origin.y - move / 2);
+      }
     }
 
     // Turn the action into the available space. The equal and opposite
@@ -221,13 +235,13 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const { x, y } = origin;
     const reach = half + width / 2;
     const up = y - visible.top > bottom - y && y + reach > bottom;
-    // When neither slope fits, prefer the diagonal away from the drawer.
+    // Prefer the diagonal away from the drawer and HUD when it fits.
     const left =
-      (x - visible.left > right - x && x + width > right) ||
-      (orientation === 'isometric' && up && y - visible.top < reach && x - visible.left >= width);
+      (x - visible.left > right - x && x + extent > right) ||
+      (tilted && up && x - visible.left >= extent);
     const shift = Math.max(visible.top + half + 4 - y, 0) - Math.max(y + half + 4 - bottom, 0);
     // A vertical move in screen space follows a 1:2 slope inside a tilted card.
-    const across = orientation === 'isometric' ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
+    const across = tilted ? (left ? -0.5 : 0.5) * Math.abs(shift) : 0;
     pin.style.left = (x * 100) / widthCss + '%';
     pin.style.top = (y * 100) / heightCss + '%';
     pin.toggleAttribute('data-left', left);

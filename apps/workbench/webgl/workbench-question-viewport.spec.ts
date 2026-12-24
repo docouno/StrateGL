@@ -9,8 +9,8 @@ async function resize(page: Page, width: number, height: number) {
   await page.setViewportSize({ width, height });
   // The HUD can still be idle on the frame from before the resize.
   await expect
-    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.heightCss))
-    .toBe(height);
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()))
+    .toMatchObject({ widthCss: width, heightCss: height });
   await waitIdle(page);
 }
 
@@ -673,6 +673,35 @@ test('rejects a jump if the collapsed drawer still covers the target', async ({ 
   await expect(page.getByRole('application')).not.toBeFocused();
 });
 
+async function checkCaption(page: Page) {
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  const action = page.getByRole('link', { name: /Open documentation/ });
+  await expect(action).toBeFocused();
+  await expect(action).toContainText('Open docs ↗');
+  expect(
+    await action.evaluate((link) => {
+      // Check the title and external cue against both the drawer and HUD.
+      const range = document.createRange();
+      for (const node of [
+        link.querySelector('strong')!.firstChild!,
+        link.querySelector('small')!.lastChild!,
+      ]) {
+        const end = node.textContent!.length - 1;
+        for (const index of [0, end]) {
+          range.setStart(node, index);
+          range.setEnd(node, index + 1);
+          const r = range.getBoundingClientRect();
+          if (!link.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }),
+  ).toBe(true);
+}
+
 test('keeps the external caption on the screen at the center of a narrow map', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await enable(page);
@@ -682,6 +711,9 @@ test('keeps the external caption on the screen at the center of a narrow map', a
   const caption = page.locator('.question-card small');
   await expect(caption).toContainText('Open docs ↗');
   await expect(caption).toBeInViewport({ ratio: 0.99 });
+  await resize(page, 260, 720);
+  await expect(caption).toBeInViewport({ ratio: 0.99 });
+  expect(await center(page)).toEqual({ x: 130, y: 360 });
   await button(page, 'Controls').click();
   await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
   await button(page, 'Close panel').click();
@@ -692,6 +724,11 @@ test('keeps the external caption on the screen at the center of a narrow map', a
   await page.getByRole('link', { name: /Open documentation/ }).click({ trial: true });
   await expect(caption).toBeInViewport({ ratio: 0.99 });
   expect(await center(page)).toEqual({ x: 160, y: 76 });
+  await resize(page, 375, 200);
+  await checkCaption(page);
+  const marker = await center(page);
+  expect(marker.x).toBeCloseTo(187.5, 1);
+  expect(marker.y).toBeCloseTo(101, 1);
 });
 
 test('keeps the external caption inside the strip left by Assets', async ({ page }) => {
@@ -708,6 +745,23 @@ test('keeps the external caption inside the strip left by Assets', async ({ page
   const panel = (await page.locator('.panel').boundingBox())!;
   expect(label.x + label.width).toBeLessThan(panel.x);
   expect(await center(page)).toEqual({ x: 54, y: 148 });
+});
+
+test('fits both ends of a tilted caption beside Assets on a short map', async ({ page }) => {
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  for (const [mode, width, height] of [
+    ['Auto', 535, 230],
+    ['Column', 520, 150],
+  ] as const) {
+    await button(page, mode).click();
+    await button(page, 'Assets').click();
+    await resize(page, width, height);
+    await checkCaption(page);
+    await button(page, 'Controls').click();
+    await resize(page, 1280, 720);
+  }
 });
 
 test('recovers the card and lines when the font fits again without another frame', async ({
