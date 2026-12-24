@@ -287,6 +287,32 @@ for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene 
   });
 }
 
+test('discards a preview batch revoked while scheduling its first frame', async ({ page }) => {
+  await enable(page);
+  await waitIdle(page);
+  await button(page, 'Assets').evaluate((assets: HTMLButtonElement) => {
+    const request = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (callback) => {
+      window.requestAnimationFrame = request;
+      window.appTrace.engine!.setScene(null);
+      return request(callback);
+    };
+    assets.click();
+  });
+  await expect(page.locator('.assets-wait')).toContainText('Scene unavailable');
+  expect(await page.evaluate(() => window.appTrace.previews)).toEqual([]);
+  await button(page, 'Controls').click();
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await button(page, 'Center').click();
+  await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+  await button(page, 'Assets').click();
+  await page.waitForFunction(() => window.appTrace.previews.length > 0);
+});
+
 test('releases the map when a benchmark report outlives the question', async ({ page }) => {
   const installed = await enterSharedMap(page);
   const preset = page.getByLabel('Scene preset');

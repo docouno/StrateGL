@@ -140,10 +140,9 @@ export function openSession(
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
-  let previewOwner: EngineInteraction | PyramidNavigation | undefined;
+  let previewBatch: { owner: EngineInteraction | PyramidNavigation; edge: number } | undefined;
   let previewChangeFrame = 0;
   let shownEdge = Infinity;
-  let requestedEdge = Infinity;
   let syncQueued = false;
   let replacedSheet = false;
   // Scheduling a frame can run another command on the same document.
@@ -335,7 +334,7 @@ export function openSession(
     onPlanChange();
     // Opening a map or revoking a graph already cleared the previews.
     // The controller can survive a revocation with no scene to write to.
-    if (previewOwner && (!graph || event.stage === 'revoked')) {
+    if (previewBatch && (!graph || event.stage === 'revoked')) {
       forgetPreviews();
     }
     return false;
@@ -1293,14 +1292,20 @@ export function openSession(
   // The drawer can move or close before its subviews change on the canvas.
   // Several edits in one frame must all preserve the same displayed edge.
   function previewEdge(frameId: number) {
-    return frameId > previewChangeFrame ? requestedEdge : shownEdge;
+    return frameId > previewChangeFrame ? (previewBatch?.edge ?? Infinity) : shownEdge;
+  }
+
+  function previewOwner() {
+    return source?.kind === 'graph' && source.state?.stage === 'revoked'
+      ? undefined
+      : (engine.pyramid ?? engine.interaction);
   }
 
   // Revocation hides the old canvas immediately. No future submission
   // will clear its previews on behalf of the next scene.
   function forgetPreviews() {
-    previewOwner = undefined;
-    shownEdge = requestedEdge = Infinity;
+    previewBatch = undefined;
+    shownEdge = Infinity;
     observePreviews([]);
   }
 
@@ -1368,15 +1373,12 @@ export function openSession(
     setPreviews(views: SpecimenPreview[]) {
       // Replacement can retain previews. Revocation clears them before
       // unmount and a revoked graph can also keep its controller.
-      const clearingOwner = views.length === 0 ? previewOwner : undefined;
+      const clearingOwner = views.length === 0 ? previewBatch?.owner : undefined;
       if (!active || (!clearingOwner && !prepared)) {
         return;
       }
-      if (
-        clearingOwner &&
-        (clearingOwner !== (engine.pyramid ?? engine.interaction) ||
-          (source?.kind === 'graph' && source.state?.stage === 'revoked'))
-      ) {
+      const owner = previewOwner();
+      if (!owner || (clearingOwner && clearingOwner !== owner)) {
         forgetPreviews();
         return;
       }
@@ -1394,15 +1396,30 @@ export function openSession(
       if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
         return;
       }
+      // Uploading or scheduling a preview can revoke its scene or start
+      // another batch before the command returns.
+      const batch = {
+        owner,
+        edge: views.reduce(
+          (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
+          Infinity,
+        ),
+      };
       shownEdge = previewEdge(frameId);
       previewChangeFrame = frameId;
-      requestedEdge = views.reduce(
-        (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
-        Infinity,
-      );
+      previewBatch = batch;
       engine.setPreviews(views);
-      previewOwner = views.length ? (engine.pyramid ?? engine.interaction) : undefined;
-      observePreviews(views);
+      if (previewBatch !== batch) {
+        return;
+      }
+      if (!live() || previewOwner() !== owner) {
+        forgetPreviews();
+      } else {
+        if (!views.length) {
+          previewBatch = undefined;
+        }
+        observePreviews(views);
+      }
       verifyPlan();
     },
     editPlan(plan: Plan, revision?: Edition, probe?: Probe) {
