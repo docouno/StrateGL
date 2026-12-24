@@ -11,6 +11,25 @@
 .question-message [role='alert'] {
   color: #ffce99;
 }
+/* Keep a focused row in reach when both settings and storage fail. */
+.panel:has(.question-tools) > .controls-scroll {
+  flex: 1 0 42px;
+}
+.panel:has(.question-tools) > .workbench-error {
+  flex-shrink: 1;
+}
+@media (height <= 220px) {
+  .panel.open:has(.question-tools) {
+    top: 4px;
+    bottom: 4px;
+  }
+  .panel:has(.question-tools) nav {
+    padding-block: 0;
+  }
+  .panel:has(.question-tools) > .workbench-error {
+    padding-block: 4px;
+  }
+}
 .question-tools fieldset {
   min-width: 0;
   margin-bottom: 12px;

@@ -10,7 +10,7 @@ import {
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
-import { enable as enableQuestion, lines, links, show } from './question-fixture.js';
+import { center, drag, enable as enableQuestion, lines, links, show } from './question-fixture.js';
 
 const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
 
@@ -407,14 +407,7 @@ test('keeps the visible question links when placement is rejected', async ({ pag
   await expect(button(page, 'Focus hall')).toBeEnabled();
 });
 
-test('skips the covered question action while a history error is over the map', async ({
-  page,
-}) => {
-  await enableQuestion(page);
-  await button(page, 'Center').click();
-  await button(page, 'Icon').click();
-  await button(page, 'External link ↗').click();
-  await button(page, 'Close panel').click();
+async function rejectBack(page: Page) {
   await page.evaluate(() => {
     const url = location.href;
     history.replaceState(null, '', '?scene=placement-modes&mode=plan&motion=reduce');
@@ -424,6 +417,17 @@ test('skips the covered question action while a history error is over the map', 
   await page.goBack();
   await expect(page.getByRole('alert')).toContainText('Could not apply settings');
   await waitIdle(page);
+}
+
+test('skips the covered question action while a history error is over the map', async ({
+  page,
+}) => {
+  await enableQuestion(page);
+  await button(page, 'Center').click();
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await rejectBack(page);
   const link = page.locator('.question-card a');
   await button(page, 'Assets').focus();
   await page.keyboard.press('Shift+Tab');
@@ -433,6 +437,61 @@ test('skips the covered question action while a history error is over the map', 
   await button(page, 'Assets').focus();
   await page.keyboard.press('Shift+Tab');
   await expect(link).toBeFocused();
+});
+
+async function denyStorage(page: Page) {
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new Error('Storage disabled');
+    };
+  });
+}
+
+test('keeps the storage warning clear of a history error on the map', async ({ page }) => {
+  await enableQuestion(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await page.setViewportSize({ width: 360, height: 720 });
+  await rejectBack(page);
+  await denyStorage(page);
+  await drag(page, await center(page), { x: 162, y: 658 });
+  const warning = page.locator('.question-message [role=alert]');
+  await expect(warning).toContainText('lost on reload');
+  await expect(warning).toBeInViewport({ ratio: 0.99 });
+  expect(
+    await warning.evaluate((alert) => {
+      const r = alert.getBoundingClientRect();
+      const error = document.querySelector('.workbench-error')!.getBoundingClientRect();
+      return (
+        r.bottom <= error.top ||
+        r.top >= error.bottom ||
+        r.right <= error.left ||
+        r.left >= error.right
+      );
+    }),
+  ).toBe(true);
+});
+
+test('leaves room for keyboard commands between two notices in a short drawer', async ({
+  page,
+}) => {
+  await enableQuestion(page);
+  await denyStorage(page);
+  await button(page, 'Icon').click();
+  await page.setViewportSize({ width: 580, height: 150 });
+  await refuseNextMap(page);
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(page.getByText('Could not apply settings')).toBeVisible();
+  await waitIdle(page);
+  await button(page, 'Center').press('Enter');
+  await expect(page.locator('.question-message')).toContainText('Placed at the center.');
+  await page.keyboard.press('Tab');
+  const column = button(page, 'Column');
+  await expect(column).toBeFocused();
+  await expect(column).toBeInViewport({ ratio: 0.99 });
+  await expect(page.locator('.question-message [role=alert]')).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Return')).toBeFocused();
 });
 
 test('retains the selection and focus only on the confirmed map after a rejected preset', async ({

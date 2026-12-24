@@ -93,6 +93,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const middle = (window.innerHeight - height) / 2;
     const tools = panel.getBoundingClientRect();
     const stats = hud.getBoundingClientRect();
+    const error = notice?.getBoundingClientRect();
     function fit(left: number, top: number) {
       const box = { left, top, right: left + width, bottom: top + height };
       if (
@@ -100,6 +101,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         box.bottom > window.innerHeight ||
         overlaps(box, tools) ||
         overlaps(box, stats) ||
+        (error && overlaps(box, error)) ||
         (target && overlaps(box, target)) ||
         (bounds && overlaps(box, bounds))
       ) {
