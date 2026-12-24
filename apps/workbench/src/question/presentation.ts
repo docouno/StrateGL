@@ -194,12 +194,13 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   }
 
   function positionCard(
-    { camera }: Frame,
+    frame: Frame,
     { placement, column, orientation, size }: Question,
     drag: ScreenPoint | null,
     visible: VisibleMap,
   ) {
     // The marker rotates around this point. Use it for both DOM and SVG.
+    const { camera } = frame;
     const { widthCss, heightCss } = camera;
     const { left: start, top, right, bottom, scaleX, scaleY } = visible;
     const room = (right - start) / scaleX;
@@ -208,6 +209,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const columnY = 148;
     const short = height < 2 * columnY;
     const diagonal = tilted && size === 'card' && short;
+    layer.toggleAttribute('data-short', short);
     if (drag) {
       origin.x = drag.x;
       origin.y = drag.y;
@@ -226,7 +228,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       // Automatic placement is relative to the visible corner of the map.
       // On short maps the drawer and HUD leave a diagonal gap in the middle.
       const offset = Math.min(column ? columnY : 100, height / 2);
-      origin.x = start + (diagonal ? Math.min(110, room / 2) : 54) * scaleX;
+      origin.x = start + 54 * scaleX;
       origin.y = top + (diagonal ? height / 2 : offset) * scaleY;
     }
     pin.hidden = !drag && !within(visible, origin);
@@ -239,7 +241,6 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     pin.style.scale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
     if (column) {
       const gap = short ? 50 : 70;
-      columnPanel.toggleAttribute('data-short', short);
       columnPanel.style.scale = pin.style.scale;
       columnPanel.style.left = start + 16 * scaleX + 'px';
       columnPanel.style.top = top + gap * scaleY + 'px';
@@ -276,6 +277,18 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const near = (handle * sin + cardHeight * cos) / 2;
     const far = rise - near;
     const extent = (span - inset) * scaleX;
+    // Measure the caption itself only when it can meet the closed tools.
+    // Expanded controls own their space and can cover a placed card.
+    const fitText =
+      size === 'card' &&
+      !drag &&
+      (automatic ? short : tilted) &&
+      !panel.classList.contains('open') &&
+      !hud.querySelector('.perf-hud-metrics');
+    const text = action.lastElementChild as HTMLElement;
+    const half = fitText ? text.offsetHeight / 2 : 0;
+    const foot = fitText ? (handle / 2 - extra + text.offsetWidth) * sin + half * cos : 0;
+    let fromRight = false;
     // Only an automatic position can move to make room for the caption.
     if (automatic) {
       origin.x = Math.min(origin.x, right - extent);
@@ -285,6 +298,35 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       } else if (diagonal && panel.classList.contains('open')) {
         // Beside the drawer the top of the strip is free of tabs.
         origin.y = top + near * scaleY;
+      } else if (fitText) {
+        const corner = client(frame, { x: start, y: top });
+        const stats = hud.getBoundingClientRect();
+        const floor = stats.top - corner.y;
+        if (tilted) {
+          // Prefer the left margin, keeping a handle's width on one
+          // side of the window for feedback on very narrow screens.
+          const end = room - span + inset;
+          let x = Math.min(handle / 2 + inset, end);
+          const margin = corner.x + x - inset;
+          // At the right edge of the HUD, the bottom of the caption is
+          // on the 2:1 diagonal or already past its lowest corner.
+          const edge = stats.right - corner.x;
+          const limit = (x: number) =>
+            x >= edge + inset ? height : floor - Math.min(foot, (edge - x) / 2 + half / cos);
+          if (limit(x) < near || Math.max(margin, window.innerWidth - margin - span) < handle) {
+            // Move beside the HUD or put the grip at the far end to
+            // keep the text higher on the same diagonal.
+            x = Math.min(end, Math.max(x, edge + inset));
+            fromRight = limit(x) < near;
+          }
+          origin.x = start + (fromRight ? room - inset : x) * scaleX;
+          origin.y =
+            top + (fromRight ? far : Math.min(height / 2, height - far, limit(x))) * scaleY;
+        } else {
+          const tabs = panel.getBoundingClientRect();
+          const y = Math.max((origin.y - top) / scaleY, tabs.bottom - corner.y + half);
+          origin.y = top + Math.max(near, Math.min(height - far, y, floor - half)) * scaleY;
+        }
       }
     }
 
@@ -294,12 +336,34 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const above = (y - top) / scaleY;
     const below = (bottom - y) / scaleY;
     // Keep the preferred direction on a subpixel tie at the map center.
-    const up = above > below + 0.5 && far > below;
+    let up = fromRight || (above > below + 0.5 && far > below);
     // Prefer the diagonal away from the drawer and HUD when it fits.
     const left =
-      (x - start > right - x + 0.5 * scaleX && x + extent > right) ||
+      fromRight ||
+      (!automatic && x - start > right - x + 0.5 * scaleX && x + extent > right) ||
       (tilted && up && x - start >= extent);
-    const shift = Math.max((up ? far : near) - above, 0) - Math.max((up ? near : far) - below, 0);
+    let shift = 0;
+    if (!automatic && fitText) {
+      const point = client(frame, origin);
+      const stats = hud.getBoundingClientRect();
+      const tabs = panel.getBoundingClientRect();
+      const head = (handle / 2 - extra) * sin - half * cos;
+      // Keep a left turn from running into the HUD below the grip.
+      if (left && point.y + foot > stats.top && point.x - (span - inset) < stats.right) {
+        up = true;
+      }
+      // Check each edge at the closest corner of the tools. Limit
+      // movement so the caption stays attached to the handle.
+      const high = left === up ? tabs.left - point.x : point.x - tabs.right;
+      const low = left === up ? stats.right - point.x : point.x - stats.left;
+      const leading = Math.max(up ? -foot : head, high / 2 - half / cos);
+      const trailing = Math.min(up ? -head : foot, low / 2 + half / cos);
+      const min = tabs.bottom - point.y - leading;
+      const max = stats.top - point.y - trailing;
+      shift = min > max ? (min + max) / 2 : Math.max(min, Math.min(0, max));
+      shift = Math.max(-near, Math.min(near, shift));
+    }
+    shift = Math.max((up ? far : near) - above, Math.min(shift, below - (up ? near : far)));
     // Express the vertical move in the rotated axes of the caption.
     const reverse = left !== up;
     const across = (reverse ? -shift : shift) * sin;

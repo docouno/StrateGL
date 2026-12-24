@@ -98,6 +98,57 @@ test('keeps a placed point on the included edge after zooming far from the origi
 
 test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
+  for (const [mode, orientation, width, height, transform, font] of [
+    ['Auto', 'Isometric', 220, 150, 'translateX(-65px)', ''],
+    ['Column', 'Isometric', 240, 320, 'translateY(-200px)', ''],
+    ['Auto', 'Isometric', 220, 150, 'translate(-80px, 40px)', ''],
+    ['Column', 'Isometric', 260, 150, 'scale(1.25)', '18px'],
+    ['Column', 'Upright', 220, 150, 'translate(80px, -40px)', '16px'],
+  ] as const) {
+    test('keeps the ' + mode + ' caption clear of the tools at ' + transform, async ({ page }) => {
+      await enable(page);
+      await button(page, 'External link ↗').click();
+      await page.getByRole('group', { name: 'Orientation' }).getByText(orientation).click();
+      await button(page, mode).click();
+      await button(page, 'Box select').click();
+      await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+      await page.getByLabel('Show lines').check();
+      await button(page, 'Close panel').click();
+      await resize(page, width, height);
+      await page.locator('.graph-host').evaluate(
+        (host: HTMLElement, { transform, font }) => {
+          host.style.transform = transform;
+          host.querySelector<HTMLElement>('.question-card')!.style.fontSize = font;
+          // Keep court near the middle of the visible area.
+          const { left, top } = host.getBoundingClientRect();
+          const zoom = 20;
+          window.appTrace.engine!.flyTo(
+            { centerU: 5 + left / (2 * zoom), centerV: 10 + top / (2 * zoom), zoom },
+            0,
+          );
+        },
+        { transform, font },
+      );
+      await waitIdle(page);
+      await checkCaption(page);
+      await checkStatus(page, (await page.locator('.question-card a').boundingBox())!);
+      const marker = await center(page);
+      expect(
+        await page.evaluate(
+          ({ x, y }) => document.elementFromPoint(x, y)?.matches('.question-marker'),
+          marker,
+        ),
+      ).toBe(true);
+      const start = await page
+        .locator('line[data-target="court"]')
+        .evaluate((line: SVGLineElement) => {
+          const { x, y } = line.getPointAtLength(0).matrixTransform(line.getScreenCTM()!);
+          return { x, y };
+        });
+      expect(Math.hypot(start.x - marker.x, start.y - marker.y)).toBeLessThan(1);
+    });
+  }
+
   test('keeps the scaled map stationary when tabbing to a tilted link', async ({ page }) => {
     await enable(page);
     await linkHall(page);
@@ -727,13 +778,27 @@ test('rejects a jump if the collapsed drawer still covers the target', async ({ 
   await enable(page);
   await linkHall(page);
   await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    Object.assign(host.style, { width: '128px', height: '64px', inset: '4px auto auto 1096px' });
+    Object.assign(host.style, { width: '128px', height: '64px', inset: '-10px auto auto 1096px' });
   });
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
     .toBe(128);
   await button(page, 'Focus hall').press('Enter');
   await waitIdle(page);
+  // Verify that the exact target is behind the collapsed drawer.
+  expect(
+    await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      const point = engine.project(4, 26, 0, { x: 0, y: 0 });
+      const host = document.querySelector('.graph-host')!.getBoundingClientRect();
+      const hit = document.elementFromPoint(host.x + point.x, host.y + point.y);
+      const target = engine.pickPresented(engine.getPresentedCamera()!.frameId, point.x, point.y);
+      return {
+        target: target?.kind === 'node' ? target.id : null,
+        covered: document.querySelector('.panel.closed')?.contains(hit),
+      };
+    }),
+  ).toEqual({ target: 'hall', covered: true });
   await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
   await expect(page.getByRole('application')).not.toBeFocused();
 });
@@ -815,8 +880,9 @@ for (const denied of [false, true]) {
         await button(page, 'Box select').click();
         const prompt = page.locator('.question-message > span');
         await expect(prompt).toContainText('Drag a box');
-        const panel = (await page.locator('.panel').boundingBox())!;
-        expect((await prompt.boundingBox())!.y).toBeGreaterThanOrEqual(panel.y + panel.height);
+        await expect(prompt).toBeInViewport({ ratio: 0.99 });
+        await checkStatus(page, (await page.locator('.panel').boundingBox())!);
+        await checkStatus(page, (await page.locator('.perf-hud').boundingBox())!);
         await expect(page.getByRole('alert')).toBeInViewport({ ratio: 0.99 });
       }
     },
@@ -917,6 +983,24 @@ for (const orientation of ['Upright', 'Isometric']) {
     },
   );
 }
+
+test('keeps the tilted link readable when it turns to the left of a placed handle', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'External link ↗').click();
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  await button(page, 'Center').click();
+  await button(page, 'Close panel').click();
+  await resize(page, 220, 150);
+  await drag(page, await center(page), { x: 132, y: 75 });
+  const record = await saved(page);
+  await checkCaption(page);
+  const handle = await center(page);
+  expect(handle.x).toBeCloseTo(132, 1);
+  expect(handle.y).toBeCloseTo(75, 1);
+  expect(await saved(page)).toEqual(record);
+});
 
 test('keeps the external caption on the screen at the center of a narrow map', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });

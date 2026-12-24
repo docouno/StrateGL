@@ -25,21 +25,28 @@
     gap: 0;
   }
 }
-@media (height <= 220px) {
-  main:has(.question-layer) .panel.closed {
+/* A map shorter than its window also needs room for the caption. */
+main:has(.question-layer[data-short]) {
+  .panel.closed {
     top: 0;
   }
-  main:has(.question-layer) .panel.closed nav {
+  .panel.closed nav {
     padding-block: 0;
   }
-  main:has(.question-layer) .perf-hud {
+  .panel.closed nav button {
+    padding: 5px 6px;
+  }
+  .perf-hud {
     bottom: max(4px, env(safe-area-inset-bottom));
     left: max(4px, env(safe-area-inset-left));
   }
-  main:has(.question-layer) .perf-hud-toggle {
-    min-height: 30px;
-    padding-inline: 8px;
+  .perf-hud-toggle {
+    min-height: 28px;
+    padding: 4px;
+    gap: 5px;
   }
+}
+@media (height <= 220px) {
   .panel.open:has(.question-tools) {
     top: 4px;
     bottom: 4px;
@@ -227,9 +234,12 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   font-size: 14px;
   font-weight: 600;
 }
-.question-column[data-short] {
+.question-layer[data-short] .question-column {
   padding: 0;
   font-size: 0;
+}
+.question-layer[data-short] .question-card:has(small) :is(button, a) {
+  padding-block: 4px;
 }
 .question-field {
   z-index: 3;
