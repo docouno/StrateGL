@@ -178,6 +178,9 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   ) {
     // The marker rotates around this point. Use it for both DOM and SVG.
     const { widthCss, heightCss } = camera;
+    const { left: start, top, right, bottom, scaleX, scaleY } = visible;
+    const room = (right - start) / scaleX;
+    const height = (bottom - top) / scaleY;
     if (drag) {
       origin.x = drag.x;
       origin.y = drag.y;
@@ -192,14 +195,13 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       if (origin.y < visible.top && origin.y >= visible.top - error) {
         origin.y = visible.top;
       }
-    } else if (orientation === 'isometric' && size === 'card' && heightCss < 236) {
-      // Let the caption run between the bottom-left HUD and top-right drawer.
-      origin.x = 88;
-      origin.y = heightCss / 2 - 24;
     } else {
-      origin.x = 54;
-      // On short maps the drawer tabs and HUD leave a gap in the middle.
-      origin.y = Math.min(column ? 148 : 100, Math.max(heightCss / 2, heightCss - 88));
+      // Automatic placement is relative to the visible corner of the map.
+      // On short maps the drawer and HUD leave a diagonal gap in the middle.
+      const diagonal = orientation === 'isometric' && size === 'card' && height < 236;
+      const offset = Math.min(column ? 148 : 100, Math.max(height / 2, height - 88));
+      origin.x = start + (diagonal ? 88 : 54) * scaleX;
+      origin.y = top + (diagonal ? height / 2 - 24 : offset) * scaleY;
     }
     pin.hidden = !drag && !within(visible, origin);
     if (pin.hidden) {
@@ -208,10 +210,17 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
 
     // Keep the action and handle in screen pixels. Only their origin
     // and the line endpoints follow a transform of the drawing area.
-    const { right, bottom, scaleX, scaleY } = visible;
-    const room = (right - visible.left) / scaleX;
-    const height = (bottom - visible.top) / scaleY;
     pin.style.scale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
+    if (column) {
+      const short = height < 236;
+      const gap = short ? 50 : 70;
+      columnPanel.toggleAttribute('data-short', short);
+      columnPanel.style.scale = pin.style.scale;
+      columnPanel.style.left = start + 16 * scaleX + 'px';
+      columnPanel.style.top = top + gap * scaleY + 'px';
+      columnPanel.style.width = Math.max(0, room - 32) + 'px';
+      columnPanel.style.height = Math.max(0, height - 2 * gap) + 'px';
+    }
     pin.toggleAttribute('data-compact', room < 400 || height < 200);
     const automatic = !drag && (column || placement.kind === 'auto');
     const tilted = orientation === 'isometric';

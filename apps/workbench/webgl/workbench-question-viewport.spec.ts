@@ -98,6 +98,32 @@ test('keeps a placed point on the included edge after zooming far from the origi
 
 test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
+  test('keeps the scaled map stationary when tabbing to a tilted link', async ({ page }) => {
+    await enable(page);
+    await linkHall(page);
+    await button(page, 'External link ↗').click();
+    await resize(page, 320, 150);
+    const host = page.locator('.graph-host');
+    await host.evaluate((element: HTMLElement) => {
+      element.style.transform = 'scale(1.25)';
+      window.appTrace.engine!.flyTo({ centerU: 4, centerV: 28.84, zoom: 20 }, 0);
+    });
+    await waitIdle(page);
+    await button(page, 'Center').click();
+    await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+    await button(page, 'Close panel').click();
+    await button(page, 'Assets').focus();
+    const before = await host.boundingBox();
+    await expect(page.locator('.question-lines line[data-target="hall"]')).toHaveCount(1);
+    await page.keyboard.press('Shift+Tab');
+    const link = page.locator('.question-card a');
+    await expect(link).toBeFocused();
+    expect(await host.boundingBox()).toEqual(before);
+    await link.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    expect(await host.boundingBox()).toEqual(before);
+    expect(await center(page)).toEqual({ x: 160, y: 75 });
+  });
+
   test('keeps the included edge after projecting a placed ground point', async ({ page }) => {
     await enable(page);
     await linkHall(page);
@@ -486,9 +512,40 @@ test('includes the left and top edges of a partially exposed map', async ({ page
   }
 });
 
+test('keeps automatic positions on the visible surface as its bounds change', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await button(page, 'External link ↗').click();
+  const host = page.locator('.graph-host');
+  for (const mode of ['Auto', 'Column']) {
+    await button(page, mode).click();
+    await button(page, 'Close panel').click();
+    const position = await center(page);
+    const record = await saved(page);
+    for (const transform of ['scale(1.25)', 'translateX(-395px)', '']) {
+      await host.evaluate((element: HTMLElement, transform) => {
+        element.style.transform = transform;
+      }, transform);
+      await checkCaption(page);
+      const current = await center(page);
+      expect(current.x).toBeCloseTo(position.x, 1);
+      expect(current.y).toBeCloseTo(position.y, 1);
+      if (mode === 'Column') {
+        await expect(page.locator('.question-column')).toBeInViewport({ ratio: 0.99 });
+      }
+      await expect(page.locator('.question-lines line[data-target="hall"]')).toBeVisible();
+      expect(await saved(page)).toEqual(record);
+    }
+    await button(page, 'Controls').click();
+  }
+});
+
 test('withdraws the action and lines when their source leaves the window', async ({ page }) => {
   await enable(page);
   await linkHall(page);
+  await button(page, 'Place').click();
+  await page.mouse.click(54, 100);
+  await expect(page.locator('.question-message')).toContainText('Placed on the map');
   await button(page, 'Close panel').click();
   const prior = await saved(page);
   const host = page.locator('.graph-host');
@@ -634,14 +691,15 @@ test('keeps an active icon visible at the title on a composited map', async ({ p
   await expect(page.locator('.brand')).toBeVisible();
 });
 
-test('uncovers the focused point even if the column lost its marker', async ({ page }) => {
+test('uncovers the focused point when the visible column would cover it', async ({ page }) => {
   await enable(page);
   await linkHall(page);
   await button(page, 'Column').click();
   await resize(page, 360, 720);
-  for (const [x, y] of [
-    [-55, 0],
-    [60, 300],
+  for (const [x, y, covered] of [
+    [-55, 0, true],
+    [60, 270, true],
+    [60, 300, false],
   ] as const) {
     await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
       host.style.transform = transform;
@@ -649,11 +707,14 @@ test('uncovers the focused point even if the column lost its marker', async ({ p
     await button(page, 'Focus hall').press('Enter');
     await waitIdle(page);
     await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+    // At y=300 the destination is below the column. Its line stays visible.
+    await expect(page.locator('.question-column')).toBeVisible({ visible: !covered });
+    await expect(page.locator('.question-lines line')).toBeVisible({ visible: !covered });
     const clip = { x: 180 + x - 8, y: 360 + y - 8, width: 16, height: 16 };
     const shown = await page.screenshot({ clip });
     const clear = await page.screenshot({
       clip,
-      style: '.question-layer, .question-message {visibility:hidden!important}',
+      style: '.question-column, .question-pin, .question-message {visibility:hidden!important}',
     });
     expect(await pixelDiff(page, shown, clear)).toBe(0);
     await button(page, 'Controls').click();

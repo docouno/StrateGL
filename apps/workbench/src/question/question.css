@@ -187,8 +187,8 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 }
 .question-column {
   position: absolute;
-  inset: 70px auto 70px 16px;
-  width: min(255px, calc(100% - 32px));
+  transform-origin: 0 0;
+  max-width: 255px;
   border: 1px solid var(--stroke);
   color: var(--text);
   background: #192125d9;
@@ -197,12 +197,9 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   font-size: 14px;
   font-weight: 600;
 }
-@media (max-height: 235px) {
-  .question-column {
-    inset-block: 50px 52px;
-    padding: 0;
-    font-size: 0;
-  }
+.question-column[data-short] {
+  padding: 0;
+  font-size: 0;
 }
 .question-field {
   z-index: 3;
