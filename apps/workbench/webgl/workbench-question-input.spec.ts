@@ -212,6 +212,44 @@ test('rejects every button click until the interrupting pointer is released', as
   }
 });
 
+test('keeps a mouse chord from the map out of the question controls', async ({ page }) => {
+  await enable(page);
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  const clear = button(page, 'Clear');
+  await clear.scrollIntoViewIfNeeded();
+  const hit = (await clear.boundingBox())!;
+  const { touch, cdp } = await touches(page);
+  try {
+    await touch('touchStart', { x: 400, y: 390 });
+    await touch('touchMove', { x: 480, y: 435 });
+    await page.mouse.move(320, 270);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
+    await page.mouse.up({ button: 'middle' });
+    await touch('touchEnd');
+    expect((await saved(page)).targets).toEqual(['hall']);
+    await clear.click();
+    expect((await saved(page)).targets).toEqual([]);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('requires a new press after a question action takes capture from a pan', async ({ page }) => {
+  await enable(page);
+  const details = button(page, 'Check deadlines · Details');
+  await page.mouse.move(355, 240);
+  await page.mouse.down();
+  await page.mouse.move(425, 310);
+  await details.evaluate((node) => node.setPointerCapture(1));
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await details.press('Enter');
+  await expect(page.getByRole('dialog')).toBeVisible();
+});
+
 test('rejects a middle click on the link while a finger owns the handle', async ({ page }) => {
   await enable(page);
   await button(page, 'External link ↗').click();

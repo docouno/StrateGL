@@ -1,17 +1,30 @@
+function questionControl({ target }: MouseEvent) {
+  return target instanceof Element
+    ? target.closest('.question-layer :is(button, a), .question-tools :is(button, input, label)')
+    : null;
+}
+
 // A gesture or its controls can disappear before the browser delivers
-// the corresponding click. Keep only the contact IDs for the session.
+// the corresponding click. Never retain a detached control or its visit.
 export function observePointers() {
   const abort = new AbortController();
   const options = { capture: true, signal: abort.signal };
   const active = new Set<number>();
-  const consumed = new Set<number>();
+  const presses = new Map<number, WeakRef<Element> | null>();
 
-  function down({ pointerId }: PointerEvent) {
+  function down(event: PointerEvent) {
+    const { pointerId } = event;
     // A release need not produce a click. Retire it on the next press.
-    for (const id of consumed) {
+    for (const id of presses.keys()) {
       if (id === pointerId || !active.has(id)) {
-        consumed.delete(id);
+        presses.delete(id);
+      } else {
+        presses.set(id, null);
       }
+    }
+    const control = questionControl(event);
+    if (control) {
+      presses.set(pointerId, active.size ? null : new WeakRef(control));
     }
     active.add(pointerId);
   }
@@ -19,13 +32,19 @@ export function observePointers() {
   function release({ pointerId, type }: PointerEvent) {
     active.delete(pointerId);
     if (type === 'pointercancel') {
-      consumed.delete(pointerId);
+      presses.delete(pointerId);
     }
   }
 
   function click(event: MouseEvent) {
-    // A chord can produce multiple clicks before the last button is up.
-    if (event instanceof PointerEvent && consumed.has(event.pointerId)) {
+    // Capture can move, and a chord can generate several clicks with
+    // just one pointerdown. Keyboard activation has no pointer contact.
+    if (!(event instanceof PointerEvent) || event.pointerId < 0) {
+      return;
+    }
+    const press = presses.get(event.pointerId);
+    const control = questionControl(event);
+    if (press === null || (control && press?.deref() !== control)) {
       event.preventDefault();
       event.stopPropagation();
     }
@@ -43,7 +62,7 @@ export function observePointers() {
     },
     consume(event: PointerEvent) {
       event.preventDefault();
-      consumed.add(event.pointerId);
+      presses.set(event.pointerId, null);
     },
     dispose() {
       abort.abort();
