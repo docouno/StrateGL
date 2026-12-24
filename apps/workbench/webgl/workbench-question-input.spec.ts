@@ -424,6 +424,41 @@ test('distinguishes a cleared hover from a queued flight at release', async ({ p
   }
 });
 
+for (const action of ['Place', 'Center']) {
+  test('ignores a stale ' + action + ' command after entering the column', async ({ page }) => {
+    await enable(page);
+    await button(page, 'Place').click();
+    await page.mouse.click(260, 244);
+    const before = await saved(page);
+    expect(before.placement.kind).toBe('map');
+    const hall = projection(await frame(page)).project(4, 26);
+    await page.mouse.move(hall.x, hall.y);
+    await waitIdle(page);
+    expect((await frame(page)).hoveredId).toBe('hall');
+    await button(page, 'Column').evaluate((column: HTMLButtonElement, action) => {
+      const buttons = column.parentElement!.querySelectorAll('button');
+      const other = Array.from(buttons).find((item) => item.textContent === action)!;
+      const { interaction } = window.appTrace.engine!;
+      const stop = interaction.subscribe(() => {
+        if (!interaction.hoveredId) {
+          stop();
+          column.click();
+          other.click();
+        }
+      });
+    }, action);
+    await page.mouse.move(410, 244);
+    await expect(button(page, 'Return')).toBeVisible();
+    await expect(page.locator('.question-field')).toBeHidden();
+    await page.mouse.click(hall.x, hall.y);
+    await waitIdle(page);
+    expect(await saved(page)).toEqual({ ...before, column: true });
+    expect((await frame(page)).selection).toEqual(['hall']);
+    await button(page, 'Box select').click();
+    await expect(page.locator('.question-field')).toBeVisible();
+  });
+}
+
 test('ends the armed action when linking the current selection', async ({ page }) => {
   await enable(page);
   const hall = projection(await frame(page)).project(4, 26);

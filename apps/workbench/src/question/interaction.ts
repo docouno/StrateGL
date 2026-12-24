@@ -81,10 +81,16 @@ export function connectQuestion(
     return view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
   }
 
+  function canEdit(kind: Gesture['kind']) {
+    const current = read();
+    return current.enabled && (kind === 'box' || !current.column);
+  }
+
   function matches(frame: Frame, action: Gesture) {
     const rect = surface.getBoundingClientRect();
     const { bounds, contact } = action;
     return (
+      canEdit(action.kind) &&
       (!contact || contact.capture.hasPointerCapture(contact.pointer)) &&
       rect.width > 0 &&
       rect.height > 0 &&
@@ -241,6 +247,9 @@ export function connectQuestion(
 
   function finish(frame: Frame, kind: Gesture['kind'], write: () => void) {
     end();
+    if (!canEdit(kind)) {
+      return refresh();
+    }
     if (engine.getStats().idle) {
       write();
     } else if (clearedHover) {
@@ -325,7 +334,7 @@ export function connectQuestion(
           notify('No visible centers.');
         }
       } else {
-        save({ placement: ground(frame.camera, anchor), column: false });
+        save({ placement: ground(frame.camera, anchor) });
         notify('Placed on the map.');
       }
     });
@@ -479,7 +488,7 @@ export function connectQuestion(
       const close = gesture?.kind === next && !gesture.pending;
       cancel();
       const frame = stable();
-      if (close || pointers.count || !frame) {
+      if (close || pointers.count || !frame || !canEdit(next)) {
         return;
       }
       gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
@@ -496,7 +505,7 @@ export function connectQuestion(
     center() {
       cancel();
       const frame = stable();
-      if (!frame || pointers.count) {
+      if (!frame || pointers.count || !canEdit('place')) {
         return;
       }
       if (view.read() !== frame) {
@@ -512,7 +521,7 @@ export function connectQuestion(
         return;
       }
       finish(frame, 'place', () => {
-        save({ placement: { kind: 'map', u, v }, column: false });
+        save({ placement: { kind: 'map', u, v } });
         notify('Placed at the center.');
       });
     },
