@@ -66,18 +66,22 @@ export function observeRuntimeSurface(
   // Magnifying the observer's CSS coordinates exposes fractional changes that
   // would otherwise remain in one delivery bucket. Cache the SVGLength handles
   // so a stable frame reads scalar dimensions without allocating a DOM matrix.
+  // A page rule hiding SVG shapes must not suppress the measuring boxes.
+  // A visible observer with a skipped unit would keep retrying every frame.
   sensor.style.cssText =
-    'all:initial;position:absolute;inset:0;display:block;width:100%;height:100%;' +
+    'all:initial;position:absolute;inset:0;display:block!important;width:100%;height:100%;' +
     'visibility:hidden;pointer-events:none';
   sensor.style.zoom = String(1 / SENSOR_SCALE);
   sensor.setAttribute('width', '100%');
   sensor.setAttribute('height', '100%');
   sensor.setAttribute('aria-hidden', 'true');
   sensor.setAttribute('focusable', 'false');
-  reference.style.cssText = 'all:initial;width:1px;height:1px;visibility:hidden';
+  reference.style.cssText =
+    'all:initial;display:inline!important;width:1px;height:1px;visibility:hidden';
   reference.setAttribute('viewBox', '0 0 1 1');
   reference.setAttribute('width', '1');
   reference.setAttribute('height', '1');
+  unit.style.setProperty('display', 'inline', 'important');
   unit.setAttribute('width', '100%');
   reference.append(unit);
   sensor.append(reference);

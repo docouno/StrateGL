@@ -324,6 +324,74 @@ test.describe('live size measurement', () => {
     await startFrames(page);
   });
 
+  test('keeps the drawing area independent of page styles for SVG shapes', async ({ page }) => {
+    const live = await page.evaluate(async () => {
+      const { engine, host, ticks } = window.runtimeLab;
+      const frame = engine.getPresentedCamera()!;
+      const prototype = ResizeObserver.prototype;
+      const observe = Object.getOwnPropertyDescriptor(prototype, 'observe')!;
+      let registrations = 0;
+      prototype.observe = function (element, options) {
+        if (host.contains(element)) {
+          registrations++;
+        }
+        Reflect.apply(observe.value as ResizeObserver['observe'], this, [element, options]);
+      };
+      const style = document.createElement('style');
+      style.textContent = 'svg rect { display: none }';
+      document.head.append(style);
+      const hit = engine.pickPresented(frame.frameId, 320, 210);
+      await ticks(6);
+      Object.defineProperty(prototype, 'observe', observe);
+      return { hit, registrations, view: engine.getPresentedCamera(), frame };
+    });
+    expect(live.registrations).toBe(0);
+    expect(live.view).toEqual(live.frame);
+    expect(live.hit).toMatchObject({ kind: 'node', id: 'test-0' });
+
+    // The first measurement establishes the SVG coordinate basis.
+    await page.evaluate(() => {
+      const { engine, mount, layout, scene } = window.runtimeLab;
+      engine.dispose();
+      mount({ scene: layout.packScene(scene()), viewMode: 'plan' }).flyTo(
+        { centerU: 1.5, centerV: 1.5, zoom: 32 },
+        0,
+      );
+    });
+    await startFrames(page);
+    const fresh = await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera());
+    expect(fresh).toEqual(live.frame);
+  });
+
+  test('withdraws the frame before removing font listeners on disposal', async ({ page }) => {
+    const result = await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      engine.setLabels([{ kind: 'node', id: 'test-0', text: 'Gate 京', priority: 2 }]);
+      const { frameId } = step();
+      const read = () => ({
+        frame: engine.getPresentedCamera()?.frameId ?? null,
+        hit: engine.pickPresented(frameId, 320, 210)?.kind ?? null,
+      });
+      const before = read();
+      const during: ReturnType<typeof read>[] = [];
+      const remove = document.fonts.removeEventListener.bind(document.fonts);
+      document.fonts.removeEventListener = new Proxy(remove, {
+        apply(target, receiver, args) {
+          Reflect.apply(target, receiver, args);
+          during.push(read());
+        },
+      });
+      engine.dispose();
+      Reflect.deleteProperty(document.fonts, 'removeEventListener');
+      return { before, during, after: read(), frameId };
+    });
+    expect(result.before).toEqual({ frame: result.frameId, hit: 'node' });
+    expect(result.during.length).toBeGreaterThan(0);
+    for (const value of [...result.during, result.after]) {
+      expect(value).toEqual({ frame: null, hit: null });
+    }
+  });
+
   for (const read of ['camera', 'pick']) {
     test(`withdraws the ${read} until a late layout change has been measured`, async ({ page }) => {
       const results = await page.evaluate(async (read) => {

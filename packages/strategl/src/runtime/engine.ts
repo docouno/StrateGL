@@ -2806,6 +2806,8 @@ export function installEngine(
       return;
     }
     disposed = true;
+    // Removing the font listeners can synchronously call back into the engine.
+    shown = false;
     const attached = attachment;
     if (attached && (request || hadShownLabels)) {
       attached.canvas.style.visibility = 'hidden';
