@@ -31,6 +31,23 @@ import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
 
+it('distinguishes snapshot targets with stable IDs across geometry revisions', () => {
+  const events: SelectionChangeEvent[] = [];
+  const snapshot = (geometryRevision: number) => packScene(sampleScene(), { geometryRevision });
+  const controller = createInteractionController({
+    snapshot: snapshot(7),
+    onSelectionChange: (event) => events.push(event),
+  });
+  controller.select('a');
+  controller.setScene(snapshot(8));
+  expect(events).toHaveLength(1);
+  expect(events[0]!.target).toMatchObject({ id: 'a', geometryRevision: 7 });
+  expect(controller.selection).toEqual(['a']);
+  for (const id of ['root', 'a', 'b']) {
+    expect(controller.getTarget(id)?.geometryRevision).toBe(8);
+  }
+});
+
 it.each([
   { command: 'clearSelection', interaction: { defaultSelection: ['a'] } },
   { command: 'sync', interaction: { selection: ['a'] } },

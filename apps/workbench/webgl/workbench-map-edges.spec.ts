@@ -320,7 +320,7 @@ test('keeps the newest list command issued while cancelling a lookup', async ({ 
   await expect(page.getByText('Last page', { exact: true })).toBeVisible();
 });
 
-for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const) {
+for (const action of ['reopen', 'history', 'progressive', 'failure', 'invalid budget'] as const) {
   test('removes old map controls before cancelling lookups on ' + action, async ({ page }) => {
     await openApp(page, 'scene=precomputed&drawer=controls&motion=reduce');
     await waitForMapDetails(page);
@@ -395,7 +395,8 @@ for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const
         } else if (action === 'reopen') {
           (button as HTMLButtonElement).click();
         } else {
-          history.pushState(null, '', '?scene=prisms-100&drawer=controls');
+          const scene = action === 'progressive' ? 'progressive-mixed' : 'prisms-100';
+          history.pushState(null, '', '?scene=' + scene + '&drawer=controls');
           window.dispatchEvent(new PopStateEvent('popstate'));
         }
         return { observed, connected: !!document.querySelector('.map-actions') };
@@ -419,7 +420,9 @@ for (const action of ['reopen', 'history', 'failure', 'invalid budget'] as const
       await waitIdle(page);
       expect((await frame(page)).stats.submittedInstances).toBeGreaterThan(hidden);
     }
-    if (action !== 'history') {
+    if (action === 'progressive') {
+      await page.waitForFunction(() => window.appTrace.readTarget?.('tower'));
+    } else if (action !== 'history') {
       await expect(field).toHaveValue('');
     }
     await expect(page.getByRole('button', { name: first })).toHaveCount(0);

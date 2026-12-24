@@ -21,7 +21,12 @@ import {
 } from '../layout/columns.js';
 import type { LayoutGraph } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
-import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Chunk,
+  type PackedFragment,
+  type SceneSnapshot,
+} from '../layout/snapshot.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
 import { drain } from '../layout/steps.js';
 import type { SummaryCell, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
@@ -75,6 +80,7 @@ export interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model
     SceneSnapshot,
     | keyof LayoutGraph
     | 'leaves'
+    | 'branches'
     | 'edgeSpans'
     | 'fragments'
     | 'chunks'
@@ -93,6 +99,18 @@ export interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model
   };
 }
 export type WireDelivery = WireOverview | WireComplete;
+
+/** Progressive deliveries carry geometry only. Never discard local topology on decode. */
+export function readWireHeader(
+  snapshot: WireComplete['snapshot'],
+): Pick<SceneSnapshot, 'schemaVersion' | 'geometryRevision' | 'origin'> {
+  const { schemaVersion, geometryRevision, origin } = snapshot;
+  check(
+    schemaVersion === SNAPSHOT_VERSION && !('branches' in snapshot || 'leaves' in snapshot),
+    'Invalid progressive snapshot schema',
+  );
+  return { schemaVersion, geometryRevision, origin };
+}
 
 /** Ancestors can share a peak, individual cells or an entire grid. */
 function shared<T extends object, U>(convert: (source: T) => U) {
@@ -553,8 +571,25 @@ export function* toWireCompleteSteps(
   delivery: CompleteDelivery | Extract<ColumnarDelivery, { phase: 'complete' }>,
   cloneShared = false,
 ): Generator<void, WireComplete> {
-  const { schemaVersion, geometryRevision, origin, fragments, chunks, corridorIds, corridorSpans } =
-    delivery.snapshot;
+  const {
+    schemaVersion,
+    geometryRevision,
+    origin,
+    fragments,
+    chunks,
+    leaves,
+    branches,
+    corridorIds,
+    corridorSpans,
+  } = delivery.snapshot;
+  check(
+    schemaVersion === SNAPSHOT_VERSION &&
+      Array.isArray(leaves) &&
+      leaves.length === 0 &&
+      Array.isArray(branches) &&
+      branches.length === 0,
+    'Invalid progressive snapshot schema',
+  );
   check(
     corridorIds.length === 0 && corridorSpans.startU.length === 0,
     'Unexpected corridors in progressive snapshot',
@@ -808,13 +843,8 @@ export function* fromWire(
     overviewIndex: rawOverviewIndex,
   } = delivery as WireComplete;
   check(isPlainObject(rawSnapshot) && isPlainObject(rawModel), 'Invalid complete delivery');
-  const {
-    schemaVersion,
-    geometryRevision,
-    origin: rawOrigin,
-    fragments: rawFragments,
-    chunks: rawChunks,
-  } = rawSnapshot;
+  const { schemaVersion, geometryRevision, origin: rawOrigin } = readWireHeader(rawSnapshot);
+  const { fragments: rawFragments, chunks: rawChunks } = rawSnapshot;
   check(isPlainObject(rawFragments) && isPlainObject(rawOrigin), 'Invalid complete delivery');
   const originU = rawOrigin.u;
   const originV = rawOrigin.v;
@@ -990,6 +1020,7 @@ export function* fromWire(
       fragments,
       chunks,
       leaves: [],
+      branches: [],
       corridorIds: [],
       corridorSpans: pathSpanColumns(new Uint32Array(1), []),
       ...sourceTables,

@@ -5,7 +5,7 @@ import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
 import { planStatus, type ForkView } from './plan-view.js';
-import { isPlan, sceneLabels, type Settings, type ScenePreset } from './settings.js';
+import { isPlan, placements, sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
@@ -220,6 +220,13 @@ export function Controls({
   const graph = isGraph ? source.state : null;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
+  const saved = source?.kind === 'restore-failed' ? source.saved : null;
+  const recoveryText =
+    saved && 'draft' in saved && saved.plan.preset === 'mermaid-flowchart'
+      ? (saved.draft ?? saved.plan.text)
+      : source?.kind === 'unavailable' && 'text' in source
+        ? source.text
+        : null;
   const preparing =
     backend === 'ready' &&
     (mapLoading ||
@@ -246,6 +253,23 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene === 'placement-modes' && (
+          <fieldset disabled={failed}>
+            <legend>Placement</legend>
+            <div className="choices">
+              {placements.map((placement) => (
+                <button
+                  key={placement}
+                  type="button"
+                  aria-pressed={settings.placement === placement}
+                  onClick={() => onChange({ placement })}
+                >
+                  {placement.charAt(0).toUpperCase() + placement.slice(1)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        )}
         {(settings.scene.startsWith('labels-') ||
           settings.scene === 'precomputed' ||
           settings.scene === 'placement') && (
@@ -267,16 +291,18 @@ export function Controls({
             ) : (
               <PlanControls session={session} source={source} backend={backend} />
             )
-          ) : source?.kind === 'unavailable' && 'text' in source ? (
+          ) : recoveryText !== null ? (
             <div className="plan-actions">
-              <p role="alert">
-                {failed
-                  ? 'Rendering failed. Copy the source before reloading.'
-                  : 'Diagram unavailable.'}
-              </p>
+              {!saved && (
+                <p role="alert">
+                  {failed
+                    ? 'Rendering failed. Copy the source before reloading.'
+                    : 'Diagram unavailable.'}
+                </p>
+              )}
               <label>
                 Mermaid source
-                <textarea rows={7} readOnly value={source.text} />
+                <textarea rows={7} readOnly value={recoveryText} />
               </label>
             </div>
           ) : (

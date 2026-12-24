@@ -63,7 +63,7 @@ it('produces identical bytes and metadata, transfers each backing once and reope
   const receiver = structuredClone(original, { transfer: list });
   expect(nonempty.every((b) => b.byteLength === 0)).toBe(true);
   expect(() => handle.patchAttribute('node-9999', 'metric', 1)).toThrow(/transferred/);
-  expect(() => openSnapshot(original)).toThrow(/transferred/);
+  expect(() => openSnapshot(original)).toThrow(/detached/);
   deepStrictEqual(receiver, repeat);
   const referenceViews = views(repeat);
   const referenceBuffers = new Map<ArrayBufferLike, ArrayBufferLike>();

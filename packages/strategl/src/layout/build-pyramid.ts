@@ -7,7 +7,7 @@ import {
   type HeightSpec,
 } from '../world/heights.js';
 import { leafOf, placeGraph, portalLink, primaryOf } from './layout-graph.js';
-import type { LayoutGraph, LayoutLeaf, LayoutOptions, Point, PortalLink } from './model.js';
+import type { LayoutGraph, LayoutLeaf, Point, PortalLink } from './model.js';
 import { encodePyramidPart } from './pyramid-codec.js';
 import {
   snapshotPyramidLimits,
@@ -28,7 +28,7 @@ const NO_ATTRIBUTES = Object.freeze({});
 const NO_OBJECTS: readonly PyramidObject[] = Object.freeze([]);
 
 /** Retain the placed entities and their physical anchors, without packing chunks or routes. */
-function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightSpec) {
+function place(graph: LayoutGraph, layout: PyramidOptions['layout'], world: HeightSpec) {
   const { order, containers, nodes, landmarks } = placeGraph(graph, layout);
   const fragments = new Array<PackedFragment>(order.length);
   const leaves = new Array<LayoutLeaf | null>(order.length);
@@ -83,7 +83,7 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Hei
   return { leaves, parents, fragments, direct, containers, nodes, landmarks, objects };
 }
 
-function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightSpec) {
+function prepare(graph: LayoutGraph, layout: PyramidOptions['layout'], world: HeightSpec) {
   const placed = place(graph, layout, world);
   const { leaves, parents, fragments, direct, objects } = placed;
   const { order } = buildSummaryTree(placed, direct);

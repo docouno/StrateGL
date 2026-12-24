@@ -66,6 +66,8 @@ export function open(host: HTMLElement, input: LayoutGraph, version: GraphVersio
 | `access` | Changing permissions or the authorized audience |
 | `layout` | Changing the layout algorithm, options or height mapping |
 
+Progressive graphs use separated placement. Omit `placementMode` from `GraphSource.layout`. The engine rejects a defined selector before cache lookup or worker startup. To use adjoining regions, [mount a local snapshot](#local-snapshots).
+
 The [layout worker](worker.md) starts after mount returns. You can already set the camera, theme or projection. These changes keep the same keys. The initial fit uses the first complete root bounds once the surface has room. Explicit motion cancels the fit. Until the first successful frame, there are no pick targets or background taps.
 
 Installing, replacing or revoking a graph cancels active camera flights.
@@ -145,6 +147,21 @@ A new source or logical view starts fitted to the ground and visible heights at 
 Changing the theme or projection keeps the installation. A projection change can bring new regions into view and trigger detail reads. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. For an attribute change, rebuild the publication with a new `data` key and install it, even when geometry stays fixed. `patchAttribute` requires a snapshot, `containerAccents` requires a snapshot or progressive graph, and `setWorldPack` works on snapshots, plan diagrams and a cleared idle engine.
 
 ## Local snapshots
+
+Choose [placement](graph-layout.md#placement-modes) when building the layout. To change it on the same graph, pack an independent snapshot with a new geometry revision. The following update keeps the requested edge by ID and fits the new bounds.
+
+```js
+const edgeId = engine.highlightedEdgeId;
+const layout = layoutGraph(graph, { placementMode: () => 'docked' });
+const snapshot = packScene(layout, { geometryRevision: nextRevision });
+engine.setScene(snapshot, { routing: true, lod: { maxInstances: 32_000 } });
+if (edgeId !== null) {
+  engine.setEdgeHighlight(edgeId);
+}
+engine.fitBounds(snapshot.fragments[0].bounds, { paddingCss: 24, durationMs: 0 });
+```
+
+An explicit scene replacement keeps selections by ID and accessible focus. It cancels the current press and pending focus restoration. [Adaptive detail](spatial-summaries.md#shared-edges-in-local-scenes) may show an ancestor in place of a hidden target. Switching projection or theme on the installed scene uses the same geometry.
 
 The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached. Use `engine.patchAttribute` for attribute changes and the [placement editor](#move-and-restore-a-node) for positions. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
@@ -275,7 +292,7 @@ Map labels have no interaction targets. Picking through a plaque, changing names
 
 On a [precomputed map](precomputed-maps.md#trace-one-edge), use `map.loadEntityEdges` and pass the returned row to `map.setEdgeHighlight(edge)`. Clear it with `map.setEdgeHighlight(null)`. The map resolves the route from the current view. It requests no extra parts for the trace. Use `map.reveal(edge.target)` to move to the real destination. Calling `engine.setEdgeHighlight` on a loading or ready map throws.
 
-For a **local snapshot**, pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
+For a **local snapshot**, pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves and contacts, and pass `routing: true` on `mount` or `setScene`. The engine builds the routing index the first time you enable routing for that snapshot. Turning routing off clears the request and disables edge highlighting. The index stays available for reuse until you replace the snapshot or dispose of the engine. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
 
 ```js
 import { mount } from 'strategl';
@@ -299,8 +316,10 @@ Read `engine.getStats().edgeHighlight` after a successful frame. It is `null` be
 | `blocked` | No valid route. Any previous line has been removed. |
 | `hidden` | A snapshot endpoint is unavailable in this view. On a map, an end has no eligible entrance or both ends share one temporary entrance. |
 | `portal` | At least one end uses a temporary physical entrance on a precomputed map. The whole current path is admitted. |
-| `budget` | The current line cannot fit after mandatory content. |
+| `budget` | Mandatory content leaves too little room for the line or a required opening. |
 | `shown` | Both ends are exact and the active view admits every section. Normal viewport clipping still applies. |
+
+On a local map, the request retains every docked contact crossed by the final line, including an endpoint at a portal. A shown line opens those visible walls even when a neighboring region has no displayed primary. The engine [prices the replacements](spatial-summaries.md) on both sides of a detail transition before admitting the line. It keeps the ordinary walls for a blocked, hidden, over-budget or cleared request. Panning reuses the same path and crossing records. A replacement snapshot gets its own records, even with identical endpoint coordinates.
 
 Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 

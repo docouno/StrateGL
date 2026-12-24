@@ -1,7 +1,9 @@
 import { compileWorldPack, Prisms } from 'strategl';
-import { createEdgeRouter } from 'strategl/layout';
+import { createEdgeRouter, layoutGraph } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
+import { placements } from './settings';
+import { placementGraph } from './placement-graph';
 
 it('keeps both street maps aligned across a chunk boundary with the same route and tower', () => {
   const sparse = preparePreset('labels-sparse');
@@ -92,6 +94,60 @@ it('enables local detail over the entire nested grid and keeps all 36 rows resid
   expect([...specimenTargets(placed).values()]).toEqual(['n0', 'n1']);
 });
 
+it.each(placements)('routes both levels of the placement graph in %s', (placement) => {
+  const { placed, snapshot, options } = preparePreset('placement-modes', { placement });
+  expect(options).toEqual({ routing: true, lod: { maxInstances: 512 } });
+  expect([...specimenTargets(placed).values()]).toEqual([
+    'tower',
+    'inner-0',
+    'gate',
+    'bar',
+    'marker',
+  ]);
+  const { input } = buildPreset('placement-modes', { placement });
+  if (!('scene' in input)) {
+    throw new Error('Expected the complete layout');
+  }
+  const router = createEdgeRouter(input);
+  expect(router.route('Cross').status).toBe('routed');
+  expect(router.route('Inner').status).toBe('routed');
+  const west = snapshot.fragments.find((f) => f.logicalContainerId === 'west')!;
+  const east = snapshot.fragments.find((f) => f.logicalContainerId === 'east')!;
+  const wing = snapshot.fragments.find((f) => f.logicalContainerId === 'wing')!;
+  expect(wing.bounds).toEqual(east.bounds);
+  expect(east.u - (west.u + west.spanU)).toBe(placement === 'separated' ? 4 : 0);
+  const [root, mixed] = snapshot.branches;
+  expect(root).toMatchObject({ parentId: 'p:root', mode: placement });
+  expect(mixed).toMatchObject({ parentId: 'p:west', mode: placement });
+  if (placement === 'separated') {
+    expect(root!.contacts).toEqual([]);
+    expect(mixed!.contacts).toEqual([]);
+    return;
+  }
+  expect(root!.contacts).toEqual([
+    {
+      beforeId: 'p:west',
+      afterId: 'p:east',
+      axis: 'u',
+      at: 11,
+      start: 2,
+      end: 17,
+      portal: placement === 'docked' ? { u: 11, v: 9.5 } : null,
+    },
+  ]);
+  expect(mixed!.contacts).toEqual([
+    {
+      beforeId: 'b:west',
+      afterId: 'p:inner',
+      axis: 'v',
+      at: 9,
+      start: 1,
+      end: 8,
+      portal: placement === 'docked' ? { u: 4.5, v: 9 } : null,
+    },
+  ]);
+});
+
 it('retains the routed layout leaves in the snapshot and keeps it free of static paths', () => {
   const built = buildPreset('shared-corridors');
   const { placed, snapshot, options } = preparePreset('shared-corridors');
@@ -107,12 +163,20 @@ it('retains the routed layout leaves in the snapshot and keeps it free of static
       const result = router.route(id);
       expect(result.status).toBe('routed');
       if (result.status === 'routed') {
-        expect(result.route.points).toEqual(
-          expect.arrayContaining([
-            { u: 0.5, v: 1.5 },
-            { u: 0.5, v: 20.5 },
-          ]),
-        );
+        // The two edges share the west exit, then use opposite free
+        // sides of the shelf, each across a chunk boundary at v = 16.
+        const points = result.route.points;
+        expect(points.slice(0, 2)).toEqual([
+          { u: 8, v: 9.5 },
+          { u: 7.5, v: 9.5 },
+        ]);
+        const lane = id === 'A' ? 2.5 : 12.5;
+        expect(
+          points.some(
+            (p, i) =>
+              p.u === lane && p.v < 16 && points[i + 1]?.u === lane && points[i + 1]!.v > 16,
+          ),
+        ).toBe(true);
       }
     }
     expect(router.route('Blocked').status).toBe('blocked');
@@ -242,3 +306,39 @@ it('packs the complete 100k grid under a smaller submission limit', () => {
   expect(snapshot.nodes).toHaveLength(100_000);
   expect(snapshot.nodes.every((n, i) => n.containerId === 'R' && n.id === 'n' + i)).toBe(true);
 }, 30_000);
+
+it.each(placements)('keeps Cross independent of west under %s', (root) => {
+  for (const west of placements) {
+    const map = layoutGraph(placementGraph, {
+      placementMode: ({ id }) => (id === 'west' ? west : root),
+    });
+    expect(map.scene.placements).toHaveLength(43);
+    const router = createEdgeRouter(map);
+    function measure(id: string) {
+      const route = router.route(id);
+      if (route.status !== 'routed') {
+        throw new Error('Unreachable ' + id);
+      }
+      const points = route.route.points;
+      const length = points
+        .slice(1)
+        .reduce(
+          (sum, p, i) => sum + Math.abs(p.u - points[i]!.u) + Math.abs(p.v - points[i]!.v),
+          0,
+        );
+      return [points[0], points.at(-1), length, points.length - 2];
+    }
+    expect(measure('Cross')).toEqual([
+      { u: 5, v: 7.5 },
+      { u: root === 'separated' ? 16 : 12, v: 3.5 },
+      root === 'continuous' ? 11 : 15,
+      root === 'docked' ? 6 : 4,
+    ]);
+    expect(measure('Inner')).toEqual([
+      { u: 5.5, v: 6 },
+      { u: 4.5, v: west === 'separated' ? 14 : 12 },
+      west === 'continuous' ? 7 : 9,
+      west === 'docked' ? 4 : 2,
+    ]);
+  }
+});

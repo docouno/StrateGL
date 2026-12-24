@@ -1,6 +1,7 @@
 import { useId, useSyncExternalStore } from 'react';
 import type { GraphState } from 'strategl';
 import type { Activity, PerfMonitor } from './perf-monitor.js';
+import type { SourceState } from './session.js';
 import './hud.css';
 
 const label: Record<Activity, string> = {
@@ -26,26 +27,31 @@ function graphStatus(graph: GraphState) {
 
 export function PerfHud({
   monitor,
-  graph,
+  source,
   expanded,
   onExpandedChange,
 }: {
   monitor: PerfMonitor;
-  graph: GraphState | null;
+  source: SourceState;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
 }) {
+  const graph = source?.kind === 'graph' ? source.state : null;
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const panel = useId();
   const statusId = useId();
-  const { activity, maxInstances, frame, mapWarning, fps, p95 } = reading;
+  const { maxInstances, frame, mapWarning, fps, p95 } = reading;
+  const activity =
+    source?.kind === 'restore-failed' && reading.activity === 'ready'
+      ? 'unavailable'
+      : reading.activity;
   const blend = frame?.detailTransition;
-  const unavailable =
+  const noGraph =
     graph?.stage === 'revoked' || graph?.stage === 'failed' || graph?.stage === 'cancelled';
   const status =
     activity === 'drawing' && fps !== null
       ? `${fps.toFixed(1)} FPS`
-      : activity === 'ready' && unavailable
+      : activity === 'ready' && noGraph
         ? 'NO GRAPH'
         : label[activity];
   return (

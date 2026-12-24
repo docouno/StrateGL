@@ -285,8 +285,12 @@ export function* assignSlots(
   const { links, degree, visit, order } = scratch;
   links.fill(0, 0, n * n);
   degree.fill(0, 0, n);
+  let orderedTies = true;
   for (let i = 0; i < n; i++) {
     const rank = members[i]!;
+    if (i && rank < members[i - 1]!) {
+      orderedTies = false;
+    }
     const end = offsets[rank + 1]!;
     for (let p = offsets[rank]!; p < end; p++) {
       if ((++scratch.steps & 8191) === 0) {
@@ -294,6 +298,7 @@ export function* assignSlots(
       }
       const j = members.indexOf(peers[p]!);
       if (j >= 0) {
+        orderedTies = false;
         links[i * n + j]! += weights[p]!;
         degree[i]! += weights[p]!;
       }
@@ -316,6 +321,14 @@ export function* assignSlots(
     reverse = !reverse;
   }
   const assigned = new Array<number>(n);
+  // When every score is zero and the members are already in tie-break
+  // order, the traversal itself determines the complete assignment.
+  if (orderedTies) {
+    for (let i = 0; i < n; i++) {
+      assigned[visit[i]!] = members[i]!;
+    }
+    return assigned;
+  }
   for (let placed = 0; placed < n; placed++) {
     const position = visit[placed]!;
     const slotU = slots[2 * position]!;
@@ -327,7 +340,9 @@ export function* assignSlots(
         continue;
       }
       let score = placed ? 0 : degree[i]!;
-      for (let j = 0; j < placed; j++) {
+      // An isolated member always ties at zero, even late in a full cell.
+      const neighbors = degree[i] === 0 ? 0 : placed;
+      for (let j = 0; j < neighbors; j++) {
         const otherPos = visit[j]!;
         const distance =
           Math.abs(slotU - slots[2 * otherPos]!) + Math.abs(slotV - slots[2 * otherPos + 1]!);

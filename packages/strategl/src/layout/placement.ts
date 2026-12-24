@@ -171,7 +171,8 @@ function worldPoint(origin: Point, slot: NodeSlot): Point {
 }
 
 function slotIndex(field: Field, slot: NodeSlot): number {
-  return routingSlot(field.grid, worldPoint(field.origin, slot));
+  const point = worldPoint(field.origin, slot);
+  return routingSlot(field.grid, point.u, point.v);
 }
 
 function insideUnit(offset: number, count: number): boolean {
@@ -206,7 +207,7 @@ export function createPlacement(
     if (end.spanU === 1 && end.spanV === 1) {
       const field = fields.get(row.containerId)!;
       base[rank] = localSlot(row.containerId, field.origin, end.u, end.v);
-      field.occupied.set(routingSlot(field.grid, end), row.id);
+      field.occupied.set(routingSlot(field.grid, end.u, end.v), row.id);
     }
   }
 
@@ -339,7 +340,7 @@ export function createPlacement(
     const field = fields.get(to.slot.explicitContainerId)!;
     const point = worldPoint(field.origin, to.slot);
     const oldAddress = slotIndex(field, from.slot);
-    const nextAddress = routingSlot(field.grid, point);
+    const nextAddress = routingSlot(field.grid, point.u, point.v);
     return {
       transaction,
       point,

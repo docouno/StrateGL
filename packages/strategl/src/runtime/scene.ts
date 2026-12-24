@@ -58,7 +58,9 @@ import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
+import { prepareBoundaries, type DockedSides } from './boundaries.js';
 import {
+  appendFragmentPerimeter,
   createDecorationBuilder,
   createGroundBuilder,
   groundBounds,
@@ -200,7 +202,9 @@ interface ExplicitGeometry {
   readonly sourceChunks: readonly Chunk[];
   readonly sourceTables: SourceTables;
   readonly targets: ValidatedTargetData;
+  /** Prepared on first enable and owned by this geometry until replacement. */
   readonly routing: RouteIndex | undefined;
+  readonly routingEnabled: boolean;
   readonly placement: PlacementModel | undefined;
   readonly placementOptions: PlacementOptions | undefined;
   readonly working: PlacementGeometry | undefined;
@@ -211,6 +215,7 @@ interface ExplicitGeometry {
 
 export interface ExplicitSceneBinding extends Resources, ExplicitGeometry, DirectPages {
   readonly diagram?: DiagramPages;
+  readonly docked: DockedSides | undefined;
   objectById(id: string): ObjectEntry | undefined;
   labels: Owners | undefined;
   readonly kind: 'explicit';
@@ -778,10 +783,17 @@ export function prepareExplicit(
   // Options on a borrowed snapshot change the presentation, not its target identity.
   if (current?.source === source && !current.placement && !options) {
     validateContainerAccents(accents, current.snapshot.containers, current.targets);
-    const routing = enabled
-      ? (current.routing ?? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing)
-      : undefined;
-    return preparePages({ ...current, accents, routing }, world, namespace, budget);
+    const routing =
+      current.routing ??
+      (enabled
+        ? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing
+        : undefined);
+    return preparePages(
+      { ...current, accents, routing, routingEnabled: enabled },
+      world,
+      namespace,
+      budget,
+    );
   }
   const validated = validateSceneSnapshot(source, {
     collectTargets: true,
@@ -810,6 +822,7 @@ export function prepareExplicit(
       snapshot: working?.snapshot ?? validated.captured!,
       targets: working?.targets ?? validated.targets!,
       routing,
+      routingEnabled: enabled,
       placement,
       placementOptions,
       working,
@@ -951,6 +964,7 @@ export function preparePages(
     snapshot,
     targets,
     routing,
+    routingEnabled,
     placement,
     placementOptions,
     working,
@@ -973,6 +987,7 @@ export function preparePages(
       portTop: rejectPlacement,
       prepareMove: rejectPlacement,
       ...geometry,
+      docked: undefined,
       kind: 'explicit',
       storage: 'snapshot',
       world,
@@ -996,7 +1011,7 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, {
+  const handle = createSnapshotEditor({
     targets: targets.base ?? targets,
     sourceChunks,
     captured: snapshot,
@@ -1010,7 +1025,6 @@ export function preparePages(
       ? undefined
       : objects[slot - targets.containerCount];
   }
-  const prepareGround = createGroundBuilder(world);
   const entity = (rank: number) => {
     const nodes = snapshot.nodes.length;
     return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
@@ -1049,7 +1063,15 @@ export function preparePages(
     !!placement,
     ordered,
   );
-  const lodPages = model && createLodPages(budget!, register);
+  const boundaries = prepareBoundaries(
+    snapshot,
+    model,
+    namespace,
+    world.fieldStyle({ mode: 'isometric', cellPitchCss: Number.MAX_VALUE }).outline.widthCss,
+    register,
+  );
+  const prepareGround = createGroundBuilder(world, boundaries);
+  const lodPages = model && createLodPages(budget!, register, undefined, boundaries?.walls);
   const draw: DrawChunk[] = [];
   for (let chunkIndex = 0; chunkIndex < snapshot.chunks.length; chunkIndex++) {
     const chunk = snapshot.chunks[chunkIndex]!;
@@ -1060,12 +1082,19 @@ export function preparePages(
       const page = prepareGround({ snapshot, chunk, rows: groundRows });
       if (lodPages) {
         const fragment = model.regions[region]!.fragment;
+        // A selected primary always has its entire perimeter, even on an open field.
+        let contour: number[] | undefined;
+        if (boundaries?.outlines.has(model.regions[region]!.fragmentIndex)) {
+          contour = [];
+          appendFragmentPerimeter(contour, snapshot.origin, chunk, fragment);
+        }
         lodPages.addGround(
           region,
           id,
           chunk.origin,
           groundBounds(snapshot.origin, chunk, fragment),
           page,
+          contour,
         );
       } else {
         register(id, page);
@@ -1099,6 +1128,7 @@ export function preparePages(
   return {
     kind: 'explicit',
     storage: 'snapshot',
+    docked: boundaries?.docked,
     source,
     snapshot,
     sourceChunks,
@@ -1107,6 +1137,7 @@ export function preparePages(
     labels: undefined,
     targets,
     routing,
+    routingEnabled,
     placement,
     placementOptions,
     working,
@@ -1219,6 +1250,9 @@ export function preparePages(
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const { patch } = result;
+      Object.defineProperty(snapshot.chunks[patch.chunk]!, 'attributeRevision', {
+        value: patch.attributeRevision,
+      });
       if (placement) {
         // The working request and picker share the captured scalar record.
         defineAttribute(attributes, key, value);

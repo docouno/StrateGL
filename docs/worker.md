@@ -2,6 +2,8 @@
 
 The [engine](engine.md) owns a dedicated layout worker for each graph opening. The package ships a module worker alongside the ESM entry points. Importing `strategl`, `strategl/layout` or `strategl/worker` registers no handlers and starts no work. Browsers load the worker when the engine needs a calculation. A valid initial snapshot bypasses it.
 
+Both the Worker and main-thread fallback use separated shelves and the same [leaf-local assignment](graph-layout.md#weighted-placement-and-progressive-opening). Omit `placementMode` from `layout`. The transport reports a defined value through `onError` before starting a Worker or the fallback. To choose a placement per branch, prepare a [local snapshot](spatial-snapshots.md#placed-input) with `layoutGraph` and `packScene`.
+
 ## Using an application worker
 
 If your bundler or deployment needs an explicit worker entry, create an application module such as `layout.worker.ts`.
@@ -47,7 +49,7 @@ The main thread uses the declarative `WorldPack` and stage attributes to resolve
 
 The client checks node and landmark ports against the declared footprint and height envelope while resolving edge endpoints. If rounding the envelope to 32 bits puts a port above it, the client sends only the highest port bound numerically to preserve exact bounds. Node and landmark port records stay on the client. The worker uses numeric name indices, owners, sides and coordinates to validate container ports and account for their extents after placement.
 
-The worker speaks protocol `strategl.layout.1` and returns columnar chunk geometry, summary cells/runs, and packed spatial/overview indexes backed by pooled `ArrayBuffer`s. The client reconstructs chunk views cooperatively, attaches main-thread identities, ports, attributes, and edges, and validates delivery structure, checksums, bounds, and indices before publishing.
+The worker speaks protocol `strategl.layout.2` and returns columnar chunk geometry, summary cells/runs, and packed spatial/overview indexes backed by pooled `ArrayBuffer`s. The client reconstructs chunk views cooperatively, attaches main-thread identities, ports, attributes, and edges, and validates delivery structure, checksums, bounds, and indices before publishing.
 
 StrateGL builds private numeric columns and transfers their backing buffers once. Edges travel as three typed columns (`from`, `to`, and `weights` — 16 bytes per edge: two 32-bit endpoint ranks and one 64-bit weight). Edge IDs and metadata stay on the client. On delivery, cells with different promoted objects can share the same run table, and containers that share an entire grid share the array of cells across the transfer.
 

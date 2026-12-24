@@ -7,7 +7,7 @@ StrateGL is a TypeScript library for visualizing spatial graphs. This repository
 
 To [open an in-memory graph progressively](docs/engine.md#opening-an-in-memory-graph), pass `graph` and an instance budget to `mount`. Try `/?scene=progressive-mixed` or `/?scene=progressive-100k&mode=plan` in Workbench.
 
-For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
+For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it. Compare [three placement modes](docs/workbench.md#placement-modes) on one graph at `/?scene=placement-modes&placement=docked&mode=plan&drawer=controls`.
 
 [Move and restore a node](docs/engine.md#move-and-restore-a-node) at `/?scene=placement&mode=plan&drawer=controls`. Drag A to an empty slot or select it and click **Choose destination**. Reopen the example and use **Undo** to restore its previous position.
 

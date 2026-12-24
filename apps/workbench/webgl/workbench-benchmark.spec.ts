@@ -242,7 +242,7 @@ test('enters the same benchmark profile from an inspected graph and restores it 
   ).toBe(true);
 });
 
-async function cancelDiagramRun(page: Page) {
+async function startDiagramRun(page: Page) {
   const button = (name: string) => page.getByRole('button', { name, exact: true });
   const initialUrl = page.url();
   const start = await page.evaluate(() => window.appTrace.frames.length);
@@ -260,6 +260,11 @@ async function cancelDiagramRun(page: Page) {
     start,
     { polling: 25, timeout: 90000 },
   );
+  return { button, initialUrl };
+}
+
+async function cancelDiagramRun(page: Page) {
+  const { button, initialUrl } = await startDiagramRun(page);
   await button('Cancel benchmark').press('Enter');
   await waitIdle(page);
   await expectRunFocus(page);
@@ -271,6 +276,129 @@ async function cancelDiagramRun(page: Page) {
   expect(page.url()).toBe(initialUrl);
   return report;
 }
+
+async function showRevisedPlan(page: Page) {
+  await openApp(page, 'scene=routed-plan&drawer=controls');
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  for (const name of ['Switch to B', 'Hold for review', 'No']) {
+    await button(name).press('Enter');
+  }
+  await waitIdle(page);
+  await expect(button('No')).toHaveAttribute('aria-pressed', 'true');
+}
+
+async function rejectNextScene(page: Page, target: 'diagram' | 'placement') {
+  await page.evaluate((target) => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const scene = args[0];
+      if (
+        scene &&
+        typeof scene === 'object' &&
+        (target === 'diagram'
+          ? 'kind' in scene && scene.kind === 'diagram'
+          : 'branches' in scene && Array.isArray(scene.branches) && scene.branches.length > 0)
+      ) {
+        engine.setScene = install;
+        args[0] = { ...scene, geometryRevision: -1 };
+      }
+      return Reflect.apply(install, engine, args) as null;
+    };
+  }, target);
+}
+
+for (const target of ['Separated', 'nested-graph']) {
+  test(`opens ${target} after a failed map restore`, async ({ page }) => {
+    await openApp(page, 'scene=placement-modes&placement=docked&drawer=controls');
+    const { button } = await startDiagramRun(page);
+    await rejectNextScene(page, 'placement');
+    await button('Cancel benchmark').press('Enter');
+    await expect(button('Restore scene')).toBeVisible();
+    if (target === 'Separated') {
+      await button('Separated').press('Enter');
+    } else {
+      await page.getByLabel('Scene preset').selectOption(target);
+    }
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await waitIdle(page);
+    const params = new URL(page.url()).searchParams;
+    expect(params.has('placement')).toBe(false);
+    expect(params.get('scene')).toBe(target === 'Separated' ? 'placement-modes' : target);
+    expect(await page.evaluate(() => !!window.appTrace.readTarget?.('marker'))).toBe(true);
+    await expect(button('Run benchmark')).toBeEnabled();
+  });
+}
+
+test('retries the saved diagram revision after a failed benchmark restore', async ({ page }) => {
+  await showRevisedPlan(page);
+  const { button, initialUrl } = await startDiagramRun(page);
+  await rejectNextScene(page, 'diagram');
+  await button('Cancel benchmark').press('Enter');
+  await expect(button('Restore scene')).toBeVisible();
+  await expect(button('No')).toHaveCount(0);
+  await button('Restore scene').press('Enter');
+  await waitIdle(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button('Hold for review')).toBeEnabled();
+  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
+  expect(page.url()).toBe(initialUrl);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget?.('hold'))).toBe(true);
+});
+
+for (const target of ['placement', 'diagram'] as const) {
+  test(`keeps the Mermaid draft when the benchmark return to a ${target} is rejected`, async ({
+    page,
+  }) => {
+    await openApp(page, 'scene=placement-modes&placement=docked&drawer=controls');
+    await page.evaluate(() => history.pushState(null, '', location.href));
+    await page.getByLabel('Scene preset').selectOption('mermaid-flowchart');
+    const field = page.getByRole('textbox', { name: 'Mermaid source' });
+    const edited = (await field.inputValue()).replace('Issue refund', 'Confirm order');
+    const sheet = await applyMermaid(page, edited);
+    await sheet.dispose();
+    const draft = edited + '\nBAD';
+    await field.fill(draft);
+    await page.getByRole('button', { name: 'Apply', exact: true }).press('Enter');
+    await expect(page.locator('.plan-notice')).toContainText('Draft rejected.');
+    const { button, initialUrl } = await startDiagramRun(page);
+    await rejectNextScene(page, target);
+    if (target === 'placement') {
+      await page.goBack();
+      await expect(page.getByText('Could not apply settings')).toBeVisible();
+    } else {
+      await button('Cancel benchmark').press('Enter');
+      await expect(button('Restore scene')).toBeVisible();
+      await expect(field).toHaveValue(draft);
+      await expect(field).not.toBeEditable();
+      await expect(button('Run benchmark')).toBeDisabled();
+      await expect(page.getByRole('application')).toHaveCount(0);
+      expect(await page.evaluate(() => !!window.appTrace.readTarget?.('node-0'))).toBe(false);
+      await button('Restore scene').press('Enter');
+    }
+    await expect(page.locator('.plan-notice')).toHaveText('Draft rejected. Showing revision 3.');
+    await expect(field).toBeEditable();
+    await expect(field).toHaveValue(draft);
+    await expect(button('Confirm order · C')).toBeEnabled();
+    expect(page.url()).toBe(initialUrl);
+  });
+}
+
+test('starts the unchanged benchmark on a revised diagram and restores its current commands', async ({
+  page,
+}) => {
+  await showRevisedPlan(page);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await cancelDiagramRun(page);
+  await expect(button('Clear')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button('Hold for review')).toBeEnabled();
+  const restored = await page.evaluate(() => window.appTrace.frames.at(-1)!);
+  expect(restored).toMatchObject({
+    stats: { viewMode: 'plan', visibleInstances: 5 },
+    selection: [],
+    focusedId: null,
+  });
+});
 
 async function cancelDuringImport(page: Page) {
   // Cancel in the same task, before the import promise can resolve.

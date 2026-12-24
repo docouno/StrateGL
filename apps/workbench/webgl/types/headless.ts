@@ -111,12 +111,16 @@ import {
   type EdgeRouteResult as LayoutEdgeRouteResult,
   type EdgeRouter as LayoutEdgeRouter,
   PlacementError as LayoutPlacementError,
+  type LayoutBranch,
+  type LayoutContact,
   type LayoutPatch,
   type LayoutTransaction,
+  type LocalLayoutOptions,
   type NodePin,
   type NodePlace,
   type NodeSlot,
   type PlacementErrorCode as LayoutPlacementErrorCode,
+  type PlacementMode,
   type PlacementState,
   type PlacementStep,
   type SceneSnapshot,
@@ -161,8 +165,19 @@ void zoom;
 layoutDiagram({ title: 2 }, strategy);
 // @ts-expect-error Output data is readonly.
 diagram.steps[0]!.ports[0]!.v = 1;
-const layout: GraphLayout = layoutGraph(input, options);
+const local: LocalLayoutOptions = {
+  ...options,
+  placementMode: (parent) => (parent.parentId === null ? 'docked' : 'continuous'),
+};
+const layout: GraphLayout = layoutGraph(input, local);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
+const branches: readonly LayoutBranch[] = layout.branches;
+const mode: PlacementMode = branches[0]!.mode;
+const contact: LayoutContact = branches[0]!.contacts[0]!;
+// @ts-expect-error Only synchronous placement modes can be selected.
+layoutGraph(input, { placementMode: () => Promise.resolve('continuous') });
+// @ts-expect-error Contacts cannot be edited in place.
+contact.portal = null;
 const router: EdgeRouter = createEdgeRouter(layout);
 const layoutRouter: LayoutEdgeRouter = router;
 const routeResult: EdgeRouteResult = layoutRouter.route('edge');
@@ -173,6 +188,7 @@ void [
   leakedRootVersion,
   leakedLayoutVersion,
   leaves,
+  mode,
   layoutRouteResult,
   packScene(layout),
   packScene(layout.scene),
@@ -181,6 +197,13 @@ void [
 // All three entry points are importable with only the ECMAScript library.
 declare const version: GraphVersion;
 const graph: GraphSource = { input, version, layout: options };
+// @ts-expect-error A local selector cannot be passed through a progressive graph.
+const graphLayout: GraphSource['layout'] = local;
+// @ts-expect-error Workers cannot run local placement selectors.
+const workerLayout: WorkerRun['layout'] = local;
+// @ts-expect-error Pyramid parts do not carry local placement topology.
+const pyramidLayout: PyramidOptions['layout'] = local;
+void [graphLayout, workerLayout, pyramidLayout];
 declare const progress: GraphState;
 if (progress.stage === 'failed') {
   const reason: string = progress.reason;
@@ -220,10 +243,11 @@ const headlessPack: LayoutWorldPack = declaration;
 void headlessPack;
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
-const schema: 4 = snapshot.schemaVersion;
+const schema: 5 = snapshot.schemaVersion;
 const snapshotLeaves: readonly LayoutLeaf[] = snapshot.leaves;
+const snapshotBranches: readonly LayoutBranch[] = snapshot.branches;
 const widths: Float64Array = snapshot.chunks[0]!.nodes.spanU;
-void [schema, snapshotLeaves, widths];
+void [schema, snapshotLeaves, snapshotBranches, widths];
 // @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
 snapshot.chunks[0]!.attributeRevision = 1;
 const index: SpatialIndex = buildSpatialIndex(snapshot);
@@ -423,6 +447,8 @@ const unsubscribe = subscribeUnbound(() => {});
 unsubscribe();
 const target: InteractionTarget | null = controller.getTarget('node');
 if (target) {
+  const targetRevision: number = target.geometryRevision;
+  void targetRevision;
   camera.fitBounds(target.bounds);
 }
 declare const focusInfo: FocusTargetInfo;

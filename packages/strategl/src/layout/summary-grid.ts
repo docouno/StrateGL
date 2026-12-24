@@ -71,7 +71,7 @@ export interface FarSummaryGrid {
 
 export type SummaryGrid = NearSummaryGrid | FarSummaryGrid | FieldGrid;
 
-/** Shared near/far step threshold used by grid summaries and unit slot sub-bucketing. */
+/** Shared near/far step threshold used by grid summaries and progressive assignment scheduling. */
 export function farStepFor(
   u: number,
   v: number,

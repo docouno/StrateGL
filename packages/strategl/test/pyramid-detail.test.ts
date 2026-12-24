@@ -476,7 +476,7 @@ it('retries the focused path when a sibling pays for their shared ancestor', () 
 it('retries a step that hid the only visible roof as soon as its sibling supplies one', () => {
   const { root, project, loaded, open } = roofBranches(
     [280, 230, 281],
-    [282, 279, 279, 279, 265, 265, 265, 265, 265, 279, 279, 279, 265],
+    [282, 279, 279, 279, 279, 279, 265, 265, 265, 265, 265, 279, 265],
   );
   const cold = project();
   const b = open(root, 0);
@@ -503,7 +503,7 @@ it('retries a step that hid the only visible roof as soon as its sibling supplie
     const frame = both.replay(camera, 1, 32_000, { history: before.lod.history! })();
     expect([...frame.view.level]).toEqual([OPEN, COARSE, COARSE]);
     expect(frame.count).toBe(16);
-    for (const id of ['n8', 'n9', 'n10']) {
+    for (const id of ['n10', 'n11', 'n12']) {
       expect(frame.view.targets.visible(id)).toBe(true);
     }
     const after = pickScene(both.binding, camera, 629, 415, 'coarse', undefined, frame.view);

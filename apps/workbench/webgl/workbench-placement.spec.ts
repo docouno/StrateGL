@@ -1,1570 +1,829 @@
-import type { BrowserContext, Page } from '@playwright/test';
-import { Prisms, type PlacementEditor, type ScreenPoint } from 'strategl';
-import type { LayoutTransaction, PlacementState } from 'strategl/layout';
-import { layoutGraph, packScene } from 'strategl/layout';
+import type { Page } from '@playwright/test';
+import type { PlacementMode } from 'strategl/layout';
 import {
-  connectApp,
   expect,
   frame,
   openApp,
   pixelDiff,
-  projection,
   test,
   waitForMapDetails,
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
 
-const key = 'strategl.workbench.placement';
-const plan = 'scene=placement&mode=plan&motion=reduce';
-const controls = '&drawer=controls';
-const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
-const actions = (page: Page) => page.getByRole('group', { name: 'Node placement' });
-const status = (page: Page) => actions(page).getByRole('status');
-const raw = (page: Page) => page.evaluate((name) => localStorage.getItem(name), key);
+const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
 
-async function saved(page: Page) {
-  return JSON.parse((await raw(page))!) as {
-    state: PlacementState;
-    transaction: LayoutTransaction | null;
-  };
+function button(page: Page, name: string) {
+  return page.getByRole('button', { name, exact: true });
 }
 
-async function tab(context: BrowserContext, run: (page: Page) => Promise<void>, observe = true) {
-  const page = await context.newPage();
-  const verify = await connectApp(page, observe);
-  try {
-    await run(page);
-  } finally {
-    try {
-      await verify();
-    } finally {
-      await page.close();
-    }
-  }
-}
-
-function points(sample: Awaited<ReturnType<typeof frame>>) {
-  const { project } = projection(sample);
-  return {
-    roof: (u: number, v: number) => project(u + 0.5, v + 0.5, 1.5 * 0.995),
-    floor: (u: number, v: number) => project(u + 0.5, v + 0.5),
-    // A.out is on the vMax side. Sample inside the first half-unit segment.
-    exit: (u: number, v: number) => project(u + 0.5, v + 1.25),
-  };
-}
-
-function sample(page: Page, { x, y }: ScreenPoint) {
-  return page.screenshot({
-    clip: { x: Math.floor(x) - 2, y: Math.floor(y) - 2, width: 5, height: 5 },
-  });
-}
-
-async function position(page: Page, u: number, v: number, pinned: boolean) {
-  await waitIdle(page);
-  const observed = await page.evaluate(() => {
-    const { readTarget, readPlace } = window.appTrace;
-    return {
-      place: readPlace!('A'),
-      nodes: ['A', 'B', 'Gate', 'Pier'].map((id) => {
-        const { minU, minV, maxU, maxV } = readTarget!(id)!.bounds;
-        return [id, minU, minV, maxU, maxV];
-      }),
-    };
-  });
-  expect(observed).toEqual({
-    place: { slot: { explicitContainerId: 'Harbor', localU: u, localV: v }, pinned },
-    nodes: [
-      ['A', u, v, u + 1, v + 1],
-      ['B', 3, 1, 4, 2],
-      ['Gate', 3, 13, 4, 14],
-      ['Pier', 7, 13, 8, 14],
-    ],
-  });
-}
-
-async function hover(page: Page, point: ScreenPoint, id: string) {
-  await page.mouse.move(point.x, point.y);
-  await expect.poll(async () => (await frame(page)).hoveredId).toBe(id);
-}
-
-async function select(page: Page, point: ScreenPoint, id = 'A') {
-  await page.mouse.click(point.x, point.y);
-  await expect.poll(async () => (await frame(page)).selection).toEqual([id]);
-  expect(await page.evaluate(() => window.appTrace.lastHit)).toMatchObject({
-    source: 'pointer',
-    kind: 'node',
-    id,
-    containerId: 'Harbor',
-  });
-}
-
-async function drag(page: Page, start: ScreenPoint, end: ScreenPoint) {
-  await page.mouse.move(start.x, start.y);
-  await page.mouse.down();
-  await page.mouse.move(end.x, end.y);
-}
-
-async function moveAcross(page: Page) {
-  const { roof, floor } = points(await frame(page));
-  await drag(page, roof(1, 1), floor(5, 17));
-  await expect(status(page)).toContainText('A → (5, 17) · Free slot');
-  await waitIdle(page);
-  expect(await raw(page)).toBeNull();
-  await page.mouse.up();
-  await expect(status(page)).toContainText('Moved A to (5, 17).');
-  await position(page, 5, 17, true);
-}
-
-async function verifyHighlight(page: Page) {
-  const sampleFrame = await frame(page);
-  expect(sampleFrame.stats.edgeHighlight).toEqual({ edgeId: 'Link', status: 'shown' });
-  const { exit } = points(sampleFrame);
-  const port = exit(5, 17);
-  const previous = exit(1, 1);
-  const active = await sample(page, port);
-  const cleared = await sample(page, previous);
-  await named(page, 'Off').click();
-  await waitIdle(page);
-  expect(await pixelDiff(page, active, await sample(page, port))).toBeGreaterThan(0);
-  expect(await pixelDiff(page, cleared, await sample(page, previous))).toBe(0);
-  await named(page, 'Link').click();
-  await waitIdle(page);
-}
-
-for (const adaptive of [true, false]) {
-  const variant = adaptive ? 'adaptive' : 'direct';
-  const query = plan + controls + (adaptive ? '' : '&lod=0');
-  test(
-    'moves, restores and undoes a pin on the ' + variant + ' grid',
-    async ({ context }, info) => {
-      test.setTimeout(90_000);
-      await tab(context, async (page) => {
-        await openApp(page, query);
-        await position(page, 1, 1, false);
-        const initial = await frame(page);
-        const { roof, floor } = points(initial);
-        const vacant = await sample(page, roof(5, 17));
-        await select(page, roof(1, 1));
-        await expect(status(page)).toContainText('A · (1, 1) · Automatic');
-        await named(page, 'Link').click();
-        await waitIdle(page);
-        const address = await page.evaluate(() => window.appTrace.readTarget!('A'));
-        expect(address).toMatchObject({
-          kind: 'node',
-          storage: 'snapshot',
-          address: { kind: 'nodes', row: 0 },
-        });
-        await moveAcross(page);
-        expect(await pixelDiff(page, vacant, await sample(page, roof(5, 17)))).toBeGreaterThan(0);
-        expect(await frame(page)).toMatchObject({
-          origin: initial.origin,
-          unit: initial.unit,
-          selection: ['A'],
-        });
-        const current = await page.evaluate(() => window.appTrace.readTarget!('A'));
-        expect(
-          current?.kind === 'node' && current.storage === 'snapshot' && current.address,
-        ).toEqual(address?.kind === 'node' && address.storage === 'snapshot' && address.address);
-        await hover(page, floor(1, 1), 'Harbor');
-        await hover(page, roof(5, 17), 'A');
-        await verifyHighlight(page);
-        if (adaptive) {
-          const overview = await zoomTo(page, 0.5);
-          expect(overview).toMatchObject({
-            selection: ['A'],
-            stats: { detail: 'summary', edgeHighlight: { status: 'hidden' } },
-          });
-          expect((await zoomTo(page, projection(initial).pitch)).selection).toEqual(['A']);
-        }
-        await named(page, 'Isometric').click();
-        await position(page, 5, 17, true);
-        await verifyHighlight(page);
-        const iso = points(await frame(page));
-        await hover(page, iso.roof(5, 17), 'A');
-        await named(page, 'Choose destination').click();
-        await expect(page.getByRole('application')).toBeFocused();
-        const next = iso.floor(5, 15);
-        await page.mouse.move(next.x, next.y);
-        await expect(status(page)).toContainText('A → (5, 15) · Free slot');
-        await page.screenshot({ path: info.outputPath('destination-' + variant + '.png') });
-        await page.mouse.click(next.x, next.y);
-        await expect(status(page)).toContainText('A · (5, 15) · Pinned');
-        await position(page, 5, 15, true);
-        expect(await saved(page)).toMatchObject({
-          state: { revision: 2, undoOf: { nodeId: 'A', from: { pinned: true } } },
-          transaction: { revision: 2, forward: { from: { slot: { localV: 17 } } } },
-        });
-        expect(
-          await page.evaluate(() => {
-            const { contexts, sceneChanges, selectionChanges } = window.appTrace;
-            return [contexts.size, sceneChanges, selectionChanges];
-          }),
-        ).toEqual([1, 1, 1]);
-      });
-      await tab(context, async (page) => {
-        await openApp(page, query.replace('mode=plan', 'mode=isometric').replace(controls, ''));
-        await position(page, 5, 15, true);
-        expect((await frame(page)).selection).toEqual([]);
-        await expect(status(page)).toContainText('Restored saved layout.');
-        const { floor, roof } = points(await frame(page));
-        await select(page, roof(5, 15));
-        await named(page, 'Undo').click();
-        await position(page, 5, 17, true);
-        await expect(status(page)).toContainText('A · (5, 17) · Pinned');
-        await expect(named(page, 'Undo')).toBeDisabled();
-        await hover(page, floor(5, 15), 'Harbor');
-        await hover(page, roof(5, 17), 'A');
-        expect(await saved(page)).toMatchObject({
-          state: { revision: 3, undoOf: null },
-          transaction: null,
-        });
-      });
-      await tab(context, async (page) => {
-        await openApp(page, query + '&edit=0');
-        await position(page, 5, 17, true);
-        await expect(named(page, 'Choose destination')).toHaveCount(0);
-        await expect(named(page, 'Undo')).toHaveCount(0);
-        const before = await frame(page);
-        const { roof, floor } = points(before);
-        const data = await raw(page);
-        await drag(page, roof(5, 17), floor(5, 15));
-        await page.mouse.up();
-        await waitIdle(page);
-        expect((await frame(page)).origin).not.toEqual(before.origin);
-        expect(await raw(page)).toBe(data);
-        await page.getByLabel('Scene preset').selectOption('shared-corridors');
-        await waitIdle(page);
-        await expect(actions(page)).toHaveCount(0);
-        expect(await page.evaluate(() => window.appTrace.readPlace!('tower'))).toBeUndefined();
-        expect(new URL(page.url()).searchParams.has('edit')).toBe(false);
-        expect(new URL(page.url()).searchParams.has('lod')).toBe(false);
-      });
-    },
-  );
-}
-
-test('chooses a destination without diagnostics and restores automatic mode after reopening', async ({
-  context,
-}) => {
-  // Obtain the screen positions once, then use an identical clean page with
-  // no observer or diagnostic selection callback.
-  let start: ScreenPoint;
-  let end: ScreenPoint;
-  await tab(context, async (page) => {
-    await openApp(page, plan);
-    const { roof, floor } = points(await frame(page));
-    start = roof(1, 1);
-    end = floor(5, 15);
-    await select(page, floor(3, 13), 'Gate');
-    await expect(status(page)).toContainText('Locked');
-    await expect(named(page, 'Choose destination')).toBeDisabled();
-    await page.getByLabel('Edit placement').uncheck();
-    await expect(named(page, 'Choose destination')).toHaveCount(0);
-    await page.getByLabel('Edit placement').check();
-    expect(await raw(page)).toBeNull();
-  });
-  await tab(
-    context,
-    async (page) => {
-      await page.goto('https://workbench.test/?' + plan);
-      await expect(named(page, 'Performance and state')).toHaveText('IDLE 0 FPS');
-      expect(await page.evaluate(() => typeof window.__observeWorkbench)).toBe('undefined');
-      await page.mouse.click(start.x, start.y);
-      await expect(status(page)).toContainText('A · (1, 1) · Automatic');
-      await named(page, 'Choose destination').click();
-      await page.mouse.click(end.x, end.y);
-      await expect(status(page)).toContainText('A · (5, 15) · Pinned');
-      expect((await saved(page)).state.revision).toBe(1);
-    },
-    false,
-  );
-  await tab(context, async (page) => {
-    await openApp(page, plan);
-    await position(page, 5, 15, true);
-    await named(page, 'Undo').click();
-    await position(page, 1, 1, false);
-    await select(page, start);
-    await expect(status(page)).toContainText('A · (1, 1) · Automatic');
-    expect(await saved(page)).toMatchObject({
-      state: { revision: 2, patch: { nodePins: [] }, undoOf: null },
-      transaction: null,
-    });
-  });
-});
-
-// The replacement can accept the same saved pin under the same key.
-function foreignHarbor() {
-  return packScene(
-    layoutGraph(
-      {
-        containers: [{ id: 'Harbor', parentId: null }],
-        nodes: Array.from({ length: 65 }, (_, i) => ({
-          id: i ? 'n' + i : 'A',
-          containerId: 'Harbor',
-        })),
-        edges: [],
-        landmarks: [],
-      },
-      { minFreeSlots: 16 },
-    ),
-  );
-}
-
-async function expectWithdrawn(page: Page, record: string | null) {
-  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-  await expect(actions(page)).toHaveCount(0);
-  await expect(named(page, 'Reset placement')).toHaveCount(0);
-  await expect(named(page, 'Link')).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.readTarget!('A'))).toBeNull();
-  expect(await raw(page)).toBe(record);
-}
-
-async function undoAfterNotice(page: Page) {
-  await position(page, 5, 17, true);
-  const warning = page.getByRole('alert');
-  const message = 'Notification failed. Listener interrupted';
-  await expect(warning).toContainText(message);
-  await expect(named(page, 'Undo')).toBeEnabled();
-  const { floor } = points(await frame(page));
-  await select(page, floor(5, 17));
-  await named(page, 'Choose destination').click();
-  const next = floor(5, 15);
-  await page.mouse.move(next.x, next.y);
-  await expect(status(page)).toContainText('Free slot');
-  await expect(warning).toContainText(message);
-  await page.keyboard.press('Escape');
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-  await expect(warning).toContainText(message);
-}
-
-for (const replacement of ['read-only', 'editable', 'notification'] as const) {
-  test(
-    'checks the restored grid after interruption by a listener, case=' + replacement,
-    async ({ page }) => {
-      await openApp(page, plan + controls);
-      await moveAcross(page);
-      const record = await raw(page);
-      const preset = page.getByLabel('Scene preset');
-      await preset.selectOption('prisms-100');
-      await waitIdle(page);
-      const seen = await page.evaluateHandle(
-        ({ snapshot, replacement }) => {
-          const engine = window.appTrace.engine!;
-          const revisions: number[] = [];
-          const stop = engine.interaction.subscribe(() => {
-            if (engine.placement) {
-              stop();
-              revisions.push(engine.placement.revision);
-              if (replacement === 'notification') {
-                throw new RangeError('Listener interrupted');
-              }
-              const initial = engine.placement.save();
-              engine.setScene(
-                snapshot,
-                replacement === 'editable'
-                  ? { placement: { baseKey: initial.baseKey, initial, canMove: () => true } }
-                  : {},
-              );
-              revisions.push(engine.placement?.revision ?? -1);
-            }
-          });
-          return revisions;
-        },
-        { snapshot: foreignHarbor(), replacement },
-      );
-      await preset.selectOption('placement');
-      expect(await raw(page)).toBe(record);
-      if (replacement === 'notification') {
-        expect(await seen.jsonValue()).toEqual([1]);
-        await undoAfterNotice(page);
-      } else {
-        expect(await seen.jsonValue()).toEqual([1, replacement === 'editable' ? 1 : -1]);
-        await expectWithdrawn(page, record);
-      }
-    },
-  );
-}
-
-for (const timing of ['subscriber', 'idle']) {
-  test(
-    'withdraws reset and routing when a blocked grid is replaced at ' + timing,
-    async ({ page }) => {
-      await openApp(page, 'scene=prisms-100' + controls);
-      await page.evaluate((name) => localStorage.setItem(name, '{'), key);
-      if (timing === 'subscriber') {
-        await page.evaluate((snapshot) => {
-          const engine = window.appTrace.engine!;
-          const stop = engine.interaction.subscribe(() => {
-            if (engine.interaction.getTarget('Harbor')) {
-              stop();
-              engine.setScene(snapshot);
-            }
-          });
-        }, foreignHarbor());
-      }
-      await page.getByLabel('Scene preset').selectOption('placement');
-      if (timing === 'idle') {
-        await position(page, 1, 1, false);
-        await expect(named(page, 'Reset placement')).toBeEnabled();
-        await expect(named(page, 'Link')).toBeEnabled();
-        await page.evaluate(
-          (snapshot) => window.appTrace.engine!.setScene(snapshot),
-          foreignHarbor(),
-        );
-      }
-      await expectWithdrawn(page, '{');
-    },
-  );
-}
-
-for (const [source, action] of [
-  ['preclear', 'replace'],
-  ['drakon', 'replace'],
-  ['preclear', 'notify'],
-  ['drakon', 'notify'],
-  ['upload', 'replace'],
-  ['preclear', 'replace-throw'],
-  ['drakon', 'replace-throw'],
-  ['upload', 'replace-throw'],
-  ['blocked', 'replace-throw'],
-  ['prisms', 'nested-placement-error'],
-] as const) {
-  test(`checks grid ownership during the first upload, ${source} / ${action}`, async ({ page }) => {
-    await openApp(page, plan + controls);
-    await moveAcross(page);
-    if (source === 'blocked') {
-      await page.evaluate((name) => localStorage.setItem(name, '{'), key);
-    }
-    const record = await raw(page);
-    const preset = page.getByLabel('Scene preset');
-    await preset.selectOption(source === 'drakon' ? 'drakon' : 'prisms-100');
-    await waitIdle(page);
-    const revision = await page.evaluateHandle(
-      ({ source, action, snapshot }) => {
-        const engine = window.appTrace.engine!;
-        if (source === 'preclear' || source === 'blocked') {
-          engine.setScene(null);
-        }
-        let foreign: PlacementEditor | null = null;
-        if (action === 'nested-placement-error') {
-          const stop = engine.interaction.subscribe(() => {
-            if (!engine.placement) {
-              return;
-            }
-            stop();
-            engine.setScene(snapshot, {
-              placement: {
-                baseKey: 'other-base',
-                initial: engine.placement.save(),
-                canMove: () => true,
-              },
-            });
-          });
-          return () => engine.placement?.revision;
-        }
-        const [gl] = window.appTrace.contexts;
-        const write = gl!.bufferData.bind(gl);
-        Object.defineProperty(gl!, 'bufferData', {
-          configurable: true,
-          value(...args: Parameters<typeof write>) {
-            write(...args);
-            if (!engine.placement) {
-              return;
-            }
-            Object.defineProperty(gl!, 'bufferData', { value: write });
-            const initial = engine.placement.save();
-            function replace() {
-              foreign = engine.setScene(snapshot, {
-                placement: {
-                  baseKey: initial.baseKey,
-                  ...(source !== 'blocked' && { initial }),
-                  canMove: () => true,
-                },
-              });
-            }
-            if (source === 'upload') {
-              replace();
-              if (action === 'replace-throw') {
-                throw new RangeError('Listener interrupted');
-              }
-              return;
-            }
-            // Subscribe to the new controller before it announces the restored grid.
-            const stop = engine.interaction.subscribe(() => {
-              stop();
-              if (action === 'notify') {
-                throw new RangeError('Listener interrupted');
-              }
-              replace();
-              if (action === 'replace-throw') {
-                throw new RangeError('Listener interrupted');
-              }
-            });
-          },
-        });
-        return () => foreign?.revision;
-      },
-      { source, action, snapshot: foreignHarbor() },
-    );
-    await preset.selectOption('placement');
-    if (action === 'notify') {
-      expect(await raw(page)).toBe(record);
-      await undoAfterNotice(page);
-    } else if (action === 'nested-placement-error') {
-      expect(await raw(page)).toBe(record);
-      await position(page, 5, 17, true);
-      await expect(page.getByRole('alert')).toContainText('Notification failed.');
-      await expect(named(page, 'Undo')).toBeEnabled();
-      await named(page, 'Undo').click();
-      await position(page, 1, 1, false);
-    } else if (source === 'upload' && action === 'replace-throw') {
-      await expect(page.getByRole('alert')).toContainText('Workbench unavailable');
-      await expect(actions(page)).toHaveCount(0);
-      await expect(named(page, 'Reset placement')).toHaveCount(0);
-      await expect(named(page, 'Link')).toHaveCount(0);
-      expect(await raw(page)).toBe(record);
-      expect(await revision.evaluate((read) => read())).toBe(1);
-    } else {
-      await expectWithdrawn(page, record);
-      expect(await revision.evaluate((read) => read())).toBe(source === 'blocked' ? 0 : 1);
-    }
-  });
-}
-
-test('withdraws grid commands when a map abort installs a matching foreign editor', async ({
-  page,
-}) => {
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  const record = await raw(page);
-  const revision = await page.evaluateHandle(
-    ({ snapshot, initial }) => {
-      let foreign: PlacementEditor | null = null;
-      const observe = window.__observeWorkbench!;
-      window.__observeWorkbench = (event) => {
-        observe(event);
-        if (event.type === 'part') {
-          window.__observeWorkbench = observe;
-          event.signal.addEventListener('abort', () => {
-            foreign = window.appTrace.engine!.setScene(snapshot, {
-              placement: { baseKey: initial.baseKey, initial, canMove: () => true },
-            });
-          });
-        }
-      };
-      return () => foreign?.revision;
-    },
-    { snapshot: foreignHarbor(), initial: (await saved(page)).state },
-  );
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('precomputed');
-  await waitForMapDetails(page);
-  await waitIdle(page);
-  await preset.selectOption('placement');
-  await expectWithdrawn(page, record);
-  expect(await revision.evaluate((read) => read())).toBe(1);
-});
-
-test('retires a focused Undo if the grid was revoked before the keypress', async ({ page }) => {
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  const record = await raw(page);
-  await named(page, 'Undo').focus();
-  await page.evaluate(() => window.appTrace.engine!.setScene(null));
-  await page.keyboard.press('Enter');
-  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-  await expect(actions(page)).toHaveCount(0);
-  expect(await raw(page)).toBe(record);
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('prisms-100');
-  await waitIdle(page);
-  await preset.selectOption('placement');
-  await position(page, 5, 17, true);
-  await expect(named(page, 'Undo')).toBeEnabled();
-});
-
-test('retires a focused Link after revocation or foreign replacement during context loss', async ({
-  page,
-}) => {
-  await openApp(page, plan + controls);
-  const link = named(page, 'Link');
-  await link.focus();
-  await page.evaluate(() => window.appTrace.engine!.setScene(null));
-  await page.keyboard.press('Enter');
-  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-  await expect(named(page, 'Link')).toHaveCount(0);
-
-  // Also guard Link when the scene is replaced while WebGL context is lost.
-  await page.getByLabel('Scene preset').selectOption('prisms-100');
-  await waitIdle(page);
-  await page.getByLabel('Scene preset').selectOption('placement');
-  await waitIdle(page);
-  const routedForeign = packScene(
-    layoutGraph(
-      {
-        containers: [{ id: 'Harbor', parentId: null }],
-        nodes: [
-          { id: 'A', containerId: 'Harbor' },
-          { id: 'Z', containerId: 'Harbor' },
-        ],
-        edges: [
-          { id: 'Link', source: { entityId: 'A' }, target: { entityId: 'Z' }, directed: true },
-        ],
-        landmarks: [],
-      },
-      { minFreeSlots: 4 },
-    ),
-  );
-  const extension = await page.evaluateHandle((snapshot) => {
-    const [gl] = window.appTrace.contexts;
-    const ext = gl!.getExtension('WEBGL_lose_context')!;
-    ext.loseContext();
-    window.appTrace.engine!.setScene(snapshot, { routing: true });
-    return ext;
-  }, routedForeign);
-  await named(page, 'Link').click();
-  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-  expect(await page.evaluate(() => window.appTrace.engine!.highlightedEdgeId)).toBeNull();
-  await extension.evaluate((ext) => ext.restoreContext());
-  await page.evaluate(() => {
-    const trace = window.appTrace;
-    const [gl] = trace.contexts;
-    trace.losses = 0;
-    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
-  });
-});
-
-for (const scene of ['routed-plan', 'drakon']) {
-  test('keeps the saved grid and undo when visiting ' + scene, async ({ page }) => {
-    await openApp(page, plan + controls);
-    await moveAcross(page);
-    await named(page, 'Isometric').click();
-    await waitIdle(page);
-    const record = await raw(page);
-    const preset = page.getByLabel('Scene preset');
-    await preset.selectOption(scene);
-    await waitIdle(page);
-    await expect(actions(page)).toHaveCount(0);
-    expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
-    expect((await frame(page)).stats.viewMode).toBe('plan');
-    if (scene === 'drakon') {
-      await named(page, 'Guarded').click();
-      await waitIdle(page);
-      await named(page, 'Late').click();
-      await expect(page.getByRole('list', { name: 'Visits' })).toContainText('Discard A');
-    } else {
-      await named(page, 'Yes').click();
-      await expect(named(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
-      await named(page, 'Switch to B').click();
-      await expect(named(page, 'Switch to A')).toBeVisible();
-    }
-    await preset.selectOption('placement');
-    await position(page, 5, 17, true);
-    expect((await frame(page)).stats.viewMode).toBe('isometric');
-    expect(await raw(page)).toBe(record);
-    await named(page, 'Undo').click();
-    await position(page, 1, 1, false);
-  });
-}
-
-test('keeps grid A and its undo separate from a flowchart step with the same ID', async ({
-  page,
-}) => {
-  await openApp(page, plan + controls + '&lod=0');
-  await moveAcross(page);
-  await select(page, points(await frame(page)).roof(5, 17));
-  await named(page, 'Choose destination').click();
-  await expect(named(page, 'Cancel')).toBeEnabled();
-  const record = await raw(page);
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('mermaid-flowchart');
-  await waitIdle(page);
-  await expect(actions(page)).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.readPlace!('A'))).toBeUndefined();
-  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
-  await named(page, 'Request refund · A').press('Enter');
-  const source = page.getByRole('textbox', { name: 'Mermaid source' });
-  await source.fill((await source.inputValue()).replace('Request refund', 'Review refund'));
-  await named(page, 'Apply').press('Enter');
-  await waitIdle(page);
-  await expect(page.getByRole('treeitem')).toHaveAttribute('aria-label', 'Review refund');
-  await source.fill('draft');
-  await source.press('Escape');
-  await expect(source).toBeFocused();
-  await preset.selectOption('placement');
-  await position(page, 5, 17, true);
-  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
-  await expect(named(page, 'Cancel')).toBeDisabled();
-  expect(await raw(page)).toBe(record);
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-});
-
-test('prevents dropping through the Workbench heading', async ({ page }) => {
-  await openApp(page, plan + controls);
-  const { floor } = points(await frame(page));
-  await drag(page, floor(1, 1), floor(15, 17));
-  await page.mouse.up();
-  await position(page, 15, 17, true);
-  const before = await raw(page);
-  const target = points(await zoomTo(page, 18)).floor(5, 17);
-  // Place the free slot behind the heading while the source stays exposed.
-  await drag(page, { x: 840, y: 640 }, { x: 840 + 110 - target.x, y: 640 + 35 - target.y });
-  await page.mouse.up();
-  await waitIdle(page);
-  const view = points(await frame(page));
-  const hidden = view.floor(5, 17);
-  const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
-  expect(hidden.x).toBeGreaterThan(heading.x);
-  expect(hidden.x).toBeLessThan(heading.x + heading.width);
-  expect(hidden.y).toBeGreaterThan(heading.y);
-  expect(hidden.y).toBeLessThan(heading.y + heading.height);
-  await drag(page, view.floor(15, 17), hidden);
-  await page.mouse.up();
-  await position(page, 15, 17, true);
-  expect(await raw(page)).toBe(before);
-});
-
-test('exposes A next to the heading on a short screen', async ({ page }) => {
-  await page.setViewportSize({ width: 580, height: 300 });
-  await openApp(page, plan);
-  const { roof } = points(await frame(page));
-  const { x, y } = roof(1, 1);
-  const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
-  expect(x).toBeGreaterThan(heading.x + heading.width);
-  expect(
-    await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.localName, { x, y }),
-  ).toBe('canvas');
-  await moveAcross(page);
-});
-
-test('keeps A accessible with Controls closed and reports an occupied destination', async ({
-  page,
-}, info) => {
-  await page.setViewportSize({ width: 1024, height: 768 });
-  await openApp(page, plan);
-  const { roof } = points(await frame(page));
-  await select(page, roof(1, 1));
-  await named(page, 'Choose destination').click();
-  const other = roof(3, 1);
-  await page.mouse.click(other.x, other.y);
-  await expect(status(page)).toContainText('This slot is occupied.');
-  await expect(named(page, 'Choose destination')).toBeEnabled();
-  await expect(named(page, 'Undo')).toBeDisabled();
-  await position(page, 1, 1, false);
-  expect((await frame(page)).selection).toEqual(['A']);
-  expect(await raw(page)).toBeNull();
-  await page.screenshot({ path: info.outputPath('occupied.png') });
-});
-
-test('skips placement actions covered by Assets in the tab order', async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 740 });
-  await openApp(page, plan);
-  await moveAcross(page);
-  const record = await raw(page);
+async function selectMarker(page: Page) {
+  // The direct landmark follows root and west in keyboard traversal.
   const surface = page.getByRole('application');
-  const reset = named(page, 'Reset placement');
-  await select(page, points(await frame(page)).roof(5, 17));
-  await expect(surface).toBeFocused();
-  await page.keyboard.press('d');
-  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Enter');
-  expect(await raw(page)).toBe(record);
-  await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
-  await expect(reset).toBeEnabled();
-  await page.keyboard.press('Escape');
-  await expect(surface).toBeFocused();
-
-  await reset.focus();
-  await page.keyboard.press('d');
-  await expect(surface).toBeFocused();
-  await expect(actions(page)).toBeHidden();
-  await page.setViewportSize({ width: 580, height: 740 });
-  await expect(actions(page)).toBeHidden();
-  await page.setViewportSize({ width: 1280, height: 740 });
-  await expect(reset).toBeVisible();
-  await reset.click();
-  await position(page, 1, 1, false);
-  expect(await raw(page)).toBeNull();
-});
-
-test.describe('disabled placement actions', () => {
-  test.use({ hasTouch: true });
-
-  for (const input of ['mouse', 'touch'] as const) {
-    test(`a ${input} press that cancels destination mode cannot activate its disabled target`, async ({
-      page,
-    }) => {
-      await openApp(page, plan + (input === 'touch' ? controls : ''));
-      await moveAcross(page);
-      await select(page, points(await frame(page)).roof(5, 17));
-      const record = await raw(page);
-      for (const name of ['Reset placement', 'Undo', 'Choose destination']) {
-        await named(page, 'Choose destination').click();
-        const target = named(page, name);
-        await expect(target).toBeDisabled();
-        const box = (await target.boundingBox())!;
-        const x = box.x + box.width / 2;
-        const y = box.y + box.height / 2;
-        if (input === 'mouse') {
-          await page.mouse.click(x, y);
-        } else {
-          await page.touchscreen.tap(x, y);
-        }
-        expect(await raw(page)).toBe(record);
-        await expect(target).toBeEnabled();
-        await expect(status(page)).toContainText('Move cancelled.');
-        await position(page, 5, 17, true);
-      }
-      const undo = named(page, 'Undo');
-      if (input === 'mouse') {
-        await undo.click();
-      } else {
-        await undo.tap();
-      }
-      await position(page, 1, 1, false);
-    });
+  for (const key of ['Home', ']', ']', 'Enter']) {
+    await surface.press(key);
   }
-});
-
-for (const drawer of ['closed', 'controls'] as const) {
-  test(`keeps Undo visible when resizing with the panel ${drawer}`, async ({ page }) => {
-    await openApp(page, plan);
-    await moveAcross(page);
-    if (drawer === 'controls') {
-      await named(page, 'Controls').click();
-    }
-    const undo = named(page, 'Undo');
-    await named(page, 'Reset placement').focus();
-    await page.keyboard.press('Tab');
-    await expect(undo).toBeFocused();
-    await expect(undo).toBeInViewport({ ratio: 1 });
-    await page.setViewportSize(
-      drawer === 'controls' ? { width: 760, height: 320 } : { width: 360, height: 240 },
-    );
-    await waitIdle(page);
-    await expect(undo).toBeFocused();
-    await expect(undo).toBeInViewport({ ratio: 1 });
-    await page.keyboard.press('Enter');
-    await position(page, 1, 1, false);
-    expect((await saved(page)).state.revision).toBe(2);
-    const surface = page.getByRole('application');
-    await expect(surface).toBeFocused();
-    await named(page, 'Reset placement').press('Enter');
-    expect(await raw(page)).toBeNull();
-    await expect(surface).toBeFocused();
-    await page.keyboard.press('Home');
-    await expect.poll(async () => (await frame(page)).focusedId).not.toBeNull();
-  });
+  await expect.poll(async () => (await frame(page)).selection).toEqual(['marker']);
 }
 
-test('keeps a focused Reset and its refusal visible in a short window', async ({ page }) => {
-  await openApp(page, plan);
-  await moveAcross(page);
-  await page.evaluate((name) => localStorage.setItem(name, 'another tab'), key);
-  const reset = named(page, 'Reset placement');
-  await reset.focus();
-  for (const [width, height] of [
-    [320, 150],
-    [600, 221],
-    [760, 150],
-  ] as const) {
-    await page.setViewportSize({ width, height });
+test('preserves selection, focus and a route across placement changes and history', async ({
+  page,
+}) => {
+  await openApp(page, preset);
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  const choices = page.getByRole('group', { name: 'Placement' });
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  let revision = -1;
+  async function installed(placement: PlacementMode, changes: number) {
+    const active = choices.getByRole('button', { name: placement });
+    await expect(active).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(page, 'Cross')).toHaveAttribute('aria-pressed', 'true');
+    await expect(edges.getByRole('status')).toHaveText('Cross · gate.east → bar.west · shown');
     await waitIdle(page);
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-    await page.keyboard.press('Enter');
-    const warning = actions(page).getByRole('alert');
-    await expect(warning).toContainText('Reload');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-    expect(await raw(page)).toBe('another tab');
+    const params = new URL(page.url()).searchParams;
+    expect(params.get('placement')).toBe(placement === 'separated' ? null : placement);
+    expect(params.has('mode')).toBe(false);
+    const trace = await page.evaluate(() => {
+      const { scene, sceneChanges, selectionChanges, contexts } = window.appTrace;
+      return {
+        placement: scene!.placement,
+        revision: scene!.geometryRevision!,
+        objects: scene!.nested!.placements.length,
+        limit: scene!.maxInstances!,
+        sceneChanges,
+        selectionChanges,
+        contexts: contexts.size,
+      };
+    });
+    expect(trace).toMatchObject({
+      placement,
+      sceneChanges: changes,
+      selectionChanges: 1,
+      contexts: 1,
+    });
+    expect(trace.revision).toBeGreaterThan(revision);
+    revision = trace.revision;
+    const current = await frame(page);
+    expect(current).toMatchObject({
+      selection: ['marker'],
+      focusedId: 'marker',
+      stats: {
+        viewMode: 'isometric',
+        detail: 'full',
+        visibleInstances: trace.objects,
+        edgeHighlight: { edgeId: 'Cross', status: 'shown' },
+      },
+    });
+    expect(current.stats.submittedInstances).toBeLessThanOrEqual(trace.limit);
+    return current.origin;
   }
+
+  const original = await installed('separated', 1);
+  // Controls replace the current URL. Keep the original as a host history entry.
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Continuous').click();
+  const joined = await installed('continuous', 2);
+  expect(joined).not.toEqual(original);
+  await page.goBack();
+  expect(await installed('separated', 3)).toEqual(original);
+  await page.goForward();
+  expect(await installed('continuous', 4)).toEqual(joined);
+  await button(page, 'Docked').click();
+  expect(await installed('docked', 5)).toEqual(joined);
 });
 
-for (const width of [320, 760]) {
-  test(`keeps every line of the Undo warning above expanded metrics at ${width}×150`, async ({
+test('changes view in place and clears shared IDs only when switching graphs', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const image = () => page.screenshot({ clip: { x: 120, y: 120, width: 720, height: 480 } });
+  const dark = await image();
+  await button(page, 'Light').click();
+  await waitIdle(page);
+  expect(await pixelDiff(page, dark, await image())).toBeGreaterThan(1000);
+  await button(page, 'Plan').click();
+  await button(page, 'Assets').click();
+  await expect(
+    page.locator('article[data-stage="stage-6"][data-footprint="1x1"] button'),
+  ).toBeEnabled();
+  await button(page, 'Controls').click();
+  await waitIdle(page);
+  expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(1);
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    focusedId: 'marker',
+    stats: { viewMode: 'plan', edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  const params = new URL(page.url()).searchParams;
+  expect(params.get('placement')).toBe('docked');
+  expect(params.get('mode')).toBe('plan');
+  expect(params.get('night')).toBe('0');
+
+  // Both presets have a marker, but they describe different maps.
+  const chooser = page.getByLabel('Scene preset');
+  const edges = page.getByRole('group', { name: 'Highlight edge' });
+  await chooser.selectOption('nested-graph');
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  await expect(edges).toHaveCount(0);
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { edgeHighlight: null },
+  });
+  await chooser.selectOption('placement-modes');
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  await expect(edges.getByRole('button', { name: 'Off' })).toHaveAttribute('aria-pressed', 'true');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+});
+
+test('follows the published map when an interaction subscriber throws', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  await page.evaluate(() => {
+    const failure = new Error('Interaction subscriber failed');
+    const { interaction } = window.appTrace.engine!;
+    let replaced = false;
+    const stop = interaction.subscribe(() => {
+      if (!replaced && interaction.getTarget('bar')?.bounds.minU === 16) {
+        replaced = true;
+        throw failure;
+      }
+      if (
+        interaction.getTarget('marker') &&
+        !interaction.getTarget('bar') &&
+        !interaction.selection.length &&
+        interaction.focusedId === 'marker'
+      ) {
+        throw failure;
+      }
+      if (interaction.getTarget('hall')) {
+        stop();
+        throw failure;
+      }
+    });
+  });
+  await button(page, 'Separated').click();
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
+  // Both maps contain marker. A subscriber can throw while clearing
+  // the retained selection after installation, before focus is reset.
+  const scene = page.getByLabel('Scene preset');
+  await scene.selectOption('nested-graph');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('nested-graph');
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
+  await scene.selectOption('shared-corridors');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('shared-corridors');
+  await expect(page.getByRole('alert')).toContainText(
+    'Notification failed. Interaction subscriber failed',
+  );
+  await expect(button(page, 'Inner')).toHaveCount(0);
+  await button(page, 'A').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('A');
+});
+
+for (const fromMap of [true, false]) {
+  const graph = 'progressive-mixed';
+  const target = fromMap ? graph : 'placement-modes';
+  test(`keeps the published ${target} when a subscriber throws during handoff`, async ({
     page,
   }) => {
-    await openApp(page, plan);
-    await moveAcross(page);
-    await select(page, points(await frame(page)).roof(3, 1), 'B');
-    await page.evaluate((name) => localStorage.removeItem(name), key);
-    const toggle = named(page, 'Performance and state');
-    await toggle.click();
-    if (width === 760) {
-      await named(page, 'Assets').click();
+    await openApp(page, fromMap ? preset : `scene=${graph}&drawer=controls&motion=reduce`);
+    if (fromMap) {
+      await button(page, 'Cross').click();
+    } else {
+      await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
     }
-    await page.setViewportSize({ width, height: 150 });
     await waitIdle(page);
-    await named(page, 'Undo').press('Enter');
-    await position(page, 1, 1, false);
-    await expect(page.getByRole('application', { name: 'Spatial graph' })).toBeFocused();
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    const warning = actions(page).getByRole('alert');
-    await expect(warning).toContainText('Unsaved changes.');
-    const lines = await warning.evaluate((element) => {
-      const range = document.createRange();
-      range.selectNodeContents(element);
-      return Array.from(range.getClientRects(), ({ x, y, width, height }) =>
-        element.contains(document.elementFromPoint(x + width / 2, y + height / 2)),
-      );
-    });
-    expect(lines.length).toBeGreaterThan(1);
-    expect(lines).not.toContain(false);
-    // Keep the selected node summary accessible even while a storage alert is shown.
-    const summary = actions(page).locator('.placement-feedback strong');
-    await expect(summary).toBeVisible();
-    await expect(summary).toBeInViewport({ ratio: 1 });
-    await expect(summary).toContainText('B · (3, 1) · Automatic');
-    await toggle.focus();
-    await expect(toggle).toBeFocused();
-    expect(
-      await page.getByRole('region', { name: 'Renderer metrics' }).evaluate((element) => {
-        const { x, y, width, height } = element.getBoundingClientRect();
-        return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-      }),
-    ).toBe(true);
-  });
-}
-
-test('returns focus to the map only when narrowing beside Assets hides the focused command', async ({
-  page,
-}) => {
-  await openApp(page, plan);
-  await moveAcross(page);
-  const assets = named(page, 'Assets');
-  await assets.click();
-  for (const control of [named(page, 'Reset placement'), assets]) {
-    await page.setViewportSize({ width: 760, height: 320 });
-    await expect(actions(page)).toBeVisible();
-    await control.focus();
-    await expect(control).toBeFocused();
-    await page.setViewportSize({ width: 697, height: 320 });
-    await expect(actions(page)).toBeHidden();
-    await expect(
-      control === assets ? assets : page.getByRole('application', { name: 'Spatial graph' }),
-    ).toBeFocused();
-  }
-});
-
-test('keeps focused placement actions clear of expanded metrics', async ({ page }) => {
-  await openApp(page, plan);
-  await select(page, points(await frame(page)).roof(1, 1));
-  const surface = page.getByRole('application');
-  const edit = page.getByRole('checkbox', { name: 'Edit placement' });
-  const choose = named(page, 'Choose destination');
-  const metrics = named(page, 'Performance and state');
-  await metrics.click();
-  await surface.focus();
-  await page.keyboard.press('d');
-  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
-
-  async function expectExposed(control: typeof choose) {
-    await expect(control).toBeFocused();
-    await expect(metrics).toHaveAttribute('aria-expanded', 'true');
-    await expect(metrics).toBeInViewport({ ratio: 1 });
-    await expect(control).toBeInViewport({ ratio: 1 });
-    expect(
-      await control.evaluate((element) => {
-        const { x, y, width, height } = element.getBoundingClientRect();
-        return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-      }),
-    ).toBe(true);
-  }
-
-  await page.setViewportSize({ width: 760, height: 320 });
-  await page.keyboard.press('Tab');
-  await expectExposed(edit);
-  await page.keyboard.press('Space');
-  await expect(edit).not.toBeChecked();
-  await page.keyboard.press('Space');
-  await page.keyboard.press('Tab');
-  await expectExposed(choose);
-
-  await page.keyboard.press('d');
-  await expect(named(page, 'Assets')).toHaveAttribute('aria-expanded', 'false');
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await surface.focus();
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Tab');
-  await expectExposed(choose);
-  await page.setViewportSize({ width: 360, height: 300 });
-  await expectExposed(choose);
-  expect(await raw(page)).toBeNull();
-});
-
-test('cancels the preview or pending release before giving Escape to Controls', async ({
-  page,
-}) => {
-  await openApp(page, plan + controls);
-  const { roof, floor } = points(await frame(page));
-  const start = roof(1, 1);
-  const end = floor(5, 17);
-  await select(page, start);
-  const panel = named(page, 'Controls');
-  const choose = named(page, 'Choose destination');
-  const cancel = named(page, 'Cancel');
-  await choose.click();
-  await expect(cancel).toBeEnabled();
-  await cancel.click();
-  await expect(status(page)).toContainText('Move cancelled.');
-  await choose.click();
-  await page.mouse.move(end.x, end.y);
-  await expect(status(page)).toContainText('Free slot');
-  await page.keyboard.down('Escape');
-  await page.keyboard.down('Escape');
-  await page.keyboard.up('Escape');
-  await expect(panel).toHaveAttribute('aria-expanded', 'true');
-  await expect(cancel).toBeDisabled();
-  await expect(status(page)).toContainText('Move cancelled.');
-  await waitIdle(page);
-
-  // Release with no frame showing this destination, then cancel before the
-  // browser submits the pending preview. Replay all requested callbacks.
-  const resume = await page.evaluateHandle(() => {
-    const original = window.requestAnimationFrame.bind(window);
-    const pending: FrameRequestCallback[] = [];
-    window.requestAnimationFrame = (callback) => -pending.push(callback);
-    return () => {
-      window.requestAnimationFrame = original;
-      for (const callback of pending) {
-        window.requestAnimationFrame(callback);
-      }
-      return pending.length;
-    };
-  });
-  await drag(page, start, end);
-  await page.mouse.up();
-  expect(await status(page).textContent()).toContain('Free slot');
-  await page.keyboard.press('Escape');
-  expect(await resume.evaluate((release) => release())).toBeGreaterThan(0);
-  await expect(panel).toHaveAttribute('aria-expanded', 'true');
-  await expect(status(page)).toContainText('Move cancelled.');
-  await position(page, 1, 1, false);
-  expect((await frame(page)).selection).toEqual(['A']);
-  expect(await raw(page)).toBeNull();
-  await page.keyboard.press('Escape');
-  await expect(panel).toHaveAttribute('aria-expanded', 'false');
-  await expect(choose).toBeVisible();
-  expect((await frame(page)).selection).toEqual(['A']);
-  await moveAcross(page);
-});
-
-test('reflects the current edit mode before the first move', async ({ page }) => {
-  await page.setViewportSize({ width: 680, height: 640 });
-  await openApp(page, plan + '&edit=0');
-  const edit = page.getByLabel('Edit placement');
-  await expect(status(page)).toContainText('Editing is off.');
-  await edit.focus();
-  await page.keyboard.press('Space');
-  await expect(edit).toBeChecked();
-  await expect(status(page)).toContainText('Gate and Pier stay fixed.');
-  await named(page, 'Assets').click();
-  await expect(page.getByRole('status').filter({ hasText: 'Gate and Pier' })).toBeVisible();
-  await named(page, 'Assets').click();
-  await edit.uncheck();
-  await expect(status(page)).toContainText('Editing is off.');
-});
-
-test('explains a lane refusal on the first destination click', async ({ page }) => {
-  await openApp(page, plan);
-  const { floor } = points(await frame(page));
-  await select(page, floor(1, 1));
-  await named(page, 'Choose destination').click();
-  const lane = floor(4, 17);
-  await page.mouse.click(lane.x, lane.y);
-  await expect(named(page, 'Cancel')).toBeDisabled();
-  await expect(status(page)).toContainText('Point inside a grid slot.');
-  const open = floor(5, 17);
-  await page.mouse.click(open.x, open.y);
-  await expect.poll(async () => (await frame(page)).selection).toEqual(['Harbor']);
-  await position(page, 1, 1, false);
-  expect(await raw(page)).toBeNull();
-});
-
-test('keeps the first successful move visible when Reset appears', async ({ page }) => {
-  await page.setViewportSize({ width: 760, height: 280 });
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  await expect(status(page)).toBeInViewport({ ratio: 1 });
-  expect((await saved(page)).state.revision).toBe(1);
-});
-
-test('keeps Controls scrolled when selection changes without new placement feedback', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 760, height: 320 });
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
-  const scroll = page.locator('.controls-scroll');
-  const before = await scroll.evaluate((element) => element.scrollTop);
-  await expect(status(page)).not.toBeInViewport();
-  const { frameId } = (await frame(page)).stats;
-  await page.setViewportSize({ width: 760, height: 300 });
-  await expect.poll(async () => (await frame(page)).stats.frameId).toBeGreaterThan(frameId);
-  await waitIdle(page);
-  expect(await scroll.evaluate((element) => element.scrollTop)).toBe(before);
-  await select(page, points(await frame(page)).floor(5, 17));
-  await expect(status(page)).toContainText('A · (5, 17) · Pinned');
-  await expect(status(page)).toContainText('Moved A to (5, 17).');
-  expect(await scroll.evaluate((element) => element.scrollTop)).toBe(before);
-});
-
-test('reveals a new destination after scrolling during a move', async ({ page }) => {
-  await page.setViewportSize({ width: 760, height: 320 });
-  await openApp(page, plan + controls);
-  const { floor } = points(await frame(page));
-  await select(page, floor(1, 1));
-  await named(page, 'Choose destination').click();
-  await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
-  await expect(status(page)).not.toBeInViewport();
-  const slot = floor(5, 17);
-  await page.mouse.move(slot.x, slot.y);
-  await expect(status(page)).toContainText('Free slot');
-  await expect(status(page)).toBeInViewport({ ratio: 1 });
-  await page.mouse.click(slot.x, slot.y);
-  await position(page, 5, 17, true);
-  await expect(status(page)).toContainText('Moved A to (5, 17).');
-  await expect(status(page)).toBeInViewport({ ratio: 1 });
-});
-
-for (const [drawer, width, height, scroll] of [
-  ['assets', 697, 640, false],
-  ['controls', 760, 320, false],
-  ['controls', 1280, 640, true],
-] as const) {
-  test(`shows placement feedback beside ${drawer} at ${width}×${height}`, async ({ page }) => {
-    await page.setViewportSize({ width, height });
-    await openApp(page, plan + '&drawer=' + drawer);
-    if (scroll) {
-      await named(page, 'Run benchmark').scrollIntoViewIfNeeded();
-    }
-
-    // The map stays usable beside the drawer. A newer record prevents saving.
-    await page.evaluate((name) => localStorage.setItem(name, '{'), key);
-    const { floor } = points(await frame(page));
-    await drag(page, floor(1, 1), floor(5, 17));
-    const feedback = page.getByRole('status').filter({ hasText: '(5, 17)' });
-    await expect(feedback).toContainText('Free slot');
-    await expect(feedback).toBeInViewport({ ratio: 1 });
-    await page.mouse.up();
-    await position(page, 5, 17, true);
-    await expect(feedback).toContainText('Moved A to (5, 17).');
-    await expect(feedback).toBeInViewport({ ratio: 1 });
-    const warning = page.getByRole('alert');
-    await expect(warning).toContainText('Unsaved changes.');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    expect(await raw(page)).toBe('{');
-
-    if (drawer === 'assets') {
-      await page.setViewportSize({ width, height: 240 });
-      await expect(warning).toBeInViewport({ ratio: 1 });
-      await expect(page.getByRole('region', { name: 'Specimen catalog' })).toBeVisible();
-    }
-
-    await page.reload();
+    await page.evaluate((fromMap) => {
+      const { interaction } = window.appTrace.engine!;
+      const failure = new Error('Handoff notification failed');
+      const stop = interaction.subscribe(() => {
+        if (fromMap ? interaction.installation : interaction.getTarget('bar')) {
+          stop();
+          throw failure;
+        }
+      });
+    }, fromMap);
+    const scene = page.getByLabel('Scene preset');
+    await scene.selectOption(target);
     await waitIdle(page);
-    await expect(warning).toContainText('Cannot read saved placement.');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-  });
-}
-
-for (const drawer of ['Assets', 'Controls']) {
-  test(`keeps the conflict and focused Reset visible with ${drawer} open`, async ({ page }) => {
-    await page.setViewportSize({ width: 760, height: 240 });
-    await openApp(page, plan);
-    await moveAcross(page);
-    await page.evaluate((name) => localStorage.removeItem(name), key);
-    await named(page, 'Performance and state').click();
-    await named(page, drawer).click();
-
-    const reset = named(page, 'Reset placement');
-    const warning = actions(page).getByRole('alert');
-    await reset.press('Enter');
-    await expect(warning).toContainText('Reload');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-
-    await named(page, 'Undo').click();
-    await position(page, 1, 1, false);
-    await expect(status(page)).toBeInViewport({ ratio: 1 });
-    await expect(warning).toContainText('Unsaved changes.');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    // The failed reset repeats the same warning after the panel has scrolled.
-    await reset.click();
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    expect(await raw(page)).toBeNull();
-  });
-}
-
-test('keeps the offscreen hint and save warning next to the focused command', async ({ page }) => {
-  await page.setViewportSize({ width: 760, height: 240 });
-  await openApp(page, plan);
-  await moveAcross(page);
-  await select(page, points(await frame(page)).floor(5, 17));
-  await page.evaluate((name) => localStorage.removeItem(name), key);
-  await page.setViewportSize({ width: 320, height: 240 });
-  await page.getByRole('application').focus();
-  for (let i = 0; i < 8; i++) {
-    await page.keyboard.press('ArrowDown');
-  }
-  await waitIdle(page);
-  await named(page, 'Performance and state').click();
-  const reset = named(page, 'Reset placement');
-  const warning = actions(page).getByRole('alert');
-  await reset.click();
-  await expect(warning).toContainText('Reload');
-  for (const command of [named(page, 'Choose destination'), reset]) {
-    await command.press('Enter');
-    await expect(command).toBeFocused();
-    await expect(command).toBeInViewport({ ratio: 1 });
-    await expect(status(page)).toBeInViewport({ ratio: 1 });
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    await expect(status(page)).toContainText('Show the node and target slot.');
-  }
-  expect(await raw(page)).toBeNull();
-});
-
-test('preserves a newer layout from another tab across local undo, move and reset', async ({
-  page,
-  context,
-}) => {
-  await openApp(page, plan);
-  await moveAcross(page);
-  await tab(context, async (other) => {
-    await openApp(other, plan);
-    const { floor } = points(await frame(other));
-    await drag(other, floor(3, 1), floor(1, 1));
-    await other.mouse.up();
-    await expect(status(other)).toContainText('Moved B to (1, 1).');
-    await waitIdle(other);
-  });
-  await page.bringToFront();
-  const latest = await raw(page);
-  const warning = actions(page).getByRole('alert');
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-  await expect(warning).toContainText('Unsaved changes.');
-  await expect(warning).toContainText('Reload');
-  expect(await raw(page)).toBe(latest);
-
-  const { floor } = points(await frame(page));
-  await drag(page, floor(1, 1), floor(5, 15));
-  await page.mouse.up();
-  await expect(status(page)).toContainText('Moved A to (5, 15).');
-  await position(page, 5, 15, true);
-  await named(page, 'Reset placement').click();
-  await expect(warning).toContainText('Unsaved changes.');
-  expect(await raw(page)).toBe(latest);
-
-  await page.reload();
-  await waitIdle(page);
-  await expect(warning).toHaveCount(0);
-  await select(page, points(await frame(page)).floor(1, 1), 'B');
-  await named(page, 'Undo').click();
-  await position(page, 5, 17, true);
-  expect((await saved(page)).state.revision).toBe(3);
-});
-
-test('rejects a stale undo independently and preserves the record until an explicit reset', async ({
-  page,
-}) => {
-  await openApp(page, plan);
-  await moveAcross(page);
-  const pair = await saved(page);
-  const stale = JSON.stringify({ ...pair, transaction: { ...pair.transaction, revision: 2 } });
-  await page.evaluate(([key, text]) => localStorage.setItem(key!, text!), [key, stale]);
-  await page.reload();
-  await position(page, 5, 17, true);
-  await named(page, 'Undo').click();
-  await expect(status(page)).toContainText('This move does not match the saved layout.');
-  await expect(named(page, 'Undo')).toBeFocused();
-  expect(await raw(page)).toEqual(stale);
-  await position(page, 5, 17, true);
-
-  const wrongBase = JSON.stringify({ ...pair, state: { ...pair.state, baseKey: 'other' } });
-  const fixed = ['Gate', 'Pier'].map((nodeId) =>
-    JSON.stringify({
-      state: {
-        ...pair.state,
-        undoOf: null,
-        patch: { nodePins: [{ ...pair.state.patch.nodePins[0], nodeId }] },
-      },
-      transaction: null,
-    }),
-  );
-  for (const text of [wrongBase, '{invalid', ...fixed]) {
-    await page.evaluate(
-      ({ key, text }) => {
-        localStorage.setItem(key, text);
-        localStorage.setItem('another-preset', 'untouched');
-      },
-      { key, text },
+    expect(new URL(page.url()).searchParams.get('scene')).toBe(target);
+    await expect(scene).toHaveValue(target);
+    await expect(page.getByRole('alert')).toContainText(
+      'Notification failed. Handoff notification failed',
     );
-    await page.reload();
-    await position(page, 1, 1, false);
-    await expect(actions(page).getByRole('alert')).toContainText('Showing the original layout.');
-    await expect(page.getByLabel('Edit placement')).toHaveCount(0);
-    await expect(named(page, 'Undo')).toHaveCount(0);
-    await expect(named(page, 'Choose destination')).toHaveCount(0);
-    const before = await frame(page);
-    const { floor } = points(before);
-    await drag(page, floor(1, 1), floor(5, 17));
-    await page.mouse.up();
-    await position(page, 1, 1, false);
-    expect((await frame(page)).origin).not.toEqual(before.origin);
-    expect(await page.evaluate(() => window.appTrace.engine!.placement!.revision)).toBe(0);
-    expect(await raw(page)).toBe(text);
-    await named(page, 'Reset placement').click();
-    await position(page, 1, 1, false);
-    await expect(page.getByLabel('Edit placement')).toBeChecked();
-    expect(await raw(page)).toBeNull();
-    expect(await page.evaluate(() => localStorage.getItem('another-preset'))).toBe('untouched');
-  }
+    if (fromMap) {
+      await expect(button(page, 'Inner')).toHaveCount(0);
+      await expect(page.locator('.perf-hud-graph')).toContainText('Graph ready');
+      await button(page, 'Revoke access').click();
+      await expect(page.getByText('Access revoked')).toBeVisible();
+    } else {
+      await expect(button(page, 'Revoke access')).toHaveCount(0);
+      await button(page, 'Inner').click();
+      await waitIdle(page);
+      expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
+    }
+  });
+}
+
+test('keeps installed commands if a scene notification fails', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const errors = await page.evaluateHandle(() => {
+    const observed: string[] = [];
+    const failure = new Error('Selection observer failed');
+    window.addEventListener('error', (event) => {
+      if (event.error === failure) {
+        observed.push(failure.message);
+        event.preventDefault();
+      }
+    });
+    const observe = window.__observeWorkbench;
+    window.__observeWorkbench = (event) => {
+      observe?.(event);
+      if (
+        event.type === 'selection' &&
+        event.event.previous.includes('marker') &&
+        event.event.next.length === 0
+      ) {
+        throw failure;
+      }
+    };
+    return observed;
+  });
+  const scene = page.getByLabel('Scene preset');
+  await scene.selectOption('shared-corridors');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.get('scene')).toBe('shared-corridors');
+  expect(await errors.jsonValue()).toEqual(['Selection observer failed']);
+  await errors.dispose();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(button(page, 'Inner')).toHaveCount(0);
+  await button(page, 'A').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('A');
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  await button(page, 'Yes').click();
+  await expect(button(page, 'Yes')).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('retains the unsaved warning through a failed reset until undo saves successfully', async ({
-  page,
-}) => {
-  await openApp(page, plan);
-  const restore = await page.evaluateHandle(() => {
-    const proto = Storage.prototype;
-    const setItem = Object.getOwnPropertyDescriptor(proto, 'setItem')!;
-    const removeItem = Object.getOwnPropertyDescriptor(proto, 'removeItem')!;
-    const deny = () => {
-      throw new DOMException('Write denied', 'QuotaExceededError');
-    };
-    proto.setItem = deny;
-    proto.removeItem = deny;
-    return () => {
-      Object.defineProperties(proto, { setItem, removeItem });
+test('keeps map routes and authored paths separate on one surface', async ({ page }) => {
+  await openApp(page, preset + '&placement=docked');
+  const scene = page.getByLabel('Scene preset');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const docked = await frame(page);
+  expect(docked.stats.edgeHighlight).toMatchObject({ edgeId: 'Cross', status: 'shown' });
+
+  await scene.selectOption('routed-plan');
+  await waitIdle(page);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { viewMode: 'plan', edgeHighlight: null },
+  });
+  await button(page, 'Switch to B').click();
+  await button(page, 'No').click();
+  await waitIdle(page);
+  await expect(button(page, 'No')).toHaveAttribute('aria-pressed', 'true');
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+
+  await scene.selectOption('placement-modes');
+  await waitIdle(page);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('group', { name: 'Trace path' })).toHaveCount(0);
+  expect((await frame(page)).stats).toMatchObject({ viewMode: 'isometric', edgeHighlight: null });
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toEqual(docked.stats.edgeHighlight);
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+test('keeps edited flowcharts and map placements independent', async ({ page }) => {
+  await openApp(page, preset + '&placement=continuous');
+  const scene = page.getByLabel('Scene preset');
+  await button(page, 'Inner').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
+  await scene.selectOption('mermaid-flowchart');
+  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  await expect(page.getByRole('group', { name: 'Placement' })).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+  const original = await editor.inputValue();
+  await editor.fill(original.replace('Issue refund', 'Send refund'));
+  await button(page, 'Apply').click();
+  await button(page, 'Send refund · C').click();
+  await button(page, 'No → C').click();
+  await waitIdle(page);
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+
+  await scene.selectOption('placement-modes');
+  await waitIdle(page);
+  await expect(editor).toHaveCount(0);
+  await expect(button(page, 'Separated')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { viewMode: 'isometric', edgeHighlight: null },
+  });
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toMatchObject({
+    edgeId: 'Cross',
+    status: 'shown',
+  });
+
+  await scene.selectOption('mermaid-flowchart');
+  await expect(editor).toHaveValue(original);
+  await expect(button(page, 'Clear')).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+});
+
+async function refuseNextMap(page: Page) {
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const scene = args[0];
+      if (scene && typeof scene === 'object' && 'branches' in scene) {
+        engine.setScene = install;
+        args[0] = { ...scene, geometryRevision: -1 };
+      }
+      return Reflect.apply(install, engine, args) as null;
     };
   });
-  await moveAcross(page);
-  const warning = actions(page).getByRole('alert');
-  await expect(warning).toContainText('Unsaved changes.');
-  await named(page, 'Reset placement').click();
-  await expect(warning).toContainText('Cannot clear saved placement.');
-  await expect(warning).toContainText('Unsaved changes.');
-  await position(page, 5, 17, true);
-  expect(await raw(page)).toBeNull();
-  await restore.evaluate((enable) => enable());
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-  await expect(warning).toHaveCount(0);
-  expect((await saved(page)).state.revision).toEqual(2);
+}
+
+test('retains the selection and focus only on the confirmed map after a rejected preset', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await selectMarker(page);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  const old = page.url();
+  const picker = page.getByLabel('Scene preset');
+  const current = () => page.evaluate(() => window.appTrace.scene!.geometryRevision);
+  const revision = await current();
+  // A subscriber may keep a selection on the live map. Rejecting a
+  // different map must never tell it the selection has been cleared.
+  const unsubscribe = await page.evaluateHandle(() => {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      if (!interaction.selection.length) {
+        stop();
+        interaction.select('marker');
+      }
+    });
+    return stop;
+  });
+  await refuseNextMap(page);
+  await picker.selectOption('nested-graph');
+  await expect(page.getByRole('alert')).toBeVisible();
+  expect(page.url()).toBe(old);
+  await waitIdle(page);
+  await unsubscribe.evaluate((stop) => stop());
+  await unsubscribe.dispose();
+  await expect(picker).toHaveValue('placement-modes');
+  expect(await current()).toBe(revision);
+  expect(await page.evaluate(() => window.appTrace.selectionChanges)).toBe(1);
+  expect(await frame(page)).toMatchObject({
+    selection: ['marker'],
+    focusedId: 'marker',
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  await expect(page.getByRole('application')).toHaveAttribute('aria-activedescendant', /.+/);
+  await picker.selectOption('nested-graph');
+  await waitIdle(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await page.evaluate(() => !!window.appTrace.readTarget!('marker'))).toBe(true);
+  expect(await frame(page)).toMatchObject({ selection: [], focusedId: null });
 });
 
-test('keeps the original view read-only when browser storage is inaccessible', async ({ page }) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(window, 'localStorage', {
-      get() {
-        throw new DOMException('Storage denied', 'SecurityError');
-      },
+test('applies a nested theme command to the incoming placement without a second layout', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await button(page, 'Inner').click();
+  await waitIdle(page);
+  const before = await page.evaluate(() => window.appTrace.sceneChanges);
+  await button(page, 'Light').evaluate((light: HTMLButtonElement) => {
+    const stop = window.appTrace.engine!.interaction.subscribe(() => {
+      stop();
+      light.click();
     });
   });
-  await openApp(page, plan + controls);
-  const warning = actions(page).getByRole('alert');
-  await expect(warning).toContainText('Cannot read saved placement.');
-  await expect(named(page, 'Choose destination')).toHaveCount(0);
-  await named(page, 'Reset placement').click();
-  await expect(warning).toContainText('Cannot clear saved placement.');
-  await select(page, points(await frame(page)).roof(1, 1));
-  await page.getByLabel('Scene preset').selectOption('nested-graph');
+  await button(page, 'Continuous').click();
   await waitIdle(page);
-  await expect(actions(page)).toHaveCount(0);
+  await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Continuous')).toHaveAttribute('aria-pressed', 'true');
+  expect(new URL(page.url()).searchParams.get('placement')).toBe('continuous');
+  expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(before + 1);
+  expect((await frame(page)).stats.edgeHighlight?.edgeId).toBe('Inner');
 });
 
-test('keeps summary, alert and focused command visible simultaneously in open Controls at 760×150', async ({
+for (const scene of ['drakon', 'mermaid-flowchart']) {
+  test('rolls back a rejected map requested during an edit in ' + scene, async ({ page }) => {
+    await openApp(page, 'scene=' + scene + '&mode=plan&drawer=controls&motion=reduce');
+    const original = page.url();
+    const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+    if (scene === 'drakon') {
+      await button(page, 'Late').click();
+    } else {
+      await editor.fill((await editor.inputValue()).replace('Issue refund', 'Send refund'));
+    }
+    await refuseNextMap(page);
+    await button(page, 'Light').evaluate((light: HTMLButtonElement, changeTheme) => {
+      const stop = window.appTrace.engine!.interaction.subscribe(() => {
+        stop();
+        history.replaceState(
+          null,
+          '',
+          '?scene=placement-modes&placement=docked&mode=plan&drawer=controls&motion=reduce',
+        );
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        if (changeTheme) {
+          light.click();
+        }
+      });
+    }, scene === 'mermaid-flowchart');
+    await button(page, scene === 'drakon' ? 'Guarded' : 'Apply').click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await waitIdle(page);
+    const actual = new URL(page.url());
+    if (scene === 'mermaid-flowchart') {
+      expect(actual.searchParams.get('night')).toBe('0');
+      actual.searchParams.delete('night');
+      await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+    }
+    expect(actual.href).toBe(original);
+    const picker = page.getByLabel('Scene preset');
+    await expect(picker).toHaveValue(scene);
+    if (scene === 'drakon') {
+      await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+      await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+      await button(page, 'Current').click();
+    } else {
+      await expect(editor).toHaveValue(/Send refund/);
+      await button(page, 'Send refund · C').click();
+    }
+    await button(page, 'Light').click();
+    await waitIdle(page);
+    await expect(picker).toHaveValue(scene);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.readTarget!('gate'))).toBeNull();
+    expect(
+      await page.evaluate(
+        (id) => !!window.appTrace.readTarget!(id),
+        scene === 'drakon' ? 'guard' : 'C',
+      ),
+    ).toBe(true);
+  });
+}
+
+async function rejectPlacedMap(page: Page, previous = 'mermaid-flowchart') {
+  await refuseNextMap(page);
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByLabel('Scene preset')).toHaveValue(previous);
+}
+
+test('returns to the selected DRAKON visit after a rejected map and clears it on a successful switch', async ({
   page,
 }) => {
-  await openApp(page, plan + controls);
-  await moveAcross(page);
-  await select(page, points(await frame(page)).roof(3, 1), 'B');
-  await page.evaluate((name) => localStorage.removeItem(name), key);
-  await page.setViewportSize({ width: 760, height: 150 });
+  await openApp(page, 'scene=drakon&drawer=controls&motion=reduce');
+  await button(page, 'Guarded').click();
+  await button(page, 'Late').click();
+  await page.getByRole('list', { name: 'Visits' }).getByRole('button', { name: 'Load A' }).click();
   await waitIdle(page);
-  await named(page, 'Undo').click();
-  await position(page, 1, 1, false);
-  const choose = named(page, 'Choose destination');
-  await choose.focus();
-  await expect(choose).toBeFocused();
-  const visible = await page.evaluate(() => {
-    const scroll = document.querySelector('.controls-scroll')!.getBoundingClientRect();
-    const summary = document
-      .querySelector('.controls .placement-feedback strong')!
-      .getBoundingClientRect();
-    const alert = document
-      .querySelector('.controls .placement-feedback [role="alert"]')!
-      .getBoundingClientRect();
-    const button = document.activeElement!.getBoundingClientRect();
-    const inside = (rect: DOMRect) =>
-      rect.height > 0 && rect.top >= scroll.top - 0.5 && rect.bottom <= scroll.bottom + 0.5;
-    return {
-      summary: inside(summary),
-      alert: inside(alert),
-      button: inside(button),
+  const before = await frame(page);
+  expect(before).toMatchObject({ selection: ['load'], focusedId: 'load' });
+  await rejectPlacedMap(page, 'drakon');
+  await waitIdle(page);
+  await expect(button(page, 'Guarded')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['load'],
+    focusedId: 'load',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
+  const picker = page.getByLabel('Scene preset');
+  await picker.selectOption('placement-modes');
+  await button(page, 'Docked').click();
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: [],
+    focusedId: null,
+    stats: { edgeHighlight: { edgeId: 'Cross', status: 'shown' } },
+  });
+  await picker.selectOption('drakon');
+  await waitIdle(page);
+  await expect(button(page, 'Before')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, 'Late')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+});
+
+test('keeps the edited sheet usable when a theme change follows a rejected map', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls');
+  const editor = page.getByRole('textbox', { name: 'Mermaid source' });
+  await button(page, 'Issue refund · C').click();
+  await button(page, 'No → C').click();
+  const draft = (await editor.inputValue()).replace('Issue refund', 'Send refund');
+  await editor.fill(draft);
+  await waitIdle(page);
+  const before = await frame(page);
+  await button(page, 'Light').evaluate((light: HTMLButtonElement) => {
+    const engine = window.appTrace.engine!;
+    const install = engine.setScene.bind(engine);
+    engine.setScene = (...args: unknown[]) => {
+      const result = Reflect.apply(install, engine, args) as null;
+      // The restored sheet gets its own interaction controller.
+      const scene = args[0];
+      if (scene && typeof scene === 'object' && 'kind' in scene && scene.kind === 'diagram') {
+        engine.setScene = install;
+        const stop = engine.interaction.subscribe(() => {
+          if (engine.interaction.selection.includes('C')) {
+            stop();
+            light.click();
+          }
+        });
+      }
+      return result;
     };
   });
-  expect(visible).toEqual({ summary: true, alert: true, button: true });
+  await rejectPlacedMap(page);
+  await expect(button(page, 'Light')).toHaveAttribute('aria-pressed', 'true');
+  const url = new URL(page.url());
+  expect(url.searchParams.get('scene')).toBe('mermaid-flowchart');
+  expect(url.searchParams.get('night')).toBe('0');
+  await expect(editor).toHaveValue(draft);
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: 'C',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
+  expect(await page.evaluate(() => !!window.appTrace.readTarget?.('C'))).toBe(true);
+  await button(page, 'Apply').click();
+  await waitIdle(page);
+  await expect(button(page, 'Send refund · C')).toBeVisible();
 });
 
-test('keeps Harbor usable across pre-event context loss, pack switch with nested error, and foreign error', async ({
+test('resumes reading at the selection without keyboard focus after a rejected map', async ({
   page,
 }) => {
-  // 1. Pre-event loseContext() synchronously before switching preset to placement.
-  await openApp(page, 'scene=prisms-100&mode=plan&drawer=controls');
-  const extension = await page.evaluateHandle(() => {
-    const [gl] = window.appTrace.contexts;
-    const ext = gl!.getExtension('WEBGL_lose_context')!;
-    ext.loseContext();
-    const select = document.querySelector<HTMLSelectElement>('select')!;
-    select.value = 'placement';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    return ext;
+  await page.setViewportSize({ width: 390, height: 700 });
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls&motion=reduce');
+  await button(page, 'Issue refund · C').press('Enter');
+  await page.getByRole('application').press('Escape');
+  await button(page, 'Controls').press('Enter');
+  await waitIdle(page);
+  const before = await frame(page);
+  expect(before).toMatchObject({ selection: ['C'], focusedId: null });
+  await rejectPlacedMap(page);
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: null,
+    origin: before.origin,
   });
-  await page.waitForTimeout(80);
+});
+
+test('recovers the reading state when a map is rejected during context loss', async ({ page }) => {
+  await openApp(page, 'scene=mermaid-flowchart&drawer=controls&motion=reduce');
+  await button(page, 'Issue refund · C').click();
+  await button(page, 'No → C').click();
+  await waitIdle(page);
+  const before = await frame(page);
+  const extension = await page.evaluateHandle(() => {
+    const [context] = window.appTrace.contexts;
+    return context!.getExtension('WEBGL_lose_context')!;
+  });
+  await extension.evaluate((ext) => ext.loseContext());
+  await page.waitForFunction(() => window.appTrace.states.at(-1) === 'lost');
+  await rejectPlacedMap(page);
   await extension.evaluate((ext) => ext.restoreContext());
-  await expect
-    .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
-    .toBe('ready');
-  await page.evaluate(() => {
+  await page.waitForFunction(() => window.appTrace.states.at(-1) === 'ready');
+  const loss = await page.evaluate(() => {
     const trace = window.appTrace;
     const [gl] = trace.contexts;
+    const unexpected = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+    const count = trace.losses;
     trace.losses = 0;
-    trace.errors = trace.errors.filter((error) => error !== gl!.CONTEXT_LOST_WEBGL);
+    trace.errors.length = 0;
+    return { count, unexpected };
   });
+  expect(loss).toEqual({ count: 1, unexpected: [] });
   await waitIdle(page);
-  await expect(actions(page)).toHaveCount(1);
-  await expect(named(page, 'Link')).toBeEnabled();
-  await position(page, 1, 1, false);
-
-  // 2. Saved revision 1 + nested setWorldPack during bufferData + nested PlacementError stays revision 1 with Undo.
-  await moveAcross(page);
-  const record = await raw(page);
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('prisms-100');
-  await waitIdle(page);
-  await page.evaluate(
-    ({ snapshot, wrongKey, pack }) => {
-      const engine = window.appTrace.engine!;
-      const [gl] = window.appTrace.contexts;
-      const write = gl!.bufferData.bind(gl);
-      Object.defineProperty(gl!, 'bufferData', {
-        configurable: true,
-        value(...args: Parameters<typeof write>) {
-          write(...args);
-          if (!engine.placement) {
-            return;
-          }
-          Object.defineProperty(gl!, 'bufferData', { value: write });
-          engine.setWorldPack(pack);
-          const stop = engine.interaction.subscribe(() => {
-            stop();
-            engine.setScene(snapshot, {
-              placement: {
-                baseKey: wrongKey,
-                initial: engine.placement!.save(),
-                canMove: () => true,
-              },
-            });
-          });
-        },
-      });
-    },
-    { snapshot: foreignHarbor(), wrongKey: 'incompatible-nested-key', pack: Prisms },
-  );
-  await preset.selectOption('placement');
-  await position(page, 5, 17, true);
-  await expect(named(page, 'Undo')).toBeEnabled();
-  expect(await raw(page)).toBe(record);
-
-  // 3. Foreign grid replacing Harbor during bufferData + foreign subscriber PlacementError must not clobber foreign editor.
-  await preset.selectOption('prisms-100');
-  await waitIdle(page);
-  const foreignCheck = await page.evaluateHandle(
-    ({ snapshot }) => {
-      const engine = window.appTrace.engine!;
-      const [gl] = window.appTrace.contexts;
-      let foreign: PlacementEditor | null = null;
-      const write = gl!.bufferData.bind(gl);
-      Object.defineProperty(gl!, 'bufferData', {
-        configurable: true,
-        value(...args: Parameters<typeof write>) {
-          write(...args);
-          if (!engine.placement) {
-            return;
-          }
-          Object.defineProperty(gl!, 'bufferData', { value: write });
-          const saved = engine.placement.save();
-          const stop = engine.interaction.subscribe(() => {
-            stop();
-            engine.setScene(snapshot, {
-              placement: {
-                baseKey: 'incompatible-foreign-key',
-                initial: saved,
-                canMove: () => true,
-              },
-            });
-          });
-          foreign = engine.setScene(snapshot, {
-            placement: {
-              baseKey: saved.baseKey,
-              initial: saved,
-              canMove: () => true,
-            },
-          });
-        },
-      });
-      return () => ({
-        withdrawn: engine.placement === null,
-        revision: foreign?.revision ?? -1,
-      });
-    },
-    { snapshot: foreignHarbor() },
-  );
-  await preset.selectOption('placement');
-  await expectWithdrawn(page, record);
-  expect(await foreignCheck.evaluate((read) => read())).toEqual({ withdrawn: true, revision: 1 });
+  await expect(button(page, 'No → C')).toHaveAttribute('aria-pressed', 'true');
+  expect(await frame(page)).toMatchObject({
+    selection: ['C'],
+    focusedId: 'C',
+    origin: before.origin,
+    stats: { submittedInstances: before.stats.submittedInstances },
+  });
 });
 
-test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({
-  page,
-}) => {
-  await page.addInitScript(() => {
-    const real = window.localStorage;
-    let denied = true;
-    Object.defineProperty(window, 'localStorage', {
-      configurable: true,
-      get() {
-        if (denied) {
-          throw new DOMException('Storage denied', 'SecurityError');
-        }
-        return real;
+for (const mode of ['plan', 'isometric'] as const) {
+  test(`keeps a hidden route and limits focus restoration to one placement in ${mode}`, async ({
+    page,
+  }) => {
+    await openApp(page, preset + '&placement=docked&mode=' + mode);
+    await expect(button(page, 'Docked')).toHaveAttribute('aria-pressed', 'true');
+    await selectMarker(page);
+    await button(page, 'Inner').click();
+    const status = page.getByRole('group', { name: 'Highlight edge' }).getByRole('status');
+    const label = 'Inner · marker.south → tower.entry · ';
+    await expect(status).toHaveText(label + 'shown');
+    async function collapse() {
+      expect(await zoomTo(page, 0.25)).toMatchObject({
+        selection: ['marker'],
+        focusedId: 'root',
+        stats: {
+          viewMode: mode,
+          detail: 'summary',
+          edgeHighlight: { edgeId: 'Inner', status: 'hidden' },
+        },
+      });
+      await expect(button(page, 'Inner')).toHaveAttribute('aria-pressed', 'true');
+      await expect(status).toHaveText(label + 'hidden');
+    }
+    for (const reject of [false, true]) {
+      await collapse();
+      if (reject) {
+        await refuseNextMap(page);
+        await page.getByLabel('Scene preset').selectOption('nested-graph');
+        await expect(page.getByRole('alert')).toBeVisible();
+        await waitIdle(page);
+      }
+      expect(await zoomTo(page, 12)).toMatchObject({
+        selection: ['marker'],
+        focusedId: 'marker',
+        stats: { detail: 'full', edgeHighlight: { edgeId: 'Inner', status: 'shown' } },
+      });
+      await page.getByRole('application').press('Enter');
+      await expect.poll(async () => (await frame(page)).selection).toEqual(['marker']);
+    }
+    await collapse();
+    await button(page, 'Separated').click();
+    await expect(status).toHaveText(label + 'shown');
+    await waitIdle(page);
+    expect(new URL(page.url()).searchParams.has('placement')).toBe(false);
+    expect(await page.evaluate(() => window.appTrace.sceneChanges)).toBe(2);
+    expect(await frame(page)).toMatchObject({
+      selection: ['marker'],
+      focusedId: 'root',
+      stats: {
+        viewMode: mode,
+        detail: 'full',
+        edgeHighlight: { edgeId: 'Inner', status: 'shown' },
       },
     });
-    (window as unknown as { __restoreStorage: () => void }).__restoreStorage = () => {
-      denied = false;
-    };
   });
-  await openApp(page, plan + controls);
-  const warning = actions(page).getByRole('alert');
-  await expect(warning).toContainText('Cannot read saved placement.');
-  await page.evaluate((name) => {
-    (window as unknown as { __restoreStorage: () => void }).__restoreStorage();
-    window.localStorage.setItem(name, '{"newer":true}');
-  }, key);
-  await named(page, 'Reset placement').click();
-  await expect(warning).toContainText('Saved placement changed. Reload to use the latest layout.');
-  expect(await raw(page)).toBe('{"newer":true}');
+}
+
+function holdRequests(page: Page, kind: 'part' | 'edge') {
+  return page.evaluateHandle((kind) => {
+    const read = window.fetch.bind(window);
+    const pending: AbortSignal[] = [];
+    const match = kind === 'edge' ? /\/held\.json$/ : /\/precomputed\/[1-9]\d*\.bin$/;
+    window.fetch = (url, init) => {
+      if (typeof url === 'string' && match.test(url) && init?.signal) {
+        const signal = init.signal;
+        pending.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      return read(url, init);
+    };
+    return pending;
+  }, kind);
+}
+
+test('keeps loading the map root when Back rejects a placed scene', async ({ page }) => {
+  await openApp(page, 'scene=placement-modes&placement=docked&drawer=assets&motion=reduce');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Controls').click();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const root = '**/assets/precomputed/0.bin';
+  let reads = 0;
+  await page.route(root, async (route) => {
+    reads++;
+    await pending;
+    await route.fallback();
+  });
+  const picker = page.getByLabel('Scene preset');
+  await picker.selectOption('precomputed');
+  await expect.poll(() => reads).toBe(1);
+  const original = page.url();
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await expect(picker).toHaveValue('precomputed');
+  expect(page.url()).toBe(original);
+  release();
+  await waitForMapDetails(page);
+  await waitIdle(page);
+  await expect(page.getByLabel('Edge ID')).toBeEnabled();
+  expect(reads).toBe(1);
+});
+
+test('keeps the active map and its lookup when Back rejects a different drawer and scene', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=placement-modes&placement=docked&drawer=assets&motion=reduce');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  await button(page, 'Controls').click();
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  const field = page.getByLabel('Edge ID');
+  await field.fill('e13');
+  await field.press('Enter');
+  const row = button(page, 'e13 · n1.door1 → n13.door13');
+  await row.click();
+  await expect(page.getByText('Last frame · e13 · shown')).toBeVisible();
+  const original = page.url();
+  const held = await holdRequests(page, 'edge');
+  await field.fill('held');
+  await field.press('Enter');
+  await expect(page.getByText('Loading edges…')).toBeVisible();
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await waitIdle(page);
+  expect(page.url()).toBe(original);
+  expect(await held.evaluate((signals) => signals.map((s) => s.aborted))).toEqual([false]);
+  await expect(field).toHaveValue('held');
+  await expect(row).toBeVisible();
+  await expect(button(page, 'Go to n13')).toBeEnabled();
+  await button(page, 'Off').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toBeNull();
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(button(page, 'Separated')).toBeVisible();
+  expect(await held.evaluate((signals) => signals.map((s) => s.aborted))).toEqual([true]);
+  await held.dispose();
+});
+
+test('returns from Assets to a placed graph while map parts are still loading', async ({
+  page,
+}) => {
+  await openApp(page, preset + '&placement=docked');
+  await page.evaluate(() => history.pushState(null, '', location.href));
+  const held = await holdRequests(page, 'part');
+  await page.getByLabel('Scene preset').selectOption('precomputed');
+  await button(page, 'Assets').click();
+  await page.waitForFunction(() => window.appTrace.previews.length > 0);
+  await expect.poll(() => held.evaluate((reads) => reads.length)).toBeGreaterThan(0);
+
+  await page.goBack();
+  await expect(button(page, 'Docked')).toHaveAttribute('aria-pressed', 'true');
+  expect(await held.evaluate((reads) => reads.every((signal) => signal.aborted))).toBe(true);
+  expect(await page.evaluate(() => window.appTrace.previews.length)).toBe(0);
+  await button(page, 'Cross').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toMatchObject({
+    edgeId: 'Cross',
+    status: 'shown',
+  });
 });

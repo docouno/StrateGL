@@ -32,6 +32,27 @@ function example() {
   return { graph, source, overview, wire };
 }
 
+it('omits empty topology from the wire and rejects unsupported snapshot data', () => {
+  const { source, wire } = example();
+  expect(wire.snapshot).not.toHaveProperty('leaves');
+  expect(wire.snapshot).not.toHaveProperty('branches');
+  const result = drain(fromWire(wire, source));
+  if (result.phase !== 'complete') {
+    throw new Error('Expected full snapshot');
+  }
+  expect(result.snapshot).toMatchObject({ schemaVersion: 5, leaves: [], branches: [] });
+  for (const fields of [{ schemaVersion: 4 }, { leaves: [] }, { branches: [{ mode: 'docked' }] }]) {
+    const snapshot = { ...wire.snapshot };
+    Object.assign(snapshot, fields);
+    expect(() => drain(fromWire({ ...wire, snapshot }, source))).toThrow(/snapshot schema/);
+  }
+  Object.assign(result.snapshot, { branches: [{ mode: 'continuous' }] });
+  expect(() => toWire(result)).toThrow(/snapshot schema/);
+  expect(() => drain(verifyWorkerDelivery(result, source, {}, heightsMetaFor(source)))).toThrow(
+    /graph snapshot/,
+  );
+});
+
 it('reuses captured records for detail while keeping host and overview data independent', () => {
   const { graph, source, overview, wire } = example();
   const result = drain(fromWire(wire, source));

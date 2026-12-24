@@ -8,7 +8,7 @@ import { PerfMonitor } from './perf-monitor.js';
 function renderHud(monitor: PerfMonitor) {
   function Hud() {
     const [expanded, onExpandedChange] = useState(false);
-    return createElement(PerfHud, { monitor, graph: null, expanded, onExpandedChange });
+    return createElement(PerfHud, { monitor, source: null, expanded, onExpandedChange });
   }
   return render(createElement(Hud));
 }

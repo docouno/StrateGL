@@ -215,7 +215,7 @@ export function buildTargetIndex(
     view: undefined,
     ...(validated
       ? { snapshot, ...validated }
-      : validateSceneSnapshot(snapshot, { targetsOnly: true })),
+      : validateSceneSnapshot(snapshot, { targetsOnly: 'interaction' })),
     ...(validated?.base && { placementRevision: 0 }),
   };
 }
@@ -477,10 +477,11 @@ function peakBounds(peak: SummaryPeak): Bounds {
   });
 }
 
-function peakTarget(peak: SummaryPeak): InteractionTarget {
+function peakTarget(peak: SummaryPeak, geometryRevision: number): InteractionTarget {
   const { id, fragmentId, fragmentIndex, containerId, landmarkKind: kind } = peak;
   const object = {
     storage: 'snapshot' as const,
+    geometryRevision,
     id,
     fragmentId,
     fragmentIndex,
@@ -576,6 +577,7 @@ export function targetFor(
     const fragment = snapshot.fragments[fi]!;
     return Object.freeze({
       storage: 'snapshot',
+      geometryRevision: snapshot.geometryRevision,
       kind: 'container',
       id,
       parentId: container.parentId,
@@ -586,7 +588,7 @@ export function targetFor(
   }
 
   if (index.peak) {
-    return peakTarget(index.peak);
+    return peakTarget(index.peak, snapshot.geometryRevision);
   }
   assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
@@ -604,6 +606,7 @@ export function targetFor(
   if (kind === 'landmarks') {
     return Object.freeze({
       storage: 'snapshot',
+      geometryRevision: snapshot.geometryRevision,
       kind: 'landmark',
       id,
       landmarkKind: landmarkKind(snapshot, columns, row),
@@ -616,6 +619,7 @@ export function targetFor(
   }
   return Object.freeze({
     storage: 'snapshot',
+    geometryRevision: snapshot.geometryRevision,
     kind: 'node',
     id,
     containerId,

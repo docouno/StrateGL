@@ -77,6 +77,7 @@ type ContainerLocation = { readonly kind: 'container' } & (
 );
 
 export type InteractionTarget = TargetBounds &
+  ({ readonly storage: 'snapshot'; readonly geometryRevision: number } | PyramidCarrier) &
   (
     | (ObjectLocation & { readonly containerId: string; readonly fragmentId: string })
     | (ContainerLocation & {

@@ -25,7 +25,7 @@ function validSite(row: Box, leaf: LayoutLeaf | null): boolean {
     return false;
   }
   // A partial publication only attests the dense prefix produced by layoutGraph.
-  const slot = routingSlot(grid, row);
+  const slot = routingSlot(grid, row.u, row.v);
   return (
     grid.u > leaf.u &&
     grid.v > leaf.v &&
@@ -357,6 +357,8 @@ export class PyramidTrace {
       source.portId,
       endpoint(store, target),
       target.portId,
+      source.entityId,
+      target.entityId,
     );
     return points && { edgeId: current!.id, points };
   }

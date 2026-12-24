@@ -13,7 +13,7 @@ import {
 } from './summary-partition.js';
 import { stableSort } from './summary-sort.js';
 import type { SummaryRegion } from './summary.js';
-import { readValidBounds } from './validate-snapshot.js';
+import { checkPrimaryBounds, readValidBounds } from './validate-snapshot.js';
 
 export interface SummarySource {
   readonly fragments: readonly PackedFragment[];
@@ -107,14 +107,7 @@ function checkedPrimaryHeight(fragment: PackedFragment): number {
   checkGridBox(fragment);
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
-  check(
-    bounds.minU <= fragment.u &&
-      bounds.minV <= fragment.v &&
-      bounds.minZ === 0 &&
-      bounds.maxU >= fragment.u + fragment.spanU &&
-      bounds.maxV >= fragment.v + fragment.spanV,
-    'Summary bounds exclude the primary fragment',
-  );
+  checkPrimaryBounds(bounds, fragment);
   return bounds.maxHeightZ;
 }
 

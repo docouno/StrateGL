@@ -151,3 +151,104 @@ it.each([100, 10_000])(
     expect(end.mock.calls).toEqual([['n0'], ['n1'], ['n0']]);
   },
 );
+
+it.each(['continuous', 'docked'] as const)(
+  'moves, routes through contacts, and restores in %s placement mode',
+  (mode) => {
+    const layout = layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'left', parentId: 'root' },
+          { id: 'right', parentId: 'root' },
+        ],
+        nodes: [
+          { id: 'a0', containerId: 'left', attributes: { metric: 0 } },
+          {
+            id: 'a1',
+            containerId: 'left',
+            attributes: { metric: 1 },
+            ports: [{ id: 'south', side: 'vMax', u: 0.5, v: 1, z: 0 }],
+          },
+          { id: 'a2', containerId: 'left', attributes: { metric: 0 } },
+          { id: 'b0', containerId: 'right', attributes: { metric: 0 } },
+          {
+            id: 'b1',
+            containerId: 'right',
+            attributes: { metric: 1 },
+            ports: [{ id: 'north', side: 'vMin', u: 0.5, v: 0, z: 0 }],
+          },
+          { id: 'b2', containerId: 'right', attributes: { metric: 0 } },
+        ],
+        landmarks: [],
+        edges: [
+          {
+            id: 'cross',
+            source: { entityId: 'a1', portId: 'south' },
+            target: { entityId: 'b1', portId: 'north' },
+            directed: true,
+          },
+        ],
+      },
+      { placementMode: () => mode, minFreeSlots: 4 },
+    );
+    const snapshot = packScene(layout);
+    const binding = prepareScene(snapshot, world, 'mode-' + mode, {
+      routing: true,
+      placement: { baseKey: 'mode-' + mode, canMove: () => true },
+      lod: { maxInstances: 2_048 },
+    });
+    const routing = binding.routing!;
+    const before = prepareHighlight(routing, binding.targets, 'cross', Infinity);
+    expect(before.doors?.size ?? 0).toBe(mode === 'docked' ? 1 : 0);
+    const leftLeaf = layout.leaves.find((leaf) => leaf.logicalContainerId === 'left')!;
+    const leftOrigin = routing.ends.get('left')!;
+    const targetSlot = {
+      explicitContainerId: 'left',
+      localU: leftLeaf.grid!.u - leftOrigin.u + 2,
+      localV: leftLeaf.grid!.v - leftOrigin.v + 2,
+    };
+    const draft = binding.placement!.move('a1', targetSlot);
+    if (typeof draft === 'string') {
+      throw new Error(draft);
+    }
+    const movedEdge = prepareMovedHighlight(
+      routing,
+      binding.targets,
+      before,
+      'a1',
+      draft.point,
+      Infinity,
+    );
+    moveRouteEnd(routing, 'a1', draft.point);
+    draft.commit();
+    const movedRoute = routeEdgePath(routing, 'cross');
+    expect(movedRoute.route).toBeDefined();
+    expect(movedEdge.doors?.size ?? 0).toBe(mode === 'docked' ? 1 : 0);
+    const saved = binding.placement!.save();
+    expect(saved.revision).toBe(1);
+    expect(saved.patch.nodePins).toEqual([{ nodeId: 'a1', ...targetSlot }]);
+
+    const reopened = prepareScene(packScene(layout), world, 'reopen-' + mode, {
+      routing: true,
+      placement: { baseKey: 'mode-' + mode, initial: saved, canMove: () => true },
+      lod: { maxInstances: 2_048 },
+    });
+    expect(routeEdgePath(reopened.routing!, 'cross').route).toEqual(movedRoute.route);
+    expect(
+      prepareHighlight(reopened.routing!, reopened.targets, 'cross', Infinity).doors?.size ?? 0,
+    ).toBe(mode === 'docked' ? 1 : 0);
+    expect(reopened.docked?.size ?? 0).toBe(binding.docked?.size ?? 0);
+    expect(reopened.docked?.size ?? 0).toBeGreaterThanOrEqual(mode === 'docked' ? 2 : 0);
+    const undo = reopened.placement!.undo(draft.transaction);
+    if (typeof undo === 'string') {
+      throw new Error(undo);
+    }
+    moveRouteEnd(reopened.routing!, 'a1', undo.point);
+    undo.commit();
+    const baseRoute = createEdgeRouter(layout).route('cross');
+    expect(routeEdgePath(reopened.routing!, 'cross').route).toEqual(
+      baseRoute.status === 'routed' ? baseRoute.route : undefined,
+    );
+  },
+);

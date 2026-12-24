@@ -4,8 +4,36 @@ import { stride } from './labels-geometry.js';
 import { destinationAnchors, namedMap } from './packet-names.js';
 import { openTrace, traceGraph, traceRows } from './trace-fixture.js';
 
+// Both cuts cross the v=16 chunk seam once. The summary line takes
+// five spans around B to enter from above. The exact line to n13 needs
+// just three, with a clear approach along u=6.5 and a turn above n13.
+// The right-hand port on n14 adds a fourth span.
+const portalCost = 5 + 1;
+const fullCost = 3 + 1;
+const cornerCost = 4 + 1;
+
 function referencePaths() {
-  const router = createEdgeRouter(layoutGraph(traceGraph()));
+  // While B is missing both edges end at its temporary entrance. Model
+  // that endpoint as a named container port in the headless reference.
+  const graph = traceGraph();
+  const router = createEdgeRouter(
+    layoutGraph({
+      ...graph,
+      containers: graph.containers.map((c) =>
+        c.id === 'B' ? { ...c, ports: [{ id: 'entrance', side: 'vMin', u: 0.5, v: 0, z: 0 }] } : c,
+      ),
+      edges: [
+        ...graph.edges,
+        {
+          id: 'portal',
+          directed: true,
+          weight: 0,
+          source: { entityId: 'n1', portId: 'door1' },
+          target: { entityId: 'B', portId: 'entrance' },
+        },
+      ],
+    }),
+  );
   function route(id: string) {
     const result = router.route(id);
     if (result.status !== 'routed') {
@@ -15,17 +43,21 @@ function referencePaths() {
   }
   const first = route('e13');
   const last = route('e14');
-  const entrance = first.findIndex((p) => p.u === 2.5 && p.v === 1.5);
-  expect(entrance).toBeGreaterThan(0);
-  expect(first[0]).toEqual({ u: 6.5, v: 19 });
-  expect(first[entrance + 1]).toEqual({ u: 2.5, v: 2.5 });
-  expect(last.slice(0, entrance + 2)).toEqual(first.slice(0, entrance + 2));
+  const portal = route('portal');
+  for (const path of [portal, first, last]) {
+    expect(path[0]).toEqual({ u: 6.5, v: 19 });
+  }
+  expect(portal.at(-1)).toEqual({ u: 2.5, v: 2 });
+  // Only the temporary path follows B's left side.
+  for (const path of [first, last]) {
+    expect(Math.min(...path.map((p) => p.u))).toBeGreaterThan(4);
+  }
   expect(first.at(-1)).toEqual({ u: 5.5, v: 3 });
   expect(last.slice(-2)).toEqual([
     { u: 8.5, v: 3 },
     { u: 8, v: 3 },
   ]);
-  return { first, last, common: [...first.slice(0, entrance + 1), { u: 2.5, v: 2 }] };
+  return { first, last, portal };
 }
 
 for (const dpr of [1, 2]) {
@@ -33,7 +65,7 @@ for (const dpr of [1, 2]) {
     test.use({ deviceScaleFactor: dpr });
     for (const mode of ['plan', 'isometric'] as const) {
       test(
-        'extends a single shared entrance to the chosen named port in ' + mode,
+        'replaces the shared entrance route with the chosen named port route in ' + mode,
         async ({ page }) => {
           const paths = referencePaths();
           const target = await openTrace(page, { mode }, true);
@@ -55,8 +87,9 @@ for (const dpr of [1, 2]) {
                 const [r, g, b] = pixel(x, y);
                 return r! > 210 && g! < 45 && b! > 210;
               }
-              function gaps(path: typeof paths.first) {
-                let misses = 0;
+              function scan(path: typeof paths.first) {
+                let misses = 0,
+                  tail = 0;
                 for (let i = 1; i < path.length; i++) {
                   const a = path[i - 1]!,
                     b = path[i]!;
@@ -67,18 +100,22 @@ for (const dpr of [1, 2]) {
                     end = point(b.u, b.v);
                   const cap = Math.ceil(n / Math.hypot(start.x - end.x, start.y - end.y));
                   for (let j = i === 1 ? cap : 0; j <= n - (i === path.length - 1 ? cap : 0); j++) {
-                    if (!accent(a.u + ((b.u - a.u) * j) / n, a.v + ((b.v - a.v) * j) / n)) {
+                    const u = a.u + ((b.u - a.u) * j) / n;
+                    if (!accent(u, a.v + ((b.v - a.v) * j) / n)) {
                       misses++;
+                    } else if (u <= 2.5) {
+                      tail++;
                     }
                   }
                 }
-                return misses;
+                return { misses, tail };
               }
               function show(edge: typeof first | null) {
                 const start = trace.writes.length;
                 map.setEdgeHighlight(edge);
                 const id = engine.highlightedEdgeId;
                 const frame = step();
+                const portal = scan(paths.portal);
                 return {
                   id,
                   highlight: frame.edgeHighlight,
@@ -91,7 +128,8 @@ for (const dpr of [1, 2]) {
                   focus: interaction.focusedId,
                   visible: ['n1', 'n12', 'n13', 'n14'].map((id) => !!interaction.getTarget(id)),
                   writes: trace.writes.length - start,
-                  missing: [gaps(paths.common), gaps(paths.first), gaps(paths.last)],
+                  missing: [portal.misses, scan(paths.first).misses, scan(paths.last).misses],
+                  tail: portal.tail,
                   ends: [accent(5.5, 2.85), accent(8.35, 3)],
                 };
               }
@@ -138,12 +176,21 @@ for (const dpr of [1, 2]) {
                 submitted: frame.actual,
               });
               if (id) {
+                const cost = !exact ? portalCost : id === 'e13' ? fullCost : cornerCost;
+                expect(frame.actual).toBe(list[2]!.actual + cost);
+              }
+              if (id && !exact) {
                 expect(frame.missing[0]).toBe(0);
-                if (exact) {
-                  expect(frame.missing[id === 'e13' ? 1 : 2]).toBe(0);
-                }
+                expect(frame.tail).toBeGreaterThan(100);
               } else {
+                expect(frame.tail).toBe(0);
                 expect(frame.missing[0]).toBeGreaterThan(100);
+                if (id) {
+                  expect(frame.missing[id === 'e13' ? 1 : 2]).toBe(0);
+                } else {
+                  expect(frame.missing[1]).toBeGreaterThan(100);
+                  expect(frame.missing[2]).toBeGreaterThan(100);
+                }
               }
               expect(frame.ends).toEqual([exact && id === 'e13', exact && id === 'e14']);
             }
@@ -270,10 +317,6 @@ for (const mode of ['plan', 'isometric'] as const) {
           [0.75, 'b'],
         ]),
       );
-      const portalCost = on[0]!.actual - off[0]!.actual;
-      const fullCost = on.at(-2)!.actual - off.at(-2)!.actual;
-      expect(portalCost).toBeGreaterThan(0);
-      expect(fullCost).toBeGreaterThan(portalCost);
       const glyphUVs = (rows: number[]) =>
         rows.filter((_, i) => i >= 2 * stride && i % stride >= 6 && i % stride < 10);
       for (const [i, sample] of on.entries()) {
@@ -391,6 +434,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         const { baseline, short, fits } = result;
         const status = exact ? 'shown' : 'portal';
         expect(baseline.status).toBe(status);
+        expect(baseline.actual).toBe(baseline.mandatory + (exact ? fullCost : portalCost));
         expect(baseline.writes).toBeGreaterThan(0);
         expect(short).toMatchObject({
           status: 'budget',

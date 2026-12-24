@@ -18,7 +18,12 @@ import { PlacementActions, PlacementFeedback } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type SourceState, type WorkbenchSession } from './session.js';
+import {
+  openSession,
+  type SettingsAction,
+  type SourceState,
+  type WorkbenchSession,
+} from './session.js';
 import { FollowAddress } from './ReviewControls.js';
 import { planStatus, type Plan } from './plan-view.js';
 import {
@@ -32,8 +37,8 @@ import {
 // Leave room for both the 350 px drawer and the metrics table.
 const sideBySideWidth = 600;
 
-function visibleDrawer({ drawer }: Settings, failed: boolean) {
-  return failed && drawer === 'assets' ? 'closed' : drawer;
+function visibleDrawer({ drawer }: Settings, controlsOnly: boolean) {
+  return controlsOnly && drawer === 'assets' ? 'closed' : drawer;
 }
 
 // Keep the sheet in the button's own closure. A benchmark report can
@@ -76,6 +81,23 @@ function writeLocation(settings: Settings) {
     '',
     location.pathname + serializeSettings(settings) + location.hash,
   );
+}
+
+function updateSettings(previous: Settings, patch: Partial<Settings>, mapMode: Settings['mode']) {
+  const next = { ...previous, ...patch };
+  if (isPlan(next.scene)) {
+    next.mode = 'plan';
+  } else if (isPlan(previous.scene) && !patch.mode) {
+    next.mode = mapMode;
+  }
+  if (next.scene !== 'placement-modes') {
+    next.placement = defaultSettings.placement;
+  }
+  if (next.scene !== 'placement') {
+    next.edit = defaultSettings.edit;
+    next.lod = defaultSettings.lod;
+  }
+  return next;
 }
 
 // Changing presets can put a new control under a finger, even when
@@ -132,9 +154,12 @@ export function Workbench({
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [source, setSource] = useState<SourceState>(null);
+  const restoreFailed = source?.kind === 'restore-failed';
+  const controlsOnly = failed || restoreFailed;
   const graph = source?.kind === 'graph' ? source.state : null;
   const mapState = source?.kind === 'precomputed' ? source.state : null;
   const [settings, setSettings] = useState(() => parseSettings(location.search));
+  const [fitDrawer, setFitDrawer] = useState<Settings['drawer'] | null>(null);
   const latest = useRef(settings);
   const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -150,6 +175,71 @@ export function Workbench({
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
+  const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
+  const applying = useRef(false);
+
+  // Root reads and cancellations can synchronously navigate again. Compare
+  // each request against the last installed scene, including on failure.
+  const applyPending = useCallback((target: WorkbenchSession) => {
+    // Keep ownership here until the sheet edit finishes. A queued
+    // navigation can still fail when the engine installs the map.
+    const queue = pending.current;
+    if (applying.current || !queue.length || target.editing) {
+      return;
+    }
+    applying.current = true;
+    setError(null);
+    try {
+      while (queue.length) {
+        // A rejected navigation must neither discard a separate control
+        // nor be retried by it. Resolve each command against its predecessor.
+        const { patch, action } = queue.shift()!;
+        const next = updateSettings(latest.current, patch, mapMode.current);
+        try {
+          // Only the overview measures the incoming panel. Keep its contents
+          // and the live map's commands mounted until installation succeeds.
+          if (
+            next.scene === 'drakon' &&
+            (action !== 'change' || latest.current.scene !== 'drakon')
+          ) {
+            flushSync(() => setFitDrawer(next.drawer));
+          }
+          target.apply(next, action);
+          latest.current = next;
+          if (!isPlan(next.scene)) {
+            mapMode.current = next.mode;
+          }
+          if (!queue.length && (action === 'change' || isPlan(next.scene))) {
+            writeLocation(next);
+          }
+        } catch (failure) {
+          let message = errorMessage(failure);
+          if (action === 'restore' && patch !== latest.current) {
+            // The benchmark replaced the live scene. Try the accepted
+            // settings if the deferred navigation was rejected.
+            try {
+              target.apply(latest.current, 'restore');
+            } catch (restoreFailure) {
+              message = errorMessage(restoreFailure);
+            }
+          }
+          // A nested control can defer the previous write. Preserve an
+          // already matching URL verbatim.
+          if (
+            !queue.length &&
+            serializeSettings(parseSettings(location.search)) !== serializeSettings(latest.current)
+          ) {
+            writeLocation(latest.current);
+          }
+          setError(message);
+        }
+      }
+    } finally {
+      applying.current = false;
+      setFitDrawer(null);
+      setSettings(latest.current);
+    }
+  }, []);
 
   const notice =
     source && 'error' in source && (source.kind !== 'diagram' || 'trace' in source)
@@ -162,68 +252,52 @@ export function Workbench({
     }
   }, [notice]);
 
-  const updateSettings = useCallback(
-    (next: Settings, action: 'change' | 'navigate') => {
-      const previous = latest.current;
-      // A blur listener can navigate or change the incoming visit's theme.
-      latest.current = next;
-      if (action === 'change' || isPlan(next.scene)) {
-        writeLocation(next);
-      }
-      if (next.drawer !== previous.drawer || next.scene !== previous.scene) {
-        blurEditor(panel.current);
-        if (latest.current !== next) {
-          return;
-        }
-      }
-      // Both the automatic fit and a step command can measure the drawer
-      // synchronously while applying the incoming settings.
-      if (next.drawer !== previous.drawer) {
-        flushSync(() => setSettings(next));
-      } else {
-        setSettings(next);
-      }
-      if (latest.current === next && !measurement.current) {
-        session?.apply(next, action);
-      }
-    },
-    [session],
-  );
-
   const change = useCallback(
-    (patch: Partial<Settings>) => {
-      if (measurement.current) {
+    (patch: Partial<Settings>, action: SettingsAction = 'change') => {
+      if (measurement.current && action !== 'navigate') {
         return;
       }
-      const previous = latest.current;
-      const next = { ...previous, ...patch };
-      if (isPlan(next.scene)) {
-        next.mode = 'plan';
-      } else {
-        if (isPlan(previous.scene) && !patch.mode) {
-          next.mode = mapMode.current;
+      // Keep the panel usable while a failed restore is awaiting a retry.
+      if (failed || (restoreFailed && action === 'change' && patch.drawer !== undefined)) {
+        const next = updateSettings(latest.current, patch, mapMode.current);
+        if (failed && action === 'navigate') {
+          session?.apply(next, action);
         }
-        mapMode.current = next.mode;
+        latest.current = next;
+        setSettings(next);
+        if (action === 'change' || isPlan(next.scene)) {
+          writeLocation(next);
+        }
+        return;
       }
-      if (patch.scene && patch.scene !== 'placement') {
-        next.edit = defaultSettings.edit;
-        next.lod = defaultSettings.lod;
+      if (measurement.current) {
+        // Only the final history location survives a cancelled benchmark.
+        pending.current.length = 0;
       }
-      updateSettings(next, 'change');
+      pending.current.push({ patch, action });
+      if (
+        (patch.drawer !== undefined && patch.drawer !== latest.current.drawer) ||
+        (patch.scene !== undefined && patch.scene !== latest.current.scene)
+      ) {
+        blurEditor(panel.current);
+      }
+      if (session && !measurement.current) {
+        applyPending(session);
+      }
     },
-    [updateSettings],
+    [applyPending, failed, restoreFailed, session],
   );
 
   const returnFocus = useCallback(() => {
-    const target = failed ? controlsButton.current : session?.surface;
+    const target = controlsOnly ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
-  }, [failed, session]);
+  }, [controlsOnly, session]);
 
   const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
     // Close only if the drawer would obscure the sheet or step.
     if (
-      settings.drawer !== 'closed' &&
+      latest.current.drawer !== 'closed' &&
       panel.current &&
       panel.current.getBoundingClientRect().left <= rightEdge
     ) {
@@ -269,14 +343,29 @@ export function Workbench({
             }
           },
           (rightEdge) => revealPlan(rightEdge),
+          {
+            incomingScene: (current) =>
+              pending.current.length
+                ? (pending.current.find(({ patch }) => patch.scene)?.patch.scene ?? current)
+                : undefined,
+            flush() {
+              if (!owned || measurement.current) {
+                return;
+              }
+              // The edit has already positioned this revision.
+              const request = pending.current.find(({ patch }) => patch.scene);
+              if (request?.action === 'navigate' && request.patch.scene === latest.current.scene) {
+                request.action = 'change';
+              }
+              applyPending(owned);
+            },
+          },
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since
         // cancelling the old read can itself change the location.
         flushSync(() => setSession(owned));
-        if (initial !== latest.current) {
-          owned.apply(latest.current, 'navigate');
-        }
+        applyPending(owned);
       } catch (failure) {
         hud.state('failed');
         setBackend('failed');
@@ -289,7 +378,7 @@ export function Workbench({
       measurement.current = null;
       owned?.dispose();
     };
-  }, [hud]);
+  }, [applyPending, hud]);
 
   useEffect(
     () => () => {
@@ -303,11 +392,7 @@ export function Workbench({
   useEffect(() => {
     function restoreLocation() {
       measurement.current?.abort();
-      const next = parseSettings(location.search);
-      if (!isPlan(next.scene)) {
-        mapMode.current = next.mode;
-      }
-      updateSettings(next, 'navigate');
+      change(parseSettings(location.search), 'navigate');
     }
     function shortcut(event: KeyboardEvent) {
       const field = event.target;
@@ -332,12 +417,12 @@ export function Workbench({
         event.preventDefault();
         return;
       }
-      const drawer = visibleDrawer(latest.current, failed);
+      const drawer = visibleDrawer(latest.current, controlsOnly);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
       }
       event.preventDefault();
-      change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
+      change({ drawer: drawer === 'closed' ? (controlsOnly ? 'controls' : 'assets') : 'closed' });
       // Narrow layouts hide these actions when the drawer opens.
       if (
         drawer !== 'closed' ||
@@ -362,7 +447,7 @@ export function Workbench({
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, failed, returnFocus, session, updateSettings]);
+  }, [change, controlsOnly, returnFocus, session]);
 
   function closeNarrowPanel() {
     if (panel.current && panel.current.getBoundingClientRect().left <= window.innerWidth / 2) {
@@ -394,8 +479,8 @@ export function Workbench({
     if (!session || measurement.current) {
       return;
     }
-    const controller = new AbortController();
     const initial = latest.current;
+    const controller = new AbortController();
     let started = false;
     let nextReport: typeof report = null;
     measurement.current = controller;
@@ -444,15 +529,15 @@ export function Workbench({
           setRunning(false);
         });
         measurement.current = null;
-        try {
-          if (restore) {
-            session.apply(latest.current, 'restore');
-          } else if (latest.current !== initial) {
-            session.apply(latest.current, 'navigate');
+        if (restore) {
+          const visit = pending.current[0];
+          if (visit) {
+            visit.action = 'restore';
+          } else {
+            pending.current.push({ patch: latest.current, action: 'restore' });
           }
-        } catch (failure) {
-          setError(errorMessage(failure));
         }
+        applyPending(session);
         if (started) {
           hud.setQuiet(false);
         }
@@ -503,8 +588,8 @@ export function Workbench({
   }
 
   const flowchart = !running && settings.scene === 'mermaid-flowchart';
-  const footer = flowchart && flowchartNotice(source, backend);
-  const drawer = running ? 'closed' : visibleDrawer(settings, failed);
+  const planNotice = flowchart && flowchartNotice(source, backend);
+  const drawer = running ? 'closed' : visibleDrawer(settings, controlsOnly);
   const waiting = drawer === 'assets' && specimenMessage();
 
   // Opening the drawer or resizing can displace an already open metrics table.
@@ -527,7 +612,7 @@ export function Workbench({
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   const placement = source?.kind === 'placed' ? source.placement : null;
-  const placementActions = !running && !failed && session && placement && (
+  const placementActions = !running && !controlsOnly && session && placement && (
     <PlacementActions
       actions={placement}
       editing={settings.edit}
@@ -538,6 +623,18 @@ export function Workbench({
       onFinish={returnFocus}
     />
   );
+  const inPanel = drawer === 'controls' && !failed;
+  const failureNotice = message && !savedSource && (
+    <div className="workbench-error" role="alert">
+      <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
+      <span>{message}</span>
+      {restoreFailed && !failed && (
+        <button type="button" className="primary" onClick={() => change({}, 'reopen')}>
+          Restore scene
+        </button>
+      )}
+    </div>
+  );
   return (
     <main
       aria-label="StrateGL Workbench"
@@ -545,7 +642,7 @@ export function Workbench({
       onTouchStart={guardTouchTarget}
       className={flowchart ? 'flowchart' : undefined}
     >
-      <div className="graph-host" ref={host} inert={running || failed} />
+      <div className="graph-host" ref={host} inert={running || controlsOnly} />
       <header className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
         <h1>
           <span className="brand-symbol" aria-hidden="true">
@@ -568,9 +665,9 @@ export function Workbench({
       {drawer !== 'controls' && placementActions && (
         <div className="placement-panel">{placementActions}</div>
       )}
-      {footer && (
+      {(showRecovery || planNotice) && (
         <span className="plan-notice" role={showRecovery ? 'alert' : 'status'}>
-          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : footer}
+          {showRecovery ? 'Rendering failed. Open Controls to copy the source.' : planNotice}
         </span>
       )}
       {!running &&
@@ -593,7 +690,7 @@ export function Workbench({
         </div>
       ) : (
         <aside
-          className={'panel ' + (drawer === 'closed' ? 'closed' : 'open')}
+          className={'panel ' + ((fitDrawer ?? drawer) === 'closed' ? 'closed' : 'open')}
           ref={panel}
           aria-label="Workbench panel"
         >
@@ -602,7 +699,7 @@ export function Workbench({
               <button
                 key={tab}
                 ref={tab === 'controls' ? controlsButton : undefined}
-                disabled={failed && tab === 'assets'}
+                disabled={controlsOnly && tab === 'assets'}
                 aria-expanded={drawer === tab}
                 onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
               >
@@ -622,6 +719,7 @@ export function Workbench({
               </button>
             )}
           </nav>
+          {inPanel && failureNotice}
           {drawer === 'assets' && placement && (
             <PlacementFeedback actions={placement} editing={settings.edit} />
           )}
@@ -667,7 +765,7 @@ export function Workbench({
                       sceneFrameId={session.sceneFrameId}
                       disabled={backend === 'failed' || backend === 'disposed'}
                       partial={partial}
-                      onReopen={() => session.apply(latest.current, 'reopen')}
+                      onReopen={() => change({}, 'reopen')}
                       onFocused={() => {
                         closeNarrowPanel();
                         returnFocus();
@@ -677,7 +775,7 @@ export function Workbench({
                 }
                 source={source}
                 onRevoke={() => session?.revoke()}
-                onReopen={() => session?.apply(latest.current, 'reopen')}
+                onReopen={() => change({}, 'reopen')}
                 onChange={change}
                 onRun={() => {
                   benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
@@ -691,7 +789,7 @@ export function Workbench({
       )}
       <PerfHud
         monitor={hud}
-        graph={running ? null : graph}
+        source={running ? null : source}
         expanded={metricsOpen}
         onExpandedChange={(open) => {
           if (open && flowchart && drawer !== 'closed' && window.innerWidth < sideBySideWidth) {
@@ -700,12 +798,7 @@ export function Workbench({
           setMetricsOpen(open);
         }}
       />
-      {message && !savedSource && (
-        <div className="workbench-error" role="alert">
-          <strong>Workbench unavailable</strong>
-          <span>{message}</span>
-        </div>
-      )}
+      {!inPanel && failureNotice}
     </main>
   );
 }

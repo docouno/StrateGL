@@ -106,6 +106,34 @@ export interface LayoutOptions {
   readonly minFreeSlots?: number;
 }
 
+/** How a parent places its immediate physical children. Independent of projection. */
+export type PlacementMode = 'separated' | 'continuous' | 'docked';
+
+export interface LocalLayoutOptions extends LayoutOptions {
+  /** Called once per branching parent in preorder. Defaults to separated. */
+  readonly placementMode?: (parent: Container) => PlacementMode;
+}
+
+/** One shared interval, expressed in the parent's coordinate system. */
+export interface LayoutContact {
+  /** The maximum face of beforeId meets the minimum face of afterId. */
+  readonly beforeId: string;
+  readonly afterId: string;
+  readonly axis: 'u' | 'v';
+  readonly at: number;
+  readonly start: number;
+  readonly end: number;
+  /** Both sides use this point in docked placement. Continuous intervals are open. */
+  readonly portal: Point | null;
+}
+
+export interface LayoutBranch {
+  /** Physical primary ID. Children can include the parent's direct object block. */
+  readonly parentId: string;
+  readonly mode: PlacementMode;
+  readonly contacts: readonly LayoutContact[];
+}
+
 /** Physical space for one owner's direct objects, including any unused grid slots. */
 export interface LayoutLeaf extends Point {
   readonly id: string;
@@ -121,7 +149,8 @@ export interface LayoutLeaf extends Point {
     | null;
 }
 
-/** A physical passage to the parent, with points relative to the parent origin. */
+/** A reference connection to the parent in parent-relative coordinates.
+ * Its points may follow a wall. Use the router to find a traversable path. */
 export interface PortalLink {
   readonly childId: string;
   readonly parentId: string;
@@ -131,5 +160,6 @@ export interface PortalLink {
 export interface GraphLayout {
   readonly scene: PlacedScene;
   readonly leaves: readonly LayoutLeaf[];
+  readonly branches: readonly LayoutBranch[];
   readonly portalLinks: readonly PortalLink[];
 }

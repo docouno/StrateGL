@@ -372,7 +372,7 @@ function sameStyle(
   style: ReturnType<typeof readSceneOptions>,
 ): boolean {
   if (
-    style.enabled !== !!scene.routing ||
+    style.enabled !== scene.routingEnabled ||
     style.budget !== scene.lod?.budget ||
     style.accents.size !== scene.accents.size
   ) {
@@ -2466,7 +2466,13 @@ export function installEngine(
       next.snapshot,
       next.world,
       'highlight:' + revision,
-      { debug, lod: !!next.lod, editable: !!next.placement, stepContours: next.drawing?.contours },
+      {
+        debug,
+        lod: !!next.lod,
+        editable: !!next.placement,
+        stepContours: next.drawing?.contours,
+        docked: next.docked,
+      },
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return null;
@@ -3046,6 +3052,7 @@ export function installEngine(
         stepContours: binding.kind === 'explicit' ? binding.drawing?.contours : undefined,
         lod: !!binding.lod,
         editable: binding.kind === 'explicit' && !!binding.placement,
+        docked: binding.kind === 'explicit' ? binding.docked : undefined,
       },
     );
     if (binding.kind === 'explicit') {
@@ -3360,7 +3367,10 @@ export function installEngine(
       }
       let next: RequestedEdge | undefined;
       if (edgeId !== null) {
-        check(scene?.kind === 'explicit' && !!scene.routing, 'Scene has no routing layout');
+        check(
+          scene?.kind === 'explicit' && scene.routingEnabled && !!scene.routing,
+          'Scene has no routing layout',
+        );
         next = prepareHighlight(
           scene.routing,
           scene.targets,
