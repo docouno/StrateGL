@@ -637,7 +637,7 @@ export function installEngine(
       },
       () => !disposed && token === lifetime,
       canPick,
-      (id) => input?.recordHover(id),
+      (id, mode) => input?.recordHover(id, mode),
       () => presentedView() !== null,
     );
     // A snapshot can receive interaction during its first GPU upload,
@@ -996,6 +996,7 @@ export function installEngine(
         readonly deliver: () => void;
       }
     | undefined;
+  let offlineAriaPending = false;
 
   function flushPendingInstall(): void {
     const pending = pendingInstall;
@@ -1013,6 +1014,7 @@ export function installEngine(
     if (active) {
       runBoth(flushPendingInstall, () => {
         if (!disposed && !backendFailed() && scene === expected) {
+          offlineAriaPending = false;
           active();
         }
       });
@@ -2231,6 +2233,7 @@ export function installEngine(
     interaction.revoke();
     controller = null;
     presentation = undefined;
+    offlineAriaPending = false;
     const oldInput = input;
     input = undefined;
     const root = tree?.detach();
@@ -2282,6 +2285,7 @@ export function installEngine(
     detachInput(true);
     scene = null;
     pendingInstall = undefined;
+    offlineAriaPending = false;
     placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
@@ -2537,7 +2541,6 @@ export function installEngine(
     let installed: PlacementEditor | null = null;
     let bound = false;
     let delivered = false;
-    let offlineNotified = false;
     let handedOff = false;
     const stillOwned = () =>
       !disposed &&
@@ -2589,6 +2592,9 @@ export function installEngine(
         return;
       }
       bound = true;
+      if (!changingPack) {
+        offlineAriaPending = true;
+      }
       highlights = nextHighlights;
       if (debug !== initialDebug) {
         nextHighlights.setDebug(debug);
@@ -2596,37 +2602,15 @@ export function installEngine(
       if (!targets) {
         nextHighlights.sync(getHighlightTargets(controller));
       }
-      let notifyOffline: (() => void) | undefined;
-      if (!changingPack) {
-        // Contours belong to the same upload. When the renderer is still
-        // starting or its context is already lost, update the active item
-        // without waiting for a future task.
-        const ready = renderer.state === 'ready' && !renderer.contextLost;
-        if (!current()) {
-          return;
-        }
-        if (ready) {
-          presentation!.flushHighlights();
-        } else {
-          const active = presentation!;
-          notifyOffline = () => {
-            offlineNotified = true;
-            runBoth(deliverInstalled, () => {
-              if (stillOwned()) {
-                active.flush();
-              }
-            });
-          };
-        }
+      if (!changingPack && renderer.state === 'ready' && !renderer.contextLost && current()) {
+        // Contours belong to the same upload.
+        presentation!.flushHighlights();
       }
       if (fit?.bounds && confirmSurfaceSize() && current()) {
         applyFit();
       }
       if (current()) {
         invalidate();
-      }
-      if (notifyOffline && current()) {
-        notifyOffline();
       }
     }
 
@@ -2686,7 +2670,26 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      const publish = presentation!.publishScene;
+      const activePresentation = presentation!;
+      const publish = activePresentation.publishScene;
+      function finishOffline(): void {
+        if (!bound) {
+          return;
+        }
+        if (changingPack) {
+          if (!disposed && !backendFailed() && scene === next && offlineAriaPending) {
+            offlineAriaPending = false;
+            activePresentation.flush();
+          }
+        } else {
+          runBoth(deliverInstalled, () => {
+            if (stillOwned() && offlineAriaPending) {
+              offlineAriaPending = false;
+              activePresentation.flush();
+            }
+          });
+        }
+      }
       renderer.commitSceneChunks(
         () => {
           if (replacingPlacement || changingPack) {
@@ -2716,29 +2719,24 @@ export function installEngine(
           }
         },
         false,
-        () => {
+        (online) => {
           handedOff = true;
-          publishPendingScene(next, publish);
+          if (online) {
+            publishPendingScene(next, publish);
+          } else {
+            finishOffline();
+          }
         },
       );
-      if (!changingPack) {
-        if (
-          !handedOff &&
-          !offlineNotified &&
-          bound &&
-          !renderer.hasBindings() &&
-          (renderer.state !== 'ready' || renderer.contextLost) &&
-          stillOwned()
-        ) {
-          const active = presentation!;
-          runBoth(deliverInstalled, () => {
-            if (stillOwned()) {
-              active.flush();
-            }
-          });
-        } else {
-          deliverInstalled();
-        }
+      if (
+        !handedOff &&
+        bound &&
+        !renderer.hasBindings() &&
+        (renderer.state !== 'ready' || renderer.contextLost)
+      ) {
+        finishOffline();
+      } else if (!changingPack) {
+        deliverInstalled();
       }
     });
     return delivered ? installed : null;
@@ -3032,8 +3030,15 @@ export function installEngine(
         ...(accessibilityOptions?.describeTarget !== undefined && {
           describeTarget: accessibilityOptions.describeTarget,
           // A ready renderer still owes the pending scene its final context
-          // check after releasing GL. At startup a name need not wait for ready.
-          deferDescription: () => backend!.state === 'ready' || backend!.hasBindings(),
+          // check after releasing GL. Offline and startup states need not wait.
+          deferDescription: () => {
+            const renderer = backend;
+            return (
+              !renderer ||
+              renderer.hasBindings() ||
+              (renderer.state === 'ready' && !renderer.contextLost)
+            );
+          },
         }),
         ...(accessibilityOptions?.formatAnnouncement !== undefined && {
           formatAnnouncement: accessibilityOptions.formatAnnouncement,
@@ -3096,7 +3101,18 @@ export function installEngine(
             scene: explicitScene,
             regions: () => regions,
             directDetail: () => directDetail,
-            previewsReady: () => !previewsDirty,
+            previewsReady() {
+              if (previewsDirty || (preparing && !committedFrame)) {
+                return false;
+              }
+              if (presentation?.publishing) {
+                if (!preparing) {
+                  invalidate();
+                }
+                return false;
+              }
+              return true;
+            },
             allow: placement.allow,
             move: placement.move,
             invalidate,
@@ -3809,12 +3825,11 @@ export function installEngine(
           // The request may have changed while frames were suspended. Only the
           // next frame should install new pages, including after context loss.
           cache?.trace.resetAnchors();
-          if (
-            backend &&
-            residentRoute &&
-            (scene?.storage === 'pyramid' || residentRoute !== requested)
-          ) {
-            releaseRoute(backend);
+          if (backend) {
+            input?.placement.release(backend);
+            if (residentRoute && (scene?.storage === 'pyramid' || residentRoute !== requested)) {
+              releaseRoute(backend);
+            }
           }
         },
       },

@@ -323,10 +323,15 @@ export function Workbench({
   );
 
   const returnFocus = useCallback(() => {
+    const current = latestSource.current;
     const unavailableSurface =
       controlsOnly ||
       !!host.current?.inert ||
-      latestSource.current?.kind === 'unavailable' ||
+      !current ||
+      current.kind === 'unavailable' ||
+      current.kind === 'restore-failed' ||
+      (current.kind === 'placed' && !!current.placement && !session?.hasPlacement) ||
+      (current.kind === 'precomputed' && current.state !== 'ready') ||
       session?.engine.getStats().state === 'failed';
     const target = unavailableSurface ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });

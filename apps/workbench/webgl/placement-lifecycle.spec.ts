@@ -2490,3 +2490,282 @@ test('fits offline installs after onInstall throw, revokes failing offline descr
     s2DescribeCalls: 1,
   });
 });
+
+test('flushes offline ARIA and revokes failed open across pre-event, mid-upload, onInstall pack, and onChange losses', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 2 });
+  const result = await page.evaluate(async () => {
+    const { api, layout, host, step } = window.runtimeLab;
+    const ticks = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 16));
+      }
+    };
+    const makeScene = (rev: number) =>
+      layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'n0', containerId: 'root' },
+            { id: 'n1', containerId: 'root' },
+          ],
+          landmarks: [],
+          edges: [],
+        }),
+        { geometryRevision: rev },
+      );
+    const makeBox = () => {
+      const box = document.createElement('div');
+      box.style.width = '320px';
+      box.style.height = '240px';
+      host.parentElement!.append(box);
+      return box;
+    };
+    const activeLabel = (box: HTMLElement) =>
+      box.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label') ?? null;
+
+    // 1. Pre-event loseContext() on offline 'open': describeTarget runs and throwing revokes the open scene.
+    const box1 = makeBox();
+    const s1a = makeScene(100);
+    const s1 = makeScene(101);
+    let rejectOpen = false;
+    let openDescribeCalls = 0;
+    const local1 = api.mount(box1, {
+      scene: s1a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          if (rejectOpen) {
+            openDescribeCalls++;
+            throw new Error('offline open reject ' + target.id);
+          }
+          return target.id;
+        },
+      },
+    });
+    const gl1 = box1.querySelector('canvas')!.getContext('webgl2')!;
+    const ext1 = gl1.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local1.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local1.setScene(null);
+    rejectOpen = true;
+    ext1.loseContext();
+    let openError: string | null = null;
+    try {
+      local1.setScene(s1, {
+        placement: {
+          baseKey: 'pre-event-open',
+          canMove: () => true,
+          onInstall() {
+            local1.interaction.setFocus('n0');
+          },
+        },
+      });
+    } catch (error) {
+      openError = error instanceof Error ? error.message : String(error);
+    }
+    const openRevoked = local1.placement === null && local1.interaction.getTarget('n0') === null;
+    local1.dispose();
+    box1.remove();
+
+    // 2. Mid-upload loseContext() still calls describeTarget on the replacement scene.
+    const box2 = makeBox();
+    const s2a = makeScene(102);
+    const s2b = makeScene(103);
+    let midTag = 'A';
+    const midCalls: string[] = [];
+    const local2 = api.mount(box2, {
+      scene: s2a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${midTag}:${target.id}`;
+          midCalls.push(text);
+          return text;
+        },
+      },
+    });
+    const gl2 = box2.querySelector('canvas')!.getContext('webgl2')!;
+    const ext2 = gl2.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local2.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local2.interaction.setFocus('n0');
+    midCalls.length = 0;
+    midTag = 'B';
+    const realBufferData = gl2.bufferData.bind(gl2);
+    let lostMid = false;
+    Object.defineProperty(gl2, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof realBufferData>) {
+        if (!lostMid) {
+          lostMid = true;
+          delete (gl2 as unknown as Record<string, unknown>).bufferData;
+          ext2.loseContext();
+        }
+        return realBufferData(...args);
+      },
+    });
+    local2.setScene(s2b);
+    delete (gl2 as unknown as Record<string, unknown>).bufferData;
+    const midLabel = activeLabel(box2);
+    local2.dispose();
+    box2.remove();
+
+    // 3. onInstall -> loseContext() + setWorldPack() flushes offline ARIA for the installed scene.
+    const box3 = makeBox();
+    const s3a = makeScene(104);
+    const s3b = makeScene(105);
+    let packTag = 'A';
+    const packCalls: string[] = [];
+    const local3 = api.mount(box3, {
+      scene: s3a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${packTag}:${target.id}`;
+          packCalls.push(text);
+          return text;
+        },
+      },
+    });
+    const gl3 = box3.querySelector('canvas')!.getContext('webgl2')!;
+    const ext3 = gl3.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local3.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local3.interaction.setFocus('n0');
+    packCalls.length = 0;
+    packTag = 'B';
+    local3.setScene(s3b, {
+      placement: {
+        baseKey: 'pack-offline',
+        canMove: () => true,
+        onInstall() {
+          ext3.loseContext();
+          local3.setWorldPack(api.Prisms);
+        },
+      },
+    });
+    const packLabel = activeLabel(box3);
+    local3.dispose();
+    box3.remove();
+
+    // 4. Nested onChange -> setScene() + loseContext() flushes offline ARIA after bindings release.
+    const box4 = makeBox();
+    const s4a = makeScene(106);
+    const s4b = makeScene(107);
+    let changeTag = 'A';
+    const changeCalls: string[] = [];
+    let nestedDone = false;
+    const local4 = api.mount(box4, {
+      scene: s4a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${changeTag}:${target.id}`;
+          changeCalls.push(text);
+          return text;
+        },
+      },
+      placement: {
+        baseKey: 'change-offline',
+        canMove: () => true,
+        onChange() {
+          if (!nestedDone) {
+            nestedDone = true;
+            changeTag = 'B';
+            local4.setScene(s4b);
+            ext4.loseContext();
+          }
+        },
+      },
+    });
+    const gl4 = box4.querySelector('canvas')!.getContext('webgl2')!;
+    const ext4 = gl4.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local4.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    local4.interaction.setFocus('n0');
+    changeCalls.length = 0;
+    const moveRes = local4.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 1,
+      localV: 3,
+    });
+    const changeLabel = activeLabel(box4);
+    local4.dispose();
+    box4.remove();
+
+    // 5. Context restoration releases stale placement markers before scene replay.
+    const box5 = makeBox();
+    const s5 = makeScene(108);
+    const local5 = api.mount(box5, {
+      scene: s5,
+      viewMode: 'plan',
+      placement: { baseKey: 'restore-marker', canMove: () => true },
+    });
+    const gl5 = box5.querySelector('canvas')!.getContext('webgl2')!;
+    const ext5 = gl5.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local5.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    const began = local5.placement!.begin('n0').ok;
+    step();
+    ext5.loseContext();
+    for (let i = 0; i < 60 && local5.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    ext5.restoreContext();
+    for (let i = 0; i < 60 && local5.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    const restoredState = local5.getStats().state;
+    const activeAfterRestore = local5.placement!.cancel();
+    local5.dispose();
+    box5.remove();
+
+    return {
+      openDescribeCalls,
+      openError,
+      openRevoked,
+      lostMid,
+      midCalls,
+      midLabel,
+      packCalls,
+      packLabel,
+      moveOk: moveRes.ok,
+      changeCalls,
+      changeLabel,
+      began,
+      restoredState,
+      activeAfterRestore,
+    };
+  });
+  expect(result).toEqual({
+    openDescribeCalls: 1,
+    openError: 'offline open reject n0',
+    openRevoked: true,
+    lostMid: true,
+    midCalls: ['B:n0'],
+    midLabel: 'B:n0',
+    packCalls: ['B:n0'],
+    packLabel: 'B:n0',
+    moveOk: true,
+    changeCalls: ['B:n0'],
+    changeLabel: 'B:n0',
+    began: true,
+    restoredState: 'ready',
+    activeAfterRestore: false,
+  });
+});

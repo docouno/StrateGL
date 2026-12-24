@@ -475,12 +475,14 @@ function graphSurface() {
     };
   });
   const base = renderer();
-  const batch = vi.fn((apply: () => void, _onlyIfMutated?: boolean, publish?: () => void) => {
-    const before = base.pages.size;
-    apply();
-    publish?.();
-    return before - base.pages.size;
-  });
+  const batch = vi.fn(
+    (apply: () => void, _onlyIfMutated?: boolean, publish?: (online: boolean) => void) => {
+      const before = base.pages.size;
+      apply();
+      publish?.(true);
+      return before - base.pages.size;
+    },
+  );
   const install = vi.spyOn(base, 'installSceneChunk');
   const count = (ids: readonly string[]) =>
     ids.reduce((sum, id) => sum + base.instanceCount(id), 0);

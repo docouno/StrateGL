@@ -612,7 +612,7 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (id: string | null | undefined) => void,
+  recordHover?: (id: string | null | undefined, mode?: 'setHover' | 'sync') => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -1316,7 +1316,12 @@ export function createInteractionControllerWithLifetime(
     }
     if (hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source)) {
       pendingHoverProposal = undefined;
-      recordHover?.(suppressed && !hit ? undefined : nextId);
+      const recorded = suppressed && !hit ? undefined : nextId;
+      if (!native && recorded !== undefined) {
+        recordHover?.(recorded, 'setHover');
+      } else {
+        recordHover?.(recorded);
+      }
     }
     if (changed && onHoverChange !== undefined) {
       enqueueHover({
@@ -2028,7 +2033,11 @@ export function createInteractionControllerWithLifetime(
         hoverInput.revision++;
         if (changedHover || hoverInput.pending || pendingHoverProposal) {
           pendingHoverProposal = undefined;
-          recordHover?.(displayedHover === nextHover ? nextHover : undefined);
+          if (displayedHover === nextHover) {
+            recordHover?.(nextHover, 'sync');
+          } else {
+            recordHover?.(undefined);
+          }
         }
       }
       drain();

@@ -916,7 +916,11 @@ export function attachRuntimeAccessibility(
         // Commands during an upload still need the new active item. Call the
         // host after upload so its exception reaches the application.
         const provisional = deferDescription?.() && awaitingScene(controller);
-        name = fallback || provisional ? fallbackName(target) : displayName(target);
+        if (fallback || provisional) {
+          name = fallbackName(target);
+        } else if (owner === revision && stillCurrent(nextFocus, nextSelection)) {
+          name = displayName(target);
+        }
       } catch (error) {
         failure = { error };
       }

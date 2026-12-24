@@ -4,6 +4,8 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfMonitor } from './perf-monitor.js';
+import type { PlacementControls } from './placement.js';
+import { PlacementActions } from './PlacementActions.js';
 import type { SourceState, openSession } from './session.js';
 import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
@@ -485,6 +487,254 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
     expect(runBtn.disabled).toBe(true);
     expect(runBtn.getAttribute('aria-disabled')).toBeNull();
   } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
+function stubPlacementLayout() {
+  const rect = {
+    x: 0,
+    y: 0,
+    width: 240,
+    height: 80,
+    top: 0,
+    left: 0,
+    right: 240,
+    bottom: 80,
+    toJSON: () => ({}),
+  };
+  const rectSpy = vi
+    .spyOn(HTMLElement.prototype, 'getClientRects')
+    .mockImplementation(() => [rect] as unknown as DOMRectList);
+  const scrollDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+  Object.defineProperty(Element.prototype, 'scrollIntoView', {
+    configurable: true,
+    value: vi.fn(),
+  });
+  const mediaDescriptor = Object.getOwnPropertyDescriptor(window, 'matchMedia');
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn().mockReturnValue({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }),
+  });
+  const originalResizeObserver = window.ResizeObserver;
+  class StubResizeObserver {
+    observe() {}
+    disconnect() {}
+  }
+  window.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver;
+  return () => {
+    rectSpy.mockRestore();
+    if (scrollDescriptor) {
+      Object.defineProperty(Element.prototype, 'scrollIntoView', scrollDescriptor);
+    } else {
+      delete (Element.prototype as unknown as Record<string, unknown>).scrollIntoView;
+    }
+    if (mediaDescriptor) {
+      Object.defineProperty(window, 'matchMedia', mediaDescriptor);
+    } else {
+      delete (window as unknown as Record<string, unknown>).matchMedia;
+    }
+    window.ResizeObserver = originalResizeObserver;
+  };
+}
+
+it('clears remembered focus when PlacementActions disables or collapses choices', () => {
+  const restoreLayout = stubPlacementLayout();
+  try {
+    const makeActions = (overrides: Partial<PlacementControls> = {}): PlacementControls => ({
+      id: 'n0',
+      place: { slot: { explicitContainerId: 'root', localU: 1, localV: 1 }, pinned: true },
+      active: false,
+      message: '',
+      error: '',
+      blocked: false,
+      feedbackRevision: 0,
+      hasChanges: true,
+      canUndo: true,
+      begin: () => true,
+      cancel: () => false,
+      undo: () => true,
+      reset: () => true,
+      ...overrides,
+    });
+    const onFinish = vi.fn();
+    const { rerender } = render(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions()}
+          editing={true}
+          disabled={false}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+
+    // 1. Focus Undo, disable fieldset (simulating lost backend where focus drops to body without blur),
+    // re-enable with body focused, then update actions -> stale hadFocus must not steal focus.
+    const undo = screen.getByRole('button', { name: 'Undo' });
+    undo.focus();
+    expect(document.activeElement).toBe(undo);
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions()}
+          editing={true}
+          disabled={true}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    expect(onFinish).not.toHaveBeenCalled();
+    // Simulate focus returning to body before re-enabling.
+    const outside = screen.getByRole('button', { name: 'Outside' });
+    outside.focus();
+    outside.blur();
+    expect(document.activeElement).toBe(document.body);
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions({ feedbackRevision: 1 })}
+          editing={true}
+          disabled={false}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    expect(onFinish).not.toHaveBeenCalled();
+
+    // 2. Focus Undo and collapse choices via editing=false -> clears hadFocus without calling onFinish
+    // (Workbench moves focus to Controls), and a later actions update with body focused does not steal focus.
+    const undoAgain = screen.getByRole('button', { name: 'Undo' });
+    undoAgain.focus();
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions({ feedbackRevision: 1 })}
+          editing={false}
+          disabled={false}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.body);
+    rerender(
+      <div className="placement-panel">
+        <button type="button">Outside</button>
+        <PlacementActions
+          actions={makeActions({ feedbackRevision: 2 })}
+          editing={false}
+          disabled={false}
+          onEdit={() => {}}
+          onBegin={() => {}}
+          onReset={() => {}}
+          onFinish={onFinish}
+        />
+      </div>,
+    );
+    expect(onFinish).not.toHaveBeenCalled();
+  } finally {
+    restoreLayout();
+  }
+});
+
+it('falls back to Controls when closing the panel over a loading precomputed or foreign placed scene', async () => {
+  const original = location.href;
+  const restoreLayout = stubPlacementLayout();
+  try {
+    history.replaceState(null, '', '?scene=precomputed&drawer=controls');
+    let emitSource: ((state: SourceState) => void) | undefined;
+    let hasPlacement = false;
+    const surface = document.createElement('div');
+    surface.tabIndex = 0;
+    openSessionMock.mockImplementation((host, _initial, _hud, onState, onSource) => {
+      host.append(surface);
+      emitSource = onSource;
+      onState('ready');
+      onSource({ kind: 'precomputed', state: 'loading' });
+      return {
+        engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
+        canvas: document.createElement('canvas'),
+        surface,
+        specimenSource: null,
+        get hasPlacement() {
+          return hasPlacement;
+        },
+        cancelPlacement: () => false,
+        checkAfterFocus() {},
+        revoke() {},
+        apply() {},
+        subscribeFrame: () => () => {},
+        subscribeState: () => () => {},
+        dispose() {
+          surface.remove();
+        },
+      } as unknown as ReturnType<typeof openSession>;
+    });
+    render(<Workbench />);
+    const controls = await screen.findByRole('button', { name: 'Controls' });
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
+    expect(document.activeElement).toBe(controls);
+
+    // Reopen panel and publish a placed source whose placement is no longer owned.
+    fireEvent.click(controls);
+    hasPlacement = false;
+    act(() => {
+      emitSource!({
+        kind: 'placed',
+        routes: [],
+        placement: {
+          id: undefined,
+          place: null,
+          active: false,
+          message: '',
+          error: '',
+          blocked: false,
+          feedbackRevision: 0,
+          hasChanges: false,
+          canUndo: false,
+          begin: () => false,
+          cancel: () => false,
+          undo: () => false,
+          reset: () => false,
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
+    expect(document.activeElement).toBe(controls);
+
+    // Once owned again, closing the panel focuses the map surface.
+    fireEvent.click(controls);
+    hasPlacement = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
+    expect(document.activeElement).toBe(surface);
+  } finally {
+    restoreLayout();
     history.replaceState(null, '', original);
   }
 });

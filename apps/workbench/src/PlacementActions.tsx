@@ -57,7 +57,10 @@ export function PlacementActions({
       // Narrow viewports hide the panel beside Assets. Return lost focus to the map.
       if (hadFocus.current || fieldset.contains(document.activeElement)) {
         hadFocus.current = false;
-        if (document.activeElement === document.body || fieldset.contains(document.activeElement)) {
+        if (
+          !disabled &&
+          (document.activeElement === document.body || fieldset.contains(document.activeElement))
+        ) {
           onFinish();
         }
       }
@@ -66,16 +69,16 @@ export function PlacementActions({
     const focused = document.activeElement;
     if (focused && fieldset.contains(focused)) {
       if (focused.matches(':disabled')) {
+        hadFocus.current = false;
         if (!disabled) {
-          hadFocus.current = false;
           onFinish();
         }
       } else {
         focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       }
-    } else if (hadFocus.current && (!focused || focused === document.body)) {
+    } else if (hadFocus.current) {
       hadFocus.current = false;
-      if (!disabled) {
+      if (!disabled && (!focused || focused === document.body)) {
         onFinish();
       }
     }
@@ -84,6 +87,11 @@ export function PlacementActions({
   useLayoutEffect(() => {
     revealFeedback();
   }, [feedbackRevision]);
+  useLayoutEffect(() => {
+    if (disabled || !group.current?.contains(document.activeElement)) {
+      hadFocus.current = false;
+    }
+  }, [disabled, editing]);
   useLayoutEffect(() => {
     revealFocused();
   }, [actions]);

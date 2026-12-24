@@ -3677,3 +3677,567 @@ test('classifies a subpixel strip at the edge of a remote slot before world roun
     revision: 1,
   });
 });
+
+test('preserves explicit hover overrides and handles reentrant hover, exposed pixel, and deferred release', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4 });
+  const start = await point(page, 1.5, 1.5);
+  const free = await point(page, 1.5, 3.5);
+  const other = await point(page, 3.5, 3.5);
+
+  // 1. Explicit setHover() from drag onPreview survives the next overlay frame.
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        onPreview(preview) {
+          if (preview && !preview.reason) {
+            engine.interaction.setHover('n2');
+          }
+        },
+      },
+    });
+    step();
+  });
+  await drag(page, start, free);
+  await step(page);
+  const afterPreviewHover = await page.evaluate(
+    () => window.runtimeLab.engine.interaction.hoveredId,
+  );
+  expect(afterPreviewHover).toBe('n2');
+  // Cancel placement, explicitly set hover again, and verify next frame keeps it before releasing the mouse.
+  const afterCancelHover = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.placement!.cancel();
+    engine.interaction.setHover('n2');
+    step();
+    return engine.interaction.hoveredId;
+  });
+  expect(afterCancelHover).toBe('n2');
+  await page.mouse.up();
+  await step(page);
+
+  // 2. Controlled sync({ hover }) from drag onPreview survives the next overlay frame.
+  const controlledResult = await page.evaluate(
+    async ({ start, free }) => {
+      const { api, layout, host, step } = window.runtimeLab;
+      const box = document.createElement('div');
+      box.style.width = '360px';
+      box.style.height = '260px';
+      host.parentElement!.append(box);
+      const ticks = async (n: number) => {
+        for (let i = 0; i < n; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+      };
+      const localScene = layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'n0', containerId: 'root' },
+            { id: 'n1', containerId: 'root' },
+            { id: 'n2', containerId: 'root' },
+            { id: 'n3', containerId: 'root' },
+          ],
+          landmarks: [],
+          edges: [],
+        }),
+      );
+      const proposals: (string | null)[] = [];
+      let synced = false;
+      const local = api.mount(box, {
+        scene: localScene,
+        viewMode: 'plan',
+        interaction: {
+          hover: null,
+          onHoverChange(event) {
+            proposals.push(event.next?.id ?? null);
+          },
+        },
+        placement: {
+          baseKey: 'controlled-hover',
+          canMove: () => true,
+          onPreview(preview) {
+            if (preview && !synced) {
+              synced = true;
+              local.interaction.sync({ hover: 'n2' });
+              proposals.length = 0;
+            }
+          },
+        },
+      });
+      for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(2);
+      step();
+      step();
+      const surface = box.querySelector('canvas')!.parentElement!;
+      const rect = surface.getBoundingClientRect();
+      const sPt = local.project(1.5, 1.5, 0, { x: 0, y: 0 });
+      const fPt = local.project(1.5, 3.5, 0, { x: 0, y: 0 });
+      const captured = new Set<number>();
+      const realSet = surface.setPointerCapture.bind(surface);
+      const realRelease = surface.releasePointerCapture.bind(surface);
+      const realHas = surface.hasPointerCapture.bind(surface);
+      surface.setPointerCapture = (id) => {
+        captured.add(id);
+      };
+      surface.releasePointerCapture = (id) => {
+        captured.delete(id);
+      };
+      surface.hasPointerCapture = (id) => captured.has(id);
+      try {
+        proposals.length = 0;
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 51,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: rect.left + sPt.x,
+            clientY: rect.top + sPt.y,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 51,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: rect.left + fPt.x,
+            clientY: rect.top + fPt.y,
+          }),
+        );
+        step();
+        step();
+        const hoveredAfterFrame = local.interaction.hoveredId;
+        const proposalsAfterSync = [...proposals];
+        local.placement!.cancel();
+        return {
+          synced,
+          hoveredAfterFrame,
+          proposalsAfterSync,
+          usedCoords: { sx: start.x > 0, fx: free.x > 0 },
+        };
+      } finally {
+        surface.setPointerCapture = realSet;
+        surface.releasePointerCapture = realRelease;
+        surface.hasPointerCapture = realHas;
+        local.dispose();
+        box.remove();
+      }
+    },
+    { start, free },
+  );
+  expect(controlledResult).toEqual({
+    synced: true,
+    hoveredAfterFrame: 'n2',
+    proposalsAfterSync: [],
+    usedCoords: { sx: true, fx: true },
+  });
+
+  // 3. Reentrant pointerleave inside options.view() during refreshHover() must not republish hover.
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.setScene(scene, { placement: options });
+    step();
+  });
+  await page.mouse.move(start.x, start.y);
+  await step(page);
+  const refreshReentry = await page.evaluate((start) => {
+    const { engine, canvas, gl, step } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const realLost = gl.isContextLost.bind(gl);
+    let lostCalls = 0;
+    let injected = false;
+    Object.defineProperty(gl, 'isContextLost', {
+      configurable: true,
+      value() {
+        lostCalls++;
+        // Call 1 is navigation.hover()'s options.view(); Call 2 is refreshHover()'s options.view().
+        if (!injected && lostCalls === 2) {
+          injected = true;
+          delete (gl as unknown as Record<string, unknown>).isContextLost;
+          surface.dispatchEvent(
+            new PointerEvent('pointerleave', {
+              bubbles: false,
+              pointerId: 1,
+              pointerType: 'mouse',
+            }),
+          );
+          engine.interaction.setHover('n2');
+        }
+        return realLost();
+      },
+    });
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        clientX: start.x + 1,
+        clientY: start.y,
+      }),
+    );
+    delete (gl as unknown as Record<string, unknown>).isContextLost;
+    step();
+    return { injected, hoveredId: engine.interaction.hoveredId };
+  }, start);
+  expect(refreshReentry).toEqual({ injected: true, hoveredId: 'n2' });
+
+  // 4. Reentrant pointermove inside surface.getBoundingClientRect() during exposed() does not corrupt pixel.
+  const exposedReentry = await page.evaluate(
+    ({ start, free, other }) => {
+      const { engine, canvas, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      engine.setScene(scene, { placement: options });
+      step();
+      const surface = canvas.parentElement!;
+      const captured = new Set<number>();
+      const realSet = surface.setPointerCapture.bind(surface);
+      const realRelease = surface.releasePointerCapture.bind(surface);
+      const realHas = surface.hasPointerCapture.bind(surface);
+      const realRect = surface.getBoundingClientRect.bind(surface);
+      surface.setPointerCapture = (id) => {
+        captured.add(id);
+      };
+      surface.releasePointerCapture = (id) => {
+        captured.delete(id);
+      };
+      surface.hasPointerCapture = (id) => captured.has(id);
+      let injected = false;
+      try {
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: start.x,
+            clientY: start.y,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: free.x,
+            clientY: free.y,
+          }),
+        );
+        step();
+        let rectCalls = 0;
+        surface.getBoundingClientRect = () => {
+          rectCalls++;
+          if (!injected && rectCalls === 2) {
+            injected = true;
+            surface.getBoundingClientRect = realRect;
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                pointerId: 61,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: other.x,
+                clientY: other.y,
+              }),
+            );
+          }
+          return realRect();
+        };
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: free.x + 0.5,
+            clientY: free.y,
+          }),
+        );
+        surface.getBoundingClientRect = realRect;
+        step();
+        surface.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 0,
+            pointerId: 61,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: other.x,
+            clientY: other.y,
+          }),
+        );
+        step();
+        return {
+          injected,
+          revision: engine.placement!.save().revision,
+          place: engine.placement!.get('n0')?.slot ?? null,
+        };
+      } finally {
+        surface.getBoundingClientRect = realRect;
+        surface.setPointerCapture = realSet;
+        surface.releasePointerCapture = realRelease;
+        surface.hasPointerCapture = realHas;
+      }
+    },
+    { start, free, other },
+  );
+  expect(exposedReentry).toEqual({
+    injected: true,
+    revision: 1,
+    place: slot(3, 3),
+  });
+
+  // 5. Mid-frame pointerup (preparing && !committedFrame) and mid-publish pointerup (presentation.publishing)
+  // both defer cleanly to flush() instead of failing with 'unavailable'.
+  const deferredRelease = await page.evaluate(
+    async ({ start, free }) => {
+      const { engine, canvas, step, api, layout, host } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      engine.setScene(scene, { placement: options });
+      step();
+      const surface = canvas.parentElement!;
+      const captured = new Set<number>();
+      const realSet = surface.setPointerCapture.bind(surface);
+      const realRelease = surface.releasePointerCapture.bind(surface);
+      const realHas = surface.hasPointerCapture.bind(surface);
+      surface.setPointerCapture = (id) => {
+        captured.add(id);
+      };
+      surface.releasePointerCapture = (id) => {
+        captured.delete(id);
+      };
+      surface.hasPointerCapture = (id) => captured.has(id);
+      let midFrameDispatched = false;
+      try {
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 71,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: start.x,
+            clientY: start.y,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 71,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: free.x,
+            clientY: free.y,
+          }),
+        );
+        step();
+        // Trigger a frame and fire pointerup mid-prepare while preparing && !committedFrame.
+        engine.interaction.setHover('n1');
+        const realRect = surface.getBoundingClientRect.bind(surface);
+        surface.getBoundingClientRect = () => {
+          if (!midFrameDispatched) {
+            midFrameDispatched = true;
+            surface.getBoundingClientRect = realRect;
+            surface.dispatchEvent(
+              new PointerEvent('pointerup', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 0,
+                pointerId: 71,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: free.x,
+                clientY: free.y,
+              }),
+            );
+          }
+          return realRect();
+        };
+        step();
+        surface.getBoundingClientRect = realRect;
+        step();
+      } finally {
+        surface.setPointerCapture = realSet;
+        surface.releasePointerCapture = realRelease;
+        surface.hasPointerCapture = realHas;
+      }
+      const midFrameRevision = engine.placement!.save().revision;
+      const midFramePlace = engine.placement!.get('n0')?.slot ?? null;
+
+      // Now verify pointerup outside a frame during presentation.publishing (describeTarget) defers and commits.
+      const box = document.createElement('div');
+      box.style.width = '360px';
+      box.style.height = '260px';
+      host.parentElement!.append(box);
+      const ticks = async (n: number) => {
+        for (let i = 0; i < n; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+      };
+      const localScene = layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'n0', containerId: 'root' },
+            { id: 'n1', containerId: 'root' },
+          ],
+          landmarks: [],
+          edges: [],
+        }),
+      );
+      let publishDispatched = false;
+      let releaseNow: (() => void) | null = null;
+      const local = api.mount(box, {
+        scene: localScene,
+        viewMode: 'plan',
+        accessibility: {
+          describeTarget(target) {
+            if (releaseNow && target.id === 'n1') {
+              const run = releaseNow;
+              releaseNow = null;
+              publishDispatched = true;
+              run();
+            }
+            return target.id;
+          },
+        },
+        placement: { baseKey: 'publish-defer', canMove: () => true },
+      });
+      for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(2);
+      step();
+      step();
+      const localSurface = box.querySelector('canvas')!.parentElement!;
+      const localRect = localSurface.getBoundingClientRect();
+      const sPt = local.project(1.5, 1.5, 0, { x: 0, y: 0 });
+      const fPt = local.project(1.5, 3.5, 0, { x: 0, y: 0 });
+      const localCap = new Set<number>();
+      const ls = localSurface.setPointerCapture.bind(localSurface);
+      const lr = localSurface.releasePointerCapture.bind(localSurface);
+      const lh = localSurface.hasPointerCapture.bind(localSurface);
+      localSurface.setPointerCapture = (id) => {
+        localCap.add(id);
+      };
+      localSurface.releasePointerCapture = (id) => {
+        localCap.delete(id);
+      };
+      localSurface.hasPointerCapture = (id) => localCap.has(id);
+      try {
+        localSurface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 81,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: localRect.left + sPt.x,
+            clientY: localRect.top + sPt.y,
+          }),
+        );
+        localSurface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 81,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: localRect.left + fPt.x,
+            clientY: localRect.top + fPt.y,
+          }),
+        );
+        step();
+        step();
+        releaseNow = () => {
+          localSurface.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              buttons: 0,
+              pointerId: 81,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: localRect.left + fPt.x,
+              clientY: localRect.top + fPt.y,
+            }),
+          );
+        };
+        local.interaction.setFocus('n1');
+        // Still deferred right after setFocus, then commits on the scheduled frame.
+        const revImmediately = local.placement!.save().revision;
+        step();
+        step();
+        const revAfterFrame = local.placement!.save().revision;
+        const placeAfterFrame = local.placement!.get('n0')?.slot ?? null;
+        return {
+          midFrameDispatched,
+          midFrameRevision,
+          midFramePlace,
+          publishDispatched,
+          revImmediately,
+          revAfterFrame,
+          placeAfterFrame,
+        };
+      } finally {
+        localSurface.setPointerCapture = ls;
+        localSurface.releasePointerCapture = lr;
+        localSurface.hasPointerCapture = lh;
+        local.dispose();
+        box.remove();
+      }
+    },
+    { start, free },
+  );
+  expect(deferredRelease).toEqual({
+    midFrameDispatched: true,
+    midFrameRevision: 1,
+    midFramePlace: slot(1, 3),
+    publishDispatched: true,
+    revImmediately: 0,
+    revAfterFrame: 1,
+    placeAfterFrame: slot(1, 3),
+  });
+});

@@ -15,7 +15,7 @@ vi.mock(import('strategl/layout'), async (original) => {
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: {
-    subscribe: () => () => {},
+    subscribe: vi.fn<(listener: () => void) => () => void>(() => () => {}),
     selection: [] as string[],
     focusedId: null as string | null,
     hoveredId: null as string | null,
@@ -650,5 +650,47 @@ it('keeps routing and labels local when switching to and restoring a precomputed
     session.dispose();
   } finally {
     descriptor.remove();
+  }
+});
+
+it('ignores placed-scene interaction and focus checks queued while a benchmark owns state', async () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=small-100');
+  const onSource = vi.fn<(state: SourceState) => void>();
+  const subscribers = new Set<() => void>();
+  engine.interaction.subscribe.mockImplementation((listener: () => void) => {
+    subscribers.add(listener);
+    return () => {
+      subscribers.delete(listener);
+    };
+  });
+  try {
+    const session = openSession(host, settings, new PerfMonitor(), vi.fn(), onSource, vi.fn());
+    expect(onSource).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'placed' }));
+    expect(session.specimenSource).not.toBeNull();
+    onSource.mockClear();
+
+    // Benchmark holds a state listener and clears selection; a foreign listener clears the scene.
+    const stopState = session.subscribeState(() => {});
+    present(null);
+    for (const notify of [...subscribers]) {
+      notify();
+    }
+    session.checkAfterFocus();
+    // Benchmark releases its state listener right before Workbench restores the scene.
+    stopState();
+    await Promise.resolve();
+
+    expect(onSource).not.toHaveBeenCalled();
+    expect(session.specimenSource).not.toBeNull();
+
+    // Post-benchmark restore cleanly reinstalls the placed preset.
+    session.apply(settings, 'restore');
+    expect(onSource).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'placed' }));
+    expect(session.specimenSource).not.toBeNull();
+    session.dispose();
+  } finally {
+    engine.interaction.subscribe.mockImplementation(() => () => {});
   }
 });

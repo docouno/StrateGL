@@ -250,7 +250,10 @@ export function openSession(
         replacedPlaced = true;
       }
       return;
-    } else if (!currentPlan() && !(prepared?.kind === 'placed' && source?.kind === 'placed')) {
+    } else if (
+      !currentPlan() &&
+      !(prepared?.kind === 'placed' && source?.kind === 'placed' && canSync())
+    ) {
       // A benchmark can release its listeners before a queued check runs.
       return;
     }
@@ -1401,7 +1404,7 @@ export function openSession(
     // A native focus listener can withdraw the scene without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
-      if (!syncQueued && prepared?.kind === 'placed') {
+      if (!syncQueued && prepared?.kind === 'placed' && source?.kind === 'placed' && canSync()) {
         syncQueued = true;
         queueMicrotask(syncInteraction);
       } else if (!syncQueued && currentPlan()) {

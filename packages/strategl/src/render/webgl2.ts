@@ -72,7 +72,11 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
   /** Bind all pages before the first WebGL call. Publish only the latest
    * replacement catalog after the outer upload succeeds. */
-  commitSceneChunks(update: () => void, onlyIfMutated?: boolean, publish?: () => void): void;
+  commitSceneChunks(
+    update: () => void,
+    onlyIfMutated?: boolean,
+    publish?: (online: boolean) => void,
+  ): void;
   /** Drop every scene registration, including pages still being prepared. */
   clearSceneChunks(): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
@@ -174,7 +178,7 @@ function createBackend(
   let batchedGpuOps = false;
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
-  let publishCatalog: (() => void) | undefined;
+  let publishCatalog: ((online: boolean) => void) | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -261,8 +265,12 @@ function createBackend(
     }
     // A replacement made during loss or replay is still CPU-only.
     // Its controller publishes on ready, after replay has relinquished GL.
-    if (publish && state === 'ready' && !context.isContextLost() && renderer === active) {
-      publish();
+    if (publish) {
+      if (state === 'ready' && !context.isContextLost() && renderer === active) {
+        publish(true);
+      } else if (state !== 'failed' && state !== 'disposed') {
+        publish(false);
+      }
     }
   }
 
@@ -649,7 +657,7 @@ function createBackend(
   function commitSceneChunks(
     update: () => void,
     onlyIfMutated = false,
-    publish?: () => void,
+    publish?: (online: boolean) => void,
   ): void {
     const active = renderer;
     if (state === 'ready' && publish) {
