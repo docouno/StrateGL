@@ -1,13 +1,7 @@
 import { createViewportCamera, type CameraView, type ScreenPoint } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import type { Frame } from './anchors.js';
+import { projectionError, within, type Area, type Frame } from './anchors.js';
 import type { Question } from './state.js';
-
-type Area = Pick<DOMRect, 'left' | 'top' | 'right' | 'bottom'>;
-
-export function within({ left, top, right, bottom }: Area, { x, y }: ScreenPoint) {
-  return x >= left && y >= top && x < right && y < bottom;
-}
 
 function overlaps(a: Area, b: Area) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -183,14 +177,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       camera.project(placement.u, placement.v, 0, origin);
       // Adding the ground offset to a distant center loses precision.
       // Bound the round trip in CSS pixels, for the saved marker only.
-      const error = Math.min(
-        1 / 64,
-        4 *
-          Number.EPSILON *
-          (widthCss +
-            heightCss +
-            camera.zoom * (Math.abs(camera.centerU) + Math.abs(camera.centerV))),
-      );
+      const error = projectionError(camera, 4);
       if (origin.x < visible.left && origin.x >= visible.left - error) {
         origin.x = visible.left;
       }

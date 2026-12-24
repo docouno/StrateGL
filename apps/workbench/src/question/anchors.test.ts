@@ -20,6 +20,10 @@ const camera = createViewportCamera({
   zoom: 20,
 });
 
+function viewport({ widthCss, heightCss }: Frame['camera']) {
+  return { left: 0, top: 0, right: widthCss, bottom: heightCss };
+}
+
 function hit(id: string): PickResult {
   return {
     kind: 'node',
@@ -77,43 +81,70 @@ it('includes exact boundary centers in either direction and rejects a different 
     b = depot;
   const pickPresented = vi.fn((_frame: number, x: number) => hit(x === hall.x ? 'hall' : 'depot'));
   const f: Frame = { engine: { pickPresented }, id: 4, camera };
-  expect(anchors!.inBox(f, hall, depot)).toEqual([]);
-  expect(anchors!.inBox(f, project(3, 25), project(3.9, 25.9))).toEqual([]);
+  const area = viewport(camera);
+  expect(anchors!.inBox(f, hall, depot, area)).toEqual([]);
+  expect(anchors!.inBox(f, project(3, 25), project(3.9, 25.9), area)).toEqual([]);
   expect(pickPresented).not.toHaveBeenCalled();
-  expect(anchors!.inBox(f, a, b)).toEqual(['depot', 'hall']);
-  expect(anchors!.inBox(f, b, a)).toEqual(['depot', 'hall']);
+  expect(anchors!.inBox(f, a, b, area)).toEqual(['depot', 'hall']);
+  expect(anchors!.inBox(f, b, a, area)).toEqual(['depot', 'hall']);
   pickPresented.mockImplementation(() => hit('depot'));
-  expect(anchors!.inBox(f, b, a)).toEqual(['depot']);
+  expect(anchors!.inBox(f, b, a, area)).toEqual(['depot']);
   expect(anchors!.exact(f, 'hall')).toBeNull();
 });
 
-it.each([1, 3, 4])('includes an edge center after panning (event count %i)', (steps) => {
-  const { anchors } = preparePreset('shared-corridors');
-  const view = createViewportCamera({
-    mode: 'plan',
+for (const { id, u, v, centerU, centerV, zoom, dy, corner } of [
+  {
+    id: 'court',
+    u: 5,
+    v: 10,
     centerU: 7.5,
     centerV: 15,
-    widthCss: 1280,
-    heightCss: 720,
     zoom: 22.4,
-  });
-  for (let i = 0; i < steps; i++) {
-    view.panBy(0, 94 / steps);
-  }
-  const pickPresented = vi.fn(() => hit('court'));
-  const frame = { engine: { pickPresented }, id: 2, camera: view };
-  const point = view.project(5, 10, 0, { x: 0, y: 0 });
-  const corner = { x: 584, y: 342 };
-  for (const sign of [-1, 1]) {
-    const far = { x: corner.x + sign * 20, y: corner.y + sign * 20 };
-    expect(anchors!.inBox(frame, corner, far)).toEqual(['court']);
-    expect(anchors!.inBox(frame, far, corner)).toEqual(['court']);
-    expect(pickPresented).toHaveBeenLastCalledWith(2, point.x, point.y);
-    const outside = { ...corner, y: corner.y + sign * 1e-9 };
-    expect(anchors!.inBox(frame, outside, far)).toEqual([]);
-  }
-  expect(pickPresented).toHaveBeenCalledTimes(4);
-});
+    dy: 94,
+    corner: { x: 584, y: 342 },
+  },
+  {
+    id: 'hall',
+    u: 4,
+    v: 26,
+    centerU: 4,
+    centerV: 26,
+    zoom: 296,
+    dy: 80,
+    corner: { x: 640, y: 440 },
+  },
+]) {
+  it.each([1, 3, 4, 5, 8, 10, 200, 512])(
+    'includes ' + id + ' on a box corner after %i pan steps',
+    (steps) => {
+      const { anchors } = preparePreset('shared-corridors');
+      const view = createViewportCamera({
+        mode: 'plan',
+        centerU,
+        centerV,
+        widthCss: 1280,
+        heightCss: 720,
+        zoom,
+      });
+      for (let i = 0; i < steps; i++) {
+        view.panBy(0, dy / steps);
+      }
+      const pickPresented = vi.fn(() => hit(id));
+      const frame = { engine: { pickPresented }, id: 2, camera: view };
+      const point = view.project(u, v, 0, { x: 0, y: 0 });
+      const area = viewport(view);
+      for (const sign of [-1, 1]) {
+        const far = { x: corner.x + sign * 20, y: corner.y + sign * 20 };
+        expect(anchors!.inBox(frame, corner, far, area)).toEqual([id]);
+        expect(anchors!.inBox(frame, far, corner, area)).toEqual([id]);
+        expect(pickPresented).toHaveBeenLastCalledWith(2, point.x, point.y);
+        const outside = { ...corner, y: corner.y + sign * 1e-9 };
+        expect(anchors!.inBox(frame, outside, far, area)).toEqual([]);
+      }
+      expect(pickPresented).toHaveBeenCalledTimes(4);
+    },
+  );
+}
 
 for (const mode of ['plan', 'isometric'] as const) {
   it('keeps the same local box as unrelated ' + mode + ' data grows', () => {
@@ -143,13 +174,14 @@ for (const mode of ['plan', 'isometric'] as const) {
         }
         return null;
       });
+      const area = viewport(view);
       const f = { id: 1, camera: view, engine: { pickPresented } };
       const a = { x: 187, y: 10 },
         b = { x: 357, y: 78 };
-      expect(anchors.inBox(f, a, b)).toEqual(['node-1', 'node-2']);
+      expect(anchors.inBox(f, a, b, area)).toEqual(['node-1', 'node-2']);
       expect(pickPresented).toHaveBeenCalledTimes(2);
       expect(resolve).toHaveBeenCalledTimes(mode === 'plan' ? 0 : 12);
-      expect(anchors.inBox(f, b, a)).toEqual(['node-1', 'node-2']);
+      expect(anchors.inBox(f, b, a, area)).toEqual(['node-1', 'node-2']);
       expect(resolve).toHaveBeenCalledTimes(mode === 'plan' ? 0 : 12);
     }
   });

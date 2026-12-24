@@ -1,8 +1,8 @@
 import type { CameraView, ScreenPoint } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { ground, type Frame } from './anchors.js';
+import { ground, within, type Frame } from './anchors.js';
 import { targetFocus } from './focus.js';
-import { presentation, samePose, within } from './presentation.js';
+import { presentation, samePose } from './presentation.js';
 import type { Question } from './state.js';
 
 type Mode = 'box' | 'place';
@@ -308,7 +308,7 @@ export function connectQuestion(
     ) {
       return cancel();
     }
-    const targets = kind === 'box' ? anchors.inBox(frame, start, at) : null;
+    const targets = kind === 'box' ? anchors.inBox(frame, start, at, area) : null;
     if (view.read() !== frame || action !== gesture || !matches(frame, action)) {
       return cancel();
     }

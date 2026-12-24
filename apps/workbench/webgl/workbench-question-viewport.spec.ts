@@ -437,6 +437,34 @@ test('uses the visible window for endpoints and adding a target on a static fram
   }
 });
 
+test('clips a box at the visible window before including centers on its edges', async ({
+  page,
+}) => {
+  await enable(page);
+  await drag(page, { x: 330, y: 260 }, { x: 330, y: 354 });
+  await waitIdle(page);
+  await button(page, 'Place').click();
+  await page.mouse.click(375, 500);
+  await page.mouse.click(584, 342);
+  await button(page, '+ court').click();
+  await page.getByLabel('Show lines').check();
+  for (const shift of [341, 342]) {
+    await page.locator('.graph-host').evaluate((host: HTMLElement, y) => {
+      host.style.transform = 'translateY(-' + y + 'px)';
+    }, shift);
+    // The projected center is a fraction of a CSS pixel above local y=342.
+    const visible = shift === 341;
+    await expect(button(page, visible ? '+ court' : '+ Selected')).toBeEnabled({
+      enabled: visible,
+    });
+    await expect(page.locator('.question-lines line')).toHaveCount(visible ? 1 : 0);
+    await button(page, 'Clear').click();
+    await button(page, 'Box select').click();
+    await drag(page, { x: 550, y: 0 }, { x: 635, y: 60 });
+    expect((await saved(page)).targets).toEqual(visible ? ['court'] : []);
+  }
+});
+
 test('includes the left and top edges of a partially exposed map', async ({ page }) => {
   await enable(page);
   for (const [transform, x, y] of [

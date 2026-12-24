@@ -1,6 +1,7 @@
 import { createViewportCamera, type CameraView } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { samePose, within, type Presentation } from './presentation.js';
+import { within } from './anchors.js';
+import { samePose, type Presentation } from './presentation.js';
 
 interface Destination {
   id: string;

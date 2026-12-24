@@ -1,5 +1,6 @@
 import {
   queryFrustumChunks,
+  type CameraView,
   type CompiledWorldPack,
   type Engine,
   type ScreenPoint,
@@ -19,14 +20,33 @@ export interface Frame {
   engine: Pick<Engine, 'pickPresented'>;
 }
 
+export interface Area {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 interface Anchor {
   node: Node;
   placement: Placement;
   roof?: number;
 }
 
-export function inside({ widthCss, heightCss }: ViewportCamera, { x, y }: ScreenPoint) {
+function inside({ widthCss, heightCss }: ViewportCamera, { x, y }: ScreenPoint) {
   return x >= 0 && y >= 0 && x < widthCss && y < heightCss;
+}
+
+export function within({ left, top, right, bottom }: Area, { x, y }: ScreenPoint) {
+  return x >= left && y >= top && x < right && y < bottom;
+}
+
+// Rounding the world center costs more screen precision at higher zoom.
+// Cap the allowance at a fraction of a CSS pixel even for distant origins.
+export function projectionError(camera: CameraView, steps: number) {
+  const { widthCss, heightCss, centerU, centerV, zoom } = camera;
+  const scale = widthCss + heightCss + zoom * (Math.abs(centerU) + Math.abs(centerV));
+  return Math.min(1 / 64, steps * Number.EPSILON * scale);
 }
 
 export function ground(camera: ViewportCamera, { x, y }: ScreenPoint) {
@@ -67,11 +87,7 @@ export function prepareAnchors(
     anchors.set(node.id, { node, placement: placements.get(node.id)! });
   }
 
-  function exact(
-    frame: Frame,
-    id: string,
-    box?: { left: number; top: number; right: number; bottom: number },
-  ) {
+  function exact(frame: Frame, id: string, box?: Area) {
     const anchor = anchors.get(id);
     if (!anchor) {
       return null;
@@ -91,7 +107,7 @@ export function prepareAnchors(
     return hit?.kind === 'node' && hit.id === id ? point : null;
   }
 
-  function inBox(frame: Frame, from: ScreenPoint, to: ScreenPoint) {
+  function inBox(frame: Frame, from: ScreenPoint, to: ScreenPoint, visible: Area) {
     const { camera } = frame;
     const left = Math.max(0, Math.min(from.x, to.x));
     const top = Math.max(0, Math.min(from.y, to.y));
@@ -100,9 +116,9 @@ export function prepareAnchors(
     if (left >= right || top >= bottom) {
       return [];
     }
-    // The same pan split across pointer events can project a boundary
-    // center a few ulps either way. Only the closed box needs this margin.
-    const error = 4 * Number.EPSILON * (camera.widthCss + camera.heightCss);
+    // A single pan can accumulate hundreds of small steps. Allow for their
+    // roundoff only on the closed edges of the user's box.
+    const error = projectionError(camera, 256);
     const box = {
       left: left - error,
       top: top - error,
@@ -125,7 +141,8 @@ export function prepareAnchors(
     const matches: string[] = [];
     for (const chunk of candidates) {
       for (const id of chunks[chunk]!) {
-        if (exact(frame, id, box)) {
+        const point = exact(frame, id, box);
+        if (point && within(visible, point)) {
           matches.push(id);
         }
       }
