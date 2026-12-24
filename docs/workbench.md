@@ -32,7 +32,7 @@ Choose **Blocked** for an outward connection from the enclosing root to the towe
 
 Open `/?scene=shared-corridors&mode=plan&drawer=controls`. Turn on **Show question** in Controls. On a new visit **Check deadlines** starts at the top left with no targets.
 
-1. Select the lower left node (`hall`). Press **+ hall**. Selecting another node or moving the card over it leaves the list alone. Press **+** again to add the new selection. You can also focus the map, use Home and the bracket keys to reach a node, press Enter or Space to select it, then Tab to the controls.
+1. Select the lower left node (`hall`). Press **+ hall**. Selecting another node or moving the card over it leaves the list alone. Press **+** again to add the new selection. The button only adds the node it names, and only while that node is still the sole selection. You can also focus the map, use Home and the bracket keys to reach a node, press Enter or Space to select it, then Tab to the controls.
 2. Choose **Box select** and drag across the centers of several nodes. A nonempty box result replaces the list. An empty result keeps it. Use **Clear** to remove all links. Escape cancels a box or a move. A second pointer, a change of projection or a resize also cancels the gesture.
 3. Drag the dotted handle with a mouse or one finger. Alternatively, choose **Place** and tap the map, or pan with the arrow keys and choose **Center**. The handle stays at that ground point when you pan, zoom or switch projections. **Column** puts the same question beside the map. **Return** restores its previous position. Use **Auto** to recover a card that has gone off screen.
 4. Try **Icon** or **Card** and either orientation in both projections. **Details** opens the question and its target list. **External link** makes the question open this guide in a new tab. Reload the page to check the saved position, appearance, action and target IDs.
@@ -48,7 +48,7 @@ Opening **Assets** clips the question layer at the drawer so the specimen previe
 
 The drawer and performance HUD take precedence over the card. If either covers the center of the action, Tab skips it. Close the drawer, collapse the HUD or use **Auto** to reach it again. When a jump lands under the card or column, Workbench hides the question while the map holds focus at that point. You can drag a visible card across a focused node without hiding the card or moving focus.
 
-The camera can move before keyboard focus reaches the map. A later focus change can cancel the jump during that interval. If a subscriber sets and clears focus in one update and the order of the commands is ambiguous, Workbench reports **Focus cancelled** and leaves keyboard focus with the current control.
+The camera can move before keyboard focus reaches the map. A later focus change can cancel the jump during that interval. Two interaction updates on one frame can report the same focus even if a subscriber set and cleared it in between. In that case Workbench reports **Focus cancelled** and leaves keyboard focus with the current control. This can also happen if only the selection or hover changed.
 
 A benchmark suspends the question until the map returns. If the scene is withdrawn, the question, route controls and specimen previews go away together. Choose a different preset and return to **Shared corridors** to reopen the saved question.
 

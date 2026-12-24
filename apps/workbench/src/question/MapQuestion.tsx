@@ -138,7 +138,11 @@ function QuestionView({
           <fieldset>
             <legend>Targets · {targets.length}</legend>
             <div className="choices">
-              <button disabled={!available.add} onClick={() => commands.current?.add()}>
+              <button
+                key={available.add}
+                disabled={!available.add}
+                onClick={() => commands.current?.add(available.add)}
+              >
                 + {available.add ?? 'Selected'}
               </button>
               <button

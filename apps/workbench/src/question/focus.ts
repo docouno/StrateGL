@@ -11,7 +11,7 @@ interface Destination {
 
 interface Attempt {
   initiator: Element | null;
-  waiting?: { from: string | null; frameId: number; movedTo?: string | null };
+  waiting?: { from: string | null; movedTo?: string | null };
   goal?: Destination;
   item?: HTMLElement;
 }
@@ -25,7 +25,8 @@ export function targetFocus(
 ) {
   const { engine, surface } = session;
   const { interaction } = engine;
-  let { focusedId, selection, hoveredId } = interaction;
+  let lastFrame: number | undefined;
+  let lastFocus: string | null | undefined;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -167,7 +168,7 @@ export function targetFocus(
       // A host measurement can itself issue a newer command.
       const attempt: Attempt = {
         initiator: document.activeElement,
-        waiting: { from: interaction.focusedId, frameId: engine.getStats().frameId },
+        waiting: { from: interaction.focusedId },
       };
       pending = attempt;
       shown = null;
@@ -203,20 +204,18 @@ export function targetFocus(
     // Subscribers see committed focus before the optional focus event.
     // That event can arrive late or be lost if a subscriber throws.
     interaction() {
-      const repeated =
-        focusedId === interaction.focusedId &&
-        selection === interaction.selection &&
-        hoveredId === interaction.hoveredId;
-      ({ focusedId, selection, hoveredId } = interaction);
+      const { frameId } = engine.getStats();
+      const { focusedId } = interaction;
+      const repeated = lastFrame === frameId && lastFocus === focusedId;
+      lastFrame = frameId;
+      lastFocus = focusedId;
       const waiting = pending?.waiting;
       if (waiting) {
-        const { frameId } = engine.getStats();
-        // A second publication with no net change in one frame can hide
-        // a focus reset. Keep the initiator in control in that case.
-        if (repeated && frameId === waiting.frameId) {
+        // A second publication of the same focus can hide a reset even
+        // when a subscriber also changed the selection or hover.
+        if (repeated) {
           return cancel();
         }
-        waiting.frameId = frameId;
         if (waiting.movedTo !== undefined) {
           if (focusedId !== waiting.movedTo) {
             cancel();
@@ -237,7 +236,7 @@ export function targetFocus(
       if (source !== 'scene' && to !== pending.waiting.from) {
         cancel();
       } else if (pending.waiting.movedTo === to) {
-        pending.waiting = { from: to, frameId: pending.waiting.frameId };
+        pending.waiting = { from: to };
       }
     },
     presented() {

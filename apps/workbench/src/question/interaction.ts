@@ -55,13 +55,28 @@ export function connectQuestion(
   let clearedHover = false;
   let transforming = false;
 
-  function selected(frame: Frame) {
+  let candidate: { frame: Frame; id: string; point: ScreenPoint | null } | undefined;
+
+  function selectedId() {
     const ids = engine.interaction.selection;
-    const id = ids.length === 1 ? ids[0] : undefined;
+    return ids.length === 1 ? ids[0] : null;
+  }
+
+  function selected(frame: Frame, verify = false) {
+    const id = selectedId();
     if (!id) {
       return null;
     }
-    const point = anchors.exact(frame, id);
+    // Resizing the caption can trigger an observation on every drag step.
+    // Recheck the visible area, but reuse the hit until the frame or ID changes.
+    if (verify || candidate?.frame !== frame || candidate.id !== id) {
+      const point = anchors.exact(frame, id);
+      if (!point && view.read() !== frame) {
+        return null;
+      }
+      candidate = { frame, id, point };
+    }
+    const { point } = candidate;
     return point && within(view.area(frame, assets), point) ? id : null;
   }
 
@@ -474,11 +489,18 @@ export function connectQuestion(
       refresh();
     },
     cancel,
-    add() {
+    add(id: string | null) {
       cancel();
       const frame = view.read();
-      const id = frame && selected(frame);
-      if (!id || view.read() !== frame) {
+      // The mounted button names the requested target. A subscriber may
+      // change the selection before React commits or during the hit check.
+      if (
+        !id ||
+        !frame ||
+        selected(frame, true) !== id ||
+        view.read() !== frame ||
+        selectedId() !== id
+      ) {
         return;
       }
       const { enabled, targets } = read();

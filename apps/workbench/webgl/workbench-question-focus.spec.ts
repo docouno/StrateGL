@@ -115,6 +115,43 @@ test('keeps the handle visible when dragging across the last jump destination', 
   });
 });
 
+test('reuses the selected center while the moving card changes width', async ({ page }) => {
+  await enable(page);
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  await lines(page).check();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Focus hall').click();
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await button(page, 'Close panel').click();
+  await page.setViewportSize({ width: 220, height: 720 });
+  await page.waitForFunction(() => window.appTrace.engine!.getPresentedCamera()?.widthCss === 220);
+  await waitIdle(page);
+  await expect(marker(page)).toBeVisible();
+  const start = await center(page);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(99, 360);
+  await expect.poll(() => center(page)).toEqual({ x: 99, y: 360 });
+  const read = await page.evaluateHandle(() => {
+    const engine = window.appTrace.engine!;
+    const pick = engine.pickPresented.bind(engine);
+    let calls = 0;
+    engine.pickPresented = (...args) => {
+      calls++;
+      return pick(...args);
+    };
+    return () => ({ calls, frame: engine.getStats().frameId });
+  });
+  const before = await read.evaluate((count) => count());
+  await page.mouse.move(121, 360, { steps: 8 });
+  await page.mouse.move(105, 360, { steps: 8 });
+  expect(await center(page)).toEqual({ x: 105, y: 360 });
+  expect(await read.evaluate((count) => count())).toEqual(before);
+  await page.mouse.up();
+  expect(await links(page)).toEqual(['hall']);
+});
+
 test('does not steal focus after another command or a subscriber veto', async ({ page }) => {
   await linkAll(page);
   const hall = button(page, 'Focus hall');
@@ -245,39 +282,56 @@ test('respects a focus set and cleared within one subscriber notification', asyn
   await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
 });
 
-test('keeps focus with the initiator if a subscriber predates Show question', async ({ page }) => {
-  await openApp(page, query);
-  await page.evaluate(() => {
-    const { interaction } = window.appTrace.engine!;
-    const stop = interaction.subscribe(() => {
-      if (interaction.selection[0] === 'tower') {
-        stop();
-        interaction.setFocus('hall');
-        interaction.setFocus(null);
-        throw new Error('Focus reset');
-      }
+for (const change of ['none', 'selection', 'hover']) {
+  test(`keeps focus with the initiator after an interrupted reset (also changed: ${change})`, async ({
+    page,
+  }) => {
+    await openApp(page, query);
+    await page.evaluate((change) => {
+      const { interaction } = window.appTrace.engine!;
+      const stop = interaction.subscribe(() => {
+        if (interaction.selection[0] === 'tower') {
+          stop();
+          interaction.setFocus('hall');
+          interaction.setFocus(null);
+          if (change === 'selection') {
+            interaction.select('depot');
+          }
+          if (change === 'hover') {
+            interaction.setHover('depot');
+          }
+          throw new Error('Focus reset');
+        }
+      });
+    }, change);
+    await show(page).check();
+    await button(page, 'Box select').click();
+    await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+    const hall = button(page, 'Focus hall');
+    await hall.focus();
+    const failures = await page.evaluateHandle(() => {
+      const errors: string[] = [];
+      window.addEventListener(
+        'click',
+        () => {
+          try {
+            window.appTrace.engine!.interaction.select('tower');
+          } catch (error) {
+            errors.push(String(error));
+          }
+        },
+        { once: true },
+      );
+      return errors;
     });
+    await page.keyboard.press('Enter');
+    expect(await failures.jsonValue()).toEqual(['Error: Focus reset']);
+    await waitIdle(page);
+    await expect(hall).toBeFocused();
+    expect((await frame(page)).focusedId).toBeNull();
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
   });
-  await show(page).check();
-  await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
-  const hall = button(page, 'Focus hall');
-  await hall.focus();
-  const reason = await hall.evaluate((button: HTMLButtonElement) => {
-    button.click();
-    try {
-      window.appTrace.engine!.interaction.select('tower');
-    } catch (error) {
-      return String(error);
-    }
-    return null;
-  });
-  expect(reason).toContain('Focus reset');
-  await waitIdle(page);
-  await expect(hall).toBeFocused();
-  expect((await frame(page)).focusedId).toBeNull();
-  await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
-});
+}
 
 test('ignores a removed target before React withdraws its button', async ({ page }) => {
   await linkAll(page);

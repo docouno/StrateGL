@@ -36,6 +36,57 @@ test.describe('question checkbox labels', () => {
   }
 });
 
+test('only links the named selection if it survives the anchor check', async ({ page }) => {
+  await enable(page);
+  await page.mouse.click(562, 606);
+  const hall = button(page, '+ hall');
+  await hall.evaluate((element: HTMLButtonElement) => {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      stop();
+      // The previous button is still mounted until React commits.
+      element.click();
+    });
+    interaction.select('tower');
+  });
+  const tower = button(page, '+ tower');
+  await expect(tower).toBeEnabled();
+  expect((await saved(page)).targets).toEqual([]);
+
+  await tower.evaluate((element) => {
+    element.addEventListener('click', () => window.appTrace.engine!.interaction.select('hall'), {
+      capture: true,
+      once: true,
+    });
+  });
+  await tower.press('Enter');
+  await expect(hall).toBeEnabled();
+  expect((await saved(page)).targets).toEqual([]);
+
+  await hall.evaluate((element) => {
+    const engine = window.appTrace.engine!;
+    element.addEventListener(
+      'click',
+      () => {
+        const pick = engine.pickPresented.bind(engine);
+        engine.pickPresented = (...args) => {
+          engine.pickPresented = pick;
+          const hit = pick(...args);
+          engine.interaction.clearSelection();
+          return hit;
+        };
+      },
+      { once: true },
+    );
+  });
+  await hall.press('Enter');
+  await expect(button(page, '+ Selected')).toBeDisabled();
+  expect((await saved(page)).targets).toEqual([]);
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('tower'));
+  await tower.click();
+  expect((await saved(page)).targets).toEqual(['tower']);
+});
+
 test('accepts only explicit edits and commits once after a successful release', async ({
   page,
 }) => {
