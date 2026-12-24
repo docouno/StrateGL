@@ -479,7 +479,7 @@ export function Workbench({
   // Only the active run needs the visit. Capturing the source in this
   // render would keep the map alive through the report URL cleanup.
   async function benchmark(visit: QuestionVisit | undefined) {
-    if (!session || measurement.current || (visit && !visit.ownsScene())) {
+    if (!session || (visit && !visit.ownsScene()) || measurement.current) {
       return;
     }
     const initial = latest.current;
@@ -495,7 +495,9 @@ export function Workbench({
     cancel.current?.focus({ preventScroll: true });
     try {
       const module = await waitForBenchmark(loadBenchmark, controller.signal);
-      if (!module || controller.signal.aborted || (visit && !visit.ownsScene())) {
+      // Resolving the fragment can also cancel the run. Only a run that
+      // actually started may restore this map.
+      if (!module || (visit && !visit.ownsScene()) || controller.signal.aborted) {
         return;
       }
       started = true;

@@ -494,6 +494,58 @@ test('discards a preview batch revoked while scheduling its first frame', async 
   await page.waitForFunction(() => window.appTrace.previews.length > 0);
 });
 
+for (const interrupt of ['replace', 'cancel']) {
+  test('checks the visit after loading the benchmark on ' + interrupt, async ({ page }) => {
+    await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+    const plan = await page.evaluateHandle(() => window.appTrace.scene!.diagram!);
+    const preset = page.getByLabel('Scene preset');
+    await preset.selectOption('shared-corridors');
+    await waitIdle(page);
+    await show(page).check();
+    const before = await saved(page);
+    const check = await button(page, 'Run benchmark').evaluateHandle(
+      (run: HTMLButtonElement, { plan, interrupt }) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const get = interaction.getTarget;
+        let interrupted = false;
+        run.click();
+        // A mistaken start should fail immediately instead of running the suite.
+        document.hasFocus = () => false;
+        interaction.getTarget = (id) => {
+          const target = get(id);
+          if (id === 'lower' && document.querySelector('.run-state')) {
+            interaction.getTarget = get;
+            if (interrupt === 'replace') {
+              engine.setScene(plan);
+            } else {
+              document.querySelector<HTMLButtonElement>('.run-state button')!.click();
+            }
+            interrupted = true;
+          }
+          return target;
+        };
+        return () => interrupted;
+      },
+      { plan, interrupt },
+    );
+    await expect(page.locator('.run-state')).toHaveCount(0);
+    await page.evaluate(() => Reflect.deleteProperty(document, 'hasFocus'));
+    expect(await check.evaluate((interrupted) => interrupted())).toBe(true);
+    await expect(page.getByRole('link', { name: 'Download report' })).toHaveCount(0);
+    if (interrupt === 'replace') {
+      await expect(show(page)).toHaveCount(0);
+      await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+      await preset.selectOption('prisms-100');
+      await waitIdle(page);
+      await preset.selectOption('shared-corridors');
+    }
+    await waitIdle(page);
+    await expect(marker(page)).toBeVisible();
+    expect(await saved(page)).toEqual(before);
+  });
+}
+
 test('releases the map when a benchmark report outlives the question', async ({ page }) => {
   const installed = await enterSharedMap(page);
   const preset = page.getByLabel('Scene preset');

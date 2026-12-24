@@ -321,6 +321,9 @@ export function openSession(
           active &&
           prepared === owner &&
           installedSnapshot(owner.snapshot, resolve) &&
+          // An observer can replace the snapshot after reading the fragment
+          // without changing controllers or delivering a notification yet.
+          (resolve === getTarget || installedSnapshot(owner.snapshot, getTarget)) &&
           source?.kind === 'placed' &&
           source.question === question &&
           engine.interaction === interaction
@@ -330,9 +333,7 @@ export function openSession(
         id: grant,
         anchors,
         ownsScene,
-        // A subscriber can replace a snapshot on the same controller.
-        // Notifications can still be queued. Check the live binding with
-        // the original resolver before committing application data.
+        // Committing an edit must not call out again after checking its frame.
         canSave: () => ownsScene(getTarget),
       };
       publish({
