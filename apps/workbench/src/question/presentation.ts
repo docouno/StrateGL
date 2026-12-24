@@ -44,11 +44,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   let alive = true;
 
   function read(): Frame | null {
-    if (!alive) {
+    // Resolving the fragment can change the surface or close the question.
+    if (!alive || !visit.ownsScene()) {
       return null;
     }
     const view = engine.getPresentedCamera();
-    if (!alive || !view || view.frameId <= session.sceneFrameId || !visit.ownsScene()) {
+    if (!alive || !view || view.frameId <= session.sceneFrameId) {
       return null;
     }
     if (last?.id !== view.frameId) {

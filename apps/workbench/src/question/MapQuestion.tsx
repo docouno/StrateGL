@@ -57,10 +57,10 @@ function QuestionView({
   const commands = useRef<ReturnType<typeof connectQuestion> | null>(null);
   const save = useCallback(
     (before: Question, patch: Partial<Question>) => {
-      // The command already checked its scene and selection. Calling the
-      // engine again here could change them before the edit is stored.
-      // A benchmark can unmount this view without replacing the scene.
+      // The command checked the selection and frame. The view and its
+      // installation can be revoked independently during those checks.
       if (
+        !visit.canSave() ||
         !mounted.current ||
         store.read(visit.anchors.has).question !== before ||
         (!before.enabled && !patch.enabled)

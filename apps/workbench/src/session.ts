@@ -79,6 +79,7 @@ export interface QuestionVisit {
   readonly id: number;
   readonly anchors: Anchors;
   ownsScene(): boolean;
+  canSave(): boolean;
 }
 
 interface PresentationListener {
@@ -141,7 +142,9 @@ export function openSession(
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
-  let interactionWatch: { owner: EngineInteraction; stop: () => void } | undefined;
+  let interactionWatch:
+    | { owner: EngineInteraction; getTarget: EngineInteraction['getTarget']; stop: () => void }
+    | undefined;
   let previewBatch: { owner: EngineInteraction | PyramidNavigation; edge: number } | undefined;
   let previewChangeFrame = 0;
   let shownEdge = Infinity;
@@ -238,11 +241,15 @@ export function openSession(
     const owner = engine.interaction;
     // Keep our place for the lifetime of the controller. A subscriber
     // can reset focus or revoke a sheet before later callbacks run.
-    if (interactionWatch?.owner === owner) {
-      return;
+    if (interactionWatch?.owner !== owner) {
+      interactionWatch?.stop();
+      interactionWatch = {
+        owner,
+        getTarget: owner.getTarget,
+        stop: owner.subscribe(interactionChanged),
+      };
     }
-    interactionWatch?.stop();
-    interactionWatch = { owner, stop: owner.subscribe(interactionChanged) };
+    return interactionWatch;
   }
 
   function syncInteraction() {
@@ -307,21 +314,26 @@ export function openSession(
       }
     } else if (prepared?.kind === 'placed') {
       const owner = prepared;
-      const { interaction } = engine;
+      const { owner: interaction, getTarget } = watchInteraction();
       const { anchors } = owner;
+      function ownsScene(resolve = interaction.getTarget) {
+        return (
+          active &&
+          prepared === owner &&
+          installedSnapshot(owner.snapshot, resolve) &&
+          source?.kind === 'placed' &&
+          source.question === question &&
+          engine.interaction === interaction
+        );
+      }
       const question: QuestionVisit | undefined = anchors && {
         id: grant,
         anchors,
-        ownsScene() {
-          return (
-            active &&
-            prepared === owner &&
-            source?.kind === 'placed' &&
-            source.question === question &&
-            engine.interaction === interaction &&
-            installedSnapshot(owner.snapshot)
-          );
-        },
+        ownsScene,
+        // A subscriber can replace a snapshot on the same controller.
+        // Notifications can still be queued. Check the live binding with
+        // the original resolver before committing application data.
+        canSave: () => ownsScene(getTarget),
       };
       publish({
         kind: 'placed',
@@ -702,9 +714,9 @@ export function openSession(
 
   // The same IDs can occur in two placements and in different presets.
   // Each prepared snapshot has its own revision, including after a retry.
-  function installedSnapshot(snapshot: SceneSnapshot) {
+  function installedSnapshot(snapshot: SceneSnapshot, resolve = engine.interaction.getTarget) {
     const fragment = snapshot.fragments.at(-1)!;
-    const target = engine.interaction.getTarget(fragment.logicalContainerId);
+    const target = resolve(fragment.logicalContainerId);
     return (
       !engine.interaction.installation &&
       target?.kind === 'container' &&

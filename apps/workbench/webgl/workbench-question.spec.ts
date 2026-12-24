@@ -139,6 +139,48 @@ test('can continue in memory after denied storage and reject malformed reloads',
   expect(await saved(page)).toEqual({ enabled: true });
 });
 
+for (const replace of [true, false]) {
+  test(
+    'rejects a resolved visit if the scene is ' + (replace ? 'replaced' : 'removed'),
+    async ({ page }) => {
+      await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+      const plan = await page.evaluateHandle(() => window.appTrace.scene!.diagram!);
+      await page.getByLabel('Scene preset').selectOption('shared-corridors');
+      await waitIdle(page);
+      const same = await show(page).evaluate(
+        (toggle: HTMLInputElement, { plan, replace }) => {
+          const engine = window.appTrace.engine!;
+          const { interaction } = engine;
+          const get = interaction.getTarget;
+          let retained: boolean | undefined;
+          // A nested installation may still owe a notification.
+          const stop = interaction.subscribe(() => {
+            stop();
+            interaction.getTarget = (id) => {
+              interaction.getTarget = get;
+              const target = get(id);
+              if (replace) {
+                engine.setScene(plan);
+              } else {
+                engine.setScene(null);
+              }
+              retained = interaction === engine.interaction;
+              return target;
+            };
+            toggle.click();
+          });
+          interaction.select('tower');
+          return retained;
+        },
+        { plan, replace },
+      );
+      expect(same).toBe(replace);
+      await expect(show(page)).toHaveCount(0);
+      expect(await saved(page)).toBeNull();
+    },
+  );
+}
+
 test('rejects activation when a benchmark unmounts the switch during scene confirmation', async ({
   page,
 }) => {

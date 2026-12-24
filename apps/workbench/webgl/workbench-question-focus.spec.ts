@@ -594,6 +594,53 @@ test('rejects a wrong accessible name before transfer and on a repeated command'
   await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
 });
 
+test('does not confirm a focus lost while checking the final frame', async ({ page }) => {
+  await linkAll(page);
+  for (let step = 1; ; step++) {
+    await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      engine.interaction.setFocus(null);
+      engine.panBy(20, 0);
+    });
+    await waitIdle(page);
+    const lost = await page
+      .getByRole('application')
+      .evaluateHandle((surface: HTMLElement, step) => {
+        const engine = window.appTrace.engine!;
+        const { interaction } = engine;
+        const get = interaction.getTarget;
+        const status = document.querySelector('.question-message')!;
+        let count = 0;
+        interaction.getTarget = (id) => {
+          if (
+            document.activeElement === surface &&
+            engine.getStats().idle &&
+            status.textContent === 'Finding hall…' &&
+            ++count === step
+          ) {
+            interaction.getTarget = get;
+            surface.blur();
+          }
+          return get(id);
+        };
+        return () => {
+          interaction.getTarget = get;
+          return count === step;
+        };
+      }, step);
+    await button(page, 'Focus hall').press('Enter');
+    await waitIdle(page);
+    if (!(await lost.evaluate((stop) => stop()))) {
+      expect(step).toBeGreaterThan(1);
+      break;
+    }
+    await expect(page.getByRole('application')).not.toBeFocused();
+    await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
+  }
+  await expect(page.getByRole('application')).toBeFocused();
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+});
+
 test('checks a desktop blur veto before moving DOM focus', async ({ page }) => {
   await linkAll(page);
   const hall = button(page, 'Focus hall');

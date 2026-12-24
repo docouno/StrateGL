@@ -105,12 +105,12 @@ export function targetFocus(
       return fail(attempt);
     }
     const current = () =>
-      within(view.area(frame), point) &&
-      (!attempt.item || view.exposed(frame, point)) &&
       view.read() === frame &&
+      view.unchanged(frame) &&
+      within(view.area(frame), point) &&
+      (!attempt.item || (view.exposed(frame, point) && activeItem(label) === attempt.item)) &&
       pending === attempt &&
-      engine.interaction.focusedId === id &&
-      view.unchanged(frame);
+      engine.interaction.focusedId === id;
     if (!attempt.item) {
       // Until this attempt starts the transfer, even a move to the map
       // belongs to a later action.
@@ -137,9 +137,8 @@ export function targetFocus(
           initiator.blur();
         }
         if (
-          (document.activeElement !== document.body && document.activeElement !== surface) ||
-          activeItem(label) !== item ||
-          !current()
+          !current() ||
+          (document.activeElement !== document.body && document.activeElement !== surface)
         ) {
           return fail(attempt);
         }
@@ -147,15 +146,13 @@ export function targetFocus(
       } catch {
         return fail(attempt);
       }
-      if (document.activeElement !== surface || !current()) {
-        return fail(attempt);
-      }
-      if (!engine.getStats().idle) {
-        return;
-      }
     }
-    if (activeItem(label) !== attempt.item || document.activeElement !== surface || !current()) {
+    const { idle } = engine.getStats();
+    if (!current() || document.activeElement !== surface) {
       return fail(attempt);
+    }
+    if (!idle) {
+      return;
     }
     pending = null;
     shown = attempt.goal;

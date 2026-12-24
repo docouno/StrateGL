@@ -242,14 +242,28 @@ export function connectQuestion(
     capture.setPointerCapture(pointerId);
   }
 
+  function contactFrame(action: Gesture) {
+    const frame = view.read();
+    const valid = frame && matches(frame, action);
+    // Resolving the frame can start a different action, even on release.
+    if (action !== gesture) {
+      return null;
+    }
+    if (!valid) {
+      cancel();
+      return null;
+    }
+    return frame;
+  }
+
   function move(event: PointerEvent) {
     const action = gesture;
     if (action?.contact?.pointer !== event.pointerId) {
       return;
     }
-    const frame = view.read();
-    if (!frame || !matches(frame, action)) {
-      return cancel();
+    const frame = contactFrame(action);
+    if (!frame) {
+      return;
     }
     const at = view.local(frame, event.clientX, event.clientY);
     const { start, offset } = action.contact;
@@ -268,8 +282,9 @@ export function connectQuestion(
   }
 
   function finish(frame: Frame, kind: Gesture['kind'], write: () => void) {
+    // Both callers confirmed the frame before ending the gesture.
     end();
-    if (!visit.ownsScene() || !canEdit(kind)) {
+    if (!canEdit(kind)) {
       return refresh();
     }
     if (engine.getStats().idle) {
@@ -296,10 +311,11 @@ export function connectQuestion(
       return;
     }
     const frame = view.read();
+    const ready = frame && matches(frame, action) && engine.getStats().idle;
     if (action !== gesture) {
       return;
     }
-    if (frame && matches(frame, action) && engine.getStats().idle && visit.ownsScene()) {
+    if (ready) {
       end();
       write();
     } else {
@@ -314,9 +330,9 @@ export function connectQuestion(
       return;
     }
     const before = read();
-    const frame = view.read();
-    if (!frame || !matches(frame, action)) {
-      return cancel();
+    const frame = contactFrame(action);
+    if (!frame) {
+      return;
     }
     const at = view.local(frame, event.clientX, event.clientY);
     const area = view.area(frame, assets);
@@ -335,16 +351,16 @@ export function connectQuestion(
     }
     // Both the contact and the handle must land on the map. A preview
     // has no hit, whereas empty ground is a valid background hit.
-    if (
-      kind !== 'box' &&
-      (!engine.pickPresented(frame.id, at.x, at.y) ||
-        ((offset.x || offset.y) && !engine.pickPresented(frame.id, anchor.x, anchor.y)))
-    ) {
-      return cancel();
-    }
+    const accepted =
+      kind === 'box' ||
+      (engine.pickPresented(frame.id, at.x, at.y) &&
+        ((!offset.x && !offset.y) || engine.pickPresented(frame.id, anchor.x, anchor.y)));
     const targets = kind === 'box' ? anchors.inBox(frame, start, at, area) : null;
-    if (view.read() !== frame || action !== gesture || !matches(frame, action)) {
-      return cancel();
+    if (!accepted || contactFrame(action) !== frame) {
+      if (action === gesture) {
+        cancel();
+      }
+      return;
     }
     finish(frame, kind, () => {
       if (targets) {
@@ -551,7 +567,7 @@ export function connectQuestion(
         notify('Center unavailable.');
         return;
       }
-      if (view.read() !== frame || read() !== before) {
+      if (view.read() !== frame || read() !== before || gesture) {
         return;
       }
       finish(frame, 'place', () => {

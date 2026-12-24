@@ -118,6 +118,67 @@ test('confirms the named selection after the last scene check', async ({ page })
   expect((await saved(page)).targets).toEqual(['tower']);
 });
 
+test('releases temporary target observers across scene changes', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'placement-modes'));
+  const observer = await page.evaluateHandle(() => {
+    const { interaction } = window.appTrace.engine!;
+    const get = interaction.getTarget;
+    let active = true;
+    let calls = 0;
+    interaction.getTarget = (id) => {
+      if (!active) {
+        calls++;
+      }
+      return get(id);
+    };
+    return {
+      release() {
+        active = false;
+        interaction.getTarget = get;
+        return interaction === window.appTrace.engine!.interaction;
+      },
+      calls: () => calls,
+    };
+  });
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await waitIdle(page);
+  expect(await observer.evaluate((watch) => watch.release())).toBe(true);
+  await show(page).check();
+  await page.mouse.click(696, 236);
+  await button(page, '+ tower').press('Enter');
+  expect((await saved(page)).targets).toEqual(['tower']);
+  expect(await observer.evaluate((watch) => watch.calls())).toBe(0);
+});
+
+test('requires a visible frame after resolving the selection and its owner', async ({ page }) => {
+  await enable(page);
+  await page.mouse.click(696, 236);
+  const add = button(page, '+ tower');
+  await add.evaluate((element: HTMLButtonElement) => {
+    const engine = window.appTrace.engine!;
+    const pick = engine.pickPresented.bind(engine);
+    engine.pickPresented = (...args) => {
+      engine.pickPresented = pick;
+      const hit = pick(...args);
+      const { interaction } = engine;
+      const get = interaction.getTarget;
+      interaction.getTarget = (id) => {
+        interaction.getTarget = get;
+        document.querySelector<HTMLElement>('.graph-host')!.style.width = '0px';
+        return get(id);
+      };
+      return hit;
+    };
+    element.click();
+  });
+  await expect(button(page, '+ Selected')).toBeDisabled();
+  expect((await saved(page)).targets).toEqual([]);
+  await page.locator('.graph-host').evaluate((host) => host.style.removeProperty('width'));
+  await expect(add).toBeEnabled();
+  await add.press('Enter');
+  expect((await saved(page)).targets).toEqual(['tower']);
+});
+
 test('accepts only explicit edits and commits once after a successful release', async ({
   page,
 }) => {
@@ -482,6 +543,70 @@ test('disarms the field if the map rejects a new command or first point', async 
   }
   expect(await saved(page)).toEqual(original);
 });
+
+for (const release of ['pending', 'immediate']) {
+  test('keeps a newer box during ' + release + ' confirmation of a release', async ({ page }) => {
+    await enable(page);
+    if (release === 'pending') {
+      await page.evaluate(() => window.appTrace.engine!.setReducedMotion(false));
+    }
+    const box = button(page, 'Box select');
+    for (let step = 1; ; step++) {
+      const point = await center(page);
+      if (release === 'pending') {
+        await page.mouse.move(562, 606);
+      }
+      await waitIdle(page);
+      const resume = release === 'pending' ? await holdFrames(page) : null;
+      await page.mouse.move(point.x, point.y);
+      await page.mouse.down();
+      await page.mouse.move(400, 200);
+      if (resume) {
+        await page.mouse.up();
+      }
+      expect((await saved(page)).placement.kind).toBe('auto');
+      const interrupted = await box.evaluateHandle(
+        (element: HTMLButtonElement, { step, key }) => {
+          const engine = window.appTrace.engine!;
+          const { interaction } = engine;
+          const get = interaction.getTarget;
+          const before = localStorage.getItem(key);
+          let count = 0;
+          interaction.getTarget = (id) => {
+            if (
+              engine.getStats().idle &&
+              localStorage.getItem(key) === before &&
+              ++count === step
+            ) {
+              interaction.getTarget = get;
+              element.click();
+            }
+            return get(id);
+          };
+          return () => {
+            interaction.getTarget = get;
+            return count === step;
+          };
+        },
+        { step, key },
+      );
+      if (resume) {
+        await resume();
+      } else {
+        await page.mouse.up();
+      }
+      await waitIdle(page);
+      if (!(await interrupted.evaluate((stop) => stop()))) {
+        expect(step).toBeGreaterThan(1);
+        break;
+      }
+      expect((await saved(page)).placement.kind).toBe('auto');
+      await expect(page.locator('.question-field')).toBeVisible();
+      await page.keyboard.press('Escape');
+    }
+    expect((await saved(page)).placement.kind).toBe('map');
+  });
+}
 
 test('distinguishes a cleared hover from a queued flight at release', async ({ page }) => {
   await enable(page);
