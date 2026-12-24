@@ -333,14 +333,19 @@ test.describe('live size measurement', () => {
         const answers = [];
         for (const element of [sensor, sensor.parentElement!]) {
           const check = element.checkVisibility.bind(element);
-          for (const property of ['contentVisibility', 'width'] as const) {
-            const previous = host.style[property];
+          for (const [box, property] of [
+            [host, 'width'],
+            [host, 'contentVisibility'],
+            [host.parentElement!, 'contentVisibility'],
+            [sensor.parentElement!, 'contentVisibility'],
+          ] as const) {
+            const previous = box.style[property];
             let checks = 0;
             element.checkVisibility = (options) => {
               const visible = check(options);
               if (++checks === 2) {
                 // Skipped content can keep the last SVG lengths.
-                host.style[property] = property === 'width' ? '600px' : 'hidden';
+                box.style[property] = property === 'width' ? '600px' : 'hidden';
               }
               return visible;
             };
@@ -349,7 +354,7 @@ test.describe('live size measurement', () => {
                 ? engine.getPresentedCamera()
                 : engine.pickPresented(frame.frameId, 320, 210);
             element.checkVisibility = check;
-            host.style[property] = previous;
+            box.style[property] = previous;
             const pending = engine.getPresentedCamera();
             await ticks(4);
             answers.push({ checks, value, pending, restored: engine.getPresentedCamera() });
@@ -358,8 +363,44 @@ test.describe('live size measurement', () => {
         return { frame, answers };
       }, read);
       expect(results.answers).toEqual(
-        Array(4).fill({ checks: 2, value: null, pending: null, restored: results.frame }),
+        Array(8).fill({ checks: 2, value: null, pending: null, restored: results.frame }),
       );
+    });
+
+    test(`withdraws the ${read} when the surface is detached during measurement`, async ({
+      page,
+    }) => {
+      const results = await page.evaluate(async (read) => {
+        const { engine, host, ticks } = window.runtimeLab;
+        const frame = engine.getPresentedCamera()!;
+        const surface = host.querySelector<HTMLElement>('[role=application]')!;
+        const parent = host.parentElement!;
+        const check = surface.checkVisibility.bind(surface);
+        const answers = [];
+        for (const dispose of [false, true]) {
+          surface.checkVisibility = (options) => {
+            surface.checkVisibility = check;
+            const visible = check(options);
+            if (dispose) {
+              engine.dispose();
+            } else {
+              host.remove();
+            }
+            return visible;
+          };
+          answers.push(
+            read === 'camera'
+              ? engine.getPresentedCamera()
+              : engine.pickPresented(frame.frameId, 320, 210),
+          );
+          if (!dispose) {
+            parent.append(host);
+            await ticks(4);
+          }
+        }
+        return { answers, state: engine.getStats().state };
+      }, read);
+      expect(results).toEqual({ answers: [null, null], state: 'disposed' });
     });
 
     test(`withdraws the ${read} when the final device check changes layout`, async ({ page }) => {
