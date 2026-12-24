@@ -135,7 +135,7 @@ export function PlacementActions({
         if (!event.currentTarget.contains(event.relatedTarget)) {
           const hidden = event.currentTarget.getClientRects().length === 0;
           hadFocus.current = false;
-          if (hidden && event.relatedTarget === null) {
+          if (!disabled && hidden && event.relatedTarget === null) {
             onFinish();
           }
         }

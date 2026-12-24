@@ -612,7 +612,7 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (id: string | null | undefined, mode?: 'setHover' | 'sync') => void,
+  recordHover?: (id: string | null | undefined, settle?: 'always' | 'sync') => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -792,7 +792,10 @@ export function createInteractionControllerWithLifetime(
     // even inside a listener or while waiting for WebGL to recover.
     eventQueue.length = 0;
     eventHead = 0;
-    pendingHoverProposal = undefined;
+    if (pendingHoverProposal) {
+      pendingHoverProposal = undefined;
+      recordHover?.(undefined);
+    }
   }
 
   // A subscriber can move a node between queuing a change and delivering it.
@@ -1318,7 +1321,7 @@ export function createInteractionControllerWithLifetime(
       pendingHoverProposal = undefined;
       const recorded = suppressed && !hit ? undefined : nextId;
       if (!native && recorded !== undefined) {
-        recordHover?.(recorded, 'setHover');
+        recordHover?.(recorded, 'always');
       } else {
         recordHover?.(recorded);
       }
@@ -2034,7 +2037,11 @@ export function createInteractionControllerWithLifetime(
         if (changedHover || hoverInput.pending || pendingHoverProposal) {
           pendingHoverProposal = undefined;
           if (displayedHover === nextHover) {
-            recordHover?.(nextHover, 'sync');
+            if (changedHover) {
+              recordHover?.(nextHover, 'sync');
+            } else {
+              recordHover?.(nextHover);
+            }
           } else {
             recordHover?.(undefined);
           }

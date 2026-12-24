@@ -2496,12 +2496,7 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
 }) => {
   await placementPage(page, { count: 2 });
   const result = await page.evaluate(async () => {
-    const { api, layout, host, step } = window.runtimeLab;
-    const ticks = async (n: number) => {
-      for (let i = 0; i < n; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 16));
-      }
-    };
+    const { api, layout, host, step, ticks, trace, resetTrace } = window.runtimeLab;
     const makeScene = (rev: number) =>
       layout.packScene(
         layout.layoutGraph({
@@ -2517,8 +2512,12 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
       );
     const makeBox = () => {
       const box = document.createElement('div');
+      box.style.position = 'fixed';
+      box.style.left = '0';
+      box.style.top = '0';
       box.style.width = '320px';
       box.style.height = '240px';
+      box.style.zIndex = '100';
       host.parentElement!.append(box);
       return box;
     };
@@ -2702,7 +2701,7 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
     local4.dispose();
     box4.remove();
 
-    // 5. Context restoration releases stale placement markers before scene replay.
+    // 5. Context restoration releases stale placement markers before scene replay (no post-restore deletion).
     const box5 = makeBox();
     const s5 = makeScene(108);
     const local5 = api.mount(box5, {
@@ -2719,7 +2718,9 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
     step();
     step();
     const began = local5.placement!.begin('n0').ok;
+    resetTrace();
     step();
+    const uploadedMarker = trace.createdBuffers > 0;
     ext5.loseContext();
     for (let i = 0; i < 60 && local5.getStats().state !== 'lost'; i++) {
       await ticks(1);
@@ -2728,8 +2729,10 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
     for (let i = 0; i < 60 && local5.getStats().state !== 'ready'; i++) {
       await ticks(1);
     }
-    await ticks(2);
+    resetTrace();
+    await ticks(1);
     step();
+    const deletedAfterRestore = trace.deletedBuffers;
     const restoredState = local5.getStats().state;
     const activeAfterRestore = local5.placement!.cancel();
     local5.dispose();
@@ -2748,8 +2751,10 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
       changeCalls,
       changeLabel,
       began,
+      uploadedMarker,
       restoredState,
       activeAfterRestore,
+      deletedAfterRestore,
     };
   });
   expect(result).toEqual({
@@ -2765,7 +2770,391 @@ test('flushes offline ARIA and revokes failed open across pre-event, mid-upload,
     changeCalls: ['B:n0'],
     changeLabel: 'B:n0',
     began: true,
+    uploadedMarker: true,
     restoredState: 'ready',
     activeAfterRestore: false,
+    deletedAfterRestore: 0,
+  });
+});
+
+test('handles offline onInstall focus, mid-upload pack order, active-binding loss, post-draw loss flush, frame throw recovery, and canMove setWorldPack', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 2 });
+  const result = await page.evaluate(async () => {
+    const { api, layout, host, step, ticks } = window.runtimeLab;
+    const makeScene = (rev: number) =>
+      layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'n0', containerId: 'root' },
+            { id: 'n1', containerId: 'root' },
+          ],
+          landmarks: [],
+          edges: [],
+        }),
+        { geometryRevision: rev },
+      );
+    const makeBox = () => {
+      const box = document.createElement('div');
+      box.style.position = 'fixed';
+      box.style.left = '0';
+      box.style.top = '0';
+      box.style.width = '320px';
+      box.style.height = '240px';
+      box.style.zIndex = '100';
+      host.parentElement!.append(box);
+      return box;
+    };
+    const activeLabel = (box: HTMLElement) =>
+      box.querySelector('[role="treeitem"][aria-label]')?.getAttribute('aria-label') ?? null;
+
+    // 1. Offline setScene with onInstall calling setFocus invokes describeTarget exactly once.
+    const box1 = makeBox();
+    const s1a = makeScene(201);
+    const s1b = makeScene(202);
+    let tag1 = 'A';
+    const calls1: string[] = [];
+    const local1 = api.mount(box1, {
+      scene: s1a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag1}:${target.id}`;
+          calls1.push(text);
+          return text;
+        },
+      },
+    });
+    const gl1 = box1.querySelector('canvas')!.getContext('webgl2')!;
+    const ext1 = gl1.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local1.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    ext1.loseContext();
+    for (let i = 0; i < 60 && local1.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    calls1.length = 0;
+    tag1 = 'B';
+    local1.setScene(s1b, {
+      placement: {
+        baseKey: 'offline-oninstall-focus',
+        canMove: () => true,
+        onInstall() {
+          local1.interaction.setFocus('n0');
+        },
+      },
+    });
+    const label1 = activeLabel(box1);
+    local1.dispose();
+    box1.remove();
+
+    // 2. Mid-upload bufferData -> setWorldPack + loseContext runs onInstall before describeTarget.
+    const box2 = makeBox();
+    const s2a = makeScene(203);
+    const s2b = makeScene(204);
+    let tag2 = 'A';
+    const order2: string[] = [];
+    const local2 = api.mount(box2, {
+      scene: s2a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag2}:${target.id}`;
+          if (tag2 === 'B') {
+            order2.push('describe:' + text);
+          }
+          return text;
+        },
+      },
+    });
+    const gl2 = box2.querySelector('canvas')!.getContext('webgl2')!;
+    const ext2 = gl2.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local2.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local2.interaction.setFocus('n0');
+    tag2 = 'B';
+    const realBuf2 = gl2.bufferData.bind(gl2);
+    let switchedMid = false;
+    Object.defineProperty(gl2, 'bufferData', {
+      configurable: true,
+      value(...args: Parameters<typeof realBuf2>) {
+        if (!switchedMid) {
+          switchedMid = true;
+          delete (gl2 as unknown as Record<string, unknown>).bufferData;
+          local2.setWorldPack(api.Prisms);
+          ext2.loseContext();
+        }
+        return realBuf2(...args);
+      },
+    });
+    local2.setScene(s2b, {
+      placement: {
+        baseKey: 'mid-upload-pack',
+        canMove: () => true,
+        onInstall() {
+          order2.push('onInstall');
+        },
+      },
+    });
+    delete (gl2 as unknown as Record<string, unknown>).bufferData;
+    local2.dispose();
+    box2.remove();
+
+    // 3. setScene inside synchronous onStateChange('lost') during active draw still flushes offline ARIA.
+    const box3 = makeBox();
+    const s3a = makeScene(205);
+    const s3b = makeScene(206);
+    let tag3 = 'A';
+    const calls3: string[] = [];
+    let replacedOnLost = false;
+    const local3 = api.mount(box3, {
+      scene: s3a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag3}:${target.id}`;
+          if (tag3 === 'B') {
+            calls3.push(text);
+          }
+          return text;
+        },
+      },
+      onStateChange(nextState) {
+        if (nextState === 'lost' && !replacedOnLost) {
+          replacedOnLost = true;
+          tag3 = 'B';
+          local3.setScene(s3b);
+        }
+      },
+    });
+    const canvas3 = box3.querySelector('canvas')!;
+    const gl3 = canvas3.getContext('webgl2')!;
+    for (let i = 0; i < 60 && local3.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    local3.interaction.setFocus('n0');
+    const realDraw3 = gl3.drawArraysInstanced.bind(gl3);
+    let lostInDraw = false;
+    Object.defineProperty(gl3, 'drawArraysInstanced', {
+      configurable: true,
+      value(...args: Parameters<typeof realDraw3>) {
+        if (!lostInDraw) {
+          lostInDraw = true;
+          delete (gl3 as unknown as Record<string, unknown>).drawArraysInstanced;
+          canvas3.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+        }
+        return realDraw3(...args);
+      },
+    });
+    local3.interaction.setHover('n1');
+    step();
+    delete (gl3 as unknown as Record<string, unknown>).drawArraysInstanced;
+    const label3 = activeLabel(box3);
+    local3.dispose();
+    box3.remove();
+
+    // 4. Pre-event loseContext immediately after draw still flushes committedPresentation (ARIA & subscribers).
+    const box4 = makeBox();
+    const s4 = makeScene(207);
+    let postDrawSubs = 0;
+    const local4 = api.mount(box4, {
+      scene: s4,
+      viewMode: 'plan',
+      placement: { baseKey: 'post-draw-flush', canMove: () => true },
+    });
+    const gl4 = box4.querySelector('canvas')!.getContext('webgl2')!;
+    const ext4 = gl4.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local4.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    step();
+    local4.interaction.setFocus('n0');
+    step();
+    local4.placement!.move('n0', { explicitContainerId: 'root', localU: 1, localV: 3 });
+    local4.interaction.subscribe(() => {
+      postDrawSubs++;
+    });
+    // Next frame commits previousPlacement clearing; lose context right after commit() at presentedView().
+    const realDraw4 = gl4.drawArrays.bind(gl4);
+    let drew4 = false;
+    Object.defineProperty(gl4, 'drawArrays', {
+      configurable: true,
+      value(...args: Parameters<typeof realDraw4>) {
+        drew4 = true;
+        return realDraw4(...args);
+      },
+    });
+    const realLost4 = gl4.isContextLost.bind(gl4);
+    let lostCalls4 = 0;
+    let lostAfterDraw = false;
+    Object.defineProperty(gl4, 'isContextLost', {
+      configurable: true,
+      value() {
+        if (drew4 && !lostAfterDraw) {
+          lostCalls4++;
+          // Calls 1-2: submit() + canSubmit() inside draw(); Call 3: presentedView() after committedPresentation.commit().
+          if (lostCalls4 === 3) {
+            lostAfterDraw = true;
+            delete (gl4 as unknown as Record<string, unknown>).drawArrays;
+            delete (gl4 as unknown as Record<string, unknown>).isContextLost;
+            ext4.loseContext();
+          }
+        }
+        return realLost4();
+      },
+    });
+    step();
+    delete (gl4 as unknown as Record<string, unknown>).drawArrays;
+    delete (gl4 as unknown as Record<string, unknown>).isContextLost;
+    local4.dispose();
+    box4.remove();
+
+    // 5. Throwing onPreview during surfaceTouched && !committedFrame does not lock preparing=true.
+    const box5 = makeBox();
+    const s5 = makeScene(208);
+    let throwCancel = false;
+    let threwCancel = false;
+    const local5 = api.mount(box5, {
+      scene: s5,
+      viewMode: 'plan',
+      placement: {
+        baseKey: 'frame-finally-throw',
+        canMove: () => true,
+        onPreview(preview) {
+          if (throwCancel && preview?.reason === 'cancelled') {
+            throwCancel = false;
+            throw new Error('cancel preview boom');
+          }
+        },
+      },
+    });
+    const gl5 = box5.querySelector('canvas')!.getContext('webgl2')!;
+    for (let i = 0; i < 60 && local5.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    const began5 = local5.placement!.begin('n0').ok;
+    step();
+    throwCancel = true;
+    // Interrupt during resolve drawArrays on the default framebuffer (enteredResolve = true -> surfaceTouched = true).
+    const realDraw5 = gl5.drawArrays.bind(gl5);
+    let interrupted5 = false;
+    Object.defineProperty(gl5, 'drawArrays', {
+      configurable: true,
+      value(...args: Parameters<typeof realDraw5>) {
+        const res = realDraw5(...args);
+        if (!interrupted5 && gl5.getParameter(gl5.FRAMEBUFFER_BINDING) === null) {
+          interrupted5 = true;
+          delete (gl5 as unknown as Record<string, unknown>).drawArrays;
+          local5.interaction.setFocus('n1');
+        }
+        return res;
+      },
+    });
+    local5.interaction.setHover('n0');
+    try {
+      step();
+    } catch (error) {
+      threwCancel = error instanceof Error && error.message === 'cancel preview boom';
+    }
+    delete (gl5 as unknown as Record<string, unknown>).drawArrays;
+    step();
+    step();
+    const moveAfterFrameThrow = local5.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 1,
+      localV: 3,
+    });
+    local5.dispose();
+    box5.remove();
+
+    // 6. setWorldPack inside canMove retains editor: succeeds in direct plan, returns unavailable (not stale) in isometric.
+    const box6 = makeBox();
+    const s6 = makeScene(209);
+    let swapPack = false;
+    const local6 = api.mount(box6, {
+      scene: s6,
+      viewMode: 'plan',
+      placement: {
+        baseKey: 'canmove-pack',
+        canMove() {
+          if (swapPack) {
+            swapPack = false;
+            local6.setWorldPack(api.Prisms);
+          }
+          return true;
+        },
+      },
+    });
+    for (let i = 0; i < 60 && local6.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    step();
+    swapPack = true;
+    const planPackMove = local6.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 1,
+      localV: 3,
+    });
+    step();
+    local6.setViewMode('isometric');
+    step();
+    swapPack = true;
+    const isoPackMove = local6.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 3,
+      localV: 3,
+    });
+    local6.dispose();
+    box6.remove();
+
+    return {
+      calls1,
+      label1,
+      switchedMid,
+      order2,
+      lostInDraw,
+      replacedOnLost,
+      calls3,
+      label3,
+      lostAfterDraw,
+      postDrawSubs,
+      began5,
+      interrupted5,
+      threwCancel,
+      moveAfterFrameThrowOk: moveAfterFrameThrow.ok,
+      planPackMoveOk: planPackMove.ok,
+      isoPackMoveReason: isoPackMove.ok ? null : isoPackMove.reason,
+    };
+  });
+  expect(result).toEqual({
+    calls1: ['B:n0'],
+    label1: 'B:n0',
+    switchedMid: true,
+    order2: ['onInstall', 'describe:B:n0'],
+    lostInDraw: true,
+    replacedOnLost: true,
+    calls3: ['B:n0'],
+    label3: 'B:n0',
+    lostAfterDraw: true,
+    postDrawSubs: 1,
+    began5: true,
+    interrupted5: true,
+    threwCancel: true,
+    moveAfterFrameThrowOk: true,
+    planPackMoveOk: true,
+    isoPackMoveReason: 'unavailable',
   });
 });

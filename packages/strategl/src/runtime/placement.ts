@@ -164,7 +164,7 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
     const invalid = (final = false): PlacementReason | undefined => {
       // A context query can itself release or replace the installation.
       const ready = host.ready() && (drop ? drop.current(final) : !host.active());
-      if (owner !== editor || scene !== host.scene() || revision !== model.revision) {
+      if (owner !== editor || host.scene()?.placement !== model || revision !== model.revision) {
         return 'stale';
       }
       if (!ready) {
@@ -191,7 +191,7 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       if (reason || !permitted) {
         return refuse(reason ?? 'denied');
       }
-      host.publish(scene, draft, () => {
+      host.publish(host.scene()!, draft, () => {
         updateRevision?.(transaction.revision);
         const notify = drop?.accepted();
         // The last preview callback and the first GPU upload can both

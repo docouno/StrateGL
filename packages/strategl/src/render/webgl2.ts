@@ -247,11 +247,12 @@ function createBackend(
     }
   }
 
-  function releaseBindings(active: WebGLRenderer): void {
+  function releaseBindings(active: WebGLRenderer, suppressPublish = false): void {
     // Lazy batches release bindings between writes. A scene installed by
     // one of those writes still belongs to the final error check.
-    const publish = batchingSceneChunks ? undefined : publishCatalog;
-    if (!batchingSceneChunks || renderer !== active) {
+    const flush = !batchingSceneChunks || renderer !== active;
+    const publish = flush && !suppressPublish ? publishCatalog : undefined;
+    if (flush) {
       publishCatalog = undefined;
     }
     deferred = undefined;
@@ -292,6 +293,7 @@ function createBackend(
 
   function clearDescriptors(): void {
     retainedRevision++;
+    publishCatalog = undefined;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -473,6 +475,7 @@ function createBackend(
       }
       pollTimer = null;
       bindingOwner = generation;
+      let synced = false;
       try {
         const complete = generation.poll(completionEnum);
         if (renderer !== generation) {
@@ -499,11 +502,12 @@ function createBackend(
         if (!syncRetained(generation, current, prepared !== undefined)) {
           return;
         }
+        synced = true;
       } catch (cause) {
         fail(cause);
         return;
       } finally {
-        releaseBindings(generation);
+        releaseBindings(generation, synced);
       }
       try {
         transition('ready');
@@ -642,15 +646,35 @@ function createBackend(
     // and allow per-frame lazy batches to skip gl.getError() when no GPU mutations occurred.
     batchingSceneChunks = true;
     batchedGpuOps = false;
+    let failed = false;
+    let primary: unknown;
     try {
       update();
-    } finally {
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
       const checkNeeded = batchedGpuOps;
       batchingSceneChunks = false;
       batchedGpuOps = false;
       if (!onlyIfMutated || checkNeeded) {
         updateGpu((active) => active.resources.check('Replace scene chunks'));
       }
+      if (!bindingOwner && publishCatalog) {
+        const publish = publishCatalog;
+        publishCatalog = undefined;
+        if (canUpdate()) {
+          publish(state === 'ready' && !context.isContextLost() && renderer !== null);
+        }
+      }
+    } catch (error) {
+      if (!failed) {
+        throw error;
+      }
+    }
+    if (failed) {
+      throw primary;
     }
   }
 
@@ -660,11 +684,18 @@ function createBackend(
     publish?: (online: boolean) => void,
   ): void {
     const active = renderer;
-    if (state === 'ready' && publish) {
+    if (
+      publish &&
+      canUpdate() &&
+      (bindingOwner || batchingSceneChunks || (state === 'ready' && active))
+    ) {
       publishCatalog = publish;
     }
     if (bindingOwner || state !== 'ready' || !active) {
       batchSceneChunks(update, onlyIfMutated);
+      if (!bindingOwner && !batchingSceneChunks && publish && canUpdate()) {
+        publish(false);
+      }
       return;
     }
     // Even a context query can synchronously install another scene. Give

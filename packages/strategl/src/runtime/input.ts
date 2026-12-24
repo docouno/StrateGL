@@ -52,7 +52,7 @@ interface RuntimeInput {
   readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  recordHover(id: string | null | undefined, mode?: 'setHover' | 'sync'): void;
+  recordHover(id: string | null | undefined, settle?: 'always' | 'sync'): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   discardHover(): void;
   commit(): void;
@@ -97,6 +97,7 @@ export function attachRuntimeInput(
   let settledHoverSample = 0;
   let preparedHoverRevision = -1;
   let preparedHoverSample = -1;
+  let staleProposal = false;
 
   function resolve(
     source: HitSource,
@@ -175,7 +176,7 @@ export function attachRuntimeInput(
   function publishHover(hit: PickResult | null): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
-      hover.pending = false;
+      hover.pending = settledHoverSample !== hoverSample;
       return;
     }
     // Keep an explicit exit pending until recordHover confirms publication.
@@ -190,63 +191,67 @@ export function attachRuntimeInput(
     });
   }
 
+  function isHoverStale(
+    owner: number,
+    intent: number,
+    clearToken: number,
+    sample: number,
+  ): boolean {
+    return (
+      disposed ||
+      owner !== generation ||
+      intent !== hover.revision ||
+      clearToken !== pointerClears ||
+      sample !== hoverSample
+    );
+  }
+
   function refreshHover(): void {
     const intent = hover.revision;
     const owner = generation;
     const clearToken = pointerClears;
+    const sample = hoverSample;
     if (
       disposed ||
       !pointerKnown ||
       !options.view() ||
-      disposed ||
       !pointerKnown ||
-      owner !== generation ||
-      intent !== hover.revision ||
-      clearToken !== pointerClears
+      isHoverStale(owner, intent, clearToken, sample)
     ) {
       return;
     }
     hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
-      if (
-        !disposed &&
-        owner === generation &&
-        intent === hover.revision &&
-        clearToken === pointerClears
-      ) {
+      if (!isHoverStale(owner, intent, clearToken, sample)) {
+        settledHoverSample = sample;
+        staleProposal = false;
         publishHover(null);
       }
       return;
     }
     const { x, y } = local;
     if (
-      disposed ||
-      owner !== generation ||
-      intent !== hover.revision ||
-      clearToken !== pointerClears ||
+      isHoverStale(owner, intent, clearToken, sample) ||
       !options.canPick() ||
-      disposed ||
-      owner !== generation ||
-      intent !== hover.revision ||
-      clearToken !== pointerClears
+      isHoverStale(owner, intent, clearToken, sample)
     ) {
       // Keep the last proposal so a transient resize stays silent.
       return;
     }
     const hit = resolve('displayed', x, y, needsHover);
     if (
+      isHoverStale(owner, intent, clearToken, sample) ||
       !options.canResolve() ||
-      disposed ||
-      owner !== generation ||
-      intent !== hover.revision ||
-      clearToken !== pointerClears
+      isHoverStale(owner, intent, clearToken, sample)
     ) {
       return;
     }
+    settledHoverSample = sample;
+    staleProposal = false;
     if (hit) {
       publishHover(hit);
     } else {
-      hover.pending = false;
+      hover.pending = settledHoverSample !== hoverSample;
     }
   }
 
@@ -265,6 +270,7 @@ export function attachRuntimeInput(
     pointerY = y;
     if (!known) {
       settledHoverSample = hoverSample;
+      staleProposal = false;
     }
     hover.pending = true;
   }
@@ -416,6 +422,7 @@ export function attachRuntimeInput(
       pointerKnown = false;
     }
     settledHoverSample = hoverSample;
+    staleProposal = false;
   }
 
   function exitHover(notifyPlacement: boolean, hoverToken: number, clearToken: number): void {
@@ -574,6 +581,7 @@ export function attachRuntimeInput(
       pointerX = x;
       pointerY = y;
       settledHoverSample = hoverSample;
+      staleProposal = false;
       const afterView = hover.revision;
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
       if (disposed || afterView !== hover.revision || clearToken !== pointerClears) {
@@ -625,11 +633,17 @@ export function attachRuntimeInput(
         (pointerKnown && proposed === undefined)
       );
     },
-    recordHover(id, mode) {
+    recordHover(id, settle) {
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
-      if (id !== undefined && (mode === 'setHover' || (mode === 'sync' && id !== proposed))) {
+      const activeStale =
+        staleProposal || (preparedHoverRevision !== -1 && preparedHoverSample !== hoverSample);
+      if (
+        id !== undefined &&
+        (settle === 'always' || (settle === 'sync' && (!activeStale || id !== proposed)))
+      ) {
         settledHoverSample = hoverSample;
+        staleProposal = false;
       }
       proposed = id;
       hover.pending = settledHoverSample !== hoverSample;
@@ -669,8 +683,10 @@ export function attachRuntimeInput(
       if (preparedHoverRevision !== -1) {
         if (preparedHoverRevision === hover.revision && preparedHoverSample === hoverSample) {
           settledHoverSample = hoverSample;
+          staleProposal = false;
           hover.pending = false;
         } else if (preparedHoverSample !== hoverSample && (pointerKnown || hover.pending)) {
+          staleProposal = true;
           hover.pending = true;
           options.placement.invalidate();
         }
@@ -737,6 +753,7 @@ export function attachRuntimeInput(
       proposed = undefined;
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
+      staleProposal = false;
       if (clearPointer) {
         pointerClears++;
         pointerKnown = false;

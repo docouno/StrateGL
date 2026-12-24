@@ -3684,7 +3684,6 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
   await placementPage(page, { count: 4 });
   const start = await point(page, 1.5, 1.5);
   const free = await point(page, 1.5, 3.5);
-  const other = await point(page, 3.5, 3.5);
 
   // 1. Explicit setHover() from drag onPreview survives the next overlay frame.
   await page.evaluate(() => {
@@ -3720,19 +3719,15 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
   await page.mouse.up();
   await step(page);
 
-  // 2. Controlled sync({ hover }) from drag onPreview survives the next overlay frame.
+  // 2. Controlled sync({ hover }) from drag onPreview survives the next overlay frame,
+  // even when syncing the same node ID ('n0') that pointerdown initially proposed.
   const controlledResult = await page.evaluate(
     async ({ start, free }) => {
-      const { api, layout, host, step } = window.runtimeLab;
+      const { api, layout, host, step, ticks } = window.runtimeLab;
       const box = document.createElement('div');
       box.style.width = '360px';
       box.style.height = '260px';
       host.parentElement!.append(box);
-      const ticks = async (n: number) => {
-        for (let i = 0; i < n; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 16));
-        }
-      };
       const localScene = layout.packScene(
         layout.layoutGraph({
           containers: [{ id: 'root', parentId: null }],
@@ -3763,7 +3758,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
           onPreview(preview) {
             if (preview && !synced) {
               synced = true;
-              local.interaction.sync({ hover: 'n2' });
+              local.interaction.sync({ hover: 'n0' });
               proposals.length = 0;
             }
           },
@@ -3841,7 +3836,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
   );
   expect(controlledResult).toEqual({
     synced: true,
-    hoveredAfterFrame: 'n2',
+    hoveredAfterFrame: 'n0',
     proposalsAfterSync: [],
     usedCoords: { sx: true, fx: true },
   });
@@ -3898,120 +3893,118 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
   }, start);
   expect(refreshReentry).toEqual({ injected: true, hoveredId: 'n2' });
 
-  // 4. Reentrant pointermove inside surface.getBoundingClientRect() during exposed() does not corrupt pixel.
-  const exposedReentry = await page.evaluate(
-    ({ start, free, other }) => {
-      const { engine, canvas, step } = window.runtimeLab;
-      const { scene, options } = window.placementLab;
-      engine.setScene(scene, { placement: options });
+  // 4. Reentrant pointermove inside surface.getBoundingClientRect() during exposed() (sourceVisible in isometric)
+  // does not corrupt the scratch pixel passed to coversPixel().
+  const exposedReentry = await page.evaluate(() => {
+    const { engine, canvas, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    engine.setScene(scene, { placement: options });
+    engine.setViewMode('isometric');
+    step();
+    const surface = canvas.parentElement!;
+    const rect = surface.getBoundingClientRect();
+    const toClient = (u: number, v: number, z = 0) => {
+      const p = engine.project(u, v, z, { x: 0, y: 0 });
+      return { x: rect.left + p.x, y: rect.top + p.y };
+    };
+    const isoStart = toClient(1.5, 1.5, 0.5);
+    const isoFree = toClient(1.5, 3.5, 0);
+    const isoOther = toClient(3.5, 3.5, 0);
+    const captured = new Set<number>();
+    const realSet = surface.setPointerCapture.bind(surface);
+    const realRelease = surface.releasePointerCapture.bind(surface);
+    const realHas = surface.hasPointerCapture.bind(surface);
+    const realRect = surface.getBoundingClientRect.bind(surface);
+    surface.setPointerCapture = (id) => {
+      captured.add(id);
+    };
+    surface.releasePointerCapture = (id) => {
+      captured.delete(id);
+    };
+    surface.hasPointerCapture = (id) => captured.has(id);
+    let injected = false;
+    try {
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 61,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: isoStart.x,
+          clientY: isoStart.y,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 61,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: isoFree.x,
+          clientY: isoFree.y,
+        }),
+      );
+      // During step() -> placement.prepare() -> sourceVisible() -> input.exposed() (measured === undefined),
+      // surface.getBoundingClientRect() is called inside exposed()! Dispatch a reentrant pointermove to isoOther
+      // that overwrites the shared scratch pixel inside targetVisible().
+      surface.getBoundingClientRect = () => {
+        if (!injected) {
+          injected = true;
+          surface.getBoundingClientRect = realRect;
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              buttons: 1,
+              pointerId: 61,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: isoOther.x,
+              clientY: isoOther.y,
+            }),
+          );
+        }
+        return realRect();
+      };
       step();
-      const surface = canvas.parentElement!;
-      const captured = new Set<number>();
-      const realSet = surface.setPointerCapture.bind(surface);
-      const realRelease = surface.releasePointerCapture.bind(surface);
-      const realHas = surface.hasPointerCapture.bind(surface);
-      const realRect = surface.getBoundingClientRect.bind(surface);
-      surface.setPointerCapture = (id) => {
-        captured.add(id);
+      surface.getBoundingClientRect = realRect;
+      step();
+      surface.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 0,
+          pointerId: 61,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: isoOther.x,
+          clientY: isoOther.y,
+        }),
+      );
+      step();
+      const result = {
+        injected,
+        revision: engine.placement!.save().revision,
+        place: engine.placement!.get('n0')?.slot ?? null,
       };
-      surface.releasePointerCapture = (id) => {
-        captured.delete(id);
-      };
-      surface.hasPointerCapture = (id) => captured.has(id);
-      let injected = false;
-      try {
-        surface.dispatchEvent(
-          new PointerEvent('pointerdown', {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            buttons: 1,
-            pointerId: 61,
-            pointerType: 'mouse',
-            isPrimary: true,
-            clientX: start.x,
-            clientY: start.y,
-          }),
-        );
-        surface.dispatchEvent(
-          new PointerEvent('pointermove', {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            buttons: 1,
-            pointerId: 61,
-            pointerType: 'mouse',
-            isPrimary: true,
-            clientX: free.x,
-            clientY: free.y,
-          }),
-        );
-        step();
-        let rectCalls = 0;
-        surface.getBoundingClientRect = () => {
-          rectCalls++;
-          if (!injected && rectCalls === 2) {
-            injected = true;
-            surface.getBoundingClientRect = realRect;
-            surface.dispatchEvent(
-              new PointerEvent('pointermove', {
-                bubbles: true,
-                cancelable: true,
-                button: 0,
-                buttons: 1,
-                pointerId: 61,
-                pointerType: 'mouse',
-                isPrimary: true,
-                clientX: other.x,
-                clientY: other.y,
-              }),
-            );
-          }
-          return realRect();
-        };
-        surface.dispatchEvent(
-          new PointerEvent('pointermove', {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            buttons: 1,
-            pointerId: 61,
-            pointerType: 'mouse',
-            isPrimary: true,
-            clientX: free.x + 0.5,
-            clientY: free.y,
-          }),
-        );
-        surface.getBoundingClientRect = realRect;
-        step();
-        surface.dispatchEvent(
-          new PointerEvent('pointerup', {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            buttons: 0,
-            pointerId: 61,
-            pointerType: 'mouse',
-            isPrimary: true,
-            clientX: other.x,
-            clientY: other.y,
-          }),
-        );
-        step();
-        return {
-          injected,
-          revision: engine.placement!.save().revision,
-          place: engine.placement!.get('n0')?.slot ?? null,
-        };
-      } finally {
-        surface.getBoundingClientRect = realRect;
-        surface.setPointerCapture = realSet;
-        surface.releasePointerCapture = realRelease;
-        surface.hasPointerCapture = realHas;
-      }
-    },
-    { start, free, other },
-  );
+      engine.setViewMode('plan');
+      step();
+      return result;
+    } finally {
+      surface.getBoundingClientRect = realRect;
+      surface.setPointerCapture = realSet;
+      surface.releasePointerCapture = realRelease;
+      surface.hasPointerCapture = realHas;
+    }
+  });
   expect(exposedReentry).toEqual({
     injected: true,
     revision: 1,
@@ -4106,11 +4099,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       box.style.width = '360px';
       box.style.height = '260px';
       host.parentElement!.append(box);
-      const ticks = async (n: number) => {
-        for (let i = 0; i < n; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 16));
-        }
-      };
+      const { ticks } = window.runtimeLab;
       const localScene = layout.packScene(
         layout.layoutGraph({
           containers: [{ id: 'root', parentId: null }],
@@ -4239,5 +4228,332 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     revImmediately: 0,
     revAfterFrame: 1,
     placeAfterFrame: slot(1, 3),
+  });
+
+  // 6. Stationary flush resync ignores stale probe when getBoundingClientRect reenters pointermove to uncovered point in same slot.
+  const flushStepReentry = await page.evaluate(
+    ({ start }) => {
+      const { engine, canvas, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      engine.setScene(scene, { placement: options });
+      step();
+      const surface = canvas.parentElement!;
+      const rect = surface.getBoundingClientRect();
+      const toClient = (u: number, v: number) => {
+        const p = engine.project(u, v, 0, { x: 0, y: 0 });
+        return { x: rect.left + p.x, y: rect.top + p.y };
+      };
+      const pLeft = toClient(1.2, 3.5);
+      const pRight = toClient(1.8, 3.5);
+      const captured = new Set<number>();
+      const realSet = surface.setPointerCapture.bind(surface);
+      const realRelease = surface.releasePointerCapture.bind(surface);
+      const realHas = surface.hasPointerCapture.bind(surface);
+      const realRect = surface.getBoundingClientRect.bind(surface);
+      surface.setPointerCapture = (id) => {
+        captured.add(id);
+      };
+      surface.releasePointerCapture = (id) => {
+        captured.delete(id);
+      };
+      surface.hasPointerCapture = (id) => captured.has(id);
+      const blocker = document.createElement('button');
+      blocker.style.position = 'fixed';
+      blocker.style.left = `${pLeft.x - 2}px`;
+      blocker.style.top = `${pLeft.y - 2}px`;
+      blocker.style.width = '4px';
+      blocker.style.height = '4px';
+      blocker.style.zIndex = '9999';
+      let injected = false;
+      try {
+        surface.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 91,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: start.x,
+            clientY: start.y,
+          }),
+        );
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 91,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: pLeft.x,
+            clientY: pLeft.y,
+          }),
+        );
+        step();
+        // Trigger a redraw so placement.flush() runs its stationary resync probe at pLeft.
+        engine.interaction.setHover('n1');
+        // After resolve drawArrays: first rect call is placement.flush() -> sample(pLeft).
+        let sawDraw = false;
+        const gl = canvas.getContext('webgl2')!;
+        const realDraw = gl.drawArrays.bind(gl);
+        Object.defineProperty(gl, 'drawArrays', {
+          configurable: true,
+          value(...args: Parameters<typeof realDraw>) {
+            sawDraw = true;
+            return realDraw(...args);
+          },
+        });
+        surface.getBoundingClientRect = () => {
+          if (sawDraw && !injected) {
+            injected = true;
+            surface.getBoundingClientRect = realRect;
+            document.body.append(blocker);
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                pointerId: 91,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: pRight.x,
+                clientY: pRight.y,
+              }),
+            );
+          }
+          return realRect();
+        };
+        step();
+        delete (gl as unknown as Record<string, unknown>).drawArrays;
+        surface.getBoundingClientRect = realRect;
+        surface.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 0,
+            pointerId: 91,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: pRight.x,
+            clientY: pRight.y,
+          }),
+        );
+        step();
+        return {
+          injected,
+          revision: engine.placement!.save().revision,
+          place: engine.placement!.get('n0')?.slot ?? null,
+        };
+      } finally {
+        blocker.remove();
+        surface.getBoundingClientRect = realRect;
+        surface.setPointerCapture = realSet;
+        surface.releasePointerCapture = realRelease;
+        surface.hasPointerCapture = realHas;
+      }
+    },
+    { start },
+  );
+  expect(flushStepReentry).toEqual({
+    injected: true,
+    revision: 1,
+    place: slot(1, 3),
+  });
+
+  // 7. Declining a stale mid-draw controlled hover proposal still probes the mid-draw target,
+  // and supersedeScene clears pendingHoverProposal so pointer re-entry still proposes it.
+  const controlledStaleAndSupersede = await page.evaluate(async () => {
+    const { api, layout, host, step, ticks } = window.runtimeLab;
+    const box = document.createElement('div');
+    box.style.width = '360px';
+    box.style.height = '260px';
+    host.parentElement!.append(box);
+    const localScene = layout.packScene(
+      layout.layoutGraph({
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'c1', parentId: 'root' },
+          { id: 'c2', parentId: 'root' },
+        ],
+        nodes: [
+          { id: 'n0', containerId: 'c1' },
+          { id: 'n1', containerId: 'c2' },
+          { id: 'n2', containerId: 'c2' },
+        ],
+        landmarks: [],
+        edges: [],
+      }),
+    );
+    const proposals: (string | null)[] = [];
+    let declineN1 = false;
+    const local = api.mount(box, {
+      scene: localScene,
+      viewMode: 'plan',
+      interaction: {
+        hover: null,
+        onHoverChange(event) {
+          const id = event.next?.id ?? null;
+          proposals.push(id);
+          if (declineN1 && id === 'n1') {
+            local.interaction.sync({ hover: null });
+          } else {
+            local.interaction.sync({ hover: id });
+          }
+        },
+      },
+      placement: { baseKey: 'stale-proposal', canMove: () => true },
+    });
+    const canvas = box.querySelector('canvas')!;
+    const surface = canvas.parentElement!;
+    const gl = canvas.getContext('webgl2')!;
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    const rect = surface.getBoundingClientRect();
+    const nodeClient = (id: string) => {
+      const b = local.interaction.getTarget(id)!.bounds;
+      const p = local.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+      return { x: rect.left + p.x, y: rect.top + p.y };
+    };
+    const p0 = nodeClient('n0');
+    const p1 = nodeClient('n1');
+    const p2 = nodeClient('n2');
+    const captured = new Set<number>();
+    const realSet = surface.setPointerCapture.bind(surface);
+    const realRelease = surface.releasePointerCapture.bind(surface);
+    const realHas = surface.hasPointerCapture.bind(surface);
+    surface.setPointerCapture = (id) => {
+      captured.add(id);
+    };
+    surface.releasePointerCapture = (id) => {
+      captured.delete(id);
+    };
+    surface.hasPointerCapture = (id) => captured.has(id);
+    try {
+      // Drag n0 over n1 (same refused preview), then mid-draw move to n2 while declining stale n1.
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 95,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p0.x,
+          clientY: p0.y,
+        }),
+      );
+      local.interaction.sync({ hover: null });
+      proposals.length = 0;
+      declineN1 = true;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 95,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      const realDraw = gl.drawArraysInstanced.bind(gl);
+      let movedMidDraw = false;
+      Object.defineProperty(gl, 'drawArraysInstanced', {
+        configurable: true,
+        value(...args: Parameters<typeof realDraw>) {
+          if (!movedMidDraw) {
+            movedMidDraw = true;
+            delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                pointerId: 95,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: p2.x,
+                clientY: p2.y,
+              }),
+            );
+          }
+          return realDraw(...args);
+        },
+      });
+      step();
+      delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+      step();
+      const midDrawProposals = [...proposals];
+      const midDrawHover = local.interaction.hoveredId;
+      local.placement!.cancel();
+
+      // Now test supersedeScene clearing pendingHoverProposal via offline setScene + same-snapshot setScene.
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      ext.loseContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
+        await ticks(1);
+      }
+      local.interaction.sync({ hover: null });
+      proposals.length = 0;
+      // Offline setScene queues pendingScene; setHover('n1', 'pointer') sets proposed='n1' and pendingHoverProposal;
+      // same-snapshot setScene calls supersedeScene() -> resetEvents() must reset proposed so pointer move onto n1 still proposes it.
+      local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'A', priority: 1 }] });
+      local.interaction.setHover('n1', 'pointer');
+      local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'B', priority: 1 }] });
+      ext.restoreContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      step();
+      step();
+      proposals.length = 0;
+      declineN1 = false;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 96,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      step();
+      return {
+        movedMidDraw,
+        midDrawProposals,
+        midDrawHover,
+        afterSupersedeHover: local.interaction.hoveredId,
+        afterSupersedeProposals: [...proposals],
+      };
+    } finally {
+      surface.setPointerCapture = realSet;
+      surface.releasePointerCapture = realRelease;
+      surface.hasPointerCapture = realHas;
+      local.dispose();
+      box.remove();
+    }
+  });
+  expect(controlledStaleAndSupersede).toEqual({
+    movedMidDraw: true,
+    midDrawProposals: ['n1', 'n2'],
+    midDrawHover: 'n2',
+    afterSupersedeHover: 'n1',
+    afterSupersedeProposals: ['n1'],
   });
 });

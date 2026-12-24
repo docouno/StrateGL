@@ -567,11 +567,14 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
       ...overrides,
     });
     const onFinish = vi.fn();
+    // 1. Focus Undo, disable fieldset while activeElement drops to body WITHOUT firing blur
+    // (Chromium disabled-fieldset focus fixup), re-enable, then update actions -> stale hadFocus must not steal focus.
+    const stableActions = makeActions();
     const { rerender } = render(
       <div className="placement-panel">
         <button type="button">Outside</button>
         <PlacementActions
-          actions={makeActions()}
+          actions={stableActions}
           editing={true}
           disabled={false}
           onEdit={() => {}}
@@ -581,47 +584,45 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
         />
       </div>,
     );
-
-    // 1. Focus Undo, disable fieldset (simulating lost backend where focus drops to body without blur),
-    // re-enable with body focused, then update actions -> stale hadFocus must not steal focus.
     const undo = screen.getByRole('button', { name: 'Undo' });
     undo.focus();
     expect(document.activeElement).toBe(undo);
-    rerender(
-      <div className="placement-panel">
-        <button type="button">Outside</button>
-        <PlacementActions
-          actions={makeActions()}
-          editing={true}
-          disabled={true}
-          onEdit={() => {}}
-          onBegin={() => {}}
-          onReset={() => {}}
-          onFinish={onFinish}
-        />
-      </div>,
-    );
-    expect(onFinish).not.toHaveBeenCalled();
-    // Simulate focus returning to body before re-enabling.
-    const outside = screen.getByRole('button', { name: 'Outside' });
-    outside.focus();
-    outside.blur();
-    expect(document.activeElement).toBe(document.body);
-    rerender(
-      <div className="placement-panel">
-        <button type="button">Outside</button>
-        <PlacementActions
-          actions={makeActions({ feedbackRevision: 1 })}
-          editing={true}
-          disabled={false}
-          onEdit={() => {}}
-          onBegin={() => {}}
-          onReset={() => {}}
-          onFinish={onFinish}
-        />
-      </div>,
-    );
-    expect(onFinish).not.toHaveBeenCalled();
+    const activeElementSpy = vi.spyOn(document, 'activeElement', 'get');
+    try {
+      activeElementSpy.mockReturnValue(document.body);
+      rerender(
+        <div className="placement-panel">
+          <button type="button">Outside</button>
+          <PlacementActions
+            actions={stableActions}
+            editing={true}
+            disabled={true}
+            onEdit={() => {}}
+            onBegin={() => {}}
+            onReset={() => {}}
+            onFinish={onFinish}
+          />
+        </div>,
+      );
+      expect(onFinish).not.toHaveBeenCalled();
+      rerender(
+        <div className="placement-panel">
+          <button type="button">Outside</button>
+          <PlacementActions
+            actions={makeActions({ feedbackRevision: 1 })}
+            editing={true}
+            disabled={false}
+            onEdit={() => {}}
+            onBegin={() => {}}
+            onReset={() => {}}
+            onFinish={onFinish}
+          />
+        </div>,
+      );
+      expect(onFinish).not.toHaveBeenCalled();
+    } finally {
+      activeElementSpy.mockRestore();
+    }
 
     // 2. Focus Undo and collapse choices via editing=false -> clears hadFocus without calling onFinish
     // (Workbench moves focus to Controls), and a later actions update with body focused does not steal focus.
@@ -658,6 +659,33 @@ it('clears remembered focus when PlacementActions disables or collapses choices'
       </div>,
     );
     expect(onFinish).not.toHaveBeenCalled();
+
+    // 3. Hidden fieldset while disabled does not call onFinish via revealFocused or onBlurCapture.
+    const editBox = screen.getByRole('checkbox', { name: 'Edit placement' });
+    editBox.focus();
+    const emptyRects = vi
+      .spyOn(HTMLElement.prototype, 'getClientRects')
+      .mockImplementation(() => [] as unknown as DOMRectList);
+    try {
+      rerender(
+        <div className="placement-panel">
+          <button type="button">Outside</button>
+          <PlacementActions
+            actions={makeActions({ feedbackRevision: 3 })}
+            editing={false}
+            disabled={true}
+            onEdit={() => {}}
+            onBegin={() => {}}
+            onReset={() => {}}
+            onFinish={onFinish}
+          />
+        </div>,
+      );
+      fireEvent.blur(editBox, { relatedTarget: null });
+      expect(onFinish).not.toHaveBeenCalled();
+    } finally {
+      emptyRects.mockRestore();
+    }
   } finally {
     restoreLayout();
   }

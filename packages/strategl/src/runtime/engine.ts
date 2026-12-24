@@ -637,7 +637,7 @@ export function installEngine(
       },
       () => !disposed && token === lifetime,
       canPick,
-      (id, mode) => input?.recordHover(id, mode),
+      (id, settle) => input?.recordHover(id, settle),
       () => presentedView() !== null,
     );
     // A snapshot can receive interaction during its first GPU upload,
@@ -997,6 +997,7 @@ export function installEngine(
       }
     | undefined;
   let offlineAriaPending = false;
+  let installingScene: ExplicitSceneBinding | undefined;
 
   function flushPendingInstall(): void {
     const pending = pendingInstall;
@@ -1485,6 +1486,27 @@ export function installEngine(
   }
 
   function frame(now: number): void {
+    let failed = false;
+    let primary: unknown;
+    try {
+      renderFrame(now);
+    } catch (error) {
+      failed = true;
+      primary = error;
+    }
+    try {
+      flushInput();
+    } catch (error) {
+      if (!failed) {
+        throw error;
+      }
+    }
+    if (failed) {
+      throw primary;
+    }
+  }
+
+  function renderFrame(now: number): void {
     frameStatus = 'idle';
     const replacement = graphHost.pending;
     let binding = replacement?.binding ?? scene;
@@ -1996,40 +2018,46 @@ export function installEngine(
           }, true);
         }
       }
-      if (binding.storage !== 'pyramid') {
-        if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
-          return;
-        }
+      let liveFrame = owner === graphHost.opening && scene === binding && presentedView() !== null;
+      if (binding.storage !== 'pyramid' && liveFrame) {
         committedInput.commit();
-        if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
-          return;
+        liveFrame = owner === graphHost.opening && scene === binding && presentedView() !== null;
+      }
+      if (liveFrame) {
+        const { canvas } = attachment!;
+        if (canvas.style.visibility) {
+          canvas.style.visibility = '';
         }
-      }
-      const { canvas } = attachment!;
-      if (canvas.style.visibility) {
-        canvas.style.visibility = '';
-      }
-      if (opening && binding.storage === 'pyramid') {
-        poseBeforeFit = undefined;
-        pyramid = readyPyramid();
-        const { source, view } = binding.snapshot.part.ref.version;
-        cameraMap = { source, view };
-        interaction.set(controller!);
+        if (opening && binding.storage === 'pyramid') {
+          poseBeforeFit = undefined;
+          pyramid = readyPyramid();
+          const { source, view } = binding.snapshot.part.ref.version;
+          cameraMap = { source, view };
+          interaction.set(controller!);
+        }
       }
       // The submitted focus, its command result and ARIA belong to one frame.
       // Even a press recheck or retiring old GPU pages can report context loss.
       let failure: { error: unknown } | undefined;
-      if (navigation && !opening) {
+      if (liveFrame && navigation && !opening) {
         try {
           navigation.commit(lodFrame!);
         } catch (error) {
           failure = { error };
         }
       }
-      try {
-        committedPresentation.flush();
-      } catch (error) {
-        failure ??= { error };
+      if (
+        presentation === committedPresentation &&
+        (scene === binding ||
+          (scene?.kind === 'explicit' &&
+            binding.kind === 'explicit' &&
+            scene.snapshot === binding.snapshot))
+      ) {
+        try {
+          committedPresentation.flush();
+        } catch (error) {
+          failure ??= { error };
+        }
       }
       if (nextMap) {
         renderer.commitSceneChunks(() => {
@@ -2038,7 +2066,7 @@ export function installEngine(
         }, true);
         stagedOverlay = undefined;
       }
-      if (scene === binding && (animated || lodFrame?.transitioning)) {
+      if (liveFrame && scene === binding && (animated || lodFrame?.transitioning)) {
         invalidate();
       }
       if (binding.storage === 'pyramid' && scene === binding && presentedView()) {
@@ -2125,6 +2153,7 @@ export function installEngine(
         // offscreen pass alone leaves the previous image and gesture intact.
         attachment.canvas.style.visibility = 'hidden';
         shown = false;
+        detachInput(true);
         input?.reset();
         if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
           invalidate();
@@ -2541,7 +2570,6 @@ export function installEngine(
     let installed: PlacementEditor | null = null;
     let bound = false;
     let delivered = false;
-    let handedOff = false;
     const stillOwned = () =>
       !disposed &&
       !backendFailed() &&
@@ -2563,7 +2591,13 @@ export function installEngine(
       if (pendingInstall?.editor === installed) {
         pendingInstall = undefined;
       }
-      next.placementOptions?.onInstall?.(installed);
+      const previousInstalling = installingScene;
+      installingScene = next;
+      try {
+        next.placementOptions?.onInstall?.(installed);
+      } finally {
+        installingScene = previousInstalling;
+      }
     }
 
     // The scheduler and GL can both call the host. Synchronous reads need
@@ -2677,10 +2711,12 @@ export function installEngine(
           return;
         }
         if (changingPack) {
-          if (!disposed && !backendFailed() && scene === next && offlineAriaPending) {
-            offlineAriaPending = false;
-            activePresentation.flush();
-          }
+          runBoth(flushPendingInstall, () => {
+            if (!disposed && !backendFailed() && scene === next && offlineAriaPending) {
+              offlineAriaPending = false;
+              activePresentation.flush();
+            }
+          });
         } else {
           runBoth(deliverInstalled, () => {
             if (stillOwned() && offlineAriaPending) {
@@ -2720,7 +2756,6 @@ export function installEngine(
         },
         false,
         (online) => {
-          handedOff = true;
           if (online) {
             publishPendingScene(next, publish);
           } else {
@@ -2728,14 +2763,7 @@ export function installEngine(
           }
         },
       );
-      if (
-        !handedOff &&
-        bound &&
-        !renderer.hasBindings() &&
-        (renderer.state !== 'ready' || renderer.contextLost)
-      ) {
-        finishOffline();
-      } else if (!changingPack) {
+      if (!changingPack) {
         deliverInstalled();
       }
     });
@@ -3035,6 +3063,7 @@ export function installEngine(
             const renderer = backend;
             return (
               !renderer ||
+              installingScene === scene ||
               renderer.hasBindings() ||
               (renderer.state === 'ready' && !renderer.contextLost)
             );

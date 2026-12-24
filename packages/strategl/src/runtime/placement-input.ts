@@ -871,20 +871,27 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         // while a blocked or outside preview resyncs to what is visible now.
         const intent = s.intent;
         if (s.phase !== 'released' && s.x !== undefined && s.y !== undefined) {
-          const hit = locate(s, sample(s, s.x, s.y), () => current(s) && s.intent === intent);
+          const step = s.step;
+          const hit = locate(
+            s,
+            sample(s, s.x, s.y),
+            () => currentStep(s, step) && s.intent === intent,
+          );
           if (!current(s) || intent !== s.intent) {
             return;
           }
-          if (!sameDestination(intent, hit)) {
-            if (!intent.reason || s.choice || s.resynced) {
-              finish(s, 'cancelled');
-            } else {
-              s.resynced = true;
-              show(s, hit);
+          if (currentStep(s, step)) {
+            if (!sameDestination(intent, hit)) {
+              if (!intent.reason || s.choice || s.resynced) {
+                finish(s, 'cancelled');
+              } else {
+                s.resynced = true;
+                show(s, hit);
+              }
+              return;
             }
-            return;
+            s.resynced = false;
           }
-          s.resynced = false;
         }
         report(s);
         if (current(s)) {
