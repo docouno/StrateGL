@@ -338,7 +338,8 @@ test.describe('live size measurement', () => {
         Reflect.apply(observe.value as ResizeObserver['observe'], this, [element, options]);
       };
       const style = document.createElement('style');
-      style.textContent = 'svg rect { display: none }';
+      style.textContent =
+        'svg rect { display: none } svg[aria-hidden], svg svg { content-visibility: hidden !important }';
       document.head.append(style);
       const hit = engine.pickPresented(frame.frameId, 320, 210);
       await ticks(6);
@@ -361,6 +362,36 @@ test.describe('live size measurement', () => {
     await startFrames(page);
     const fresh = await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera());
     expect(fresh).toEqual(live.frame);
+    await page.mouse.click(320, 210);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.selection)).toEqual([
+      'test-0',
+    ]);
+  });
+
+  test('reads a stable view without consulting drawing buffer size hooks', async ({ page }) => {
+    const result = await page.evaluate(() => {
+      const { engine, gl, host } = window.runtimeLab;
+      const frame = engine.getPresentedCamera()!;
+      // Reading a buffer dimension can itself cause a host resize, even
+      // when the instrumentation returns the actual WebGL value.
+      for (const key of ['drawingBufferWidth', 'drawingBufferHeight'] as const) {
+        Object.defineProperty(gl, key, {
+          configurable: true,
+          get() {
+            host.style.width = '0px';
+            return Reflect.get(WebGL2RenderingContext.prototype, key, gl);
+          },
+        });
+      }
+      const hit = engine.pickPresented(frame.frameId, 320, 210);
+      const view = engine.getPresentedCamera();
+      Reflect.deleteProperty(gl, 'drawingBufferWidth');
+      Reflect.deleteProperty(gl, 'drawingBufferHeight');
+      return { frame, view, hit, width: host.clientWidth };
+    });
+    expect(result.width).toBe(640);
+    expect(result.view).toEqual(result.frame);
+    expect(result.hit).toMatchObject({ kind: 'node', id: 'test-0' });
   });
 
   test('withdraws the frame before removing font listeners on disposal', async ({ page }) => {

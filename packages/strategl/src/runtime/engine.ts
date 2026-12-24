@@ -1900,13 +1900,12 @@ export function installEngine(
       return null;
     }
     // Both the device query and layout measurement can run host code.
-    // Finish with live buffer dimensions and the publication's own state.
+    // Finish with the device's loss flag and the publication's own state.
     const renderer = backend;
     if (!renderer || renderer.contextLost || !confirmSurfaceSize()) {
       return null;
     }
-    return renderer.hasDrawingBuffer() &&
-      renderer.state === 'ready' &&
+    return renderer.canPresent() &&
       shown &&
       shownShape === shapeRevision &&
       !awaitingSurfaceSize &&

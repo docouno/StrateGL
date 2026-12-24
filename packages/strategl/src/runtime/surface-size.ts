@@ -66,18 +66,20 @@ export function observeRuntimeSurface(
   // Magnifying the observer's CSS coordinates exposes fractional changes that
   // would otherwise remain in one delivery bucket. Cache the SVGLength handles
   // so a stable frame reads scalar dimensions without allocating a DOM matrix.
-  // A page rule hiding SVG shapes must not suppress the measuring boxes.
-  // A visible observer with a skipped unit would keep retrying every frame.
+  // Keep the entire measuring subtree laid out, including the unit inside
+  // the nested viewport. Page styles for decorative SVG can hide either
+  // the boxes themselves or their contents while the canvas is visible.
   sensor.style.cssText =
-    'all:initial;position:absolute;inset:0;display:block!important;width:100%;height:100%;' +
-    'visibility:hidden;pointer-events:none';
+    'all:initial;position:absolute;inset:0;width:100%;height:100%;visibility:hidden;' +
+    'pointer-events:none;display:block!important;content-visibility:visible!important';
   sensor.style.zoom = String(1 / SENSOR_SCALE);
   sensor.setAttribute('width', '100%');
   sensor.setAttribute('height', '100%');
   sensor.setAttribute('aria-hidden', 'true');
   sensor.setAttribute('focusable', 'false');
   reference.style.cssText =
-    'all:initial;display:inline!important;width:1px;height:1px;visibility:hidden';
+    'all:initial;width:1px;height:1px;visibility:hidden;' +
+    'display:inline!important;content-visibility:visible!important';
   reference.setAttribute('viewBox', '0 0 1 1');
   reference.setAttribute('width', '1');
   reference.setAttribute('height', '1');

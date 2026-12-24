@@ -499,7 +499,9 @@ function graphSurface() {
     setTemplate() {},
     setMaterialAtlas() {},
     patchInstances() {},
-    hasDrawingBuffer: () => true,
+    canPresent() {
+      return this.state === 'ready' && !this.contextLost;
+    },
     resizeDrawingBuffer() {
       return false;
     },

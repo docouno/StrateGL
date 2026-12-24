@@ -51,7 +51,7 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
-  hasDrawingBuffer(): boolean;
+  canPresent(): boolean;
   didEnterResolve(): boolean;
   interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
@@ -163,7 +163,10 @@ function createBackend(
   const sizeKnown = canPrepare(size);
   const context = pending?.context ?? openContext(canvas, ownsContext, size);
   pending?.assertLive();
-  let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
+  // Keep the device query captured at installation for the last check after
+  // layout. Later instance hooks can themselves resize or replace the scene.
+  const deviceLost = context.isContextLost.bind(context);
+  let state: RenderBackendState = deviceLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let gpuRenderer: string | null = null;
   let renderer: WebGLRenderer | null = null;
@@ -709,8 +712,8 @@ function createBackend(
   };
 
   const scene = {
-    hasDrawingBuffer() {
-      return context.drawingBufferWidth > 0 && context.drawingBufferHeight > 0;
+    canPresent() {
+      return !deviceLost() && state === 'ready';
     },
     didEnterResolve() {
       return enteredResolve;
