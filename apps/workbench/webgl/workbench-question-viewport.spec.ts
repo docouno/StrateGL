@@ -800,6 +800,30 @@ test('uncovers the focused point when the visible column would cover it', async 
   }
 });
 
+test('uncovers a focused point under the grip when the caption moves aside', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Focus hall').press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await button(page, 'Center').click();
+  await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.style.transform = 'translate(336px, -330px)';
+  });
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await expect(page.getByRole('application')).toBeFocused();
+  const clip = { x: 976 - 8, y: 30 - 8, width: 16, height: 16 };
+  const shown = await page.screenshot({ clip });
+  const clear = await page.screenshot({
+    clip,
+    style: '.question-pin {visibility:hidden!important}',
+  });
+  expect(await pixelDiff(page, shown, clear)).toBe(0);
+});
+
 test('rejects a jump if the collapsed drawer still covers the target', async ({ page }) => {
   await enable(page);
   await linkHall(page);
@@ -1015,6 +1039,7 @@ for (const orientation of ['Upright', 'Isometric']) {
 for (const [orientation, x, y, font] of [
   ['Isometric', 132, 75, ''],
   ['Isometric', 180, 60, '18px'],
+  ['Isometric', 1, 125, '18px'],
   ['Upright', 52, 35, ''],
   ['Upright', 200, 130, ''],
 ] as const) {
@@ -1044,6 +1069,31 @@ for (const [orientation, x, y, font] of [
     expect(moved.x).toBeCloseTo(110, 1);
     expect(moved.y).toBeCloseTo(75, 1);
     expect((await saved(page)).placement).not.toEqual(record.placement);
+  });
+}
+
+for (const [width, height, x, y] of [
+  [260, 300, 259, 267],
+  [292, 332, 242, 310],
+  [1272, 696, 1164, 12],
+] as const) {
+  test('keeps the caption and grip clear of feedback at ' + width, async ({ page }) => {
+    await enable(page);
+    await button(page, 'External link ↗').click();
+    await button(page, 'Box select').click();
+    await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+    await page.getByLabel('Show lines').check();
+    await button(page, 'Center').click();
+    await button(page, 'Close panel').click();
+    await resize(page, width, height);
+    await drag(page, await center(page), { x, y });
+    await expect(page.locator('.question-message')).toHaveText('Placed on the map.');
+    await checkCaption(page);
+    await checkStatus(page, (await page.locator('.question-marker').boundingBox())!);
+    const handle = await center(page);
+    expect(handle.x).toBeCloseTo(x, 1);
+    expect(handle.y).toBeCloseTo(y, 1);
+    expect((await saved(page)).targets).toHaveLength(7);
   });
 }
 

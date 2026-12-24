@@ -283,10 +283,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const near = (handle * sin + cardHeight * cos) / 2;
     const far = rise - near;
     const reach = span - inset;
-    // Keep at least the compact padding in contact on each axis.
+    // Keep the tilted card in contact on both axes. The upright card
+    // has a short stem if the grip sits beside the tabs or HUD.
     const padding = 4;
     const maxX = handle - padding;
-    const maxY = cardHeight - padding;
+    const maxY = tilted || drag ? cardHeight - padding : height;
     const collapsed = !panel.classList.contains('open');
     if (automatic) {
       origin.x = Math.min(origin.x, right - reach * scaleX);
@@ -339,11 +340,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         if (automatic) {
           const edge = turn ? reach : inset;
           const margin = corner.x + x - edge;
-          if (Math.max(margin, window.innerWidth - margin - span) < handle) {
+          if (Math.max(margin, window.innerWidth - margin - span) < handle + padding) {
             x = edge;
           }
         }
-        const px = corner.x + x;
+        // Account for the upright card sliding in at the map edge.
+        const px = corner.x + (tilted ? x : clamp(x, inset, room - inset));
         const x1 = px + (turn ? -last : first);
         const x2 = px + (turn ? -first : last);
         // Vertical clearance at the closest corner of each tool. The
@@ -373,13 +375,20 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         );
         // If a downward tilt runs into the HUD even at the top of
         // the map, put the handle at the lower end of that diagonal.
-        if (min - max >= overlap || high < low || (automatic && !turn && tilted && max < low)) {
+        if (high < low || (automatic && !turn && tilted && max < low)) {
           return;
         }
-        overlap = Math.max(0, min - max);
+        // If neither side clears both tools, split the available travel.
+        // An unreachable edge should not push the caption past the other.
+        const y =
+          min > max ? (Math.min(min, high) + Math.max(max, low)) / 2 : clamp(above, min, max);
+        const loss = Math.max(0, min - y, y - max);
+        if (loss >= overlap) {
+          return;
+        }
+        overlap = loss;
         left = turn;
         up = lift;
-        const y = overlap ? clamp((min + max) / 2, low, high) : clamp(above, min, max);
         if (automatic) {
           origin.x = start + x * scaleX;
           origin.y = top + y * scaleY;
@@ -436,8 +445,19 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const rect = action.getBoundingClientRect();
     const center = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     const bounds = card.getBoundingClientRect();
+    const grip = across || down ? marker.getBoundingClientRect() : null;
     action.inert = !!drag || covered(center);
-    return bounds;
+    if (!grip) {
+      return bounds;
+    }
+    // The grip counteracts the card's translation. Reserve both parts
+    // when keeping feedback and the focused point clear.
+    return {
+      left: Math.min(bounds.left, grip.left),
+      top: Math.min(bounds.top, grip.top),
+      right: Math.max(bounds.right, grip.right),
+      bottom: Math.max(bounds.bottom, grip.bottom),
+    };
   }
 
   function draw(

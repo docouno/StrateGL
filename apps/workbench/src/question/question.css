@@ -166,6 +166,18 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 .question-marker:active {
   cursor: grabbing;
 }
+/* Keep a displaced caption connected to its fixed grip. */
+.question-pin[data-orientation='upright'] .question-marker::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  top: calc(50% + min(0px, var(--shift-y)));
+  bottom: calc(50% - max(0px, var(--shift-y)));
+  left: calc(50% - 4px + var(--shift-x) / 2);
+  width: 8px;
+  background: inherit;
+  pointer-events: none;
+}
 .question-column:not([hidden]) + .question-pin .question-marker {
   cursor: default;
   touch-action: auto;
@@ -221,6 +233,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 /* Wrap the title and action into two lines each on a short diagonal. */
 .question-pin[data-compact][data-orientation='isometric'] span:has(small) {
   max-width: 5.5em;
+  line-height: 1.05;
   text-align: center;
 }
 .question-column {
