@@ -318,6 +318,7 @@ export function attachRuntimeInput(
           allowsPoint(x, y, surface.getBoundingClientRect()) &&
           press.generation === generation
         ) {
+          const { x: localX, y: localY } = local;
           if (!options.canPick()) {
             if (press.generation === generation) {
               taps.unshift(tap);
@@ -328,7 +329,7 @@ export function attachRuntimeInput(
           if (press.generation !== generation) {
             continue;
           }
-          const hit = resolve('displayed', local.x, local.y);
+          const hit = resolve('displayed', localX, localY);
           if (!hit || press.generation !== generation) {
             continue;
           }
@@ -474,6 +475,7 @@ export function attachRuntimeInput(
     get gestureToken() {
       return placement.token;
     },
+    clearPointer: clearPointerLocation,
     checkTap,
     tap(press, x, y, toggle) {
       taps.push({ press, x, y, toggle });
@@ -506,15 +508,19 @@ export function attachRuntimeInput(
         }
         return;
       }
-      if (disposed || intent !== hover.revision) {
+      if (disposed || hoverToken !== hover.revision - generation || clearToken !== pointerClears) {
         return;
+      }
+      if (!pointerKnown || pointerX !== x || pointerY !== y || preparedHoverRevision !== -1) {
+        hoverSample++;
       }
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
       settledHoverSample = hoverSample;
+      const afterView = hover.revision;
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
-      if (disposed || intent !== hover.revision) {
+      if (disposed || afterView !== hover.revision) {
         return;
       }
       if (sampled !== undefined) {

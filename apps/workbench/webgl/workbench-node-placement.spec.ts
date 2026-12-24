@@ -598,6 +598,9 @@ test('retires a focused Link after revocation or foreign replacement during cont
   await page.keyboard.press('Enter');
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(named(page, 'Link')).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? null)).toBe(
+    'Controls',
+  );
 
   // Also guard Link when the scene is replaced while WebGL context is lost.
   await page.getByLabel('Scene preset').selectOption('prisms-100');
@@ -2163,24 +2166,29 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
     window.appTrace.errors.length = 0;
   });
 
-  // 9. Foreign ownership symmetry: history.back() after setScene(null)+foreignHarbor, WebGL context loss on
-  //    placement-modes, reentrant popstate inside Assets flyToEntity(), and read-only foreignModes rollback.
+  // 9. Foreign ownership symmetry: synchronous popstate edit=0 after setScene(null)+foreignHarbor, bare setScene(null)
+  //    during WebGL context loss on placement-modes, reentrant popstate inside Assets flyToEntity() (preserving focus
+  //    and recovering DOM focus to Controls), read-only foreignModes rollback, and setPreviews scroll after setScene(null).
   await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=controls&edit=0');
-  await page.evaluate(() => {
-    history.pushState(history.state, '', location.pathname + location.search + '#back-foreign');
-  });
   await page.getByLabel('Edit placement').check();
-  await page.evaluate((snapshot) => {
+  const syncBackOutcome = await page.evaluate((snapshot) => {
     const engine = window.appTrace.engine!;
     engine.setScene(null);
     engine.setScene(snapshot, {
       placement: { baseKey: 'foreign-back-harbor', canMove: () => true },
     });
-    history.back();
+    history.replaceState(
+      history.state,
+      '',
+      location.pathname + '?scene=placement&mode=plan&motion=reduce&drawer=controls&edit=0',
+    );
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    return { syncPlacementNull: engine.placement === null };
   }, foreignHarbor());
+  expect(syncBackOutcome).toEqual({ syncPlacementNull: true });
   await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
-  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
 
+  // Bare setScene(null) during WebGL context loss (no foreign frame on restore -> exercises onStateChange('ready')).
   await openApp(page, 'scene=placement-modes&mode=plan&motion=reduce&drawer=controls');
   await expect(named(page, 'Cross')).toBeVisible();
   const lostModesExt = await page.evaluateHandle(() => {
@@ -2192,13 +2200,9 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
     .toBe('lost');
-  await page.evaluate((snapshot) => {
-    const engine = window.appTrace.engine!;
-    engine.setScene(null);
-    engine.setScene(snapshot, {
-      placement: { baseKey: 'lost-foreign-modes', canMove: () => true },
-    });
-  }, foreignModes);
+  await page.evaluate(() => {
+    window.appTrace.engine!.setScene(null);
+  });
   await lostModesExt.evaluate((ext) => ext.restoreContext());
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine?.getStats().state))
@@ -2211,7 +2215,6 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   });
   await expect(page.getByRole('alert').first()).toContainText('Scene unavailable');
   await expect(named(page, 'Cross')).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.engine!.placement)).toBeNull();
 
   await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
   const stage6Nav = page.getByRole('button', {
@@ -2240,7 +2243,12 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
     };
   });
   await stage6Nav.press('Enter');
-  expect(await page.evaluate(() => window.appTrace.engine!.interaction.focusedId)).toBe('B');
+  expect(
+    await page.evaluate(() => ({
+      focusedId: window.appTrace.engine!.interaction.focusedId,
+      activeText: document.activeElement?.textContent?.trim() ?? null,
+    })),
+  ).toEqual({ focusedId: 'B', activeText: 'Controls' });
 
   await openApp(page, 'scene=placement-modes&mode=plan&motion=reduce&drawer=controls');
   await expect(named(page, 'Cross')).toBeVisible();
@@ -2272,6 +2280,20 @@ test('rejects foreign editable grids on non-editable presets/diagrams, refreshes
   await page.evaluate(() => {
     window.appTrace.errors.length = 0;
   });
+
+  // Assets scroll / setPreviews after engine.setScene(null) withdraws cleanly without uncaught RangeError.
+  await openApp(page, 'scene=placement&mode=plan&motion=reduce&drawer=assets');
+  await expect(page.locator('.specimen-list')).toBeVisible();
+  await page.evaluate(() => {
+    window.appTrace.engine!.setScene(null);
+    const list = document.querySelector<HTMLElement>('.specimen-list')!;
+    list.scrollTop = 48;
+    list.dispatchEvent(new Event('scroll'));
+  });
+  await expect(
+    page.getByText('Scene unavailable. Choose another preset in Controls.'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: /Focus prism/ })).toHaveCount(0);
 });
 
 test('refuses to delete a newer tab layout on Reset after an unreadable startup', async ({

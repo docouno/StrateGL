@@ -1769,23 +1769,41 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
       throw new Error('Expected begin(n0) to succeed');
     }
     step();
-    let pointerId = 1;
-    let armed = false;
-    let fired = false;
-    const original = document.elementFromPoint.bind(document);
-    (window as unknown as { __armedCancelFired: () => boolean }).__armedCancelFired = () => fired;
-    window.addEventListener(
-      'pointerdown',
+    (window as unknown as { __armedPointerId: number }).__armedPointerId = 1;
+    surface.addEventListener(
+      'pointermove',
       (event: PointerEvent) => {
-        pointerId = event.pointerId;
-        armed = true;
+        (window as unknown as { __armedPointerId: number }).__armedPointerId = event.pointerId;
+      },
+      { capture: true, once: true },
+    );
+  });
+  await page.mouse.move(freeSlot.x, freeSlot.y);
+  await page.evaluate(() => {
+    const { canvas } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const pointerId = (window as unknown as { __armedPointerId: number }).__armedPointerId;
+    let fired = false;
+    let surfaceCaptureSeen = false;
+    let surfaceCaptureSeenAtFire = true;
+    const original = document.elementFromPoint.bind(document);
+    (
+      window as unknown as {
+        __armedCancelInfo: () => { fired: boolean; surfaceCaptureSeenAtFire: boolean };
+      }
+    ).__armedCancelInfo = () => ({ fired, surfaceCaptureSeenAtFire });
+    surface.addEventListener(
+      'pointerdown',
+      () => {
+        surfaceCaptureSeen = true;
       },
       { capture: true, once: true },
     );
     document.elementFromPoint = (x: number, y: number) => {
       const hit = original(x, y);
-      if (armed && !fired) {
+      if (!fired) {
         fired = true;
+        surfaceCaptureSeenAtFire = surfaceCaptureSeen;
         document.elementFromPoint = original;
         surface.dispatchEvent(
           new PointerEvent('pointercancel', {
@@ -1799,20 +1817,29 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
       return hit;
     };
   });
-  await page.mouse.move(freeSlot.x, freeSlot.y);
   await page.mouse.down();
   await page.mouse.up();
   const armedCancel = await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
     step();
     step();
+    const info = (
+      window as unknown as {
+        __armedCancelInfo: () => { fired: boolean; surfaceCaptureSeenAtFire: boolean };
+      }
+    ).__armedCancelInfo();
     return {
-      fired: (window as unknown as { __armedCancelFired: () => boolean }).__armedCancelFired(),
+      ...info,
       revision: engine.placement!.revision,
       staleActive: engine.placement!.cancel(),
     };
   });
-  expect(armedCancel).toEqual({ fired: true, revision: 0, staleActive: false });
+  expect(armedCancel).toEqual({
+    fired: true,
+    surfaceCaptureSeenAtFire: false,
+    revision: 0,
+    staleActive: false,
+  });
 
   // 3. Direct drag: pointercancel and nested pointerdown inside 1st getBoundingClientRect() abort cleanly.
   for (const mode of ['cancel', 'nested-down'] as const) {
@@ -2041,10 +2068,12 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
     n1StillActive: true,
   });
 
-  // 6. onPreview(null) during pointercancel/blur setting hover 'n2' or begin('n1') is not wiped by clearHover().
-  await page.evaluate(() => {
-    const { engine, step } = window.runtimeLab;
+  // 6. onPreview(null) during pointercancel/blur setting hover 'n2' (even same-frame before step() + panBy)
+  //    or starting begin('n1') + preview over freeSlot is not wiped by clearHover().
+  await page.evaluate((pt) => {
+    const { engine, canvas, step } = window.runtimeLab;
     const { scene, options } = window.placementLab;
+    const surface = canvas.parentElement!;
     let mode: 'hover' | 'begin' = 'hover';
     (window as unknown as { __setCancelMode: (m: 'hover' | 'begin') => void }).__setCancelMode = (
       m,
@@ -2063,19 +2092,31 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
             } else if (mode === 'begin') {
               mode = 'hover';
               engine.placement!.begin('n1');
+              surface.dispatchEvent(
+                new PointerEvent('pointermove', {
+                  bubbles: true,
+                  clientX: pt.x,
+                  clientY: pt.y,
+                  pointerId: 1,
+                  pointerType: 'mouse',
+                }),
+              );
             }
           }
         },
       },
     });
     step();
-  });
+  }, freeSlot);
+  // Same-frame drag + blur (no intermediate step()) + panBy must still preserve 'n2'.
   await drag(page, start, overN1);
-  await step(page);
   const cancelPreservesHover = await page.evaluate(() => {
     const { engine, canvas, step } = window.runtimeLab;
     canvas.parentElement!.blur();
+    engine.panBy(1, 0);
     step();
+    step();
+    engine.panBy(-1, 0);
     step();
     return engine.interaction.hoveredId;
   });
@@ -2093,12 +2134,23 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
     const { engine, canvas, step } = window.runtimeLab;
     canvas.parentElement!.blur();
     step();
+    const previewBeforeCancel = window.placementLab.previews.at(-1);
     const stillActive = engine.placement!.cancel();
     step();
-    return stillActive;
+    return {
+      nodeId: previewBeforeCancel?.nodeId ?? null,
+      target: previewBeforeCancel?.target ?? null,
+      reason: previewBeforeCancel?.reason ?? null,
+      stillActive,
+    };
   });
   await page.mouse.up();
-  expect(cancelPreservesBegin).toBe(true);
+  expect(cancelPreservesBegin).toEqual({
+    nodeId: 'n1',
+    target: slot(1, 3),
+    reason: null,
+    stillActive: true,
+  });
 
   // 7. exitHover() via gl.isContextLost() calling move()+setHover('n2') keeps 'n2'; prepareHover checks hover.revision.
   await page.mouse.move(overN1.x, overN1.y);
@@ -2333,33 +2385,52 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
   });
   const n2Pt = await point(page, n2Info.u, n2Info.v);
   await page.mouse.move(n2Pt.x, n2Pt.y);
+  await page.evaluate(() => {
+    const surface = window.runtimeLab.canvas.parentElement!;
+    (window as unknown as { __drainPointerId: number }).__drainPointerId = 1;
+    surface.addEventListener(
+      'pointerdown',
+      (event: PointerEvent) => {
+        (window as unknown as { __drainPointerId: number }).__drainPointerId = event.pointerId;
+      },
+      { capture: true, once: true },
+    );
+  });
   await page.mouse.down();
   await page.evaluate((free) => {
-    const { engine, gl } = window.runtimeLab;
-    const realLost = gl.isContextLost.bind(gl);
+    const { engine, canvas } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const sensor = surface.querySelector('svg')!;
+    const realCheck = sensor.checkVisibility.bind(sensor);
+    const pointerId = (window as unknown as { __drainPointerId: number }).__drainPointerId;
     let movedOk = false;
+    let hadCaptureAtHook = true;
     let armed = false;
-    let lostAfterTap = 0;
     const origEfp = document.elementFromPoint.bind(document);
-    (window as unknown as { __drainMoved: () => boolean }).__drainMoved = () => movedOk;
+    (
+      window as unknown as {
+        __drainMoved: () => { movedOk: boolean; hadCaptureAtHook: boolean };
+      }
+    ).__drainMoved = () => ({ movedOk, hadCaptureAtHook });
     document.elementFromPoint = (x: number, y: number) => {
       const hit = origEfp(x, y);
       if (!armed) {
         armed = true;
         document.elementFromPoint = origEfp;
-        Object.defineProperty(gl, 'isContextLost', {
+        // Hook confirmSurfaceSize() (after canResolve() already passed) inside drain()'s while-condition canPick().
+        Object.defineProperty(sensor, 'checkVisibility', {
           configurable: true,
-          value() {
-            // 1st call after checkTap's elementFromPoint is checkTap's post-resolve view();
-            // 2nd call is drain()'s while-condition options.canPick() right before taps.shift().
-            if (++lostAfterTap === 2) {
-              Object.defineProperty(gl, 'isContextLost', { value: realLost });
+          value(...args: Parameters<typeof realCheck>) {
+            const visible = realCheck(...args);
+            if (!surface.hasPointerCapture(pointerId)) {
+              delete (sensor as unknown as Record<string, unknown>).checkVisibility;
+              hadCaptureAtHook = false;
               movedOk = engine.placement!.move('n0', {
                 explicitContainerId: 'root',
                 ...free,
               }).ok;
             }
-            return realLost();
+            return visible;
           },
         });
       }
@@ -2370,12 +2441,277 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
   const drainCleared = await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
     step();
+    const info = (
+      window as unknown as {
+        __drainMoved: () => { movedOk: boolean; hadCaptureAtHook: boolean };
+      }
+    ).__drainMoved();
     return {
-      movedOk: (window as unknown as { __drainMoved: () => boolean }).__drainMoved(),
+      ...info,
       revision: engine.placement!.revision,
     };
   });
-  expect(drainCleared).toEqual({ movedOk: true, revision: 1 });
+  expect(drainCleared).toEqual({ movedOk: true, hadCaptureAtHook: false, revision: 1 });
+
+  // 10. Additional fix-21 guards:
+  // (a) Reentrant pointermove during prepareHover() under camera pan schedules follow-up hover against new camera.
+  // (b) Accepted pointermove over n2 when gl.isContextLost() inside options.view() calls move() still hovers n2.
+  // (c) Armed begin() cancels on intermediate document capture preventDefault(), and canvas preview !hit marks
+  //     secondaryDown so clearing previews in onPreview(null) cannot click through onto n1.
+  // (d) Nested pointermove during drain()'s post-allowsPoint canPick() does not clobber local click coordinates.
+  await placementPage(page, { count: 4 });
+  const bgA = await point(page, 0.25, 0.25);
+  const bgB = await point(page, 0.35, 0.35);
+  const n0Center = await point(page, 1.5, 1.5);
+  const n1Center = await point(page, 3.5, 1.5);
+  const n2Loc = await page.evaluate(() => window.runtimeLab.engine.placement!.get('n2')!.slot);
+  const n2Center = await point(page, n2Loc.localU + 0.5, n2Loc.localV + 0.5);
+
+  const fix21 = await page.evaluate(
+    ({ bgA, bgB, n0Center, n1Center, n2Center, n2Free }) => {
+      const { engine, canvas, gl, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      const surface = canvas.parentElement!;
+
+      // (a) Reentrant pointermove during prepareHover() under pan.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: bgA.x,
+          clientY: bgA.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      step();
+      // Pan so n0 moves under bgB.
+      engine.panBy(bgB.x - n0Center.x, bgB.y - n0Center.y);
+      const origEfp = document.elementFromPoint.bind(document);
+      let movedDuringPrepare = false;
+      document.elementFromPoint = (x: number, y: number) => {
+        const hit = origEfp(x, y);
+        if (!movedDuringPrepare) {
+          movedDuringPrepare = true;
+          document.elementFromPoint = origEfp;
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              clientX: bgB.x,
+              clientY: bgB.y,
+              pointerId: 1,
+              pointerType: 'mouse',
+            }),
+          );
+        }
+        return hit;
+      };
+      step();
+      step();
+      const hoverAfterPanReentry = engine.interaction.hoveredId;
+      engine.panBy(n0Center.x - bgB.x, n0Center.y - bgB.y);
+      step();
+
+      // (b) Accepted pointermove over n2 when gl.isContextLost() inside options.view() calls move().
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: n1Center.x,
+          clientY: n1Center.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      step();
+      const realLost = gl.isContextLost.bind(gl);
+      let moveInViewFired = false;
+      Object.defineProperty(gl, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!moveInViewFired) {
+            moveInViewFired = true;
+            Object.defineProperty(gl, 'isContextLost', { value: realLost });
+            engine.placement!.move('n0', { explicitContainerId: 'root', ...n2Free });
+          }
+          return realLost();
+        },
+      });
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: n2Center.x,
+          clientY: n2Center.y,
+          pointerId: 1,
+          pointerType: 'mouse',
+        }),
+      );
+      step();
+      step();
+      const hoverAfterViewMove = engine.interaction.hoveredId;
+
+      // (c1) Intermediate document capture preventDefault() cancels armed begin().
+      engine.setScene(scene, { placement: { ...options, canMove: () => true } });
+      step();
+      const beganPrev = engine.placement!.begin('n0').ok;
+      step();
+      const cancelDefault = (event: PointerEvent) => event.preventDefault();
+      document.addEventListener('pointerdown', cancelDefault, { capture: true, once: true });
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          clientX: n1Center.x,
+          clientY: n1Center.y,
+          pointerId: 21,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+      const activeAfterDocPrevent = engine.placement!.cancel();
+
+      // (c2) Armed !hit over canvas specimen preview clearing previews in onPreview(null) does not click through.
+      let clearOnCancel = false;
+      engine.setScene(scene, {
+        placement: {
+          ...options,
+          canMove: () => true,
+          onPreview(value) {
+            options.onPreview?.(value);
+            if (value === null && clearOnCancel) {
+              clearOnCancel = false;
+              engine.setPreviews([]);
+            }
+          },
+        },
+      });
+      step();
+      const rect = surface.getBoundingClientRect();
+      const localN1X = n1Center.x - rect.left;
+      const localN1Y = n1Center.y - rect.top;
+      engine.setPreviews([
+        {
+          key: 'cover-n1',
+          specimenId: engine.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: { x: localN1X - 24, y: localN1Y - 24, width: 48, height: 48 },
+        },
+      ]);
+      step();
+      engine.interaction.clearSelection();
+      const beganPreview = engine.placement!.begin('n0').ok;
+      step();
+      clearOnCancel = true;
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          clientX: n1Center.x,
+          clientY: n1Center.y,
+          pointerId: 22,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 0,
+          clientX: n1Center.x,
+          clientY: n1Center.y,
+          pointerId: 22,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+      step();
+      const selectionAfterPreviewCancel = engine.interaction.selection;
+      const activeAfterPreviewCancel = engine.placement!.cancel();
+
+      return {
+        movedDuringPrepare,
+        hoverAfterPanReentry,
+        moveInViewFired,
+        hoverAfterViewMove,
+        beganPrev,
+        activeAfterDocPrevent,
+        beganPreview,
+        selectionAfterPreviewCancel,
+        activeAfterPreviewCancel,
+      };
+    },
+    { bgA, bgB, n0Center, n1Center, n2Center, n2Free: n2Info.free },
+  );
+  expect(fix21).toEqual({
+    movedDuringPrepare: true,
+    hoverAfterPanReentry: 'n0',
+    moveInViewFired: true,
+    hoverAfterViewMove: 'n2',
+    beganPrev: true,
+    activeAfterDocPrevent: false,
+    beganPreview: true,
+    selectionAfterPreviewCancel: [],
+    activeAfterPreviewCancel: false,
+  });
+
+  // (d) Nested pointermove during drain()'s post-allowsPoint canPick() preserves local click coordinates.
+  await placementPage(page, { count: 4, enabled: false });
+  const clickN0 = await point(page, 1.5, 1.5);
+  const moveAway = await point(page, 3.5, 1.5);
+  await page.mouse.move(clickN0.x, clickN0.y);
+  await page.mouse.down();
+  await page.evaluate((away) => {
+    const { canvas } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const sensor = surface.querySelector('svg')!;
+    const realCheck = sensor.checkVisibility.bind(sensor);
+    const origEfp = document.elementFromPoint.bind(document);
+    let efpCalls = 0;
+    let movedInDrainPick = false;
+    (window as unknown as { __drainLocalMoved: () => boolean }).__drainLocalMoved = () =>
+      movedInDrainPick;
+    document.elementFromPoint = (x: number, y: number) => {
+      const hit = origEfp(x, y);
+      // 1st probe is checkTap; 2nd probe is drain()'s allowsPoint() right before post-allowsPoint canPick().
+      if (++efpCalls === 2) {
+        document.elementFromPoint = origEfp;
+        Object.defineProperty(sensor, 'checkVisibility', {
+          configurable: true,
+          value(...args: Parameters<typeof realCheck>) {
+            delete (sensor as unknown as Record<string, unknown>).checkVisibility;
+            movedInDrainPick = true;
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                clientX: away.x,
+                clientY: away.y,
+                pointerId: 99,
+                pointerType: 'mouse',
+              }),
+            );
+            return realCheck(...args);
+          },
+        });
+      }
+      return hit;
+    };
+  }, moveAway);
+  await page.mouse.up();
+  const drainLocal = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    step();
+    return {
+      movedInDrainPick: (
+        window as unknown as { __drainLocalMoved: () => boolean }
+      ).__drainLocalMoved(),
+      selection: engine.interaction.selection,
+    };
+  });
+  expect(drainLocal).toEqual({ movedInDrainPick: true, selection: ['n0'] });
 });
 
 test('does not click through the moving prism to its own vacated slot', async ({ page }) => {

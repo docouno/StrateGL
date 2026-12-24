@@ -200,7 +200,7 @@ export function Workbench({
         const hadPlacementFocus =
           action !== 'reopen' &&
           document.activeElement instanceof Element &&
-          !!document.activeElement.closest('.placement-actions');
+          !!document.activeElement.closest('.placement-actions, .specimen-card, .edge-actions');
         try {
           // Only the overview measures the incoming panel. Keep its contents
           // and the live map's commands mounted until installation succeeds.
@@ -352,7 +352,7 @@ export function Workbench({
         function focusControlsIfSourceLost(update: () => void) {
           const hadSourceFocus =
             document.activeElement instanceof Element &&
-            !!document.activeElement.closest('.placement-actions, .specimen-card');
+            !!document.activeElement.closest('.placement-actions, .specimen-card, .edge-actions');
           flushSync(update);
           if (
             hadSourceFocus &&

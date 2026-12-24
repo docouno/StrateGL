@@ -34,7 +34,7 @@ function EdgeControls({
     }
   }
   return (
-    <fieldset>
+    <fieldset className="edge-actions">
       <legend>Highlight edge</legend>
       <div className="choices">
         <button

@@ -596,6 +596,10 @@ export function openSession(
     if (prepared?.kind !== 'placed') {
       return;
     }
+    if (!ownsPlaced()) {
+      unavailable(prepared.demo ? 'The grid was replaced.' : 'The scene was replaced.');
+      return;
+    }
     if (scene === 'labels-sparse' || scene === 'labels-dense') {
       engine.flyTo({ centerU: 16, centerV: 8, zoom: mode === 'plan' ? 24 : 48 }, 0);
       return;
@@ -1358,9 +1362,11 @@ export function openSession(
       resetView(settings);
     }
     applied = settings;
-    // Both a theme update and the final camera move can revoke the sheet.
+    // Both a theme update and the final camera move can revoke the sheet or map.
     if (active && source?.kind === 'diagram' && source.plan === prepared) {
       verifyPlan(source);
+    } else if (active && prepared?.kind === 'placed' && !ownsPlaced()) {
+      unavailable(prepared.demo ? 'The grid was replaced.' : 'The scene was replaced.');
     }
   }
 
@@ -1449,10 +1455,17 @@ export function openSession(
       ) {
         return;
       }
+      if (!clearingOwner && prepared?.kind === 'placed' && !ownsPlaced()) {
+        if (views.length > 0 && source?.kind === 'placed') {
+          unavailable(currentDemo() ? 'The grid was replaced.' : 'The scene was replaced.');
+        }
+        return;
+      }
+      const sameOwner =
+        !clearingOwner || clearingOwner === engine.interaction || clearingOwner === engine.pyramid;
       if (
-        !clearingOwner ||
-        clearingOwner === engine.interaction ||
-        clearingOwner === engine.pyramid
+        sameOwner &&
+        !(clearingOwner && prepared?.kind === 'placed' && !ownsPlacedSource(prepared))
       ) {
         const { state, pyramid } = engine.getStats();
         if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
@@ -1461,10 +1474,14 @@ export function openSession(
         engine.setPreviews(views);
       }
       previewOwner = views.length
-        ? (engine.pyramid ?? (prepared?.kind === 'diagram' ? engine.interaction : undefined))
+        ? (engine.pyramid ??
+          (prepared?.kind === 'diagram' || prepared?.kind === 'placed'
+            ? engine.interaction
+            : undefined))
         : undefined;
       observePreviews(views);
       verifyPlan();
+      verifyPlaced();
     },
     editPlan(plan: Plan, revision?: Edition, probe?: Probe) {
       const previous = currentPlan();
