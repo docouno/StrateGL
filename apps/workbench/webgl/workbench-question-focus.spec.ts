@@ -219,7 +219,7 @@ test('does not steal focus after another command or a subscriber veto', async ({
 test('follows the newest focus command even from inside an earlier one', async ({ page }) => {
   await linkAll(page);
   const hall = button(page, 'Focus hall');
-  for (const phase of ['measurement', 'camera', 'subscriber', 'return']) {
+  for (const phase of ['measurement', 'bounds', 'camera', 'subscriber', 'return']) {
     await page.evaluate(() => {
       const engine = window.appTrace.engine!;
       engine.interaction.setFocus(null);
@@ -237,6 +237,23 @@ test('follows the newest focus command even from inside an earlier one', async (
           engine.getPresentedCamera = read;
           tower.click();
           return value;
+        };
+      } else if (phase === 'bounds') {
+        const { interaction } = engine;
+        const read = interaction.getTarget;
+        interaction.getTarget = (id) => {
+          const target = read(id);
+          if (id !== 'hall' || target?.kind !== 'node') {
+            return target;
+          }
+          interaction.getTarget = read;
+          return {
+            ...target,
+            get bounds() {
+              tower.click();
+              return target.bounds;
+            },
+          };
         };
       } else if (phase === 'camera') {
         const fly = engine.flyToEntity.bind(engine);

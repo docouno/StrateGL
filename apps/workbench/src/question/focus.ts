@@ -166,14 +166,8 @@ export function targetFocus(
     }
     const frame = view.read();
     const target = engine.interaction.getTarget(id);
-    if (!frame || !visible() || target?.kind !== 'node' || !visit.anchors.has(id)) {
+    if (!frame || target?.kind !== 'node' || !visit.anchors.has(id)) {
       return fail(attempt);
-    }
-    if (pending !== attempt) {
-      return;
-    }
-    if (!waitingHere(attempt)) {
-      return cancel();
     }
     const paddingCss = Math.min(64, Math.min(frame.camera.widthCss, frame.camera.heightCss) / 4);
     const options = { paddingCss, durationMs: 0 };
@@ -181,6 +175,13 @@ export function targetFocus(
     destination.fitBounds(target.bounds, options);
     // Shared corridors uses the default accessible names for unlabelled nodes.
     const label = `Node ${id}, in ${target.containerId}`;
+    // Finish reading the target before committing to this visit and request.
+    if (!visible() || view.read() !== frame || pending !== attempt) {
+      return fail(attempt);
+    }
+    if (!waitingHere(attempt)) {
+      return cancel();
+    }
     attempt.goal = { id, destination, label };
     notify('Finding ' + id + '…');
     flying = true;
