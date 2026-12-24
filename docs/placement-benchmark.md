@@ -12,7 +12,7 @@ Each invocation builds the package and runs Chromium with SwiftShader in the pin
 
 ## What stays fixed
 
-The scene has 123 local nodes, including A at (15, 9) and B at (15, 7). Two empty slots are each two units from A. The slot at (13, 9) stays in A's chunk, while (17, 9) crosses a boundary. The fixture checks alignment, local chunk contents (60 and 63 rows), the named port and the route length (5 before, 7 after) before mounting. Prisms renders at 352 × 224 CSS pixels, DPR 1, with labels off and the A–B link highlighted. Plan uses zoom 40 and isometric uses 80.
+The scene has 123 local nodes, including A at (15, 9) and B at (15, 7). Two empty slots are each two units from A. The slot at (13, 9) stays in A's chunk, while (17, 9) crosses a boundary. The fixture checks alignment, local chunk contents (60 and 63 rows), the named port and the route length (5 across all three positions) before mounting. Prisms renders at 352 × 224 CSS pixels, DPR 1, with labels off and the A–B link highlighted. Plan uses zoom 40 and isometric uses 80.
 
 The full matrix varies four factors.
 

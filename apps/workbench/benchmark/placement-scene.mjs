@@ -96,7 +96,11 @@ export function fixture({ shape, count, pins, seed }) {
       .slice(1)
       .reduce((sum, p, i) => sum + Math.hypot(p.u - points[i].u, p.v - points[i].v), 0);
     check(
-      length === (name === 'base' ? 5 : 7) && points[0].u === a.u + 0.5 && points[0].v === a.v,
+      length === 5 &&
+        points[0].u === a.u + 0.5 &&
+        points[0].v === a.v &&
+        points.at(-1).u === point('b').u + 0.5 &&
+        points.at(-1).v === point('b').v,
       'Unexpected route',
     );
     path[name] = { length, segments: points.length - 1 };
