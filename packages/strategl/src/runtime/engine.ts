@@ -1,4 +1,4 @@
-import { mounted, mountView, type MountRequest } from './mount-host.js';
+import { capturePlatform, mounted, mountView, type MountRequest } from './mount-host.js';
 import {
   prepareHighlight,
   preparePyramidHighlight,
@@ -400,6 +400,7 @@ export function installEngine(
   startup?: MountRequest,
 ): Engine {
   let view: (Window & typeof globalThis) | null = mountView(container, startup);
+  const platform = startup?.platform ?? capturePlatform(view);
   const asynchronous = startup !== undefined;
   check(hasPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
@@ -3403,13 +3404,14 @@ export function installEngine(
   try {
     container.append(surface);
     startup?.validate();
-    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
+    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize, platform);
     // This first layout is only a storage hint. ResizeObserver still publishes
     // the camera size, and each frame confirms the live layout before drawing.
     const size = surfaceSize.readSize();
     backend = createOwnedWebGL2Backend(
       canvas,
       {
+        isContextLost: platform.isContextLost,
         initialSize: { width: size.width * dpr, height: size.height * dpr },
         // Let the Worker or map supplier start before a color format query
         // can block the caller on a new WebGL context.

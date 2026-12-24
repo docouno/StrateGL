@@ -305,55 +305,60 @@ test('rejects shape changes and device loss during surface measurement', async (
   });
 });
 
-test('releases temporary device instrumentation when asynchronous setup finishes', async ({
-  page,
-}) => {
-  await runtimePage(page);
-  const observed = await page.evaluate(async () => {
-    const { mountAsync } = await import('strategl/start');
-    const { host, layout, scene, contexts } = window.runtimeLab;
-    let posted!: (frameId: number) => void;
-    const first = new Promise<number>((resolve) => {
-      posted = resolve;
-    });
-    const pending = mountAsync(host, {
-      scene: layout.packScene(scene()),
-      viewMode: 'plan',
-      onFrame: posted,
-    });
-    const [gl] = contexts;
-    if (!gl) {
-      throw new Error('Missing prepared context');
-    }
-    const platform = WebGL2RenderingContext.prototype;
-    const descriptor = Object.getOwnPropertyDescriptor(platform, 'isContextLost')!;
-    const query = gl.isContextLost.bind(gl);
-    let detached = false;
-    function trace() {
-      if (detached) {
-        host.style.width = '140px';
+for (const width of [640, 640.25]) {
+  test(`releases device instrumentation installed during asynchronous setup at ${width}px`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const observed = await page.evaluate(async (width) => {
+      const { mountAsync } = await import('strategl/start');
+      const { host, layout, scene, contexts } = window.runtimeLab;
+      host.style.width = width + 'px';
+      let posted!: (frameId: number) => void;
+      const first = new Promise<number>((resolve) => {
+        posted = resolve;
+      });
+      const pending = mountAsync(host, {
+        scene: layout.packScene(scene()),
+        viewMode: 'plan',
+        onFrame: posted,
+      });
+      const prepared = contexts.size;
+      const platform = WebGL2RenderingContext.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(platform, 'isContextLost')!;
+      const query = descriptor.value as WebGL2RenderingContext['isContextLost'];
+      let detached = false;
+      function trace(this: WebGL2RenderingContext) {
+        if (detached) {
+          host.style.width = '140px';
+        }
+        return query.call(this);
       }
-      return query();
-    }
-    platform.isContextLost = trace;
-    gl.isContextLost = trace;
-    const engine = await pending;
-    Reflect.deleteProperty(gl, 'isContextLost');
-    Object.defineProperty(platform, 'isContextLost', descriptor);
-    detached = true;
-    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
-    await first;
-    const frame = engine.getStats().frameId;
-    const view = engine.getPresentedCamera();
-    const hit = engine.pickPresented(frame, 320, 210);
-    const width = host.getBoundingClientRect().width;
-    engine.dispose();
-    return { view, hit, width, frame };
+      platform.isContextLost = trace;
+      for (const gl of contexts) {
+        gl.isContextLost = trace;
+      }
+      const engine = await pending;
+      for (const gl of contexts) {
+        Reflect.deleteProperty(gl, 'isContextLost');
+      }
+      Object.defineProperty(platform, 'isContextLost', descriptor);
+      detached = true;
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+      await first;
+      const frame = engine.getStats().frameId;
+      const view = engine.getPresentedCamera();
+      const hit = engine.pickPresented(frame, 320, 210);
+      const actual = host.getBoundingClientRect().width;
+      engine.dispose();
+      return { view, hit, actual, prepared, frame };
+    }, width);
+    expect(observed.prepared).toBe(width === 640 ? 1 : 0);
+    expect(observed.actual).toBe(width);
+    expect(observed.view).toMatchObject({ widthCss: width, frameId: observed.frame });
+    expect(observed.hit).toMatchObject({ kind: 'node', id: 'test-0' });
   });
-  expect(observed.width).toBe(640);
-  expect(observed.view).toMatchObject({ widthCss: 640, frameId: observed.frame });
-  expect(observed.hit).toMatchObject({ kind: 'node', id: 'test-0' });
-});
+}
 
 test.describe('live size measurement', () => {
   test.beforeEach(async ({ page }) => {
@@ -364,6 +369,39 @@ test.describe('live size measurement', () => {
       engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
     });
     await startFrames(page);
+  });
+
+  test('reads both axes and zoom without intervening instance callbacks', async ({ page }) => {
+    const live = await page.evaluate(() => {
+      const { engine, host } = window.runtimeLab;
+      const { frameId } = engine.getPresentedCamera()!;
+      const sensor = host.querySelector('svg')!;
+      const surface = sensor.parentElement!;
+      let calls = 0;
+      function intercept(value: number) {
+        return () => {
+          calls++;
+          host.style.width = '140px';
+          return value;
+        };
+      }
+      for (const length of [sensor.width.baseVal, sensor.height.baseVal]) {
+        Object.defineProperty(length, 'value', { get: intercept(length.value) });
+      }
+      Object.defineProperty(surface, 'offsetWidth', { get: intercept(surface.offsetWidth) });
+      Object.defineProperty(surface, 'currentCSSZoom', { get: intercept(surface.currentCSSZoom) });
+      const view = engine.getPresentedCamera();
+      const hit = engine.pickPresented(frameId, 320, 210);
+      host.style.width = '140px';
+      const stale = engine.getPresentedCamera();
+      return { view, hit, calls, stale };
+    });
+    expect(live).toMatchObject({
+      view: { widthCss: 640, heightCss: 420 },
+      hit: { kind: 'node', id: 'test-0' },
+      calls: 0,
+      stale: null,
+    });
   });
 
   test('keeps the drawing area independent of page styles for SVG shapes', async ({ page }) => {
@@ -506,6 +544,7 @@ test.describe('live size measurement', () => {
           const check = element.checkVisibility.bind(element);
           for (const [box, property] of [
             [host, 'width'],
+            [host, 'height'],
             [host, 'contentVisibility'],
             [host.parentElement!, 'contentVisibility'],
             [sensor.parentElement!, 'contentVisibility'],
@@ -516,7 +555,7 @@ test.describe('live size measurement', () => {
               const visible = check(options);
               checks++;
               // Skipped content can keep the last SVG lengths.
-              box.style[property] = property === 'width' ? '600px' : 'hidden';
+              box.style[property] = property === 'contentVisibility' ? 'hidden' : '600px';
               return visible;
             };
             const value =
@@ -533,7 +572,7 @@ test.describe('live size measurement', () => {
         return { frame, answers };
       }, read);
       expect(results.answers).toEqual(
-        Array(8).fill({ checks: 1, value: null, pending: null, restored: results.frame }),
+        Array(10).fill({ checks: 1, value: null, pending: null, restored: results.frame }),
       );
     });
 

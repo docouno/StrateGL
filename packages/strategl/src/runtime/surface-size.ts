@@ -1,3 +1,5 @@
+import type { Platform } from './mount-host.js';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SENSOR_SCALE = 64;
 const layoutVisibility = { contentVisibilityAuto: true };
@@ -38,6 +40,7 @@ export function observeRuntimeSurface(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
+  platform: Platform,
 ): {
   readSize(this: void): Readonly<SurfaceSize>;
   readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
@@ -87,51 +90,53 @@ export function observeRuntimeSurface(
   unit.setAttribute('width', '100%');
   // The final visibility check must observe any layout changes made by
   // the surface and sensor hooks without calling another instance hook.
-  const unitHasLayout = view.Element.prototype.checkVisibility.bind(unit, layoutVisibility);
+  const unitHasLayout = platform.checkVisibility.bind(unit, layoutVisibility);
+  const resolveLayout = platform.offsetWidth.bind(surface);
+  const zoomOfSurface = platform.readZoom?.bind(surface);
+  const localWidth = platform.readLength.bind(sensor.width.baseVal);
+  const localHeight = platform.readLength.bind(sensor.height.baseVal);
+  // A percentage of a unit viewport exposes the coordinate basis, including
+  // engines that return SVG lengths in zoomed units.
+  const basis = platform.readLength.bind(unit.width.baseVal);
   reference.append(unit);
   sensor.append(reference);
   surface.append(sensor);
-
-  const localWidth = sensor.width.baseVal;
-  const localHeight = sensor.height.baseVal;
-  // A percentage of a unit viewport exposes the coordinate basis, including
-  // engines that return SVG lengths in zoomed units.
-  const basis = unit.width.baseVal;
 
   function readSize(): Readonly<SurfaceSize> {
     if (signal.aborted) {
       return size;
     }
-    // WebKit refreshes live SVG lengths when HTML layout is resolved.
-    void surface.offsetWidth;
-    // A skipped subtree can retain both the surface box and the sensor's
-    // last lengths. Check that the unit defining the coordinate basis
-    // still has layout and the lengths are attached before resolving them.
+    const visible =
+      sensor.checkVisibility(layoutVisibility) && surface.checkVisibility(layoutVisibility);
+    const attached = sensor.isConnected && !signal.aborted;
+    // WebKit refreshes live SVG lengths on HTML layout. Resolve it after
+    // the visibility queries, which can change either dimension.
+    resolveLayout();
+    // A skipped subtree can retain its last lengths. Conversely Chromium
+    // can report a revealed subtree as skipped until layout is resolved.
     hasLayout =
-      sensor.checkVisibility(layoutVisibility) &&
-      surface.checkVisibility(layoutVisibility) &&
-      !signal.aborted &&
-      sensor.isConnected &&
-      unitHasLayout();
+      attached &&
+      unitHasLayout() &&
+      (visible || platform.checkVisibility.call(surface, layoutVisibility));
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
       layout.width = layout.height = 0;
       return size;
     }
-    const currentZoom = surface.currentCSSZoom ?? 0;
+    const currentZoom = zoomOfSurface?.() ?? 0;
     if (!units) {
       // Gecko resolves SVG percentage lengths in physical coordinates. Blink
       // and WebKit return zoomed local coordinates. Disambiguate coincident
       // bases by changing only the unit reference's zoom.
-      if (currentZoom === SENSOR_SCALE && basis.value === 1) {
+      if (currentZoom === SENSOR_SCALE && basis() === 1) {
         reference.style.zoom = '0.5';
-        void surface.offsetWidth;
+        resolveLayout();
       }
-      units = basis.value === 1 ? 64 : 60;
+      units = basis() === 1 ? 64 : 60;
     }
-    const x = localWidth.value;
-    const y = localHeight.value;
+    const x = localWidth();
+    const y = localHeight();
     if (x !== measuredWidth || y !== measuredHeight || currentZoom !== measuredZoom) {
       measuredWidth = x;
       measuredHeight = y;
@@ -152,7 +157,7 @@ export function observeRuntimeSurface(
     if (!matrix || !(matrix.a > 0) || !(matrix.d > 0)) {
       return null;
     }
-    const multiplier = units === 60 ? (surface.currentCSSZoom ?? 1) : SENSOR_SCALE;
+    const multiplier = units === 60 ? (zoomOfSurface?.() ?? 1) : SENSOR_SCALE;
     inputScale.x = 1 / (matrix.a * multiplier);
     inputScale.y = 1 / (matrix.d * multiplier);
     return inputScale;

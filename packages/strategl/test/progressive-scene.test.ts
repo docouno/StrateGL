@@ -91,6 +91,7 @@ it('keeps frame interruption and resolve tracking on the engine-owned backend', 
   for (const create of [webgl.createWebGL2Backend, webgl.createExperimentalLodBackend]) {
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = create(canvas as unknown as HTMLCanvasElement);
+    expect(backend).not.toHaveProperty('canPresent');
     expect(backend).not.toHaveProperty('interruptDraw');
     expect(backend).not.toHaveProperty('enteredResolve');
     expect(backend).not.toHaveProperty('didEnterResolve');
@@ -163,7 +164,14 @@ function container(): HTMLElement {
   }
   const doc = {
     defaultView: {
+      Element,
       HTMLElement: Element,
+      WebGL2RenderingContext: TestContext,
+      SVGLength: class {
+        get value() {
+          return 0;
+        }
+      },
       AbortController,
       performance,
       matchMedia: () => new EventTarget(),

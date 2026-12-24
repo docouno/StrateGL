@@ -1,7 +1,7 @@
 import { check } from './guards.js';
 import { canPrepare, PendingSurface } from './render/webgl-surface.js';
 import type * as Runtime from './runtime/engine.js';
-import { mounted, mountView, type MountRequest } from './runtime/mount-host.js';
+import { capturePlatform, mounted, mountView, type MountRequest } from './runtime/mount-host.js';
 import type { Surface } from './viewport/surface-events.js';
 
 type Signal = typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
@@ -13,10 +13,12 @@ export async function mountAsync(
   signal?: Signal,
 ): Promise<Runtime.Engine> {
   const view = mountView(container);
+  const platform = capturePlatform(view);
   const doc = container.ownerDocument;
   const cancellation = signal && view.AbortSignal.any([signal]);
   cancellation?.throwIfAborted();
   const request: MountRequest = {
+    platform,
     validate() {
       cancellation?.throwIfAborted();
       check(container.ownerDocument === doc, 'Mount container changed documents during startup');
