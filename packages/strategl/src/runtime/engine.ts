@@ -1899,13 +1899,9 @@ export function installEngine(
     if (!binding || frameId !== sample.frameId || !canPick()) {
       return null;
     }
-    // Both the device query and layout measurement can run host code.
-    // Finish with the device's loss flag and the publication's own state.
-    const renderer = backend;
-    if (!renderer || renderer.contextLost || !confirmSurfaceSize()) {
-      return null;
-    }
-    return renderer.canPresent() &&
+    // canPick already measured layout after the host's device query.
+    // Finish with the captured loss check and the publication's own state.
+    return backend?.canPresent() &&
       shown &&
       shownShape === shapeRevision &&
       !awaitingSurfaceSize &&

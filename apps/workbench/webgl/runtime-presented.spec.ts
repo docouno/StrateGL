@@ -264,15 +264,7 @@ test('withdraws reads during shape edits, resize and reentrant replacement with 
 test('rejects shape changes and device loss during the last layout check', async ({ page }) => {
   await runtimePage(page, { manual: true });
   const probe = await page.evaluateHandle(() => {
-    const { mount, layout, scene, pack } = window.runtimeLab;
-    const check = Reflect.get(Element.prototype, 'checkVisibility');
-    let onMeasure: (() => void) | undefined;
-    Element.prototype.checkVisibility = function (options) {
-      if (this instanceof SVGSVGElement) {
-        onMeasure?.();
-      }
-      return check.call(this, options);
-    };
+    const { mount, layout, scene, pack, host } = window.runtimeLab;
     const engine = mount({
       scene: layout.packScene(scene()),
       worldPack: pack(),
@@ -284,13 +276,14 @@ test('rejects shape changes and device loss during the last layout check', async
       const { frameId } = engine.getPresentedCamera()!;
       const { x, y } = engine.project(1.5, 1.5, 2.1, { x: 0, y: 0 });
       const before = engine.pickPresented(frameId, x, y);
+      const unit = host.querySelector('svg rect')!;
+      const check = unit.checkVisibility.bind(unit);
       function onLastCheck(change: () => void) {
-        let count = 0;
-        onMeasure = () => {
-          if (++count === 2) {
-            onMeasure = undefined;
-            change();
-          }
+        unit.checkVisibility = (options) => {
+          unit.checkVisibility = check;
+          const visible = check(options);
+          change();
+          return visible;
         };
       }
       onLastCheck(() => engine.patchAttribute('test-0', 'metric', 1));
@@ -299,7 +292,6 @@ test('rejects shape changes and device loss during the last layout check', async
       const extension = gl.getExtension('WEBGL_lose_context')!;
       onLastCheck(() => extension.loseContext());
       const duringLoss = engine.getPresentedCamera();
-      Element.prototype.checkVisibility = check;
       return { before, duringEdit, after, duringLoss, lost: gl.isContextLost() };
     };
   });
@@ -368,10 +360,19 @@ test.describe('live size measurement', () => {
     ]);
   });
 
-  test('reads a stable view without consulting drawing buffer size hooks', async ({ page }) => {
+  test('measures a stable view once per read without consulting drawing buffer size hooks', async ({
+    page,
+  }) => {
     const result = await page.evaluate(() => {
       const { engine, gl, host } = window.runtimeLab;
       const frame = engine.getPresentedCamera()!;
+      const sensor = host.querySelector('svg')!;
+      const check = sensor.checkVisibility.bind(sensor);
+      let measurements = 0;
+      sensor.checkVisibility = (options) => {
+        measurements++;
+        return check(options);
+      };
       // Reading a buffer dimension can itself cause a host resize, even
       // when the instrumentation returns the actual WebGL value.
       for (const key of ['drawingBufferWidth', 'drawingBufferHeight'] as const) {
@@ -384,11 +385,15 @@ test.describe('live size measurement', () => {
         });
       }
       const hit = engine.pickPresented(frame.frameId, 320, 210);
+      const afterHit = measurements;
       const view = engine.getPresentedCamera();
+      sensor.checkVisibility = check;
       Reflect.deleteProperty(gl, 'drawingBufferWidth');
       Reflect.deleteProperty(gl, 'drawingBufferHeight');
-      return { frame, view, hit, width: host.clientWidth };
+      return { frame, view, hit, width: host.clientWidth, afterHit, measurements };
     });
+    expect(result.afterHit).toBe(1);
+    expect(result.measurements).toBe(2);
     expect(result.width).toBe(640);
     expect(result.view).toEqual(result.frame);
     expect(result.hit).toMatchObject({ kind: 'node', id: 'test-0' });
@@ -442,10 +447,9 @@ test.describe('live size measurement', () => {
             let checks = 0;
             element.checkVisibility = (options) => {
               const visible = check(options);
-              if (++checks === 2) {
-                // Skipped content can keep the last SVG lengths.
-                box.style[property] = property === 'width' ? '600px' : 'hidden';
-              }
+              checks++;
+              // Skipped content can keep the last SVG lengths.
+              box.style[property] = property === 'width' ? '600px' : 'hidden';
               return visible;
             };
             const value =
@@ -462,7 +466,7 @@ test.describe('live size measurement', () => {
         return { frame, answers };
       }, read);
       expect(results.answers).toEqual(
-        Array(8).fill({ checks: 2, value: null, pending: null, restored: results.frame }),
+        Array(8).fill({ checks: 1, value: null, pending: null, restored: results.frame }),
       );
     });
 
@@ -502,25 +506,19 @@ test.describe('live size measurement', () => {
       expect(results).toEqual({ answers: [null, null], state: 'disposed' });
     });
 
-    test(`withdraws the ${read} when the final device check changes layout`, async ({ page }) => {
+    test(`withdraws the ${read} when the device check changes layout`, async ({ page }) => {
       const result = await page.evaluate((read) => {
         const { engine, gl, host, canvas } = window.runtimeLab;
         const { frameId } = engine.getPresentedCamera()!;
         const before = engine.pickPresented(frameId, 320, 210);
-        const sensor = host.querySelector('svg')!;
-        const check = sensor.checkVisibility.bind(sensor);
         const native = gl.isContextLost.bind(gl);
-        sensor.checkVisibility = (options) => {
-          sensor.checkVisibility = check;
-          gl.isContextLost = () => {
-            gl.isContextLost = native;
-            host.style.width = read === 'camera' ? '640.25px' : '140px';
-            if (read === 'camera') {
-              engine.flyToEntity('test-1', { durationMs: 0 });
-            }
-            return native();
-          };
-          return check(options);
+        gl.isContextLost = () => {
+          gl.isContextLost = native;
+          host.style.width = read === 'camera' ? '640.25px' : '140px';
+          if (read === 'camera') {
+            engine.flyToEntity('test-1', { durationMs: 0 });
+          }
+          return native();
         };
         const value =
           read === 'camera' ? engine.getPresentedCamera() : engine.pickPresented(frameId, 320, 210);
