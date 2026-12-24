@@ -180,10 +180,8 @@ test('withdraws the field across import cancellation and restores it after a ben
   expect(await links(page)).toEqual(before.targets);
 });
 
-async function enterSharedMap(page: Page) {
-  await openApp(page, query.replace('shared-corridors', 'prisms-100'));
-  const preset = page.getByLabel('Scene preset');
-  const installed = await page.evaluateHandle(() => {
+function watchNextMap(page: Page) {
+  return page.evaluateHandle(() => {
     const engine = window.appTrace.engine!;
     const original = Object.getOwnPropertyDescriptor(engine, 'setScene')!;
     let ref: WeakRef<SceneSnapshot>;
@@ -196,7 +194,12 @@ async function enterSharedMap(page: Page) {
     });
     return () => ref.deref();
   });
-  await preset.selectOption('shared-corridors');
+}
+
+async function enterSharedMap(page: Page) {
+  await openApp(page, query.replace('shared-corridors', 'prisms-100'));
+  const installed = await watchNextMap(page);
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
   await waitIdle(page);
   await show(page).check();
   expect(await installed.evaluate((read) => !!read())).toBe(true);
@@ -207,6 +210,81 @@ async function collect(page: Page) {
   const client = await page.context().newCDPSession(page);
   await client.send('HeapProfiler.collectGarbage');
   await client.detach();
+}
+
+test('releases the incoming snapshot if disposal interrupts its installation', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'prisms-100'));
+  const installed = await watchNextMap(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const stop = engine.interaction.subscribe(() => {
+      if (engine.interaction.getTarget('hall')) {
+        stop();
+        engine.dispose();
+      }
+    });
+  });
+  await page.getByLabel('Scene preset').selectOption('shared-corridors');
+  await expectContextLoss(page);
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await page.evaluate(() => {
+    window.appTrace.scene = null;
+    window.appTrace.frames.length = 0;
+  });
+  await button(page, 'Controls').click();
+  await button(page, 'Controls').click();
+  await collect(page);
+  expect(await installed.evaluate((read) => !!read())).toBe(false);
+});
+
+for (const visit of ['Back from a pyramid', 'Back from a revoked graph', 'scene withdrawal']) {
+  test('drops the previous preview boundary after ' + visit, async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 720 });
+    await openApp(page, query);
+    await show(page).check();
+    await button(page, 'Close panel').click();
+    const hall = projection(await frame(page)).project(4, 26);
+    await page.mouse.click(hall.x, hall.y);
+    await button(page, 'Controls').click();
+    await button(page, '+ hall').click();
+    const preset = page.getByLabel('Scene preset');
+    const graph = visit === 'Back from a revoked graph';
+    const back = visit !== 'scene withdrawal';
+    if (back) {
+      await button(page, 'Close panel').click();
+      await page.evaluate(() => history.pushState(null, '', location.href));
+      await button(page, 'Controls').click();
+      await preset.selectOption(graph ? 'progressive-mixed' : 'precomputed');
+      await waitIdle(page);
+    }
+    await button(page, 'Assets').click();
+    await page.waitForFunction(() => window.appTrace.previews.length > 0);
+    await waitIdle(page);
+    if (back) {
+      if (graph) {
+        await page.evaluate(() => window.appTrace.engine!.revokeGraph());
+        await expect(page.locator('.assets-wait')).toBeVisible();
+      }
+      await page.goBack();
+      await button(page, 'Controls').click();
+    } else {
+      await page.evaluate(() => window.appTrace.engine!.setScene(null));
+      await expect(page.locator('.assets-wait')).toContainText('Scene unavailable');
+      await button(page, 'Controls').click();
+      await preset.selectOption('prisms-100');
+      await waitIdle(page);
+      await preset.selectOption('shared-corridors');
+    }
+    await waitIdle(page);
+    await expect(preset).toHaveValue('shared-corridors');
+    await lines(page).check();
+    await button(page, 'Center').click();
+    await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+    await button(page, 'Close panel').click();
+    await waitIdle(page);
+    await expect(marker(page)).toBeVisible();
+    await expect.poll(() => links(page)).toEqual(['hall']);
+  });
 }
 
 test('releases the map when a benchmark report outlives the question', async ({ page }) => {

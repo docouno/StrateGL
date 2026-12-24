@@ -331,8 +331,7 @@ export function openSession(
     // Opening a map or revoking a graph already cleared the previews.
     // The controller can survive a revocation with no scene to write to.
     if (previewOwner && (!graph || event.stage === 'revoked')) {
-      previewOwner = undefined;
-      observePreviews([]);
+      forgetPreviews();
     }
     return false;
   }
@@ -486,14 +485,15 @@ export function openSession(
         hud.state(
           state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
         );
-        if ((state === 'failed' || state === 'disposed') && source?.kind === 'placed') {
+        // A subscriber can dispose the engine between setScene and publication.
+        const terminal = state === 'failed' || state === 'disposed';
+        if (terminal) {
+          prepared = null;
+        }
+        if (terminal && source?.kind === 'placed' && source.question) {
           // Keep the disabled route buttons, but release the visit and its snapshot.
-          prepared = null;
-          if (source.question) {
-            publish({ kind: 'placed', routes: source.routes });
-          }
+          publish({ kind: 'placed', routes: source.routes });
         } else if (state === 'failed') {
-          prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           const sheet = savedPlan(source);
@@ -562,7 +562,7 @@ export function openSession(
   backend = engine.getStats().state;
   onState(backend);
   if (
-    prepared.kind === 'diagram' &&
+    prepared?.kind === 'diagram' &&
     (planWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
   ) {
     withdrawPlan(prepared);
@@ -1292,6 +1292,14 @@ export function openSession(
     return frameId > previewChangeFrame ? requestedEdge : shownEdge;
   }
 
+  // Revocation hides the old canvas immediately. No future submission
+  // will clear its previews on behalf of the next scene.
+  function forgetPreviews() {
+    previewOwner = undefined;
+    shownEdge = requestedEdge = Infinity;
+    observePreviews([]);
+  }
+
   const pointers = observePointers();
   return {
     engine,
@@ -1357,10 +1365,18 @@ export function openSession(
       }
     },
     setPreviews(views: SpecimenPreview[]) {
-      // Replacing a sheet retains its previews. Revoking a sheet or map
-      // removes them before the drawer unmounts, even during a read abort.
+      // Replacement can retain previews. Revocation clears them before
+      // unmount and a revoked graph can also keep its controller.
       const clearingOwner = views.length === 0 ? previewOwner : undefined;
       if (!active || (!clearingOwner && !prepared)) {
+        return;
+      }
+      if (
+        clearingOwner &&
+        (clearingOwner !== (engine.pyramid ?? engine.interaction) ||
+          (source?.kind === 'graph' && source.state?.stage === 'revoked'))
+      ) {
+        forgetPreviews();
         return;
       }
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
@@ -1373,26 +1389,18 @@ export function openSession(
       ) {
         return;
       }
-      if (
-        !clearingOwner ||
-        clearingOwner === engine.interaction ||
-        clearingOwner === engine.pyramid
-      ) {
-        const { state, pyramid, frameId } = engine.getStats();
-        if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
-          return;
-        }
-        shownEdge = previewEdge(frameId);
-        previewChangeFrame = frameId;
-        requestedEdge = views.reduce(
-          (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
-          Infinity,
-        );
-        engine.setPreviews(views);
+      const { state, pyramid, frameId } = engine.getStats();
+      if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
+        return;
       }
-      previewOwner = views.length
-        ? (engine.pyramid ?? (prepared?.kind === 'diagram' ? engine.interaction : undefined))
-        : undefined;
+      shownEdge = previewEdge(frameId);
+      previewChangeFrame = frameId;
+      requestedEdge = views.reduce(
+        (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
+        Infinity,
+      );
+      engine.setPreviews(views);
+      previewOwner = views.length ? (engine.pyramid ?? engine.interaction) : undefined;
       observePreviews(views);
       verifyPlan();
     },
