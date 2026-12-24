@@ -136,11 +136,12 @@ export function openSession(
   let cancellingSource = false;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
-  let presentationListener: PresentationListener | null = null;
+  let presentation: { visit: QuestionVisit; events: PresentationListener | undefined } | null =
+    null;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
-  let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
+  let interactionWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   let previewBatch: { owner: EngineInteraction | PyramidNavigation; edge: number } | undefined;
   let previewChangeFrame = 0;
   let shownEdge = Infinity;
@@ -174,9 +175,6 @@ export function openSession(
       if (next === source) {
         return;
       }
-    } else {
-      planWatch?.stop();
-      planWatch = undefined;
     }
     source = next;
     onSource(next);
@@ -221,15 +219,30 @@ export function openSession(
     }
   }
 
-  function watchPlan() {
+  function interactionChanged() {
+    if (source?.kind === 'diagram') {
+      onPlanChange();
+    } else if (presentation) {
+      const { visit, events } = presentation;
+      if (visit.ownsScene()) {
+        events?.interaction();
+      } else {
+        // A replacement can reuse the controller. Let its subscribers
+        // finish before clearing a scene that lost its owner.
+        queueMicrotask(() => verifyVisit(visit));
+      }
+    }
+  }
+
+  function watchInteraction() {
     const owner = engine.interaction;
-    // Keep our place ahead of listeners that can revoke the controller
-    // and discard later callbacks during the same notification.
-    if (planWatch?.owner === owner) {
+    // Keep our place for the lifetime of the controller. A subscriber
+    // can reset focus or revoke a sheet before later callbacks run.
+    if (interactionWatch?.owner === owner) {
       return;
     }
-    planWatch?.stop();
-    planWatch = { owner, stop: owner.subscribe(onPlanChange) };
+    interactionWatch?.stop();
+    interactionWatch = { owner, stop: owner.subscribe(interactionChanged) };
   }
 
   function syncInteraction() {
@@ -247,7 +260,7 @@ export function openSession(
     }
   }
 
-  function verifyPlan(current = currentPlan(), owner = planWatch?.owner) {
+  function verifyPlan(current = currentPlan(), owner = interactionWatch?.owner) {
     // Only an installation by this session can transfer commands to a new controller.
     if (current && (owner !== engine.interaction || !hasPlan(engine, current.plan))) {
       withdrawPlan(current.plan);
@@ -258,7 +271,7 @@ export function openSession(
 
   function publishPlan(view: PlanState) {
     const { plan } = view;
-    watchPlan();
+    watchInteraction();
     sceneFrameId = engine.getStats().frameId;
     publish(view);
     // A listener can navigate during installation. Keep the accepted
@@ -382,7 +395,7 @@ export function openSession(
         },
       }),
       onFocusChange(event) {
-        presentationListener?.focusChanged(event);
+        presentation?.events?.focusChanged(event);
         const { source: origin, next } = event;
         if (
           origin === 'keyboard' &&
@@ -412,14 +425,14 @@ export function openSession(
           return;
         }
         frameListener?.(submittedAt);
-        presentationListener?.frame();
+        presentation?.events?.frame();
         // An observer can replace the sheet or navigate before we return.
         const current = plan && currentPlan();
         if (
           current &&
           current.plan === plan &&
           frameId > sceneFrameId &&
-          ((current.shown && engine.interaction === planWatch?.owner) || verifyPlan(current))
+          ((current.shown && engine.interaction === interactionWatch?.owner) || verifyPlan(current))
         ) {
           const overview = inOverview();
           if (!current.shown || overview !== current.overview) {
@@ -479,7 +492,7 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         backend = state;
-        presentationListener?.frame();
+        presentation?.events?.frame();
         if (source?.kind === 'diagram' && state !== 'failed') {
           sceneFrameId = engine.getStats().frameId;
           publish(source.shown ? { ...source, shown: false } : source);
@@ -557,8 +570,8 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
-  if (prepared.kind === 'diagram') {
-    watchPlan();
+  if (prepared.kind !== 'precomputed') {
+    watchInteraction();
   }
   observe({ type: 'mount', engine });
   hud.attach(engine, host);
@@ -566,7 +579,7 @@ export function openSession(
   onState(backend);
   if (
     prepared?.kind === 'diagram' &&
-    (planWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
+    (interactionWatch?.owner !== engine.interaction || !hasPlan(engine, prepared))
   ) {
     withdrawPlan(prepared);
   } else {
@@ -647,7 +660,7 @@ export function openSession(
 
     // Only the session can grant a new controller access to a document.
     // Reinstall on a clean controller before subscribing to further changes.
-    const replaced = planWatch !== undefined && planWatch.owner !== engine.interaction;
+    const replaced = source?.kind === 'diagram' && interactionWatch?.owner !== engine.interaction;
     if (replaced) {
       const confirmed = retained?.plan ?? next;
       const failure = interactionError(() => {
@@ -891,6 +904,7 @@ export function openSession(
     if (next.kind === 'placed' && !retained) {
       sceneFrameId = engine.getStats().frameId;
     }
+    watchInteraction();
     publishInstalled(notice && 'Notification failed. ' + notice);
     if (next.kind === 'placed') {
       observeScene(settings, next);
@@ -1539,18 +1553,10 @@ export function openSession(
       applyPending();
     },
     watchPresentation(visit: QuestionVisit, events?: PresentationListener) {
-      presentationListener = events ?? null;
-      // Replacement can reuse a controller without hiding the canvas.
-      // Wait until its subscribers have finished before clearing the scene.
-      const unsubscribe = verifyVisit(visit)
-        ? engine.interaction.subscribe(() => {
-            if (visit.ownsScene()) {
-              events?.interaction();
-            } else {
-              queueMicrotask(() => verifyVisit(visit));
-            }
-          })
-        : null;
+      const binding = { visit, events };
+      if (verifyVisit(visit)) {
+        presentation = binding;
+      }
       // Revocation drops the controller's subscribers and removes its
       // accessibility tree even if the canvas was already hidden.
       function visibilityChanged() {
@@ -1562,10 +1568,9 @@ export function openSession(
       visibility.observe(canvas, { attributeFilter: ['style'] });
       visibility.observe(surface, { childList: true });
       return () => {
-        unsubscribe?.();
         visibility.disconnect();
-        if (presentationListener === events) {
-          presentationListener = null;
+        if (presentation === binding) {
+          presentation = null;
         }
       };
     },
@@ -1584,8 +1589,8 @@ export function openSession(
     dispose() {
       active = false;
       pointers.dispose();
-      planWatch?.stop();
-      presentationListener = null;
+      interactionWatch?.stop();
+      presentation = null;
       frameListener = null;
       stateListener = null;
       hud.detach();

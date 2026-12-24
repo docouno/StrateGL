@@ -238,6 +238,10 @@ export function connectQuestion(
     if (action.kind === 'box') {
       view.outline(frame, start, at);
     } else if (action.kind === 'drag') {
+      if (!action.drag && start.x === at.x && start.y === at.y) {
+        return;
+      }
+      focus.releaseMarker();
       action.drag = { x: at.x + offset.x, y: at.y + offset.y };
       if (!draw(frame)) {
         cancel();
@@ -334,6 +338,8 @@ export function connectQuestion(
           notify('No visible centers.');
         }
       } else {
+        // A release can be the first event at the new point.
+        focus.releaseMarker();
         save({ placement: ground(frame.camera, anchor) });
         notify('Placed on the map.');
       }

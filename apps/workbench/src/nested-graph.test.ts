@@ -15,6 +15,7 @@ vi.mock(import('strategl/layout'), async (original) => {
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: {
+    subscribe: () => () => {},
     selection: [] as string[],
     focusedId: null as string | null,
     hoveredId: null as string | null,

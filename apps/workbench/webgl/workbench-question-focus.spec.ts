@@ -1,6 +1,17 @@
 import type { Page } from '@playwright/test';
-import { expect, frame, test, waitIdle } from './app-fixture.js';
-import { button, lines, marker, saved, links, center, drag, enable } from './question-fixture.js';
+import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
+import {
+  button,
+  lines,
+  marker,
+  saved,
+  links,
+  center,
+  drag,
+  enable,
+  query,
+  show,
+} from './question-fixture.js';
 
 async function linkAll(page: Page) {
   await enable(page);
@@ -72,6 +83,36 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   await expect(marker(page)).not.toBeVisible();
   await button(page, 'Auto').click();
   await expect(marker(page)).toBeVisible();
+});
+
+test('keeps the handle visible when dragging across the last jump destination', async ({
+  page,
+}) => {
+  await enable(page);
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  await lines(page).check();
+  await button(page, 'Focus hall').click();
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  const start = await center(page);
+  await page.mouse.move(start.x, start.y);
+  await waitIdle(page);
+  const before = await frame(page);
+  await page.mouse.down();
+  await page.mouse.move(438, 360);
+  await page.mouse.move(540, 360, { steps: 6 });
+  await expect(marker(page)).toBeVisible();
+  await page.mouse.up();
+  await waitIdle(page);
+  await expect(marker(page)).toBeVisible();
+  expect(await center(page)).toEqual({ x: 540, y: 360 });
+  expect(await links(page)).toEqual(['hall']);
+  await expect(page.getByRole('application')).toBeFocused();
+  expect(await frame(page)).toMatchObject({
+    focusedId: 'hall',
+    selection: ['hall'],
+    stats: { frameId: before.stats.frameId },
+  });
 });
 
 test('does not steal focus after another command or a subscriber veto', async ({ page }) => {
@@ -198,6 +239,40 @@ test('respects a focus set and cleared within one subscriber notification', asyn
     });
   });
   await page.keyboard.press('Enter');
+  await waitIdle(page);
+  await expect(hall).toBeFocused();
+  expect((await frame(page)).focusedId).toBeNull();
+  await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+});
+
+test('keeps focus with the initiator if a subscriber predates Show question', async ({ page }) => {
+  await openApp(page, query);
+  await page.evaluate(() => {
+    const { interaction } = window.appTrace.engine!;
+    const stop = interaction.subscribe(() => {
+      if (interaction.selection[0] === 'tower') {
+        stop();
+        interaction.setFocus('hall');
+        interaction.setFocus(null);
+        throw new Error('Focus reset');
+      }
+    });
+  });
+  await show(page).check();
+  await button(page, 'Box select').click();
+  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  const hall = button(page, 'Focus hall');
+  await hall.focus();
+  const reason = await hall.evaluate((button: HTMLButtonElement) => {
+    button.click();
+    try {
+      window.appTrace.engine!.interaction.select('tower');
+    } catch (error) {
+      return String(error);
+    }
+    return null;
+  });
+  expect(reason).toContain('Focus reset');
   await waitIdle(page);
   await expect(hall).toBeFocused();
   expect((await frame(page)).focusedId).toBeNull();

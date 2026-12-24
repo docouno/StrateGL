@@ -247,6 +247,10 @@ export function targetFocus(
         queueMicrotask(() => advance(current));
       }
     },
+    releaseMarker() {
+      // The map keeps focus, but the user now controls what the card covers.
+      shown = null;
+    },
     marker(frame: CameraView) {
       const target = shown ?? (pending?.item ? pending.goal : null);
       if (
