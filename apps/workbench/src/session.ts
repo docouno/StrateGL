@@ -5,6 +5,7 @@ import {
   type GraphInstallation,
   type GraphState,
   type GraphVersion,
+  type PyramidNavigation,
   type PyramidState,
   type RenderBackendState,
   type SceneSnapshot,
@@ -31,7 +32,13 @@ import {
   type Scenario,
   type Trace,
 } from './drakon/review.js';
-import { observeFrame, observePlan, observePreviews, observeScene } from './observations.js';
+import {
+  observe,
+  observeFrame,
+  observePlan,
+  observePreviews,
+  observeScene,
+} from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
 import { observePointers } from './pointers.js';
@@ -77,6 +84,7 @@ export interface QuestionVisit {
 // be waiting for the old source's requests to be cancelled.
 export type SourceState =
   | PlanState
+  | { kind: 'restore-failed'; saved: PlanState | null }
   | { kind: 'unavailable'; error: string }
   | { kind: 'unavailable'; text: string }
   | { kind: 'graph'; state: GraphState | null; error?: string }
@@ -89,7 +97,14 @@ export type SourceState =
     }
   | null;
 
-type Action = 'change' | 'navigate' | 'restore' | 'reopen';
+export type SettingsAction = 'change' | 'navigate' | 'restore' | 'reopen';
+
+function savedPlan(source: SourceState) {
+  if (source?.kind === 'restore-failed') {
+    return source.saved;
+  }
+  return source?.kind === 'diagram' ? source : null;
+}
 
 export function openSession(
   host: HTMLElement,
@@ -98,6 +113,10 @@ export function openSession(
   onState: (state: RenderBackendState) => void,
   onSource: (source: SourceState) => void,
   onPlanReveal: (rightEdge: number) => void,
+  editQueue?: {
+    incomingScene: (current: Settings['scene']) => Settings['scene'] | undefined;
+    flush: () => void;
+  },
 ) {
   let grant = 1;
   let applied = initial;
@@ -112,15 +131,11 @@ export function openSession(
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let presentationListener: (() => void) | null = null;
-  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(
-    initial.scene,
-    grant,
-    onMapAbort,
-  );
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
   let source: SourceState = null;
-  let pending: { settings: Settings; action: Action; request: number } | null = null;
+  let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let planWatch: { owner: EngineInteraction; stop: () => void } | undefined;
-  let diagramPreviewOwner: EngineInteraction | undefined;
+  let previewOwner: EngineInteraction | PyramidNavigation | undefined;
   let previewChangeFrame = 0;
   let shownEdge = Infinity;
   let requestedEdge = Infinity;
@@ -163,12 +178,9 @@ export function openSession(
   }
 
   function editorState() {
-    if (
-      source?.kind === 'diagram' &&
-      'draft' in source &&
-      source.plan.preset === 'mermaid-flowchart'
-    ) {
-      return { text: source.draft ?? source.plan.text, view: source };
+    const sheet = savedPlan(source);
+    if (sheet && 'draft' in sheet && sheet.plan.preset === 'mermaid-flowchart') {
+      return { text: sheet.draft ?? sheet.plan.text, view: sheet };
     }
     return null;
   }
@@ -244,21 +256,15 @@ export function openSession(
     watchPlan();
     sceneFrameId = engine.getStats().frameId;
     publish(view);
-    if (current(plan)) {
+    // A listener can navigate during installation. Keep the accepted
+    // revision for rollback without announcing an outgoing sheet.
+    const incoming = editQueue?.incomingScene(plan.preset);
+    if (current(plan) && (!incoming || incoming === plan.preset)) {
       observePlan(plan);
     }
     if (current(plan) && source?.kind === 'diagram') {
       verifyPlan(source);
     }
-  }
-
-  function hasSnapshot(snapshot: SceneSnapshot) {
-    const fragment = snapshot.fragments.at(-1)!;
-    const { installation, getTarget } = engine.interaction;
-    const target = getTarget(fragment.logicalContainerId);
-    return (
-      !installation && target?.kind === 'container' && target.fragmentIds[0] === fragment.fragmentId
-    );
   }
 
   function publishInstalled(error: string | null = null) {
@@ -295,7 +301,7 @@ export function openSession(
             source?.kind === 'placed' &&
             source.question === question &&
             engine.interaction === interaction &&
-            hasSnapshot(owner.snapshot)
+            installedSnapshot(owner.snapshot)
           );
         },
       };
@@ -324,8 +330,8 @@ export function openSession(
     onPlanChange();
     // Opening a map or revoking a graph already cleared the previews.
     // The controller can survive a revocation with no scene to write to.
-    if (diagramPreviewOwner && (!graph || event.stage === 'revoked')) {
-      diagramPreviewOwner = undefined;
+    if (previewOwner && (!graph || event.stage === 'revoked')) {
+      previewOwner = undefined;
       observePreviews([]);
     }
     return false;
@@ -334,7 +340,7 @@ export function openSession(
   // The engine aborts pending reads before notifying us of terminal failure.
   // Ordinary cancellations on a live map must leave its controls alone.
   function onMapAbort() {
-    if (active && prepared?.kind === 'precomputed' && !engine.pyramid) {
+    if (active && source?.kind === 'precomputed' && !engine.pyramid) {
       publish(null);
     }
   }
@@ -368,7 +374,7 @@ export function openSession(
     interaction: {
       ...(window.__observeWorkbench && {
         onSelectionChange(event) {
-          window.__observeWorkbench?.({ type: 'selection', event });
+          observe({ type: 'selection', event });
         },
       }),
       onFocusChange({ source: origin, next }) {
@@ -446,7 +452,7 @@ export function openSession(
       if (state.stage !== 'revoked' || source?.kind === 'graph') {
         publish(source?.kind === 'graph' ? { ...source, state } : { kind: 'graph', state });
       }
-      window.__observeWorkbench?.({
+      observe({
         type: 'graph',
         stage: state.stage,
         execution: state.stage === 'revoked' ? null : state.execution,
@@ -490,9 +496,11 @@ export function openSession(
           prepared = null;
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
-          if (source?.kind === 'diagram') {
-            withdrawPlan(source.plan);
+          const sheet = savedPlan(source);
+          if (sheet) {
+            withdrawPlan(sheet.plan);
           } else if (
+            source?.kind === 'restore-failed' ||
             source?.kind === 'precomputed' ||
             (source?.kind === 'graph' && source.state?.stage !== 'failed')
           ) {
@@ -500,7 +508,7 @@ export function openSession(
           }
         }
         onState(state);
-        window.__observeWorkbench?.({ type: 'state', state });
+        observe({ type: 'state', state });
         stateListener?.(state);
         // Reinstalling the sheet while WebGL was unavailable can clear
         // its path without changing the controller. Reconcile on return.
@@ -549,7 +557,7 @@ export function openSession(
   if (prepared.kind === 'diagram') {
     watchPlan();
   }
-  window.__observeWorkbench?.({ type: 'mount', engine });
+  observe({ type: 'mount', engine });
   hud.attach(engine, host);
   backend = engine.getStats().state;
   onState(backend);
@@ -613,7 +621,7 @@ export function openSession(
 
   // A subscriber may throw before or after publication, or put the
   // previous sheet back. Identify both sides by their container IDs.
-  function installPlan(next: Plan, previous?: PlanState) {
+  function installPlan(next: Plan, previous?: PlanState, restoring = false) {
     const expected = prepared;
     replacedSheet = false;
     const notice = interactionError(() => engine.setScene(next.diagram));
@@ -627,6 +635,9 @@ export function openSession(
     const installed = hasPlan(engine, next);
     const retained = previous && hasPlan(engine, previous.plan) ? previous : null;
     if (installed === !!retained) {
+      if (restoring) {
+        throw new Error(notice ?? 'Could not restore the diagram.');
+      }
       withdrawPlan(next);
       return;
     }
@@ -646,6 +657,9 @@ export function openSession(
         return;
       }
       if (failure !== null || !live() || !hasPlan(engine, confirmed)) {
+        if (restoring && live()) {
+          throw new Error(failure ?? 'Could not restore the diagram.');
+        }
         withdrawPlan(next);
         return;
       }
@@ -667,21 +681,58 @@ export function openSession(
     }
   }
 
-  function installSource(settings: Settings, replace: boolean) {
+  // The same IDs can occur in two placements and in different presets.
+  // Each prepared snapshot has its own revision, including after a retry.
+  function installedSnapshot(snapshot: SceneSnapshot) {
+    const fragment = snapshot.fragments.at(-1)!;
+    const target = engine.interaction.getTarget(fragment.logicalContainerId);
+    return (
+      !engine.interaction.installation &&
+      target?.kind === 'container' &&
+      target.storage === 'snapshot' &&
+      target.geometryRevision === snapshot.geometryRevision &&
+      target.fragmentIds[0] === fragment.fragmentId
+    );
+  }
+
+  // A listener can install another scene or put a cleared ID back.
+  // In the latter case retire its controller. Only a map has already
+  // been installed, so reuse that snapshot without repeating layout.
+  function clearInteraction(settings: Settings, map?: ReturnType<typeof preparePreset>) {
+    const { interaction } = engine;
+    const current = () =>
+      live() &&
+      engine.interaction === interaction &&
+      (!map || (prepared === map && installedSnapshot(map.snapshot)));
+    let notice: string | null = null;
+    for (const clear of [
+      () => interaction.selection.length && interaction.clearSelection(),
+      () => interaction.focusedId !== null && interaction.setFocus(null),
+      () => interaction.hoveredId !== null && interaction.setHover(null),
+    ]) {
+      if (!current()) {
+        return notice;
+      }
+      notice = interactionError(clear) ?? notice;
+    }
+    const { selection, focusedId, hoveredId } = interaction;
+    if ((selection.length || focusedId !== null || hoveredId !== null) && current()) {
+      notice =
+        interactionError(() => {
+          engine.setScene(null);
+          if (map && live() && prepared === map) {
+            engine.setScene(map.snapshot, sceneOptions(map, settings));
+          }
+        }) ?? notice;
+    }
+    return notice;
+  }
+
+  function installSource(settings: Settings, replace: boolean, restoring: boolean) {
     const wasPrecomputed = prepared?.kind === 'precomputed';
-    if (!replace && source?.kind === 'diagram') {
-      // Hide commands while keeping the document and our position ahead of
-      // any listeners that could revoke its controller before we hear them.
-      onSource(null);
-    } else {
-      publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
-    }
-    if (!live()) {
-      return;
-    }
     let next = prepared;
     if (replace) {
-      next = prepareSource(settings.scene, ++grant, onMapAbort);
+      next = prepareSource(settings, ++grant, onMapAbort);
     } else if (next?.kind === 'diagram') {
       // A benchmark ends the old commands. Text edits keep their applied
       // revision and unpublished draft, even if the restoration fails.
@@ -695,7 +746,22 @@ export function openSession(
     if (!next) {
       return;
     }
-    let notice: string | null = null;
+    const keep =
+      replace &&
+      !restoring &&
+      settings.scene === 'placement-modes' &&
+      applied.scene === settings.scene &&
+      source?.kind === 'placed';
+    const edge = keep ? engine.highlightedEdgeId : null;
+    if (!replace && savedPlan(source)) {
+      // Hide commands while keeping the document and its unpublished draft.
+      onSource(null);
+    } else if (!keep && !(wasPrecomputed && (next.kind === 'placed' || next.kind === 'graph'))) {
+      publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    }
+    if (!live()) {
+      return;
+    }
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
       // An abort listener can reopen a map or install a sheet. Cancel
       // active reads first, then detach any controller the listener left.
@@ -715,36 +781,15 @@ export function openSession(
       if (!live()) {
         return;
       }
-    } else if (
-      next !== prepared &&
-      (prepared?.kind === 'placed' || prepared?.kind === 'diagram') &&
-      (next.kind === 'placed' || next.kind === 'diagram')
-    ) {
-      // A benchmark or a selection listener can leave the controller
-      // revoked. Its state is empty and no longer accepts commands.
-      const { interaction } = engine;
-      for (const clear of [
-        () => interaction.selection.length && interaction.clearSelection(),
-        () => interaction.focusedId !== null && interaction.setFocus(null),
-        () => interaction.hoveredId !== null && interaction.setHover(null),
-      ]) {
-        notice = interactionError(clear) ?? notice;
-        if (!live()) {
-          return;
-        }
-      }
-      // A listener can restore an old ID while clearing. Detach that
-      // controller before a different document can reuse the same ID.
-      const { selection, focusedId, hoveredId } = engine.interaction;
-      if (selection.length || focusedId !== null || hoveredId !== null) {
-        engine.setScene(null);
-        if (!live()) {
-          return;
-        }
-      }
     }
     if (next.kind === 'diagram') {
-      const result = installPlan(next);
+      // A benchmark ends the old reading session even when returning
+      // to the same edition. A different sheet was detached above.
+      const notice = replace ? null : clearInteraction(settings);
+      if (!live()) {
+        return;
+      }
+      const result = installPlan(next, undefined, restoring);
       if (result) {
         if (wasPrecomputed) {
           hud.clearFrame();
@@ -756,15 +801,18 @@ export function openSession(
     const previous = prepared;
     // A cancelled preflight can temporarily resize the host without
     // replacing the snapshot. Its original frame can become valid again.
-    const retained = next === previous && next.kind === 'placed' && hasSnapshot(next.snapshot);
+    const retained =
+      next === previous && next.kind === 'placed' && installedSnapshot(next.snapshot);
     prepared = next;
     if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
       engine.setScene(next.scene, next.options);
       return;
     }
-    const token = engine.interaction.installation;
+    const owner = engine.interaction;
+    const token = owner.installation;
     let graph: GraphInstallation | undefined;
+    let notice: string | null = null;
     try {
       if (next.kind === 'graph') {
         graph = engine.setGraph(next.graph, next.options);
@@ -777,16 +825,57 @@ export function openSession(
     if (!live() || prepared !== next) {
       return;
     }
-    // Use the live fragment even on a normal return. A listener can replace
-    // the map, notifications can be deferred and a restore can be a no-op.
-    // A graph has its token before the first targets arrive.
-    const { installation, getTarget } = engine.interaction;
-    const installed =
-      next.kind === 'placed'
-        ? hasSnapshot(next.snapshot)
-        : installation && installation !== token && (!graph || graph === installation);
+    // A listener can install another scene even if the request returned
+    // normally. Verify the map before and after restoring interaction.
+    const installed = () => {
+      if (next.kind === 'placed') {
+        return installedSnapshot(next.snapshot);
+      }
+      const { installation } = engine.interaction;
+      return installation && installation !== token && (!graph || graph === installation);
+    };
+    if (keep && installed()) {
+      notice = interactionError(() => engine.interaction.setHover(null)) ?? notice;
+      if (edge !== null && live() && installed()) {
+        notice = interactionError(() => engine.setEdgeHighlight(edge)) ?? notice;
+      }
+    } else if (
+      !keep &&
+      previous?.kind === 'placed' &&
+      next.kind === 'placed' &&
+      previous !== next
+    ) {
+      // Preserve the old controller's focus return until the new map
+      // is accepted. Clear shared IDs before publishing this preset.
+      notice = clearInteraction(settings, next) ?? notice;
+    }
+    if (!live() || prepared !== next) {
+      return;
+    }
     const superseded = pending && pending.settings.scene !== settings.scene;
-    if (!installed || (previous?.kind === 'diagram' && getTarget(previous.diagram.containerId))) {
+    if (
+      !installed() ||
+      (previous?.kind === 'diagram' && engine.interaction.getTarget(previous.diagram.containerId))
+    ) {
+      // Only give commands back to an identifiable source. A departing
+      // sheet was detached before installation and can be reopened.
+      if (
+        notice &&
+        !superseded &&
+        (restoring ||
+          isPlan(applied.scene) ||
+          (previous?.kind === 'placed' && installedSnapshot(previous.snapshot)) ||
+          ((previous?.kind === 'graph' || wasPrecomputed) &&
+            token &&
+            engine.interaction.installation === token) ||
+          // A pending root has no installation token yet. Revoking the
+          // request replaces its controller even if another root starts.
+          (wasPrecomputed &&
+            engine.interaction === owner &&
+            engine.getStats().pyramid?.state === 'loading'))
+      ) {
+        throw new Error(notice);
+      }
       unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
       return;
     }
@@ -1042,7 +1131,38 @@ export function openSession(
     }
   }
 
-  function applySettings(settings: Settings, action: Action, request: number) {
+  // A map can fail after detaching a sheet. Restore the reading state
+  // even if drawing is suspended until the WebGL context returns.
+  function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
+    const result = installPlan(sheet.plan);
+    if (!result) {
+      return;
+    }
+    const view = highlight({ ...sheet, shown: false, error: result.error ?? sheet.error });
+    if (!view) {
+      return;
+    }
+    const owner = engine.interaction;
+    const valid = () => current(sheet.plan) && verifyPlan(view, owner) !== null;
+    let notice: string | null = null;
+    for (const id of selection) {
+      if (!valid()) {
+        return;
+      }
+      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
+    }
+    if (focus !== null && valid()) {
+      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
+    }
+    if (valid()) {
+      readPlan(engine, host, sheet.plan);
+    }
+    if (valid()) {
+      publishPlan(notice ? { ...view, error: 'Notification failed. ' + notice } : view);
+    }
+  }
+
+  function applySettings(settings: Settings, action: SettingsAction, request: number) {
     if (!active) {
       return;
     }
@@ -1053,9 +1173,15 @@ export function openSession(
       }
       return;
     }
-    const restoreScene = action === 'restore';
+    const restoreScene = action === 'restore' || source?.kind === 'restore-failed';
+    // A retry after a benchmark must reinstall the saved revision. A
+    // revoked graph has no saved source and needs an explicit fresh open.
+    const restoreSource = restoreScene && prepared !== null;
     const changed = applied.scene !== settings.scene;
-    const replace = changed || action === 'reopen';
+    const replace =
+      changed ||
+      (action === 'reopen' && !restoreSource) ||
+      (settings.scene === 'placement-modes' && applied.placement !== settings.placement);
     changing = replace || restoreScene ? 'source' : 'settings';
     // A native listener can run another command before the replacement
     // notification reaches us. A benchmark restores its own installation.
@@ -1067,14 +1193,38 @@ export function openSession(
     const toggled = applied.labels !== settings.labels;
     const keepMapCamera =
       !isPlan(settings.scene) && applied.mode === settings.mode && (renamed || toggled);
-    if (replace || (restoreScene && prepared)) {
+    if (replace || restoreSource) {
+      const previous = source;
+      const saved = prepared;
+      // Leaving a sheet revokes its controller before a map can reuse
+      // its IDs. Keep the reading position in case the map is rejected.
+      const sheet =
+        !restoreScene && previous?.kind === 'diagram'
+          ? {
+              state: previous,
+              selection: engine.interaction.selection,
+              focus: engine.interaction.focusedId,
+            }
+          : null;
       try {
-        installSource(settings, replace);
+        installSource(settings, replace, restoreScene);
       } catch (error) {
         if (!live()) {
           return;
         }
         if (settings.scene !== 'precomputed') {
+          prepared = saved;
+          if (restoreScene) {
+            // A rejected history change may be followed by another restore.
+            // Keep the draft with its sheet, without exposing live commands.
+            publish({ kind: 'restore-failed', saved: savedPlan(previous) });
+            engine.setScene(null);
+            hud.clearFrame();
+          } else if (sheet && source !== previous) {
+            resumeSheet(sheet.state, sheet.selection, sheet.focus);
+          } else if (source !== previous) {
+            publish(previous);
+          }
           throw error;
         }
         // A bad descriptor or budget can fail before the engine withdraws
@@ -1150,6 +1300,9 @@ export function openSession(
     surface,
     pointers,
     previewEdge,
+    get editing() {
+      return changing === 'edit';
+    },
     // A native focus listener can withdraw the sheet without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
@@ -1204,20 +1357,10 @@ export function openSession(
       }
     },
     setPreviews(views: SpecimenPreview[]) {
-      // Replacing a sheet retains its previews. Revoking the controller
-      // removes them even before the drawer unmounts.
-      if (!active) {
-        return;
-      }
-      const { state, pyramid, frameId } = engine.getStats();
-      shownEdge = previewEdge(frameId);
-      previewChangeFrame = frameId;
-      requestedEdge = views.reduce(
-        (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
-        Infinity,
-      );
-      const clearingOwner = views.length === 0 ? diagramPreviewOwner : undefined;
-      if (!clearingOwner && !prepared) {
+      // Replacing a sheet retains its previews. Revoking a sheet or map
+      // removes them before the drawer unmounts, even during a read abort.
+      const clearingOwner = views.length === 0 ? previewOwner : undefined;
+      if (!active || (!clearingOwner && !prepared)) {
         return;
       }
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
@@ -1230,14 +1373,26 @@ export function openSession(
       ) {
         return;
       }
-      if (!clearingOwner || clearingOwner === engine.interaction) {
+      if (
+        !clearingOwner ||
+        clearingOwner === engine.interaction ||
+        clearingOwner === engine.pyramid
+      ) {
+        const { state, pyramid, frameId } = engine.getStats();
         if (state === 'disposed' || state === 'failed' || (pyramid && pyramid.state !== 'ready')) {
           return;
         }
+        shownEdge = previewEdge(frameId);
+        previewChangeFrame = frameId;
+        requestedEdge = views.reduce(
+          (left, view) => Math.min(left, (view.clipCss ?? view.rectCss).x),
+          Infinity,
+        );
         engine.setPreviews(views);
       }
-      diagramPreviewOwner =
-        views.length > 0 && prepared?.kind === 'diagram' ? engine.interaction : undefined;
+      previewOwner = views.length
+        ? (engine.pyramid ?? (prepared?.kind === 'diagram' ? engine.interaction : undefined))
+        : undefined;
       observePreviews(views);
       verifyPlan();
     },
@@ -1255,6 +1410,11 @@ export function openSession(
       } finally {
         changing = resume;
         applyPending();
+        if (active && editQueue?.incomingScene(plan.preset)) {
+          // A queued visit owns the drawer, including on the same sheet.
+          ++revealRequest;
+          editQueue.flush();
+        }
       }
       // Navigation during publication may already have opened a different sheet.
       if (!result || !canRead(result.plan)) {
@@ -1331,7 +1491,7 @@ export function openSession(
         engine.revokeGraph();
       }
     },
-    apply(settings: Settings, action: Action = 'change') {
+    apply(settings: Settings, action: SettingsAction = 'change') {
       // History and the drawer own the incoming view. Changing colors
       // keeps the camera command that selected the current step.
       if (

@@ -28,6 +28,9 @@ import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limit
 
 export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
+// Overlay descriptors retain their segment arrays across capture and
+// context restoration. Only the installed scene marks these contours.
+export const wallContours: WeakSet<Float64Array> = new WeakSet();
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;

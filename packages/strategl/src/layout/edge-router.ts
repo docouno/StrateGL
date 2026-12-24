@@ -1,9 +1,14 @@
 import { packedLineCoordinate } from '../segment.js';
 import { check } from '../guards.js';
 import { axisRange, boundary, cellAt } from './grid.js';
-import type { Edge, EdgeRoute, GraphLayout, Point, Port } from './model.js';
+import type { Edge, EdgeRoute, GraphLayout, Point, LayoutContact } from './model.js';
 import { representablePath } from './path.js';
+import { across, axisOf, type Axis } from './route-contacts.js';
+import { parallelPath, rayPath } from './route-ray.js';
+import { Lanes, type End } from './route-lanes.js';
+import { solve, unfold, Vertex } from './route-network.js';
 import {
+  laneShift,
   prepareRouteIndex,
   type Endpoint,
   type Region,
@@ -24,15 +29,7 @@ interface TracedEdge {
   readonly sourceId: string;
   readonly targetId: string;
   readonly route?: EdgeRoute;
-}
-
-interface Branch {
-  region: Region;
-  onBoundary: boolean;
-  readonly points: Point[];
-  readonly side: Port['side'];
-  readonly unit: boolean;
-  readonly left: number;
+  readonly doors: LayoutContact[];
 }
 
 function lost(base: number, offset: number, grid: number): boolean {
@@ -52,135 +49,6 @@ function lost(base: number, offset: number, grid: number): boolean {
   return Number.isInteger(packedLineCoordinate(world - anchor));
 }
 
-/** Leave on the declared normal, then follow the item's own clearance
- * up to the horizontal lane above its shelf. */
-function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branch | undefined {
-  const { u: x, v: y, spanU, spanV, region, container } = owner;
-  const port = portId === undefined ? undefined : owner.ports!.get(portId)!;
-  const side = port?.side ?? 'vMin';
-  const u = port?.u ?? spanU / 2;
-  const v = port?.v ?? 0;
-  if (lost(x, u, origin.u) || lost(y, v, origin.v)) {
-    return;
-  }
-  const start = { u: x + u, v: y + v };
-  const points = [start];
-  const top = y - 0.5;
-  if (Number.isInteger(top)) {
-    return;
-  }
-  let lane = start.u;
-  if (side !== 'vMin') {
-    lane = side === 'uMax' ? x + spanU + 0.5 : x - 0.5;
-    const turn = side === 'vMax' ? y + spanV + 0.5 : start.v;
-    if (Number.isInteger(lane) || (side === 'vMax' && Number.isInteger(turn))) {
-      return;
-    }
-    if (side === 'vMax') {
-      points.push({ u: start.u, v: turn });
-    }
-    points.push({ u: lane, v: turn });
-  }
-  points.push({ u: lane, v: top });
-  return {
-    region,
-    points,
-    side,
-    onBoundary: container,
-    unit: !container && spanU === 1 && spanV === 1,
-    left: x,
-  };
-}
-
-function ascend(branch: Branch): boolean {
-  const { region, points } = branch;
-  const parent = region.parent!;
-  branch.region = parent;
-  if (region.u === parent.u && region.v === parent.v) {
-    return true;
-  }
-  if (branch.onBoundary) {
-    // All coincident wrappers are crossed at the named container port.
-    branch.onBoundary = false;
-    return true;
-  }
-  const u = region.u + 0.5;
-  const v = region.v - 0.5;
-  if (Number.isInteger(u) || Number.isInteger(v)) {
-    return false;
-  }
-  points.push({ u, v: points[points.length - 1]!.v }, { u, v });
-  return true;
-}
-
-/** Remove collinear detours, including complete retraces. Never cut a corner. */
-function compact(points: Point[]): void {
-  let n = 0;
-  for (const point of points) {
-    while (n >= 2) {
-      const a = points[n - 2]!;
-      const b = points[n - 1]!;
-      if (!(a.u === b.u && b.u === point.u) && !(a.v === b.v && b.v === point.v)) {
-        break;
-      }
-      n--;
-    }
-    const last = points[n - 1];
-    if (!last || point.u !== last.u || point.v !== last.v) {
-      points[n++] = point;
-    }
-  }
-  points.length = n;
-}
-
-function outward(side: Port['side'], a: Point, b: Point): boolean {
-  switch (side) {
-    case 'uMin':
-      return b.u < a.u;
-    case 'uMax':
-      return b.u > a.u;
-    case 'vMin':
-      return b.v < a.v;
-    case 'vMax':
-      return b.v > a.v;
-  }
-}
-
-function join(a: Branch, b: Branch): Point[] | undefined {
-  const grid = a.region === b.region && a.unit && b.unit;
-  while (a.region !== b.region) {
-    if (!ascend(a.region.depth >= b.region.depth ? a : b)) {
-      return;
-    }
-  }
-  // An endpoint encloses the other. Leaving it would leave the LCA.
-  if (a.onBoundary || b.onBoundary) {
-    return;
-  }
-  const points = a.points;
-  const from = points[points.length - 1]!.v;
-  const to = b.points[b.points.length - 1]!.v;
-  if (from !== to) {
-    const u = grid ? Math.min(a.left, b.left) - 0.5 : a.region.u + 0.5;
-    if (Number.isInteger(u)) {
-      return;
-    }
-    points.push({ u, v: from }, { u, v: to });
-  }
-  for (let i = b.points.length - 1; i >= 0; i--) {
-    points.push(b.points[i]!);
-  }
-  compact(points);
-  const n = points.length;
-  if (
-    n > 1 &&
-    outward(a.side, points[0]!, points[1]!) &&
-    outward(b.side, points[n - 1]!, points[n - 2]!)
-  ) {
-    return points;
-  }
-}
-
 function drawable(points: Point[], origin: Point): boolean {
   let count = 0;
   for (let i = 1; i < points.length; i++) {
@@ -196,98 +64,242 @@ function drawable(points: Point[], origin: Point): boolean {
   return true;
 }
 
-// A Region denotes its entrance. An Endpoint denotes the actual entity,
-// including a container which must leave on its own outward normal.
 type Anchor = Region | Endpoint;
-
-function start(anchor: Anchor, port: string | undefined, origin: Point): Branch | undefined {
-  if ('region' in anchor) {
-    return exit(anchor, port, origin);
-  }
-  const u = anchor.u + 0.5;
-  const v = anchor.v - 0.5;
-  if (Number.isInteger(u) || Number.isInteger(v)) {
+function capture(anchor: Anchor, portId: string | undefined, origin: Point) {
+  const temporary = !('region' in anchor);
+  const box = temporary ? anchor.box : anchor;
+  const port = temporary || portId === undefined ? undefined : anchor.ports!.get(portId)!;
+  const u = temporary ? 0.5 : (port?.u ?? box.spanU / 2);
+  const v = port?.v ?? 0;
+  if (lost(box.u, u, origin.u) || lost(box.v, v, origin.v)) {
     return;
   }
+  const point = { u: box.u + u, v: box.v + v };
+  const side = port?.side ?? 'vMin';
+  const key = across(axisOf(side));
   return {
-    region: anchor,
-    points: [
-      { u, v: anchor.v },
-      { u, v },
-    ],
-    onBoundary: true,
-    side: 'vMin',
-    unit: false,
-    left: anchor.u,
-  };
+    vertex: new Vertex(point),
+    // All door axes are integer or half-integer. A decimal projection
+    // rounded onto one of them must turn before it passes a door.
+    roundedToPortal: !!port && Number.isInteger(point[key] * 2) && !Number.isInteger(port[key] * 2),
+    box,
+    temporary,
+    port,
+    side,
+    region: temporary ? anchor : anchor.region,
+    container: temporary || anchor.container,
+  } satisfies End;
 }
 
-function encloses(boundary: Region, region: Region): boolean {
-  while (region.depth > boundary.depth) {
-    region = region.parent!;
-  }
-  return region === boundary;
-}
-
-/** Reach the entrance from inside the common region. Its outer lane may
- * not exist or even be representable, so never construct that exit. */
-function inside(region: Region, inner: Branch | undefined): Point[] | undefined {
-  const u = region.u + 0.5;
-  if (!inner || Number.isInteger(u)) {
-    return;
-  }
-  while (inner.region !== region) {
-    if (!ascend(inner)) {
-      return;
+function ancestry(a: Region, b: Region) {
+  const paths: Region[][] = [[], []];
+  while (a !== b) {
+    const i = a.depth >= b.depth ? 0 : 1;
+    const node = i === 0 ? a : b;
+    const parent = node.parent!;
+    if (i === 0) {
+      a = parent;
+    } else {
+      b = parent;
+    }
+    if (node.u !== parent.u || node.v !== parent.v) {
+      paths[i]!.push(node);
     }
   }
-  if (inner.onBoundary) {
-    return;
-  }
-  const points = inner.points;
-  points.push({ u, v: points[points.length - 1]!.v }, { u, v: region.v });
-  compact(points);
-  if (
-    points.length > 1 &&
-    points[points.length - 2]!.v > region.v &&
-    outward(inner.side, points[0]!, points[1]!)
-  ) {
-    return points;
-  }
+  return { paths, lca: a };
 }
 
-/** Expand only the two physical branches. Both map and snapshot callers
- * use the same lane, normal and chunk-precision checks. */
+// The shortest common case uses just two lanes above unit slots. A
+// column at the edge of either slot is clear throughout the grid.
+function rowPath(a: End, b: End, paths: Region[][]): Point[] | undefined {
+  if (
+    paths[0]!.length ||
+    paths[1]!.length ||
+    a.container ||
+    b.container ||
+    a.side !== 'vMin' ||
+    b.side !== 'vMin'
+  ) {
+    return;
+  }
+  const p = a.vertex.point,
+    q = b.vertex.point;
+  const top = p.v - 0.5,
+    bottom = q.v - 0.5;
+  if (Number.isInteger(top) || Number.isInteger(bottom)) {
+    return;
+  }
+  if (top === bottom && p.u !== q.u) {
+    return [p, { u: p.u, v: top }, { u: q.u, v: top }, q];
+  }
+  if (
+    !a.region.grid ||
+    !b.region.grid ||
+    a.port ||
+    b.port ||
+    a.box.spanU !== 1 ||
+    a.box.spanV !== 1 ||
+    b.box.spanU !== 1 ||
+    b.box.spanV !== 1
+  ) {
+    return;
+  }
+  const u = Math.min(p.u, q.u) + (p.u === q.u ? -1 : 1);
+  if (Number.isInteger(u)) {
+    return;
+  }
+  return [p, { u: p.u, v: top }, { u, v: top }, { u, v: bottom }, { u: q.u, v: bottom }, q];
+}
+
+function precise(a: Point, b: Point, origin: Point) {
+  const axis = (key: Axis) => {
+    const start = a[key],
+      end = b[key];
+    if (start === end) {
+      return false;
+    }
+    const low = boundary(origin[key], cellAt(Math.min(start, end), origin[key]));
+    return packedLineCoordinate(start - low) !== packedLineCoordinate(end - low);
+  };
+  return (a.u === b.u && a.v === b.v) || axis('u') || axis('v');
+}
+
+function touches(point: Point, { box }: End) {
+  return (
+    point.u >= box.u &&
+    point.u <= box.u + box.spanU &&
+    point.v >= box.v &&
+    point.v <= box.v + box.spanV
+  );
+}
+
 export function traceAnchors(
   origin: Point,
   source: Anchor,
   sourcePort: string | undefined,
   target: Anchor,
   targetPort: string | undefined,
+  sourceId: string,
+  targetId: string,
+  doors?: LayoutContact[],
 ): Point[] | undefined {
-  let points: Point[] | undefined;
-  if (!('region' in source) && encloses(source, 'region' in target ? target.region : target)) {
-    points = inside(source, start(target, targetPort, origin))?.reverse();
-  } else if (
-    !('region' in target) &&
-    encloses(target, 'region' in source ? source.region : source)
-  ) {
-    points = inside(target, start(source, sourcePort, origin));
-  } else {
-    const a = start(source, sourcePort, origin);
-    const b = start(target, targetPort, origin);
-    points = a && b && join(a, b);
+  const first = capture(source, sourcePort, origin);
+  const last = capture(target, targetPort, origin);
+  if (!first || !last) {
+    return;
   }
-  return points && drawable(points, origin) ? points : undefined;
+  // Two temporary entrances share the empty ID. Their physical order
+  // remains stable across changes to the set of resident packets.
+  const reverse =
+    first.temporary && last.temporary
+      ? (first.box.u - last.box.u || first.box.v - last.box.v) > 0
+      : sourceId > targetId || (sourceId === targetId && (sourcePort ?? '') > (targetPort ?? ''));
+  const a = reverse ? last : first,
+    b = reverse ? first : last;
+  const p = a.vertex.point,
+    q = b.vertex.point;
+  if (p.u === q.u && p.v === q.v && (a.container || b.container || a.side === b.side)) {
+    return;
+  }
+  // An addressed room is a closed obstacle even at an exposed corner.
+  // A temporary ancestor, in contrast, must be approached from within.
+  if (
+    a.container &&
+    b.container &&
+    !a.temporary &&
+    !b.temporary &&
+    (touches(p, b) || touches(q, a))
+  ) {
+    return;
+  }
+  const { paths, lca } = ancestry(a.region, b.region);
+  for (const [i, end] of [a, b].entries()) {
+    if (end.container && !end.temporary) {
+      // The first physical exit covers all coincident wrappers. With no
+      // exit below the common ancestor, the room encloses the other end.
+      const exit = paths[i]![0];
+      if (!exit) {
+        return;
+      }
+      end.region = exit;
+    }
+  }
+  if (!precise(p, q, origin)) {
+    return;
+  }
+  const accept = (candidate: Point[] | undefined, crossings = doors) => {
+    if (!candidate) {
+      return;
+    }
+    if (drawable(candidate, origin)) {
+      if (reverse) {
+        crossings?.reverse();
+      }
+      return reverse ? candidate.reverse() : candidate;
+    }
+    if (crossings) {
+      crossings.length = 0;
+    }
+  };
+  const direct = accept(rowPath(a, b, paths) ?? rayPath(a, b, paths, lca, doors));
+  if (direct) {
+    return direct;
+  }
+  const u = laneShift(lca, 'u'),
+    v = laneShift(lca, 'v');
+  const shift = u || v ? { u, v } : undefined;
+  // A non-half-cell projection can lose the last sliver before a
+  // chunk boundary. Exclude that extension while comparing alternatives.
+  const valid = (turn: Point, point: Point, axis: Axis) => {
+    if (shift && (turn.u + u - u !== turn.u || turn.v + v - v !== turn.v)) {
+      return false;
+    }
+    const x = turn[axis],
+      y = point[axis];
+    if (Number.isInteger(2 * x) && Number.isInteger(2 * y)) {
+      return true;
+    }
+    return representablePath(axisRange(origin[axis], Math.min(x, y), Math.max(x, y)));
+  };
+  const lanes = new Lanes([a, b], shift);
+  const path = lanes.build(paths, lca)
+    ? solve(lanes.ends[0]!, lanes.ends[1]!, shift || a.port || b.port ? valid : undefined)
+    : undefined;
+  const regions = lanes.regionCount;
+  const alternative = parallelPath(a, b, paths, lca, path, regions, shift, accept, doors);
+  if (alternative) {
+    return alternative;
+  }
+  if (!path) {
+    return;
+  }
+  let points = unfold(path, doors);
+  if (shift) {
+    points = points.map((p) => ({ u: p.u + u, v: p.v + v }));
+  }
+  if (!drawable(points, origin)) {
+    return;
+  }
+  if (reverse) {
+    doors?.reverse();
+  }
+  return reverse ? points.reverse() : points;
 }
 
-function trace(index: RouteIndex, entry: RouteEdgeEntry): Point[] | undefined {
+function trace(
+  index: RouteIndex,
+  entry: RouteEdgeEntry,
+  doors?: LayoutContact[],
+): Point[] | undefined {
   return traceAnchors(
     index.origin,
     index.ends.get(entry.sourceId)!,
     entry.sourcePort,
     index.ends.get(entry.targetId)!,
     entry.targetPort,
+    entry.sourceId,
+    entry.targetId,
+    doors,
   );
 }
 
@@ -300,8 +312,10 @@ function lookupEdge(index: RouteIndex, edgeId: string): RouteEdgeEntry {
 
 export function routeEdgePath(index: RouteIndex, edgeId: string): TracedEdge {
   const entry = lookupEdge(index, edgeId);
-  const points = trace(index, entry);
+  const doors: LayoutContact[] = [];
+  const points = trace(index, entry, doors);
   return {
+    doors,
     edgeId,
     sourceId: entry.sourceId,
     targetId: entry.targetId,
@@ -318,7 +332,8 @@ export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
     : { status: 'blocked', edge: entry.edge };
 }
 
-/** Prepare an immutable layout once, then expand only the two requested branches. */
+/** Index an immutable layout once. A request can use neighboring rooms
+ * and their free lanes where the placement mode allows transit. */
 export function createEdgeRouter(layout: GraphLayout): EdgeRouter {
   const index = prepareRouteIndex(layout);
   return { route: (id) => routeEdge(index, id) };

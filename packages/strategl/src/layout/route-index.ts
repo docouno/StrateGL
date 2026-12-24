@@ -1,4 +1,5 @@
 import { check, forEachDense, isPlainObject } from '../guards.js';
+import { captureBranches, checkContacts, contactShelves, type PhysicalChild } from './contacts.js';
 import { portalLink } from './layout-graph.js';
 import type { Box } from './graph.js';
 import { groundAxisRange } from './grid.js';
@@ -7,6 +8,7 @@ import type {
   Edge,
   GraphLayout,
   Landmark,
+  LayoutBranch,
   LayoutLeaf,
   Node,
   Placement,
@@ -15,25 +17,82 @@ import type {
   PortalLink,
   SpatialFragment,
 } from './model.js';
+import { far, prepareRouteContacts, type Axis, type Tile } from './route-contacts.js';
+import { rows, type Row } from './route-ray.js';
 import { drain } from './steps.js';
 import { SLOT_PITCH } from './shelves.js';
+import { MAX_PRIMARY_CHILDREN } from './summary-partition.js';
 import {
   checkId,
   checkPort,
-  parentOrder,
   portNameSteps,
   readFootprint,
   readPortSteps,
   readRow,
+  tableSize,
   unique,
   verticalExtent,
-  type PortOwners,
 } from './validation.js';
 
 /** Physical ancestry only. Coincident wrappers retain their identity and have no run. */
 export interface Region extends Point {
+  readonly box: Box;
+  tile?: Tile;
+  envelope?: Box;
+  // A complete set of physical child bounds, with no child interiors.
+  obstacles?: Row[];
+  siteCount?: number;
+  rows?: Row[];
+  grid?: LayoutLeaf['grid'];
   readonly depth: number;
   readonly parent: Region | undefined;
+  outer?: Region;
+}
+
+export function laneShift({ box }: Region, key: Axis): number {
+  const limit = 2 ** 52;
+  return box[key] < -limit || far(box, key) > limit ? box[key] : 0;
+}
+
+// Always capture the shelf envelope for turns in the margin. When
+// both sources expose every child, retain its bounds independently
+// of the child record so a query never has to read sibling data.
+export function captureShelves<T>(
+  parent: Region,
+  children: readonly T[],
+  boxOf: (child: T) => Box,
+  complete: boolean,
+): void {
+  const obstacles: { box: Box }[] | undefined = complete ? [] : undefined;
+  let u = Infinity,
+    v = Infinity,
+    right = -Infinity,
+    bottom = -Infinity;
+  for (const item of children) {
+    const box = boxOf(item);
+    obstacles?.push({ box: { u: box.u, v: box.v, spanU: box.spanU, spanV: box.spanV } });
+    u = Math.min(u, box.u);
+    v = Math.min(v, box.v);
+    right = Math.max(right, far(box, 'u'));
+    bottom = Math.max(bottom, far(box, 'v'));
+  }
+  if (obstacles) {
+    parent.obstacles = rows(obstacles);
+  }
+  // With the ordinary unit inset, the outer lanes and the lanes
+  // around the children coincide. The inset already proves this gap.
+  const { box } = parent;
+  if (
+    u === box.u + 1 &&
+    v === box.v + 1 &&
+    right === far(box, 'u') - 1 &&
+    bottom === far(box, 'v') - 1 &&
+    !laneShift(parent, 'u') &&
+    !laneShift(parent, 'v')
+  ) {
+    return;
+  }
+  parent.envelope = { u, v, spanU: right - u, spanV: bottom - v };
 }
 
 export interface Endpoint extends Box {
@@ -49,6 +108,8 @@ export interface RouteEdgeEntry {
   readonly targetPort: string | undefined;
   readonly edge: Edge | undefined;
 }
+
+type PortOwners = ReadonlyMap<string, ReadonlyMap<string, Port>>;
 
 function readEnd(
   raw: unknown,
@@ -77,7 +138,8 @@ export function readRouteEdges(
   const edges = new Map<string, RouteEdgeEntry>();
   forEachDense(rawEdges, 'edges', (raw) => {
     check(isPlainObject(raw), 'Invalid edge');
-    const { id, source, target, directed, weight } = raw as unknown as Edge;
+    const edge = raw as unknown as Edge;
+    const { id, directed, weight } = edge;
     check(typeof id === 'string' && id.length > 0, 'Invalid edge.id');
     check(!edges.has(id), `Duplicate edge.id: ${id}`);
     check(typeof directed === 'boolean', `Invalid directed flag: ${id}`);
@@ -86,14 +148,14 @@ export function readRouteEdges(
         (typeof weight === 'number' && Number.isFinite(weight) && weight >= 0),
       'Invalid routing weight',
     );
-    const [sourceId, sourcePort] = readEnd(source, owners, id, 'source');
-    const [targetId, targetPort] = readEnd(target, owners, id, 'target');
+    const [sourceId, sourcePort] = readEnd(edge.source, owners, id, 'source');
+    const [targetId, targetPort] = readEnd(edge.target, owners, id, 'target');
     edges.set(id, {
       sourceId,
       sourcePort,
       targetId,
       targetPort,
-      edge: keepEdge ? (raw as unknown as Edge) : undefined,
+      edge: keepEdge ? edge : undefined,
     });
   });
   return edges;
@@ -110,50 +172,51 @@ export interface RoutePrimaryBox extends Box {
   readonly portMap?: ReadonlyMap<string, Port> | undefined;
 }
 
-// Links are derived from physical bounds. Verify the public layout once, then
-// use the same compact parent and rectangle data as transferred snapshots.
-export function readPortalLinks(input: unknown): Map<string, PortalLink> {
-  const links = new Map<string, PortalLink>();
+interface PortalGeometry {
+  readonly child: Box;
+  readonly parent: RoutePrimaryBox;
+  readonly exits: ReadonlyMap<string, number> | undefined;
+}
+
+// Link order is arbitrary. Index the checked boxes so we can consume each
+// incoming point buffer before a lazy table reuses it for the next child.
+function checkPortalLinks(input: unknown, pending: Map<string, PortalGeometry>): void {
   forEachDense(input, 'portal links', (raw) => {
     check(isPlainObject(raw), 'Invalid portal link');
     const { childId, parentId, points } = raw as unknown as PortalLink;
-    unique(links, childId, { childId, parentId, points }, 'portal child');
-  });
-  return links;
-}
-
-function checkLink(
-  links: Map<string, PortalLink>,
-  childId: string,
-  child: Box,
-  parent: RoutePrimaryBox,
-): void {
-  const link = links.get(childId);
-  check(link?.parentId === parent.fragmentId, 'Missing or misplaced portal link');
-  const expected = portalLink(childId, parent.fragmentId, child.u - parent.u, child.v - parent.v);
-  const points = link.points;
-  check(Array.isArray(points) && points.length === expected.points.length, 'Invalid portal points');
-  for (let i = 0; i < expected.points.length; i++) {
-    const point = readRow<unknown>(points, i, 'portal points');
-    const target = expected.points[i]!;
+    const geometry = pending.get(childId);
     check(
-      isPlainObject(point) && point.u === target.u && point.v === target.v,
-      'Invalid portal point',
+      geometry !== undefined && geometry.parent.fragmentId === parentId,
+      'Unexpected portal link',
     );
-  }
-  links.delete(childId);
+    const { child, parent, exits } = geometry;
+    const expected = portalLink(childId, parentId, child.u - parent.u, child.v - parent.v, exits);
+    check(tableSize(points, 'portal points') === expected.points.length, 'Invalid portal points');
+    for (let i = 0; i < expected.points.length; i++) {
+      const point = readRow<unknown>(points, i, 'portal points');
+      const target = expected.points[i]!;
+      check(
+        isPlainObject(point) && point.u === target.u && point.v === target.v,
+        'Invalid portal point',
+      );
+    }
+    pending.delete(childId);
+  });
+  check(pending.size === 0, 'Missing portal link');
 }
 
 export interface RouteTopologyInput {
-  readonly links: Map<string, PortalLink> | null;
+  /** Only a graph layout supplies links. A snapshot derives them from its geometry. */
+  readonly linkSource: Pick<GraphLayout, 'portalLinks'> | null;
   readonly origin: Point;
-  readonly parentFirst: readonly string[];
+  readonly branches: readonly LayoutBranch[];
   readonly parents: ReadonlyMap<string, string | null>;
   readonly getPrimary: (id: string) => RoutePrimaryBox | undefined;
   readonly leaves: readonly LayoutLeaf[];
+  readonly objectCount: number;
   readonly visitObjects: (
     visit: (
-      id: string,
+      id: string | undefined,
       containerId: string,
       u: number,
       v: number,
@@ -178,25 +241,25 @@ function checkUint32(value: number, field: string): number {
   return value;
 }
 
-function region(u: number, v: number, parent?: Region): Region {
-  return { u, v, parent, depth: parent ? parent.depth + 1 : 0 };
+function region(box: Box, parent?: Region): Region {
+  return { u: box.u, v: box.v, box, parent, depth: parent ? parent.depth + 1 : 0 };
 }
 
-function checkBox(box: Box): void {
-  checkSafeInt(box.u, 'u');
-  checkSafeInt(box.v, 'v');
-  checkSafeInt(box.spanU, 'spanU', 1);
-  checkSafeInt(box.spanV, 'spanV', 1);
-  checkSafeInt(box.u + box.spanU, 'far u');
-  checkSafeInt(box.v + box.spanV, 'far v');
+function checkBox(u: number, v: number, spanU: number, spanV: number): void {
+  checkSafeInt(u, 'u');
+  checkSafeInt(v, 'v');
+  checkSafeInt(spanU, 'spanU', 1);
+  checkSafeInt(spanV, 'spanV', 1);
+  checkSafeInt(u + spanU, 'far u');
+  checkSafeInt(v + spanV, 'far v');
 }
 
 export function sameBox(a: Box, b: Box): boolean {
   return a.u === b.u && a.v === b.v && a.spanU === b.spanU && a.spanV === b.spanV;
 }
 
-/** Validate each leaf and grid once; push plain immutable records only when `out` is provided. */
-export function validateLeaves(rawLeaves: unknown, out?: LayoutLeaf[]): void {
+export function captureLeaves(rawLeaves: unknown): LayoutLeaf[] {
+  const leaves: LayoutLeaf[] = [];
   forEachDense(rawLeaves, 'leaves', (raw) => {
     check(isPlainObject(raw), 'Invalid layout leaf');
     const id = raw.id;
@@ -230,20 +293,10 @@ export function validateLeaves(rawLeaves: unknown, out?: LayoutLeaf[]): void {
           gv - v + rows * SLOT_PITCH <= spanV,
         'Invalid routing grid bounds',
       );
-      if (out) {
-        grid = { u: gu, v: gv, columns, rows, occupied };
-      }
+      grid = { u: gu, v: gv, columns, rows, occupied };
     }
-    if (out) {
-      out.push({ id, logicalContainerId, u, v, spanU, spanV, grid });
-    }
+    leaves.push({ id, logicalContainerId, u, v, spanU, spanV, grid });
   });
-}
-
-/** Capture each leaf and grid once into plain immutable records with full bounds validation. */
-export function captureLeaves(rawLeaves: unknown): LayoutLeaf[] {
-  const leaves: LayoutLeaf[] = [];
-  validateLeaves(rawLeaves, leaves);
   return leaves;
 }
 
@@ -272,9 +325,9 @@ function shelves(parent: Box, boxes: Box[]): number {
   return bottom;
 }
 
-export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, item: Box): number {
-  const x = (item.u - grid.u) / SLOT_PITCH;
-  const y = (item.v - grid.v) / SLOT_PITCH;
+export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, u: number, v: number): number {
+  const x = (u - grid.u) / SLOT_PITCH;
+  const y = (v - grid.v) / SLOT_PITCH;
   const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
   return Number.isInteger(x) &&
     Number.isInteger(y) &&
@@ -287,219 +340,268 @@ export function routingSlot(grid: NonNullable<LayoutLeaf['grid']>, item: Box): n
     : -1;
 }
 
-function checkLeaf(leaf: LayoutLeaf, items: readonly Box[] | undefined): void {
-  const { grid } = leaf;
-  if (!items || items.length === 0) {
-    check(
-      leaf.spanU >= 3 && leaf.spanV >= 3 && (!grid || grid.occupied === 0),
-      'Invalid leaf grid or inset',
-    );
-    return;
-  }
-  let sites: Box[] | undefined;
-  let occupied: Uint8Array | undefined;
-  let occupiedCount = 0;
-  if (grid !== null) {
-    check(grid.occupied <= items.length, 'Invalid leaf grid or inset');
-    occupied = new Uint8Array(grid.occupied);
-  }
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!;
-    if (item.spanU !== 1 || item.spanV !== 1) {
-      (sites ??= []).push(item);
-      continue;
-    }
-    check(grid !== null, 'Missing routing grid');
-    const slot = routingSlot(grid, item);
-    check(slot >= 0 && occupied![slot] === 0, 'Invalid routing slot');
-    occupied![slot] = 1;
-    occupiedCount++;
-  }
-  const bottom = sites ? shelves(leaf, sites) : leaf.v;
-  check(
-    leaf.spanU >= 3 &&
-      leaf.spanV >= 3 &&
-      (!grid || (grid.v > bottom && grid.occupied === occupiedCount)),
-    'Invalid leaf grid or inset',
-  );
+interface LeafCheck {
+  readonly leaf: LayoutLeaf;
+  readonly offset: number;
+  units: number;
+  sites?: Box[];
+  region?: Region;
 }
 
 /** Validate the captured occupied rectangles once and optionally build the 2D routing endpoints. */
 export function buildRouteEnds(input: RouteTopologyInput, collectEnds: true): Map<string, Endpoint>;
 export function buildRouteEnds(input: RouteTopologyInput, collectEnds: false): void;
 export function buildRouteEnds(
-  { origin, parentFirst, parents, getPrimary, leaves, links, visitObjects }: RouteTopologyInput,
+  input: RouteTopologyInput,
   collectEnds: boolean,
 ): Map<string, Endpoint> | void {
+  const { origin, branches, parents, getPrimary, leaves, linkSource, visitObjects } = input;
   const { u, v } = origin;
   const ends = collectEnds ? new Map<string, Endpoint>() : undefined;
-  const blocks = new Map<string, LayoutLeaf>();
-  const children = new Map<string, Box[]>();
-  const items = new Map<string, Box[]>();
-  const leafRegions = collectEnds ? new Map<string, Region>() : undefined;
+  const regions =
+    ends && branches.some((branch) => branch.mode !== 'separated')
+      ? new Map<string, Region>()
+      : undefined;
+  const blocks = new Map<string, LeafCheck>();
+  const portals = linkSource && new Map<string, PortalGeometry>();
+  const children = new Map<string, string[]>();
+  let slotCount = 0;
 
   for (let i = 0; i < leaves.length; i++) {
     const leaf = leaves[i]!;
     const id = leaf.logicalContainerId;
     check(getPrimary(id) !== undefined, 'Unknown leaf owner');
     check(!blocks.has(id), `Duplicate physical block: ${id}`);
-    blocks.set(id, leaf);
+    blocks.set(id, { leaf, offset: slotCount, units: 0 });
+    slotCount += leaf.grid?.occupied ?? 0;
   }
+  // Bound the slot table by actual objects before allocating from grid metadata.
+  check(slotCount <= input.objectCount, 'Invalid leaf grid or inset');
 
-  let roots = 0;
-  for (let i = 0; i < parentFirst.length; i++) {
-    const id = parentFirst[i]!;
+  // Reconstruct source-order preorder. Fragment and summary order can differ.
+  let root: string | undefined;
+  for (const [id, parent] of parents) {
     const box = getPrimary(id)!;
-    checkBox(box);
+    checkBox(box.u, box.v, box.spanU, box.spanV);
     check(box.fragmentId === 'p:' + id, 'Invalid primary address');
-    const parent = parents.get(id)!;
     if (parent === null) {
-      roots++;
+      check(root === undefined, 'Expected one routing root');
+      root = id;
       check(box.u === u && box.v === v, 'Invalid routing origin');
       const us = groundAxisRange(u, u, u + box.spanU);
       const vs = groundAxisRange(v, v, v + box.spanV);
       checkUint32((us.last + 1) * (vs.last + 1), 'ground chunk count');
     } else {
+      check(parents.has(parent), 'Unknown routing parent');
       let siblings = children.get(parent);
       if (!siblings) {
         children.set(parent, (siblings = []));
       }
-      siblings.push(box);
-    }
-    if (ends) {
-      const primary = region(box.u, box.v, parent === null ? undefined : ends.get(parent)!.region);
-      ends.set(id, {
-        u: box.u,
-        v: box.v,
-        spanU: box.spanU,
-        spanV: box.spanV,
-        region: primary,
-        container: true,
-        ports: box.portMap,
-      });
+      siblings.push(id);
     }
   }
-  check(roots === 1, 'Expected one routing root');
-
-  for (let i = 0; i < parentFirst.length; i++) {
-    const id = parentFirst[i]!;
-    const primary = ends ? ends.get(id)! : getPrimary(id)!;
-    const boxes = children.get(id);
-    const leaf = blocks.get(id);
-    if (!boxes) {
-      check(
-        !!leaf && leaf.id === 'p:' + id && sameBox(primary, leaf),
-        'Missing or mismatched physical leaf',
-      );
-      if (leafRegions) {
-        leafRegions.set(id, (primary as Endpoint).region);
+  check(root !== undefined, 'Expected one routing root');
+  const pending = [root];
+  let visited = 0;
+  let branchIndex = 0;
+  while (pending.length) {
+    const id = pending.pop()!;
+    visited++;
+    const primary = getPrimary(id)!;
+    const parent = parents.get(id)!;
+    const block = blocks.get(id);
+    const leaf = block?.leaf;
+    const childIds = children.get(id);
+    if (ends) {
+      const current = region(primary, parent === null ? undefined : ends.get(parent)!.region);
+      ends.set(id, {
+        u: primary.u,
+        v: primary.v,
+        spanU: primary.spanU,
+        spanV: primary.spanV,
+        region: current,
+        container: true,
+        ports: primary.portMap,
+      });
+      if (regions && current.parent && sameBox(current.box, current.parent.box)) {
+        // Keep a single jump over each run of coincident wrappers in the
+        // physical shelf index. Logical paths still need the individual parents.
+        current.outer = current.parent.outer ?? current.parent;
       }
-    } else {
-      if (leaf) {
-        check(leaf.id === 'b:' + id, 'Invalid mixed block address');
-        boxes.push(leaf);
-        if (leafRegions) {
-          leafRegions.set(id, region(leaf.u, leaf.v, (primary as Endpoint).region));
+      regions?.set(primary.fragmentId, current);
+      if (block) {
+        block.region = childIds ? region(block.leaf, current) : current;
+        block.region.grid = block.leaf.grid;
+        if (childIds) {
+          regions?.set(block.leaf.id, block.region);
         }
       }
-      if (boxes.length === 1) {
-        check(sameBox(primary, boxes[0]!), 'Mismatched unary boundary');
-      } else {
-        shelves(primary, boxes);
-      }
     }
-  }
-
-  if (links) {
-    for (const id of parentFirst) {
-      const primary = getPrimary(id)!;
-      const parent = parents.get(id)!;
-      if (parent !== null) {
-        checkLink(links, primary.fragmentId, primary, getPrimary(parent)!);
-      }
-      const leaf = blocks.get(id);
-      if (leaf && leaf.id !== primary.fragmentId) {
-        checkLink(links, leaf.id, leaf, primary);
-      }
+    if (!childIds) {
+      check(
+        !!leaf && leaf.id === primary.fragmentId && sameBox(primary, leaf),
+        'Missing or mismatched physical leaf',
+      );
+      continue;
     }
-    check(links.size === 0, 'Unexpected portal link');
-  }
-
-  visitObjects((id, containerId, objU, objV, spanU, spanV, baseZ, ports) => {
-    let box: Box;
-    if (ends) {
-      const group = leafRegions!.get(containerId);
-      check(!!group && baseZ === 0, 'Expected a grounded object in a leaf');
-      const item: Endpoint = {
-        u: objU,
-        v: objV,
-        spanU,
-        spanV,
-        region: group,
-        container: false,
-        ports,
-      };
-      ends.set(id, item);
-      box = item;
+    for (let i = childIds.length - 1; i >= 0; i--) {
+      pending.push(childIds[i]!);
+    }
+    const boxes: (RoutePrimaryBox | LayoutLeaf)[] = childIds.map((child) => getPrimary(child)!);
+    if (leaf) {
+      check(leaf.id === 'b:' + id, 'Invalid mixed block address');
+      boxes.push(leaf);
+    }
+    let exits: ReadonlyMap<string, number> | undefined;
+    if (boxes.length === 1) {
+      check(sameBox(primary, boxes[0]!), 'Mismatched unary boundary');
     } else {
-      check(blocks.has(containerId) && baseZ === 0, 'Expected a grounded object in a leaf');
-      box = { u: objU, v: objV, spanU, spanV };
+      const branch = branches[branchIndex++];
+      check(branch?.parentId === primary.fragmentId, 'Missing or misplaced branch');
+      if (branch.mode === 'separated') {
+        check(branch.contacts.length === 0, 'Unexpected contact on separated shelf');
+        shelves(primary, boxes);
+        if (ends) {
+          // Only ungrouped parents expose all their children in the
+          // corresponding pyramid part. The direct block has its own slot.
+          captureShelves(
+            ends.get(id)!.region,
+            boxes,
+            (box) => box,
+            !regions && childIds.length <= MAX_PRIMARY_CHILDREN,
+          );
+        }
+      } else {
+        const local: PhysicalChild[] = boxes.map((box) => ({
+          id: 'fragmentId' in box ? box.fragmentId : box.id,
+          u: box.u - primary.u,
+          v: box.v - primary.v,
+          spanU: box.spanU,
+          spanV: box.spanV,
+        }));
+        const topology = contactShelves(primary, local, branch.mode);
+        checkContacts(branch.contacts, topology.contacts);
+        exits = topology.exits;
+      }
     }
-    checkBox(box);
-    let list = items.get(containerId);
-    if (!list) {
-      items.set(containerId, (list = []));
+    if (portals) {
+      for (const child of boxes) {
+        const childId = 'fragmentId' in child ? child.fragmentId : child.id;
+        portals.set(childId, { child, parent: primary, exits });
+      }
     }
-    list.push(box);
+  }
+  check(visited === parents.size, 'Cycle in routing containers');
+  check(branchIndex === branches.length, 'Unexpected branch');
+  if (linkSource) {
+    checkPortalLinks(linkSource.portalLinks, portals!);
+  }
+
+  if (regions) {
+    prepareRouteContacts(branches, regions, ends!);
+    for (const [id, ids] of children) {
+      const parent = ends!.get(id)!.region;
+      const childRegions = ids.map((child) => ends!.get(child)!.region);
+      const block = blocks.get(id);
+      if (block) {
+        childRegions.push(block.region!);
+      }
+      parent.rows = rows(childRegions.map((region) => ({ box: region.box, region })));
+    }
+  }
+
+  const occupied = new Uint8Array(slotCount);
+  visitObjects((id, containerId, u, v, spanU, spanV, baseZ, ports) => {
+    const block = blocks.get(containerId);
+    check(block !== undefined && baseZ === 0, 'Expected a grounded object in a leaf');
+    checkBox(u, v, spanU, spanV);
+    let endpoint: Endpoint | undefined;
+    if (ends) {
+      check(id !== undefined && !!block.region, 'Missing routing endpoint');
+      endpoint = { u, v, spanU, spanV, region: block.region, container: false, ports };
+      ends.set(id, endpoint);
+    }
+
+    // Only multi-cell sites need to be sorted into shelves after the visit.
+    if (spanU !== 1 || spanV !== 1) {
+      (block.sites ??= []).push(endpoint ?? { u, v, spanU, spanV });
+      return;
+    }
+    const grid = block.leaf.grid;
+    check(grid !== null, 'Missing routing grid');
+    const slot = routingSlot(grid, u, v);
+    const index = block.offset + slot;
+    check(slot >= 0 && occupied[index] === 0, 'Invalid routing slot');
+    occupied[index] = 1;
+    block.units++;
   });
 
-  for (const [id, leaf] of blocks) {
-    const objects = items.get(id);
-    check((objects !== undefined && objects.length > 0) || !children.has(id), 'Empty mixed block');
-    checkLeaf(leaf, objects);
+  for (const [id, { leaf, units, sites, region }] of blocks) {
+    check(units > 0 || sites !== undefined || !children.has(id), 'Empty mixed block');
+    if (region && !regions) {
+      region.siteCount = sites?.length ?? 0;
+    }
+    const bottom = sites ? shelves(leaf, sites) : leaf.v;
+    const { grid } = leaf;
+    check(
+      leaf.spanU >= 3 && leaf.spanV >= 3 && (!grid || (grid.v > bottom && grid.occupied === units)),
+      'Invalid leaf grid or inset',
+    );
   }
 
+  if (regions) {
+    for (const block of blocks.values()) {
+      block.region!.rows = rows((block.sites ?? []).map((box) => ({ box })));
+    }
+    for (const parent of Array.from(regions.values()).reverse()) {
+      const child = parent.rows?.[0]?.items[0]?.region;
+      if (child && sameBox(child.box, parent.box)) {
+        parent.rows = child.rows!;
+        if (child.envelope) {
+          parent.envelope = child.envelope;
+        }
+        parent.grid = child.grid ?? null;
+      }
+    }
+  }
   return ends;
 }
 
 const EMPTY_PORTS: readonly Port[] = [];
 
+/** Finish each table before requesting another one from the host. */
+export function readLayout(
+  layout: GraphLayout,
+): Pick<GraphLayout, 'leaves' | 'branches' | 'scene'> {
+  const leaves = captureLeaves(layout.leaves);
+  check(leaves.length > 0, 'Missing physical leaves');
+  const branches = captureBranches(layout.branches);
+  const scene = layout.scene;
+  check(isPlainObject(scene), 'Expected a placed scene');
+  check(
+    tableSize(scene.routes, 'routes') === 0 && tableSize(scene.corridors, 'corridors') === 0,
+    'Expected a layout without static paths',
+  );
+  return { leaves, branches, scene };
+}
+
 /** Validate a standalone GraphLayout in one pass without copying unused attributes or metadata. */
 export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
   check(isPlainObject(layout), 'Expected a graph layout');
-  const { scene, leaves: rawLeaves, portalLinks } = layout;
-  check(isPlainObject(scene), 'Expected a placed scene');
-  const {
-    origin: rawOrigin,
-    routes,
-    corridors,
-    containers: rawContainers,
-    fragments: rawFragments,
-    nodes: rawNodes,
-    landmarks: rawLandmarks,
-    placements: rawPlacements,
-    edges: rawEdges,
-  } = scene;
-  check(
-    Array.isArray(routes) && !routes.length && Array.isArray(corridors) && !corridors.length,
-    'Expected a layout without static paths',
-  );
+  const { scene, leaves, branches } = readLayout(layout);
+  const rawOrigin = scene.origin;
   check(isPlainObject(rawOrigin), 'Invalid routing origin');
   const origin = {
     u: checkSafeInt(rawOrigin.u, 'origin.u'),
     v: checkSafeInt(rawOrigin.v, 'origin.v'),
   };
-  const leaves = captureLeaves(rawLeaves);
-  check(leaves.length > 0, 'Missing physical leaves');
-
   const parents = new Map<string, string | null>();
-  forEachDense(rawContainers, 'containers', (raw) => {
+  forEachDense(scene.containers, 'containers', (raw) => {
     check(isPlainObject(raw), 'Invalid container');
     const { id, parentId } = raw as unknown as Container;
     check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
     unique(parents, id, parentId, 'container.id');
   });
-  const parentFirst = parentOrder(parents);
 
   const owners = new Map<string, ReadonlyMap<string, Port>>();
   const emptyNames = new Map<string, Port>();
@@ -512,7 +614,7 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
     return rows;
   }
 
-  forEachDense(rawFragments, 'fragments', (raw) => {
+  forEachDense(scene.fragments, 'fragments', (raw) => {
     check(isPlainObject(raw), 'Invalid fragment');
     const { fragmentId, logicalContainerId, role, spatialHostId, u, v, spanU, spanV, ports } =
       raw as unknown as SpatialFragment;
@@ -558,14 +660,15 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
   const size = { spanU: 1, spanV: 1 };
   function addObject(raw: unknown, landmark: boolean): void {
     check(isPlainObject(raw), landmark ? 'Invalid landmark' : 'Invalid node');
-    const { id, containerId, footprint, ports } = raw as unknown as Node;
+    const node = raw as unknown as Node;
+    const { id, containerId } = node;
     if (landmark) {
-      checkId((raw as unknown as Landmark).kind, 'landmark.kind');
+      checkId((node as Landmark).kind, 'landmark.kind');
     }
     checkId(id, 'entity ID');
     check(parents.has(containerId), `Unknown container for ${id}`);
-    const portList = addOwnerPorts(id, ports);
-    readFootprint(footprint, id, size);
+    const portList = addOwnerPorts(id, node.ports);
+    readFootprint(node.footprint, id, size);
     const { spanU, spanV } = size;
     objectSpecs.set(id, {
       containerId,
@@ -579,11 +682,11 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
       baseZ: 0,
     });
   }
-  forEachDense(rawNodes, 'nodes', (raw) => addObject(raw, false));
-  forEachDense(rawLandmarks, 'landmarks', (raw) => addObject(raw, true));
+  forEachDense(scene.nodes, 'nodes', (raw) => addObject(raw, false));
+  forEachDense(scene.landmarks, 'landmarks', (raw) => addObject(raw, true));
 
   let placedCount = 0;
-  forEachDense(rawPlacements, 'placements', (raw) => {
+  forEachDense(scene.placements, 'placements', (raw) => {
     check(isPlainObject(raw), 'Invalid placement');
     const { entityId, fragmentId, u, v, baseZ, heightEnvelope } = raw as unknown as Placement;
     checkId(entityId, 'placement.entityId');
@@ -606,15 +709,16 @@ export function prepareRouteIndex(layout: GraphLayout): RouteIndex {
   });
   check(placedCount === objectSpecs.size, 'Missing placement');
 
-  const edges = readRouteEdges(rawEdges, owners, true);
+  const edges = readRouteEdges(scene.edges, owners, true);
   const ends = buildRouteEnds(
     {
       origin,
-      parentFirst,
+      branches,
       parents,
       getPrimary: (id) => primaryBoxes.get(id),
-      links: readPortalLinks(portalLinks),
+      linkSource: layout,
       leaves,
+      objectCount: objectSpecs.size,
       visitObjects(visit) {
         for (const [id, spec] of objectSpecs) {
           visit(

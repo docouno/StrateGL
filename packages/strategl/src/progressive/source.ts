@@ -51,7 +51,7 @@ export type GraphState =
       readonly reason?: string;
     });
 
-export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.1';
+export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.2';
 
 declare const snapshotBrand: unique symbol;
 
@@ -94,7 +94,7 @@ export interface AbortSignalLike {
 export interface GraphSource {
   readonly input: LayoutGraph;
   readonly version: GraphVersion;
-  readonly layout?: LayoutOptions;
+  readonly layout?: LayoutOptions & { readonly placementMode?: never };
   readonly initialSnapshot?: GraphSnapshot;
   readonly onSnapshot?: (snapshot: GraphSnapshot) => void;
   readonly workerFactory?: () => WorkerLike;

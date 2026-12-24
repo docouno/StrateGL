@@ -47,7 +47,9 @@ import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
+import { prepareBoundaries, type DockedSides } from './boundaries.js';
 import {
+  appendFragmentPerimeter,
   createDecorationBuilder,
   createGroundBuilder,
   groundBounds,
@@ -186,7 +188,9 @@ interface ExplicitGeometry {
   readonly sourceChunks: readonly Chunk[];
   readonly sourceTables: SourceTables;
   readonly targets: ValidatedTargetData;
+  /** Prepared on first enable and owned by this geometry until replacement. */
   readonly routing: RouteIndex | undefined;
+  readonly routingEnabled: boolean;
   readonly index: SpatialIndex;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
@@ -194,6 +198,7 @@ interface ExplicitGeometry {
 
 export interface ExplicitSceneBinding extends Resources, ExplicitGeometry, DirectPages {
   readonly diagram?: DiagramPages;
+  readonly docked: DockedSides | undefined;
   objectById(id: string): ObjectEntry | undefined;
   labels: Owners | undefined;
   readonly kind: 'explicit';
@@ -749,10 +754,17 @@ export function prepareExplicit(
   // Options on a borrowed snapshot change the presentation, not its target identity.
   if (current?.source === source) {
     validateContainerAccents(accents, current.snapshot.containers, current.targets);
-    const routing = enabled
-      ? (current.routing ?? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing)
-      : undefined;
-    return preparePages({ ...current, accents, routing }, world, namespace, budget);
+    const routing =
+      current.routing ??
+      (enabled
+        ? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing
+        : undefined);
+    return preparePages(
+      { ...current, accents, routing, routingEnabled: enabled },
+      world,
+      namespace,
+      budget,
+    );
   }
   const validated = validateSceneSnapshot(source, { collectTargets: true, buildRouting: enabled });
   const targets = validated.targets!;
@@ -766,6 +778,7 @@ export function prepareExplicit(
       targets,
       ...(drawing && { drawing }),
       routing: validated.routing,
+      routingEnabled: enabled,
       bounds,
       accents,
       index: drain(buildSpatialIndexFromStructure(validated)),
@@ -785,8 +798,18 @@ export function preparePages(
   namespace: string,
   budget: number | undefined,
 ): ExplicitSceneBinding {
-  const { source, snapshot, targets, routing, bounds, accents, index, sourceChunks, sourceTables } =
-    geometry;
+  const {
+    source,
+    snapshot,
+    targets,
+    routing,
+    routingEnabled,
+    bounds,
+    accents,
+    index,
+    sourceChunks,
+    sourceTables,
+  } = geometry;
   verifySnapshotBuffers(targets);
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
@@ -795,6 +818,7 @@ export function preparePages(
   if (geometry.drawing) {
     return {
       ...geometry,
+      docked: undefined,
       kind: 'explicit',
       storage: 'snapshot',
       world,
@@ -818,7 +842,7 @@ export function preparePages(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const handle = createSnapshotEditor(source, { targets, sourceChunks, captured: snapshot });
+  const handle = createSnapshotEditor({ targets, sourceChunks, captured: snapshot });
   // The target catalog already owns the ID-to-rank mapping. Index draw
   // entries by the same rank used for picking and attribute edits.
   const objects = new Array<ObjectEntry>(targets.entityRows.length);
@@ -828,7 +852,6 @@ export function preparePages(
       ? undefined
       : objects[slot - targets.containerCount];
   }
-  const prepareGround = createGroundBuilder(world);
   const entity = (rank: number) => {
     const nodes = snapshot.nodes.length;
     return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
@@ -852,7 +875,15 @@ export function preparePages(
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareDecorations = createDecorationBuilder(world);
-  const lodPages = model && createLodPages(budget!, register);
+  const boundaries = prepareBoundaries(
+    snapshot,
+    model,
+    namespace,
+    world.fieldStyle({ mode: 'isometric', cellPitchCss: Number.MAX_VALUE }).outline.widthCss,
+    register,
+  );
+  const prepareGround = createGroundBuilder(world, boundaries);
+  const lodPages = model && createLodPages(budget!, register, undefined, boundaries?.walls);
   const draw: DrawChunk[] = [];
   for (let chunkIndex = 0; chunkIndex < snapshot.chunks.length; chunkIndex++) {
     const chunk = snapshot.chunks[chunkIndex]!;
@@ -863,12 +894,19 @@ export function preparePages(
       const page = prepareGround({ snapshot, chunk, rows: groundRows });
       if (lodPages) {
         const fragment = model.regions[region]!.fragment;
+        // A selected primary always has its entire perimeter, even on an open field.
+        let contour: number[] | undefined;
+        if (boundaries?.outlines.has(model.regions[region]!.fragmentIndex)) {
+          contour = [];
+          appendFragmentPerimeter(contour, snapshot.origin, chunk, fragment);
+        }
         lodPages.addGround(
           region,
           id,
           chunk.origin,
           groundBounds(snapshot.origin, chunk, fragment),
           page,
+          contour,
         );
       } else {
         register(id, page);
@@ -934,6 +972,7 @@ export function preparePages(
   return {
     kind: 'explicit',
     storage: 'snapshot',
+    docked: boundaries?.docked,
     source,
     snapshot,
     sourceChunks,
@@ -942,6 +981,7 @@ export function preparePages(
     labels: undefined,
     targets,
     routing,
+    routingEnabled,
     world,
     index,
     lod: summary && lodPages!.finish(summary),
@@ -992,6 +1032,9 @@ export function preparePages(
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const { patch } = result;
+      Object.defineProperty(snapshot.chunks[patch.chunk]!, 'attributeRevision', {
+        value: patch.attributeRevision,
+      });
       (target.request as { attributes: typeof attributes }).attributes = result.attributes;
       if (previous) {
         press!.attributes.set(id, previous);

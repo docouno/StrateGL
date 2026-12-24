@@ -73,12 +73,43 @@ it('can revoke a save before any delivery data is read, even after the frame mic
   expect(read).not.toHaveBeenCalled();
 });
 
+it('rejects a local selector before touching the cached delivery or preparing the graph', () => {
+  const read = vi.fn((): never => {
+    throw new Error('Unexpected cache access');
+  });
+  const select = vi.fn(() => 'docked');
+  const prepare = vi.fn();
+  expect(
+    () =>
+      new Opening(
+        {
+          ...source,
+          layout: Object.create({ placementMode: select }) as NonNullable<GraphSource['layout']>,
+          get initialSnapshot() {
+            return read();
+          },
+        },
+        {
+          pack: Prisms,
+          prepare,
+          state: vi.fn(),
+          receive: vi.fn(),
+          discard: vi.fn(),
+          mutate: (update) => update(),
+        },
+      ),
+  ).toThrow(/placementMode/);
+  expect(read).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(prepare).not.toHaveBeenCalled();
+});
+
 it.each(['format', ...Object.keys(version)])(
   'rejects a mismatched %s before hashing the payload or reading input rows',
   async (field) => {
     const saved = (await saveSnapshot(version, 'key', result(), signal)) as StoredGraphSnapshot;
     if (field === 'format') {
-      Object.assign(saved, { format: 'unknown' });
+      Object.assign(saved, { format: 'strategl.graph.1' });
     } else {
       Object.assign(saved.version, { [field]: 'stale' });
     }
@@ -195,10 +226,19 @@ it.each(['ports', 'unloaded'])('rejects cached %s before projecting metadata', a
   );
 });
 
+it('does not silently drop topology from a cached wire snapshot', async () => {
+  const saved = (await saveSnapshot(version, 'key', result(), signal)) as StoredGraphSnapshot;
+  Object.assign(saved.payload.snapshot, { branches: [{ mode: 'continuous' }] });
+  const captured = captureSnapshot(saved, version);
+  assert(typeof captured !== 'string');
+  await expect(materializeSnapshot(captured, signal)).rejects.toThrow(/snapshot schema/);
+});
+
 it('stores compact independent wire buffers and restores an identical complete delivery', async () => {
   const artifact = result();
   const key = await fingerprint(source, Prisms, signal);
   const saved = (await saveSnapshot(version, key, artifact, signal)) as StoredGraphSnapshot;
+  expect(saved.format).toBe('strategl.graph.2');
   expect(saved.version).not.toBe(version);
   expect(saved.payload.index.buffer).not.toBe(artifact.index.buffer);
   const transfer = wireTransfers(saved.payload);

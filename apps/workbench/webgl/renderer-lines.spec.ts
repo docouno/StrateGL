@@ -1,13 +1,14 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
-test('draws all ground before drawing corridors across chunk boundaries', async ({ page }) => {
+test('draws all ground before ordered strokes across chunk boundaries', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
     const lab = window.renderLab;
     await lab.ready;
     lab.resize(100, 100);
-    const line = lab.line([[2, 16, 0, 14, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 8, [1, 0, 0, 1]);
+    const span = [[2, 16, 0, 14, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]];
+    const line = lab.line(span, 8, [1, 0, 0, 1]);
     lab.backend.setChunk('first', {
       ...lab.chunk(),
       ground: [{ rectangles: new Float32Array([0, 0, 8, 32]), color: [0, 0, 1, 1] }],
@@ -16,6 +17,7 @@ test('draws all ground before drawing corridors across chunk boundaries', async 
     lab.backend.setChunk('second', {
       ...lab.chunk([], 8, 0),
       ground: [{ rectangles: new Float32Array([0, 0, 8, 32]), color: [0, 1, 0, 1] }],
+      polylines: [{ ...lab.anchoredLine(span, 8, 0, 2).polylines[0]!, color: 'hairline' }],
     });
     const camera = lab.camera('plan', 8, 8, 16);
     return [
@@ -23,7 +25,13 @@ test('draws all ground before drawing corridors across chunk boundaries', async 
       ['second', 'first'],
     ].map((ids) => {
       lab.backend.draw(lab.frame(camera, ids));
-      return [lab.pixel(50, 48), lab.pixel(50, 52), lab.pixel(25, 30), lab.pixel(75, 30)];
+      return [
+        lab.pixel(50, 48),
+        lab.pixel(50, 52),
+        lab.pixel(25, 30),
+        lab.pixel(75, 30),
+        lab.pixel(50, 50),
+      ];
     });
   });
   const expected = [
@@ -32,7 +40,11 @@ test('draws all ground before drawing corridors across chunk boundaries', async 
     [0, 0, 255, 255],
     [0, 255, 0, 255],
   ];
-  expect(proof).toEqual([expected, expected]);
+  // A standalone backend uses hairline as a color, preserving stroke order.
+  expect(proof).toEqual([
+    [...expected, [255, 255, 255, 255]],
+    [...expected, [255, 0, 0, 255]],
+  ]);
 });
 
 for (const mode of ['plan', 'isometric'] as const) {

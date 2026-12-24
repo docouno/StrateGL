@@ -12,9 +12,19 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Placement modes
+
+Open `/?scene=placement-modes&placement=docked&mode=plan&drawer=controls`. Under **Highlight edge**, choose **Cross** to follow `gate.east` through the opening between west and east to `bar.west`. Choose **Inner** to trace the link from the 3×2 marker to the tower within west. Zoom in to compare the thicker shared walls with the passable outer edges. Select west and inspect the opening into the block of direct objects. Its full selection contour lets the wall and opening show through.
+
+Select an object, then change **Placement**. **Separated** leaves space for corridors. **Continuous** joins the ground across siblings. **Docked** marks their shared walls and openings. Each choice [lays out the same graph](graph-layout.md#placement-modes), fits it to the viewport and keeps the selected IDs and requested edge. Switch to **Isometric** to inspect the same layout in another projection. Zoom out to see the summary and back in to recover the detailed route. In Plan, compare Cross across the open field with the turn through the docked portal at `(11, 9.5)`. Inner uses a different portal at `(6.5, 11)` inside west.
+
+Changing placement updates the current URL in place for this preset only. Back and Forward apply the placement stored in each visited URL. Switching to another preset resets placement to **Separated**.
+
+Workbench gives each new local snapshot a distinct `geometryRevision`. It checks the revision and fragment address through [`getTarget()`](picking-and-focus.md) before enabling commands. This preserves IDs when two layouts contain the same objects. If a replacement fails, Workbench keeps the previous map when it can verify its identity. When leaving a diagram, a rejected map restores the sheet, selected steps and traced path. If a listener throws after installation, the controls follow the installed scene and display a notification error.
+
 ## Shared corridors
 
-Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
+Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The lines share the exit and pass on opposite sides of the shelf, crossing the chunk boundary at v = 16 on u = 2.5 and u = 12.5 respectively. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
@@ -28,7 +38,7 @@ Open `/?scene=shared-corridors&mode=plan&drawer=controls`. Turn on **Show questi
 4. Try **Icon** or **Card** and either orientation in both projections. **Details** opens the question and its target list. **External link** makes the question open this guide in a new tab. Reload the page to check the saved position, appearance, action and target IDs.
 5. Turn on **Show lines** and switch between edge highlights **A** and **B**. The orange lines connect the question to its targets. You can still select and pan through them. Zoom out until the line to a target disappears. Click its name under **Targets**, or press Enter or Space on the button. The camera frames that node. Workbench checks its visible center and accessible name before moving keyboard focus to the map. The selection stays put. A status message reports success or explains why the jump failed. Escape cancels a pending jump and leaves the drawer open.
 
-The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record under `strategl.workbench.shared-corridors.question` in local storage on this origin. Turning the question off keeps the record. Lines start off each time you reopen it. An invalid record is ignored until you explicitly edit the question. If the browser denies storage, Workbench warns you and keeps your changes for the page's lifetime.
+The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record under `strategl.workbench.shared-corridors.question` in local storage on this origin. Turning the question off keeps the record. Lines start off each time you reopen the question. If Workbench rejects a scene change, the current map keeps its lines. An invalid record is ignored until you explicitly edit the question. If the browser denies storage, Workbench warns you and keeps your changes for the page's lifetime.
 
 ### How the links follow the map
 
@@ -73,7 +83,7 @@ Use **Read plan** after zooming out. Choosing a step keeps both exits in view wh
 
 Changing the theme or drawer preserves the source. If rendering fails or Workbench loses track of the installed sheet, copy your text from the read-only field in **Controls** before leaving. Leaving the preset discards the text, even when you use browser history. Each visit starts with the original example. The URL never includes your edits. After a rendering failure, reload the page to restart Workbench. See the [accepted syntax and graph limits](plan-diagrams.md#build-a-sheet-from-mermaid-text).
 
-Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared.
+Cancelling while the benchmark loads leaves the path unchanged. Once measurements start, finishing or cancelling restores the last applied sheet and any draft with the path cleared. If the sheet cannot be restored, you can still copy the draft in **Controls**. Choose **Restore scene** to retry with the same revision and draft.
 
 ## Read a routed plan
 
@@ -136,7 +146,9 @@ The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At
 
 The neighboring pair starts centered on the root. The other presets fit the root with 24 CSS pixels of padding. See [summary rules and measurements](spatial-summaries.md).
 
-Switching to a different scene preset clears focus, selection and hover so a reused ID cannot highlight an unrelated object. Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
+Switching to a different scene preset clears focus, selection and hover so a reused ID cannot highlight an unrelated object. Workbench clears these only after the engine accepts the replacement map and before showing its controls. If the engine rejects the map, zooming back in still returns keyboard focus to the original object.
+
+Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
 
 ## Inspect map labels
 
@@ -154,7 +166,8 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `labels-sparse`, `labels-dense`, `labels-regions`, `nested-graph`, `placement-modes`, `shared-corridors`, `mermaid-flowchart`, `routed-plan`, `drakon`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `placement` | `separated`, `continuous`, `docked` on `placement-modes` | `separated` |
 | `mode` | `isometric`, `plan` | `plan` for `mermaid-flowchart`, `routed-plan` and `drakon`, `isometric` otherwise |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
@@ -191,7 +204,7 @@ For an intentional visual change, run `make update-workbench-snapshots`, inspect
 
 Use [M1 verification](m1.md) for combined navigation, displayed startup and transition-enabled frame timing. The Controls benchmark below uses the original direct scene.
 
-**Run benchmark** in Controls starts three fresh 10k warm initializations and five 120-command camera trajectories on the current context. The app closes the drawer and clears interaction highlights for the run, then restores the selected preset and controls with the camera fitted. **Download report** saves the measurements, environment and completion status. A cancelled run retains its completed measurements.
+**Run benchmark** in Controls starts three fresh 10k warm initializations and five 120-command camera trajectories on the current context. The app closes the drawer and clears interaction highlights for the run, then restores the selected preset and controls with the camera fitted. If Workbench cannot reinstall a local scene, it clears the temporary one. Choose **Restore scene** to retry or select another preset. **Download report** saves the measurements, environment and completion status. A cancelled run retains its completed measurements.
 
 A warm initialization spans main-thread graph construction, snapshot packing, scene installation with buffer upload, camera fit and submission of the first frame. Each trajectory reports p50, p95 and maximum intervals between successive successful draw submissions. It also reports CPU frame preparation, runtime frame-start intervals, upload counts and detail level. Submission timing includes main-thread work and scheduling. GPU completion is asynchronous.
 

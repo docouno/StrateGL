@@ -91,9 +91,40 @@ function transfer(input: PlacedScene) {
   return { ...data, world };
 }
 
+it('matches placements to distinct owners across both object tables', () => {
+  const input = { ...scene(), edges: [], routes: [] };
+  const left = input.nodes[0]!;
+  const marker = { ...left, kind: 'fixture' };
+  const placement = input.placements[0]!;
+  // The totals still agree when two objects claim the same placement.
+  expect(() => packScene({ ...input, nodes: [left], landmarks: [marker] })).toThrow(
+    'Duplicate entity ID: left',
+  );
+  expect(() => packScene({ ...input, nodes: [left] })).toThrow('Unexpected placement');
+  expect(() =>
+    packScene({
+      ...input,
+      nodes: [{ ...left, id: 'root' }],
+      placements: [{ ...placement, entityId: 'root' }],
+    }),
+  ).toThrow('Duplicate entity ID: root');
+});
+
+it('resolves edges to owners with no ports and rejects nonexistent ports and owners', () => {
+  const input = scene();
+  const edge = input.edges[0]!;
+  const pack = (source: typeof edge.source) =>
+    packScene({ ...input, edges: [{ ...edge, source }], routes: [] });
+  for (const entityId of ['root', 'right']) {
+    expect(pack({ entityId }).edges[0]!.source).toEqual({ entityId });
+    expect(() => pack({ entityId, portId: 'end' })).toThrow('Unknown edge endpoint');
+  }
+  expect(() => pack({ entityId: 'floor' })).toThrow('Unknown edge endpoint');
+});
+
 it('requires the current scene schema independently of the spatial index schema', () => {
   const data = transfer(scene());
-  expect(data.snapshot.schemaVersion).toBe(4);
+  expect(data.snapshot.schemaVersion).toBe(5);
   expect(data.index.schemaVersion).toBe(1);
   const snapshot = { ...data.snapshot, schemaVersion: 0 } as unknown as SceneSnapshot;
   expect(() => getTransferList(snapshot)).toThrow(RangeError);
@@ -295,20 +326,53 @@ it.each(['nodes', 'landmarks'] as const)(
   'rejects a reused %s record with different dimensions',
   (kind) => {
     const input = scene();
-    const shared = {};
-    const records = input.nodes.map((node, i) => ({
-      ...node,
-      kind: 'fixture',
-      footprint: i ? [1.5, 0.75] : [0.5, 1],
-    }));
-    const rows = records.slice();
-    records.forEach((record, i) => {
-      Object.defineProperty(rows, i, { get: () => Object.assign(shared, record) });
-    });
-    const source = { ...input, nodes: [], landmarks: [] };
-    Object.defineProperty(source, kind, { value: rows });
-    // Reusing the final width would incorrectly accept the first port.
-    expect(() => packScene(source)).toThrow('Changed source identity for left');
+    for (const identity of ['stored', 'getter', 'cached', 'reset']) {
+      const stored = identity === 'stored' || identity === 'reset';
+      const rows = input.nodes.slice();
+      let active = 0;
+      const id = () => input.nodes[active]!.id;
+      const shared = {
+        kind: 'fixture',
+        containerId: 'root',
+        get ports() {
+          return input.nodes[active]!.ports;
+        },
+        get attributes() {
+          if (identity === 'reset') {
+            Object.assign(this, { id: input.nodes[0]!.id });
+          }
+          return {};
+        },
+        get footprint() {
+          if (identity === 'reset') {
+            Object.assign(this, { id: id() });
+          }
+          // A lazy row can cache its ID when it materializes its dimensions.
+          if (identity === 'cached') {
+            Object.defineProperty(this, 'id', { value: id() });
+          }
+          return active ? [1.5, 0.75] : [0.5, 1];
+        },
+      };
+      if (!stored) {
+        Object.defineProperty(shared, 'id', { configurable: true, get: id });
+      }
+      for (let i = 0; i < rows.length; i++) {
+        Object.defineProperty(rows, i, {
+          get() {
+            active = i;
+            if (stored) {
+              Object.assign(shared, { id: id() });
+            }
+            return shared;
+          },
+        });
+      }
+      const source = { ...input, nodes: [], landmarks: [] };
+      Object.defineProperty(source, kind, { value: rows });
+      // Reusing the final width would incorrectly accept the first port.
+      expect(() => packScene(source)).toThrow('Changed source identity for left');
+    }
   },
 );
 

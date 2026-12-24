@@ -3,20 +3,17 @@ import { check, typedArrayLength } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
-import {
-  packTree,
-  RADIX_SORT_THRESHOLD,
-  treeLevelCount,
-  treeNodeCount,
-} from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
+import { sortIndices } from '../viewport/frustum.js';
 import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
+import { Openings, createWallSelection } from './wall-selection.js';
+import { indexPages } from './page-index.js';
+import type { WallPage } from './boundaries.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import type { PyramidCache } from './pyramid-cache.js';
@@ -96,6 +93,7 @@ export interface LodPages {
   readonly summary: SummaryPages;
   readonly ground: readonly (readonly GroundPage[] | undefined)[];
   readonly detail: readonly (readonly DetailPage[] | undefined)[];
+  readonly walls?: ReadonlyMap<number, readonly WallPage[]>;
   readonly lazy?: LazyGraphPages;
   readonly deferred?: DeferredPages;
 }
@@ -108,6 +106,7 @@ export interface LodPageBuilder {
     origin: Float64Array,
     bounds: Bounds,
     page: RenderChunk,
+    contour?: number[],
   ): void;
   addGroundPage(part: number, page: GroundPage): void;
   addTerminal(part: number, page: DetailPage): void;
@@ -126,6 +125,7 @@ export function createLodPages(
   budget: number,
   register: (id: string, page: RenderChunk) => void,
   lazy?: LazyGraphPages,
+  walls?: ReadonlyMap<number, readonly WallPage[]>,
 ): LodPageBuilder {
   const ground: GroundPage[][] = [];
   const detail: DetailPage[][] = [];
@@ -137,6 +137,7 @@ export function createLodPages(
       origin: Float64Array,
       bounds: Bounds,
       page: RenderChunk,
+      contour?: number[],
     ): void {
       const guides = page.polylines!.filter((line) => line.color === 'hairline');
       const grid = guides.length ? id + ':grid' : undefined;
@@ -156,7 +157,11 @@ export function createLodPages(
         grid,
         originU: origin[0]!,
         originV: origin[1]!,
-        perimeter: polylines[0]?.segments,
+        perimeter: contour
+          ? contour.length
+            ? new Float64Array(contour)
+            : undefined
+          : polylines[0]?.segments,
       });
       register(id, { ...page, polylines });
     },
@@ -196,49 +201,15 @@ export function createLodPages(
       (detail[region] ??= []).push({ bounds, plan, coarse, full: { volume: full, decor } });
     },
     finish(summary: SummaryPages): LodPages {
-      return lazy ? { budget, summary, ground, detail, lazy } : { budget, summary, ground, detail };
+      return {
+        budget,
+        summary,
+        ground,
+        detail,
+        ...(lazy && { lazy }),
+        ...(walls?.size && { walls }),
+      };
     },
-  };
-}
-
-// A single ancestor can span thousands of ground or summary pages. Query
-// the widest band once and refine this stable list for pricing and drawing.
-function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
-  const size = pages.length;
-  if (size < RADIX_SORT_THRESHOLD) {
-    return;
-  }
-  const nodes = treeNodeCount(size);
-  const tree = {
-    dimensions: 3 as const,
-    boxes: new Float64Array(nodes * 6),
-    levels: new Uint32Array(treeLevelCount(size)),
-    indices: new Uint32Array(nodes),
-  };
-  const leaves = new Float64Array(size * 6);
-  for (let i = 0; i < size; i++) {
-    const b = pages[i]!.bounds;
-    leaves.set([b.minU, b.minV, b.minZ, b.maxU, b.maxV, b.maxHeightZ], i * 6);
-  }
-  packTree(
-    tree,
-    0,
-    0,
-    size,
-    leaves,
-    new Uint32Array(size),
-    new Uint32Array(size),
-    new Uint32Array(256),
-  );
-  const options = { out: [] as number[], marginCss: 0 };
-  let last = -1;
-  return (camera: ViewportCamera, pass: number, margin: number) => {
-    if (last !== pass) {
-      options.marginCss = margin;
-      queryFrustumLeaves(tree, camera, options);
-      last = pass;
-    }
-    return options.out;
   };
 }
 
@@ -617,6 +588,26 @@ export function createLodFrame(
     return proposal;
   }
 
+  // The outermost selected wrapper is present whenever a descendant
+  // can be drawn. It pays for one shared contour, even under focus.
+  const shared = new Map<readonly string[], string>();
+  let sharedRevision = -1;
+  function ownsOutline(id: string) {
+    const group = highlights.docked?.get(id);
+    if (!group) {
+      return true;
+    }
+    if (sharedRevision !== interaction.selectionRevision) {
+      sharedRevision = interaction.selectionRevision;
+      shared.clear();
+    }
+    let first = shared.get(group);
+    if (first === undefined) {
+      first = group.find((member) => interaction.selected.has(member))!;
+      shared.set(group, first);
+    }
+    return first === id;
+  }
   function selectedCost(part: number, level: number, margin: number) {
     const region = regions[part]!;
     const selected = interaction.selected;
@@ -624,7 +615,9 @@ export function createLodFrame(
       return 0;
     }
     let cost =
-      region.kind === 'primary' && selected.has(region.id) ? outline(region.id, level, margin) : 0;
+      region.kind === 'primary' && selected.has(region.id) && ownsOutline(region.id)
+        ? outline(region.id, level, margin)
+        : 0;
     if (level === SUMMARY) {
       const peak = region.peak;
       if (peak && selected.has(peak.id) && visibleRank(index, camera, peak.rank, margin)) {
@@ -769,7 +762,9 @@ export function createLodFrame(
     return count;
   }
 
+  const walls = pages.walls && createWallSelection(pages.walls, regions, camera, pageCost);
   const prices = {
+    walls,
     cost(part: number, level: number, wide: boolean) {
       const margin = wide ? band : 0;
       return visit(part, level, margin) + selectedCost(part, level, margin);
@@ -911,6 +906,9 @@ export function createLodFrame(
     for (const i of cut.active) {
       count += prices.cost(i, cut.level[i]!, false);
     }
+    if (walls) {
+      count += walls.visit(cut);
+    }
     const part = focusPart(cut);
     const id = representative(cut.level, part);
     if (id !== null) {
@@ -919,7 +917,15 @@ export function createLodFrame(
     return count;
   }
 
-  function collect(cut: Pick<Cut, 'level' | 'active'>, out: string[], grid: string[]) {
+  const mainOpenings = new Openings();
+  const otherOpenings = new Openings();
+  function collect(
+    cut: Pick<Cut, 'level' | 'active'>,
+    out: string[],
+    grid: string[],
+    openings: Openings,
+    edge?: RequestedEdge,
+  ) {
     out.length = blocks.length = grid.length = 0;
     let parts = cut.active;
     if (cut === choice) {
@@ -934,13 +940,15 @@ export function createLodFrame(
     for (const i of parts) {
       visit(i, cut.level[i]!, 0, out, grid);
       if (!ready()) {
-        return;
+        return 0;
       }
     }
+    const delta = walls?.visit(cut, out, edge?.doors, openings) ?? 0;
     for (const id of blocks) {
       out.push(id);
     }
     deferred?.ensure(out, ready);
+    return delta;
   }
 
   function prepend(out: string[], grid: string[]) {
@@ -1017,6 +1025,7 @@ export function createLodFrame(
       pass++;
       stroke = marginCss;
       band = reserveMargin(camera);
+      walls?.begin(pass, stroke, band);
       resetFocus();
       surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
       const prior = probe && sameView(probe) ? probe : undefined;
@@ -1109,14 +1118,15 @@ export function createLodFrame(
         const main = a ? out : blend.chunksB;
         const other = a ? blend.chunksB : out;
         const lines = double ? blend.highlights : main;
+        let otherDelta = 0;
         if (double) {
           lines.length = 0;
-          collect(a ? step!.b : step!.a, other, otherGrid);
+          otherDelta = collect(a ? step!.b : step!.a, other, otherGrid, otherOpenings, edge);
           if (!ready()) {
             return null;
           }
         }
-        collect(view, main, mainGrid);
+        const delta = collect(view, main, mainGrid, mainOpenings, edge);
         if (!ready()) {
           return null;
         }
@@ -1134,10 +1144,21 @@ export function createLodFrame(
           count === activeCost && count <= budget && (!double || secondary <= otherCost),
           'Inconsistent mandatory instance count',
         );
+        let reserveB = otherCost;
         if (edge) {
           edgeStatus = edge.admit(camera, budget - count, view);
           if (edgeStatus === 'shown' || edgeStatus === 'portal') {
-            count += edge.cost;
+            if (count + edge.cost + delta > budget || secondary + otherDelta > budget) {
+              edgeStatus = 'budget';
+            } else {
+              mainOpenings.apply(main);
+              count += edge.cost + delta;
+              if (double) {
+                otherOpenings.apply(other);
+                secondary += otherDelta;
+                reserveB += otherDelta;
+              }
+            }
           }
         }
         for (const layer of OPTIONAL) {
@@ -1150,7 +1171,7 @@ export function createLodFrame(
             if (
               (cost > 0 || extra > 0) &&
               count + cost <= budget &&
-              (!double || otherCost + extra <= budget)
+              (!double || reserveB + extra <= budget)
             ) {
               if (lazy) {
                 for (let i = 0; i < mainGrid.length; i++) {

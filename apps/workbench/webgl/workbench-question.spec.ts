@@ -257,6 +257,40 @@ test('releases the snapshot behind disabled controls after a terminal failure', 
   expect(await installed.evaluate((read) => !!read())).toBe(false);
 });
 
+test('rejects a previous visit even when its IDs, fragments and routes still match', async ({
+  page,
+}) => {
+  const installed = await enterSharedMap(page);
+  const earlier = await installed.evaluateHandle((read) => structuredClone(read()!));
+  await page.mouse.click(562, 606);
+  await button(page, '+ hall').click();
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('placement-modes');
+  await waitIdle(page);
+  await expect(show(page)).toHaveCount(0);
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['hall']);
+  const sameFragment = await earlier.evaluate((snapshot) => {
+    const engine = window.appTrace.engine!;
+    const fragment = snapshot.fragments.at(-1)!;
+    const target = engine.interaction.getTarget(fragment.logicalContainerId);
+    const matches =
+      target?.kind === 'container' &&
+      target.storage === 'snapshot' &&
+      target.fragmentIds[0] === fragment.fragmentId &&
+      target.geometryRevision !== snapshot.geometryRevision;
+    engine.setScene(snapshot, { routing: true, lod: { maxInstances: 512 } });
+    return matches;
+  });
+  expect(sameFragment).toBe(true);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(show(page)).toHaveCount(0);
+  expect(await links(page)).toEqual([]);
+  expect((await saved(page)).targets).toEqual(['hall']);
+});
+
 test('withdraws shared commands if a replacement kept the fragment but dropped routing', async ({
   page,
 }) => {
@@ -436,4 +470,8 @@ test('removes the question switch on terminal disposal', async ({ page }) => {
   await expectContextLoss(page);
   await expect(show(page)).toHaveCount(0);
   await expect(page.getByRole('main')).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await expect(button(page, 'A')).toBeDisabled();
+  await expect(page.getByLabel('Scene preset')).toBeDisabled();
+  await expect(button(page, 'Light')).toBeDisabled();
 });

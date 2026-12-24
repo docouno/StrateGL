@@ -144,6 +144,7 @@ it('ships the same graph through the installed handler and the local runner', as
   installLayoutWorker();
   expect(() => installLayoutWorker()).toThrow();
   const job = await channel.sent.promise;
+  expect(job.format).toBe('strategl.layout.2');
   expect(job.input.edges.from).toEqual(new Uint32Array([0, 5]));
   expect(job.input.edges.to).toEqual(new Uint32Array([1, 3]));
   expect(job.input.edges.weights).toEqual(new Float64Array([3, 1]));
@@ -358,6 +359,23 @@ it.each(['main', 'fallback'])('attaches the input edge table cleanly on %s', asy
   }
 });
 
+it('rejects local placement before starting a worker or main-thread layout', async () => {
+  const factory = vi.fn(new Channel().factory);
+  const select = vi.fn(() => 'separated');
+  for (const create of [factory, undefined]) {
+    for (const value of [select, 'continuous', null]) {
+      const read = vi.fn(() => value);
+      const layout = Object.defineProperty({ gap: 1 }, 'placementMode', { get: read });
+      const result = open(create, { layout });
+      expect(result.events).toEqual(['failed']);
+      expect(await result.done).toMatch(/placementMode/);
+      expect(read).toHaveBeenCalledOnce();
+    }
+  }
+  expect(select).not.toHaveBeenCalled();
+  expect(factory).not.toHaveBeenCalled();
+});
+
 it('preserves inherited layout options and ignores unrelated fields during transfer', async () => {
   class Options {
     get minFreeSlots() {
@@ -506,7 +524,7 @@ it.each(['factory', 'missing', 'error', 'messageerror', 'protocol', 'timeout', '
       expect(result.events).toEqual(['worker']);
       vi.advanceTimersByTime(1);
     } else if (mode === 'protocol') {
-      channel.emit({ type: 'ready', format: 'wrong' });
+      channel.emit({ type: 'ready', format: 'strategl.layout.1' });
     } else {
       channel.dispatchEvent(new Event(mode));
     }

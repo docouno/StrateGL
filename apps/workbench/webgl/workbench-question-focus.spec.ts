@@ -29,7 +29,7 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   expect(active).not.toContain('hall');
   await page.mouse.click(640, 360);
   await waitIdle(page);
-  expect((await frame(page)).selection).toEqual(['map/1/lower']);
+  expect((await frame(page)).selection).toEqual(['lower']);
   await button(page, 'Focus hall').press('Space');
   await expect(page.locator('.question-message')).toHaveText('Focused hall.');
   await waitIdle(page);
@@ -43,7 +43,7 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
         ?.getAttribute('aria-label'),
     );
   expect(await label()).toContain('hall');
-  expect(current).toMatchObject({ selection: ['map/1/lower'], focusedId: 'hall' });
+  expect(current).toMatchObject({ selection: ['lower'], focusedId: 'hall' });
   await button(page, 'Focus hall').click();
   await expect(surface).toBeFocused();
   expect(await label()).toContain('hall');

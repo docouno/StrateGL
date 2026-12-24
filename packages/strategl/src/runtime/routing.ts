@@ -3,6 +3,7 @@ import { assertObjectAttached } from '../interaction/target-index.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
 import { routeEdgePath } from '../layout/edge-router.js';
+import type { LayoutContact } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import type { Bounds } from '../layout/snapshot.js';
 import type { RenderBackend } from '../render/backend.js';
@@ -25,6 +26,7 @@ export interface RequestedEdge {
   release(backend: RouteBackend): void;
   readonly edgeId: string;
   readonly cost: number;
+  readonly doors?: ReadonlySet<LayoutContact>;
   anchors: RouteAnchors | undefined;
   admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
   append(out: string[]): void;
@@ -74,28 +76,34 @@ export function prepareHighlight(
   edgeId: string,
   budget: number,
 ): RequestedEdge {
-  const { edgeId: resolvedId, sourceId, targetId, route } = routeEdgePath(routing, edgeId);
+  const { edgeId: resolvedId, sourceId, targetId, route, doors } = routeEdgePath(routing, edgeId);
   const blocked = !route;
   const source = endpointBounds(routing, index, sourceId);
   const target = endpointBounds(routing, index, targetId);
   const sliced = route ? routeSections(route, routing.origin, budget) : undefined;
   const cost = sliced?.cost ?? 0;
-  return routePages(resolvedId, sliced, (camera, available, view) => {
-    if (blocked) {
-      return 'blocked';
-    }
-    const visible =
-      intersects(camera, source) &&
-      intersects(camera, target) &&
-      (!view ||
-        (!view.targets.unsupported &&
-          revealed(sourceId, index, view) &&
-          revealed(targetId, index, view)));
-    if (!visible) {
-      return 'hidden';
-    }
-    return cost > available ? 'budget' : 'shown';
-  });
+  return routePages(
+    resolvedId,
+    sliced,
+    (camera, available, view) => {
+      if (blocked) {
+        return 'blocked';
+      }
+      const visible =
+        intersects(camera, source) &&
+        intersects(camera, target) &&
+        (!view ||
+          (!view.targets.unsupported &&
+            revealed(sourceId, index, view) &&
+            revealed(targetId, index, view)));
+      if (!visible) {
+        return 'hidden';
+      }
+      return cost > available ? 'budget' : 'shown';
+    },
+    undefined,
+    doors,
+  );
 }
 
 /** Reprice against the mandatory rows of this specific cut before uploading.
@@ -147,6 +155,7 @@ function routePages(
   sliced: ReturnType<typeof routeSections> | undefined,
   admit: RequestedEdge['admit'],
   anchors?: RequestedEdge['anchors'],
+  doors?: readonly LayoutContact[],
 ): RequestedEdge {
   let pending = sliced?.cells;
   const overlay = createRouteOverlay();
@@ -155,6 +164,7 @@ function routePages(
     cost: sliced?.cost ?? 0,
     admit,
     anchors,
+    ...(doors?.length ? { doors: new Set(doors) } : {}),
     install(backend, isCurrent) {
       if (!pending) {
         return;

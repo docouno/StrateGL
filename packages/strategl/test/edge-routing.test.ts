@@ -3,103 +3,14 @@ import {
   createEdgeRouter,
   layoutGraph,
   type Edge,
-  type EdgeEnd,
   type EdgeRouter,
   type GraphLayout,
   type LayoutGraph,
-  type Point,
+  type PlacementMode,
   type Port,
 } from '../src/layout.js';
 
-interface Box extends Point {
-  spanU: number;
-  spanV: number;
-}
-
-// Classify each rectangle by containment alone, independently of the routing tree.
-// A container endpoint and all coincident wrappers are obstacles, even for its own path.
-function surrounds(box: Box, child: Box) {
-  return (
-    child.u > box.u &&
-    child.v > box.v &&
-    child.u + child.spanU < box.u + box.spanU &&
-    child.v + child.spanV < box.v + box.spanV
-  );
-}
-
-function crossesInterior(box: Box, a: Point, b: Point) {
-  return (
-    Math.min(a.u, b.u) < box.u + box.spanU &&
-    Math.max(a.u, b.u) > box.u &&
-    Math.min(a.v, b.v) < box.v + box.spanV &&
-    Math.max(a.v, b.v) > box.v
-  );
-}
-
-function checkGeometry({ scene, leaves }: GraphLayout, edge: Edge, points: readonly Point[]) {
-  expect(points.length).toBeGreaterThan(1);
-  let horizontal: boolean | undefined;
-  for (const [i, p] of points.entries()) {
-    if (!Number.isFinite(p.u) || !Number.isFinite(p.v)) {
-      throw new Error('Non-finite point');
-    }
-    if (i > 0) {
-      const prev = points[i - 1]!;
-      const alongU = prev.v === p.v;
-      if (alongU === (prev.u === p.u) || alongU === horizontal) {
-        throw new Error('Expected nonzero orthogonal spans with turns');
-      }
-      horizontal = alongU;
-    }
-  }
-
-  const objects = [...scene.nodes, ...scene.landmarks].map((n) => {
-    const [spanU, spanV] = n.footprint ?? [1, 1];
-    const placement = scene.placements.find((p) => p.entityId === n.id)!;
-    return { ...placement, spanU, spanV, ports: n.ports };
-  });
-  function checkEnd({ entityId, portId }: EdgeEnd, p: Point, next: Point) {
-    const box =
-      objects.find((o) => o.entityId === entityId) ??
-      scene.fragments.find((f) => f.logicalContainerId === entityId)!;
-    const port =
-      portId === undefined
-        ? { side: 'vMin' as const, u: box.spanU / 2, v: 0 }
-        : box.ports!.find((candidate) => candidate.id === portId)!;
-    expect(p).toEqual({ u: box.u + port.u, v: box.v + port.v });
-    const side = next.u < p.u ? 'uMin' : next.u > p.u ? 'uMax' : next.v < p.v ? 'vMin' : 'vMax';
-    expect(side, 'port normal').toBe(port.side);
-    return box;
-  }
-  const source = checkEnd(edge.source, points[0]!, points[1]!);
-  const target = checkEnd(edge.target, points.at(-1)!, points.at(-2)!);
-
-  for (const box of [...objects, ...scene.fragments, ...leaves]) {
-    const from = surrounds(box, source);
-    const to = surrounds(box, target);
-    const path = to && !from ? points.toReversed() : points;
-    let start = 1;
-    if (from || to) {
-      const exit = path.findIndex((p) => !crossesInterior(box, p, p));
-      if (from && to) {
-        expect(exit, 'left a common ancestor').toBe(-1);
-        continue;
-      }
-      // A folded span can cross a portal without a vertex on the boundary.
-      expect(exit).toBeGreaterThan(0);
-      const a = path[exit - 1]!;
-      const b = path[exit]!;
-      expect([a.u, b.u]).toEqual([box.u + 0.5, box.u + 0.5]);
-      expect(b.v).toBeLessThanOrEqual(box.v);
-      start = exit + 1;
-    }
-    for (let i = start; i < path.length; i++) {
-      if (crossesInterior(box, path[i - 1]!, path[i]!)) {
-        throw new Error(`${edge.id} crosses obstacle at (${box.u}, ${box.v})`);
-      }
-    }
-  }
-}
+import { checkGeometry, metrics, reference } from './route-oracle.js';
 
 const root = { id: 'r', parentId: null };
 const tight = { gap: 1, padding: 1, reserveRatio: 0, minFreeSlots: 0 };
@@ -129,9 +40,9 @@ function routed(router: EdgeRouter, e: Edge) {
   return result.route.points;
 }
 
-function checkBothWays(layout: GraphLayout, router: EdgeRouter, e: Edge) {
+function checkBothWays(layout: GraphLayout, router: EdgeRouter, e: Edge, input?: LayoutGraph) {
   const points = routed(router, e);
-  checkGeometry(layout, e, points);
+  checkGeometry(layout, e, points, input);
   expect(routed(router, reverse(e))).toEqual(points.toReversed());
   return points;
 }
@@ -169,8 +80,10 @@ it('leaves the named side at a corner and folds a loop without losing its entran
   const wrongSide = checkBothWays(layout, router, north);
   expect(() => checkGeometry(layout, west, wrongSide)).toThrow('port normal');
   checkBothWays(layout, router, loop);
+  expect(reference(layout, loop)).toBe(5);
   for (const e of blocked) {
     expect(router.route(e.id)).toStrictEqual({ status: 'blocked', edge: e });
+    expect(reference(layout, e)).toBe(Infinity);
   }
 });
 
@@ -316,7 +229,7 @@ it('keeps parallel edges and shared branches distinct on a frozen mixed layout',
   const original = checkBothWays(layout, router, first);
   const before = structuredClone(original);
   const branch = checkBothWays(layout, router, second);
-  expect(branch.slice(0, 4)).toEqual(before.slice(0, 4));
+  expect(branch[0]).toEqual(before[0]);
   expect(branch.at(-1)).not.toEqual(before.at(-1));
   checkBothWays(layout, router, marker);
   checkBothWays(layout, router, between);
@@ -429,7 +342,7 @@ it('blocks lost offsets without poisoning representable edges', () => {
   checkBothWays(layout, router, ordinary);
 });
 
-it('checks half-lanes before folding a retrace between facing ports', () => {
+it('uses a visible straight span even when unused turns would round away', () => {
   // Keep the obstacle between the two endpoints during weighted placement.
   const e = { ...edge('across', 'a', 'b', 'out', 'in'), weight: 0 };
   const graph: LayoutGraph = {
@@ -446,10 +359,13 @@ it('checks half-lanes before folding a retrace between facing ports', () => {
     { u: 3, v: 1 },
   ]);
   const distant = layoutGraph(graph, { ...tight, origin: { u: 0, v: 2 ** 52 } });
-  expect(createEdgeRouter(distant).route(e.id)).toStrictEqual({ status: 'blocked', edge: e });
+  expect(routed(createEdgeRouter(distant), e)).toEqual([
+    { u: 2, v: 2 ** 52 + 1 },
+    { u: 3, v: 2 ** 52 + 1 },
+  ]);
 });
 
-it('blocks a folded span in both directions when only one order loses the seam parameter', () => {
+it('finds another path when a folded span loses the reverse seam parameter', () => {
   const e = edge('seam', 'a', 'b', 'near');
   const layout = layoutGraph(
     {
@@ -468,9 +384,16 @@ it('blocks a folded span in both directions when only one order loses the seam p
     tight,
   );
   const router = createEdgeRouter(layout);
-  for (const candidate of layout.scene.edges) {
-    expect(router.route(candidate.id)).toStrictEqual({ status: 'blocked', edge: candidate });
-  }
+  const path = checkBothWays(layout, router, e);
+  expect(path.some((p) => p.v === 91.5)).toBe(true);
+  expect(() =>
+    checkGeometry(layout, e, [
+      path[0]!,
+      { u: path[0]!.u, v: 0.5 },
+      { u: 49, v: 0.5 },
+      path.at(-1)!,
+    ]),
+  ).toThrow('lost chunk cut');
 });
 
 it('blocks a loop whose distinct world endpoints coincide in their only chunk', () => {
@@ -498,6 +421,7 @@ it('blocks a loop whose distinct world endpoints coincide in their only chunk', 
   checkGeometry(layout, ordinary, routed(router, ordinary));
   for (const candidate of [loop, reverse(loop)]) {
     expect(router.route(candidate.id)).toStrictEqual({ status: 'blocked', edge: candidate });
+    expect(reference(layout, candidate)).toBe(Infinity);
   }
 });
 
@@ -564,8 +488,8 @@ it('checks the actual local cut when the reverse parameter is just below one', (
       { ...b, footprint: [3, 60], ports: [north('far', 2.8)] },
     ],
     -15,
-    [],
     [edge('cut', 'a', 'b', 'near', 'far')],
+    [],
   );
 });
 
@@ -578,6 +502,43 @@ it('distinguishes a loop only if the packed endpoint words differ', () => {
     [edge('collapsed', 'a', 'a', 'a', 'b')],
   );
 });
+
+it.each([0.1000000000000003, 0.1000000000000005])(
+  'checks a middle span inside a single chunk at port offset %s',
+  (u) => {
+    const e = { ...edge('near', 'a', 'd', 'out', 'in'), weight: 0 };
+    const layout = layoutGraph(
+      {
+        containers: [root],
+        nodes: [
+          { ...a, ports: [{ id: 'out', side: 'vMax', u: 0.1, v: 1, z: 0 }] },
+          b,
+          { ...b, id: 'c' },
+          { ...b, id: 'd', ports: [north('in', u)] },
+        ],
+        landmarks: [],
+        edges: [e, reverse(e)],
+      },
+      tight,
+    );
+    const points = checkBothWays(layout, createEdgeRouter(layout), e);
+    const candidate = [
+      { u: 1.1, v: 2 },
+      { u: 1.1, v: 2.5 },
+      { u: 1 + u, v: 2.5 },
+      { u: 1 + u, v: 3 },
+    ];
+    if (u === 0.1000000000000003) {
+      expect(() => checkGeometry(layout, e, candidate)).toThrow('collapsed chunk span');
+      expect(metrics(points)).toEqual([9, 6]);
+    } else {
+      expect(points).toEqual(candidate);
+    }
+    const [length, bends] = metrics(points);
+    expect(reference(layout, e)).toBe(length + bends);
+    expect(reference(layout, reverse(e))).toBe(length + bends);
+  },
+);
 
 it('blocks distinct high words whose low words restore the same endpoint', () => {
   const mid = 0.5 + 2 ** -24;
@@ -592,4 +553,93 @@ it('blocks distinct high words whose low words restore the same endpoint', () =>
     [edge('distinct', 'a', 'a', 'a', 'c')],
     [edge('tie', 'a', 'a', 'a', 'b')],
   );
+});
+
+it.each([0, 1, 2, 3, 4, 5])(
+  'routes every object pair through the correct faces in both directions on map %i',
+  (seed) => {
+    // Start with a square grid, including diagonal corner contacts. Then vary shelf
+    // lengths, direct blocks, depth and reserve while retaining an exact wrapper.
+    const containers = [
+      { id: 'leaf', parentId: 'c0' },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        id: 'c' + i,
+        parentId: !seed || i < 6 ? 'r' : i < 8 ? 'c1' : 'c6',
+      })),
+      root,
+    ];
+    const owners = containers.filter(({ id }) => id !== 'c0' && id !== (seed ? 'c2' : 'r'));
+    const objects = owners.map(({ id }, i) => {
+      const width = seed && i % 2 === 0 ? 1 + ((i + seed) % 4) : 1;
+      const height = seed && i % 3 !== 2 ? 1 + ((i * 3 + seed) % 5) : 1;
+      return {
+        id: 'n' + i,
+        containerId: id,
+        footprint: [width, height] as const,
+        ports: faces(width, height),
+      };
+    });
+    const pairs = objects.flatMap((source, i) =>
+      objects
+        .slice(i + 1)
+        .map((target, j) =>
+          edge(
+            source.id + '-' + target.id,
+            source.id,
+            target.id,
+            source.ports[(seed + j) % source.ports.length]!.id,
+            target.ports[(seed + i) % target.ports.length]!.id,
+          ),
+        ),
+    );
+    const graph = {
+      containers,
+      nodes: objects.slice(1),
+      landmarks: [{ ...objects[0]!, kind: 'fixture' }],
+      edges: [...pairs, ...pairs.map(reverse)],
+    };
+    const modes: PlacementMode[] = ['separated', 'continuous', 'docked'];
+    const parents = ['r', 'c1', 'c6'];
+    for (const mode of [...modes, 'mixed'] as const) {
+      const layout = layoutGraph(graph, {
+        ...tight,
+        minFreeSlots: seed % 3,
+        origin: { u: 16 - seed, v: -32 + seed },
+        placementMode: ({ id }) =>
+          mode === 'mixed' ? modes[(seed + parents.indexOf(id)) % modes.length]! : mode,
+      });
+      const router = createEdgeRouter(layout);
+      for (const e of pairs) {
+        checkBothWays(layout, router, e, graph);
+      }
+    }
+  },
+);
+
+it('rejects a straight shortcut through a closed wall even with matching port normals', () => {
+  const e = edge('wall', 'x', 'y', 'out', 'in');
+  const layout = layoutGraph(
+    {
+      containers: [root, { id: 'a', parentId: 'r' }, { id: 'b', parentId: 'r' }],
+      nodes: [
+        {
+          id: 'x',
+          containerId: 'a',
+          footprint: [1, 3],
+          ports: [{ id: 'out', side: 'uMax', u: 1, v: 1, z: 0 }],
+        },
+        {
+          id: 'y',
+          containerId: 'b',
+          footprint: [1, 3],
+          ports: [{ id: 'in', side: 'uMin', u: 0, v: 1, z: 0 }],
+        },
+      ],
+      landmarks: [],
+      edges: [e, reverse(e)],
+    },
+    { ...tight, placementMode: () => 'docked' },
+  );
+  const points = checkBothWays(layout, createEdgeRouter(layout), e);
+  expect(() => checkGeometry(layout, e, [points[0]!, points.at(-1)!])).toThrow('boundary crossing');
 });

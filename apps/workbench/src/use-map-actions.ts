@@ -8,6 +8,7 @@ import type {
   PyramidNavigation,
   PyramidRevealResult,
 } from 'strategl';
+import { observe } from './observations.js';
 
 const feedback: Record<PyramidRevealResult, string> = {
   focused: 'Map target focused.',
@@ -141,7 +142,7 @@ export function useMapActions(navigation: PyramidNavigation | null) {
     revealRef.current = request;
     setState((previous) => ({ ...previous, status: 'Finding target…' }));
     const finish = (result: PyramidRevealResult) => {
-      window.__observeWorkbench?.({ type: 'reveal', id, result });
+      observe({ type: 'reveal', id, result });
       if (revealRef.current !== request) {
         return;
       }

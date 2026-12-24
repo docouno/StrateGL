@@ -70,7 +70,8 @@ export class Opening {
       this.source = undefined;
       return;
     }
-    const { input, layout, onSnapshot, initialSnapshot } = value;
+    const layout = captureLayout(value.layout);
+    const { input, onSnapshot, initialSnapshot } = value;
     check(!!input && typeof input === 'object', 'Missing graph input');
     prepare(input);
     check(
@@ -84,7 +85,7 @@ export class Opening {
     this.source = {
       input,
       version: this.version,
-      ...(layout === undefined ? {} : { layout: captureLayout(layout) }),
+      layout,
       ...(onSnapshot === undefined ? {} : { onSnapshot }),
       ...(workerFactory === undefined ? {} : { workerFactory }),
     };

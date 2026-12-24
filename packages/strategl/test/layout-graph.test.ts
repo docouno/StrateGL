@@ -8,14 +8,17 @@ import {
 } from '../src/index.js';
 import {
   buildSpatialIndex,
+  createEdgeRouter,
+  type Container,
   layoutGraph,
   packScene,
   type LayoutGraph,
   type LayoutOptions,
   type Footprint,
 } from '../src/layout.js';
+import { nested, port, root } from './nested-fixture.js';
+import { checkGeometry, metrics } from './route-oracle.js';
 
-const root = { id: 'root', parentId: null };
 function flat(count = 0, sizes: Footprint[] = []): LayoutGraph {
   return {
     containers: [root],
@@ -30,31 +33,6 @@ function flat(count = 0, sizes: Footprint[] = []): LayoutGraph {
   };
 }
 const noReserve = { reserveRatio: 0, minFreeSlots: 0 };
-const port = { id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 } as const;
-const nested: LayoutGraph = {
-  containers: [
-    root,
-    { id: 'wrap', parentId: 'root' },
-    { id: 'other', parentId: 'root' },
-    { id: 'inner', parentId: 'wrap' },
-  ],
-  nodes: [
-    { id: 'direct', containerId: 'root' },
-    { id: 'inside', containerId: 'inner', footprint: [3, 1] as const },
-    { id: 'peer', containerId: 'other' },
-  ].map((node) => ({ ...node, ports: [port], attributes: { metric: 0 } })),
-  landmarks: [{ id: 'marker', kind: 'fixture', containerId: 'root', footprint: [3, 2] }],
-  edges: [
-    {
-      id: 'cross',
-      source: { entityId: 'direct', portId: 'entry' },
-      target: { entityId: 'peer', portId: 'entry' },
-      directed: true,
-      weight: 2.5,
-      metadata: { label: 'sample' },
-    },
-  ],
-};
 
 it('packs and picks original entities and deepest ground through both projections', () => {
   const { scene, leaves } = layoutGraph(nested);
@@ -205,6 +183,25 @@ it('uses the checked layout values throughout the tree', () => {
   expect([uReads, reserveReads]).toEqual([1, 1]);
 });
 
+it('captures both origin coordinates before the next option reuses the point', () => {
+  function options(u: number) {
+    const point = { u, v: -2 };
+    return {
+      get origin() {
+        return point;
+      },
+      get placementMode() {
+        point.u = 0;
+        point.v = 0;
+        return () => 'docked' as const;
+      },
+    };
+  }
+  const expected = layoutGraph(nested, { origin: { u: 7, v: -2 }, placementMode: () => 'docked' });
+  expect.soft(layoutGraph(nested, options(7))).toEqual(expected);
+  expect(() => layoutGraph(nested, options(0.5))).toThrow('origin.u');
+});
+
 it('keeps 10,000 wrappers coincident and leaves the first branching profile unchanged', () => {
   const wrappers = Array.from({ length: 10000 }, (_, i) => ({
     id: 'w' + i,
@@ -257,4 +254,123 @@ it('rejects unsafe dimensions and chunk counts before allocating any cells', () 
   }
   expect(() => layoutGraph(flat(0, [[2 ** 30, 2 ** 30]]))).toThrow('chunk count');
   expect(layoutGraph(flat(0, [[0xffff_ffff, 1]])).leaves[0]!.spanU).toBe(0x1_0000_0001);
+});
+
+it('routes the nested example through free separated lanes by default', () => {
+  const layout = layoutGraph(nested);
+  expect(layout).toEqual(layoutGraph(nested, { placementMode: () => 'separated' }));
+  expect(layout.branches).toEqual([{ parentId: 'p:root', mode: 'separated', contacts: [] }]);
+  const result = createEdgeRouter(layout).route('cross');
+  if (result.status !== 'routed') {
+    throw new Error('Unroutable example');
+  }
+  expect(result.edge).toEqual(nested.edges[0]);
+  expect(result.route.edgeId).toBe('cross');
+  const { points } = result.route;
+  expect(points[0]).toEqual({ u: 3.5, v: 6 });
+  expect(points.at(-1)).toEqual({ u: 3.5, v: 22 });
+  checkGeometry(layout, result.edge, points, nested);
+  const [length, turns] = metrics(points);
+  expect(length).toBeLessThanOrEqual(21);
+  expect(turns).toBeLessThanOrEqual(4);
+});
+
+it('captures only real branch decisions, in source sibling order, after validating the tree', () => {
+  const graph = {
+    ...nested,
+    containers: [
+      { id: 'empty', parentId: 'other' },
+      { id: 'other', parentId: 'root', ports: [port] },
+      { id: 'inner', parentId: 'wrap' },
+      { id: 'wrap', parentId: 'root' },
+      { id: 'bottom', parentId: 'inner' },
+      root,
+    ],
+  };
+  let reads = 0;
+  const calls: string[] = [];
+  const layout = layoutGraph(graph, {
+    get placementMode() {
+      reads++;
+      return (parent: Container) => {
+        expect(Object.isFrozen(parent)).toBe(true);
+        expect(Object.keys(parent).sort()).toEqual(['id', 'parentId']);
+        calls.push(parent.id);
+        return parent.id === 'root' ? ('docked' as const) : ('continuous' as const);
+      };
+    },
+  });
+  expect(layout.branches.map((b) => [b.parentId, b.mode])).toEqual([
+    ['p:root', 'docked'],
+    ['p:other', 'continuous'],
+    ['p:inner', 'continuous'],
+  ]);
+  packScene(layout);
+  createEdgeRouter(layout).route('cross');
+  expect(reads).toBe(1);
+  expect(calls).toEqual(['root', 'other', 'inner']);
+  const reject = () => {
+    throw new Error('selector failed');
+  };
+  expect(() =>
+    layoutGraph({ ...graph, containers: graph.containers.slice(0, -1) }, { placementMode: reject }),
+  ).toThrow(/parent|root/i);
+  expect(() => layoutGraph(graph, { placementMode: reject })).toThrow('selector failed');
+  for (const bad of [null, 'docked', 1]) {
+    expect(() => layoutGraph(flat(), { placementMode: bad as never })).toThrow(/placementMode/);
+  }
+  const thenable = {
+    get then() {
+      throw new Error('Unexpected thenable access');
+    },
+  };
+  for (const bad of [
+    null,
+    undefined,
+    'gapless',
+    thenable,
+    Promise.resolve('continuous'),
+    Promise.reject(new Error('async failure')),
+  ]) {
+    expect(() =>
+      layoutGraph(graph, { placementMode: (p) => (p.id === 'inner' ? (bad as never) : 'docked') }),
+    ).toThrow(/inner/);
+  }
+});
+
+it('observes invalid promises without forwarding values or reading host methods', async () => {
+  const graph = {
+    ...flat(),
+    containers: [root, { id: 'a', parentId: 'root' }, { id: 'b', parentId: 'root' }],
+  };
+  let reads = 0;
+  function unexpected() {
+    reads++;
+    throw new Error('Unexpected access');
+  }
+  class HostPromise extends Promise<never> {}
+  Reflect.defineProperty(HostPromise.prototype, 'catch', { get: unexpected });
+  const result = {};
+  const fulfilled = Promise.resolve(result);
+  Object.defineProperty(result, 'then', { get: unexpected });
+  for (const value of [result, fulfilled, HostPromise.reject(new Error('Rejected'))]) {
+    expect(() => layoutGraph(graph, { placementMode: () => value as never })).toThrow(
+      'Invalid placementMode for root',
+    );
+  }
+  await Promise.resolve();
+  expect(reads).toBe(0);
+});
+
+it('rejects a fixed container port displaced from its side by a change in placement', () => {
+  const containers = [root, { id: 'a', parentId: 'root' }, { id: 'b', parentId: 'root' }];
+  const graph = { ...flat(), containers };
+  const { spanV } = layoutGraph(graph).scene.fragments[0]!;
+  const ports = [{ ...port, side: 'vMax' as const, v: spanV }];
+  const source = { ...graph, containers: [{ ...root, ports }, ...containers.slice(1)] };
+  expect(layoutGraph(source).scene.fragments[0]!.ports).toEqual(ports);
+  for (const mode of ['docked', 'continuous'] as const) {
+    expect(() => layoutGraph(source, { placementMode: () => mode })).toThrow(/port/i);
+    expect(() => layoutGraph(graph, { placementMode: () => mode, gap: 0 })).toThrow(/gap/);
+  }
 });

@@ -26,6 +26,8 @@ Routes exit at the upper edge midpoint. Local routes share horizontal lanes and 
 
 ## Route results
 
+These measurements predate [leaf-local slot assignment](graph-layout.md#weighted-placement-and-progressive-opening). Running the commands with the current package can change object positions, path lengths and segment counts.
+
 Each pair gives **ADR shelf / layoutGraph**. Local length adds a third value for the same public layout with all weights set to zero. This control retains the original arcs for measurement. Fill is occupied footprint area as a percentage of the entire root. Lengths are means in world units. Segments count all expanded routes before chunk splitting.
 
 | Graph | Root area | Fill % | Local length | Cross-leaf length | Segments |

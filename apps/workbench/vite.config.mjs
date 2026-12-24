@@ -16,7 +16,7 @@ function precomputedMap() {
     const files = new Map();
     const graph = precomputedGraph();
     const locations = new Map();
-    const version = { source: 'workbench', view: 'prisms', data: '3', access: 'all', layout: '1' };
+    const version = { source: 'workbench', view: 'prisms', data: '3', access: 'all', layout: '2' };
     const names = new Map([
       ['R', { text: 'Haven', priority: 1 }],
       ['A', { text: 'South', priority: 1 }],

@@ -1,4 +1,5 @@
 import type { DebugFlags, ViewMode, WorldTheme } from 'strategl';
+import type { PlacementMode } from 'strategl/layout';
 
 export const sceneLabels = {
   'prisms-100': 'Prisms 100',
@@ -8,6 +9,7 @@ export const sceneLabels = {
   'labels-dense': 'Labels · Dense map',
   'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
+  'placement-modes': 'Placement modes',
   'shared-corridors': 'Shared corridors',
   'mermaid-flowchart': 'Mermaid · Flowchart',
   'routed-plan': 'Routed plan · Decision and merge',
@@ -22,6 +24,7 @@ export const sceneLabels = {
   'lod-flat-100k': 'LOD · Flat 100k',
   'far-coords': 'Far coordinates · ±1e6',
 };
+export const placements = ['separated', 'continuous', 'docked'] as const;
 export type ScenePreset = keyof typeof sceneLabels;
 type PlanPreset = 'routed-plan' | 'mermaid-flowchart' | 'drakon';
 
@@ -38,6 +41,7 @@ const debugKeys = ['footprint', 'ports', 'origin'] as const;
 
 export interface Settings {
   readonly scene: ScenePreset;
+  readonly placement: PlacementMode;
   readonly mode: ViewMode;
   readonly pack: 'prisms';
   readonly drawer: 'closed' | 'assets' | 'controls';
@@ -54,6 +58,7 @@ export interface Settings {
 
 export const defaultSettings: Settings = {
   scene: 'prisms-10k',
+  placement: 'separated',
   mode: 'isometric',
   pack: 'prisms',
   drawer: 'closed',
@@ -101,6 +106,10 @@ export function parseSettings(search: string): Settings {
   const scene = choice('scene', scenes, defaultSettings.scene);
   return {
     scene,
+    placement:
+      scene === 'placement-modes'
+        ? choice('placement', placements, defaultSettings.placement)
+        : defaultSettings.placement,
     mode: isPlan(scene) ? 'plan' : choice('mode', ['isometric', 'plan'], defaultSettings.mode),
     pack: 'prisms',
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
@@ -134,6 +143,9 @@ function encode(value: Settings[keyof Settings]): string {
 export function serializeSettings(settings: Settings): string {
   const params = new URLSearchParams();
   for (const key of Object.keys(defaultSettings) as (keyof Settings)[]) {
+    if (key === 'placement' && settings.scene !== 'placement-modes') {
+      continue;
+    }
     const value = encode(key === 'mode' && isPlan(settings.scene) ? 'plan' : settings[key]);
     if (value !== encode(defaultSettings[key])) {
       params.set(key, value);

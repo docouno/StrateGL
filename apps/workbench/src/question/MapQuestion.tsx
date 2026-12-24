@@ -7,7 +7,6 @@ import './question.css';
 
 interface Props {
   session: WorkbenchSession;
-  visit: QuestionVisit;
   store: QuestionStore;
   tools: HTMLDivElement | null;
   footer: HTMLDivElement | null;
@@ -17,10 +16,39 @@ interface Props {
 const documentation = 'https://github.com/docouno/StrateGL/blob/main/docs/workbench.md';
 const title = 'Check deadlines';
 
-export function MapQuestion({ session, visit, store, tools, footer, revealMap }: Props) {
+export function MapQuestion({ visit, ...props }: Props & { visit: QuestionVisit | undefined }) {
+  // An attempted scene change withdraws commands before it can be rejected.
+  // Remember only the visit number so its lines can return on rollback.
+  const [linesFor, setLinesFor] = useState<number | null>(null);
+  return visit ? (
+    <QuestionView
+      {...props}
+      key={visit.id}
+      visit={visit}
+      lines={linesFor === visit.id}
+      setLines={(show) => setLinesFor(show ? visit.id : null)}
+    />
+  ) : null;
+}
+
+interface ViewProps extends Props {
+  visit: QuestionVisit;
+  lines: boolean;
+  setLines: (show: boolean) => void;
+}
+
+function QuestionView({
+  session,
+  visit,
+  store,
+  tools,
+  footer,
+  revealMap,
+  lines,
+  setLines,
+}: ViewProps) {
   const [{ question, warning }, setRecord] = useState(() => store.read(visit.anchors.has));
   const { enabled, targets, column, placement, orientation, size, action } = question;
-  const [lines, setLines] = useState(false);
   const [message, setMessage] = useState('');
   const [available, setAvailable] = useState<Availability>({ ready: false, add: null, mode: null });
   const layer = useRef<HTMLDivElement>(null);

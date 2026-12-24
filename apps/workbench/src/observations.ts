@@ -29,6 +29,8 @@ export type WorkbenchObservation =
       type: 'scene';
       preset: ScenePreset;
       nested?: PlacedScene;
+      placement?: Settings['placement'];
+      geometryRevision?: number;
       revision?: Plan['revision'];
       diagram?: Plan['diagram'];
       /** Complete host input, including names hidden by the Labels control. */
@@ -60,8 +62,21 @@ declare global {
   }
 }
 
+// A harness failure must remain visible without rejecting a scene the
+// engine has already installed or interrupting its remaining notifications.
+export function observe(event: WorkbenchObservation) {
+  try {
+    window.__observeWorkbench?.(event);
+  } catch (error) {
+    reportError(error);
+  }
+}
+
 export function observeFrame(engine: Engine, submittedAtMs: number) {
-  window.__observeWorkbench?.({
+  if (!window.__observeWorkbench) {
+    return;
+  }
+  observe({
     type: 'frame',
     submittedAtMs,
     stats: engine.getStats(),
@@ -74,13 +89,14 @@ export function observeFrame(engine: Engine, submittedAtMs: number) {
 }
 
 export function observeScene(
-  { scene: preset, names }: Settings,
-  { placed: scene, options, labels }: ReturnType<typeof preparePreset>,
+  { scene: preset, names, placement }: Settings,
+  { placed: scene, snapshot, options, labels }: ReturnType<typeof preparePreset>,
 ) {
   const first = scene.placements[0]!;
-  window.__observeWorkbench?.({
+  observe({
     type: 'scene',
     preset,
+    ...(preset === 'placement-modes' && { placement, geometryRevision: snapshot.geometryRevision }),
     ...(labels || preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
       ? { nested: scene }
       : {}),
@@ -92,8 +108,8 @@ export function observeScene(
   });
 }
 
-export function observePlan({ diagram, revision, preset }: Plan) {
-  window.__observeWorkbench?.({
+export function observePlan({ preset, diagram, revision }: Plan) {
+  observe({
     type: 'scene',
     preset,
     diagram,
@@ -106,5 +122,5 @@ export function observePlan({ diagram, revision, preset }: Plan) {
 }
 
 export function observePreviews(views: readonly SpecimenPreview[]) {
-  window.__observeWorkbench?.({ type: 'previews', views });
+  observe({ type: 'previews', views });
 }
