@@ -32,7 +32,7 @@ export function connectQuestion(
   session: WorkbenchSession,
   visit: QuestionVisit,
   layer: HTMLElement,
-  save: (patch: Partial<Question>) => void,
+  { read, save }: { read: () => Question; save: (patch: Partial<Question>) => void },
   revealMap: () => void,
   setAvailable: (state: Availability) => void,
   notify: (message: string) => void,
@@ -44,6 +44,8 @@ export function connectQuestion(
   const { field, marker, box } = view;
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
+  // Draw what React has committed. Commands read the latest accepted edit,
+  // even if the previous buttons are still mounted.
   let question: Question;
   let lines = false;
   let assets: HTMLElement | null = null;
@@ -443,7 +445,7 @@ export function connectQuestion(
       }
       refresh();
     },
-    restored: focus.restored,
+    focusChanged: focus.focusChanged,
   });
   return {
     display(next: Question, showLines: boolean, panel: HTMLElement | null) {
@@ -464,8 +466,12 @@ export function connectQuestion(
       if (!id || view.read() !== frame) {
         return;
       }
-      if (!question.targets.includes(id)) {
-        save({ targets: [...question.targets, id].sort() });
+      const { enabled, targets } = read();
+      if (!enabled) {
+        return;
+      }
+      if (!targets.includes(id)) {
+        save({ targets: [...targets, id].sort() });
       }
       notify('Linked ' + id + '.');
     },
@@ -511,7 +517,8 @@ export function connectQuestion(
       });
     },
     focus(id: string) {
-      if (!question.targets.includes(id)) {
+      const current = read();
+      if (!current.enabled || !current.targets.includes(id)) {
         return;
       }
       if (gesture) {

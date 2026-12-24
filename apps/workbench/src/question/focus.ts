@@ -1,4 +1,4 @@
-import { createViewportCamera, type CameraView } from 'strategl';
+import { createViewportCamera, type CameraView, type FocusChangeEvent } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
 import { within } from './anchors.js';
 import { samePose, type Presentation } from './presentation.js';
@@ -11,7 +11,7 @@ interface Destination {
 
 interface Attempt {
   initiator: Element | null;
-  waiting?: { from: string | null; movedTo?: string | null };
+  waiting?: { from: string | null; frameId: number; movedTo?: string | null };
   goal?: Destination;
   item?: HTMLElement;
 }
@@ -24,6 +24,8 @@ export function targetFocus(
   notify: (text: string) => void,
 ) {
   const { engine, surface } = session;
+  const { interaction } = engine;
+  let { focusedId, selection, hoveredId } = interaction;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -64,7 +66,7 @@ export function targetFocus(
   function activeItem(label: string) {
     const item = document.getElementById(surface.getAttribute('aria-activedescendant') ?? '');
     return item &&
-      surface.contains(item) &&
+      surface.contains(item.closest('[role="tree"]')) &&
       item.getAttribute('role') === 'treeitem' &&
       item.getAttribute('aria-label') === label &&
       !item.hasAttribute('aria-labelledby') &&
@@ -165,7 +167,7 @@ export function targetFocus(
       // A host measurement can itself issue a newer command.
       const attempt: Attempt = {
         initiator: document.activeElement,
-        waiting: { from: engine.interaction.focusedId },
+        waiting: { from: interaction.focusedId, frameId: engine.getStats().frameId },
       };
       pending = attempt;
       shown = null;
@@ -201,9 +203,20 @@ export function targetFocus(
     // Subscribers see committed focus before the optional focus event.
     // That event can arrive late or be lost if a subscriber throws.
     interaction() {
+      const repeated =
+        focusedId === interaction.focusedId &&
+        selection === interaction.selection &&
+        hoveredId === interaction.hoveredId;
+      ({ focusedId, selection, hoveredId } = interaction);
       const waiting = pending?.waiting;
       if (waiting) {
-        const { focusedId } = engine.interaction;
+        const { frameId } = engine.getStats();
+        // A second publication with no net change in one frame can hide
+        // a focus reset. Keep the initiator in control in that case.
+        if (repeated && frameId === waiting.frameId) {
+          return cancel();
+        }
+        waiting.frameId = frameId;
         if (waiting.movedTo !== undefined) {
           if (focusedId !== waiting.movedTo) {
             cancel();
@@ -213,10 +226,18 @@ export function targetFocus(
         }
       }
     },
-    // Only the scene can confirm that a move came from a change of detail.
-    restored(this: void, from: string | null, to: string | null) {
-      if (pending?.waiting?.from === from && pending.waiting.movedTo === to) {
-        pending.waiting = { from: to };
+    // Subscribers can see only the final state of a move and a reset.
+    // Follow the transition out of our starting point, ignoring a late
+    // event for the focus we already had when this command started.
+    focusChanged(this: void, { source, previous, next }: FocusChangeEvent) {
+      if (pending?.waiting?.from !== (previous?.id ?? null)) {
+        return;
+      }
+      const to = next?.id ?? null;
+      if (source !== 'scene' && to !== pending.waiting.from) {
+        cancel();
+      } else if (pending.waiting.movedTo === to) {
+        pending.waiting = { from: to, frameId: pending.waiting.frameId };
       }
     },
     presented() {

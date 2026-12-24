@@ -1,6 +1,7 @@
 import {
   mount,
   type EngineInteraction,
+  type FocusChangeEvent,
   type SpecimenPreview,
   type GraphInstallation,
   type GraphState,
@@ -83,7 +84,7 @@ export interface QuestionVisit {
 interface PresentationListener {
   frame(this: void): void;
   interaction(this: void): void;
-  restored(this: void, from: string | null, to: string | null): void;
+  focusChanged(this: void, event: FocusChangeEvent): void;
 }
 
 // Commands belong to the installed source. A prepared replacement may still
@@ -380,10 +381,9 @@ export function openSession(
           observe({ type: 'selection', event });
         },
       }),
-      onFocusChange({ source: origin, previous, next }) {
-        if (origin === 'scene') {
-          presentationListener?.restored(previous?.id ?? null, next?.id ?? null);
-        }
+      onFocusChange(event) {
+        presentationListener?.focusChanged(event);
+        const { source: origin, next } = event;
         if (
           origin === 'keyboard' &&
           next?.kind === 'node' &&

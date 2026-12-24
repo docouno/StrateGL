@@ -181,30 +181,94 @@ test('follows the newest command during measurement or focus publication', async
   }
 });
 
-test('respects a committed focus even if a subscriber prevents notification', async ({ page }) => {
+test('respects a focus set and cleared within one subscriber notification', async ({ page }) => {
   await linkAll(page);
   const hall = button(page, 'Focus hall');
-  const result = await hall.evaluate((first: HTMLButtonElement) => {
-    const { interaction } = window.appTrace.engine!;
-    first.focus();
-    first.click();
+  await hall.focus();
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const { frameId } = engine.getStats();
+    const { interaction } = engine;
     const stop = interaction.subscribe(() => {
-      stop();
-      throw new Error('Interrupted');
+      if (engine.getStats().frameId > frameId) {
+        stop();
+        interaction.setFocus('hall');
+        interaction.setFocus(null);
+      }
     });
-    try {
-      interaction.setFocus('depot');
-    } catch {
-      return interaction.focusedId;
-    }
-    return null;
   });
-  expect(result).toBe('depot');
+  await page.keyboard.press('Enter');
   await waitIdle(page);
   await expect(hall).toBeFocused();
-  expect((await frame(page)).focusedId).toBe('depot');
+  expect((await frame(page)).focusedId).toBeNull();
   await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
 });
+
+test('ignores a removed target before React withdraws its button', async ({ page }) => {
+  await linkAll(page);
+  await button(page, 'Assets').focus();
+  const before = await frame(page);
+  await button(page, 'Clear').evaluate((clear: HTMLButtonElement) => {
+    const hall = document.querySelector<HTMLButtonElement>('[aria-label="Focus hall"]')!;
+    clear.click();
+    hall.click();
+  });
+  await waitIdle(page);
+  await expect(button(page, 'Focus hall')).toHaveCount(0);
+  await expect(button(page, 'Assets')).toBeFocused();
+  expect((await saved(page)).targets).toEqual([]);
+  expect(await frame(page)).toMatchObject({ origin: before.origin, focusedId: null });
+  await page.evaluate(() => window.appTrace.engine!.interaction.select('tower'));
+  await waitIdle(page);
+  const add = button(page, '+ tower');
+  await add.click();
+  await expect(button(page, 'Focus tower')).toBeEnabled();
+  await add.evaluate((add: HTMLButtonElement) => {
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.question-tools button'))
+      .find((element) => element.textContent === 'Clear')!
+      .click();
+    add.click();
+  });
+  expect((await saved(page)).targets).toEqual(['tower']);
+});
+
+for (const change of ['move', 'reset']) {
+  test(
+    'respects a focus ' + change + ' even if a subscriber prevents notification',
+    async ({ page }) => {
+      await linkAll(page);
+      const hall = button(page, 'Focus hall');
+      const result = await hall.evaluate((first: HTMLButtonElement, change) => {
+        const { interaction } = window.appTrace.engine!;
+        first.focus();
+        first.click();
+        const stop = interaction.subscribe(() => {
+          stop();
+          if (change === 'reset') {
+            interaction.setFocus('depot');
+            interaction.setFocus(null);
+          }
+          throw new Error('Interrupted');
+        });
+        try {
+          if (change === 'reset') {
+            interaction.select('tower');
+          } else {
+            interaction.setFocus('depot');
+          }
+        } catch {
+          return interaction.focusedId;
+        }
+        throw new Error('Expected the subscriber to interrupt publication');
+      }, change);
+      expect(result).toBe(change === 'reset' ? null : 'depot');
+      await waitIdle(page);
+      await expect(hall).toBeFocused();
+      expect((await frame(page)).focusedId).toBe(result);
+      await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+    },
+  );
+}
 
 for (const move of ['map', 'item', 'both']) {
   test('respects a later focus command during a jump (' + move + ')', async ({ page }) => {
@@ -303,6 +367,10 @@ test('checks the live destination and accessible item after synchronous focus li
     'visibility',
     'parent',
     'interactivity',
+    'tree',
+    'canvas',
+    'clip',
+    'surface',
     'other',
   ]) {
     await surface.evaluate((element, change) => {
@@ -316,6 +384,14 @@ test('checks the live destination and accessible item after synchronous focus li
             active.parentElement!.setAttribute('aria-hidden', 'True');
           } else if (change === 'interactivity') {
             active.parentElement!.style.setProperty('interactivity', 'inert');
+          } else if (change === 'tree') {
+            active.parentElement!.setAttribute('role', 'img');
+          } else if (change === 'canvas') {
+            element.querySelector('canvas')!.style.opacity = '0';
+          } else if (change === 'clip') {
+            element.parentElement!.style.clipPath = 'inset(0 0 52% 0)';
+          } else if (change === 'surface') {
+            element.style.clipPath = 'inset(0 0 52% 0)';
           } else if (change === 'other') {
             const other = active.cloneNode() as HTMLElement;
             other.id = 'other';
@@ -340,6 +416,10 @@ test('checks the live destination and accessible item after synchronous focus li
       active.style.visibility = '';
       active.parentElement!.removeAttribute('aria-hidden');
       active.parentElement!.style.removeProperty('interactivity');
+      active.parentElement!.setAttribute('role', 'tree');
+      element.querySelector('canvas')!.style.opacity = '';
+      element.parentElement!.style.clipPath = '';
+      element.style.clipPath = '';
       active.removeAttribute(change);
     }, change);
   }

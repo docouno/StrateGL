@@ -73,7 +73,7 @@ function QuestionView({
       session,
       visit,
       layer.current!,
-      save,
+      { read: () => store.read(visit.anchors.has).question, save },
       revealMap,
       setAvailable,
       setMessage,
@@ -83,7 +83,7 @@ function QuestionView({
       commands.current = null;
       connection.dispose();
     };
-  }, [enabled, revealMap, save, session, visit]);
+  }, [enabled, revealMap, save, session, store, visit]);
 
   useLayoutEffect(() => {
     commands.current?.display(question, lines, tools ? null : (footer?.closest('aside') ?? null));

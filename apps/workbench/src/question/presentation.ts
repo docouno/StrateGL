@@ -367,7 +367,13 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     },
     exposed(frame: Frame, point: ScreenPoint) {
       const at = client(frame, point);
-      return !covered(at) && !within(brand.getBoundingClientRect(), at);
+      const hit = document.elementFromPoint(at.x, at.y);
+      return (
+        !covered(at) &&
+        !within(brand.getBoundingClientRect(), at) &&
+        session.canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+        (hit === session.canvas || layer.contains(hit))
+      );
     },
     unchanged,
     local,
