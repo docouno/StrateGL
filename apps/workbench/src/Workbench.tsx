@@ -491,7 +491,7 @@ export function Workbench({
   }
 
   async function benchmark() {
-    if (!session || !session.ownsActiveScene() || measurement.current) {
+    if (!session || measurement.current || !session.ownsActiveScene()) {
       return;
     }
     const initial = latest.current;
@@ -535,7 +535,9 @@ export function Workbench({
       }
     } finally {
       if (measurement.current === controller) {
-        const restore = started || initial.scene === 'routed-plan' || initial.scene === 'drakon';
+        const owned = started || session.ownsActiveScene();
+        const restore =
+          started || (owned && (initial.scene === 'routed-plan' || initial.scene === 'drakon'));
         measurement.current = null;
         if (restore) {
           // Fit the restored sheet beside the real drawer. Its commands belong
@@ -555,9 +557,8 @@ export function Workbench({
           }
           applyPending(session);
         } else {
-          // Verify scene ownership and apply any queued navigation before
-          // remounting the question layer, avoiding flushSync inside layout effects.
-          session.ownsActiveScene();
+          // Apply any queued navigation before remounting the question layer,
+          // avoiding flushSync inside layout effects.
           applyPending(session);
           flushSync(() => setRunning(false));
         }

@@ -1421,6 +1421,8 @@ export function openSession(
     ownsActiveScene() {
       if (
         !live() ||
+        frameListener ||
+        stateListener ||
         !prepared ||
         !source ||
         source.kind === 'unavailable' ||
@@ -1429,17 +1431,47 @@ export function openSession(
         return false;
       }
       if (source.kind === 'placed') {
-        return source.question
-          ? verifyVisit(source.question)
-          : prepared.kind === 'placed' && installedSnapshot(prepared.snapshot);
+        if (source.question) {
+          return verifyVisit(source.question);
+        }
+        if (prepared.kind === 'placed' && installedSnapshot(prepared.snapshot)) {
+          return true;
+        }
+        unavailable('Choose another scene preset.');
+        return false;
       }
       if (source.kind === 'diagram') {
         return !!verifyPlan(source);
       }
       if (source.kind === 'graph') {
-        return source.state?.stage === 'ready' && !!engine.interaction.installation;
+        if (
+          prepared.kind === 'graph' &&
+          source.state?.stage === 'ready' &&
+          engine.interaction.installation === source.state.installation
+        ) {
+          return true;
+        }
+        if (source.state?.stage === 'ready') {
+          unavailable('Choose another scene preset.');
+        }
+        return false;
       }
-      return source.state === 'ready' && !!engine.pyramid;
+      if (prepared.kind === 'precomputed' && source.state === 'ready' && !!engine.pyramid) {
+        return true;
+      }
+      if (source.state === 'ready') {
+        prepared = null;
+        try {
+          engine.setScene(null);
+        } catch {
+          // Keep the error state visible even if revoking throws.
+        }
+        if (live() && !prepared) {
+          hud.state('unavailable');
+          publish({ kind: 'precomputed', state: 'error' });
+        }
+      }
+      return false;
     },
     verifyVisit,
     get editing() {

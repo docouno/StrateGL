@@ -941,3 +941,26 @@ it('clears stale preset controls when navigating to another preset after a fatal
     session.dispose();
   }
 });
+
+it('revokes stale UI in ownsActiveScene for non-question placed scenes and stays silent during benchmark ownership', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.apply({ ...settings, scene: 'prisms-100' }, 'change');
+    expect(session.ownsActiveScene()).toBe(true);
+    const stop = session.subscribeState(() => {});
+    try {
+      app.targets.clear();
+      expect(session.ownsActiveScene()).toBe(false);
+      expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    } finally {
+      stop();
+    }
+    expect(session.ownsActiveScene()).toBe(false);
+    expect(changes.at(-1)).toEqual({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Choose another scene preset.',
+    });
+  } finally {
+    session.dispose();
+  }
+});

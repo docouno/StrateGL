@@ -567,31 +567,79 @@ test('aborts benchmark start when the scene is revoked by focus during benchmark
     markStarted = resolve;
   });
   let releaseImport!: () => void;
-  await page.route('https://workbench.test/assets/benchmark-*.js', async (route) => {
-    markStarted();
-    await new Promise<void>((done) => {
-      releaseImport = done;
-    });
-    await route.fallback();
+  const importReleased = new Promise<void>((resolve) => {
+    releaseImport = resolve;
   });
-  await button(page, 'Run benchmark').click();
-  await importStarted;
-  const framesBefore = await page.evaluate(() => {
-    window.appTrace.engine!.setScene(null);
-    return window.appTrace.frames.length;
-  });
-  // Trigger checkAfterFocus while the benchmark module is still loading so
-  // verifyVisit transitions source to unavailable before ownsActiveScene runs.
-  await page.getByRole('button', { name: 'Performance and state' }).focus();
-  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
-    'MAP UNAVAILABLE',
+  const pattern = 'https://workbench.test/assets/benchmark-*.js';
+  await page.route(
+    pattern,
+    async (route) => {
+      markStarted();
+      await importReleased;
+      await route.fallback();
+    },
+    { times: 1 },
   );
-  releaseImport();
-  await expect(page.locator('.run-state')).toHaveCount(0);
-  await expect(show(page)).toHaveCount(0);
-  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
-  await expect(page.getByText(/Benchmark failed|Diagnostic run|Invalid run/)).toHaveCount(0);
-  expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(framesBefore);
+  try {
+    await button(page, 'Run benchmark').click();
+    await importStarted;
+    const framesBefore = await page.evaluate(() => {
+      window.appTrace.engine!.setScene(null);
+      return window.appTrace.frames.length;
+    });
+    // Trigger checkAfterFocus while the benchmark module is still loading so
+    // verifyVisit transitions source to unavailable before ownsActiveScene runs.
+    await page.getByRole('button', { name: 'Performance and state' }).focus();
+    await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+      'MAP UNAVAILABLE',
+    );
+    releaseImport();
+    await expect(page.locator('.run-state')).toHaveCount(0);
+    await expect(show(page)).toHaveCount(0);
+    await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+    await expect(page.getByText(/Benchmark failed|Diagnostic run|Invalid run/)).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(framesBefore);
+  } finally {
+    releaseImport();
+    await page.unroute(pattern);
+  }
+});
+
+test('does not resurrect a revoked routed-plan when cancelling benchmark import', async ({
+  page,
+}) => {
+  await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+  let markStarted!: () => void;
+  const importStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseImport!: () => void;
+  const importReleased = new Promise<void>((resolve) => {
+    releaseImport = resolve;
+  });
+  const pattern = 'https://workbench.test/assets/benchmark-*.js';
+  await page.route(
+    pattern,
+    async (route) => {
+      markStarted();
+      await importReleased;
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  try {
+    await button(page, 'Run benchmark').click();
+    await importStarted;
+    await page.evaluate(() => window.appTrace.engine!.setScene(null));
+    await button(page, 'Cancel benchmark').click();
+    await expect(page.locator('.run-state')).toHaveCount(0);
+    await expect(page.getByText('Diagram unavailable.')).toBeVisible();
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+    expect(await page.evaluate(() => window.appTrace.engine!.getPresentedCamera())).toBeNull();
+  } finally {
+    releaseImport();
+    await page.unroute(pattern);
+  }
 });
 
 test('releases the map when a benchmark report outlives the question', async ({ page }) => {
