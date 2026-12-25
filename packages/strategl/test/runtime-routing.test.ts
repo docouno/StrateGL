@@ -1435,6 +1435,8 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     },
     detailAt: (rank: number) =>
       Number.isInteger(rank) && rank === 0 ? ('full' as const) : undefined,
+    ownerAt: (rank: number) => (rank === 0 ? 0 : -1),
+    level: Uint8Array.of(FULL),
   };
   // First appendLod fails on creating===true; incomplete entry is fully evicted so Frame 2 recovers cleanly.
   expect(() => lodHighlights.appendLod(lodView, 'plan', () => [], 'mandatory', [], 0)).toThrow(

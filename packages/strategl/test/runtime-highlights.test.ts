@@ -5,6 +5,7 @@ import {
   subscribeHighlightChanges,
 } from '../src/interaction/controller.js';
 import { getControllerTargetIndex } from '../src/interaction/target-index.js';
+import { COARSE, FULL } from '../src/layout/detail.js';
 import { layoutGraph, openSnapshot, packScene, type SceneSnapshot } from '../src/layout.js';
 import type { RenderOverlay } from '../src/render/backend.js';
 import { createHighlights, type GroundContour } from '../src/runtime/highlights.js';
@@ -188,6 +189,8 @@ test.each([
     const view = {
       targets: { slots: [0], unsupported: false, visible: () => true, parent: () => -1 },
       detailAt: () => 'full' as const,
+      ownerAt: () => 0,
+      level: Uint8Array.of(FULL),
     };
     const ground = () => {
       if (during === 'visibleGround') {
@@ -259,6 +262,8 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
         parent: () => -1,
       },
       detailAt: (rank: number): 'full' | 'coarse' => (rank === 0 ? 'full' : 'coarse'),
+      ownerAt: (rank: number) => (rank === 0 ? 0 : 1),
+      level: Uint8Array.of(FULL, COARSE),
     };
     const pages: string[] = [];
     expect(

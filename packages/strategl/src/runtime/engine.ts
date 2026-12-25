@@ -98,9 +98,19 @@ import {
   copyDebugFlags,
   copySpecimenPreviews,
   createPreviews,
+  type CssRect,
   type DebugFlags,
   type SpecimenPreview,
 } from './previews.js';
+import {
+  collectPresentedContainers,
+  queryPresentedObjectsInRect,
+  readScreenRect,
+  resolvePresentedTarget,
+  type PresentedContainer,
+  type PresentedObject,
+  type PresentedTarget,
+} from './presented-queries.js';
 import type { FrameDetail, RegionView } from './region-view.js';
 import {
   assertTargetId,
@@ -141,7 +151,7 @@ import {
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
 import { intersects, pyramidMargin, visibleGround } from './visibility.js';
 
-export type { EdgeHighlight, FrameDetail };
+export type { EdgeHighlight, FrameDetail, PresentedContainer, PresentedObject, PresentedTarget };
 export type {
   PyramidScene,
   PyramidState,
@@ -266,6 +276,14 @@ export interface Engine {
   readonly interaction: EngineInteraction;
   readonly highlightedEdgeId: string | null;
   setEdgeHighlight(edgeId: string | null): void;
+  /** Frozen, deduplicated IDs currently requested for non-selecting Pass-3 target highlighting. */
+  readonly highlightedTargetIds: readonly string[];
+  /**
+   * Highlight visible exact objects and visible primary containers in Pass 3
+   * without modifying selection, hover, focus, ARIA, picking, or LRU residency.
+   * Unknown or unloaded IDs are ignored while retained. Pass [] to clear.
+   */
+  setTargetHighlights(ids: readonly string[]): void;
   /** Highlight the supplied connections on the installed diagram. Pass [] to clear. */
   setDiagramHighlight(connectionIds: readonly string[]): void;
   readonly specimens: readonly AssemblySpecimen[];
@@ -295,6 +313,12 @@ export interface Engine {
   getPresentedCamera(): PresentedCamera | null;
   /** Read the active CPU hit at local CSS coordinates on this engine's presented frame. */
   pickPresented(frameId: number, xCss: number, yCss: number): PickResult | null;
+  /** Frozen record for a target presented on the active side of frameId, or null. */
+  getPresentedTarget(frameId: number, id: string): PresentedTarget | null;
+  /** Frozen list of primary containers presented on the active side of frameId, or null. */
+  getPresentedContainers(frameId: number): readonly PresentedContainer[] | null;
+  /** Frozen list of presented objects whose projected anchor lies inside rectCss on frameId, or null. */
+  queryPresentedObjects(frameId: number, rectCss: CssRect): readonly PresentedObject[] | null;
   setPreviews(views: readonly SpecimenPreview[]): void;
   setDebug(flags: DebugFlags): void;
   getStats(): EngineStats;
@@ -312,6 +336,7 @@ type Fit = {
   readonly automatic: boolean;
 };
 const borrowed = new WeakSet<SceneSnapshot>();
+const EMPTY_IDS: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 type RequestedRoute = RequestedEdge | DiagramHighlight;
 
 function mapEdge(route: RequestedRoute | undefined): RequestedEdge | undefined {
@@ -508,6 +533,15 @@ export function installEngine(
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let drawingHighlights: typeof highlights;
+  let drawingFrame = false;
+  let highlightedTargetIds: readonly string[] = EMPTY_IDS;
+  let targetHighlightCommand = 0;
+  let targetHighlightsDirty = false;
+  function clearTargetHighlights(): void {
+    targetHighlightCommand++;
+    highlightedTargetIds = EMPTY_IDS;
+    targetHighlightsDirty = false;
+  }
   let generation = 0;
   // A nested rename (even set then clear) supersedes pending names. It
   // does not invalidate camera commands or replace the scene geometry.
@@ -676,6 +710,15 @@ export function installEngine(
     heightCss: 0,
   };
   let presentedSnapshot: PresentedCamera | null = null;
+  let presentedContainersCache: {
+    readonly frameId: number;
+    readonly binding: SceneBinding;
+    readonly containers: readonly PresentedContainer[];
+  } | null = null;
+  function clearPresentedCache(): void {
+    presentedSnapshot = null;
+    presentedContainersCache = null;
+  }
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedRoute | undefined;
   let diagramCommand = 0;
@@ -760,6 +803,7 @@ export function installEngine(
       };
     },
     getDebug: () => debug,
+    getHighlightedTargetIds: () => highlightedTargetIds,
     hasCompleteScene: () => Boolean(scene?.kind === 'graph'),
     hasMountedScene: () => scene !== null || pyramid !== null,
     needsModeSwitch: () => pyramid !== null || scene?.storage === 'pyramid' || !controller,
@@ -830,7 +874,7 @@ export function installEngine(
 
   function discardPresentation(): void {
     shown = false;
-    presentedSnapshot = null;
+    clearPresentedCache();
     lodFrame?.reset();
     pressed = undefined;
     shownShape = -1;
@@ -882,7 +926,7 @@ export function installEngine(
 
   function pauseNavigation() {
     shown = false;
-    presentedSnapshot = null;
+    clearPresentedCache();
     const current = cache;
     navigation?.cancel();
     current?.pause();
@@ -1291,6 +1335,7 @@ export function installEngine(
         return;
       }
       const opening = binding.storage === 'pyramid' && pyramid?.state === 'loading';
+      let nextTargets: ReturnType<typeof buildPyramidTargetIndex> | undefined;
       if (binding.storage === 'pyramid') {
         navigation!.prepare(camera);
         if (!frameReady()) {
@@ -1302,6 +1347,7 @@ export function installEngine(
             if (!frameReady()) {
               return;
             }
+            nextTargets = buildPyramidTargetIndex(next.snapshot);
             nextMap = staging = binding = next;
             preparedLod = undefined;
             overlay = stagedOverlay = createHighlights(
@@ -1312,6 +1358,8 @@ export function installEngine(
               debug,
               true,
               highlights?.retained,
+              undefined,
+              nextTargets,
             );
           }
           assertPyramidAttached(binding.snapshot);
@@ -1331,12 +1379,15 @@ export function installEngine(
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
-        const targets = nextMap ? buildPyramidTargetIndex(nextMap.snapshot) : replacement?.targets;
+        const targets = nextMap ? nextTargets : replacement?.targets;
         if (targets) {
           batchHighlights(() => {
             nextMap?.install(renderer);
             if (frameReady()) {
               overlay!.sync(presentation!.stage(targets));
+              if (frameReady()) {
+                overlay!.syncTargetHighlights(highlightedTargetIds);
+              }
             }
           });
           if (!frameReady()) {
@@ -1612,10 +1663,12 @@ export function installEngine(
       // Input may revoke the prepared frame between passes. Keep its GPU
       // pages alive until draw returns, then reconcile the surviving owner.
       let drawn: boolean;
+      drawingFrame = true;
       drawingHighlights = stagedHighlights = highlights;
       try {
         drawn = renderer.draw(submission, blend, text, canSubmit);
       } finally {
+        drawingFrame = false;
         if (renderer.didEnterResolve()) {
           surfaceTouched = true;
         }
@@ -1706,6 +1759,7 @@ export function installEngine(
       previewsDirty = false;
       shownShape = shapeRevision;
       shown = true;
+      presentedContainersCache = null;
       regions = candidate;
       pressed = undefined;
       directDetail = detail;
@@ -1850,7 +1904,7 @@ export function installEngine(
         // offscreen pass alone leaves the previous image and gesture intact.
         attachment.canvas.style.visibility = 'hidden';
         shown = false;
-        presentedSnapshot = null;
+        clearPresentedCache();
         input?.reset();
         if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
           invalidate();
@@ -1866,6 +1920,13 @@ export function installEngine(
       continuous = committedFrame && frameStatus !== 'idle';
       if (stagedHighlights && stagedHighlights === highlights) {
         batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+      }
+      if (targetHighlightsDirty && !disposed) {
+        targetHighlightsDirty = false;
+        batchHighlights(() => {
+          highlights?.syncTargetHighlights(highlightedTargetIds);
+          graphHost.pending?.highlights.syncTargetHighlights(highlightedTargetIds);
+        });
       }
     }
   }
@@ -2051,10 +2112,11 @@ export function installEngine(
     const staged = stagedOverlay;
     highlights = undefined;
     stagedOverlay = undefined;
+    clearTargetHighlights();
     const pose = poseBeforeFit;
     poseBeforeFit = undefined;
     shown = false;
-    presentedSnapshot = null;
+    clearPresentedCache();
     shownShape = -1;
     directDetail = 'full';
     lodFrame = undefined;
@@ -2268,6 +2330,7 @@ export function installEngine(
       !!next.lod,
       undefined,
       next,
+      targets ?? getControllerTargetIndex(controller!)!,
     );
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
@@ -2286,6 +2349,7 @@ export function installEngine(
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
+        clearTargetHighlights();
         borrowed.add(next.source);
         if (previous) {
           borrowed.delete(previous.source);
@@ -2293,6 +2357,7 @@ export function installEngine(
       }
       previous?.labels?.cache.clear();
       scene = next;
+      presentedContainersCache = null;
       if (next.drawing && replacingSnapshot) {
         camera.setViewMode('plan');
         resizeAnchor = null;
@@ -2318,7 +2383,7 @@ export function installEngine(
       } else if (replacingSnapshot || replacingRegions) {
         // A synchronous upload callback must not see the old frame on the new binding.
         shown = false;
-        presentedSnapshot = null;
+        clearPresentedCache();
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -2372,6 +2437,7 @@ export function installEngine(
             }
             highlights = nextHighlights;
             nextHighlights.setDebug(debug);
+            nextHighlights.syncTargetHighlights(highlightedTargetIds);
           }
         }
         // Releasing pointer capture can synchronously replace this scene.
@@ -2390,7 +2456,12 @@ export function installEngine(
         }
         invalidate();
         if (!targets) {
-          batchHighlights(() => highlights!.sync(controller!.getHighlights()));
+          batchHighlights(() => {
+            highlights!.sync(controller!.getHighlights());
+            if (current() && highlights === nextHighlights) {
+              highlights.syncTargetHighlights(highlightedTargetIds);
+            }
+          });
         }
       }
       // A pack change during upload replaces the page bindings but keeps
@@ -2802,6 +2873,7 @@ export function installEngine(
       !!binding.lod,
       undefined,
       binding.kind === 'explicit' ? binding : undefined,
+      getControllerTargetIndex(owner)!,
     );
     if (binding.kind === 'explicit') {
       assertSnapshotUnchanged(binding);
@@ -2815,6 +2887,9 @@ export function installEngine(
         binding.install(renderer);
         if (highlights === nextHighlights && !backendFailed()) {
           nextHighlights.sync(owner.getHighlights());
+          if (highlights === nextHighlights && !backendFailed()) {
+            nextHighlights.syncTargetHighlights(highlightedTargetIds);
+          }
         }
       }, true);
     }
@@ -2832,7 +2907,8 @@ export function installEngine(
     disposed = true;
     // Removing the font listeners can synchronously call back into the engine.
     shown = false;
-    presentedSnapshot = null;
+    clearPresentedCache();
+    clearTargetHighlights();
     const attached = attachment;
     if (attached && (request || hadShownLabels)) {
       attached.canvas.style.visibility = 'hidden';
@@ -3066,6 +3142,70 @@ export function installEngine(
     },
     get highlightedEdgeId() {
       return cache?.trace.edge?.id ?? mapEdge(requested)?.edgeId ?? null;
+    },
+    get highlightedTargetIds() {
+      return highlightedTargetIds;
+    },
+    setTargetHighlights(ids) {
+      alive();
+      const command = targetHighlightCommand;
+      check(Array.isArray(ids), 'Invalid target highlight IDs');
+      const len = ids.length;
+      const seen = new Set<string>();
+      const unique: string[] = [];
+      for (let i = 0; i < len; i++) {
+        check(i in ids, 'Invalid target highlight IDs');
+        const id: unknown = ids[i];
+        check(typeof id === 'string' && id.length > 0, 'Invalid target highlight IDs');
+        if (!seen.has(id)) {
+          seen.add(id);
+          unique.push(id);
+        }
+      }
+      if (disposed || command !== targetHighlightCommand) {
+        return;
+      }
+      check(
+        scene?.kind !== 'explicit' || scene.drawing === undefined,
+        'Diagrams do not accept map target highlights',
+      );
+      if (unique.length > 0) {
+        check(
+          scene !== null || graphHost.active || pyramid?.state === 'loading',
+          'Target highlights require an installed map scene',
+        );
+      }
+      targetHighlightCommand++;
+      const same =
+        unique.length === highlightedTargetIds.length &&
+        unique.every((id, i) => highlightedTargetIds[i] === id);
+      if (same) {
+        return;
+      }
+      const nextIds = unique.length ? Object.freeze(unique) : EMPTY_IDS;
+      highlightedTargetIds = nextIds;
+      if (preparing) {
+        framePatched = true;
+      }
+      if (drawingFrame) {
+        targetHighlightsDirty = true;
+        invalidate();
+        return;
+      }
+      mutatePages(() => {
+        if (!disposed && highlightedTargetIds === nextIds) {
+          highlights?.syncTargetHighlights(nextIds);
+        }
+        if (!disposed && highlightedTargetIds === nextIds && staging) {
+          stagedOverlay?.syncTargetHighlights(nextIds);
+        }
+        if (!disposed && highlightedTargetIds === nextIds) {
+          graphHost.pending?.highlights.syncTargetHighlights(nextIds);
+        }
+      });
+      if (!disposed && highlightedTargetIds === nextIds) {
+        invalidate();
+      }
     },
     setEdgeHighlight(edgeId) {
       alive();
@@ -3364,6 +3504,65 @@ export function installEngine(
       }
       const hit = pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
       return presentedIntact(binding, frameId) ? hit : null;
+    },
+    getPresentedTarget(frameId, id) {
+      check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
+      check(typeof id === 'string' && id.length > 0, 'Invalid target ID');
+      const binding = presentedScene(frameId);
+      if (!binding) {
+        return null;
+      }
+      const index = controller && getControllerTargetIndex(controller);
+      if (!index) {
+        return null;
+      }
+      const target = resolvePresentedTarget(binding, index, regions, presented, directDetail, id);
+      return presentedIntact(binding, frameId) ? target : null;
+    },
+    getPresentedContainers(frameId) {
+      check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
+      const binding = presentedScene(frameId);
+      if (!binding) {
+        return null;
+      }
+      if (
+        presentedContainersCache?.frameId === frameId &&
+        presentedContainersCache.binding === binding
+      ) {
+        return presentedContainersCache.containers;
+      }
+      const index = controller && getControllerTargetIndex(controller);
+      if (!index) {
+        return null;
+      }
+      const containers = collectPresentedContainers(index, regions, presented);
+      if (!presentedIntact(binding, frameId)) {
+        return null;
+      }
+      presentedContainersCache = { frameId, binding, containers };
+      return containers;
+    },
+    queryPresentedObjects(frameId, rectCss) {
+      check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
+      const rect = readScreenRect(rectCss);
+      const binding = presentedScene(frameId);
+      if (!binding) {
+        return null;
+      }
+      const index = controller && getControllerTargetIndex(controller);
+      if (!index) {
+        return null;
+      }
+      const objects = queryPresentedObjectsInRect(
+        binding,
+        index,
+        regions,
+        presented,
+        directDetail,
+        rect,
+        (x, y) => previews!.contains(x, y),
+      );
+      return presentedIntact(binding, frameId) ? objects : null;
     },
     setPreviews(views) {
       const { token } = active();

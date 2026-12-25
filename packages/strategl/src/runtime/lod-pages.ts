@@ -288,6 +288,8 @@ export function createLodFrame(
   }
   const mainGrid: string[] = [];
   const otherGrid: string[] = [];
+  const mandatoryLines: string[] = [];
+  const hoverLines: string[] = [];
   const otherParts: number[] = [];
   const blend = {
     chunksB: [] as string[],
@@ -1118,6 +1120,8 @@ export function createLodFrame(
         const main = a ? out : blend.chunksB;
         const other = a ? blend.chunksB : out;
         const lines = double ? blend.highlights : main;
+        mandatoryLines.length = 0;
+        hoverLines.length = 0;
         let otherDelta = 0;
         if (double) {
           lines.length = 0;
@@ -1130,12 +1134,12 @@ export function createLodFrame(
         if (!ready()) {
           return null;
         }
-        highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
+        highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', mandatoryLines, 0);
         // A lazy contour upload can fail or lose the context before draw().
         if (!ready()) {
           return null;
         }
-        let count = total(main) + (double ? total(lines) : 0);
+        let count = total(main) + total(mandatoryLines);
         let secondary = double ? total(other) : 0;
         if (!ready()) {
           return null;
@@ -1197,6 +1201,27 @@ export function createLodFrame(
             }
             continue;
           }
+          if (layer === 'hover') {
+            highlights.appendLod(
+              view,
+              camera.mode,
+              visibleGround,
+              'hover',
+              hoverLines,
+              0,
+              budget - count,
+            );
+            if (!ready()) {
+              return null;
+            }
+            const cost = total(hoverLines, 0);
+            if (count + cost > budget) {
+              hoverLines.length = 0;
+            } else {
+              count += cost;
+            }
+            continue;
+          }
           const start = lines.length;
           highlights.appendLod(
             view,
@@ -1218,7 +1243,13 @@ export function createLodFrame(
           }
         }
         remaining = budget - count;
-        // Reserve the route ahead of hover and debug, then draw it over their strokes.
+        // Draw overlays bottom-to-top: target -> debug -> hover -> selected/focused -> edge.
+        for (let i = 0; i < hoverLines.length; i++) {
+          lines.push(hoverLines[i]!);
+        }
+        for (let i = 0; i < mandatoryLines.length; i++) {
+          lines.push(mandatoryLines[i]!);
+        }
         if (edge && (edgeStatus === 'shown' || edgeStatus === 'portal')) {
           edge.append(lines);
         }
@@ -1230,4 +1261,4 @@ export function createLodFrame(
     },
   };
 }
-const OPTIONAL = ['hover', 'grid', 'debug'] as const;
+const OPTIONAL = ['hover', 'target', 'grid', 'debug'] as const;

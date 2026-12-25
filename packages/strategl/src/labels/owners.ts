@@ -125,7 +125,7 @@ export interface Owner extends Anchor {
   shown: Position | undefined;
 }
 
-function top(entry: ObjectEntry, full: boolean): number {
+export function objectTop(entry: ObjectEntry, full: boolean): number {
   const { page, offset, capacity } = entry.addresses[full ? 0 : 1];
   const geometry = page.geometry;
   let z = entry.z;
@@ -161,7 +161,7 @@ export class LabelProjection {
     if (x < 0 || x >= this.width) {
       return false;
     }
-    const z = this.iso && owner.object ? top(owner.object, full) : height;
+    const z = this.iso && owner.object ? objectTop(owner.object, full) : height;
     const y = this.height / 2 + this.scale * (this.iso ? a / 2 + b / 2 - ISO_HEIGHT * z : b);
     if (y < 0 || y >= this.height) {
       return false;

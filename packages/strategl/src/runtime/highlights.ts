@@ -10,6 +10,7 @@ import {
   type TargetIndex,
   type TargetSnapshot,
 } from '../interaction/target-index.js';
+import { COARSE, FULL } from '../layout/detail.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { PyramidObject } from '../layout/pyramid.js';
 import type { PackedFragment } from '../layout/snapshot.js';
@@ -41,12 +42,19 @@ import { traceSilhouette } from './silhouette.js';
 const PAGE_SIZE = 32;
 // Grid footprints have positive, integer sides.
 const PLAN_EDGES = 4;
-const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
+const LAYERS = [
+  'target',
+  'debugOutline',
+  'debugContact',
+  'hovered',
+  'selected',
+  'focused',
+] as const;
 
 type Layer = (typeof LAYERS)[number];
 type Variant = 'container' | 'plan' | 'full' | 'coarse' | 'isometric';
-type LodLayer = 'mandatory' | 'hover' | 'debug';
-type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
+type LodLayer = 'mandatory' | 'hover' | 'target' | 'debug';
+type LodView = Pick<RegionView, 'targets' | 'detailAt' | 'ownerAt' | 'level'>;
 
 export interface GroundContour {
   readonly originU: number;
@@ -72,6 +80,7 @@ interface RetainedContour {
 interface PyramidContours {
   readonly ids: { readonly namespace: string; next: number };
   readonly entries: ReadonlyMap<string, Entry>;
+  readonly targetEntries: ReadonlyMap<string, Entry>;
   debug: DebugFlags;
 }
 
@@ -94,7 +103,8 @@ interface Piece {
 }
 
 interface Entry {
-  target: HighlightTarget;
+  target: HighlightTarget | InteractionTarget;
+  readonly isTargetLayer: boolean;
   readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
   readonly contours: Piece[];
@@ -117,6 +127,7 @@ export interface RuntimeHighlights {
   readonly docked?: DockedSides;
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
+  syncTargetHighlights(ids: readonly string[]): void;
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
   prepareSheet(chunks: readonly number[]): void;
@@ -146,6 +157,9 @@ function stroke(
   layer: Layer,
   diagram = false,
 ): Omit<PolylineBatch, 'segments'> {
+  if (layer === 'target') {
+    return { color: 'accent', widthUnit: 'css', width: 2.5 };
+  }
   if (layer === 'debugContact') {
     return { color: 'contact', widthUnit: 'css', width: field.contact.widthCss };
   }
@@ -168,6 +182,10 @@ function dominantRole(target: HighlightTarget): HighlightRole {
       : 'hovered';
 }
 
+function entryRole(entry: Entry): Layer {
+  return entry.isTargetLayer ? 'target' : dominantRole(entry.target as HighlightTarget);
+}
+
 function retainPieces(from: readonly Piece[], into: Piece[]): void {
   for (const piece of from) {
     if (piece.page.revision) {
@@ -186,6 +204,7 @@ export function createHighlights(
   lod = false,
   previous?: PyramidContours,
   scene?: Pick<ExplicitSceneBinding, 'docked' | 'drawing'>,
+  index?: TargetIndex,
 ): RuntimeHighlights {
   const docked = scene?.docked;
   const stepContours = scene?.drawing?.contours;
@@ -194,10 +213,16 @@ export function createHighlights(
   let revision = 0;
   let debugRevision = 0;
   let disposed = false;
+  let priorEntries = previous;
+  let priorTargets = previous;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
-  const liveEntry = (id: string, entry: Entry, target: HighlightTarget): boolean =>
-    !disposed && entries.get(id) === entry && entry.target === target;
+  let targetIds: ReadonlySet<string> = new Set();
+  const targetEntries = new Map<string, Entry>();
+  const liveEntry = (id: string, entry: Entry, target: Entry['target']): boolean =>
+    !disposed &&
+    (entry.isTargetLayer ? targetEntries.get(id) : entries.get(id)) === entry &&
+    entry.target === target;
   // Hidden selections need no GPU resources until they first enter a view.
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
@@ -205,7 +230,7 @@ export function createHighlights(
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const retained: PyramidContours | undefined = pyramid
-    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries, debug }
+    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries, targetEntries, debug }
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
@@ -385,6 +410,14 @@ export function createHighlights(
               evict(id, entry);
             }
           }
+          for (const [id, entry] of targetEntries) {
+            if (
+              entry.contours.some((p) => p.page === page) ||
+              entry.decorations.some((p) => p.page === page)
+            ) {
+              evictTarget(id, entry);
+            }
+          }
         }
       }
     } finally {
@@ -477,7 +510,7 @@ export function createHighlights(
 
   function updateObject(
     entry: Entry,
-    target: Exclude<HighlightTarget, { kind: 'container' }>,
+    target: HighlightObject,
     requested?: 'plan' | AssemblyDetail,
   ): void {
     const before = revision;
@@ -493,7 +526,7 @@ export function createHighlights(
       return;
     }
     const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
-    const role = dominantRole(target);
+    const role = entryRole(entry);
     if (!entry.contours.length) {
       const segments: number[] = [];
       addPolyline(
@@ -611,7 +644,7 @@ export function createHighlights(
     entry.ground.clear();
   }
 
-  function sourceOf(target: HighlightTarget) {
+  function sourceOf(target: Entry['target']) {
     return target.kind === 'container'
       ? pyramid!.fragments[primary!.get(target.id)!]!
       : pyramid!.objects[pyramid!.ranks.get(target.id)!]!;
@@ -619,7 +652,7 @@ export function createHighlights(
 
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
-    if (entry && dominantRole(entry.target) === dominantRole(target)) {
+    if (entry && dominantRole(entry.target as HighlightTarget) === dominantRole(target)) {
       // Keep an in-progress direct build live when only a secondary role changes.
       if (lod) {
         entry.target = target;
@@ -635,6 +668,7 @@ export function createHighlights(
     } else {
       entry = {
         target,
+        isTargetLayer: false,
         source: pyramid && sourceOf(target),
         patchRevision: 0,
         contours: [],
@@ -648,6 +682,26 @@ export function createHighlights(
     return entry;
   }
 
+  function upsertTarget(target: Entry['target']): Entry {
+    let entry = targetEntries.get(target.id);
+    if (entry) {
+      entry.target = target;
+      return entry;
+    }
+    entry = {
+      target,
+      isTargetLayer: true,
+      source: pyramid && sourceOf(target),
+      patchRevision: 0,
+      contours: [],
+      decorations: [],
+      debugRows: undefined,
+      isoShapes: new Map(),
+    };
+    targetEntries.set(target.id, entry);
+    return entry;
+  }
+
   // Transfer all ready variants at selection sync, including the ones outside
   // the new cut. Each side can still add, drop or roll back its own pieces.
   function inherit(target: HighlightTarget, prior: PyramidContours): void {
@@ -655,7 +709,7 @@ export function createHighlights(
     if (
       !old ||
       old.source !== sourceOf(target) ||
-      dominantRole(old.target) !== dominantRole(target)
+      dominantRole(old.target as HighlightTarget) !== dominantRole(target)
     ) {
       return;
     }
@@ -682,14 +736,49 @@ export function createHighlights(
     }
   }
 
-  function build(entry: Entry, target: HighlightTarget): void {
-    if (!stepContours) {
+  function inheritTarget(id: string, prior: PyramidContours): void {
+    const old = prior.targetEntries.get(id);
+    if (!old || !index || !pyramid) {
+      return;
+    }
+    const slot = index.slots.get(id);
+    if (slot === undefined) {
+      return;
+    }
+    const currentSource =
+      slot < index.containerCount
+        ? pyramid.fragments[index.primaryFragments[slot]!]
+        : pyramid.objects[slot - index.containerCount];
+    if (!currentSource || old.source !== currentSource) {
+      return;
+    }
+    const target = targetFor(index, id);
+    if (!target) {
+      return;
+    }
+    const entry = upsertTarget(target);
+    retainPieces(old.contours, entry.contours);
+    for (const [detail, shape] of old.isoShapes) {
+      if (shape.piece.page.revision) {
+        entry.isoShapes.set(detail, shape);
+      }
+    }
+    if (old.ground?.size) {
+      entry.ground = new Map(old.ground);
+      for (const contour of entry.ground.values()) {
+        contour.owners++;
+      }
+    }
+  }
+
+  function build(entry: Entry, target: Entry['target']): void {
+    if (!entry.isTargetLayer && !stepContours) {
       prepareDebug(entry);
     }
     if (!liveEntry(target.id, entry, target)) {
       return;
     }
-    const role = dominantRole(target);
+    const role = entryRole(entry);
     if (target.kind === 'container') {
       if (target.storage !== 'snapshot' || !fragmentRows) {
         return;
@@ -764,19 +853,30 @@ export function createHighlights(
     return result;
   }
 
-  function apply(input: readonly (HighlightTarget | string)[]): void {
+  function applyInternal(
+    input: readonly (HighlightTarget | string)[],
+    preRestored?: string[],
+  ): void {
     const changes = coalesce(input);
     revision++;
-    const prior = previous;
-    previous = undefined;
-    // Register the whole batch before a geometry getter can change the selection.
+    const prior = priorEntries;
+    priorEntries = undefined;
+    const restored = preRestored ?? [];
+    // Phase 1: register the whole batch before a geometry getter can change the selection.
     for (const change of changes) {
       if (disposed) {
         return;
       }
       if (typeof change === 'string') {
         drop(change);
+        if (!lod && targetIds.has(change)) {
+          restored.push(change);
+        }
       } else {
+        const existingTarget = targetEntries.get(change.id);
+        if (existingTarget) {
+          evictTarget(change.id, existingTarget);
+        }
         targets?.set(change.id, change);
         if (!lod || entries.has(change.id)) {
           upsert(change);
@@ -785,6 +885,7 @@ export function createHighlights(
         }
       }
     }
+    // Phase 2: build direct interaction contours, then restore any released target contours.
     if (!lod) {
       for (const target of changes) {
         if (typeof target === 'string') {
@@ -794,6 +895,101 @@ export function createHighlights(
         if (entry && !entry.contours.length && liveEntry(target.id, entry, target)) {
           build(entry, target);
         }
+      }
+      if (index && restored.length) {
+        const toRestore: { id: string; entry: Entry; target: InteractionTarget }[] = [];
+        for (let i = 0; i < restored.length; i++) {
+          if (disposed) {
+            return;
+          }
+          const id = restored[i]!;
+          if (entries.has(id) || targetEntries.has(id) || !targetIds.has(id)) {
+            continue;
+          }
+          const target = targetFor(index, id);
+          if (!target) {
+            continue;
+          }
+          toRestore.push({ id, entry: upsertTarget(target), target });
+        }
+        for (let i = 0; i < toRestore.length; i++) {
+          if (disposed) {
+            return;
+          }
+          const { id, entry, target } = toRestore[i]!;
+          if (!entry.contours.length && liveEntry(id, entry, target)) {
+            build(entry, target);
+          }
+        }
+      }
+    }
+    flush();
+  }
+
+  function apply(input: readonly (HighlightTarget | string)[]): void {
+    applyInternal(input);
+  }
+
+  function syncTargetHighlights(ids: readonly string[]): void {
+    if (disposed) {
+      return;
+    }
+    check(index !== undefined || ids.length === 0, 'Target highlights require a target index');
+    revision++;
+    const prior = priorTargets;
+    priorTargets = undefined;
+    const nextIds = new Set<string>(ids);
+    for (const [id, entry] of targetEntries) {
+      if (!nextIds.has(id) || entries.has(id) || targets?.has(id)) {
+        evictTarget(id, entry);
+        if (!entries.has(id) && !targets?.has(id)) {
+          forgetEstimate(id);
+        }
+      }
+    }
+    for (const id of targetIds) {
+      if (!nextIds.has(id) && !entries.has(id) && !targets?.has(id)) {
+        forgetEstimate(id);
+      }
+    }
+    targetIds = nextIds;
+    if (!index || !nextIds.size) {
+      flush();
+      return;
+    }
+    if (!lod) {
+      const toBuild: { id: string; entry: Entry; target: InteractionTarget }[] = [];
+      for (const id of nextIds) {
+        if (disposed) {
+          return;
+        }
+        if (entries.has(id) || targetEntries.has(id)) {
+          continue;
+        }
+        const target = targetFor(index, id);
+        if (!target) {
+          continue;
+        }
+        toBuild.push({ id, entry: upsertTarget(target), target });
+      }
+      for (let i = 0; i < toBuild.length; i++) {
+        if (disposed) {
+          return;
+        }
+        const { id, entry, target } = toBuild[i]!;
+        if (!entry.contours.length && liveEntry(id, entry, target)) {
+          build(entry, target);
+        }
+      }
+    } else if (retained && prior?.targetEntries.size) {
+      for (const id of nextIds) {
+        if (disposed) {
+          return;
+        }
+        if (entries.has(id) || targets?.has(id) || targetEntries.has(id)) {
+          continue;
+        }
+        inheritTarget(id, prior);
       }
     }
     flush();
@@ -820,21 +1016,30 @@ export function createHighlights(
     remove(entry.decorations);
   }
 
-  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+  function evictTarget(id: string, entry: Entry): void {
+    targetEntries.delete(id);
+    releaseGround(entry);
+    remove(entry.contours);
+    remove(entry.decorations);
+  }
+
+  function contourCost(id: string, detail: 'plan' | AssemblyDetail, idx?: TargetIndex): number {
     if (disposed) {
       return 0;
     }
     if (detail === 'plan') {
       return PLAN_EDGES;
     }
-    const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
+    const piece = (entries.get(id) ?? targetEntries.get(id))?.isoShapes.get(detail)?.piece;
     if (piece) {
       return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
     }
     const costs = estimates[detail];
     let count = costs.get(id);
     if (count === undefined) {
-      const target = targets?.get(id) ?? (index && targetFor(index, id));
+      const lookup = idx ?? index;
+      const target =
+        targets?.get(id) ?? targetEntries.get(id)?.target ?? (lookup && targetFor(lookup, id));
       if (!target || target.kind === 'container') {
         throw new Error('Expected an object highlight');
       }
@@ -987,6 +1192,130 @@ export function createHighlights(
     return offset;
   }
 
+  function visitTargetHighlightId(
+    id: string,
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    out: ResourceId[],
+    offset: number,
+    budget: { left: number },
+  ): { offset: number; exhausted: boolean } {
+    if (disposed || !index) {
+      return { offset, exhausted: false };
+    }
+    const slot = index.slots.get(id);
+    if (slot === undefined || !view.targets.visible(id)) {
+      return { offset, exhausted: false };
+    }
+    if (targets?.has(id) || entries.has(id)) {
+      return { offset, exhausted: false };
+    }
+    const isContainer = slot < index.containerCount;
+    let variant: Variant = mode;
+    if (!isContainer) {
+      // Never highlight promoted peaks of collapsed summaries (including OverviewBinding).
+      if (index.storage === 'snapshot' && index.peak) {
+        return { offset, exhausted: false };
+      }
+      const rank = slot - index.containerCount;
+      const part = view.ownerAt(rank);
+      if (part < 0) {
+        return { offset, exhausted: false };
+      }
+      const level = view.level[part]!;
+      if (level !== COARSE && level !== FULL) {
+        return { offset, exhausted: false };
+      }
+      variant = mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
+    }
+    let entry = targetEntries.get(id);
+    const target = entry?.target ?? targetFor(index, id, view.targets);
+    if (!target) {
+      return { offset, exhausted: false };
+    }
+    if (target.kind === 'container') {
+      const fragment =
+        target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
+      const before = revision;
+      const visible = visibleGround(fragment);
+      if (disposed || revision !== before) {
+        return { offset, exhausted: false };
+      }
+      let itemCost = 0;
+      for (let i = 0; i < visible.length; i++) {
+        itemCost += (visible[i]!.perimeter?.length ?? 0) / SEGMENT_STRIDE;
+      }
+      if (itemCost > budget.left) {
+        return { offset, exhausted: true };
+      }
+      entry ??= upsertTarget(target);
+      const pages = (entry.ground ??= new Map<GroundContour, RetainedContour>());
+      for (const piece of visible) {
+        const { originU, originV, perimeter } = piece;
+        if (!perimeter) {
+          continue;
+        }
+        let contour = pages.get(piece);
+        if (!contour) {
+          const pageResourceId = pageId();
+          backend.setChunk(pageResourceId, { originU, originV, geometryRevision: 0 });
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(pageResourceId, null);
+            return { offset, exhausted: false };
+          }
+          try {
+            if (docked?.has(target.id)) {
+              wallContours.add(perimeter);
+            }
+            backend.setOverlay(pageResourceId, {
+              revision: 1,
+              polylines: [{ ...stroke(field, 'target'), segments: perimeter }],
+            });
+          } catch (error) {
+            backend.setChunk(pageResourceId, null);
+            throw error;
+          }
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(pageResourceId, null);
+            return { offset, exhausted: false };
+          }
+          contour = { id: pageResourceId, owners: 1 };
+          pages.set(piece, contour);
+        }
+        out[offset++] = contour.id;
+      }
+      budget.left -= itemCost;
+      return { offset, exhausted: false };
+    }
+    const costBefore = revision;
+    const itemCost = contourCost(target.id, variant as 'plan' | AssemblyDetail, index);
+    if (disposed || revision !== costBefore) {
+      return { offset, exhausted: false };
+    }
+    if (itemCost > budget.left) {
+      return { offset, exhausted: true };
+    }
+    entry ??= upsertTarget(target);
+    const hasVariant =
+      variant === 'plan'
+        ? entry.contours.some((p) => p.page.variant === 'plan')
+        : entry.isoShapes.has(variant as AssemblyDetail);
+    if (!hasVariant) {
+      updateObject(entry, target, variant as 'plan' | AssemblyDetail);
+    }
+    if (!liveEntry(target.id, entry, target)) {
+      return { offset, exhausted: false };
+    }
+    for (const { page } of entry.contours) {
+      if (page.variant === variant) {
+        out[offset++] = page.id;
+      }
+    }
+    budget.left -= itemCost;
+    return { offset, exhausted: false };
+  }
+
   function visitLod(
     view: LodView,
     mode: ViewMode,
@@ -996,6 +1325,35 @@ export function createHighlights(
     offset: number,
     remaining = Infinity,
   ): number {
+    if (layer === 'target') {
+      if (!targetIds.size || !index || !out) {
+        return offset;
+      }
+      const before = revision;
+      const budget = { left: remaining };
+      const { slots } = view.targets;
+      if (slots.length < targetIds.size) {
+        for (let i = 0; i < slots.length; i++) {
+          const id = idAtSlot(snapshot, slots[i]!);
+          if (targetIds.has(id)) {
+            const step = visitTargetHighlightId(id, view, mode, visibleGround, out, offset, budget);
+            offset = step.offset;
+            if (disposed || revision !== before || step.exhausted) {
+              break;
+            }
+          }
+        }
+      } else {
+        for (const id of targetIds) {
+          const step = visitTargetHighlightId(id, view, mode, visibleGround, out, offset, budget);
+          offset = step.offset;
+          if (disposed || revision !== before || step.exhausted) {
+            break;
+          }
+        }
+      }
+      return offset;
+    }
     if (!targets?.size) {
       return offset;
     }
@@ -1041,32 +1399,37 @@ export function createHighlights(
       if (disposed) {
         return;
       }
+      const restored: string[] = [];
       const active = targets ?? entries;
       if (active.size) {
         const next = new Set(incoming.map((target) => target.id));
         for (const id of active.keys()) {
           if (!next.has(id)) {
             drop(id);
+            if (!lod && targetIds.has(id)) {
+              restored.push(id);
+            }
           }
         }
       }
       wrappers.clear();
-      apply(incoming);
+      applyInternal(incoming, restored);
     },
     apply,
+    syncTargetHighlights,
     patch(id, displayed): void {
       if (disposed) {
         return;
       }
       revision++;
       forgetEstimate(id);
-      const entry = entries.get(id);
+      const entry = entries.get(id) ?? targetEntries.get(id);
       if (entry && entry.target.kind !== 'container') {
         entry.patchRevision = revision;
         if (!lod) {
           const target = entry.target;
           const before = revision;
-          if (!entry.contours.length) {
+          if (!entry.isTargetLayer && !entry.contours.length) {
             prepareDebug(entry);
           }
           if (liveEntry(id, entry, target) && entry.patchRevision === before) {
@@ -1074,7 +1437,10 @@ export function createHighlights(
           }
         } else {
           const keep =
-            displayed && dominantRole(entry.target) !== 'hovered' && entry.isoShapes.has(displayed)
+            displayed &&
+            !entry.isTargetLayer &&
+            dominantRole(entry.target as HighlightTarget) !== 'hovered' &&
+            entry.isoShapes.has(displayed)
               ? displayed
               : undefined;
           for (const detail of entry.isoShapes.keys()) {
@@ -1129,7 +1495,7 @@ export function createHighlights(
         return;
       }
       const seen = (entry.sheetChunks ??= new Set());
-      const role = dominantRole(entry.target);
+      const role = dominantRole(entry.target as HighlightTarget);
       for (const index of chunks) {
         if (seen.has(index)) {
           continue;
@@ -1214,7 +1580,11 @@ export function createHighlights(
         return;
       }
       disposed = true;
-      previous = undefined;
+      priorEntries = priorTargets = undefined;
+      targetIds = new Set();
+      for (const [id, entry] of targetEntries) {
+        evictTarget(id, entry);
+      }
       for (const id of entries.keys()) {
         drop(id);
       }
