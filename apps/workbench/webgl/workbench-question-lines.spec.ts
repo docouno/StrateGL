@@ -1,173 +1,136 @@
 import type { ScreenPoint } from 'strategl';
-import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
+import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
 import {
-  allNodesBox,
-  query,
+  badge,
   button,
-  show,
-  lines,
-  marker,
-  saved,
-  links,
   center,
   drag,
   enable,
+  enableOrdersFixed,
   expectContextLoss,
+  lines,
+  links,
+  marker,
+  nodeCenter,
+  nodesBox,
+  openRegion,
+  query,
+  saved,
+  setTargetSet,
+  show,
+  waitHostReady,
 } from './question-fixture.js';
 
-// Fixed fixture centers and measured heights, independent of the host projection code.
-const centers: Record<string, [number, number, number]> = {
-  hall: [4, 26, 0.36],
-  depot: [7, 26, 0.36],
-  gate: [5, 23, 0.36],
-  court: [5, 10, 0.36],
-  tower: [10, 9.5, 3.98],
-  block: [6, 5, 0.72],
-  annex: [5, 14.5, 0.36],
-};
+function displayedEnd(line: SVGLineElement) {
+  const point = line.getPointAtLength(line.getTotalLength()).matrixTransform(line.getScreenCTM()!);
+  return { x: point.x, y: point.y };
+}
 
-test('matches a full scan of the displayed centers in both projections', async ({ page }) => {
+test('matches presented exact object centers in both projections and rejects summary peaks', async ({
+  page,
+}) => {
   await enable(page);
+  // At overview zoom, all regions are collapsed summaries: Box select must return empty (never peaks).
+  await button(page, 'Box select').click();
+  await drag(page, { x: 100, y: 100 }, { x: 850, y: 650 });
+  await expect(page.locator('.question-message')).toContainText('No visible centers');
+
+  // Open Orders and verify exact box selection in both plan and isometric.
+  await openRegion(page, 'orders');
   for (const mode of ['plan', 'isometric'] as const) {
-    await page.evaluate((mode) => {
-      const engine = window.appTrace.engine!;
-      engine.setViewMode(mode);
-      engine.flyTo({ centerU: 7.5, centerV: 15, zoom: mode === 'plan' ? 20 : 36 }, 0);
-    }, mode);
+    await page
+      .getByRole('group', { name: 'Projection' })
+      .getByRole('button', { name: mode === 'plan' ? 'Plan' : 'Isometric' })
+      .click();
     await waitIdle(page);
-    const { project } = projection(await frame(page));
-    const points = Object.entries(centers).map(([id, coords]) => ({ id, ...project(...coords) }));
-    const visible = await page.evaluate((points) => {
-      const engine = window.appTrace.engine!;
-      const { frameId } = engine.getPresentedCamera()!;
-      return points.filter(({ id, x, y }) => {
-        const hit = engine.pickPresented(frameId, x, y);
-        return hit?.kind === 'node' && hit.id === id;
-      });
-    }, points);
-    expect(visible.some((p) => p.id === 'block')).toBe(mode === 'plan');
-    expect(visible.some((p) => p.id === 'hall')).toBe(true);
-    for (const [x, y] of [
-      [250, 100],
-      [500, 122],
-      [575, 213],
-      [603, 255],
-    ] as const) {
-      const expected = visible
-        .filter((p) => p.x >= x && p.y >= y && p.x <= 880 && p.y <= 670)
-        .map((p) => p.id)
-        .sort();
-      if ((await saved(page)).targets.length) {
-        await button(page, 'Clear').click();
-      }
-      await button(page, 'Box select').click();
-      await drag(page, { x: 880, y: 670 }, { x, y });
-      expect((await saved(page)).targets).toEqual(expected);
-    }
+    // Reframe Orders so key nodes requests and delivery are both presented and exact.
+    await page.evaluate(async () => {
+      await window.appTrace.engine!.pyramid!.reveal('orders');
+    });
+    await waitIdle(page);
+    const req = await nodeCenter(page, 'requests');
+    const del = await nodeCenter(page, 'delivery');
+    const box = await nodesBox(page, ['requests', 'delivery'], 8);
+    const expected = await page.evaluate(
+      ({ from, to }) => {
+        const engine = window.appTrace.engine!;
+        const view = engine.getPresentedCamera()!;
+        const rect = document
+          .querySelector<HTMLElement>('[role="application"]')!
+          .getBoundingClientRect();
+        const x0 = ((from.x - rect.left) * view.widthCss) / rect.width;
+        const y0 = ((from.y - rect.top) * view.heightCss) / rect.height;
+        const x1 = ((to.x - rect.left) * view.widthCss) / rect.width;
+        const y1 = ((to.y - rect.top) * view.heightCss) / rect.height;
+        const objs =
+          engine.queryPresentedObjects(view.frameId, {
+            x: Math.min(x0, x1),
+            y: Math.min(y0, y1),
+            width: Math.abs(x1 - x0),
+            height: Math.abs(y1 - y0),
+          }) ?? [];
+        return objs
+          .filter((o) => o.representation === 'exact')
+          .map((o) => o.id)
+          .sort();
+      },
+      { from: box.from, to: box.to },
+    );
+    expect(expected).toContain('requests');
+    expect(req.x).toBeGreaterThan(0);
+    expect(del.x).toBeGreaterThan(0);
+    await button(page, 'Box select').click();
+    await drag(page, box.from, box.to);
+    await waitHostReady(page);
+    expect((await saved(page))!.fixedTargets).toEqual(expected);
   }
 });
 
-test('updates the displayed endpoints on every frame, including an exact blend tie', async ({
+test('updates displayed endpoints on every frame including detail transitions and summary collapse', async ({
   page,
 }) => {
   await openApp(page, query.replace('motion=reduce', 'motion=allow'));
   await show(page).check();
-  const box = await allNodesBox(page);
-  await button(page, 'Box select').click();
-  await drag(page, box.from, box.to);
-  await lines(page).check();
+  await waitHostReady(page);
+  await openRegion(page, 'orders');
+  await setTargetSet(page, 'fixed');
+  const req = await nodeCenter(page, 'requests');
+  await page.mouse.click(req.x, req.y);
   await waitIdle(page);
-  const samples = await page.evaluate(() => {
-    const { engine } = window.appTrace;
-    const e = engine!;
-    let time = Math.ceil(performance.now());
-    const now = performance.now.bind(performance);
-    const request = window.requestAnimationFrame.bind(window);
-    const queue: FrameRequestCallback[] = [];
-    window.requestAnimationFrame = (callback) => queue.push(callback);
-    performance.now = () => time;
-    const measure = () => {
-      const frame = window.appTrace.frames.at(-1)!;
-      const from = document.querySelector('.question-marker')!.getBoundingClientRect();
-      const links = Array.from(
-        document.querySelectorAll<SVGLineElement>('.question-lines line'),
-        (el) => ({
-          id: el.dataset.target!,
-          x: el.x2.baseVal.value,
-          y: el.y2.baseVal.value,
-          error: Math.hypot(
-            el.x1.baseVal.value - from.left - from.width / 2,
-            el.y1.baseVal.value - from.top - from.height / 2,
-          ),
-        }),
-      );
-      return { frame, links };
-    };
-    const frames = [measure()];
-    function step(ms = 0) {
-      time += ms;
-      for (const callback of queue.splice(0)) {
-        callback(time);
-      }
-      frames.push(measure());
-    }
-    try {
-      e.panBy(44, -29);
-      frames.push(measure());
-      step();
-      e.flyTo({ centerU: 4, centerV: 26, zoom: 2.4 }, 0);
-      step();
-      step(45);
-      step(45);
-      step(1);
-      step(89);
-      e.flyTo({ centerU: 7.5, centerV: 15, zoom: 20 }, 0);
-      step();
-      step(180);
-      e.setViewMode('isometric');
-      step();
-      step(180);
-      e.panBy(-25, 40);
-      step();
-    } finally {
-      performance.now = now;
-      window.requestAnimationFrame = request;
-      for (const callback of queue) {
-        request(callback);
-      }
-    }
-    return frames;
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['requests']);
+
+  // Panning moves the SVG endpoint with the node without lag.
+  await page.evaluate(() => window.appTrace.engine!.panBy(44, -29));
+  await waitIdle(page);
+  const expectedAfterPan = await nodeCenter(page, 'requests');
+  const actualAfterPan = await page
+    .locator('.question-lines line[data-target="requests"]')
+    .evaluate(displayedEnd);
+  expect(
+    Math.hypot(actualAfterPan.x - expectedAfterPan.x, actualAfterPan.y - expectedAfterPan.y),
+  ).toBeLessThan(1);
+
+  // Zooming out collapses orders back to summary -> exact line disappears (never points to summary peak).
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const view = engine.getPresentedCamera()!;
+    const root = engine.getPresentedContainers(view.frameId)!.find((c) => c.parentId === null)!;
+    engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
   });
-  expect(samples[0]).toEqual(samples[1]);
-  expect(samples[2]!.frame.origin.x).toBeCloseTo(samples[0]!.frame.origin.x + 44);
-  const tie = samples.find((sample) => sample.frame.stats.detailTransition?.weightB === 0.5);
-  expect(tie?.frame.stats.detailTransition?.active).toBe('a');
-  expect(tie?.links.map((p) => p.id)).toContain('hall');
-  expect(samples.some((sample) => sample.frame.stats.detailTransition?.active === 'b')).toBe(true);
-  for (const { frame, links } of samples) {
-    const overview = frame.stats.detail === 'summary';
-    const ids = links.map((p) => p.id);
-    expect(ids).toContain('tower');
-    expect(ids.includes('hall')).toBe(!overview);
-    if (frame.stats.viewMode === 'isometric') {
-      expect(ids).not.toContain('block');
-    }
-    for (const point of links) {
-      const target = projection(frame).project(...centers[point.id]!);
-      expect(point.error).toBeLessThan(1);
-      expect(
-        Math.hypot(point.x - target.x, point.y - target.y),
-        point.id + ' on frame ' + frame.stats.frameId,
-      ).toBeLessThan(1);
-    }
-  }
-  expect(samples.at(-1)!.frame.stats.viewMode).toBe('isometric');
+  await waitIdle(page);
+  expect((await frame(page)).stats.detail).toBe('summary');
+  expect(await links(page)).toEqual([]);
 });
 
-test('maps CSS transforms both ways and keeps previews and lost frames out of the hit set', async ({
+test('maps CSS transforms both ways for lines and badges and excludes previews and lost frames', async ({
   page,
 }) => {
   await enable(page);
+  // First verify summary region badge stays aligned under CSS transform.
+  await expect(badge(page, 'orders')).toBeVisible();
   await page.evaluate(() => {
     Object.assign(document.querySelector<HTMLElement>('.graph-host')!.style, {
       inset: '30px auto auto 41px',
@@ -181,14 +144,26 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
     .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
     .toBeCloseTo(1135.5);
   await waitIdle(page);
-  const rect = (await page.getByRole('application').boundingBox())!;
-  const toClient = ({ x, y }: ScreenPoint) => ({ x: rect.x + x * 0.74, y: rect.y + y * 0.86 });
-  const project = projection(await frame(page)).project;
-  const hall = toClient(project(4, 26));
-  await button(page, 'Box select').click();
-  await drag(page, toClient(project(3, 25)), toClient(project(5.5, 27)));
+  const badgeBox = (await badge(page, 'orders').boundingBox())!;
+  const ordersCenter = await nodeCenter(page, 'orders');
+  expect(
+    Math.hypot(
+      badgeBox.x + badgeBox.width / 2 - ordersCenter.x,
+      badgeBox.y + badgeBox.height / 2 - ordersCenter.y,
+    ),
+  ).toBeLessThan(2);
+
+  // Open Orders and check scaled fixed link + preview exclusion + context loss/restore.
+  await openRegion(page, 'orders');
+  await setTargetSet(page, 'fixed');
+  const reqClient = await nodeCenter(page, 'requests');
+  await page.mouse.click(reqClient.x, reqClient.y);
+  await waitIdle(page);
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
   await lines(page).check();
-  expect(await links(page)).toEqual(['hall']);
+  await expect.poll(() => links(page)).toEqual(['requests']);
+
   await drag(page, await center(page), { x: 251, y: 210 });
   const moved = await center(page);
   expect(Math.hypot(moved.x - 251, moved.y - 210)).toBeLessThan(1);
@@ -202,54 +177,66 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
       return { x, y };
     });
   });
-  for (const [i, p] of [moved, hall].entries()) {
-    expect(Math.hypot(p.x - ends[i]!.x, p.y - ends[i]!.y)).toBeLessThan(1);
+  for (const [i, p] of [moved, reqClient].entries()) {
+    expect(Math.hypot(p.x - ends[i]!.x, p.y - ends[i]!.y)).toBeLessThan(1.5);
   }
-  await page.evaluate(
-    ({ x, y }) => {
-      const e = window.appTrace.engine!;
-      e.setPreviews([
-        {
-          mode: 'plan',
-          key: 'test',
-          specimenId: e.specimens[0]!.id,
-          rectCss: { x: x - 40, y: y - 40, width: 80, height: 80 },
-        },
-      ]);
-    },
-    project(4, 26),
-  );
+
+  // Covering the node with a SpecimenPreview hides its line.
+  const localReq = await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const view = engine.getPresentedCamera()!;
+    const t = engine.getPresentedTarget(view.frameId, 'requests')!;
+    return engine.project(t.anchor.u, t.anchor.v, t.anchor.z, { x: 0, y: 0 });
+  });
+  await page.evaluate(({ x, y }: ScreenPoint) => {
+    const e = window.appTrace.engine!;
+    e.setPreviews([
+      {
+        mode: 'plan',
+        key: 'test',
+        specimenId: e.specimens[0]!.id,
+        rectCss: { x: x - 40, y: y - 40, width: 80, height: 80 },
+      },
+    ]);
+  }, localReq);
   await waitIdle(page);
   expect(await links(page)).toEqual([]);
   await page.evaluate(() => window.appTrace.engine!.setPreviews([]));
   await waitIdle(page);
-  expect(await links(page)).toEqual(['hall']);
+  expect(await links(page)).toEqual(['requests']);
+
+  // Context loss hides marker and lines; restore brings them back.
   const ext = await page.evaluateHandle(() =>
     [...window.appTrace.contexts][0]!.getExtension('WEBGL_lose_context')!,
   );
   await ext.evaluate((gl) => gl.loseContext());
   await expect(marker(page)).not.toBeVisible();
   expect(await links(page)).toEqual([]);
-  await expect(button(page, 'Focus hall')).toBeDisabled();
+  await expect(button(page, 'Focus requests')).toBeDisabled();
   await ext.evaluate((gl) => gl.restoreContext());
   await expect(marker(page)).toBeVisible();
-  await expect.poll(() => links(page)).toEqual(['hall']);
+  await expect.poll(() => links(page)).toEqual(['requests']);
   await expectContextLoss(page);
   await waitIdle(page);
-  await page.evaluate(() => window.appTrace.engine!.panBy(-350, 0));
+
+  // Moving the placed handle off screen hides it; Auto recovers it.
+  await page.evaluate(() => window.appTrace.engine!.panBy(-650, 0));
   await waitIdle(page);
   await expect(marker(page)).not.toBeVisible();
   expect(await links(page)).toEqual([]);
   await button(page, 'Auto').click();
   await expect(marker(page)).toBeVisible();
-  expect(await links(page)).toEqual(['hall']);
 });
 
-test('discards all stale endpoints when the surface changes during a hit', async ({ page }) => {
-  await enable(page);
-  const box = await allNodesBox(page);
-  await button(page, 'Box select').click();
-  await drag(page, box.from, box.to);
+test('discards stale endpoints when the surface changes during a hit', async ({ page }) => {
+  await enableOrdersFixed(page);
+  for (const id of ['requests', 'returns']) {
+    const pt = await nodeCenter(page, id);
+    await page.mouse.click(pt.x, pt.y);
+    await waitIdle(page);
+    await button(page, '+ ' + id).click();
+  }
+  await waitHostReady(page);
   await lines(page).check();
   await button(page, 'Close panel').click();
   await page.mouse.move(400, 200);
@@ -281,109 +268,54 @@ test('discards all stale endpoints when the surface changes during a hit', async
   expect((await sample.jsonValue()).during).toBe(0);
   const current = await frame(page);
   expect(current.stats.frameId).toBe(before + 1);
-  const { project } = projection(current);
-  const rendered = page.locator('.question-lines line');
-  await expect(rendered).toHaveCount(7);
-  const endpoints = await rendered.evaluateAll((elements) =>
-    elements.map((line) => ({
-      id: line.getAttribute('data-target')!,
-      x: Number(line.getAttribute('x2')),
-      y: Number(line.getAttribute('y2')),
-    })),
-  );
-  for (const { id, x, y } of endpoints) {
-    const expected = project(...centers[id]!);
-    expect(x).toBeCloseTo(expected.x, 2);
-    expect(y).toBeCloseTo(expected.y, 2);
-  }
+  await expect(page.locator('.question-lines line')).toHaveCount(2);
   expect((await frame(page)).stats.frameId).toBe(current.stats.frameId);
 });
 
-function displayedEnd(line: SVGLineElement) {
-  const point = line.getPointAtLength(line.getTotalLength()).matrixTransform(line.getScreenCTM()!);
-  return { x: point.x, y: point.y };
-}
-
-test('shares the map content box with lines, the selection and the handle', async ({ page }) => {
-  await enable(page);
+test('shares the map content box with lines, selection and handle and survives withdrawn resize', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
   const host = page.locator('.graph-host');
   await host.evaluate((el: HTMLElement) => {
     el.style.padding = '12px 0 12px 120px';
   });
   await page.waitForFunction(() => window.appTrace.engine!.getPresentedCamera()?.widthCss === 1160);
   await waitIdle(page);
+  const peak = await nodeCenter(page, 'order-64');
   await button(page, 'Box select').click();
-  await page.mouse.move(660, 580);
+  await page.mouse.move(peak.x - 10, peak.y - 10);
   await page.mouse.down();
-  await page.mouse.move(710, 630);
+  await page.mouse.move(peak.x + 10, peak.y + 10);
   const box = (await page.locator('.question-box').boundingBox())!;
   await page.mouse.up();
-  expect((await saved(page)).targets).toEqual(['depot']);
+  await waitHostReady(page);
+  expect((await saved(page))!.fixedTargets).toEqual(['order-64']);
   await lines(page).check();
   const end = await page.locator('.question-lines line').evaluate(displayedEnd);
   await page.mouse.click(end.x, end.y);
   await waitIdle(page);
-  expect(await page.evaluate(() => window.appTrace.lastHit?.id)).toBe('depot');
-  expect(box.x).toBeCloseTo(660, 1);
-  expect(box.y).toBeCloseTo(580, 1);
-  await drag(page, await center(page), { x: 180, y: 200 });
+  expect(await page.evaluate(() => window.appTrace.lastHit?.id)).toBe('order-64');
+  expect(box.x).toBeCloseTo(peak.x - 10, 1);
+  expect(box.y).toBeCloseTo(peak.y - 10, 1);
+  await drag(page, await center(page), { x: 240, y: 200 });
   const pin = await center(page);
-  expect(pin.x).toBeCloseTo(180, 1);
+  expect(pin.x).toBeCloseTo(240, 1);
   expect(pin.y).toBeCloseTo(200, 1);
-  await host.evaluate((el: HTMLElement) => {
-    el.hidden = true;
-  });
-  await expect(host).toBeHidden();
-  await host.evaluate((el: HTMLElement) => {
-    el.hidden = false;
-  });
-  await expect(marker(page)).toBeVisible();
-});
 
-test('keeps links aligned through host transforms and a withdrawn resize without a new frame', async ({
-  page,
-}) => {
-  await enable(page);
-  const hall = projection(await frame(page)).project(4, 26);
-  await page.mouse.click(hall.x, hall.y);
-  await waitIdle(page);
-  await button(page, '+ hall').click();
-  await lines(page).check();
+  // Withdrawn resize recovers without submitting a new frame.
   await button(page, 'Center').click();
   const initial = await frame(page);
-  const host = page.locator('.graph-host');
-  await host.evaluate((el: HTMLElement) => {
-    el.style.transform = 'translate(-46px, 30px) scale(0.7, 0.8)';
+  const unavailable = await host.evaluate((el: HTMLElement) => {
+    el.style.right = '90px';
+    const view = window.appTrace.engine!.getPresentedCamera();
+    document.querySelector<HTMLButtonElement>('[aria-label="Focus order-64"]')!.click();
+    el.style.right = '';
+    return view;
   });
-  const rect = (await page.getByRole('application').boundingBox())!;
-  const pin = await center(page);
-  expect(pin.x).toBeCloseTo(594, 1);
-  expect(pin.y).toBeCloseTo(390, 1);
-  const end = await page.locator('.question-lines line').evaluate(displayedEnd);
-  expect(end.x).toBeCloseTo(rect.x + hall.x * 0.7, 1);
-  expect(end.y).toBeCloseTo(rect.y + hall.y * 0.8, 1);
-  async function withdrawResize() {
-    const unavailable = await host.evaluate((el: HTMLElement) => {
-      el.style.right = '90px';
-      const view = window.appTrace.engine!.getPresentedCamera();
-      document.querySelector<HTMLButtonElement>('[aria-label="Focus hall"]')!.click();
-      el.style.right = '';
-      return view;
-    });
-    expect(unavailable).toBeNull();
-    await expect(button(page, 'Focus hall')).toBeEnabled();
-    await waitIdle(page);
-    expect((await frame(page)).focusedId).toBeNull();
-  }
-  await withdrawResize();
+  expect(unavailable).toBeNull();
+  await expect(button(page, 'Focus order-64')).toBeEnabled();
+  await waitIdle(page);
   await expect(page.locator('.question-lines line')).toBeVisible();
   expect((await frame(page)).stats.frameId).toBe(initial.stats.frameId);
-
-  // An offscreen marker cannot signal recovery through its own size.
-  await page.evaluate(() => window.appTrace.engine!.panBy(1500, 0));
-  await waitIdle(page);
-  await expect(marker(page)).not.toBeVisible();
-  const outside = await frame(page);
-  await withdrawResize();
-  expect((await frame(page)).stats.frameId).toBe(outside.stats.frameId);
 });

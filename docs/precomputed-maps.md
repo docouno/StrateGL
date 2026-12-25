@@ -285,6 +285,15 @@ Let `S(s) = 4 + 2 * s.length` for a JavaScript string. Charge each occurrence in
 
 Cap actual wire and decoded bytes separately before parsing. Retained application rows, temporary validation copies and the selected line are outside the packet cache.
 
+## Host overlays, eviction and revocation
+
+When an application overlays host-owned target sets (such as saved selections, hierarchy filters or overlapping tag queries) across regions of a precomputed map:
+
+- **Keep membership and counts on the host.** The engine stays domain-neutral: it stores no tags, permissions or per-region match totals. At overview zoom, read [`engine.getPresentedContainers(frameId)`](picking-and-focus.md#read-a-mounted-frame) to place host badges on collapsed containers (`state === 'summary'`), clearly marking any host-capped totals as partial rather than substituting loaded client counts for complete totals.
+- **Highlight without selecting.** Pass authorized target IDs to [`engine.setTargetHighlights(ids)`](engine.md#highlight-target-sets). Unloaded IDs are accepted without calling `loadPart` or `locate`, do not alter `engine.interaction.selection`, and do not pin cache entries. Exact objects light up as their regions open; summary peaks are never highlighted.
+- **Reveal regions and matches on demand.** Use `engine.pyramid.reveal(containerId)` to open a collapsed region and `engine.pyramid.reveal(objectId)` to load the path to a specific match. Draw an exact application connector only after [`getPresentedTarget(frameId, id)`](picking-and-focus.md#read-a-mounted-frame) confirms `representation === 'exact'` and `pickPresented` hits that exact object.
+- **Separate LRU eviction from access revocation.** Normal cache eviction (`stats.pyramid.detail.evictions`) unloads offscreen parts while keeping host target sets, counts and `highlightedTargetIds` intact; calling `reveal()` later reloads only the evicted path. When permissions shrink or are revoked, clear host target sets and persisted IDs synchronously, abort pending host and reveal requests, drop late responses, and call `engine.setScene(nextRestrictedMap, options)` or `engine.setScene(null)`.
+
 ## Reading one part
 
 Use the same source independently of the mounted map. Request a fresh copy of the root. To open a child, pass its entry from the open parent or use `structuredClone(entry)`. The reader compares the summary exactly. A JSON round trip turns `-0` in a peak attribute into `0`, which fails that comparison.

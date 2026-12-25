@@ -30,6 +30,7 @@ import { planStatus, type Plan } from './plan-view.js';
 import {
   defaultSettings,
   isPlan,
+  isPrecomputed,
   parseSettings,
   serializeSettings,
   type Settings,
@@ -114,6 +115,11 @@ function updateSettings(previous: Settings, patch: Partial<Settings>, mapMode: S
   }
   if (next.scene !== 'placement-modes') {
     next.placement = defaultSettings.placement;
+  }
+  if (next.scene !== 'overlay-regions') {
+    next.edition = defaultSettings.edition;
+    next.access = defaultSettings.access;
+    next.cache = defaultSettings.cache;
   }
   return next;
 }
@@ -373,7 +379,11 @@ export function Workbench({
           (next) => {
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
-            if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
+            if (
+              !next ||
+              (next.kind === 'precomputed' &&
+                (next.state === 'loading' || next.state === 'revoked'))
+            ) {
               flushSync(() => setSource(next));
             } else {
               setSource(next);
@@ -401,6 +411,9 @@ export function Workbench({
               applyPending(owned);
             },
           },
+          () => {
+            questions.scrubFixedTargets(() => false);
+          },
         );
         // The first root read can navigate before openSession returns.
         // Bind the history listener before applying that navigation, since
@@ -419,7 +432,7 @@ export function Workbench({
       measurement.current = null;
       owned?.dispose();
     };
-  }, [applyPending, hud]);
+  }, [applyPending, hud, questions]);
 
   useEffect(
     () => () => {
@@ -581,26 +594,29 @@ export function Workbench({
   const hasSavedText = source?.kind === 'unavailable' && 'text' in source;
   const available = isPlan(settings.scene)
     ? sourceKind === 'diagram'
-    : settings.scene === 'precomputed'
+    : isPrecomputed(settings.scene)
       ? mapState === 'ready'
       : sourceKind === 'placed' || sourceKind === 'graph';
   const mapLoading =
-    !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+    !failed && isPrecomputed(settings.scene) && (source === null || mapState === 'loading');
 
   function specimenMessage() {
     if (isPlan(settings.scene)) {
       return available ? null : 'Diagram unavailable.';
     }
-    if (settings.scene === 'precomputed') {
+    if (sourceKind === 'unavailable') {
+      return 'Scene unavailable. Choose another preset in Controls.';
+    }
+    if (isPrecomputed(settings.scene)) {
       if (available) {
         return null;
+      }
+      if (mapState === 'revoked') {
+        return 'Access revoked. Restore access in Controls to inspect specimens.';
       }
       return mapLoading
         ? 'Specimens will appear when the precomputed overview is ready.'
         : 'Precomputed overview is unavailable.';
-    }
-    if (sourceKind === 'unavailable') {
-      return 'Scene unavailable. Choose another preset in Controls.';
     }
     if (session?.specimenSource && (sourceKind === 'placed' || graph?.stage === 'ready')) {
       return null;
@@ -656,11 +672,11 @@ export function Workbench({
       className={flowchart ? 'flowchart' : undefined}
     >
       <div className="graph-host" ref={host} inert={running || controlsOnly} />
-      {!running && !controlsOnly && settings.scene === 'shared-corridors' && session && (
+      {!running && !controlsOnly && settings.scene === 'overlay-regions' && session && (
         <MapQuestion
           store={questions}
           session={session}
-          visit={source?.kind === 'placed' ? source.question : undefined}
+          visit={source?.kind === 'precomputed' ? source.question : undefined}
           tools={questionTools}
           footer={questionFooter}
           drawer={drawer}
@@ -799,7 +815,11 @@ export function Workbench({
                   )
                 }
                 source={source}
-                onRevoke={() => session?.revoke()}
+                onRevoke={() =>
+                  settings.scene === 'overlay-regions'
+                    ? session?.revokeOverlayAccess()
+                    : session?.revoke()
+                }
                 onReopen={() => change({}, 'reopen')}
                 onChange={change}
                 onRun={() => {
@@ -810,7 +830,7 @@ export function Workbench({
               />
             </div>
           )}
-          {drawer !== 'closed' && source?.kind === 'placed' && source.question && (
+          {drawer !== 'closed' && source?.kind === 'precomputed' && source.question && (
             <div ref={setQuestionFooter} />
           )}
         </aside>

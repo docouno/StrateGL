@@ -27,22 +27,33 @@ interaction.applyClickHit(hit, 'replace');
 
 ## Read a mounted frame
 
-An ID can be resident while a summary or a nearer object covers its anchor. On a mounted map, check the exact hit before showing a connection. The application supplies the anchor and decides which hits count.
+An ID can be resident while a summary or a nearer object covers its anchor. On a mounted map, query the exact presented frame before showing a connection, badge or box selection. The engine exposes the presented target geometry directly without requiring a separate host-side spatial index or `WorldPack` lookup.
 
 ```ts
-import { createViewportCamera, type Engine, type WorldPoint } from 'strategl';
+import { createViewportCamera, type Engine } from 'strategl';
 
-function visibleCenter(engine: Engine, id: string, anchor: WorldPoint) {
+function visibleExactCenter(engine: Engine, id: string) {
   const view = engine.getPresentedCamera();
   if (!view) return null;
+  const target = engine.getPresentedTarget(view.frameId, id);
+  if (!target || target.kind === 'container' || target.representation !== 'exact') {
+    return null;
+  }
   const camera = createViewportCamera(view);
-  const point = camera.project(anchor.u, anchor.v, anchor.z, { x: 0, y: 0 });
+  const point = camera.project(target.anchor.u, target.anchor.v, target.anchor.z, { x: 0, y: 0 });
   const hit = engine.pickPresented(view.frameId, point.x, point.y);
-  return hit?.kind === 'node' && hit.id === id ? point : null;
+  return hit?.kind === target.kind && hit.id === id ? point : null;
 }
 ```
 
-`engine.pickPresented(frameId, xCss, yCss)` returns a synchronous CPU `PickResult` on the same active detail view as pointer input, including during a blend. A positive safe integer frame ID and finite coordinates are required. Invalid numbers throw `RangeError`. A stale or future frame, [unavailable view](engine.md#camera-and-interaction), point outside `[0, widthCss) × [0, heightCss)` or committed preview clip returns `null`. Exposed background returns `kind: 'background'`. The engine ignores application DOM controls. For an axis-aligned scaled surface, subtract its visual rectangle origin from client coordinates, then multiply by the ratio of presented CSS size to visual size on each axis. Omit device pixel ratio.
+- **`engine.getPresentedTarget(frameId, id)`** returns a frozen `PresentedTarget` (`PresentedContainer | PresentedObject`) or `null` when the frame is stale, the view is unavailable, or `id` is not presented on the active detail view (including during a blend).
+  - A `PresentedContainer` carries `kind: 'container'`, `id`, `parentId`, `state: 'summary' | 'open'`, ground-center `anchor` (`z = 0`), and `bounds`. An unloaded container whose children are not yet resident reports `state: 'summary'`.
+  - A `PresentedObject` carries `kind: 'node' | 'landmark'`, `id`, `containerId`, `representation: 'exact' | 'peak'`, physical top-center `anchor` (matching the resolved silhouette roof in isometric view and `z = 0` in plan view), and `bounds`.
+- **`engine.getPresentedContainers(frameId)`** returns a frozen `readonly PresentedContainer[]` for all primary containers visible on that frame (or `null` when unavailable), cached lazily per presented frame.
+- **`engine.queryPresentedObjects(frameId, rectCss)`** returns a frozen `readonly PresentedObject[]` for visible objects whose projected anchor falls inside `rectCss` and is not covered by a committed `SpecimenPreview` window (or `null` when unavailable).
+- **`engine.pickPresented(frameId, xCss, yCss)`** returns a synchronous CPU `PickResult` on the same active detail view as pointer input, including during a blend.
+
+All four methods require a positive safe integer `frameId` and finite numeric parameters; invalid arguments throw `RangeError`. A stale or future frame, [unavailable view](engine.md#camera-and-interaction), point outside `[0, widthCss) × [0, heightCss)` or committed preview clip returns `null`. Exposed background returns `kind: 'background'` from `pickPresented`. The engine ignores application DOM controls. For an axis-aligned scaled surface, subtract its visual rectangle origin from client coordinates, then multiply by the ratio of presented CSS size to visual size on each axis. Omit device pixel ratio.
 
 These queries leave interaction and detail priorities alone and request no map data, GPU readback or redraw. They check surface size and context availability. The first adaptive hit can build shared overview ranges, just as a pointer hit can. A later hit on the same installed view reuses them.
 

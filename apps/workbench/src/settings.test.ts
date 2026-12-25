@@ -47,7 +47,35 @@ it('scopes placement to one preset independently of the projection', () => {
   });
 });
 
-it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed'])(
+it('scopes overlay-regions edition, access and cache parameters to that preset', () => {
+  const query = '?scene=overlay-regions&edition=v2&access=restricted&cache=tight&mode=plan';
+  const settings = parseSettings(query);
+  expect(settings).toMatchObject({
+    scene: 'overlay-regions',
+    edition: 'v2',
+    access: 'restricted',
+    cache: 'tight',
+    mode: 'plan',
+  });
+  expect(serializeSettings(settings)).toBe(query);
+  expect(serializeSettings({ ...settings, scene: 'precomputed' })).toBe(
+    '?scene=precomputed&mode=plan',
+  );
+  expect(parseSettings('?scene=precomputed&edition=v2&access=restricted&cache=tight')).toEqual({
+    ...defaultSettings,
+    scene: 'precomputed',
+  });
+  expect(
+    parseSettings('?scene=overlay-regions&edition=v3&access=revoked&cache=small'),
+  ).toMatchObject({
+    scene: 'overlay-regions',
+    edition: 'v1',
+    access: 'all',
+    cache: 'default',
+  });
+});
+
+it.each(['labels-sparse', 'labels-dense', 'labels-regions', 'precomputed', 'overlay-regions'])(
   'restores the %s map with labels hidden and defaults a malformed flag to visible',
   (scene) => {
     const query = '?scene=' + scene + '&labels=0&names=multilingual';

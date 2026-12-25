@@ -41,9 +41,14 @@ import {
   observeScene,
 } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
-import { isPlan, type Settings } from './settings.js';
+import { isPlan, isPrecomputed, type Settings } from './settings.js';
+import type {
+  OverlayAccess,
+  OverlayCache,
+  OverlayEdition,
+  OverlayHostClient,
+} from './overlay-regions/host.js';
 import type { PerfMonitor } from './perf-monitor.js';
-import type { Anchors } from './question/anchors.js';
 
 function sceneOptions({ options, labels }: ReturnType<typeof preparePreset>, settings: Settings) {
   return labels ? { ...options, labels: labels[settings.names] } : options;
@@ -76,7 +81,10 @@ function reducedMotion({ motion }: Settings) {
 
 export interface QuestionVisit {
   readonly id: number;
-  readonly anchors: Anchors;
+  readonly hostEpoch: number;
+  readonly navigation: PyramidNavigation;
+  readonly hostClient: OverlayHostClient;
+  readonly signal: AbortSignal;
   ownsScene(): boolean;
 }
 
@@ -94,11 +102,17 @@ export type SourceState =
   | { kind: 'unavailable'; error: string }
   | { kind: 'unavailable'; text: string }
   | { kind: 'graph'; state: GraphState | null; error?: string }
-  | { kind: 'precomputed'; state: PyramidState['state'] }
+  | {
+      kind: 'precomputed';
+      state: PyramidState['state'] | 'revoked';
+      question?: QuestionVisit;
+      edition?: OverlayEdition;
+      access?: OverlayAccess;
+      cache?: OverlayCache;
+    }
   | {
       kind: 'placed';
       routes: SceneSnapshot['edges'] | null;
-      question?: QuestionVisit;
       error?: string;
     }
   | null;
@@ -123,8 +137,10 @@ export function openSession(
     incomingScene: (current: Settings['scene']) => Settings['scene'] | undefined;
     flush: () => void;
   },
+  onOverlayRevoke?: () => void,
 ) {
   let grant = 1;
+  let hostEpoch = 1;
   let applied = initial;
   let sceneFrameId = 0;
   let backend: RenderBackendState = 'pending';
@@ -138,6 +154,9 @@ export function openSession(
   let presentation: { visit: QuestionVisit; events: PresentationListener | undefined } | null =
     null;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
+  let hostAbort: AbortController | undefined =
+    prepared.kind === 'precomputed' && 'hostClient' in prepared ? new AbortController() : undefined;
+  let currentVisit: QuestionVisit | undefined;
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
   let interactionWatch: { owner: EngineInteraction; stop: () => void } | undefined;
@@ -156,7 +175,11 @@ export function openSession(
     if (
       next?.kind === 'precomputed' &&
       source?.kind === 'precomputed' &&
-      source.state === next.state
+      source.state === next.state &&
+      source.question?.id === next.question?.id &&
+      source.edition === next.edition &&
+      source.access === next.access &&
+      source.cache === next.cache
     ) {
       return;
     }
@@ -326,27 +349,9 @@ export function openSession(
         });
       }
     } else if (prepared?.kind === 'placed') {
-      const owner = prepared;
-      const { owner: interaction } = watchInteraction();
-      const { anchors } = owner;
-      function ownsScene() {
-        return (
-          active &&
-          prepared === owner &&
-          installedSnapshot(owner.snapshot) &&
-          source?.kind === 'placed' &&
-          source.question === question &&
-          engine.interaction === interaction
-        );
-      }
-      const question: QuestionVisit | undefined = anchors && {
-        id: grant,
-        anchors,
-        ownsScene,
-      };
+      watchInteraction();
       publish({
         kind: 'placed',
-        ...(question && { question }),
         routes: prepared.options.routing ? prepared.snapshot.edges : null,
         ...(error && { error }),
       });
@@ -379,11 +384,50 @@ export function openSession(
     return false;
   }
 
+  function cleanupOverlayHost(forceEpoch = false) {
+    if (forceEpoch || hostAbort || currentVisit) {
+      hostEpoch++;
+      currentVisit = undefined;
+      hostAbort?.abort();
+      hostAbort = undefined;
+    }
+    interactionWatch?.stop();
+    interactionWatch = undefined;
+  }
+
   // The engine aborts pending reads before notifying us of terminal failure.
   // Ordinary cancellations on a live map must leave its controls alone.
   function onMapAbort() {
-    if (active && source?.kind === 'precomputed' && !engine.pyramid) {
+    if (
+      !active ||
+      source?.kind !== 'precomputed' ||
+      source.state === 'revoked' ||
+      source.state === 'loading'
+    ) {
+      return;
+    }
+    if (!engine.pyramid) {
+      const hadQuestion = !!source.question;
+      const inSessionChange = changing === 'source';
+      if (hadQuestion) {
+        cleanupOverlayHost(true);
+      }
       publish(null);
+      if (hadQuestion && !inSessionChange && !frameListener && !stateListener) {
+        queueMicrotask(() => {
+          if (
+            active &&
+            !frameListener &&
+            !stateListener &&
+            !source &&
+            prepared?.kind === 'precomputed' &&
+            !engine.pyramid &&
+            live()
+          ) {
+            unavailable('Choose another scene preset.');
+          }
+        });
+      }
     }
   }
   function live() {
@@ -513,7 +557,58 @@ export function openSession(
         return;
       }
       if (handleSourceUpdate(map)) {
-        publish({ kind: 'precomputed', state: map.state });
+        if (prepared?.kind === 'precomputed' && 'hostClient' in prepared) {
+          const owner = prepared;
+          let question: QuestionVisit | undefined;
+          if (map.state === 'ready' && engine.pyramid) {
+            const navigation = engine.pyramid;
+            watchInteraction();
+            if (
+              currentVisit &&
+              currentVisit.navigation === navigation &&
+              currentVisit.hostEpoch === hostEpoch
+            ) {
+              question = currentVisit;
+            } else {
+              const visitEpoch = hostEpoch;
+              const signal = (hostAbort ??= new AbortController()).signal;
+              const visit: QuestionVisit = {
+                id: ++grant,
+                hostEpoch: visitEpoch,
+                navigation,
+                hostClient: owner.hostClient,
+                signal,
+                ownsScene() {
+                  return (
+                    active &&
+                    live() &&
+                    prepared === owner &&
+                    hostEpoch === visitEpoch &&
+                    !signal.aborted &&
+                    engine.pyramid === navigation &&
+                    engine.interaction.installation === navigation &&
+                    source?.kind === 'precomputed' &&
+                    source.question === visit
+                  );
+                },
+              };
+              currentVisit = visit;
+              question = visit;
+            }
+          } else {
+            currentVisit = undefined;
+          }
+          publish({
+            kind: 'precomputed',
+            state: map.state,
+            edition: owner.edition,
+            access: owner.access,
+            cache: owner.cache,
+            ...(question && { question }),
+          });
+        } else {
+          publish({ kind: 'precomputed', state: map.state });
+        }
         if (map.state === 'ready') {
           hud.refreshFrame();
         } else {
@@ -533,15 +628,20 @@ export function openSession(
         }
         // Leaving the source can synchronously render its disabled controls.
         hud.state(
-          state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
+          state === 'ready' &&
+            !prepared &&
+            (source?.kind === 'precomputed' || source?.kind === 'unavailable')
+            ? 'unavailable'
+            : state,
         );
         if (terminal) {
+          hostEpoch++;
+          currentVisit = undefined;
+          hostAbort?.abort();
+          hostAbort = undefined;
           prepared = null;
         }
-        if (terminal && source?.kind === 'placed' && source.question) {
-          // Keep the disabled route buttons, but release the visit and its snapshot.
-          publish({ kind: 'placed', routes: source.routes });
-        } else if (terminal) {
+        if (terminal) {
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           const sheet = savedPlan(source);
@@ -779,6 +879,7 @@ export function openSession(
 
   function installSource(settings: Settings, replace: boolean, restoring: boolean) {
     const wasPrecomputed = prepared?.kind === 'precomputed';
+    const wasOverlay = prepared?.kind === 'precomputed' && 'hostClient' in prepared;
     let next = prepared;
     if (replace) {
       next = prepareSource(settings, ++grant, onMapAbort);
@@ -795,6 +896,9 @@ export function openSession(
     if (!next) {
       return;
     }
+    const isOverlay = next.kind === 'precomputed' && 'hostClient' in next;
+    const deferPrecomputedTeardown =
+      wasPrecomputed && (next.kind === 'placed' || next.kind === 'graph');
     const keep =
       replace &&
       !restoring &&
@@ -802,14 +906,45 @@ export function openSession(
       applied.scene === settings.scene &&
       source?.kind === 'placed';
     const edge = keep ? engine.highlightedEdgeId : null;
+    const previousAbort = hostAbort;
+    const previousVisit = currentVisit;
+    if ((wasOverlay && !deferPrecomputedTeardown) || isOverlay) {
+      hostEpoch++;
+      currentVisit = undefined;
+    }
     if (!replace && savedPlan(source)) {
       // Hide commands while keeping the document and its unpublished draft.
       onSource(null);
-    } else if (!keep && !(wasPrecomputed && (next.kind === 'placed' || next.kind === 'graph'))) {
-      publish(settings.scene === 'precomputed' ? { kind: 'precomputed', state: 'loading' } : null);
+    } else if (!keep && !deferPrecomputedTeardown) {
+      publish(
+        isPrecomputed(settings.scene)
+          ? {
+              kind: 'precomputed',
+              state: 'loading',
+              ...(next.kind === 'precomputed' &&
+                'hostClient' in next && {
+                  edition: next.edition,
+                  access: next.access,
+                  cache: next.cache,
+                }),
+            }
+          : null,
+      );
+    }
+    if ((wasOverlay && !deferPrecomputedTeardown) || isOverlay) {
+      hostAbort?.abort();
+      hostAbort = isOverlay ? new AbortController() : undefined;
+      interactionWatch?.stop();
+      interactionWatch = undefined;
     }
     if (!live()) {
       return;
+    }
+    if (wasOverlay && !deferPrecomputedTeardown) {
+      engine.setTargetHighlights([]);
+      if (!live()) {
+        return;
+      }
     }
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
       // An abort listener can reopen a map or install a sheet. Cancel
@@ -931,6 +1066,13 @@ export function openSession(
     if (superseded) {
       return;
     }
+    if (
+      wasOverlay &&
+      deferPrecomputedTeardown &&
+      (hostAbort === previousAbort || currentVisit === previousVisit)
+    ) {
+      cleanupOverlayHost(true);
+    }
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
     }
@@ -968,8 +1110,19 @@ export function openSession(
   }
 
   function unavailable(reason?: string) {
+    const wasOverlay = prepared?.kind === 'precomputed' && 'hostClient' in prepared;
+    if (wasOverlay || hostAbort || currentVisit) {
+      hostEpoch++;
+      currentVisit = undefined;
+    }
     prepared = null;
     publish(null);
+    if (wasOverlay || hostAbort || interactionWatch) {
+      hostAbort?.abort();
+      hostAbort = undefined;
+      interactionWatch?.stop();
+      interactionWatch = undefined;
+    }
     if (!live()) {
       return;
     }
@@ -995,7 +1148,7 @@ export function openSession(
     if (
       !frameListener &&
       !stateListener &&
-      source?.kind === 'placed' &&
+      source?.kind === 'precomputed' &&
       source.question === visit &&
       live()
     ) {
@@ -1252,11 +1405,15 @@ export function openSession(
     const replace =
       changed ||
       (action === 'reopen' && !restoreSource) ||
-      (settings.scene === 'placement-modes' && applied.placement !== settings.placement);
+      (settings.scene === 'placement-modes' && applied.placement !== settings.placement) ||
+      (settings.scene === 'overlay-regions' &&
+        (applied.edition !== settings.edition ||
+          applied.access !== settings.access ||
+          applied.cache !== settings.cache));
     changing = replace || restoreScene ? 'source' : 'settings';
     // A native listener can run another command before the replacement
     // notification reaches us. A benchmark restores its own installation.
-    if (!restoreScene && source?.kind === 'placed' && source.question) {
+    if (!restoreScene && source?.kind === 'precomputed' && source.question) {
       verifyVisit(source.question);
     }
     const dictionary = prepared?.kind === 'placed' && prepared.labels;
@@ -1283,7 +1440,7 @@ export function openSession(
         if (!live()) {
           return;
         }
-        if (settings.scene !== 'precomputed') {
+        if (!isPrecomputed(settings.scene)) {
           prepared = saved;
           if (restoreScene) {
             // A rejected history change may be followed by another restore.
@@ -1300,6 +1457,7 @@ export function openSession(
         }
         // A bad descriptor or budget can fail before the engine withdraws
         // the previous scene. Leave only the option to reopen the map.
+        cleanupOverlayHost(false);
         prepared = null;
         engine.setScene(null);
         if (!live()) {
@@ -1335,13 +1493,25 @@ export function openSession(
     ) {
       // A pending first frame still owns its automatic fit. After that,
       // combine the ground footprint and peak envelope without reopening.
-      const root = engine.interaction.getTarget(prepared.rootId);
-      const peak = engine.interaction.getTarget(prepared.peakId);
-      if (root && peak) {
-        engine.fitBounds(
-          { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
-          { paddingCss: 8, durationMs: 0 },
-        );
+      if ('rootId' in prepared && prepared.rootId && prepared.peakId) {
+        const root = engine.interaction.getTarget(prepared.rootId);
+        const peak = engine.interaction.getTarget(prepared.peakId);
+        if (root && peak) {
+          engine.fitBounds(
+            { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
+            { paddingCss: 8, durationMs: 0 },
+          );
+        }
+      } else {
+        const presented = engine.getPresentedCamera();
+        const root =
+          presented &&
+          engine
+            .getPresentedContainers(presented.frameId)
+            ?.find((container) => container.parentId === null);
+        if (root) {
+          engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
+        }
       }
     } else if (
       replace ||
@@ -1406,7 +1576,7 @@ export function openSession(
       observePreviews(views);
     }
     verifyPlan();
-    if (source?.kind === 'placed' && source.question) {
+    if (source?.kind === 'precomputed' && source.question) {
       const visit = source.question;
       queueMicrotask(() => verifyVisit(visit));
     }
@@ -1418,6 +1588,9 @@ export function openSession(
     canvas,
     surface,
     previewEdge,
+    get hostEpoch() {
+      return hostEpoch;
+    },
     ownsActiveScene() {
       if (
         !live() ||
@@ -1431,9 +1604,6 @@ export function openSession(
         return false;
       }
       if (source.kind === 'placed') {
-        if (source.question) {
-          return verifyVisit(source.question);
-        }
         if (prepared.kind === 'placed' && installedSnapshot(prepared.snapshot)) {
           return true;
         }
@@ -1455,6 +1625,9 @@ export function openSession(
           unavailable('Choose another scene preset.');
         }
         return false;
+      }
+      if (source.question) {
+        return verifyVisit(source.question);
       }
       if (prepared.kind === 'precomputed' && source.state === 'ready' && !!engine.pyramid) {
         return true;
@@ -1482,7 +1655,12 @@ export function openSession(
     checkAfterFocus(this: void) {
       if (!syncQueued && currentPlan()) {
         queueMicrotask(verifyPlan);
-      } else if (!frameListener && !stateListener && source?.kind === 'placed' && source.question) {
+      } else if (
+        !frameListener &&
+        !stateListener &&
+        source?.kind === 'precomputed' &&
+        source.question
+      ) {
         const visit = source.question;
         queueMicrotask(() => verifyVisit(visit));
       }
@@ -1492,16 +1670,14 @@ export function openSession(
     },
     focusSpecimen(id: string) {
       const owner = prepared;
-      const visit = source?.kind === 'placed' ? source.question : undefined;
       if (
         (source?.kind !== 'placed' && source?.kind !== 'graph') ||
         !live() ||
-        (visit && !verifyVisit(visit)) ||
         !engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })
       ) {
         return false;
       }
-      if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
+      if (!live() || prepared !== owner) {
         return false;
       }
       // Cancel any pending return to a hidden graph target. A focus
@@ -1509,7 +1685,7 @@ export function openSession(
       const { interaction } = engine;
       if (interaction.focusedId !== id) {
         const notice = interactionError(() => interaction.setFocus(null));
-        if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
+        if (!live() || prepared !== owner) {
           return false;
         }
         if (notice) {
@@ -1522,7 +1698,11 @@ export function openSession(
       return sceneFrameId;
     },
     highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
-      if (source !== owner || !live() || (owner.question && !verifyVisit(owner.question))) {
+      if (source !== owner || !live()) {
+        return;
+      }
+      if (prepared?.kind !== 'placed' || !installedSnapshot(prepared.snapshot)) {
+        unavailable('Choose another scene preset.');
         return;
       }
       const error = interactionError(() => engine.setEdgeHighlight(id));
@@ -1559,7 +1739,7 @@ export function openSession(
       if (!prepared || (prepared.kind === 'graph' && !engine.interaction.installation)) {
         return;
       }
-      if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
+      if (source?.kind === 'precomputed' && source.question && !source.question.ownsScene()) {
         const visit = source.question;
         queueMicrotask(() => verifyVisit(visit));
         return;
@@ -1664,6 +1844,31 @@ export function openSession(
         engine.revokeGraph();
       }
     },
+    revokeOverlayAccess() {
+      if (!active || applied.scene !== 'overlay-regions') {
+        return;
+      }
+      hostEpoch++;
+      onOverlayRevoke?.();
+      currentVisit = undefined;
+      publish({ kind: 'precomputed', state: 'revoked' });
+      prepared = null;
+      hostAbort?.abort();
+      hostAbort = undefined;
+      interactionWatch?.stop();
+      interactionWatch = undefined;
+      if (live()) {
+        cancellingSource = true;
+        try {
+          engine.setScene(null);
+        } finally {
+          cancellingSource = false;
+        }
+        if (live() && !prepared) {
+          hud.state('unavailable');
+        }
+      }
+    },
     apply(settings: Settings, action: SettingsAction = 'change') {
       // History and the drawer own the incoming view. Changing colors
       // keeps the camera command that selected the current step.
@@ -1710,6 +1915,10 @@ export function openSession(
     },
     dispose() {
       active = false;
+      hostEpoch++;
+      currentVisit = undefined;
+      hostAbort?.abort();
+      hostAbort = undefined;
       interactionWatch?.stop();
       interactionWatch = undefined;
       presentation = null;

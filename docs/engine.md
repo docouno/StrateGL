@@ -254,11 +254,27 @@ On a local map, the request retains every docked contact crossed by the final li
 
 Container endpoints use their flat ground bounds (`z = 0`) for visibility checks in both projections, and empty leaf containers are revealed once their parent opens. A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
 
+## Highlight target sets
+
+Use `engine.setTargetHighlights(ids)` to mark a host-owned set of target IDs in Pass 3 without changing `engine.interaction.selection`, triggering data requests, or pinning cache entries.
+
+```ts
+engine.setTargetHighlights(['requests', 'returns', 'bay-01']);
+console.log(engine.highlightedTargetIds); // ['requests', 'returns', 'bay-01']
+engine.setTargetHighlights([]);
+```
+
+`setTargetHighlights(ids)` accepts any iterable of nonempty strings, including IDs that are not currently resident or loaded. It copies, validates and deduplicates the IDs in input order, exposes the result as a frozen `readonly string[]` on `engine.highlightedTargetIds`, and throws `RangeError` on invalid input while leaving the previous set intact.
+
+- **Exact objects and containers only:** target highlights draw Pass-3 contours for visible exact objects (`COARSE` or `FULL` detail) and visible primary containers. Promoted peaks inside `SUMMARY` regions are never highlighted so an unexpanded region does not misrepresent a whole target set as a single peak.
+- **Pass-3 z-order:** target highlights render beneath diagnostic marks, hover, selection/focus contours and any highlighted edge (`target < debug < hover < selected/focused < edge`). In adaptive scenes they participate in the per-view instance budget after hover and admit whole targets individually without leaking GPU pages when the budget is tight.
+- **Lifecycle:** the target set survives camera motion, projection changes, themes, `setWorldPack`, `patchAttribute`, and WebGL context loss/restoration. Installing or replacing a scene (`setScene`, `setGraph`), `revokeGraph()` and `dispose()` clear it synchronously.
+
 ## Camera and interaction
 
 `engine.project(u, v, z, out)` uses the camera as commanded. A pan, projection change or an earlier listener can move it ahead of the displayed view, even inside `onFrame`. For an application layer tied to the image, read `engine.getPresentedCamera()` on each submission and when the layer changes. It returns a frozen `PresentedCamera` (`CameraView` with a read-only `frameId` for this engine), created lazily and reused for repeated reads of the same frame. Pass it to `createViewportCamera` to project world anchors or unproject a CSS point onto a chosen plane. Keep the engine and installation with any pending action. Frame numbers alone can repeat across mounts.
 
-The view is `null` before the first reliable frame, after scene replacement or removal, during a size mismatch, at zero size, with unsupported coverage or invalidated hit geometry, and after context loss, failure or disposal. After context restoration, wait for a successful submission. Pending camera and theme commands preserve the last reliable view. Use [`pickPresented`](picking-and-focus.md#read-a-mounted-frame) to check which object owns a point on that view.
+The view is `null` before the first reliable frame, after scene replacement or removal, during a size mismatch, at zero size, with unsupported coverage or invalidated hit geometry, and after context loss, failure or disposal. After context restoration, wait for a successful submission. Pending camera and theme commands preserve the last reliable view. Use [`pickPresented`, `getPresentedTarget`, `getPresentedContainers` and `queryPresentedObjects`](picking-and-focus.md#read-a-mounted-frame) to inspect the targets shown on that exact frame.
 
 After a temporary resize, the original frame can become valid again without an `onFrame` event. If the view becomes unavailable, hide the layer and recheck after the engine confirms the surface size. The [Workbench example](../apps/workbench/src/question/interaction.ts) requests a fresh resize observation and checks once more in a task after observer delivery.
 

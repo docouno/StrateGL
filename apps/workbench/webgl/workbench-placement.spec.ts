@@ -14,10 +14,12 @@ import {
   center,
   drag,
   enable as enableQuestion,
+  enableOrdersFixed,
   lines,
   links,
   nodeCenter,
   show,
+  waitHostReady,
 } from './question-fixture.js';
 
 const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
@@ -394,26 +396,29 @@ async function refuseNextMap(page: Page) {
 }
 
 test('keeps the visible question links when placement is rejected', async ({ page }) => {
-  await enableQuestion(page);
-  const hall = await nodeCenter(page, 'hall');
-  await page.mouse.click(hall.x, hall.y);
-  await button(page, '+ hall').click();
+  await enableOrdersFixed(page);
+  const req = await nodeCenter(page, 'requests');
+  await page.mouse.click(req.x, req.y);
+  await waitIdle(page);
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
   await lines(page).check();
-  await expect.poll(() => links(page)).toEqual(['hall']);
+  await expect.poll(() => links(page)).toEqual(['requests']);
   const picker = page.getByLabel('Scene preset');
   await refuseNextMap(page);
   await picker.selectOption('placement-modes');
   await expect(page.getByRole('alert')).toContainText('Could not apply settings');
-  await expect(picker).toHaveValue('shared-corridors');
+  await expect(picker).toHaveValue('overlay-regions');
   await expect(lines(page)).toBeChecked();
-  await expect.poll(() => links(page)).toEqual(['hall']);
-  await button(page, 'Focus hall').press('Enter');
-  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await expect.poll(() => links(page)).toEqual(['requests']);
+  await button(page, 'Focus requests').press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Focused requests.');
   await picker.selectOption('placement-modes');
   await expect(show(page)).toHaveCount(0);
-  await picker.selectOption('shared-corridors');
+  await picker.selectOption('overlay-regions');
+  await waitHostReady(page);
   await expect(lines(page)).not.toBeChecked();
-  await expect(button(page, 'Focus hall')).toBeEnabled();
+  await expect(button(page, 'Focus requests')).toBeEnabled();
 });
 
 async function rejectBack(page: Page) {

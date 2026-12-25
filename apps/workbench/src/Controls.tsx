@@ -5,7 +5,17 @@ import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
 import { planStatus, type ForkView } from './plan-view.js';
-import { isPlan, placements, sceneLabels, type Settings, type ScenePreset } from './settings.js';
+import {
+  isPlan,
+  isPrecomputed,
+  overlayAccessLevels,
+  overlayCaches,
+  overlayEditions,
+  placements,
+  sceneLabels,
+  type Settings,
+  type ScenePreset,
+} from './settings.js';
 
 function endpoint({ entityId, portId }: EdgeEnd) {
   return portId ? entityId + '.' + portId : entityId;
@@ -218,7 +228,7 @@ export function Controls({
   const statusId = useId();
   const isGraph = source?.kind === 'graph';
   const graph = isGraph ? source.state : null;
-  const question = source?.kind === 'placed' ? source.question : undefined;
+  const question = source?.kind === 'precomputed' ? source.question : undefined;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed' || backend === 'disposed';
   const saved = source?.kind === 'restore-failed' ? source.saved : null;
@@ -271,7 +281,7 @@ export function Controls({
             </div>
           </fieldset>
         )}
-        {(settings.scene.startsWith('labels-') || settings.scene === 'precomputed') && (
+        {(settings.scene.startsWith('labels-') || isPrecomputed(settings.scene)) && (
           <label className="label-toggle">
             <input
               type="checkbox"
@@ -281,6 +291,81 @@ export function Controls({
             />
             Labels
           </label>
+        )}
+        {settings.scene === 'overlay-regions' && (
+          <>
+            <fieldset disabled={failed}>
+              <legend>Edition</legend>
+              <div className="choices">
+                {overlayEditions.map((edition) => (
+                  <button
+                    key={edition}
+                    type="button"
+                    aria-pressed={settings.edition === edition}
+                    onClick={() => onChange({ edition })}
+                  >
+                    {edition.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset disabled={failed}>
+              <legend>Access</legend>
+              <div className="choices">
+                {overlayAccessLevels.map((access) => (
+                  <button
+                    key={access}
+                    type="button"
+                    aria-pressed={
+                      source?.kind === 'precomputed' &&
+                      source.state !== 'revoked' &&
+                      settings.access === access
+                    }
+                    onClick={() => {
+                      if (
+                        source?.kind === 'precomputed' &&
+                        source.state === 'revoked' &&
+                        settings.access === access
+                      ) {
+                        onReopen();
+                      } else {
+                        onChange({ access });
+                      }
+                    }}
+                  >
+                    {access === 'all' ? 'All' : 'Restricted'}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <div className="choices graph-actions">
+              <button
+                type="button"
+                disabled={failed || (source?.kind === 'precomputed' && source.state === 'revoked')}
+                onClick={onRevoke}
+              >
+                Revoke access
+              </button>
+              <button type="button" disabled={backend !== 'ready'} onClick={onReopen}>
+                Restore access
+              </button>
+            </div>
+            <fieldset disabled={failed}>
+              <legend>Cache</legend>
+              <div className="choices">
+                {overlayCaches.map((cache) => (
+                  <button
+                    key={cache}
+                    type="button"
+                    aria-pressed={settings.cache === cache}
+                    onClick={() => onChange({ cache })}
+                  >
+                    {cache === 'default' ? 'Default' : 'Tight'}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+          </>
         )}
         {isPlan(settings.scene) &&
           (session && source?.kind === 'diagram' && !failed ? (

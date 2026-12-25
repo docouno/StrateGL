@@ -1,7 +1,9 @@
 function questionControl({ target }: MouseEvent) {
   const control =
     target instanceof Element
-      ? target.closest('.question-layer :is(button, a), .question-tools :is(button, input, label)')
+      ? target.closest(
+          '.question-layer :is(button, a), .question-tools :is(button, input, label, select)',
+        )
       : null;
   // The label forwards the same press to its checkbox as a second click.
   return control instanceof HTMLLabelElement ? control.control : control;

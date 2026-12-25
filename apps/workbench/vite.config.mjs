@@ -5,6 +5,7 @@ import { devkitWorkspaceSource } from '@docouno/env/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { precomputedGraph } from './src/precomputed-graph.ts';
+import { buildOverlayRegionsDataset, OVERLAY_BASE } from './src/overlay-regions/dataset.ts';
 
 // Serve the same small, immutable map in dev and production. Only the root
 // descriptor belongs in HTML. Parts, locations and edges are requested individually.
@@ -146,11 +147,64 @@ function precomputedMap() {
   };
 }
 
+function overlayRegionsMaps() {
+  const base = OVERLAY_BASE;
+  let dev;
+  let dataset;
+  function build({ buildLayoutPyramid }) {
+    return buildOverlayRegionsDataset(buildLayoutPyramid);
+  }
+  return {
+    name: 'overlay-regions-maps',
+    configureServer(server) {
+      dev = server;
+      server.middlewares.use(base, async (request, response, next) => {
+        try {
+          dataset ??= build(await dev.ssrLoadModule('strategl/layout'));
+          const file = dataset.files.get(request.url);
+          if (!file) {
+            response.writeHead(404).end();
+            return;
+          }
+          response.setHeader(
+            'Content-Type',
+            typeof file === 'string' ? 'application/json' : 'application/octet-stream',
+          );
+          response.end(file);
+        } catch (error) {
+          next(error);
+        }
+      });
+    },
+    buildStart() {
+      if (!dev) {
+        dataset = build(createRequire(import.meta.url)('strategl/layout'));
+        for (const [path, source] of dataset.files) {
+          this.emitFile({ type: 'asset', fileName: base.slice(1) + path, source });
+        }
+      }
+    },
+    async transformIndexHtml() {
+      if (dev) {
+        dataset = build(await dev.ssrLoadModule('strategl/layout'));
+      }
+      return [
+        {
+          tag: 'script',
+          attrs: { id: 'overlay-regions-root', type: 'application/json' },
+          children: JSON.stringify(dataset.descriptor),
+        },
+      ];
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     devkitWorkspaceSource(),
     react(),
     precomputedMap(),
+    overlayRegionsMaps(),
     {
       name: 'map-font-license',
       apply: 'build',

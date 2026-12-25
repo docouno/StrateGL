@@ -37,7 +37,9 @@ export function Assets({ session, settings, onChange, onFocusEntity }: AssetsPro
   const absent =
     settings.scene === 'precomputed'
       ? 'Use Map ID in Controls'
-      : 'No matching instance in this scene';
+      : settings.scene === 'overlay-regions'
+        ? 'Focus a match in Controls'
+        : 'No matching instance in this scene';
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 

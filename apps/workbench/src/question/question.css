@@ -37,12 +37,69 @@
   margin-top: 8px;
 }
 .question-targets button,
+.question-match-picker button,
 .question-details button {
   background: var(--active);
   border: none;
   color: var(--accent);
   border-radius: 6px;
   padding: 6px 10px;
+}
+.question-match-picker {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 8px;
+}
+.question-match-picker label {
+  flex: 1 1 auto;
+  margin-bottom: 0;
+}
+.question-summary {
+  margin: 8px 0 4px;
+}
+.question-regions {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+  z-index: 1;
+}
+.question-region-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  border: 1px solid #533c1d66;
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 700 12px/1 system-ui;
+  padding: 5px 9px;
+  min-width: 28px;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: 0 2px 8px #23160644;
+}
+.question-region-badge.is-partial {
+  border-style: dashed;
+}
+.question-region-badge:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+.question-details-list {
+  margin: 8px 0 14px;
+  padding-left: 18px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.question-details-list span {
+  color: var(--muted);
 }
 /* Share the surface's grid cell so host padding stays outside both layers. */
 .graph-host:not([hidden]):has(> .question-layer) {

@@ -104,7 +104,7 @@ const highlightedTargetIds: readonly string[] = engine.highlightedTargetIds;
 // @ts-expect-error Target highlight IDs are frozen and read-only.
 engine.highlightedTargetIds = [];
 // @ts-expect-error Target highlight IDs array cannot be mutated.
-highlightedTargetIds.push('x');
+highlightedTargetIds[0] = 'x';
 void highlightedTargetIds;
 const presentedTarget: PresentedTarget | null = engine.getPresentedTarget(1, 'n');
 if (presentedTarget) {
@@ -127,7 +127,7 @@ if (presentedTarget) {
 const presentedContainers: readonly PresentedContainer[] | null = engine.getPresentedContainers(1);
 if (presentedContainers) {
   // @ts-expect-error Presented container list is read-only.
-  presentedContainers.push(presentedContainers[0]!);
+  presentedContainers[0] = presentedContainers[0]!;
 }
 const presentedObjects: readonly PresentedObject[] | null = engine.queryPresentedObjects(1, {
   x: 0,
@@ -137,7 +137,7 @@ const presentedObjects: readonly PresentedObject[] | null = engine.queryPresente
 });
 if (presentedObjects) {
   // @ts-expect-error Presented object list is read-only.
-  presentedObjects.pop();
+  presentedObjects[0] = presentedObjects[0]!;
 }
 const diagnostics: {
   readonly submittedInstances: number;

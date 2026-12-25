@@ -1,24 +1,41 @@
-import {
-  createViewportCamera,
-  type CameraView,
-  type FocusChangeEvent,
-  type ScreenPoint,
-} from 'strategl';
+import type { CameraView, FocusChangeEvent, ScreenPoint } from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { within } from './anchors.js';
+import { exactObjectAnchor, within } from './anchors.js';
 import { samePose, type Presentation } from './presentation.js';
 
 interface Destination {
-  id: string;
-  destination: CameraView;
+  readonly id: string;
+  readonly destination: CameraView;
 }
 
-interface Attempt {
-  initiator: Element | null;
+interface MatchAttempt {
+  readonly kind: 'match';
+  readonly id: string;
+  readonly epoch: number;
+  readonly initiator: Element | null;
+  readonly previousFocus: string | null;
+  readonly controller: AbortController;
+  readonly unlinkAbort: () => void;
   waiting?: { from: string | null; movedTo?: string | null };
-  goal?: Destination;
+  revealing: boolean;
+  revealed: boolean;
+  settledPose?: CameraView;
   item?: HTMLElement;
 }
+
+interface ContainerAttempt {
+  readonly kind: 'container';
+  readonly id: string;
+  readonly label: string;
+  readonly epoch: number;
+  readonly initiator: Element | null;
+  readonly initiatedFromBadge: boolean;
+  readonly controller: AbortController;
+  readonly unlinkAbort: () => void;
+  revealed: boolean;
+}
+
+type Attempt = MatchAttempt | ContainerAttempt;
 
 export function targetFocus(
   session: WorkbenchSession,
@@ -27,38 +44,94 @@ export function targetFocus(
   revealMap: (point?: ScreenPoint) => void,
   notify: (text: string) => void,
   onPresentedFocus: () => void,
+  onContainerOpened: (containerId: string) => void,
 ) {
   const { engine, surface } = session;
-  const { interaction } = engine;
   let pending: Attempt | null = null;
-  let flying = false;
   let shown: Destination | null = null;
 
-  function cancel(announce = true) {
-    const hadItem = pending?.item !== undefined;
-    const interrupted = pending !== null;
-    pending = null;
-    if (announce && hadItem) {
-      onPresentedFocus();
+  function linkVisitAbort(controller: AbortController): () => void {
+    if (visit.signal.aborted) {
+      controller.abort();
+      return () => {};
     }
-    if (announce && interrupted) {
-      notify('Focus cancelled.');
+    const onAbort = () => controller.abort();
+    visit.signal.addEventListener('abort', onAbort, { once: true });
+    return () => visit.signal.removeEventListener('abort', onAbort);
+  }
+
+  function isLive(attempt: Attempt): boolean {
+    return (
+      pending === attempt &&
+      attempt.epoch === session.hostEpoch &&
+      !attempt.controller.signal.aborted &&
+      visit.ownsScene()
+    );
+  }
+
+  function releaseAttempt(attempt: Attempt) {
+    attempt.unlinkAbort();
+    attempt.controller.abort();
+  }
+
+  function restorePreviousFocus(previousFocus: string | null) {
+    if (previousFocus !== null && engine.interaction.getTarget(previousFocus)) {
+      try {
+        engine.interaction.setFocus(previousFocus);
+        return;
+      } catch {
+        // Previous target may be off-screen or summarized after reveal framed another target.
+      }
+    }
+    try {
+      engine.interaction.setFocus(null);
+    } catch {
+      // Scene or backend may have changed during rollback.
+    }
+  }
+
+  function cancel(announce = true) {
+    const current = pending;
+    const hadItem = current?.kind === 'match' && current.item !== undefined;
+    const interrupted = current !== null;
+    pending = null;
+    if (current) {
+      releaseAttempt(current);
+    }
+    if (announce && visit.ownsScene()) {
+      if (hadItem) {
+        onPresentedFocus();
+      }
+      if (interrupted) {
+        notify('Focus cancelled.');
+      }
     }
     return interrupted;
   }
 
-  function fail(attempt: Attempt) {
-    if (pending === attempt) {
-      const hadItem = attempt.item !== undefined;
-      pending = shown = null;
+  function failMatch(attempt: MatchAttempt, message?: string) {
+    if (pending !== attempt) {
+      return;
+    }
+    const stillOwned =
+      attempt.epoch === session.hostEpoch &&
+      !attempt.controller.signal.aborted &&
+      visit.ownsScene();
+    const hadItem = attempt.item !== undefined;
+    pending = shown = null;
+    releaseAttempt(attempt);
+    if (stillOwned && attempt.revealed && engine.interaction.focusedId === attempt.id) {
+      restorePreviousFocus(attempt.previousFocus);
+    }
+    if (stillOwned) {
       if (hadItem) {
         onPresentedFocus();
       }
-      notify(attempt.goal ? 'Cannot focus ' + attempt.goal.id + ' here.' : 'Target unavailable.');
+      notify(message ?? 'Cannot focus ' + attempt.id + ' here.');
     }
   }
 
-  function waitingHere({ initiator, waiting }: Attempt) {
+  function waitingHere({ initiator, waiting }: MatchAttempt) {
     return (
       document.activeElement === initiator &&
       waiting !== undefined &&
@@ -82,73 +155,117 @@ export function targetFocus(
     return item !== null && surface.contains(item) ? item : null;
   }
 
-  function advance(attempt: Attempt) {
-    if (pending !== attempt || !attempt.goal) {
+  function advanceContainer(attempt: ContainerAttempt) {
+    if (!isLive(attempt) || !attempt.revealed) {
       return;
     }
     const frame = view.read();
     if (!frame) {
-      return fail(attempt);
+      return;
     }
     const stats = engine.getStats();
     if (!stats.idle || stats.detailTransition) {
       return;
     }
-    const { id, destination } = attempt.goal;
-    const { initiator } = attempt;
-    const point = visit.anchors.exact(frame, id);
+    const target = engine.getPresentedTarget(frame.id, attempt.id);
+    const pendingDetails = stats.pyramid?.state === 'ready' ? stats.pyramid.detail.pending : 0;
+    const opened = target?.kind === 'container' && target.state === 'open';
+    if (!opened && pendingDetails > 0) {
+      return;
+    }
+    if (!isLive(attempt)) {
+      return;
+    }
+    pending = null;
+    releaseAttempt(attempt);
+    if (attempt.initiatedFromBadge) {
+      if (
+        (document.activeElement === attempt.initiator ||
+          document.activeElement === document.body) &&
+        visible()
+      ) {
+        surface.focus({ preventScroll: true });
+      }
+    } else if (document.activeElement === attempt.initiator && visible()) {
+      revealMap();
+      if (
+        attempt.initiator instanceof HTMLElement &&
+        attempt.initiator !== surface &&
+        attempt.initiator !== document.body &&
+        document.activeElement === attempt.initiator
+      ) {
+        attempt.initiator.blur();
+      }
+      if (document.activeElement === document.body || document.activeElement === surface) {
+        surface.focus({ preventScroll: true });
+      }
+    }
+    if (attempt.epoch === session.hostEpoch && visit.ownsScene()) {
+      onContainerOpened(attempt.id);
+      notify('Opened ' + attempt.label + '.');
+    }
+  }
+
+  function advanceMatch(attempt: MatchAttempt) {
+    if (!isLive(attempt) || attempt.revealing || !attempt.revealed) {
+      return;
+    }
+    const frame = view.read();
+    if (!frame) {
+      return failMatch(attempt);
+    }
+    const stats = engine.getStats();
+    if (!stats.idle || stats.detailTransition) {
+      return;
+    }
+    const settledPose = (attempt.settledPose ??= frame.view);
+    const { id, initiator } = attempt;
+    const point = exactObjectAnchor(frame, id);
     if (
       !point ||
       !visible() ||
-      !samePose(frame.view, destination) ||
+      !samePose(frame.view, settledPose) ||
       !within(view.area(frame), point)
     ) {
-      return fail(attempt);
+      return failMatch(attempt);
     }
-    if (view.read() !== frame || pending !== attempt) {
-      return fail(attempt);
+    if (view.read() !== frame || !isLive(attempt)) {
+      return failMatch(attempt);
     }
     const current = () =>
+      isLive(attempt) &&
       view.read() === frame &&
       view.unchanged(frame) &&
       within(view.area(frame), point) &&
       (!attempt.item || (view.exposed(frame, point) && activeItem() === attempt.item)) &&
-      pending === attempt &&
       engine.interaction.focusedId === id;
 
     if (!attempt.item) {
-      // Until this attempt starts the transfer, even a move to the map
-      // belongs to a later action.
+      // Until this attempt starts the DOM focus transfer, any unexpected focus move cancels it.
       if (!waitingHere(attempt)) {
         return cancel();
       }
       // Reject obstructions that closing the drawer cannot remove before
       // mutating map focus or blurring the initiating control.
       if (!view.exposed(frame, point, true)) {
-        return fail(attempt);
+        return failMatch(attempt);
       }
-      const previousFocus = attempt.waiting!.from;
       delete attempt.waiting;
       try {
-        engine.interaction.setFocus(id);
+        if (engine.interaction.focusedId !== id) {
+          engine.interaction.setFocus(id);
+        }
         const item = activeItem();
         if (!item || !current() || document.activeElement !== initiator) {
-          return fail(attempt);
+          return failMatch(attempt);
         }
         attempt.item = item;
         revealMap(view.client(frame, point));
-        // If a collapsed drawer or chrome still covers the target, restore
-        // the prior map focus without dropping keyboard focus from the button.
         if (!current()) {
-          if (pending === attempt && engine.interaction.focusedId === id) {
-            engine.interaction.setFocus(previousFocus);
-          }
-          return fail(attempt);
+          return failMatch(attempt);
         }
-        // A wide drawer stays open. Finish the button's blur before the
-        // last check so a listener can veto the transfer in either layout.
         if (
-          pending === attempt &&
+          isLive(attempt) &&
           initiator instanceof HTMLElement &&
           initiator !== surface &&
           initiator !== document.body &&
@@ -160,85 +277,146 @@ export function targetFocus(
           !current() ||
           (document.activeElement !== document.body && document.activeElement !== surface)
         ) {
-          return fail(attempt);
+          return failMatch(attempt);
         }
         surface.focus({ preventScroll: true });
       } catch {
-        return fail(attempt);
+        return failMatch(attempt);
       }
     }
     const { idle } = engine.getStats();
     if (!current() || document.activeElement !== surface) {
-      return fail(attempt);
+      return failMatch(attempt);
     }
     if (!idle) {
       return;
     }
     pending = null;
-    shown = attempt.goal;
+    releaseAttempt(attempt);
+    shown = { id, destination: settledPose };
     onPresentedFocus();
     notify('Focused ' + id + '.');
   }
 
-  function start(attempt: Attempt, id: string) {
-    if (pending !== attempt) {
-      return;
-    }
-    const frame = view.read();
-    const target = engine.interaction.getTarget(id);
-    if (!frame || target?.kind !== 'node' || !visit.anchors.has(id)) {
-      return fail(attempt);
-    }
-    const paddingCss = Math.min(64, Math.min(frame.view.widthCss, frame.view.heightCss) / 4);
-    const options = { paddingCss, durationMs: 0 };
-    const destination = createViewportCamera(frame.view);
-    destination.fitBounds(target.bounds, options);
-    // Finish reading the target before committing to this visit and request.
-    if (!visible() || view.read() !== frame || pending !== attempt) {
-      return fail(attempt);
-    }
-    if (!waitingHere(attempt)) {
-      return cancel();
-    }
-    attempt.goal = { id, destination };
-    notify('Finding ' + id + '…');
-    flying = true;
-    try {
-      if (!engine.flyToEntity(id, options)) {
-        return fail(attempt);
-      }
-    } catch {
-      return fail(attempt);
-    } finally {
-      flying = false;
-    }
-    // A repeated command at the same pose may produce no new frame.
-    advance(attempt);
-  }
-
   return {
     cancel,
-    request(id: string) {
-      const attempt: Attempt = {
-        initiator: document.activeElement,
-        waiting: { from: interaction.focusedId },
-      };
-      pending = attempt;
+    revealContainer(containerId: string, label: string) {
+      cancel(false);
       shown = null;
-      // The current flyToEntity can still move the camera after resolving
-      // its target. Let it return before issuing the newest request.
-      if (flying) {
-        queueMicrotask(() => start(attempt, id));
-      } else {
-        start(attempt, id);
-      }
-    },
-    interaction() {
-      const waiting = pending?.waiting;
-      if (!waiting) {
+      const nav = engine.pyramid;
+      if (!visit.ownsScene() || !nav) {
         return;
       }
-      const { focusedId } = interaction;
+      const initiator = document.activeElement;
+      const initiatedFromBadge =
+        initiator instanceof HTMLButtonElement &&
+        initiator.classList.contains('question-region-badge') &&
+        initiator.dataset.containerId === containerId;
+      const controller = new AbortController();
+      const unlinkAbort = linkVisitAbort(controller);
+      const attempt: ContainerAttempt = {
+        kind: 'container',
+        id: containerId,
+        label,
+        epoch: visit.hostEpoch,
+        initiator,
+        initiatedFromBadge,
+        controller,
+        unlinkAbort,
+        revealed: false,
+      };
+      pending = attempt;
+      notify('Opening ' + label + '…');
+      void nav.reveal(containerId, { signal: controller.signal }).then(
+        (result) => {
+          if (!isLive(attempt)) {
+            return;
+          }
+          if (result !== 'focused') {
+            pending = null;
+            releaseAttempt(attempt);
+            notify(
+              result === 'budget'
+                ? 'Budget limit reached.'
+                : result === 'cancelled'
+                  ? 'Focus cancelled.'
+                  : 'Region unavailable.',
+            );
+            return;
+          }
+          attempt.revealed = true;
+          advanceContainer(attempt);
+        },
+        () => {
+          if (!isLive(attempt)) {
+            return;
+          }
+          pending = null;
+          releaseAttempt(attempt);
+          notify('Region unavailable.');
+        },
+      );
+    },
+    revealMatch(id: string) {
+      cancel(false);
+      shown = null;
+      const nav = engine.pyramid;
+      if (!visit.ownsScene() || !nav) {
+        return;
+      }
+      const controller = new AbortController();
+      const unlinkAbort = linkVisitAbort(controller);
+      const previousFocus = engine.interaction.focusedId;
+      const attempt: MatchAttempt = {
+        kind: 'match',
+        id,
+        epoch: visit.hostEpoch,
+        initiator: document.activeElement,
+        previousFocus,
+        controller,
+        unlinkAbort,
+        waiting: { from: previousFocus },
+        revealing: true,
+        revealed: false,
+      };
+      pending = attempt;
+      notify('Finding ' + id + '…');
+      void nav.reveal(id, { signal: controller.signal }).then(
+        (result) => {
+          if (!isLive(attempt)) {
+            return;
+          }
+          attempt.revealing = false;
+          if (result !== 'focused') {
+            failMatch(
+              attempt,
+              result === 'budget'
+                ? 'Budget limit reached.'
+                : result === 'cancelled'
+                  ? 'Focus cancelled.'
+                  : 'Target unavailable.',
+            );
+            return;
+          }
+          attempt.revealed = true;
+          // Immediate advance is required when reducedMotion = true produces no extra frame.
+          advanceMatch(attempt);
+        },
+        () => {
+          if (!isLive(attempt)) {
+            return;
+          }
+          attempt.revealing = false;
+          failMatch(attempt, 'Target unavailable.');
+        },
+      );
+    },
+    interaction() {
+      if (pending?.kind !== 'match' || !pending.waiting) {
+        return;
+      }
+      const { waiting } = pending;
+      const { focusedId } = engine.interaction;
       if (waiting.movedTo !== undefined) {
         if (focusedId !== waiting.movedTo) {
           cancel();
@@ -248,22 +426,41 @@ export function targetFocus(
       }
     },
     focusChanged(this: void, { source, previous, next }: FocusChangeEvent) {
-      const waiting = pending?.waiting;
-      if (!waiting || waiting.from !== (previous?.id ?? null)) {
+      if (pending?.kind !== 'match' || !pending.waiting) {
+        return;
+      }
+      const { waiting } = pending;
+      if (waiting.from !== (previous?.id ?? null)) {
         return;
       }
       const to = next?.id ?? null;
+      // Pyramid reveal sets programmatic focus on the target id before resolving.
+      // Clear waiting.movedTo and record revealed=true instead of early-returning.
+      if (pending.revealing && source === 'programmatic' && to === pending.id) {
+        pending.waiting = { from: to };
+        pending.revealed = true;
+        return;
+      }
       if (source !== 'scene' && to !== waiting.from) {
         cancel();
       } else if (waiting.movedTo === to) {
-        pending!.waiting = { from: to };
+        pending.waiting = { from: to };
       }
     },
     presented() {
       const current = pending;
       // EngineStats.idle is false throughout onFrame, even on the last submission.
       if (current) {
-        queueMicrotask(() => advance(current));
+        queueMicrotask(() => {
+          if (!isLive(current)) {
+            return;
+          }
+          if (current.kind === 'match') {
+            advanceMatch(current);
+          } else {
+            advanceContainer(current);
+          }
+        });
       }
     },
     releaseMarker() {
@@ -271,7 +468,11 @@ export function targetFocus(
       shown = null;
     },
     marker(frame: CameraView) {
-      const target = shown ?? (pending?.item ? pending.goal : null);
+      const target =
+        shown ??
+        (pending?.kind === 'match' && pending.item && pending.settledPose
+          ? { id: pending.id, destination: pending.settledPose }
+          : null);
       if (
         target &&
         document.activeElement === surface &&

@@ -172,6 +172,12 @@ function observeApp(): void {
   }
 }
 
+const abortedOverlayAllowed = new WeakSet<Page>();
+
+export function allowAbortedOverlayRequests(page: Page): void {
+  abortedOverlayAllowed.add(page);
+}
+
 export { expect };
 export const test = base.extend({
   reducedMotion: 'reduce',
@@ -184,7 +190,15 @@ export const test = base.extend({
       }
     });
     page.on('requestfailed', (request) => {
-      failures.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`);
+      const errorText = request.failure()?.errorText;
+      if (
+        errorText === 'net::ERR_ABORTED' &&
+        abortedOverlayAllowed.has(page) &&
+        new URL(request.url()).pathname.startsWith('/assets/overlay-regions/')
+      ) {
+        return;
+      }
+      failures.push(`${request.method()} ${request.url()} ${errorText}`);
     });
     page.on('response', (response) => {
       if (!response.ok()) {
@@ -198,6 +212,9 @@ export const test = base.extend({
         path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
       if (
         /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
+          path,
+        ) ||
+        /^\/assets\/overlay-regions\/(?:v1|v2)-(?:all|restricted)\/(?:\d+\.bin|(?:location\/[A-Za-z0-9_-]+|host\/(?:meta|fixed-index|groups\/[A-Za-z0-9_-]+))\.json)$/.test(
           path,
         )
       ) {
