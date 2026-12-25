@@ -882,6 +882,7 @@ export function installEngine(
 
   function pauseNavigation() {
     shown = false;
+    presentedSnapshot = null;
     const current = cache;
     navigation?.cancel();
     current?.pause();
@@ -1849,6 +1850,7 @@ export function installEngine(
         // offscreen pass alone leaves the previous image and gesture intact.
         attachment.canvas.style.visibility = 'hidden';
         shown = false;
+        presentedSnapshot = null;
         input?.reset();
         if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
           invalidate();
@@ -2043,6 +2045,7 @@ export function installEngine(
     const pose = poseBeforeFit;
     poseBeforeFit = undefined;
     shown = false;
+    presentedSnapshot = null;
     shownShape = -1;
     directDetail = 'full';
     lodFrame = undefined;
