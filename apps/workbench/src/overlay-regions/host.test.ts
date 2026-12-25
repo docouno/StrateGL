@@ -72,7 +72,7 @@ it('rejects abort-ignoring late responses and mismatched version payloads', asyn
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     ),
   );
-  await expect(pending).rejects.toThrow();
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 
   // Mismatched version payload is rejected even when signal is not aborted.
   vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
@@ -90,5 +90,50 @@ it('rejects abort-ignoring late responses and mismatched version payloads', asyn
   );
   await expect(client.loadMeta(new AbortController().signal)).rejects.toThrow(
     'Mismatched host overlay version',
+  );
+
+  // Non-object version payload fails with version mismatch rather than raw TypeError.
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  );
+  await expect(client.loadMeta(new AbortController().signal)).rejects.toThrow(
+    'Mismatched host overlay version',
+  );
+
+  // Mismatched groupId or edition/access fields are rejected fail-closed.
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        version,
+        groupId: 'tag-review',
+        ids: [],
+        regionCounts: {},
+        membership: {},
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+  await expect(client.loadGroup('tag-urgent', new AbortController().signal)).rejects.toThrow(
+    'Malformed host overlay group',
+  );
+
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        version,
+        edition: 'v1',
+        access: 'all',
+        groups: [],
+        containerOrder: [],
+        containerLabels: {},
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+  await expect(client.loadMeta(new AbortController().signal)).rejects.toThrow(
+    'Malformed host overlay metadata',
   );
 });

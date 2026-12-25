@@ -43,11 +43,11 @@ const EMPTY_MEMBERSHIP: Readonly<Record<string, HostMembership>> = {};
 const documentation = 'https://github.com/docouno/StrateGL/blob/main/docs/workbench.md';
 const title = 'Check deadlines';
 
-const GROUP_DISPLAY: Record<OverlayGroupId, string> = {
-  'container-orders': 'orders',
-  'tag-urgent': '#urgent',
-  'tag-review': '#review',
-};
+interface HostErrors {
+  readonly fixed?: string | undefined;
+  readonly meta?: string | undefined;
+  readonly group?: { readonly groupId: OverlayGroupId; readonly message: string } | undefined;
+}
 
 function encodeSource(source: TargetSource): string {
   return source.kind === 'fixed' ? 'fixed' : 'group:' + source.groupId;
@@ -61,11 +61,14 @@ function decodeSource(value: string): TargetSource {
   return { kind: 'group', groupId };
 }
 
-function formatMembership(entry: HostMembership | undefined): string {
+function formatMembership(
+  entry: HostMembership | undefined,
+  groupLabels: Readonly<Record<string, string>>,
+): string {
   if (!entry) {
     return '';
   }
-  const sets = entry.groups.map((id) => GROUP_DISPLAY[id]).join(', ');
+  const sets = entry.groups.map((id) => groupLabels[id] ?? id).join(', ');
   return `container: ${entry.containerId}` + (sets ? ` · sets: ${sets}` : '');
 }
 
@@ -123,7 +126,7 @@ function QuestionView({
   const [hostMeta, setHostMeta] = useState<HostMeta | null>(null);
   const [hostGroups, setHostGroups] = useState<Partial<Record<OverlayGroupId, HostGroupData>>>({});
   const [hostFixedIndex, setHostFixedIndex] = useState<HostFixedIndex | null>(null);
-  const [hostError, setHostError] = useState<string | null>(null);
+  const [hostErrors, setHostErrors] = useState<HostErrors>({});
   const [focusedMatchId, setFocusedMatchId] = useState<string | null>(null);
   const [selectedMatchId, setSelectedMatchId] = useState<string>('');
   const [activeRegionId, setActiveRegionId] = useState<string | null>(null);
@@ -176,7 +179,7 @@ function QuestionView({
         const scrubbed = store.scrubFixedTargets((id) => Object.hasOwn(index.entries, id));
         setHostFixedIndex(index);
         setRecord(scrubbed);
-        setHostError(null);
+        setHostErrors((prev) => (prev.fixed !== undefined ? { ...prev, fixed: undefined } : prev));
       },
       () => {
         if (
@@ -187,7 +190,7 @@ function QuestionView({
         ) {
           return;
         }
-        setHostError('Target data unavailable.');
+        setHostErrors((prev) => ({ ...prev, fixed: 'Target data unavailable.' }));
       },
     );
     return () => {
@@ -214,7 +217,7 @@ function QuestionView({
           return;
         }
         setHostMeta(meta);
-        setHostError(null);
+        setHostErrors((prev) => (prev.meta !== undefined ? { ...prev, meta: undefined } : prev));
       },
       () => {
         if (
@@ -225,7 +228,7 @@ function QuestionView({
         ) {
           return;
         }
-        setHostError('Target metadata unavailable.');
+        setHostErrors((prev) => ({ ...prev, meta: 'Target metadata unavailable.' }));
       },
     );
     return () => {
@@ -254,7 +257,9 @@ function QuestionView({
           return;
         }
         setHostGroups((prev) => ({ ...prev, [activeGroupId]: groupData }));
-        setHostError(null);
+        setHostErrors((prev) =>
+          prev.group?.groupId === activeGroupId ? { ...prev, group: undefined } : prev,
+        );
       },
       () => {
         if (
@@ -265,7 +270,10 @@ function QuestionView({
         ) {
           return;
         }
-        setHostError('Group targets unavailable.');
+        setHostErrors((prev) => ({
+          ...prev,
+          group: { groupId: activeGroupId, message: 'Group targets unavailable.' },
+        }));
       },
     );
     return () => {
@@ -273,6 +281,26 @@ function QuestionView({
       controller.abort();
     };
   }, [activeGroupId, loadedGroup, session, visit]);
+
+  const activeGroupError =
+    activeGroupId !== null && loadedGroup === null && hostErrors.group?.groupId === activeGroupId
+      ? hostErrors.group.message
+      : undefined;
+  const hostError =
+    (enabled ? (hostErrors.meta ?? activeGroupError) : undefined) ??
+    (needsFixedIndex ? hostErrors.fixed : undefined) ??
+    null;
+
+  const groupLabels = useMemo<Readonly<Record<string, string>>>(() => {
+    if (!hostMeta) {
+      return EMPTY_LABELS;
+    }
+    const map: Record<string, string> = {};
+    for (const group of hostMeta.groups) {
+      map[group.id] = group.label;
+    }
+    return map;
+  }, [hostMeta]);
 
   // Fail-closed authorization: never display raw fixedTargets before host verification completes.
   const hostReady =
@@ -536,9 +564,15 @@ function QuestionView({
                 change({ source: decodeSource(event.target.value) });
               }}
             >
-              <option value="group:tag-urgent">Group: #urgent</option>
-              <option value="group:container-orders">Group: Orders (hierarchy)</option>
-              <option value="group:tag-review">Group: #review</option>
+              {hostMeta ? (
+                hostMeta.groups.map((group) => (
+                  <option key={group.id} value={'group:' + group.id}>
+                    Group: {group.label}
+                  </option>
+                ))
+              ) : source.kind === 'group' ? (
+                <option value={encodeSource(source)}>Loading groups…</option>
+              ) : null}
               <option value="fixed">Fixed selection</option>
             </select>
           </label>
@@ -857,7 +891,9 @@ function QuestionView({
                 {authorizedIds.map((id) => (
                   <li key={id} data-target-id={id}>
                     <strong>{id}</strong>
-                    {membershipMap[id] && <span> — {formatMembership(membershipMap[id])}</span>}
+                    {membershipMap[id] && (
+                      <span> — {formatMembership(membershipMap[id], groupLabels)}</span>
+                    )}
                   </li>
                 ))}
               </ul>

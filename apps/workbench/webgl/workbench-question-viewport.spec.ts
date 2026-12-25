@@ -9,6 +9,7 @@ import {
   enable,
   enableOrdersFixed,
   lines,
+  links,
   nodeCenter,
   query,
   saved,
@@ -269,10 +270,57 @@ test('keeps a column behind Controls during keyboard navigation and a dialog res
   expect(await pixelDiff(page, visible, clear)).toBe(0);
 });
 
-test('keeps specimen windows clear of cards, columns, badges, messages and lines', async ({
+test('hides collapsed badges under open Column and marks badges inert while Box select is armed', async ({
   page,
 }) => {
   await enable(page);
+  await expect(badge(page, 'orders')).toBeVisible();
+  // Arming Box select marks .question-regions inert so keyboard cannot activate badges underneath.
+  await button(page, 'Box select').click();
+  expect(await page.locator('.question-regions').evaluate((el: HTMLElement) => el.inert)).toBe(
+    true,
+  );
+  await page.keyboard.press('Escape');
+  expect(await page.locator('.question-regions').evaluate((el: HTMLElement) => el.inert)).toBe(
+    false,
+  );
+
+  // Opening Column stacks .question-column above .question-regions and hides badges inside its rect.
+  await button(page, 'Column').click();
+  await waitIdle(page);
+  const columnCheck = await page.evaluate(() => {
+    const col = document.querySelector<HTMLElement>('.question-column')!;
+    const regions = document.querySelector<HTMLElement>('.question-regions')!;
+    const colZ = Number(getComputedStyle(col).zIndex);
+    const regionsZ = Number(getComputedStyle(regions).zIndex);
+    const colRect = col.getBoundingClientRect();
+    const overlappingBadges = [...regions.querySelectorAll<HTMLElement>('.question-region-badge')]
+      .filter((b) => {
+        const r = b.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        return (
+          cx >= colRect.left && cx <= colRect.right && cy >= colRect.top && cy <= colRect.bottom
+        );
+      })
+      .map((b) => b.dataset.containerId);
+    return { colZ, regionsZ, overlappingBadges };
+  });
+  expect(columnCheck.colZ).toBeGreaterThan(columnCheck.regionsZ);
+  expect(columnCheck.overlappingBadges).toEqual([]);
+});
+
+test('keeps specimen windows clear of cards, columns, badges, messages and lines', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
+  const req = await nodeCenter(page, 'requests');
+  await page.mouse.click(req.x, req.y);
+  await waitIdle(page);
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['requests']);
   await button(page, 'Place').click();
   await button(page, 'Close panel').click();
   await page.mouse.click(937, 303);
@@ -298,124 +346,147 @@ test('keeps specimen windows clear of cards, columns, badges, messages and lines
 test('avoids layout reads after DOM writes during pan and zoom frames in overview (with badges) and detail (with lines)', async ({
   page,
 }) => {
-  await enable(page);
-  await expect(badge(page, 'orders')).toBeVisible();
-  await button(page, 'Close panel').click();
-  await waitIdle(page);
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-
-  const probe = await page.evaluateHandle(() => {
-    const pin = document.querySelector<HTMLElement>('.question-pin')!;
-    const origRectDesc = Object.getOwnPropertyDescriptor(
-      Element.prototype,
-      'getBoundingClientRect',
-    )!;
-    const origRect = origRectDesc.value as (this: Element) => DOMRect;
-    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!;
-    const origOffsetHeight = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      'offsetHeight',
-    )!;
-    const origToggle = pin.toggleAttribute.bind(pin);
-    const origRaf = window.requestAnimationFrame.bind(window);
-    let inRaf = false;
-    let wroteInTurn = false;
-    let drawsInTurn = 0;
-    let maxDrawsPerTurn = 0;
-    let drawsOutsideRaf = 0;
-    let readsAfterWrite = 0;
-    let draws = 0;
-    window.requestAnimationFrame = (callback) =>
-      origRaf((time) => {
-        inRaf = true;
-        wroteInTurn = false;
-        drawsInTurn = 0;
-        try {
-          callback(time);
-        } finally {
-          inRaf = false;
+  const runThrashCheck = async (setup: () => Promise<void>) => {
+    await setup();
+    await waitIdle(page);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    const probe = await page.evaluateHandle(() => {
+      const pin = document.querySelector<HTMLElement>('.question-pin')!;
+      const origRectDesc = Object.getOwnPropertyDescriptor(
+        Element.prototype,
+        'getBoundingClientRect',
+      )!;
+      const origRect = origRectDesc.value as (this: Element) => DOMRect;
+      const origOffsetWidth = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetWidth',
+      )!;
+      const origOffsetHeight = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetHeight',
+      )!;
+      const origToggle = pin.toggleAttribute.bind(pin);
+      const origRaf = window.requestAnimationFrame.bind(window);
+      let inRaf = false;
+      let wroteInTurn = false;
+      let drawsInTurn = 0;
+      let maxDrawsPerTurn = 0;
+      let drawsOutsideRaf = 0;
+      let readsAfterWrite = 0;
+      let draws = 0;
+      window.requestAnimationFrame = (callback) =>
+        origRaf((time) => {
+          inRaf = true;
           wroteInTurn = false;
-        }
+          drawsInTurn = 0;
+          try {
+            callback(time);
+          } finally {
+            inRaf = false;
+            wroteInTurn = false;
+          }
+        });
+      Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
+        configurable: true,
+        value(this: Element) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origRect.call(this);
+        },
       });
-    Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
-      configurable: true,
-      value(this: Element) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
+      Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origOffsetWidth.get!.call(this) as number;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origOffsetHeight.get!.call(this) as number;
+        },
+      });
+      pin.toggleAttribute = (name: string, force?: boolean) => {
+        wroteInTurn = true;
+        if (name === 'data-left') {
+          draws++;
+          if (!inRaf) {
+            drawsOutsideRaf++;
+          }
+          drawsInTurn++;
+          if (drawsInTurn > maxDrawsPerTurn) {
+            maxDrawsPerTurn = drawsInTurn;
+          }
         }
-        return origRect.call(this);
-      },
+        return origToggle(name, force);
+      };
+      return {
+        finish() {
+          window.requestAnimationFrame = origRaf;
+          Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
+          Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+          Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+          Reflect.deleteProperty(pin, 'toggleAttribute');
+          return { draws, maxDrawsPerTurn, drawsOutsideRaf, readsAfterWrite };
+        },
+      };
     });
-    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
-      configurable: true,
-      get(this: HTMLElement) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
-        }
-        return origOffsetWidth.get!.call(this) as number;
-      },
-    });
-    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-      configurable: true,
-      get(this: HTMLElement) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
-        }
-        return origOffsetHeight.get!.call(this) as number;
-      },
-    });
-    pin.toggleAttribute = (name: string, force?: boolean) => {
-      wroteInTurn = true;
-      if (name === 'data-left') {
-        draws++;
-        if (!inRaf) {
-          drawsOutsideRaf++;
-        }
-        drawsInTurn++;
-        if (drawsInTurn > maxDrawsPerTurn) {
-          maxDrawsPerTurn = drawsInTurn;
-        }
+    let result: {
+      draws: number;
+      maxDrawsPerTurn: number;
+      drawsOutsideRaf: number;
+      readsAfterWrite: number;
+    };
+    try {
+      for (const dx of [15, -10, 120, -120]) {
+        await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
+        await waitIdle(page);
       }
-      return origToggle(name, force);
-    };
-    return {
-      finish() {
-        window.requestAnimationFrame = origRaf;
-        Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
-        Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
-        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
-        Reflect.deleteProperty(pin, 'toggleAttribute');
-        return { draws, maxDrawsPerTurn, drawsOutsideRaf, readsAfterWrite };
-      },
-    };
+      for (const factor of [1.15, 1.3, 0.7]) {
+        await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
+        await waitIdle(page);
+      }
+    } finally {
+      result = await probe.evaluate((p) => p.finish());
+      await probe.dispose();
+    }
+    expect(result.draws).toBeGreaterThanOrEqual(7);
+    expect(result.maxDrawsPerTurn).toBe(1);
+    expect(result.drawsOutsideRaf).toBe(0);
+    expect(result.readsAfterWrite).toBe(0);
+  };
+
+  // Phase 1: overview mode with visible region badges.
+  await runThrashCheck(async () => {
+    await enable(page);
+    await expect(badge(page, 'orders')).toBeVisible();
+    await button(page, 'Close panel').click();
   });
 
-  let result: {
-    draws: number;
-    maxDrawsPerTurn: number;
-    drawsOutsideRaf: number;
-    readsAfterWrite: number;
-  };
-  try {
-    for (const dx of [15, -10, 120, -120]) {
-      await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
-      await waitIdle(page);
-    }
-    for (const factor of [1.15, 2.2, 0.45]) {
-      await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
-      await waitIdle(page);
-    }
-  } finally {
-    result = await probe.evaluate((p) => p.finish());
-    await probe.dispose();
-  }
-  expect(result.draws).toBeGreaterThanOrEqual(7);
-  expect(result.maxDrawsPerTurn).toBe(1);
-  expect(result.drawsOutsideRaf).toBe(0);
-  expect(result.readsAfterWrite).toBe(0);
+  // Phase 2: detail mode with active exact SVG lines (and also test pan invalidating armed Box select).
+  await runThrashCheck(async () => {
+    await page.evaluate(() => localStorage.clear());
+    await enableOrdersFixed(page);
+    const req = await nodeCenter(page, 'requests');
+    await page.mouse.click(req.x, req.y);
+    await waitIdle(page);
+    await button(page, '+ requests').click();
+    await waitHostReady(page);
+    await lines(page).check();
+    await expect.poll(() => links(page)).toEqual(['requests']);
+    await button(page, 'Box select').click();
+    await button(page, 'Close panel').click();
+  });
 });

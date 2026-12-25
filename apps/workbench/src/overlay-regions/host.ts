@@ -6,6 +6,7 @@ import type {
   PyramidVersion,
 } from 'strategl/layout';
 import { observe } from '../observations.js';
+import { readStreamBytes, readStreamJson } from '../precomputed.js';
 
 export type OverlayEdition = 'v1' | 'v2';
 export type OverlayAccess = 'all' | 'restricted';
@@ -84,96 +85,18 @@ export interface OverlayHostClient {
 
 const ASSET_KEY = /^[A-Za-z0-9_-]+$/;
 
-function sameVersion(a: PyramidVersion, b: PyramidVersion): boolean {
+function sameVersion(a: unknown, b: PyramidVersion): boolean {
+  if (!a || typeof a !== 'object') {
+    return false;
+  }
+  const record = a as Record<string, unknown>;
   return (
-    a.source === b.source &&
-    a.view === b.view &&
-    a.data === b.data &&
-    a.access === b.access &&
-    a.layout === b.layout
+    record.source === b.source &&
+    record.view === b.view &&
+    record.data === b.data &&
+    record.access === b.access &&
+    record.layout === b.layout
   );
-}
-
-function discard(stream: { cancel(): Promise<void> } | null): void {
-  stream?.cancel().catch(() => {});
-}
-
-async function readBytes(
-  response: Response,
-  signal: AbortSignal,
-  limit: number,
-  partBytes?: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  if (response.status !== 200 || !response.body) {
-    discard(response.body);
-    throw new Error('Map data unavailable (' + response.status + ')');
-  }
-  const encoding = response.headers.get('content-encoding')?.toLowerCase();
-  const length = response.headers.get('content-length');
-  const declared = length === null ? null : Number(length);
-  const decoded = !encoding || encoding === 'identity' ? declared : null;
-  const exact = partBytes ?? decoded;
-  const invalid = (bytes: number) => !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > limit;
-  if (
-    (length !== null && !/^\d+$/.test(length)) ||
-    (declared !== null && invalid(declared)) ||
-    (partBytes !== undefined && (invalid(partBytes) || (decoded !== null && decoded !== partBytes)))
-  ) {
-    discard(response.body);
-    throw new Error('Invalid map response length');
-  }
-  const reader = response.body.getReader();
-  const size = exact ?? limit;
-  let data = new Uint8Array(partBytes ?? 0);
-  let offset = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const { done, value } = await reader.read();
-      signal.throwIfAborted();
-      if (done) {
-        if (exact !== null && offset !== exact) {
-          throw new Error(partBytes === undefined ? 'Truncated map JSON' : 'Truncated map part');
-        }
-        return data.subarray(0, offset);
-      }
-      if (value.length > size - offset) {
-        throw new Error('Oversized map response');
-      }
-      if (offset + value.length > data.length) {
-        const grown = new Uint8Array(
-          Math.min(size, Math.max(offset + value.length, 2 * data.length)),
-        );
-        grown.set(data);
-        data = grown;
-      }
-      data.set(value, offset);
-      offset += value.length;
-    }
-  } catch (error) {
-    discard(reader);
-    throw error;
-  }
-}
-
-async function readJson(
-  path: string,
-  signal: AbortSignal,
-  limit: number,
-  allowMissing = false,
-): Promise<unknown> {
-  const response = await fetch(path, {
-    headers: { Accept: 'application/json' },
-    signal,
-    cache: 'no-store',
-  });
-  if (allowMissing && response.status === 404) {
-    discard(response.body);
-    signal.throwIfAborted();
-    return undefined;
-  }
-  const data = await readBytes(response, signal, limit);
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
 }
 
 export function resolveContainerCounts(
@@ -209,7 +132,7 @@ export function createHostClient(
     signal: AbortSignal,
   ): Promise<T> {
     signal.throwIfAborted();
-    const reply = (await readJson(variantPrefix + subpath, signal, limitBytes, false)) as T;
+    const reply = (await readStreamJson(variantPrefix + subpath, signal, limitBytes, false)) as T;
     signal.throwIfAborted();
     if (!reply || typeof reply !== 'object' || !sameVersion(reply.version, version)) {
       throw new Error('Mismatched host overlay version');
@@ -221,14 +144,44 @@ export function createHostClient(
     access,
     cache,
     version,
-    loadMeta: (signal) => fetchChecked<HostMeta>('/host/meta.json', signal),
-    loadGroup: (groupId, signal) => {
-      if (!ASSET_KEY.test(groupId)) {
-        return Promise.reject(new RangeError('Invalid host group ID'));
+    async loadMeta(signal) {
+      const reply = await fetchChecked<HostMeta>('/host/meta.json', signal);
+      if (
+        reply.edition !== edition ||
+        reply.access !== access ||
+        !Array.isArray(reply.groups) ||
+        !Array.isArray(reply.containerOrder) ||
+        !reply.containerLabels ||
+        typeof reply.containerLabels !== 'object'
+      ) {
+        throw new Error('Malformed host overlay metadata');
       }
-      return fetchChecked<HostGroupData>('/host/groups/' + groupId + '.json', signal);
+      return reply;
     },
-    loadFixedIndex: (signal) => fetchChecked<HostFixedIndex>('/host/fixed-index.json', signal),
+    async loadGroup(groupId, signal) {
+      if (!ASSET_KEY.test(groupId)) {
+        throw new RangeError('Invalid host group ID');
+      }
+      const reply = await fetchChecked<HostGroupData>('/host/groups/' + groupId + '.json', signal);
+      if (
+        reply.groupId !== groupId ||
+        !Array.isArray(reply.ids) ||
+        !reply.regionCounts ||
+        typeof reply.regionCounts !== 'object' ||
+        !reply.membership ||
+        typeof reply.membership !== 'object'
+      ) {
+        throw new Error('Malformed host overlay group');
+      }
+      return reply;
+    },
+    async loadFixedIndex(signal) {
+      const reply = await fetchChecked<HostFixedIndex>('/host/fixed-index.json', signal);
+      if (!reply.entries || typeof reply.entries !== 'object') {
+        throw new Error('Malformed host overlay fixed index');
+      }
+      return reply;
+    },
   };
 }
 
@@ -244,7 +197,10 @@ export function overlayRegionsScene(
   }
   const descriptor = JSON.parse(element.textContent) as OverlayRegionsDescriptor;
   const variantKey: OverlayVariantKey = `${edition}-${access}`;
-  const variant = descriptor.variants[variantKey];
+  const variant =
+    descriptor.variants && Object.hasOwn(descriptor.variants, variantKey)
+      ? descriptor.variants[variantKey]
+      : undefined;
   if (!variant) {
     throw new Error('Unknown overlay-regions variant: ' + variantKey);
   }
@@ -270,7 +226,7 @@ export function overlayRegionsScene(
           signal,
           cache: 'no-store',
         });
-        const data = await readBytes(response, signal, limits.maxBytes, ref.byteLength);
+        const data = await readStreamBytes(response, signal, limits.maxBytes, ref.byteLength);
         observe({ type: 'part', signal });
         return data.buffer;
       });
@@ -280,7 +236,7 @@ export function overlayRegionsScene(
         return null;
       }
       const result = await request(signal, () =>
-        readJson(variantBase + '/location/' + id + '.json', signal, limits.maxBytes, true),
+        readStreamJson(variantBase + '/location/' + id + '.json', signal, limits.maxBytes, true),
       );
       return result === undefined ? null : (result as PyramidLocation | null);
     },

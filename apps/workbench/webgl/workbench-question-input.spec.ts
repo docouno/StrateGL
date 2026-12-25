@@ -398,3 +398,42 @@ test('ends armed action when linking selection, keeps field below drawer, and ha
     await cdp.detach();
   }
 });
+
+test('cancels armed Box select on camera move or toggle-off and recovers from touch select without pointerup', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
+  await button(page, 'Box select').click();
+  await expect(page.locator('.question-field')).toBeVisible();
+  await page.evaluate(() => window.appTrace.engine!.panBy(30, 0));
+  await waitIdle(page);
+  await expect(page.locator('.question-field')).toBeHidden();
+  await expect(button(page, 'Box select')).toHaveAttribute('aria-pressed', 'false');
+
+  // Disarm on Show question toggle off.
+  await button(page, 'Place').click();
+  await expect(page.locator('.question-field')).toBeVisible();
+  await show(page).uncheck();
+  await expect(page.locator('.question-field')).toHaveCount(0);
+  await show(page).check();
+  await waitHostReady(page);
+  await expect(button(page, 'Place')).toHaveAttribute('aria-pressed', 'false');
+
+  // Touch pointerdown on native <select> without pointerup must NOT lock out subsequent clicks.
+  await page.evaluate(() => {
+    const select = document.querySelector<HTMLSelectElement>('.question-tools select')!;
+    select.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        pointerId: 99,
+        pointerType: 'touch',
+        button: 0,
+        buttons: 1,
+      }),
+    );
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await button(page, 'Box select').click();
+  await expect(page.locator('.question-field')).toBeVisible();
+  await page.keyboard.press('Escape');
+});

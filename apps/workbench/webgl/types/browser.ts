@@ -100,13 +100,18 @@ engine.setEdgeHighlight(null);
 const highlightedEdgeId: string | null = engine.highlightedEdgeId;
 void highlightedEdgeId;
 engine.setTargetHighlights(['n', 'c']);
-const highlightedTargetIds: readonly string[] = engine.highlightedTargetIds;
+// @ts-expect-error Target highlights require a dense array, not a Set.
+engine.setTargetHighlights(new Set(['n']));
+const highlightedTargetIds = engine.highlightedTargetIds;
 // @ts-expect-error Target highlight IDs are frozen and read-only.
 engine.highlightedTargetIds = [];
 // @ts-expect-error Target highlight IDs array cannot be mutated.
 highlightedTargetIds[0] = 'x';
-void highlightedTargetIds;
-const presentedTarget: PresentedTarget | null = engine.getPresentedTarget(1, 'n');
+const targetIdsCheck: readonly string[] = highlightedTargetIds;
+void targetIdsCheck;
+const presentedTarget = engine.getPresentedTarget(1, 'n');
+const presentedTargetCheck: PresentedTarget | null = presentedTarget;
+void presentedTargetCheck;
 if (presentedTarget) {
   if (presentedTarget.kind === 'container') {
     const state: 'summary' | 'open' = presentedTarget.state;
@@ -123,18 +128,24 @@ if (presentedTarget) {
   }
   // @ts-expect-error Presented target anchor is immutable.
   presentedTarget.anchor.z = 0;
+  // @ts-expect-error Presented target bounds are immutable.
+  presentedTarget.bounds.minU = 0;
 }
-const presentedContainers: readonly PresentedContainer[] | null = engine.getPresentedContainers(1);
+const presentedContainers = engine.getPresentedContainers(1);
+const presentedContainersCheck: readonly PresentedContainer[] | null = presentedContainers;
+void presentedContainersCheck;
 if (presentedContainers) {
   // @ts-expect-error Presented container list is read-only.
   presentedContainers[0] = presentedContainers[0]!;
 }
-const presentedObjects: readonly PresentedObject[] | null = engine.queryPresentedObjects(1, {
+const presentedObjects = engine.queryPresentedObjects(1, {
   x: 0,
   y: 0,
   width: 100,
   height: 100,
 });
+const presentedObjectsCheck: readonly PresentedObject[] | null = presentedObjects;
+void presentedObjectsCheck;
 if (presentedObjects) {
   // @ts-expect-error Presented object list is read-only.
   presentedObjects[0] = presentedObjects[0]!;

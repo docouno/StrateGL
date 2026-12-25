@@ -45,6 +45,7 @@ export function targetFocus(
   notify: (text: string) => void,
   onPresentedFocus: () => void,
   onContainerOpened: (containerId: string) => void,
+  onMatchFocused: (id: string) => void,
 ) {
   const { engine, surface } = session;
   let pending: Attempt | null = null;
@@ -178,15 +179,20 @@ export function targetFocus(
     }
     pending = null;
     releaseAttempt(attempt);
+    if (!opened || !visible()) {
+      if (attempt.epoch === session.hostEpoch && visit.ownsScene()) {
+        notify('Cannot open ' + attempt.label + ' here.');
+      }
+      return;
+    }
     if (attempt.initiatedFromBadge) {
       if (
-        (document.activeElement === attempt.initiator ||
-          document.activeElement === document.body) &&
-        visible()
+        document.activeElement === attempt.initiator ||
+        (document.activeElement === document.body && !attempt.initiator?.isConnected)
       ) {
         surface.focus({ preventScroll: true });
       }
-    } else if (document.activeElement === attempt.initiator && visible()) {
+    } else if (document.activeElement === attempt.initiator) {
       revealMap();
       if (
         attempt.initiator instanceof HTMLElement &&
@@ -294,6 +300,7 @@ export function targetFocus(
     pending = null;
     releaseAttempt(attempt);
     shown = { id, destination: settledPose };
+    onMatchFocused(id);
     onPresentedFocus();
     notify('Focused ' + id + '.');
   }

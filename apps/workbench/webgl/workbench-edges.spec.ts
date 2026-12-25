@@ -530,6 +530,17 @@ test('withdraws shared-corridors commands when removed before its first frame or
   await page.getByRole('button', { name: 'A', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
+
+  // Also verify focus-revocation path on a settled shared-corridors scene.
+  await openApp(page, 'scene=shared-corridors&mode=plan&motion=reduce&drawer=controls');
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    engine.interaction.setFocus('hall');
+    engine.setScene(null);
+  });
+  await page.getByRole('button', { name: 'A', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('button', { name: 'Run benchmark', exact: true })).toBeDisabled();
 });
 
 test('disables shared-corridors edge controls on terminal disposal', async ({ page }) => {

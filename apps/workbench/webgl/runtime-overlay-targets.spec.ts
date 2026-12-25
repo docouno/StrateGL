@@ -89,8 +89,18 @@ test('R2: pyramid summary exposes presented containers, peak representation, and
     };
   });
   expect(result.containers).not.toBeNull();
+  expect(result.containers).toContainEqual(
+    expect.objectContaining({ id: 'R', parentId: null, state: 'open' }),
+  );
+  expect(result.containers).toContainEqual(
+    expect.objectContaining({ id: 'A', parentId: 'R', state: 'summary' }),
+  );
+  expect(result.containers).toContainEqual(
+    expect.objectContaining({ id: 'B', parentId: 'R', state: 'summary' }),
+  );
   expect(result.peak).toMatchObject({ kind: 'node', id: 'n0', representation: 'peak' });
   expect(result.objects).not.toBeNull();
+  expect(result.objects!.map((o) => [o.id, o.representation])).toContainEqual(['n0', 'peak']);
 });
 
 test('R3: non-selecting target highlights accept unloaded IDs without selection or I/O', async ({
@@ -206,7 +216,10 @@ test('presented queries work across PlanDiagram, direct snapshot with previews, 
         height: view.heightCss,
       })!
       .map((o) => o.id);
-    // Reentrant getter mutating scene must return null safely
+    // Same-frame container cache identity check.
+    const c1 = engine.getPresentedContainers(view.frameId);
+    const c2 = engine.getPresentedContainers(view.frameId);
+    const sameFrameCached = c1 !== null && c1 === c2;
     let badFrameThrew = false;
     try {
       engine.getPresentedTarget(0, 'node-0');
@@ -227,15 +240,17 @@ test('presented queries work across PlanDiagram, direct snapshot with previews, 
         rectCss: { x: pt.x - 20, y: pt.y - 20, width: 40, height: 40 },
       },
     ]);
-    return { fullBefore, badFrameThrew, badRectThrew };
+    return { fullBefore, sameFrameCached, prevFrameId: view.frameId, badFrameThrew, badRectThrew };
   });
   expect(queryCheck.fullBefore).toContain('node-0');
+  expect(queryCheck.sameFrameCached).toBe(true);
   expect(queryCheck.badFrameThrew).toBe(true);
   expect(queryCheck.badRectThrew).toBe(true);
   await waitEngineIdle(page);
-  const afterPreview = await page.evaluate(() => {
+  const afterPreview = await page.evaluate((prevFrameId) => {
     const { engine } = window.runtimeLab;
     const view = engine.getPresentedCamera()!;
+    const staleContainers = engine.getPresentedContainers(prevFrameId);
     const ids = engine
       .queryPresentedObjects(view.frameId, {
         x: 0,
@@ -245,9 +260,76 @@ test('presented queries work across PlanDiagram, direct snapshot with previews, 
       })!
       .map((o) => o.id);
     engine.setPreviews([]);
-    return ids;
+    // Reentrant rectCss getter clearing the scene must return null safely.
+    let getterRan = false;
+    const reentrantResult = engine.queryPresentedObjects(view.frameId, {
+      x: 0,
+      y: 0,
+      width: 100,
+      get height() {
+        getterRan = true;
+        engine.setScene(null);
+        return 100;
+      },
+    });
+    return { ids, staleContainers, getterRan, reentrantResult };
+  }, queryCheck.prevFrameId);
+  expect(afterPreview.ids).not.toContain('node-0');
+  expect(afterPreview.staleContainers).toBeNull();
+  expect(afterPreview.getterRan).toBe(true);
+  expect(afterPreview.reentrantResult).toBeNull();
+
+  // 2b. Presented queries during a live LOD detail transition follow the active side.
+  const transitionCheck = await page.evaluate(async () => {
+    const { engine, layout } = window.runtimeLab;
+    const placed = layout.layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'a', parentId: 'root' },
+        ],
+        nodes: [
+          {
+            id: 'n0',
+            containerId: 'a',
+            footprint: [2, 2],
+            heightEnvelope: 4,
+            attributes: { metric: 1 },
+          },
+          { id: 'n1', containerId: 'a', footprint: [2, 2], attributes: { metric: 0 } },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots: 0, reserveRatio: 0 },
+    );
+    engine.setReducedMotion(false);
+    engine.setScene(layout.packScene(placed), { lod: { maxInstances: 4096 } });
+    engine.setViewMode('plan');
+    engine.flyTo({ centerU: 4, centerV: 4, zoom: 1.5 }, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let observedTransition = false;
+    let activeTargetOk = false;
+    engine.flyTo({ centerU: 4, centerV: 4, zoom: 24 }, 0);
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      const stats = engine.getStats();
+      if (stats.detailTransition) {
+        observedTransition = true;
+        const view = engine.getPresentedCamera();
+        const t = view ? engine.getPresentedTarget(view.frameId, 'n0') : null;
+        activeTargetOk =
+          t !== null &&
+          t.kind === 'node' &&
+          t.representation === (stats.detailTransition.active === 'b' ? 'exact' : 'peak');
+        break;
+      }
+    }
+    engine.setReducedMotion(true);
+    return { observedTransition, activeTargetOk };
   });
-  expect(afterPreview).not.toContain('node-0');
+  expect(transitionCheck.observedTransition).toBe(true);
+  expect(transitionCheck.activeTargetOk).toBe(true);
   await waitEngineIdle(page);
 
   // 3. Pyramid unloaded empty parent (childCount > 0, count === 0) and empty leaf
@@ -275,16 +357,16 @@ test('presented queries work across PlanDiagram, direct snapshot with previews, 
   expect(emptyCheck).toContainEqual({ id: 'emptyParent', state: 'summary', parentId: 'root' });
 });
 
-test('target highlights obey D3.1-A, Pass-3 ordering, edge coexistence, context restore, and reentrant onFrame resync', async ({
+test('target highlights skip summary peaks, render exact/container contours, survive context restore, and flush drawingFrame resync', async ({
   page,
 }) => {
   await runtimePage(page);
-  // Build a routed LOD scene with 2 regions and a peak so we test:
-  // - D3.1-A: summary peak is NEVER highlighted; exact node IS highlighted
+  // Build a routed LOD scene with 2 regions and a peak so we verify with real WebGL pixels:
+  // - Summary peaks are never highlighted; visible summary containers and exact nodes ARE rendered
   // - Edge highlight + target highlight coexistence + pickPresented + IDLE 0 FPS
-  // - Direct mode (!lod) hover/selection preemption and restore
-  // - Reentrant setTargetHighlights inside onFrame (drawingFrame -> targetHighlightsDirty)
-  // - Context loss/restore preserving highlightedTargetIds
+  // - Synchronous setTargetHighlights during renderer.draw (drawingFrame -> targetHighlightsDirty)
+  // - Context loss/restore preserving rendered target highlight pixels
+  // - Direct mode (!lod) hover preemption & restore pixels + full validation & progressive lifecycle
   await page.evaluate(() => {
     const { layout, mount } = window.runtimeLab;
     const graph: LayoutGraph = {
@@ -325,82 +407,147 @@ test('target highlights obey D3.1-A, Pass-3 ordering, edge coexistence, context 
     };
     const placed = layout.layoutGraph(graph, { minFreeSlots: 0, reserveRatio: 0 });
     const snapshot = layout.packScene(placed);
-    let insideFrameTested = false;
     const engine = mount({
       scene: snapshot,
       viewMode: 'plan',
       routing: true,
       lod: { maxInstances: 4096 },
-      onFrame() {
-        if (!insideFrameTested && engine.highlightedTargetIds.includes('trigger-reentrant')) {
-          insideFrameTested = true;
-          engine.setTargetHighlights(['nodeL', 'peakR']);
-        }
-      },
     });
     engine.flyTo({ centerU: 15, centerV: 8, zoom: 1.8 }, 0);
   });
   await waitEngineIdle(page);
 
-  // In summary zoom: peakL is promoted peak, NOT exact. Target highlight on peakL must NOT change pixels (D3.1-A).
+  // In summary zoom: peakL is promoted peak (NOT exact), so target highlight on peakL must leave
+  // its entire bounding-box area unchanged, whereas highlighting container 'left' changes perimeter pixels.
   const summaryCheck = await page.evaluate(async () => {
-    const { engine, pixel, api } = window.runtimeLab;
+    const { engine, area, api } = window.runtimeLab;
     const view = engine.getPresentedCamera()!;
     const detail = engine.getStats().detail;
-    const peak = engine.getPresentedTarget(view.frameId, 'peakL');
+    const peak = engine.getPresentedTarget(view.frameId, 'peakL')!;
+    const leftContainer = engine.getPresentedTarget(view.frameId, 'left')!;
     const cam = api.createViewportCamera(view);
-    const p = peak
-      ? cam.project(peak.anchor.u, peak.anchor.v, peak.anchor.z, { x: 0, y: 0 })
-      : null;
-    const before = p ? pixel(p.x, p.y) : null;
+    const boxArea = (bounds: typeof peak.bounds, pad: number) => {
+      const a = cam.project(bounds.minU, bounds.minV, 0, { x: 0, y: 0 });
+      const b = cam.project(bounds.maxU, bounds.maxV, 0, { x: 0, y: 0 });
+      const x = Math.max(0, Math.floor(Math.min(a.x, b.x)) - pad);
+      const y = Math.max(0, Math.floor(Math.min(a.y, b.y)) - pad);
+      const w = Math.min(view.widthCss - x, Math.ceil(Math.abs(b.x - a.x)) + 2 * pad);
+      const h = Math.min(view.heightCss - y, Math.ceil(Math.abs(b.y - a.y)) + 2 * pad);
+      return area(x, y, w, h);
+    };
+    const countDiff = (a: number[], b: number[]) => {
+      let diff = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) {
+          diff++;
+        }
+      }
+      return diff;
+    };
+    const peakBefore = boxArea(peak.bounds, 6);
+    const leftBefore = boxArea(leftContainer.bounds, 6);
     engine.setTargetHighlights(['peakL']);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const after = p ? pixel(p.x, p.y) : null;
+    const peakAfter = boxArea(peak.bounds, 6);
+    // Positive control: highlighting summary container 'left' actually draws accent perimeter pixels.
+    engine.setTargetHighlights(['left']);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const leftHighlighted = boxArea(leftContainer.bounds, 6);
+    engine.setTargetHighlights([]);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const leftCleared = boxArea(leftContainer.bounds, 6);
     return {
       detail,
-      representation: peak && peak.kind !== 'container' ? peak.representation : null,
-      before,
-      after,
-      highlighted: engine.highlightedTargetIds,
+      representation: peak.kind !== 'container' ? peak.representation : null,
+      peakDiff: countDiff(peakBefore, peakAfter),
+      leftHighlightDiff: countDiff(leftBefore, leftHighlighted),
+      leftClearedDiff: countDiff(leftBefore, leftCleared),
       selection: engine.interaction.selection,
     };
   });
   expect(summaryCheck.detail).toBe('summary');
   expect(summaryCheck.representation).toBe('peak');
-  expect(summaryCheck.after).toEqual(summaryCheck.before);
-  expect(summaryCheck.highlighted).toEqual(['peakL']);
+  expect(summaryCheck.peakDiff).toBe(0);
+  expect(summaryCheck.leftHighlightDiff).toBeGreaterThan(0);
+  expect(summaryCheck.leftClearedDiff).toBe(0);
   expect(summaryCheck.selection).toEqual([]);
 
-  // Zoom into full detail, test edge highlight + target highlight coexistence + pickPresented + reentrant onFrame resync
+  // Zoom into full detail, capture baseline pixels for nodeL, then trigger setTargetHighlights
+  // synchronously DURING WebGL drawArraysInstanced (drawingFrame === true -> targetHighlightsDirty).
   await page.evaluate(() => {
     const { engine } = window.runtimeLab;
     engine.flyTo({ centerU: 15, centerV: 8, zoom: 16 }, 0);
     engine.setEdgeHighlight('bridge');
-    engine.setTargetHighlights(['trigger-reentrant']);
   });
   await waitEngineIdle(page);
-  const fullCheck = await page.evaluate(() => {
-    const { engine, api } = window.runtimeLab;
+  const fullCheck = await page.evaluate(async () => {
+    const { engine, area, api, gl } = window.runtimeLab;
     const view = engine.getPresentedCamera()!;
     const cam = api.createViewportCamera(view);
     const target = engine.getPresentedTarget(view.frameId, 'nodeL')!;
+    const a = cam.project(target.bounds.minU, target.bounds.minV, 0, { x: 0, y: 0 });
+    const b = cam.project(target.bounds.maxU, target.bounds.maxV, 0, { x: 0, y: 0 });
+    const rx = Math.max(0, Math.floor(Math.min(a.x, b.x)) - 6);
+    const ry = Math.max(0, Math.floor(Math.min(a.y, b.y)) - 6);
+    const rw = Math.min(view.widthCss - rx, Math.ceil(Math.abs(b.x - a.x)) + 12);
+    const rh = Math.min(view.heightCss - ry, Math.ceil(Math.abs(b.y - a.y)) + 12);
+    const baseline = area(rx, ry, rw, rh);
+
+    // Hook gl.drawArraysInstanced once to fire setTargetHighlights WHILE drawingFrame === true.
+    let hookFired = false;
+    const origDraw = gl.drawArraysInstanced.bind(gl);
+    gl.drawArraysInstanced = (
+      ...args: Parameters<WebGL2RenderingContext['drawArraysInstanced']>
+    ) => {
+      if (!hookFired) {
+        hookFired = true;
+        gl.drawArraysInstanced = origDraw;
+        engine.setTargetHighlights(['nodeL', 'peakR']);
+      }
+      return origDraw(...args);
+    };
+    engine.setTargetHighlights(['trigger-drawing']);
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      if (engine.getStats().idle && hookFired) {
+        break;
+      }
+    }
+    const highlightedPixels = area(rx, ry, rw, rh);
+    let diff = 0;
+    for (let i = 0; i < baseline.length; i += 4) {
+      if (
+        baseline[i] !== highlightedPixels[i] ||
+        baseline[i + 1] !== highlightedPixels[i + 1] ||
+        baseline[i + 2] !== highlightedPixels[i + 2]
+      ) {
+        diff++;
+      }
+    }
+    const afterView = engine.getPresentedCamera()!;
     const pt = cam.project(target.anchor.u, target.anchor.v, target.anchor.z, { x: 0, y: 0 });
-    const hit = engine.pickPresented(view.frameId, pt.x, pt.y);
+    const hit = engine.pickPresented(afterView.frameId, pt.x, pt.y);
     return {
+      hookFired,
+      diff,
+      rect: { rx, ry, rw, rh },
+      baseline,
+      highlightedPixels,
       highlighted: engine.highlightedTargetIds,
       edge: engine.getStats().edgeHighlight,
       selection: engine.interaction.selection,
       hit: hit?.kind === 'node' ? hit.id : null,
     };
   });
-  // Reentrant onFrame callback updated highlights from ['trigger-reentrant'] to ['nodeL', 'peakR'].
+  expect(fullCheck.hookFired).toBe(true);
+  expect(fullCheck.diff).toBeGreaterThan(0);
   expect(fullCheck.highlighted).toEqual(['nodeL', 'peakR']);
   expect(fullCheck.edge).toEqual({ edgeId: 'bridge', status: 'shown' });
   expect(fullCheck.selection).toEqual([]);
   expect(fullCheck.hit).toBe('nodeL');
   await verifyIdleZeroFps(page);
 
-  // Context loss & restore preserves highlightedTargetIds
+  // Context loss & restore preserves rendered target highlight pixels (not just the JS array).
   await page.evaluate(() => {
     const gl = window.runtimeLab.gl;
     const ext = gl.getExtension('WEBGL_lose_context')!;
@@ -408,31 +555,199 @@ test('target highlights obey D3.1-A, Pass-3 ordering, edge coexistence, context 
     setTimeout(() => ext.restoreContext(), 20);
   });
   await waitEngineIdle(page);
-  expect(await page.evaluate(() => window.runtimeLab.engine.highlightedTargetIds)).toEqual([
-    'nodeL',
-    'peakR',
-  ]);
+  const restoredCheck = await page.evaluate(
+    ({ rect, baseline, highlightedPixels }) => {
+      const { engine, area } = window.runtimeLab;
+      const after = area(rect.rx, rect.ry, rect.rw, rect.rh);
+      let diffFromBaseline = 0;
+      let diffFromHighlighted = 0;
+      for (let i = 0; i < after.length; i += 4) {
+        if (
+          after[i] !== baseline[i] ||
+          after[i + 1] !== baseline[i + 1] ||
+          after[i + 2] !== baseline[i + 2]
+        ) {
+          diffFromBaseline++;
+        }
+        if (
+          after[i] !== highlightedPixels[i] ||
+          after[i + 1] !== highlightedPixels[i + 1] ||
+          after[i + 2] !== highlightedPixels[i + 2]
+        ) {
+          diffFromHighlighted++;
+        }
+      }
+      return {
+        highlighted: engine.highlightedTargetIds,
+        diffFromBaseline,
+        diffFromHighlighted,
+      };
+    },
+    {
+      rect: fullCheck.rect,
+      baseline: fullCheck.baseline,
+      highlightedPixels: fullCheck.highlightedPixels,
+    },
+  );
+  expect(restoredCheck.highlighted).toEqual(['nodeL', 'peakR']);
+  expect(restoredCheck.diffFromBaseline).toBeGreaterThan(0);
+  expect(restoredCheck.diffFromHighlighted).toBe(0);
 
-  // Direct mode (!lod): hover/selection preemption and clean restore, plus setScene(null) clearing highlights
+  // Direct mode (!lod): real pixel proof for target -> hover preemption -> restore, plus full validation & lifecycle matrix.
   const directCheck = await page.evaluate(async () => {
-    const { engine, layout } = window.runtimeLab;
+    const { engine, layout, area, api } = window.runtimeLab;
     const placed = layout.buildFlatScene({ nodeCount: 100, seed: 0 });
     engine.setScene(layout.packScene(placed));
-    const clearedOnReplace = engine.highlightedTargetIds.slice();
-    engine.setTargetHighlights(['node-0', 'node-1']);
+    engine.setViewMode('plan');
+    engine.flyTo({ centerU: 3, centerV: 3, zoom: 32 }, 0);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const clearedOnReplace = engine.highlightedTargetIds.slice();
+
+    const view = engine.getPresentedCamera()!;
+    const cam = api.createViewportCamera(view);
+    const n0 = engine.getPresentedTarget(view.frameId, 'node-0')!;
+    const a = cam.project(n0.bounds.minU, n0.bounds.minV, 0, { x: 0, y: 0 });
+    const b = cam.project(n0.bounds.maxU, n0.bounds.maxV, 0, { x: 0, y: 0 });
+    const rx = Math.max(0, Math.floor(Math.min(a.x, b.x)) - 6);
+    const ry = Math.max(0, Math.floor(Math.min(a.y, b.y)) - 6);
+    const rw = Math.min(view.widthCss - rx, Math.ceil(Math.abs(b.x - a.x)) + 12);
+    const rh = Math.min(view.heightCss - ry, Math.ceil(Math.abs(b.y - a.y)) + 12);
+    const diffPx = (p: number[], q: number[]) => {
+      let d = 0;
+      for (let i = 0; i < p.length; i += 4) {
+        if (p[i] !== q[i] || p[i + 1] !== q[i + 1] || p[i + 2] !== q[i + 2]) {
+          d++;
+        }
+      }
+      return d;
+    };
+
+    const basePx = area(rx, ry, rw, rh);
+    engine.setTargetHighlights(['node-0', 'node-0', 'node-1']);
+    const deduped = engine.highlightedTargetIds;
+    const frozen = Object.isFrozen(deduped);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const targetPx = area(rx, ry, rw, rh);
+
     engine.interaction.setHover('node-0');
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const hoverPx = area(rx, ry, rw, rh);
+
     engine.interaction.setHover(null);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const keptAfterHover = engine.highlightedTargetIds.slice();
+    const restoredPx = area(rx, ry, rw, rh);
+
+    // Validation & reentrant ids getter checks (all preserve current highlights on error).
+    const throwsRange = (fn: () => void) => {
+      try {
+        fn();
+        return false;
+      } catch (e) {
+        return e instanceof RangeError;
+      }
+    };
+    const sparse = new Array<string>(2);
+    sparse[1] = 'node-0';
+    const validation = {
+      nonArray: throwsRange(() =>
+        engine.setTargetHighlights(new Set(['node-0']) as unknown as string[]),
+      ),
+      sparse: throwsRange(() => engine.setTargetHighlights(sparse)),
+      emptyString: throwsRange(() => engine.setTargetHighlights([''])),
+      nonString: throwsRange(() => engine.setTargetHighlights([123 as unknown as string])),
+    };
+    // Reentrant getter inside ids[0] issuing a newer setTargetHighlights wins.
+    const reentrantInput = new Array<string>(1);
+    Object.defineProperty(reentrantInput, 0, {
+      enumerable: true,
+      get() {
+        engine.setTargetHighlights(['node-1']);
+        return 'node-0';
+      },
+    });
+    engine.setTargetHighlights(reentrantInput);
+    const afterReentrant = engine.highlightedTargetIds.slice();
+
+    // Cleared engine allows [] and rejects nonempty arrays.
     engine.setScene(null);
     const clearedOnNull = engine.highlightedTargetIds.slice();
-    return { clearedOnReplace, keptAfterHover, clearedOnNull };
+    engine.setTargetHighlights([]);
+    const clearedRejectsNonEmpty = throwsRange(() => engine.setTargetHighlights(['node-0']));
+
+    return {
+      clearedOnReplace,
+      deduped: deduped.slice(),
+      frozen,
+      targetVsBase: diffPx(basePx, targetPx),
+      hoverVsTarget: diffPx(targetPx, hoverPx),
+      restoredVsTarget: diffPx(targetPx, restoredPx),
+      validation,
+      afterReentrant,
+      clearedOnNull,
+      clearedRejectsNonEmpty,
+    };
   });
   expect(directCheck.clearedOnReplace).toEqual([]);
-  expect(directCheck.keptAfterHover).toEqual(['node-0', 'node-1']);
+  expect(directCheck.deduped).toEqual(['node-0', 'node-1']);
+  expect(directCheck.frozen).toBe(true);
+  expect(directCheck.targetVsBase).toBeGreaterThan(0);
+  expect(directCheck.hoverVsTarget).toBeGreaterThan(0);
+  expect(directCheck.restoredVsTarget).toBe(0);
+  expect(directCheck.validation).toEqual({
+    nonArray: true,
+    sparse: true,
+    emptyString: true,
+    nonString: true,
+  });
+  expect(directCheck.afterReentrant).toEqual(['node-1']);
   expect(directCheck.clearedOnNull).toEqual([]);
+  expect(directCheck.clearedRejectsNonEmpty).toBe(true);
+
+  // PlanDiagram rejects even [], and progressive setGraph + revokeGraph clears target highlights.
+  const diagramForReject = draw(fork());
+  const lifecycleCheck = await page.evaluate(async (diagram) => {
+    const { engine } = window.runtimeLab;
+    engine.setScene(diagram);
+    let diagramRejected = false;
+    try {
+      engine.setTargetHighlights([]);
+    } catch (e) {
+      diagramRejected = e instanceof RangeError;
+    }
+    engine.setGraph(
+      {
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'g0', containerId: 'root', footprint: [1, 1] },
+            { id: 'g1', containerId: 'root', footprint: [1, 1] },
+          ],
+          landmarks: [],
+          edges: [],
+        },
+        version: { source: 'g', view: 'prisms', data: '1', access: 'all', layout: '1' },
+      },
+      { lod: { maxInstances: 4096 } },
+    );
+    engine.setTargetHighlights(['g0', 'g1']);
+    const duringGraph = engine.highlightedTargetIds.slice();
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      const view = engine.getPresentedCamera();
+      const t = view ? engine.getPresentedTarget(view.frameId, 'g0') : null;
+      if (t !== null && engine.getStats().idle) {
+        break;
+      }
+    }
+    const afterGraphReady = engine.highlightedTargetIds.slice();
+    engine.revokeGraph();
+    const afterRevoke = engine.highlightedTargetIds.slice();
+    return { diagramRejected, duringGraph, afterGraphReady, afterRevoke };
+  }, diagramForReject);
+  expect(lifecycleCheck.diagramRejected).toBe(true);
+  expect(lifecycleCheck.duringGraph).toEqual(['g0', 'g1']);
+  expect(lifecycleCheck.afterGraphReady).toEqual(['g0', 'g1']);
+  expect(lifecycleCheck.afterRevoke).toEqual([]);
 });
 
 test('abort-ignoring late PyramidSource responses cannot leak revoked data after replacement or setScene(null)', async ({
@@ -870,6 +1185,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           await waitReadyAndIdle(engine);
           const b1aWallMs = performance.now() - tB1aStart;
           const b1aStats = engine.getStats();
+          const b1aSelectionCount = engine.interaction.selection.length;
           const b1aOverviewParts = partIdsLoaded.slice();
           const b1aBytes = partBytes;
           const b1aLeafPartsLoaded = b1aOverviewParts.filter((id) => leafPartIds.has(id)).length;
@@ -912,6 +1228,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           const b1bBytes = partBytes;
           const b1bOverviewLocates = locateCalls;
           const b1bStats = engine.getStats();
+          const b1bSelectionCount = engine.interaction.selection.length;
 
           // Cold reveal of target0 from distant root-only overview: <= 1 locate, <= 2 path parts
           const b1bBeforeParts = partIdsLoaded.length;
@@ -971,6 +1288,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           await waitReadyAndIdle(engine);
           const b4WallMs = performance.now() - tB4Start;
           const b4ReturnSplit = countPathVsNeighbor(partIdsLoaded.slice(b4BeforeReturn), path0);
+          const b4TotalPartsLoaded = partIdsLoaded.length;
           const b4EndStats = engine.getStats();
           const b4Bytes = partBytes;
 
@@ -986,7 +1304,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
               bytesLoaded: b1aBytes,
               leafPartsLoaded: b1aLeafPartsLoaded,
               locateCalls: b1aLocates,
-              selectionCount: engine.interaction.selection.length,
+              selectionCount: b1aSelectionCount,
               requiredInstances: b1aStats.requiredInstances,
               revealRes: b1aRevealRes,
               revealWallMs: b1aRevealWallMs,
@@ -999,6 +1317,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
               overviewPartCalls: b1bOverviewParts,
               bytesLoaded: b1bBytes,
               overviewLocates: b1bOverviewLocates,
+              selectionCount: b1bSelectionCount,
               requiredInstances: b1bStats.requiredInstances,
               revealRes: b1bRevealRes,
               revealWallMs: b1bRevealWallMs,
@@ -1018,6 +1337,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
               wallMs: b4WallMs,
               bytesLoaded: b4Bytes,
               startParts: b4StartParts,
+              totalPartsLoaded: b4TotalPartsLoaded,
               outcomes: [r0, r1, r2, rReturn],
               midEvictions:
                 b4MidStats.pyramid?.state === 'ready' ? b4MidStats.pyramid.detail.evictions : 0,
@@ -1051,13 +1371,16 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
       expect(metrics.b1a.requiredInstances).toBeNull();
       expect(metrics.b1a.revealRes).toBe('focused');
       expect(metrics.b1a.revealPathParts).toBe(1);
+      expect(metrics.b1a.revealNeighborParts).toBe(0);
 
       expect(metrics.b1b.overviewPartCalls).toBe(1);
       expect(metrics.b1b.overviewLocates).toBe(0);
+      expect(metrics.b1b.selectionCount).toBe(0);
       expect(metrics.b1b.requiredInstances).toBeNull();
       expect(metrics.b1b.revealRes).toBe('focused');
       expect(metrics.b1b.revealLocates).toBeLessThanOrEqual(1);
-      expect(metrics.b1b.revealPathParts).toBeLessThanOrEqual(2);
+      expect(metrics.b1b.revealPathParts).toBe(2);
+      expect(metrics.b1b.revealNeighborParts).toBe(0);
       expect(metrics.b1b.representation).toBe('exact');
       expect(metrics.b1b.pickHitId).toBe('n-0-0-0');
 
@@ -1066,12 +1389,15 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
       expect(metrics.b3.locatesDelta).toBe(0);
 
       expect(metrics.b4.startParts).toBe(1);
+      expect(metrics.b4.totalPartsLoaded).toBe(9);
       expect(metrics.b4.outcomes).toEqual(['focused', 'focused', 'focused', 'focused']);
       expect(metrics.b4.midEvictions).toBeGreaterThan(0);
-      expect(metrics.b4.endEvictions).toBeGreaterThanOrEqual(metrics.b4.midEvictions);
+      expect(metrics.b4.endEvictions).toBeGreaterThan(metrics.b4.midEvictions);
       expect(metrics.b4.residentBytes).toBeLessThanOrEqual(metrics.tightCache.maxBytes);
       expect(metrics.b4.residentRecords).toBeLessThanOrEqual(metrics.tightCache.maxRecords);
+      expect(metrics.b4.returnPathParts).toBeGreaterThanOrEqual(1);
       expect(metrics.b4.returnPathParts).toBeLessThanOrEqual(2);
+      expect(metrics.b4.returnNeighborParts).toBe(0);
       expect(metrics.b4.selectionCount).toBe(0);
 
       await verifyIdleZeroFps(page);

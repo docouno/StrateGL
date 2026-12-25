@@ -121,13 +121,27 @@ export function objectsInBox(
     return [];
   }
   const matches: string[] = [];
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
     if (candidate.representation !== 'exact') {
       continue;
     }
-    if (exactObjectAnchor(frame, candidate.id, visible, box)) {
+    camera.project(candidate.anchor.u, candidate.anchor.v, candidate.anchor.z, scratch);
+    const { x, y } = scratch;
+    if (
+      !inside(camera, scratch) ||
+      !within(visible, scratch) ||
+      x < box.left ||
+      x > box.right ||
+      y < box.top ||
+      y > box.bottom
+    ) {
+      continue;
+    }
+    const hit = frame.engine.pickPresented(frame.id, x, y);
+    if (hit?.kind === candidate.kind && hit.id === candidate.id) {
       matches.push(candidate.id);
     }
   }
-  return matches.sort();
+  return matches;
 }

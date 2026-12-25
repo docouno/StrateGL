@@ -382,7 +382,7 @@ export function Workbench({
             if (
               !next ||
               (next.kind === 'precomputed' &&
-                (next.state === 'loading' || next.state === 'revoked'))
+                (next.state === 'loading' || next.state === 'revoked' || next.state === 'error'))
             ) {
               flushSync(() => setSource(next));
             } else {

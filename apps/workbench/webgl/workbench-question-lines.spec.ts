@@ -1,5 +1,12 @@
 import type { ScreenPoint } from 'strategl';
-import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
+import {
+  allowAbortedOverlayRequests,
+  expect,
+  frame,
+  openApp,
+  test,
+  waitIdle,
+} from './app-fixture.js';
 import {
   badge,
   button,
@@ -89,6 +96,7 @@ test('matches presented exact object centers in both projections and rejects sum
 test('updates displayed endpoints on every frame including detail transitions and summary collapse', async ({
   page,
 }) => {
+  allowAbortedOverlayRequests(page);
   await openApp(page, query.replace('motion=reduce', 'motion=allow'));
   await show(page).check();
   await waitHostReady(page);
@@ -102,24 +110,101 @@ test('updates displayed endpoints on every frame including detail transitions an
   await lines(page).check();
   await expect.poll(() => links(page)).toEqual(['requests']);
 
-  // Panning moves the SVG endpoint with the node without lag.
-  await page.evaluate(() => window.appTrace.engine!.panBy(44, -29));
-  await waitIdle(page);
-  const expectedAfterPan = await nodeCenter(page, 'requests');
-  const actualAfterPan = await page
-    .locator('.question-lines line[data-target="requests"]')
-    .evaluate(displayedEnd);
-  expect(
-    Math.hypot(actualAfterPan.x - expectedAfterPan.x, actualAfterPan.y - expectedAfterPan.y),
-  ).toBeLessThan(1);
-
-  // Zooming out collapses orders back to summary -> exact line disappears (never points to summary peak).
-  await page.evaluate(() => {
+  // Sample every RAF frame during an animated pan + zoom into summary transition,
+  // verifying SVG endpoints match the presented exact anchor on every active frame
+  // and disappear as soon as the active side switches to summary.
+  const sampled = await page.evaluate(async () => {
     const engine = window.appTrace.engine!;
-    const view = engine.getPresentedCamera()!;
-    const root = engine.getPresentedContainers(view.frameId)!.find((c) => c.parentId === null)!;
-    engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
+    const surface = document.querySelector<HTMLElement>('[role="application"]')!;
+    const view0 = engine.getPresentedCamera()!;
+    const frames: {
+      frameId: number;
+      idle: boolean;
+      inTransition: boolean;
+      isExact: boolean;
+      hasLine: boolean;
+      maxError: number;
+    }[] = [];
+
+    const recordFrame = () => {
+      const view = engine.getPresentedCamera();
+      if (!view) {
+        return;
+      }
+      const stats = engine.getStats();
+      const target = engine.getPresentedTarget(view.frameId, 'requests');
+      const isExact =
+        target !== null && target.kind !== 'container' && target.representation === 'exact';
+      const line = document.querySelector<SVGLineElement>(
+        '.question-lines line[data-target="requests"]',
+      );
+      let maxError = 0;
+      if (isExact && line) {
+        const rect = surface.getBoundingClientRect();
+        const scale = view.zoom;
+        const localX = view.widthCss / 2 + scale * (target.anchor.u - view.centerU);
+        const localY = view.heightCss / 2 + scale * (target.anchor.v - view.centerV);
+        const expectedX = rect.left + (localX * rect.width) / view.widthCss;
+        const expectedY = rect.top + (localY * rect.height) / view.heightCss;
+        const svg = line.ownerSVGElement!;
+        const svgRect = svg.getBoundingClientRect();
+        const actualX = svgRect.left + (line.x2.baseVal.value * svgRect.width) / view.widthCss;
+        const actualY = svgRect.top + (line.y2.baseVal.value * svgRect.height) / view.heightCss;
+        maxError = Math.hypot(actualX - expectedX, actualY - expectedY);
+      }
+      frames.push({
+        frameId: view.frameId,
+        idle: stats.idle,
+        inTransition: stats.detailTransition !== null,
+        isExact,
+        hasLine: line !== null,
+        maxError,
+      });
+    };
+
+    // Animated flight across orders keeping 'requests' inside the viewport (exact frames during motion).
+    engine.flyTo(
+      { centerU: view0.centerU + 1.5, centerV: view0.centerV - 1.0, zoom: view0.zoom },
+      180,
+    );
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      recordFrame();
+      if (engine.getStats().idle && i >= 2) {
+        break;
+      }
+    }
+
+    // Animated zoom out to root summary (crosses detailTransition into summary collapse).
+    const root = engine
+      .getPresentedContainers(engine.getPresentedCamera()!.frameId)!
+      .find((c) => c.parentId === null)!;
+    engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 180 });
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      recordFrame();
+      if (engine.getStats().idle && engine.getStats().detailTransition === null && i >= 2) {
+        break;
+      }
+    }
+    return frames;
   });
+
+  const nonIdleExact = sampled.filter((f) => !f.idle && f.isExact);
+  const transitionFrames = sampled.filter((f) => f.inTransition);
+  const summaryFrames = sampled.filter((f) => !f.isExact);
+  expect(nonIdleExact.length).toBeGreaterThan(0);
+  expect(transitionFrames.length).toBeGreaterThan(0);
+  expect(summaryFrames.length).toBeGreaterThan(0);
+  for (const f of sampled) {
+    if (f.isExact) {
+      expect(f.hasLine).toBe(true);
+      expect(f.maxError).toBeLessThan(1);
+    } else {
+      // Never draw a line to a collapsed summary or promoted peak!
+      expect(f.hasLine).toBe(false);
+    }
+  }
   await waitIdle(page);
   expect((await frame(page)).stats.detail).toBe('summary');
   expect(await links(page)).toEqual([]);

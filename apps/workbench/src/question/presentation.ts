@@ -304,6 +304,8 @@ export function presentation(
     }
   }
 
+  const keepBadgeIds = new Set<string>();
+
   function clearBadges() {
     if (badges.size) {
       regions.replaceChildren();
@@ -318,6 +320,8 @@ export function presentation(
     drag: ScreenPoint | null,
     focused: ScreenPoint | null,
     assets: HTMLElement | null,
+    armed = false,
+    keepBox = false,
   ) {
     const {
       question,
@@ -442,31 +446,31 @@ export function presentation(
     const colWidth = Math.min(255, Math.max(0, room - 32));
     const colHeight = Math.max(0, height - 140);
     const showColumn = question.column && pinInArea && colWidth > 0 && colHeight > 0;
+    let colScreenRect: Area | null = null;
+    if (showColumn) {
+      const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
+      colScreenRect = {
+        left: colScreen.x,
+        top: colScreen.y,
+        right: colScreen.x + Math.max(34, colWidth),
+        bottom: colScreen.y + Math.max(34, colHeight),
+      };
+    }
 
     let hideForFocus = false;
     if (focused) {
       const { x, y } = clientAt(frame, surfaceRect, focused);
       const target: Area = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
       hideForFocus = pinInArea && overlaps(target, cardBounds);
-      if (!hideForFocus && showColumn) {
-        const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
-        hideForFocus = overlaps(target, {
-          left: colScreen.x,
-          top: colScreen.y,
-          right: colScreen.x + Math.max(34, colWidth),
-          bottom: colScreen.y + Math.max(34, colHeight),
-        });
+      if (!hideForFocus && colScreenRect) {
+        hideForFocus = overlaps(target, colScreenRect);
       }
     }
 
     // Determine exact line targets: <= 6 targets draw all visible exact lines; > 6 targets draw at most 1 line to focusedMatchId.
     let activeEnds: Map<string, ScreenPoint> | null = null;
     if (showLines && pinInArea && !hideForFocus && authorizedIds.length > 0) {
-      const lineTargets = !overviewMode
-        ? authorizedIds
-        : focusedMatchId && authorizedIds.includes(focusedMatchId)
-          ? [focusedMatchId]
-          : [];
+      const lineTargets = !overviewMode ? authorizedIds : focusedMatchId ? [focusedMatchId] : [];
       if (lineTargets.length > 0) {
         const key = (overviewMode ? '1:' : '0:') + lineTargets.join('\0');
         if (linkedFrame !== frame || linkedKey !== key) {
@@ -518,7 +522,10 @@ export function presentation(
             continue;
           }
           const screenPt = clientAt(frame, surfaceRect, pt);
-          if (coveredByChrome(screenPt, panelRect, hudRect, noticeRect, brandRect)) {
+          if (
+            coveredByChrome(screenPt, panelRect, hudRect, noticeRect, brandRect) ||
+            (colScreenRect !== null && within(colScreenRect, screenPt))
+          ) {
             continue;
           }
           const label = containerLabels[container.id] ?? container.id;
@@ -544,6 +551,15 @@ export function presentation(
     const wasHidden = layer.hidden || pin.hidden;
     if (layer.hidden) {
       layer.hidden = false;
+    }
+    if (field.hidden !== !armed) {
+      field.hidden = !armed;
+    }
+    if (!keepBox && !box.hidden) {
+      box.hidden = true;
+    }
+    if (card.inert !== armed) {
+      card.inert = armed;
     }
     const nextVisibility = hideForFocus ? 'hidden' : '';
     if (layer.style.visibility !== nextVisibility) {
@@ -610,14 +626,18 @@ export function presentation(
     // Write region badge pool in % + scale (invariant to CSS scale()).
     if (activeBadges.length === 0) {
       clearBadges();
+      regions.inert = false;
     } else {
       if (regions.hidden) {
         regions.hidden = false;
       }
-      regions.inert = drag !== null;
-      const keepIds = new Set(activeBadges.map((b) => b.id));
+      regions.inert = drag !== null || armed;
+      keepBadgeIds.clear();
+      for (let i = 0; i < activeBadges.length; i++) {
+        keepBadgeIds.add(activeBadges[i]!.id);
+      }
       for (const [id, button] of badges) {
-        if (!keepIds.has(id)) {
+        if (!keepBadgeIds.has(id)) {
           button.remove();
           badges.delete(id);
         }
@@ -810,6 +830,10 @@ export function presentation(
     box,
     hide() {
       layer.hidden = true;
+      field.hidden = true;
+      box.hidden = true;
+      card.inert = false;
+      regions.inert = false;
       clearLines();
       clearBadges();
       ends.clear();
@@ -819,6 +843,10 @@ export function presentation(
     dispose() {
       alive = false;
       regions.removeEventListener('click', handleRegionClick);
+      field.hidden = true;
+      box.hidden = true;
+      card.inert = false;
+      regions.inert = false;
       clearLines();
       clearBadges();
       ends.clear();

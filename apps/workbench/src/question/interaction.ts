@@ -107,6 +107,11 @@ export function connectQuestion(
         callbacks.onContainerOpened(containerId);
       }
     },
+    (id) => {
+      if (!abort.signal.aborted && visit.ownsScene()) {
+        callbacks.onFocusMatch(id);
+      }
+    },
   );
   const { field, marker, box } = view;
 
@@ -136,8 +141,6 @@ export function connectQuestion(
     const held = pointer;
     pointer = undefined;
     gesture = null;
-    field.hidden = box.hidden = true;
-    view.card.inert = false;
     if (held !== undefined && capture?.hasPointerCapture(held)) {
       capture.releasePointerCapture(held);
     }
@@ -161,7 +164,9 @@ export function connectQuestion(
       containerLabels: overlay.containerLabels,
       overviewMode: overlay.overviewMode,
     };
-    return view.draw(frame, drawState, gesture?.drag ?? null, target, assets);
+    const armed = gesture !== null && !gesture.pending && gesture.kind !== 'drag';
+    const keepBox = armed && gesture!.kind === 'box' && !!gesture!.contact;
+    return view.draw(frame, drawState, gesture?.drag ?? null, target, assets, armed, keepBox);
   }
 
   function canEdit(kind: Gesture['kind']) {
@@ -255,12 +260,19 @@ export function connectQuestion(
     if (!current.enabled || !overlay || !Object.hasOwn(overlay.containerLabels, containerId)) {
       return;
     }
-    if (gesture || pointer !== undefined) {
+    const hadGesture = gesture !== null || pointer !== undefined;
+    if (hadGesture) {
       end();
+    }
+    if (!view.read()) {
+      refresh();
+      return;
     }
     const label = overlay.containerLabels[containerId]!;
     focus.revealContainer(containerId, label);
-    refresh();
+    if (hadGesture) {
+      refresh();
+    }
   }
 
   function stable() {
@@ -657,8 +669,6 @@ export function connectQuestion(
         return;
       }
       gesture = { kind: next, pose: frame.view, bounds: surface.getBoundingClientRect() };
-      view.card.inert = true;
-      field.hidden = false;
       announce(
         next === 'box'
           ? 'Drag a box around node centers. Esc cancels.'
@@ -697,22 +707,28 @@ export function connectQuestion(
       if (!current.enabled || !overlay || !overlay.authorizedIds.includes(id)) {
         return;
       }
-      if (gesture || pointer !== undefined) {
+      const hadGesture = gesture !== null || pointer !== undefined;
+      if (hadGesture) {
         end();
       }
-      callbacks.onFocusMatch(id);
+      if (!view.read()) {
+        refresh();
+        return;
+      }
       focus.revealMatch(id);
-      refresh();
+      if (hadGesture) {
+        refresh();
+      }
     },
     openRegion,
     dispose(this: void) {
       abort.abort();
       focus.cancel(false);
+      end();
       view.dispose();
       stop();
       observer.disconnect();
       window.clearTimeout(afterResize);
-      end();
     },
   };
 }

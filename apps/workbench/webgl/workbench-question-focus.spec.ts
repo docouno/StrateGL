@@ -1,4 +1,11 @@
-import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
+import {
+  allowAbortedOverlayRequests,
+  expect,
+  frame,
+  openApp,
+  test,
+  waitIdle,
+} from './app-fixture.js';
 import {
   badge,
   button,
@@ -102,9 +109,25 @@ test('keeps focus flow intact across repeat jumps, dragging handle over destinat
   expect((await saved(page))!.fixedTargets).toEqual(['requests']);
 });
 
-test('does not steal focus on blur veto or Escape, and restores prior focus safely when obstructed', async ({
+test('does not steal focus on blur veto or Escape, leaves Show lines off on failure, and restores prior focus safely when obstructed', async ({
   page,
 }) => {
+  allowAbortedOverlayRequests(page);
+  // First verify Escape cancels an in-flight animated jump in overview mode without
+  // stealing focus, closing Controls, or eagerly enabling Show lines!
+  await enable(page, query.replace('motion=reduce', 'motion=allow'));
+  await matchSelect(page).selectOption('bay-01');
+  const focusMatch = button(page, 'Focus match ↗');
+  await focusMatch.focus();
+  await focusMatch.press('Enter');
+  await page.keyboard.press('Escape');
+  await waitIdle(page);
+  await expect(page.locator('.panel')).not.toHaveClass(/\bclosed\b/);
+  await expect(page.getByRole('application')).not.toBeFocused();
+  await expect(lines(page)).not.toBeChecked();
+  expect(await links(page)).toEqual([]);
+
+  await page.evaluate(() => localStorage.clear());
   await enableOrdersFixed(page);
   for (const id of ['requests', 'order-64']) {
     const pt = await nodeCenter(page, id);
@@ -114,7 +137,7 @@ test('does not steal focus on blur veto or Escape, and restores prior focus safe
   }
   await waitHostReady(page);
 
-  // Blur veto rejects DOM focus transfer.
+  // Blur veto rejects DOM focus transfer and leaves Show lines untouched.
   const focusReq = button(page, 'Focus requests');
   await focusReq.evaluate((el) => {
     el.addEventListener('blur', () => window.appTrace.engine!.interaction.setFocus(null), {
@@ -125,6 +148,7 @@ test('does not steal focus on blur veto or Escape, and restores prior focus safe
   await waitIdle(page);
   await expect(page.locator('.question-message')).toContainText('Cannot focus requests');
   await expect(page.getByRole('application')).not.toBeFocused();
+  await expect(lines(page)).not.toBeChecked();
 
   // Collapsed host rejects jump without stealing focus.
   await page.locator('.graph-host').evaluate((el: HTMLElement) => {
@@ -154,6 +178,73 @@ test('does not steal focus on blur veto or Escape, and restores prior focus safe
   await expect(focusReq).toBeFocused();
   // Rejected jump rolls back focus from 'requests' (clearing to null when prior 'order-64' is off-screen at the tiny 128x64 viewport).
   expect((await frame(page)).focusedId).not.toBe('requests');
+});
+
+test('handles reentrant focus commands (latest wins), zero pickPresented during card drag, and native select without pointerup', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
+  for (const id of ['requests', 'order-64']) {
+    const pt = await nodeCenter(page, id);
+    await page.mouse.click(pt.x, pt.y);
+    await waitIdle(page);
+    await button(page, '+ ' + id).click();
+  }
+  await waitHostReady(page);
+
+  // Reentrant focus: clicking Focus requests then immediately Focus order-64 focuses order-64.
+  await page.evaluate(() => {
+    const btns = [...document.querySelectorAll<HTMLButtonElement>('.question-targets button')];
+    const reqBtn = btns.find((b) => b.getAttribute('aria-label') === 'Focus requests')!;
+    const ordBtn = btns.find((b) => b.getAttribute('aria-label') === 'Focus order-64')!;
+    reqBtn.click();
+    ordBtn.click();
+  });
+  await expect(page.locator('.question-message')).toHaveText('Focused order-64.');
+  await waitIdle(page);
+  expect((await frame(page)).focusedId).toBe('order-64');
+
+  // Dragging the question card calls pickPresented zero times during move frames.
+  const start = await center(page);
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const orig = engine.pickPresented.bind(engine);
+    let moves = 0;
+    (window as unknown as { __dragPicks?: () => number }).__dragPicks = () => {
+      engine.pickPresented = orig;
+      return moves;
+    };
+    engine.pickPresented = (...args) => {
+      moves++;
+      return orig(...args);
+    };
+  });
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(start.x + 80, start.y + 40, { steps: 6 });
+  const movePicks = await page.evaluate(() =>
+    (window as unknown as { __dragPicks: () => number }).__dragPicks(),
+  );
+  await page.mouse.up();
+  await waitIdle(page);
+  expect(movePicks).toBe(0);
+
+  // Native <select> skipping pointerup must NOT block subsequent keyboard Box select or Center.
+  await page.evaluate(() => {
+    const select = document.querySelector<HTMLSelectElement>('.question-tools select')!;
+    select.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        pointerId: 42,
+        pointerType: 'mouse',
+        button: 0,
+        buttons: 1,
+      }),
+    );
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await button(page, 'Center').press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
 });
 
 test('closes narrow drawer and collapses PerfHud metrics when focusing a target behind them', async ({

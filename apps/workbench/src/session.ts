@@ -373,7 +373,7 @@ export function openSession(
     if (graph && event.stage === 'revoked' && previewBatch) {
       forgetPreviews();
     }
-    if (prepared?.kind === kind || source?.kind === kind) {
+    if (graph ? prepared?.kind === kind || source?.kind === kind : prepared?.kind === kind) {
       return true;
     }
     onPlanChange();
@@ -402,18 +402,27 @@ export function openSession(
       !active ||
       source?.kind !== 'precomputed' ||
       source.state === 'revoked' ||
-      source.state === 'loading'
+      (source.state === 'loading' && changing === 'source')
     ) {
       return;
     }
     if (!engine.pyramid) {
-      const hadQuestion = !!source.question;
+      const hadOverlay =
+        !!source.question || (prepared?.kind === 'precomputed' && 'hostClient' in prepared);
+      const wasLoading = source.state === 'loading';
       const inSessionChange = changing === 'source';
-      if (hadQuestion) {
-        cleanupOverlayHost(true);
+      if (hadOverlay) {
+        hostEpoch++;
+        currentVisit = undefined;
       }
       publish(null);
-      if (hadQuestion && !inSessionChange && !frameListener && !stateListener) {
+      if (hadOverlay) {
+        hostAbort?.abort();
+        hostAbort = undefined;
+        interactionWatch?.stop();
+        interactionWatch = undefined;
+      }
+      if ((hadOverlay || wasLoading) && !inSessionChange && !frameListener && !stateListener) {
         queueMicrotask(() => {
           if (
             active &&
@@ -455,6 +464,7 @@ export function openSession(
               ? { scene: prepared.scene, ...prepared.options }
               : { scene: prepared.snapshot, ...sceneOptions(prepared, initial) }),
         };
+  let openingPyramid = prepared.kind === 'precomputed';
   const engine = mount(host, {
     ...initialSource,
     interaction: {
@@ -557,6 +567,10 @@ export function openSession(
         return;
       }
       if (handleSourceUpdate(map)) {
+        if (map.state === 'loading' && !openingPyramid) {
+          unavailable('The map changed during installation.');
+          return;
+        }
         if (prepared?.kind === 'precomputed' && 'hostClient' in prepared) {
           const owner = prepared;
           let question: QuestionVisit | undefined;
@@ -596,6 +610,9 @@ export function openSession(
               question = visit;
             }
           } else {
+            if (map.state === 'error') {
+              hostEpoch++;
+            }
             currentVisit = undefined;
           }
           publish({
@@ -606,6 +623,12 @@ export function openSession(
             cache: owner.cache,
             ...(question && { question }),
           });
+          if (map.state === 'error') {
+            hostAbort?.abort();
+            hostAbort = undefined;
+            interactionWatch?.stop();
+            interactionWatch = undefined;
+          }
         } else {
           publish({ kind: 'precomputed', state: map.state });
         }
@@ -637,11 +660,7 @@ export function openSession(
         if (terminal) {
           hostEpoch++;
           currentVisit = undefined;
-          hostAbort?.abort();
-          hostAbort = undefined;
           prepared = null;
-        }
-        if (terminal) {
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           const sheet = savedPlan(source);
@@ -654,6 +673,10 @@ export function openSession(
           ) {
             publish(null);
           }
+          hostAbort?.abort();
+          hostAbort = undefined;
+          interactionWatch?.stop();
+          interactionWatch = undefined;
         }
         onState(state);
         observe({ type: 'state', state });
@@ -666,6 +689,7 @@ export function openSession(
       }
     },
   });
+  openingPyramid = false;
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 
@@ -990,7 +1014,12 @@ export function openSession(
     prepared = next;
     if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
-      engine.setScene(next.scene, next.options);
+      openingPyramid = true;
+      try {
+        engine.setScene(next.scene, next.options);
+      } finally {
+        openingPyramid = false;
+      }
       return;
     }
     const owner = engine.interaction;
@@ -1063,15 +1092,32 @@ export function openSession(
       unavailable(superseded ? undefined : (notice ?? 'The scene changed during installation.'));
       return;
     }
-    if (superseded) {
-      return;
-    }
     if (
       wasOverlay &&
       deferPrecomputedTeardown &&
       (hostAbort === previousAbort || currentVisit === previousVisit)
     ) {
-      cleanupOverlayHost(true);
+      if (superseded && source?.kind === 'precomputed') {
+        hostEpoch++;
+        currentVisit = undefined;
+        publish(null);
+        hostAbort?.abort();
+        hostAbort = undefined;
+        interactionWatch?.stop();
+        interactionWatch = undefined;
+      } else {
+        cleanupOverlayHost(true);
+      }
+    } else if (
+      superseded &&
+      wasPrecomputed &&
+      deferPrecomputedTeardown &&
+      source?.kind === 'precomputed'
+    ) {
+      publish(null);
+    }
+    if (superseded) {
+      return;
     }
     if (next.kind === 'graph' || wasPrecomputed) {
       hud.clearFrame();
@@ -1457,9 +1503,21 @@ export function openSession(
         }
         // A bad descriptor or budget can fail before the engine withdraws
         // the previous scene. Leave only the option to reopen the map.
-        cleanupOverlayHost(false);
+        if (hostAbort || currentVisit) {
+          hostEpoch++;
+          currentVisit = undefined;
+        }
         prepared = null;
-        engine.setScene(null);
+        publish(null);
+        hostAbort?.abort();
+        hostAbort = undefined;
+        interactionWatch?.stop();
+        interactionWatch = undefined;
+        try {
+          engine.setScene(null);
+        } catch {
+          // Keep the map unavailable when detaching the previous scene throws.
+        }
         if (!live()) {
           return;
         }
@@ -1861,11 +1919,13 @@ export function openSession(
         cancellingSource = true;
         try {
           engine.setScene(null);
+        } catch {
+          // Still mark the HUD unavailable when an abort listener throws.
         } finally {
           cancellingSource = false;
-        }
-        if (live() && !prepared) {
-          hud.state('unavailable');
+          if (live() && !prepared) {
+            hud.state('unavailable');
+          }
         }
       }
     },

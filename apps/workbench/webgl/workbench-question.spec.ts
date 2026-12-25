@@ -113,12 +113,12 @@ test('shows overlapping sets without duplication, tracks v1 -> v2 across reload,
   await page.getByRole('checkbox', { name: 'Complete totals' }).uncheck();
   await expect(badge(page, 'warehouse')).toHaveText('20+');
 
-  // Inspect Details for overlapping sets on 'returns' in v1: container: orders · sets: orders, #urgent, #review.
+  // Inspect Details for overlapping sets on 'returns' in v1: container: orders · sets: Orders (hierarchy), #urgent, #review.
   await button(page, 'Check deadlines · Details').click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('[data-target-id="returns"]')).toHaveText(
-    'returns — container: orders · sets: orders, #urgent, #review',
+    'returns — container: orders · sets: Orders (hierarchy), #urgent, #review',
   );
   await page.keyboard.press('Escape');
 
@@ -170,7 +170,7 @@ test('shows overlapping sets without duplication, tracks v1 -> v2 across reload,
   await expect(badge(page, 'warehouse')).toHaveText('20+');
 });
 
-test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when Show question is off and drops delayed responses', async ({
+test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when Show question is off and drops abort-ignoring late responses', async ({
   page,
 }) => {
   allowAbortedOverlayRequests(page);
@@ -187,35 +187,111 @@ test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when
   await waitIdle(page);
   await expect(show(page)).not.toBeChecked();
 
-  // Hold a v2-all host request so switching to Restricted aborts it mid-flight.
-  let releaseDelayed!: () => void;
-  const delayed = new Promise<void>((resolve) => {
-    releaseDelayed = resolve;
-  });
-  await page.route(
-    'https://workbench.test/assets/overlay-regions/v2-all/host/groups/tag-urgent.json',
-    async (route) => {
-      await delayed;
-      await route.fallback();
-    },
-  );
-  await show(page).check();
-  // While tag-urgent is still loading (fail-closed), switch to Restricted!
+  // Phase A: switching v2-all -> v2-restricted scrubs revoked fixedTargets even while Show question is off.
   await button(page, 'Restricted').click();
-  releaseDelayed();
+  await waitIdle(page);
+  await expect.poll(async () => (await saved(page))!.fixedTargets).toEqual(['requests']);
+  await expect(show(page)).not.toBeChecked();
+
+  // Phase B: re-seed revoked fixedTargets with Show question on, install an abort-ignoring fetch
+  // wrapper via init script before reloading v2-all so ALL THREE host payloads (meta, tag-urgent,
+  // fixed-index) are held in-flight, switch to Restricted, then release the late v2-all responses.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('__holdV2AllHost') !== '1') {
+      return;
+    }
+    const origFetch = window.fetch.bind(window);
+    const held: { url: string; release: () => void }[] = [];
+    (window as unknown as { __heldOverlay?: typeof held }).__heldOverlay = held;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/assets/overlay-regions/v2-all/host/')) {
+        const fetched = origFetch(url, {
+          ...(init?.headers ? { headers: init.headers } : {}),
+          cache: 'no-store',
+        });
+        return new Promise<Response>((resolve, reject) => {
+          held.push({
+            url,
+            release: () => {
+              void fetched.then(resolve, reject);
+            },
+          });
+        });
+      }
+      return origFetch(input, init);
+    };
+  });
+  await page.evaluate((storageKey) => {
+    sessionStorage.setItem('__holdV2AllHost', '1');
+    const record = JSON.parse(localStorage.getItem(storageKey)!) as Record<string, unknown>;
+    record.fixedTargets = ['audit', 'requests', 'returns'];
+    record.source = { kind: 'group', groupId: 'tag-urgent' };
+    record.enabled = true;
+    localStorage.setItem(storageKey, JSON.stringify(record));
+  }, key);
+  await openApp(page, query.replace('edition=v1', 'edition=v2'));
+  // Wait deterministically until v2-all meta + tag-urgent + fixed-index requests are actually in-flight.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const urls =
+          (window as unknown as { __heldOverlay?: { url: string }[] }).__heldOverlay?.map(
+            (h) => h.url,
+          ) ?? [];
+        return (
+          urls.some((u) => u.endsWith('/host/meta.json')) &&
+          urls.some((u) => u.endsWith('/host/groups/tag-urgent.json')) &&
+          urls.some((u) => u.endsWith('/host/fixed-index.json'))
+        );
+      }),
+    )
+    .toBe(true);
+
+  // Switch to Restricted while all three v2-all host payloads are pending, wait for v2-restricted
+  // to scrub fixedTargets, then release those abort-ignoring responses AFTER v2-restricted mounted!
+  await button(page, 'Restricted').click();
   await waitIdle(page);
   await waitHostReady(page);
+  await expect.poll(async () => (await saved(page))!.fixedTargets).toEqual(['requests']);
+  const releasedCount = await page.evaluate(async () => {
+    const held =
+      (window as unknown as { __heldOverlay?: { release: () => void }[] }).__heldOverlay ?? [];
+    for (const item of held) {
+      item.release();
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    return held.length;
+  });
+  expect(releasedCount).toBeGreaterThanOrEqual(3);
+  await waitIdle(page);
 
-  // Finance and returns/audit are completely gone from counts, badges, Details, highlights, and localStorage.
+  // Finance and returns/audit are completely gone from counts, badges, Details, ARIA, highlights, and localStorage.
   await expect(badge(page, 'finance')).toHaveCount(0);
   await expect(badge(page, 'orders')).toHaveText('2');
   await expect(badge(page, 'warehouse')).toHaveText('20+');
   await expect(page.locator('.question-tools')).not.toContainText('Finance');
   await expect(page.locator('.question-tools')).not.toContainText('returns');
+  await expect(page.locator('.question-tools')).not.toContainText('audit');
   expect((await saved(page))!.fixedTargets).toEqual(['requests']);
-  expect(await page.evaluate(() => window.appTrace.engine!.highlightedTargetIds)).not.toContain(
-    'returns',
-  );
+  const hl = await page.evaluate(() => window.appTrace.engine!.highlightedTargetIds);
+  expect(hl).not.toContain('returns');
+  expect(hl).not.toContain('audit');
+
+  // Open Details dialog and verify Finance, returns, and audit are absent from Details and ARIA tree.
+  await page.locator('.question-card button').click();
+  const dialog = page.locator('dialog.question-details');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toContainText('Finance');
+  await expect(dialog).not.toContainText('returns');
+  await expect(dialog).not.toContainText('audit');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  const ariaTexts = await page
+    .locator('[role="treeitem"]')
+    .evaluateAll((els) => els.map((el) => el.textContent ?? ''));
+  for (const label of ariaTexts) {
+    expect(label).not.toMatch(/finance|returns|audit/i);
+  }
 
   // Verify scrubbing ALSO occurs when opening v2-restricted directly with enabled=false & source=group!
   await page.evaluate((storageKey) => {
@@ -242,14 +318,32 @@ test('full revocation synchronously clears UI, highlights, ARIA and fixedTargets
   await button(page, '+ requests').click();
   await waitHostReady(page);
   await expect.poll(async () => (await saved(page))!.fixedTargets).toEqual(['requests']);
+  // Ensure map has a live focused target before dropping DOM focus to document.body.
+  await page.evaluate(() => window.appTrace.engine!.interaction.setFocus('requests'));
+  await waitIdle(page);
+  expect((await frame(page)).focusedId).toBe('requests');
 
-  // Drop DOM focus to document.body before revoking access.
-  await page.evaluate(() => {
+  // Trigger Revoke access programmatically with document.activeElement === document.body
+  // (without Playwright .click() focusing the button first).
+  const activeBeforeRevoke = await page.evaluate(() => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
+    const revokeBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Revoke access',
+    )!;
+    let activeDuringClick: string | null = null;
+    revokeBtn.addEventListener(
+      'click',
+      () => {
+        activeDuringClick = document.activeElement?.tagName ?? null;
+      },
+      { capture: true, once: true },
+    );
+    revokeBtn.click();
+    return activeDuringClick;
   });
-  await button(page, 'Revoke access').click();
+  expect(activeBeforeRevoke).toBe('BODY');
   await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
     'MAP UNAVAILABLE',
   );
@@ -291,6 +385,46 @@ test('full revocation synchronously clears UI, highlights, ARIA and fixedTargets
   await expect(show(page)).toBeVisible();
 });
 
+test('persists card placement, orientation, size, external link action and column across reload, and suspends across real benchmark frames', async ({
+  page,
+}) => {
+  await enable(page);
+  await button(page, 'Center').click();
+  await page
+    .locator('.question-tools')
+    .getByRole('button', { name: 'Isometric', exact: true })
+    .click();
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Column').click();
+  const cardLink = page.locator('.question-card a');
+  await expect(cardLink).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(cardLink).toHaveAttribute('target', '_blank');
+
+  // Reload preserves all durable card settings while keeping Show lines ephemeral.
+  await page.reload();
+  await waitIdle(page);
+  await waitHostReady(page);
+  const persisted = (await saved(page))!;
+  expect(persisted.placement.kind).toBe('map');
+  expect(persisted.orientation).toBe('isometric');
+  expect(persisted.size).toBe('icon');
+  expect(persisted.action).toBe('external');
+  expect(persisted.column).toBe(true);
+  await expect(lines(page)).not.toBeChecked();
+  await expect(page.locator('.question-card a')).toHaveAttribute('rel', 'noopener noreferrer');
+
+  // Real benchmark launch suspends the question overlay once frames start, and Cancel restores it.
+  const cancelBtn = page.getByRole('button', { name: 'Cancel' });
+  await button(page, 'Run benchmark').click();
+  await expect(cancelBtn).toBeVisible();
+  await expect(page.locator('.question-layer')).toHaveCount(0);
+  await cancelBtn.click();
+  await waitIdle(page);
+  await waitHostReady(page);
+  await expect(marker(page)).toBeVisible();
+});
+
 test('keeps live status mounted across drawer switches, supports denied storage, and suspends across benchmark', async ({
   page,
 }) => {
@@ -330,18 +464,18 @@ test('keeps live status mounted across drawer switches, supports denied storage,
 });
 
 test('production HTML and JS bundles leak zero dataset region or node names', async () => {
+  const privateNames =
+    /\b(Finance|Warehouse|Archive|Orders|warranty|bay-01)\b|['"](returns|audit)['"]/;
   const html = await readFile('dist/index.html', 'utf8');
-  expect(html).not.toContain('Finance');
-  expect(html).not.toContain('"returns"');
+  expect(html).not.toMatch(privateNames);
   expect(html).not.toContain('shared-corridors.question');
   const assets = await readdir('dist/assets');
   for (const name of assets) {
-    if (!name.endsWith('.js')) {
+    if (!name.endsWith('.js') && !name.endsWith('.mjs')) {
       continue;
     }
     const content = await readFile(join('dist/assets', name), 'utf8');
-    expect(content, name).not.toContain('Finance');
-    expect(content, name).not.toContain('"returns"');
+    expect(content, name).not.toMatch(privateNames);
     expect(content, name).not.toContain('shared-corridors.question');
   }
 });
@@ -351,6 +485,18 @@ for (const mode of ['plan', 'isometric'] as const) {
   test(`Profile A (256-node overlay-regions): ${mode} (A1..A5)`, async ({ page }, testInfo) => {
     test.setTimeout(90_000);
     const net = countOverlayNetwork(page);
+    const readDetailMetrics = () =>
+      page.evaluate(() => {
+        const stats = window.appTrace.engine!.getStats();
+        const detail = stats.pyramid?.state === 'ready' ? stats.pyramid.detail : null;
+        return {
+          cpuFramePrepMs: stats.cpuFramePrepMs,
+          requiredInstances: stats.requiredInstances,
+          residentBytes: detail?.residentBytes ?? 0,
+          residentRecords: detail?.residentRecords ?? 0,
+          evictions: detail?.evictions ?? 0,
+        };
+      });
 
     // --- A1: Initial fitBounds overview of 48 targets ---
     const tA1 = Date.now();
@@ -365,12 +511,16 @@ for (const mode of ['plan', 'isometric'] as const) {
     await waitIdle(page);
     const a1WallMs = Date.now() - tA1;
     const a1Parts = net.parts.length;
+    const a1Bytes = net.partBytes;
     const a1Locates = net.locates.length;
     const a1Frame = await frame(page);
+    const a1Metrics = await readDetailMetrics();
     expect(a1Parts).toBe(1);
+    expect(a1Bytes).toBeGreaterThan(0);
     expect(a1Locates).toBe(0);
     expect(a1Frame.selection).toEqual([]);
     expect(a1Frame.focusedId).toBeNull();
+    expect(a1Metrics.requiredInstances).toBeNull();
     expect(await links(page)).toEqual([]);
     await expect(badge(page, 'orders')).toHaveText('3');
     await expect(badge(page, 'finance')).toHaveText('14');
@@ -379,13 +529,25 @@ for (const mode of ['plan', 'isometric'] as const) {
 
     // --- A2: Cold open of warehouse region via its badge (+1 part, zero neighbor parts) ---
     const beforeA2Parts = net.parts.length;
+    const beforeA2Bytes = net.partBytes;
     const tA2 = Date.now();
     await badge(page, 'warehouse').click();
     await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
     await waitIdle(page);
     const a2WallMs = Date.now() - tA2;
     const a2PartsDelta = net.parts.length - beforeA2Parts;
+    const a2BytesDelta = net.partBytes - beforeA2Bytes;
+    const a2Metrics = await readDetailMetrics();
+    const warehouseState = await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      const view = engine.getPresentedCamera();
+      const target = view ? engine.getPresentedTarget(view.frameId, 'warehouse') : null;
+      return target?.kind === 'container' ? target.state : null;
+    });
     expect(a2PartsDelta).toBe(1);
+    expect(a2BytesDelta).toBeGreaterThan(0);
+    expect(warehouseState).toBe('open');
+    expect(a2Metrics.requiredInstances).toBeNull();
     await expect(badge(page, 'warehouse')).toHaveCount(0);
     expect((await frame(page)).selection).toEqual([]);
 
@@ -400,6 +562,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     }
     await waitHostReady(page);
     const a3StartParts = net.parts.length;
+    const a3StartBytes = net.partBytes;
     const a3StartLocates = net.locates.length;
     const tA3 = Date.now();
     await matchSelect(page).selectOption('bay-01');
@@ -408,14 +571,18 @@ for (const mode of ['plan', 'isometric'] as const) {
     await waitIdle(page);
     const a3WallMs = Date.now() - tA3;
     const a3PartsDelta = net.parts.length - a3StartParts;
+    const a3BytesDelta = net.partBytes - a3StartBytes;
     const a3LocatesDelta = net.locates.length - a3StartLocates;
+    const a3Metrics = await readDetailMetrics();
     expect(a3LocatesDelta).toBeLessThanOrEqual(1);
     expect(a3PartsDelta).toBe(1);
+    expect(a3BytesDelta).toBeGreaterThan(0);
     expect(await links(page)).toEqual(['bay-01']);
     expect((await frame(page)).selection).toEqual([]);
 
     // --- A4: Warm repeat focus of bay-01 (zero parts & zero locates delta) ---
     const a4StartParts = net.parts.length;
+    const a4StartBytes = net.partBytes;
     const a4StartLocates = net.locates.length;
     const tA4 = Date.now();
     if ((await button(page, 'Controls').getAttribute('aria-expanded')) !== 'true') {
@@ -426,17 +593,33 @@ for (const mode of ['plan', 'isometric'] as const) {
     await waitIdle(page);
     const a4WallMs = Date.now() - tA4;
     const a4PartsDelta = net.parts.length - a4StartParts;
+    const a4BytesDelta = net.partBytes - a4StartBytes;
     const a4LocatesDelta = net.locates.length - a4StartLocates;
+    const a4Metrics = await readDetailMetrics();
     expect(a4PartsDelta).toBe(0);
+    expect(a4BytesDelta).toBe(0);
     expect(a4LocatesDelta).toBe(0);
     expect((await frame(page)).selection).toEqual([]);
 
-    // --- A5: Normal LRU eviction under cache=tight (orders -> finance -> warehouse -> return to requests) ---
+    // --- A5: Normal LRU eviction under cache=tight preserving fixedTargets and group counts ---
+    // Seed saved fixedTargets before cache=tight eviction to prove fixed associations survive LRU eviction.
+    await page.evaluate((storageKey) => {
+      const record = JSON.parse(localStorage.getItem(storageKey)!) as Record<string, unknown>;
+      record.fixedTargets = ['audit', 'bay-01', 'requests'];
+      localStorage.setItem(storageKey, JSON.stringify(record));
+    }, key);
     await openApp(
       page,
       `scene=overlay-regions&edition=v1&access=all&cache=tight&mode=${mode}&motion=reduce&drawer=controls`,
     );
     await waitHostReady(page);
+    const tightCache = await page.evaluate(() => {
+      const el = document.getElementById('overlay-regions-root')!;
+      const desc = JSON.parse(el.textContent) as {
+        variants: Record<string, { tightCache: { maxBytes: number; maxRecords: number } }>;
+      };
+      return desc.variants['v1-all']!.tightCache;
+    });
     const tA5 = Date.now();
     await matchSelect(page).selectOption('requests');
     await button(page, 'Focus match ↗').click();
@@ -454,19 +637,30 @@ for (const mode of ['plan', 'isometric'] as const) {
     await expect(page.locator('.question-message')).toHaveText('Focused bay-01.');
     await waitIdle(page);
 
-    const midStats = await page.evaluate(() => window.appTrace.engine!.getStats().pyramid);
-    const evictions = midStats?.state === 'ready' ? midStats.detail.evictions : 0;
-    expect(evictions).toBeGreaterThan(0);
+    const a5MidMetrics = await readDetailMetrics();
+    expect(a5MidMetrics.evictions).toBeGreaterThan(0);
+    expect(a5MidMetrics.residentBytes).toBeLessThanOrEqual(tightCache.maxBytes);
+    expect(a5MidMetrics.residentRecords).toBeLessThanOrEqual(tightCache.maxRecords);
+    // Exact line to evicted 'requests' is gone while fixedTargets and group counts stay intact.
+    expect(await links(page)).not.toContain('requests');
+    expect((await saved(page))!.fixedTargets).toEqual(['audit', 'bay-01', 'requests']);
 
     // Return to evicted 'requests' reloads only orders part (+1 part).
     const beforeReturn = net.parts.length;
+    const beforeReturnBytes = net.partBytes;
     await matchSelect(page).selectOption('requests');
     await button(page, 'Focus match ↗').click();
     await expect(page.locator('.question-message')).toHaveText('Focused requests.');
     await waitIdle(page);
     const a5ReturnParts = net.parts.length - beforeReturn;
+    const a5ReturnBytes = net.partBytes - beforeReturnBytes;
     const a5WallMs = Date.now() - tA5;
+    const a5EndMetrics = await readDetailMetrics();
     expect(a5ReturnParts).toBe(1);
+    expect(a5ReturnBytes).toBeGreaterThan(0);
+    expect(a5EndMetrics.residentBytes).toBeLessThanOrEqual(tightCache.maxBytes);
+    expect(a5EndMetrics.residentRecords).toBeLessThanOrEqual(tightCache.maxRecords);
+    expect((await saved(page))!.fixedTargets).toEqual(['audit', 'bay-01', 'requests']);
     expect(await links(page)).toEqual(['requests']);
     expect((await frame(page)).selection).toEqual([]);
 
@@ -487,11 +681,51 @@ for (const mode of ['plan', 'isometric'] as const) {
     const report = {
       profile: 'A',
       mode,
-      a1: { wallMs: a1WallMs, partsLoaded: a1Parts, locates: a1Locates },
-      a2: { wallMs: a2WallMs, partsDelta: a2PartsDelta },
-      a3: { wallMs: a3WallMs, partsDelta: a3PartsDelta, locatesDelta: a3LocatesDelta },
-      a4: { wallMs: a4WallMs, partsDelta: a4PartsDelta, locatesDelta: a4LocatesDelta },
-      a5: { wallMs: a5WallMs, evictions, returnPartsDelta: a5ReturnParts },
+      tightCache,
+      a1: {
+        wallMs: a1WallMs,
+        cpuFramePrepMs: a1Metrics.cpuFramePrepMs,
+        partsLoaded: a1Parts,
+        bytesLoaded: a1Bytes,
+        locates: a1Locates,
+        residentBytes: a1Metrics.residentBytes,
+        residentRecords: a1Metrics.residentRecords,
+      },
+      a2: {
+        wallMs: a2WallMs,
+        cpuFramePrepMs: a2Metrics.cpuFramePrepMs,
+        partsDelta: a2PartsDelta,
+        bytesDelta: a2BytesDelta,
+        residentBytes: a2Metrics.residentBytes,
+        residentRecords: a2Metrics.residentRecords,
+      },
+      a3: {
+        wallMs: a3WallMs,
+        cpuFramePrepMs: a3Metrics.cpuFramePrepMs,
+        partsDelta: a3PartsDelta,
+        bytesDelta: a3BytesDelta,
+        locatesDelta: a3LocatesDelta,
+        residentBytes: a3Metrics.residentBytes,
+        residentRecords: a3Metrics.residentRecords,
+      },
+      a4: {
+        wallMs: a4WallMs,
+        cpuFramePrepMs: a4Metrics.cpuFramePrepMs,
+        partsDelta: a4PartsDelta,
+        bytesDelta: a4BytesDelta,
+        locatesDelta: a4LocatesDelta,
+        residentBytes: a4Metrics.residentBytes,
+        residentRecords: a4Metrics.residentRecords,
+      },
+      a5: {
+        wallMs: a5WallMs,
+        cpuFramePrepMs: a5EndMetrics.cpuFramePrepMs,
+        evictions: a5MidMetrics.evictions,
+        returnPartsDelta: a5ReturnParts,
+        returnBytesDelta: a5ReturnBytes,
+        residentBytes: a5EndMetrics.residentBytes,
+        residentRecords: a5EndMetrics.residentRecords,
+      },
     };
     await writeFile(
       testInfo.outputPath(`overlay-targets-profile-a-${mode}.json`),

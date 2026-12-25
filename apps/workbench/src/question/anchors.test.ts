@@ -10,6 +10,7 @@ import {
   containerBadgeAnchor,
   exactObjectAnchor,
   objectsInBox,
+  projectionError,
   type Area,
   type Frame,
 } from './anchors.js';
@@ -179,6 +180,40 @@ it('queries exact presented objects inside a box, excludes peaks and occluded hi
   pickPresented.mockClear();
   expect(objectsInBox(frame, topLeft, bottomRight, clipped)).toEqual(['requests']);
   expect(pickPresented).toHaveBeenCalledTimes(1);
+
+  // Verify projectionError padding is passed to queryPresentedObjects and accepts a closed-edge
+  // anchor within projectionError(camera, 128) while rejecting one beyond projectionError(camera, 256),
+  // without redundantly calling getPresentedTarget per candidate.
+  const err = projectionError(camera, 256);
+  const nearEdgeU = 8 - projectionError(camera, 128) / camera.zoom;
+  const farEdgeU = 8 - (err * 2) / camera.zoom;
+  const nearNode = presentedNode('near-edge', nearEdgeU, 10, 0, 'exact');
+  const farNode = presentedNode('far-edge', farEdgeU, 10, 0, 'exact');
+  const getTargetSpy = vi.fn(() => null);
+  const querySpy = vi.fn(() => [farNode, nearNode]);
+  const pickEdge = vi.fn((_frameId: number, x: number) =>
+    Math.abs(x - camera.project(nearEdgeU, 10, 0, { x: 0, y: 0 }).x) < 0.001
+      ? nodeHit('near-edge')
+      : nodeHit('far-edge'),
+  );
+  const edgeFrame: Frame = {
+    id: 7,
+    camera,
+    engine: {
+      pickPresented: pickEdge,
+      getPresentedTarget: getTargetSpy,
+      getPresentedContainers: () => [],
+      queryPresentedObjects: querySpy,
+    },
+  };
+  expect(objectsInBox(edgeFrame, topLeft, bottomRight, area)).toEqual(['near-edge']);
+  expect(getTargetSpy).not.toHaveBeenCalled();
+  expect(querySpy).toHaveBeenCalledWith(7, {
+    x: topLeft.x - err,
+    y: topLeft.y - err,
+    width: bottomRight.x - topLeft.x + 2 * err,
+    height: bottomRight.y - topLeft.y + 2 * err,
+  });
 
   // If pickPresented resolves a different owner, the target is excluded.
   pickPresented.mockReturnValue(nodeHit('requests'));
