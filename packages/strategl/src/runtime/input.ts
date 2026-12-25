@@ -52,7 +52,10 @@ interface RuntimeInput {
   readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  recordHover(id: string | null | undefined, settle?: 'always' | 'sync' | 'propose' | 'ack'): void;
+  recordHover(
+    id: string | null | undefined,
+    settle?: 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose',
+  ): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commitHover(): void;
   discardHover(): void;
@@ -176,11 +179,17 @@ export function attachRuntimeInput(
     return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
   }
 
+  function keepProposal(sample: number): number {
+    return proposalSample !== -1 && controller.hoverControlled && proposed !== controller.hoveredId
+      ? sample
+      : -1;
+  }
+
   function publishHover(hit: PickResult | null, sample: number): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
       settledHoverSample = sample;
-      proposalSample = -1;
+      proposalSample = keepProposal(sample);
       hover.pending = settledHoverSample !== hoverSample;
       return;
     }
@@ -199,9 +208,7 @@ export function attachRuntimeInput(
         }
       });
     } finally {
-      if (owner === generation) {
-        publishingSample = previousSample;
-      }
+      publishingSample = owner === generation ? previousSample : -1;
     }
   }
 
@@ -261,12 +268,12 @@ export function attachRuntimeInput(
       publishHover(hit, sample);
     } else {
       settledHoverSample = sample;
-      proposalSample = -1;
+      proposalSample = keepProposal(sample);
       hover.pending = settledHoverSample !== hoverSample;
     }
   }
 
-  function deferHover(known: boolean, x = 0, y = 0): void {
+  function deferHover(x: number, y: number): void {
     // A new graph starts without a pointer. Explicit scenes retain the
     // pointer across replacements, including a move or exit before draw.
     const index = getControllerTargetIndex(controller);
@@ -274,7 +281,7 @@ export function attachRuntimeInput(
       return;
     }
     hoverSample++;
-    pointerKnown = known;
+    pointerKnown = true;
     pointerX = x;
     pointerY = y;
     hover.pending = true;
@@ -418,6 +425,7 @@ export function attachRuntimeInput(
   function clearPress(): void {
     generation++;
     hover.revision++;
+    publishingSample = -1;
     taps.length = 0;
   }
 
@@ -433,7 +441,6 @@ export function attachRuntimeInput(
   }
 
   function exitHover(notifyPlacement: boolean, hoverToken: number, clearToken: number): void {
-    clearPointerLocation();
     hover.pending = true;
     let failed = false;
     let primary: unknown;
@@ -514,7 +521,7 @@ export function attachRuntimeInput(
       );
     },
     remember(x, y) {
-      deferHover(true, x, y);
+      deferHover(x, y);
     },
     preview(deliver) {
       const previous = previewSample;
@@ -567,7 +574,7 @@ export function attachRuntimeInput(
       if (!accepted) {
         clearPointerLocation();
       } else {
-        deferHover(true, x, y);
+        deferHover(x, y);
       }
       if (!options.view()) {
         return;
@@ -648,12 +655,16 @@ export function attachRuntimeInput(
         }
       } else if (id === undefined) {
         proposalSample = -1;
+      } else if (settle === 'frame-propose') {
+        proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
+      } else if (settle === 'frame') {
+        proposalSample = -1;
       } else if (settle === 'propose') {
         if (publishingSample !== -1) {
           settledHoverSample = publishingSample;
           proposalSample = publishingSample;
         } else {
-          proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
+          proposalSample = hoverSample;
         }
       } else if (settle === 'always') {
         settledHoverSample = hoverSample;
@@ -710,7 +721,7 @@ export function attachRuntimeInput(
           settledHoverSample = hoverSample;
           hover.pending = false;
           if (proposalSample !== sample) {
-            proposalSample = -1;
+            proposalSample = keepProposal(sample);
           }
         } else if (
           sample !== hoverSample &&
@@ -803,6 +814,7 @@ export function attachRuntimeInput(
       if (!disposed) {
         disposed = true;
         generation++;
+        publishingSample = -1;
         taps.length = 0;
         navigation.dispose();
       }

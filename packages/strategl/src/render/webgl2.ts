@@ -252,10 +252,13 @@ function createBackend(
     publish: { readonly fn: (online: boolean) => void },
     active?: WebGLRenderer,
   ): void {
+    const current = active ?? renderer;
     const online =
       state === 'ready' &&
+      current !== null &&
       !context.isContextLost() &&
-      (active !== undefined ? renderer === active : renderer !== null);
+      state === 'ready' &&
+      renderer === current;
     if (canUpdate()) {
       publish.fn(online);
     }

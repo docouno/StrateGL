@@ -537,6 +537,43 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     // Online restore confirms the pending selection change cleanly.
     presentation.publishScene();
     expect(controller.selection).toHaveLength(50);
+
+    // 3. Offline same-snapshot bindScene() inside describeTarget during drain() must keep
+    //    dirtySubscribe armed so online publishScene() refreshes ARIA and notifies subscribers.
+    let reenterOffline = true;
+    let subs = 0;
+    const stop = controller.subscribe(() => {
+      subs++;
+    });
+    const sameIndex = getControllerTargetIndex(controller)!;
+    handle.dispose();
+    const liveHandle = attachRuntimeAccessibility(surface, {
+      controller,
+      camera,
+      describeTarget(target) {
+        described.push('live:' + target.id);
+        if (reenterOffline && target.id === 'n1') {
+          reenterOffline = false;
+          presentation.bindScene(sameIndex);
+        }
+        return `Live ${target.id}`;
+      },
+    });
+    try {
+      described.length = 0;
+      controller.setFocus('n1');
+      expect(reenterOffline).toBe(false);
+      // Waiting offline bind suspended host subscribers.
+      expect(subs).toBe(0);
+      expect(described).toEqual(['live:n1']);
+      // Publishing the pending scene online must deliver both ARIA confirmation and subscriber.
+      presentation.publishScene();
+      expect(subs).toBe(1);
+      expect(described).toEqual(['live:n1', 'live:n1']);
+    } finally {
+      stop();
+      liveHandle.dispose();
+    }
   } finally {
     handle.dispose();
   }

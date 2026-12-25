@@ -539,7 +539,16 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       }
       if (c.action && (dragging || c.action.blocksTap)) {
         if (event.defaultPrevented) {
-          pointer!.interrupt();
+          const hoverToken = pointer!.hoverToken;
+          pointer!.clearPointer();
+          runBoth(
+            () => pointer!.interrupt(),
+            () => {
+              if (contacts[0] === undefined) {
+                clearIfCurrent(hoverToken);
+              }
+            },
+          );
         } else {
           c.action.move(c.x, c.y, dragging);
         }

@@ -177,6 +177,35 @@ function visibleSummaryRuns(
   return false;
 }
 
+export function visibleSummary(
+  camera: CameraView,
+  region: SummaryRegion,
+  raisedPortZ?: (rank: number) => number,
+): boolean {
+  const { peak, fragment, cells } = region;
+  if (peak !== null) {
+    const { centerU, centerV } = camera;
+    const height = raisedPortZ
+      ? Math.max(peak.heightEnvelope, raisedPortZ(peak.rank))
+      : peak.heightEnvelope;
+    if (
+      intersectsLocal(
+        camera,
+        0,
+        peak.u - centerU,
+        peak.v - centerV,
+        0,
+        peak.u + peak.spanU - centerU,
+        peak.v + peak.spanV - centerV,
+        height,
+      )
+    ) {
+      return true;
+    }
+  }
+  return visibleSummaryRuns(camera, fragment.u, fragment.v, cells, 0, true);
+}
+
 /** 0 = nothing visible, 1 = proven member visible, 2 = promoted peak visible.
  * Near runs represent exact object footprints; far cells witness a member only
  * when the whole occupied cell is contained in the viewport (never empty gaps). */

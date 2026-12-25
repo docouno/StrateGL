@@ -24,7 +24,7 @@ import {
 import type { ExposedPixel } from './previews.js';
 import type { RegionView } from './region-view.js';
 import type { ExplicitSceneBinding } from './scene.js';
-import { visibleNode } from './visibility.js';
+import { visibleNode, visibleSummary } from './visibility.js';
 
 type Notice = (() => void) | undefined;
 
@@ -203,7 +203,13 @@ function openSlot(s: Gesture, target: NodeSlot, view?: RegionView): boolean {
     return false;
   }
   for (; region >= 0; region = view.model.regions[region]!.parent) {
-    if (view.level[region] === SUMMARY && view.model.regions[region]!.count) {
+    const part = view.model.regions[region]!;
+    if (
+      view.level[region] === SUMMARY &&
+      part.count &&
+      (part.kind !== 'direct' ||
+        visibleSummary(s.camera, part, s.scene.overview?.model.raisedPortZ))
+    ) {
       return false;
     }
   }

@@ -1,16 +1,22 @@
 import { expect, it, vi } from 'vitest';
+import { createInteractionControllerWithLifetime } from '../src/interaction/controller.js';
 import { pickScene } from '../src/interaction/pick.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
-import { FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { placementRegion } from '../src/layout/summary.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { attachRuntimeInput } from '../src/runtime/input.js';
 import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
 import { createPlacementInput } from '../src/runtime/placement-input.js';
 import { visibleMarker } from '../src/runtime/placement-overlay.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { prepareScene } from '../src/runtime/scene.js';
+import { createSelector } from '../src/runtime/selector.js';
+import { visibleSummary } from '../src/runtime/visibility.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
+import { createSurfaceKeys } from '../src/viewport/surface-events.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 
@@ -849,5 +855,630 @@ it('visibleMarker clips offscreen axis-aligned edges in plan mode without probin
     expect(x).toBeLessThan(camera.widthCss);
     expect(y).toBeGreaterThanOrEqual(0);
     expect(y).toBeLessThan(camera.heightCss);
+  }
+});
+
+it('allows empty reserve slots in offscreen-only direct SUMMARY regions while rejecting visible, bridging, budget-refused, and primary summaries', () => {
+  function mountAdaptive(nodeCount: number, minFreeSlots: number, budget = 1000) {
+    const graph = layoutGraph(
+      {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: Array.from({ length: nodeCount }, (_, i) => ({
+          id: 'n' + String(i).padStart(4, '0'),
+          containerId: 'root',
+        })),
+        landmarks: [],
+        edges: [],
+      },
+      { minFreeSlots },
+    );
+    const events: (PlacementPreview | null)[] = [];
+    const scene = prepareScene(packScene(graph), world, 'adaptive-open-slot', {
+      lod: { maxInstances: budget },
+      placement: {
+        baseKey: 'adaptive-open-slot',
+        canMove: () => true,
+        onPreview: (p) => events.push(p),
+      },
+    });
+    const overview = scene.overview!;
+    const index = buildTargetIndex(scene.snapshot, scene.targets);
+    const selector = createSelector(index, overview.model);
+    const regionView = createRegionView(index, overview);
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 0,
+      centerV: 0,
+      widthCss: 200,
+      heightCss: 80,
+      zoom: 20,
+    });
+    const prices = {
+      cost(region: number, level: number) {
+        const part = overview.model.regions[region]!;
+        return level === SUMMARY
+          ? Math.max(1, part.cells.length)
+          : level === OPEN
+            ? 1
+            : Math.max(1, part.rows.length);
+      },
+    };
+    let regions: RegionView | undefined;
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => input.active,
+      begin: (id) => input.begin(id),
+      cancel: () => input.cancel(),
+      publish(_binding, draft, accepted) {
+        draft.commit();
+        accepted();
+      },
+    });
+    const input = createPlacementInput(
+      {
+        scene: () => scene,
+        regions: () => regions,
+        directDetail: () => 'full',
+        previewsReady: () => true,
+        allow: runtime.allow,
+        move: runtime.move,
+        invalidate: vi.fn(),
+      },
+      {
+        view: () => camera,
+        canPick: () => true,
+        shapeRevision: () => 1,
+        exposed: (view, x, y) =>
+          x >= 0 && y >= 0 && x < view.widthCss && y < view.heightCss
+            ? { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, marginX: 1 / 16, marginY: 1 / 16 }
+            : null,
+        sample(x, y) {
+          return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
+        },
+        owns: () => true,
+        remember() {},
+        preview(deliver) {
+          deliver();
+        },
+        needsHover: () => false,
+        focus: () => true,
+        abandon: vi.fn(),
+      },
+    );
+    runtime.install();
+    const model = scene.placement!;
+    const editor = runtime.editor!;
+
+    function selectView(
+      centerU: number,
+      centerV: number,
+      widthCss: number,
+      heightCss: number,
+      zoom: number,
+      cap: number,
+      focusId: string | null = null,
+    ) {
+      camera.resize(widthCss, heightCss);
+      camera.flyTo({ centerU, centerV, zoom }, 0);
+      const cut = selector.select(camera, cap, { id: focusId, revision: focusId ? 1 : 0 }, prices);
+      regions = regionView.prepare(camera, cut);
+      return { cut, view: regions };
+    }
+
+    function hoverWorld(u: number, v: number) {
+      const pt = camera.project(u, v, 0, { x: 0, y: 0 });
+      events.length = 0;
+      input.hover(pt.x, pt.y, true);
+      return events.at(-1) ?? null;
+    }
+
+    return {
+      scene,
+      overview,
+      index,
+      model,
+      editor,
+      camera,
+      input,
+      regionView,
+      selectView,
+      hoverWorld,
+      setRegions(next: RegionView) {
+        regions = next;
+      },
+    };
+  }
+
+  // 1. Two-terminal adaptive grid (19 x 18 = 342 > 256): 275 nodes fill rows 0..13 plus the
+  //    left 9 columns of even row 14, leaving row 14 in rightPart as empty reserve with all
+  //    occupied nodes of rightPart strictly above it.
+  const two = mountAdaptive(275, 67);
+  const rootTwo = two.overview.model.regions[0]!;
+  expect(rootTwo.kind).toBe('primary');
+  expect(rootTwo.children).toHaveLength(2);
+  const [leftIdx, rightIdx] = rootTwo.children as [number, number];
+  const leftPart = two.overview.model.regions[leftIdx]!;
+  const rightPart = two.overview.model.regions[rightIdx]!;
+  expect(leftPart.kind).toBe('direct');
+  expect(rightPart.kind).toBe('direct');
+  expect(rightPart.count).toBeGreaterThan(0);
+
+  // Find a node in leftPart whose row has an empty reserve slot just across the split in rightPart,
+  // with all occupied rows of rightPart strictly above that row.
+  const maxRightV = Math.max(
+    ...rightPart.rows.map((rank) => {
+      const id = two.scene.snapshot.nodes[rank]!.id;
+      return two.model.world(two.editor.get(id)!.slot).v;
+    }),
+  );
+  const sourceRank2 = leftPart.rows.find((rank) => {
+    const id = two.scene.snapshot.nodes[rank]!.id;
+    const w = two.model.world(two.editor.get(id)!.slot);
+    return w.v > maxRightV && w.u === leftPart.bounds.maxU - 1;
+  })!;
+  expect(sourceRank2).toBeDefined();
+  const sourceId2 = two.scene.snapshot.nodes[sourceRank2]!.id;
+  const sourceWorld2 = two.model.world(two.editor.get(sourceId2)!.slot);
+  const reserveU2 = rightPart.bounds.minU;
+  const reserveV2 = sourceWorld2.v;
+  const reserveSlot2 = two.model.slotAt(sourceId2, reserveU2, reserveV2)!;
+  expect(two.model.check(sourceId2, reserveSlot2)).toBeNull();
+  expect(placementRegion(two.overview.model, 0, reserveU2, reserveV2)).toBe(rightIdx);
+
+  // Viewport spans v in [reserveV2 - 0.25, reserveV2 + 3.75], excluding all occupied rows of rightPart (v <= maxRightV + 1).
+  const cut2 = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 + 1.75,
+    200,
+    80,
+    20,
+    1000,
+  );
+  expect(cut2.view.level[0]).toBe(OPEN);
+  expect(cut2.view.level[leftIdx]).toBe(FULL);
+  expect(cut2.view.level[rightIdx]).toBe(SUMMARY);
+  expect(visibleSummary(two.camera, rightPart, two.overview.model.raisedPortZ)).toBe(false);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: reserveSlot2,
+    reason: null,
+  });
+  two.editor.cancel();
+
+  // 2. Budget-refused direct SUMMARY with visible peak/blocks (visibleSummary === true)
+  //    must still reject empty reserve slots inside rightPart as 'unavailable'.
+  const budgetCut = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 - 0.5,
+    240,
+    140,
+    20,
+    leftPart.rows.length + rightPart.cells.length + 20,
+    sourceId2,
+  );
+  expect(budgetCut.view.level[leftIdx]).toBe(FULL);
+  expect(budgetCut.view.level[rightIdx]).toBe(SUMMARY);
+  expect(visibleSummary(two.camera, rightPart, two.overview.model.raisedPortZ)).toBe(true);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // 3. Bridging far summary block overlapping the onscreen reserve slot while all real rows of
+  //    rightPart are offscreen must be detected by visibleSummary() and rejected as 'unavailable'.
+  two.selectView((sourceWorld2.u + reserveU2 + 1) / 2, reserveV2 + 1.75, 200, 80, 20, 1000);
+  const frag2 = rightPart.fragment;
+  const bridgingCell = {
+    u: reserveU2,
+    v: reserveV2,
+    spanU: 1,
+    spanV: 1,
+    bounds: {
+      minU: reserveU2,
+      minV: reserveV2,
+      minZ: 0,
+      maxU: reserveU2 + 1,
+      maxV: reserveV2 + 1,
+      maxHeightZ: 1,
+    },
+    occupiedArea: 1,
+    count: 1,
+    density: 1,
+    heightSum: 1,
+    meanHeight: 1,
+    maxHeight: 1,
+    blockCount: 1,
+    blockHeight: 1,
+    peakOffset: -1,
+    far: true,
+    runs: new Float64Array([reserveU2 - frag2.u, reserveV2 - frag2.v, 1, 1, 1, 1]),
+  };
+  const bridgedPart = { ...rightPart, cells: [...rightPart.cells, bridgingCell] };
+  expect(visibleSummary(two.camera, bridgedPart, two.overview.model.raisedPortZ)).toBe(true);
+  const bridgedRegions = two.overview.model.regions.slice();
+  bridgedRegions[rightIdx] = bridgedPart;
+  const bridgedView: RegionView = {
+    ...two.selectView((sourceWorld2.u + reserveU2 + 1) / 2, reserveV2 + 1.75, 200, 80, 20, 1000)
+      .view,
+    model: { ...two.overview.model, regions: bridgedRegions },
+  };
+  two.setRegions(bridgedView);
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+
+  // 4. Four-terminal adaptive grid (32 x 32 = 1024, primary -> [L, R], R -> [R1, R2]):
+  //    528 nodes fill rows 0..15 plus the left 16 columns of row 16, so R1 is occupied (offscreen)
+  //    and R2 is completely empty (onscreen) -> level[R] === SUMMARY, level[R2] === HIDDEN ->
+  //    empty reserve slot in R2 is accepted (reason: null).
+  const four = mountAdaptive(528, 496, 2000);
+  const regions4 = four.overview.model.regions;
+  const [l4, r4] = regions4[0]!.children as [number, number];
+  expect(regions4[l4]!.children.length).toBeGreaterThanOrEqual(2);
+  expect(regions4[r4]!.children.length).toBeGreaterThanOrEqual(2);
+  const rParent = regions4[r4]!;
+  expect(rParent.kind).toBe('direct');
+  expect(rParent.count).toBeGreaterThan(0);
+  // Find an empty terminal inside r4 (R2) and a nearby occupied node in l4 on the same row.
+  const emptyLeafIdx = regions4.findIndex(
+    (part, idx) => idx > r4 && idx < rParent.end && part.children.length === 0 && part.count === 0,
+  );
+  expect(emptyLeafIdx).toBeGreaterThan(r4);
+  const emptyLeaf = regions4[emptyLeafIdx]!;
+  const maxOccupiedInR4 = Math.max(
+    ...regions4
+      .slice(r4, rParent.end)
+      .flatMap((part) => part.rows)
+      .map((rank) => {
+        const id = four.scene.snapshot.nodes[rank]!.id;
+        return four.model.world(four.editor.get(id)!.slot).v;
+      }),
+  );
+  expect(emptyLeaf.bounds.minV).toBeGreaterThan(maxOccupiedInR4);
+  const sourceRank4 = regions4
+    .slice(l4, regions4[l4]!.end)
+    .flatMap((part) => part.rows)
+    .find((rank) => {
+      const id = four.scene.snapshot.nodes[rank]!.id;
+      const w = four.model.world(four.editor.get(id)!.slot);
+      return w.v >= emptyLeaf.bounds.minV && w.u === regions4[l4]!.bounds.maxU - 1;
+    })!;
+  expect(sourceRank4).toBeDefined();
+  const sourceId4 = four.scene.snapshot.nodes[sourceRank4]!.id;
+  const sourceWorld4 = four.model.world(four.editor.get(sourceId4)!.slot);
+  const reserveU4 = emptyLeaf.bounds.minU;
+  const reserveV4 = sourceWorld4.v;
+  const reserveSlot4 = four.model.slotAt(sourceId4, reserveU4, reserveV4)!;
+  expect(four.model.check(sourceId4, reserveSlot4)).toBeNull();
+  expect(placementRegion(four.overview.model, 0, reserveU4, reserveV4)).toBe(emptyLeafIdx);
+
+  const cut4 = four.selectView(
+    (sourceWorld4.u + reserveU4 + 1) / 2,
+    reserveV4 + 1.75,
+    200,
+    80,
+    20,
+    2000,
+  );
+  expect(cut4.view.level[r4]).toBe(SUMMARY);
+  expect(cut4.view.level[emptyLeafIdx]).toBe(HIDDEN);
+  expect(visibleSummary(four.camera, rParent, four.overview.model.raisedPortZ)).toBe(false);
+  expect(four.editor.begin(sourceId4)).toEqual({ ok: true });
+  expect(four.hoverWorld(reserveU4 + 0.5, reserveV4 + 0.5)).toMatchObject({
+    target: reserveSlot4,
+    reason: null,
+  });
+  four.editor.cancel();
+
+  // 5. Collapsed primary SUMMARY (part.kind === 'primary') is always rejected even if
+  //    !visibleSummary(camera, primary).
+  const baseView = two.selectView(
+    (sourceWorld2.u + reserveU2 + 1) / 2,
+    reserveV2 + 1.75,
+    200,
+    80,
+    20,
+    1000,
+  ).view;
+  expect(two.editor.begin(sourceId2)).toEqual({ ok: true });
+  const collapsedPrimaryLevel = baseView.level.slice();
+  collapsedPrimaryLevel[0] = SUMMARY;
+  const emptyPrimaryModel = {
+    ...two.overview.model,
+    regions: two.overview.model.regions.map((part, idx) =>
+      idx === 0 ? { ...part, peak: null, cells: [] } : part,
+    ),
+  };
+  expect(visibleSummary(two.camera, emptyPrimaryModel.regions[0]!)).toBe(false);
+  two.setRegions({
+    ...baseView,
+    level: collapsedPrimaryLevel,
+    model: emptyPrimaryModel,
+  });
+  expect(two.hoverWorld(reserveU2 + 0.5, reserveV2 + 0.5)).toMatchObject({
+    target: null,
+    reason: 'unavailable',
+  });
+  two.editor.cancel();
+});
+
+it('clears publishingSample on commitMove and isolates frame recordHover commits from outer publishHover', () => {
+  class FakeElement extends EventTarget {
+    ownerDocument!: FakeDocument;
+    parentNode: FakeElement | null = null;
+    shadowRoot: null = null;
+    assignedSlot: null = null;
+    isContentEditable = false;
+    matches() {
+      return false;
+    }
+    getRootNode() {
+      return this.ownerDocument;
+    }
+    getBoundingClientRect(): DOMRectReadOnly {
+      return {
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 600,
+        width: 600,
+        height: 600,
+        toJSON() {
+          return this;
+        },
+      };
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+    }
+    contains(other: unknown) {
+      return other === this;
+    }
+    setPointerCapture() {}
+    releasePointerCapture() {}
+    hasPointerCapture() {
+      return false;
+    }
+  }
+  class FakeDocument extends EventTarget {
+    defaultView!: FakeWindow;
+    hidden = false;
+    activeElement: FakeElement | null = null;
+    surface!: FakeElement;
+    elementFromPoint() {
+      return this.surface;
+    }
+  }
+  class FakeShadowRoot {}
+  class FakeLabelElement {}
+  class FakeDetailsElement {}
+  class FakeWindow extends EventTarget {
+    Document = FakeDocument;
+    ShadowRoot = FakeShadowRoot;
+    Element = FakeElement;
+    HTMLElement = FakeElement;
+    HTMLLabelElement = FakeLabelElement;
+    HTMLDetailsElement = FakeDetailsElement;
+    AbortController = globalThis.AbortController;
+    devicePixelRatio = 1;
+    getComputedStyle() {
+      return { zoom: '1', fontSize: '16px' };
+    }
+  }
+
+  function mountRuntime(controlled: boolean, onHover: (id: string | null) => void) {
+    const graph = layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+        { id: 'n2', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    });
+    const scene = prepareScene(packScene(graph), world, 'runtime-input-test', {
+      placement: { baseKey: 'runtime-input-test', canMove: () => true },
+    });
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU: 3,
+      centerV: 3,
+      widthCss: 600,
+      heightCss: 600,
+      zoom: 60,
+    });
+    const win = new FakeWindow();
+    const doc = new FakeDocument();
+    const surface = new FakeElement();
+    doc.defaultView = win;
+    doc.surface = surface;
+    doc.activeElement = surface;
+    surface.ownerDocument = doc;
+    let canPickFlag = true;
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      {
+        snapshot: scene.snapshot,
+        validatedTargets: scene.targets,
+        interaction: {
+          ...(controlled ? { hover: null } : {}),
+          onHoverChange(event) {
+            onHover(event.next?.id ?? null);
+          },
+        },
+      },
+      () => true,
+      () => canPickFlag,
+      (id, settle) => runtimeInput.recordHover(id, settle),
+    );
+    const runtime = createPlacementRuntime({
+      scene: () => scene,
+      ready: () => true,
+      active: () => runtimeInput.placement.active,
+      begin: (id) => runtimeInput.placement.begin(id),
+      cancel: () => runtimeInput.placement.cancel(),
+      publish(_binding, draft, accepted) {
+        draft.commit();
+        accepted();
+      },
+    });
+    runtime.install();
+    const runtimeInput = attachRuntimeInput(
+      surface as unknown as HTMLElement,
+      camera,
+      {
+        controller,
+        placement: {
+          scene: () => scene,
+          regions: () => undefined,
+          directDetail: () => 'full',
+          previewsReady: () => true,
+          allow: runtime.allow,
+          move: runtime.move,
+          invalidate: vi.fn(),
+        },
+        size: () => ({ width: 600, height: 600 }),
+        scale: () => ({ x: 1, y: 1 }),
+        zoomAt() {},
+        view: () => camera,
+        shapeRevision: () => 1,
+        canResolve: () => canPickFlag,
+        canPick: () => canPickFlag,
+        previews: {
+          contains: () => false,
+          exposedPixel: (x, y, _c, out) => {
+            out.x = x;
+            out.y = y;
+            out.marginX = 1;
+            out.marginY = 1;
+            return out;
+          },
+        },
+        resolve(_source, x, y, needsHit) {
+          return pickScene(scene, camera, x, y, 'full', needsHit);
+        },
+      },
+      createSurfaceKeys(() => true),
+    );
+    const pt = (id: string) => {
+      const b = controller.getTarget(id)!.bounds;
+      return camera.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+    };
+    function move(x: number, y: number) {
+      const ev = Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: x,
+        clientY: y,
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        buttons: 0,
+        composedPath: () => [surface],
+      });
+      surface.dispatchEvent(ev);
+    }
+    return {
+      camera,
+      controller,
+      presentation,
+      input: runtimeInput,
+      pt,
+      move,
+      setCanPick(value: boolean) {
+        canPickFlag = value;
+      },
+    };
+  }
+
+  // 1. commitMove() inside live publishHover() bumps generation; publishingSample must be cleared
+  //    (not leaked permanently) so a subsequent 'propose' + 'sync' settles on the live sample.
+  let movedInPublish = false;
+  const ref1 = mountRuntime(true, (id) => {
+    if (!movedInPublish && id === 'n1') {
+      movedInPublish = true;
+      ref1.input.commitMove(() => {});
+    }
+  });
+  try {
+    const p1 = ref1.pt('n1');
+    const p2 = ref1.pt('n2');
+    ref1.move(p1.x, p1.y);
+    expect(movedInPublish).toBe(true);
+    ref1.setCanPick(false);
+    ref1.move(p2.x, p2.y);
+    expect(ref1.input.hoverPending).toBe(true);
+    ref1.input.recordHover('n2', 'propose');
+    ref1.input.recordHover('n2', 'sync');
+    expect(ref1.input.hoverPending).toBe(false);
+  } finally {
+    ref1.input.dispose();
+  }
+
+  // 2. Reentrant presentation.commit() during live publishHover() uses 'frame-propose'
+  //    (preparedHoverSample), never outer publishingSample, even before commitHover() runs.
+  let nestedProposeRan = false;
+  const ref2 = mountRuntime(true, (id) => {
+    if (!nestedProposeRan && id === 'n1') {
+      nestedProposeRan = true;
+      ref2.controller.sync({ hover: 'n1' });
+      const p2 = ref2.pt('n2');
+      ref2.setCanPick(false);
+      ref2.move(p2.x, p2.y);
+      ref2.setCanPick(true);
+      const hit = ref2.input.prepareHover(ref2.camera, 'full', false);
+      expect(hit && hit.kind === 'node' ? hit.id : null).toBe('n2');
+      expect(ref2.presentation.prepare(undefined, hit)).not.toBe(false);
+      ref2.presentation.commit();
+      // Before commitHover(): 'frame-propose' stamped preparedHoverSample (sample 2), so
+      // 'sync' settles sample 2 immediately; outer publishingSample (sample 1) would miss.
+      ref2.input.recordHover('n2', 'sync');
+      expect(ref2.input.hoverPending).toBe(false);
+      ref2.input.commitHover();
+    }
+  });
+  try {
+    const p1 = ref2.pt('n1');
+    ref2.move(p1.x, p1.y);
+    expect(nestedProposeRan).toBe(true);
+  } finally {
+    ref2.input.dispose();
+  }
+
+  // 3. Reentrant presentation.commit() on uncontrolled hover during live publishHover() uses
+  //    'frame' and must not regress settledHoverSample backwards to outer publishingSample.
+  let nestedFrameRan = false;
+  const ref3 = mountRuntime(false, (id) => {
+    if (!nestedFrameRan && id === 'n1') {
+      nestedFrameRan = true;
+      const p2 = ref3.pt('n2');
+      ref3.setCanPick(false);
+      ref3.move(p2.x, p2.y);
+      ref3.setCanPick(true);
+      // Settle sample 2 via programmatic setHover('n0'), then run a frame hitting 'n2'.
+      ref3.controller.setHover('n0', 'programmatic');
+      expect(ref3.input.hoverPending).toBe(false);
+      const hit = ref3.input.prepareHover(ref3.camera, 'full', false);
+      expect(hit && hit.kind === 'node' ? hit.id : null).toBe('n2');
+      expect(ref3.presentation.prepare(undefined, hit)).not.toBe(false);
+      ref3.presentation.commit();
+      // Before commitHover(): 'frame' leaves settledHoverSample at sample 2 (not regressed
+      // to outer publishingSample = sample 1), so hoverPending stays false.
+      expect(ref3.input.hoverPending).toBe(false);
+      ref3.input.commitHover();
+    }
+  });
+  try {
+    const p1 = ref3.pt('n1');
+    ref3.move(p1.x, p1.y);
+    expect(nestedFrameRan).toBe(true);
+  } finally {
+    ref3.input.dispose();
   }
 });

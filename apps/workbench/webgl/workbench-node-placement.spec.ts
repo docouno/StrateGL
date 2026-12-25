@@ -2505,7 +2505,7 @@ for (const [label, viewport, query, target] of [
   }) => {
     await page.setViewportSize(viewport);
     await openApp(page, query);
-    // Select movable node A via keyboard while Controls is open and covers the map.
+    // Select movable node A on the canvas, then reopen narrow Controls over the map.
     await named(page, 'Controls').click();
     await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
     await select(page, points(await frame(page)).roof(1, 1));
@@ -2522,3 +2522,22 @@ for (const [label, viewport, query, target] of [
     await position(page, target[0], target[1], true);
   });
 }
+
+test('keeps narrow Controls open to show Scene unavailable if Choose destination runs after foreign replacement', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await openApp(page, plan + controls);
+  await named(page, 'Controls').click();
+  await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+  await select(page, points(await frame(page)).roof(1, 1));
+  await named(page, 'Controls').click();
+  await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+  const choose = named(page, 'Choose destination');
+  await expect(choose).toBeEnabled();
+  await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  await choose.click();
+  await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByRole('alert')).toBeVisible();
+});

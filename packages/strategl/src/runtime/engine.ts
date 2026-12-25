@@ -1212,7 +1212,7 @@ export function installEngine(
               if (state === 'failed') {
                 deferredPackFlush = false;
                 presentation?.flush();
-              } else if (state === 'lost') {
+              } else if (state === 'lost' || state === 'pending') {
                 flushDeferredPack();
               }
             },

@@ -619,7 +619,7 @@ export function createInteractionControllerWithLifetime(
   isHitCurrent = () => true,
   recordHover?: (
     id: string | null | undefined,
-    settle?: 'always' | 'sync' | 'propose' | 'ack',
+    settle?: 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose',
   ) => void,
   hasPresentation = () => true,
 ): {
@@ -942,6 +942,7 @@ export function createInteractionControllerWithLifetime(
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
           if (dirtySubscribe || pendingScene?.waiting) {
+            dirtySubscribe = true;
             continue;
           }
           // Subscriber exceptions cannot undo an accepted installation.
@@ -1018,11 +1019,11 @@ export function createInteractionControllerWithLifetime(
       checkHover?: boolean;
     } = {},
   ): boolean {
-    if (native && hit && !isHitCurrent()) {
-      return false;
-    }
     const owner = generation;
     const before = readRevision(checkHover);
+    if (native && hit && (!isHitCurrent() || !isCurrent(owner, before, checkHover))) {
+      return false;
+    }
     const sceneChanged = nextIndex !== index;
     const selectionChanged = knownDelta !== undefined || !sameArray(selection, nextSelection);
     const hoverChanged = hoveredId !== nextHover;
@@ -1191,11 +1192,11 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
     hit: PickResult | null,
   ): boolean {
-    if (native && hit && !isHitCurrent()) {
-      return false;
-    }
     const owner = generation;
     const before = readRevision(false);
+    if (native && hit && (!isHitCurrent() || !isCurrent(owner, before, false))) {
+      return false;
+    }
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
     const notify = next !== previous && onSelectionChange;
@@ -1319,7 +1320,7 @@ export function createInteractionControllerWithLifetime(
     let next: InteractionTarget | null = null;
     let applied = true;
     if (changed && hoverControlled && onHoverChange) {
-      if (native && hit && !isHitCurrent()) {
+      if (native && hit && (!isHitCurrent() || !isCurrent(owner, before))) {
         applied = false;
       } else {
         next = hostTarget(index, nextId);
@@ -1803,8 +1804,8 @@ export function createInteractionControllerWithLifetime(
         recordHover?.(
           frame.proposal,
           hoverControlled && previousHoverId !== frame.proposal && onHoverChange !== undefined
-            ? 'propose'
-            : undefined,
+            ? 'frame-propose'
+            : 'frame',
         );
       }
       if (previousFocusId !== focusedId && onFocusChange !== undefined) {
@@ -1846,12 +1847,16 @@ export function createInteractionControllerWithLifetime(
       },
       applyHoverHit(hit, source = 'pointer') {
         validateSource(source);
-        if (native && !isHitCurrent()) {
-          return;
-        }
         const owner = generation;
         const before = readRevision();
         const intentRevision = hoverInput.revision;
+        if (native && !isHitCurrent()) {
+          return;
+        }
+        if (!isCurrent(owner, before)) {
+          retryNativeHover(native, owner, intentRevision);
+          return;
+        }
         const id = hitTarget(hit);
         if (isCurrent(owner, before)) {
           changeHover(native, id, hit, source);
@@ -1862,11 +1867,11 @@ export function createInteractionControllerWithLifetime(
       applyClickHit(hit, mode = 'replace', source = 'pointer') {
         validateMode(mode);
         validateSource(source);
-        if (native && !isHitCurrent()) {
-          return;
-        }
         const owner = generation;
         const before = readRevision(false);
+        if (native && (!isHitCurrent() || !isCurrent(owner, before, false))) {
+          return;
+        }
         const point = onBackgroundClick !== undefined ? bgPoint : undefined;
         const targetId = hitTarget(hit, point);
         if (!isCurrent(owner, before, false)) {

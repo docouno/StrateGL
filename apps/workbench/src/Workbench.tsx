@@ -702,7 +702,11 @@ export function Workbench({
       editing={settings.edit}
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
-      onBegin={() => closeNarrowPanel(true)}
+      onBegin={() => {
+        if (session.hasPlacement) {
+          closeNarrowPanel(true);
+        }
+      }}
       onReset={() => change({}, 'reopen')}
       onFinish={returnFocus}
     />

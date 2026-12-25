@@ -401,9 +401,47 @@ it('defers publishCatalog through batchSceneChunks across mid-batch context loss
         );
         disposeOnCheck = true;
       }, true);
+      expect(disposeOnCheck).toBe(false);
+      expect(backend2.state).toBe('disposed');
       expect(events2).toEqual([]);
     } finally {
       backend2.dispose();
+    }
+
+    // 4. No-op onlyIfMutated batchSceneChunks must deliver online=false if context.isContextLost()
+    //    synchronously dispatches webglcontextlost + webglcontextrestored (moving state to 'pending').
+    let flipToPending = false;
+    const canvas3 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (flipToPending) {
+            flipToPending = false;
+            canvas3.dispatchEvent(new Event('webglcontextlost'));
+            canvas3.dispatchEvent(new Event('webglcontextrestored'));
+          }
+          return false;
+        },
+      }),
+    });
+    const backend3 = webgl.createOwnedWebGL2Backend(canvas3 as unknown as HTMLCanvasElement, {});
+    const events3: string[] = [];
+    try {
+      vi.runAllTimers();
+      expect(backend3.state).toBe('ready');
+      backend3.batchSceneChunks(() => {
+        backend3.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events3.push('pending:' + online),
+        );
+        flipToPending = true;
+      }, true);
+      expect(flipToPending).toBe(false);
+      expect(backend3.state).toBe('pending');
+      expect(events3).toEqual(['pending:false']);
+    } finally {
+      backend3.dispose();
     }
   } finally {
     backend.dispose();
