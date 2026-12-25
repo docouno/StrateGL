@@ -118,7 +118,7 @@ export function dispose() {
 
 Use `mount(host, { scene: diagram })` or `mountAsync` with a [checked sheet](plan-diagrams.md). The default projection for this input is `plan`. `engine.setScene(diagram)` enters plan as part of installation. Returning to a map keeps plan until you change it. While a diagram is active, requesting isometric view throws.
 
-Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels` and `setEdgeHighlight` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
+Pass a diagram directly without a second argument to `setScene`. Diagram inputs reject map options `routing`, `lod`, `containerAccents` and `labels`. The commands `patchAttribute`, `setLabels`, `setEdgeHighlight` and `setTargetHighlights` are unavailable on a sheet. The engine remembers map label visibility and debug preferences across scene changes. Diagram text follows its own [reading scale](plan-diagrams.md#reserve-space-for-reading). Debug overlays apply to specimen previews and stay off the sheet.
 
 Use `engine.setDiagramHighlight(connectionIds)` to [trace supplied connections](plan-diagrams.md#trace-a-path). Theme, monochrome, world pack and camera changes preserve the request. Context restoration uses the latest valid request. A new scene clears it. For edits, build a new diagram and [replace the sheet](plan-diagrams.md#replace-a-sheet). The installed data is a private copy.
 
@@ -264,11 +264,11 @@ console.log(engine.highlightedTargetIds); // ['requests', 'returns', 'bay-01']
 engine.setTargetHighlights([]);
 ```
 
-`setTargetHighlights(ids)` accepts any iterable of nonempty strings, including IDs that are not currently resident or loaded. It copies, validates and deduplicates the IDs in input order, exposes the result as a frozen `readonly string[]` on `engine.highlightedTargetIds`, and throws `RangeError` on invalid input while leaving the previous set intact.
+`setTargetHighlights(ids)` accepts a dense array (`readonly string[]`) of nonempty strings, including IDs that are not currently resident or loaded. It copies, validates and deduplicates the IDs in input order, exposes the result as a frozen `readonly string[]` on `engine.highlightedTargetIds`, and throws `RangeError` on invalid input while leaving the previous set intact. Calling `setTargetHighlights` on a `PlanDiagram` throws `RangeError`; calling it with a nonempty array when no map scene, progressive graph or loading precomputed map is installed also throws `RangeError` (passing `[]` is allowed on a cleared engine).
 
 - **Exact objects and containers only:** target highlights draw Pass-3 contours for visible exact objects (`COARSE` or `FULL` detail) and visible primary containers. Promoted peaks inside `SUMMARY` regions are never highlighted so an unexpanded region does not misrepresent a whole target set as a single peak.
 - **Pass-3 z-order:** target highlights render beneath diagnostic marks, hover, selection/focus contours and any highlighted edge (`target < debug < hover < selected/focused < edge`). In adaptive scenes they participate in the per-view instance budget after hover and admit whole targets individually without leaking GPU pages when the budget is tight.
-- **Lifecycle:** the target set survives camera motion, projection changes, themes, `setWorldPack`, `patchAttribute`, and WebGL context loss/restoration. Installing or replacing a scene (`setScene`, `setGraph`), `revokeGraph()` and `dispose()` clear it synchronously.
+- **Lifecycle:** the target set survives camera motion, projection changes, themes, `setWorldPack`, `patchAttribute`, updating options or labels on the same `SceneSnapshot` via `setScene`, and WebGL context loss/restoration. Replacing or removing the scene (`setScene` with a different snapshot/pyramid/diagram or `null`, `setGraph`), `revokeGraph()` and `dispose()` clear it synchronously.
 
 ## Camera and interaction
 

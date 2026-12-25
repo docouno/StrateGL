@@ -1596,16 +1596,16 @@ export function installEngine(
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
         let draws = binding.append(chunks, frameCamera, detail, drawIds);
-        // The visible cells are an ordered subset of the step owners.
-        // A remote owner can have a cached perimeter from an earlier view.
-        let cell = 0;
-        for (const index of chunks) {
-          const inside = !sheet || cells[cell] === index;
-          if (sheet && inside) {
-            cell++;
-          }
-          draws = highlights!.append(index, frameCamera.mode, detail, drawIds, draws, inside);
-        }
+        // Submit each Pass-3 layer across all visible chunks so targets never
+        // draw above debug, hover, selection or focus from an earlier chunk.
+        draws = highlights!.appendChunks(
+          chunks,
+          frameCamera.mode,
+          detail,
+          drawIds,
+          draws,
+          sheet ? cells : undefined,
+        );
         drawIds.length = draws;
         if (route && 'appendVisible' in route) {
           route.appendVisible(cells, frameCamera.zoom, drawIds);
@@ -3154,7 +3154,7 @@ export function installEngine(
       const seen = new Set<string>();
       const unique: string[] = [];
       for (let i = 0; i < len; i++) {
-        check(i in ids, 'Invalid target highlight IDs');
+        check(Object.hasOwn(ids, i), 'Invalid target highlight IDs');
         const id: unknown = ids[i];
         check(typeof id === 'string' && id.length > 0, 'Invalid target highlight IDs');
         if (!seen.has(id)) {

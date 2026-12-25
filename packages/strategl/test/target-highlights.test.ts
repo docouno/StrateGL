@@ -22,6 +22,7 @@ import {
 import { drain } from '../src/layout/steps.js';
 import type { VerifiedGraphDelivery } from '../src/progressive/produce.js';
 import type { RenderBackend, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import type { RequestedEdge } from '../src/runtime/routing.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { createRegionView } from '../src/runtime/region-view.js';
@@ -131,7 +132,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
   expect(overlays.size).toBe(0);
 });
 
-test('D3.1-A: LOD target highlights skip promoted SUMMARY peaks (including OverviewBinding) and highlight exact objects and primary containers', () => {
+test('LOD target highlights skip promoted SUMMARY peaks (including OverviewBinding) and highlight exact objects and primary containers', () => {
   const placed = layoutGraph(summaryGraph());
   const snapshot = packScene(placed);
   const binding = prepareScene(snapshot, world, 'lod', { lod: { maxInstances: 8192 } });
@@ -354,27 +355,100 @@ test('LOD frame respects budget priority (mandatory > hover > target > debug) an
     presentation,
     false,
   );
+  const fakeEdge: RequestedEdge = {
+    edgeId: 'e0',
+    cost: 2,
+    anchors: undefined,
+    install() {},
+    release() {},
+    admit: () => 'shown',
+    append(list) {
+      list.push('edge/0');
+    },
+  };
   const view = lodFrame.prepare(0, 0, true);
   const out: string[] = [];
-  const total = lodFrame.append(view, out);
+  const total = lodFrame.append(view, out, undefined, fakeEdge);
   expect(total).not.toBeNull();
   expect(lodFrame.selection.requiredInstances).toBeNull();
 
   // Extract overlay layers in draw order from out[].
-  const overlayColors = out
-    .filter((id) => id.startsWith('hl/'))
+  const overlayLayers = out
+    .filter((id) => id.startsWith('hl/') || id === 'edge/0')
     .map((id) => {
+      if (id === 'edge/0') {
+        return 'edge';
+      }
       const p = overlays.get(id)!.polylines[0]!;
       return `${typeof p.color === 'string' ? p.color : 'rgb'}:${p.width}`;
     });
-  // target (accent:2.5) must precede debug/hover (outline:1.5) which must precede selected (outline:3).
-  const firstTarget = overlayColors.indexOf('accent:2.5');
-  const lastTarget = overlayColors.lastIndexOf('accent:2.5');
-  const firstHover = overlayColors.indexOf('outline:1.5');
-  const firstSelected = overlayColors.indexOf('outline:3');
+  // Exact Pass-3 z-order: target (accent:2.5) < debug (outline:1.25) < hover (outline:1.5) < selected (outline:3) < edge.
+  const firstTarget = overlayLayers.indexOf('accent:2.5');
+  const lastTarget = overlayLayers.lastIndexOf('accent:2.5');
+  const firstDebug = overlayLayers.indexOf('outline:1.25');
+  const lastDebug = overlayLayers.lastIndexOf('outline:1.25');
+  const firstHover = overlayLayers.indexOf('outline:1.5');
+  const firstSelected = overlayLayers.indexOf('outline:3');
+  const firstEdge = overlayLayers.indexOf('edge');
   expect(firstTarget).toBeGreaterThanOrEqual(0);
-  expect(firstHover).toBeGreaterThan(lastTarget);
+  expect(firstDebug).toBeGreaterThan(lastTarget);
+  expect(firstHover).toBeGreaterThan(lastDebug);
   expect(firstSelected).toBeGreaterThan(firstHover);
+  expect(firstEdge).toBeGreaterThan(firstSelected);
+
+  // Verify double = true detail-transition blend path preserves the exact same Pass-3 z-order.
+  const blendCamera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  blendCamera.flyTo({ centerU: 5, centerV: 5, zoom: 0.4 }, 0);
+  const blendFrame: RenderFrame = {
+    camera: blendCamera,
+    widthPx: 800,
+    heightPx: 600,
+    chunks: [],
+    background: [0, 0, 0, 1],
+  };
+  const blendLod = createLodFrame(
+    binding.lod!,
+    index,
+    backend,
+    blendFrame,
+    blendCamera,
+    highlights,
+    presentation,
+    false,
+  );
+  const summaryView = blendLod.prepare(0, 0, false);
+  const summaryOut: string[] = [];
+  expect(blendLod.append(summaryView, summaryOut, undefined, fakeEdge)).not.toBeNull();
+  blendLod.commit();
+  blendCamera.fitBounds(binding.bounds!, { durationMs: 0 });
+  const startView = blendLod.prepare(0, 16, false, undefined, summaryView);
+  expect(blendLod.append(startView, [], undefined, fakeEdge)).not.toBeNull();
+  blendLod.commit();
+  const transitionView = blendLod.prepare(0, 136, false, undefined, startView);
+  const transitionOut: string[] = [];
+  expect(blendLod.append(transitionView, transitionOut, undefined, fakeEdge)).not.toBeNull();
+  expect(blendLod.blend).toBeDefined();
+  expect(blendLod.blend!.active).toBe('b');
+  const blendLayers = blendLod
+    .blend!.highlights.filter((id) => id.startsWith('hl/') || id === 'edge/0')
+    .map((id) => {
+      if (id === 'edge/0') {
+        return 'edge';
+      }
+      const p = overlays.get(id)!.polylines[0]!;
+      return `${typeof p.color === 'string' ? p.color : 'rgb'}:${p.width}`;
+    });
+  const bLastTarget = blendLayers.lastIndexOf('accent:2.5');
+  const bFirstDebug = blendLayers.indexOf('outline:1.25');
+  const bLastDebug = blendLayers.lastIndexOf('outline:1.25');
+  const bFirstHover = blendLayers.indexOf('outline:1.5');
+  const bFirstSelected = blendLayers.indexOf('outline:3');
+  const bFirstEdge = blendLayers.indexOf('edge');
+  expect(blendLayers.indexOf('accent:2.5')).toBeGreaterThanOrEqual(0);
+  expect(bFirstDebug).toBeGreaterThan(bLastTarget);
+  expect(bFirstHover).toBeGreaterThan(bLastDebug);
+  expect(bFirstSelected).toBeGreaterThan(bFirstHover);
+  expect(bFirstEdge).toBeGreaterThan(bFirstSelected);
 
   // Tight budget test: admit mandatory + hover + only 1 of 4 targets without leaking rejected target pages.
   const tightBinding = prepareScene(snapshot, world, 'tight', { lod: { maxInstances: 24 } });
@@ -634,5 +708,306 @@ test('reentrant syncTargetHighlights([]) from entity.attributes getter rolls bac
   expect(highlights.appendLod(view, 'isometric', () => [], 'target', out, 1)).toBe(1);
   expect(out).toEqual(['keep']);
   expect(chunks.size).toBe(0);
+  highlights.dispose();
+});
+
+test('direct mode appendChunks orders target layer globally before interaction layers across chunks', () => {
+  const placed = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'left', parentId: 'root' },
+        { id: 'right', parentId: 'root' },
+      ],
+      nodes: [
+        { id: 'leftNode', containerId: 'left', footprint: [1, 1], attributes: { metric: 0 } },
+        { id: 'rightNode', containerId: 'right', footprint: [1, 1], attributes: { metric: 0 } },
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { gap: 64 },
+  );
+  const snapshot = packScene(placed);
+  expect(snapshot.chunks.length).toBeGreaterThanOrEqual(2);
+  const overlays = new Map<string, RenderOverlay>();
+  const index = buildTargetIndex(snapshot);
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          overlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        }
+      },
+    },
+    snapshot,
+    world,
+    'mc/',
+    {},
+    false,
+    undefined,
+    undefined,
+    index,
+  );
+  const controller = createInteractionController({ snapshot });
+  const unsub = subscribeHighlightChanges(controller, (changes) => {
+    if (changes) {
+      highlights.apply(changes);
+    } else {
+      highlights.sync(controller.getHighlights());
+    }
+  });
+  controller.select('leftNode');
+  highlights.syncTargetHighlights(['rightNode']);
+
+  const chunkIndices = snapshot.chunks.map((_, i) => i);
+  const out: string[] = [];
+  highlights.appendChunks(chunkIndices, 'plan', 'full', out, 0);
+  const layers = out.map((id) => {
+    const p = overlays.get(id)!.polylines[0]!;
+    return `${typeof p.color === 'string' ? p.color : 'rgb'}:${p.width}`;
+  });
+  expect(layers.indexOf('accent:2.5')).toBeGreaterThanOrEqual(0);
+  expect(layers.indexOf('outline:3')).toBeGreaterThan(layers.lastIndexOf('accent:2.5'));
+  unsub();
+  highlights.dispose();
+});
+
+test('LOD tight budget skips an oversized container target without starving smaller visible targets', () => {
+  const placed = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [
+      { id: 'n0', containerId: 'root', footprint: [1, 1] },
+      { id: 'n1', containerId: 'root', footprint: [1, 1] },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(placed);
+  const binding = prepareScene(snapshot, world, 'skip', { lod: { maxInstances: 4096 } });
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  const chunks = new Set<string>();
+  const overlays = new Map<string, RenderOverlay>();
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (chunk) {
+          chunks.add(id);
+        } else {
+          chunks.delete(id);
+          overlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        }
+      },
+    },
+    binding.snapshot,
+    world,
+    'sk/',
+    {},
+    true,
+    undefined,
+    undefined,
+    index,
+  );
+  // Make targetIds larger than slots.length so visitLod takes the preorder slots branch where slots[0] === 'root'.
+  highlights.syncTargetHighlights(['root', 'n0', 'n1', 'ghost-1', 'ghost-2', 'ghost-3', 'ghost-4']);
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  camera.fitBounds(binding.bounds!, { durationMs: 0 });
+  const { regions } = binding.overview!.model;
+  const view = createRegionView(index, binding.overview!).prepare(camera, {
+    active: regions.map((_, i) => i),
+    level: Uint8Array.from(regions, () => FULL),
+    requiredInstances: null,
+  });
+  // Supply a multi-segment ground perimeter for 'root' costing 20 (> remaining=8), while each node costs 4.
+  const hugePerimeter = new Float64Array(20 * 15);
+  const out: string[] = [];
+  const end = highlights.appendLod(
+    view,
+    'plan',
+    () => [{ originU: 0, originV: 0, perimeter: hugePerimeter }],
+    'target',
+    out,
+    0,
+    8,
+  );
+  expect(end).toBe(2);
+  expect(chunks.size).toBe(2);
+  highlights.dispose();
+});
+
+test('LOD targetEntries evicts off-screen target chunks to stay bounded across repeated pans', () => {
+  const nodes = Array.from({ length: 650 }, (_, i) => ({
+    id: `n${i}`,
+    containerId: i < 550 ? 'west' : 'east',
+    footprint: [1, 1] as [number, number],
+  }));
+  const placed = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'west', parentId: 'root' },
+        { id: 'east', parentId: 'root' },
+      ],
+      nodes,
+      landmarks: [],
+      edges: [],
+    },
+    { padding: 20, gap: 80 },
+  );
+  const snapshot = packScene(placed);
+  const binding = prepareScene(snapshot, world, 'cap', { lod: { maxInstances: 32_000 } });
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  const chunks = new Set<string>();
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (chunk) {
+          chunks.add(id);
+        } else {
+          chunks.delete(id);
+        }
+      },
+      setOverlay() {},
+    },
+    binding.snapshot,
+    world,
+    'cap/',
+    {},
+    true,
+    undefined,
+    undefined,
+    index,
+  );
+  highlights.syncTargetHighlights(nodes.map((n) => n.id));
+  const { regions } = binding.overview!.model;
+  const westPart = regions.findIndex((r) => r.id === 'west');
+  const eastPart = regions.findIndex((r) => r.id === 'east');
+  const subtreeOf = (rootPart: number) => {
+    const ids = new Set<number>([rootPart]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (let i = 0; i < regions.length; i++) {
+        if (!ids.has(i) && regions[i]!.parent >= 0 && ids.has(regions[i]!.parent)) {
+          ids.add(i);
+          grew = true;
+        }
+      }
+    }
+    return [...ids];
+  };
+  const westParts = subtreeOf(westPart);
+  const eastParts = subtreeOf(eastPart);
+  const rv = createRegionView(index, binding.overview!);
+  const cam = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+
+  // View west (550 visible targets across child groups -> creates 550 target chunks).
+  cam.fitBounds(regions[westPart]!.bounds, { durationMs: 0 });
+  const westSet = new Set(westParts);
+  const westView = rv.prepare(cam, {
+    active: westParts,
+    level: Uint8Array.from(regions, (r, i) =>
+      westSet.has(i) ? (r.children.length ? OPEN : FULL) : SUMMARY,
+    ),
+    requiredInstances: null,
+  });
+  highlights.appendLod(westView, 'plan', () => [], 'target', [], 0, 10_000);
+  expect(chunks.size).toBe(550);
+
+  // Pan to east (100 visible targets) for 4 frames -> off-screen west chunks evict back to <= 512.
+  cam.fitBounds(regions[eastPart]!.bounds, { durationMs: 0 });
+  const eastSet = new Set(eastParts);
+  for (let pass = 0; pass < 4; pass++) {
+    const eastView = rv.prepare(cam, {
+      active: eastParts,
+      level: Uint8Array.from(regions, (r, i) =>
+        eastSet.has(i) ? (r.children.length ? OPEN : FULL) : SUMMARY,
+      ),
+      requiredInstances: null,
+    });
+    highlights.appendLod(eastView, 'plan', () => [], 'target', [], 0, 10_000);
+  }
+  expect(chunks.size).toBeLessThanOrEqual(512);
+  highlights.dispose();
+  expect(chunks.size).toBe(0);
+});
+
+test('docked unary wrapper chains coalesce target highlights and yield when a sibling wrapper is selected', () => {
+  const placed = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'outer', parentId: 'root' },
+        { id: 'inner', parentId: 'outer' },
+        { id: 'sibling', parentId: 'root' },
+      ],
+      nodes: [
+        { id: 'a', containerId: 'inner', footprint: [1, 1] },
+        { id: 'b', containerId: 'sibling', footprint: [1, 1] },
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { placementMode: () => 'docked' },
+  );
+  const snapshot = packScene(placed);
+  const binding = prepareScene(snapshot, world, 'dock');
+  expect(binding.docked?.get('outer')).toEqual(['outer', 'inner']);
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  const overlays = new Map<string, RenderOverlay>();
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          overlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        }
+      },
+    },
+    binding.snapshot,
+    world,
+    'dk/',
+    {},
+    false,
+    undefined,
+    binding,
+    index,
+  );
+  const controller = createInteractionController({ snapshot: binding.snapshot });
+  const unsub = subscribeHighlightChanges(controller, (changes) => {
+    if (changes) {
+      highlights.apply(changes);
+    } else {
+      highlights.sync(controller.getHighlights());
+    }
+  });
+
+  // Highlighting both wrappers emits only one target contour.
+  highlights.syncTargetHighlights(['outer', 'inner']);
+  const countTargetPages = () =>
+    [...overlays.values()].filter((o) => o.polylines[0]?.color === 'accent').length;
+  expect(countTargetPages()).toBe(1);
+
+  // Selecting outer suppresses inner's target contour too; clearing selection restores it.
+  controller.select('outer');
+  expect(countTargetPages()).toBe(0);
+  controller.clearSelection();
+  expect(countTargetPages()).toBe(1);
+
+  unsub();
   highlights.dispose();
 });

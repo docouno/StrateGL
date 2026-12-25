@@ -42,6 +42,8 @@ import { traceSilhouette } from './silhouette.js';
 const PAGE_SIZE = 32;
 // Grid footprints have positive, integer sides.
 const PLAN_EDGES = 4;
+const TARGET_RETENTION_MIN = 512;
+const EMPTY_TARGET_IDS: ReadonlySet<string> = /* @__PURE__ */ new Set();
 const LAYERS = [
   'target',
   'debugOutline',
@@ -107,6 +109,7 @@ interface Entry {
   readonly isTargetLayer: boolean;
   readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
+  lastSeenPass: number;
   readonly contours: Piece[];
   sheetChunks?: Set<number>;
   ground?: Map<GroundContour, RetainedContour>;
@@ -138,6 +141,14 @@ export interface RuntimeHighlights {
     out: ResourceId[],
     offset: number,
     includeContainer: boolean,
+  ): number;
+  appendChunks(
+    chunks: readonly number[],
+    mode: ViewMode,
+    detail: AssemblyDetail,
+    out: ResourceId[],
+    offset: number,
+    cells?: readonly number[],
   ): number;
   objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
   appendLod(
@@ -212,12 +223,15 @@ export function createHighlights(
   let nextPageId = 0;
   let revision = 0;
   let debugRevision = 0;
+  let targetVisitPass = 0;
+  let targetBudgetLeft = 0;
+  let visibleTargetCount = 0;
   let disposed = false;
   let priorEntries = previous;
   let priorTargets = previous;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
-  let targetIds: ReadonlySet<string> = new Set();
+  let targetIds: ReadonlySet<string> = EMPTY_TARGET_IDS;
   const targetEntries = new Map<string, Entry>();
   const liveEntry = (id: string, entry: Entry, target: Entry['target']): boolean =>
     !disposed &&
@@ -671,6 +685,7 @@ export function createHighlights(
         isTargetLayer: false,
         source: pyramid && sourceOf(target),
         patchRevision: 0,
+        lastSeenPass: 0,
         contours: [],
         decorations: [],
         debugRows: undefined,
@@ -693,6 +708,7 @@ export function createHighlights(
       isTargetLayer: true,
       source: pyramid && sourceOf(target),
       patchRevision: 0,
+      lastSeenPass: targetVisitPass,
       contours: [],
       decorations: [],
       debugRows: undefined,
@@ -700,6 +716,32 @@ export function createHighlights(
     };
     targetEntries.set(target.id, entry);
     return entry;
+  }
+
+  function isDockedTargetRepresentative(id: string): boolean {
+    const group = docked?.get(id);
+    if (!group) {
+      return true;
+    }
+    for (let i = 0; i < group.length; i++) {
+      const member = group[i]!;
+      if (entries.has(member) || targets?.has(member)) {
+        return false;
+      }
+      if (targetIds.has(member)) {
+        return member === id;
+      }
+    }
+    return true;
+  }
+
+  function hasContourVariant(entry: Entry, variant: Variant): boolean {
+    for (let i = 0; i < entry.contours.length; i++) {
+      if (entry.contours[i]!.page.variant === variant) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Transfer all ready variants at selection sync, including the ones outside
@@ -869,13 +911,34 @@ export function createHighlights(
       }
       if (typeof change === 'string') {
         drop(change);
-        if (!lod && targetIds.has(change)) {
-          restored.push(change);
+        if (!lod) {
+          if (targetIds.has(change)) {
+            restored.push(change);
+          }
+          const group = docked?.get(change);
+          if (group) {
+            for (let i = 0; i < group.length; i++) {
+              const member = group[i]!;
+              if (member !== change && targetIds.has(member)) {
+                restored.push(member);
+              }
+            }
+          }
         }
       } else {
         const existingTarget = targetEntries.get(change.id);
         if (existingTarget) {
           evictTarget(change.id, existingTarget);
+        }
+        const group = docked?.get(change.id);
+        if (group) {
+          for (let i = 0; i < group.length; i++) {
+            const member = group[i]!;
+            const siblingTarget = targetEntries.get(member);
+            if (siblingTarget) {
+              evictTarget(member, siblingTarget);
+            }
+          }
         }
         targets?.set(change.id, change);
         if (!lod || entries.has(change.id)) {
@@ -903,7 +966,12 @@ export function createHighlights(
             return;
           }
           const id = restored[i]!;
-          if (entries.has(id) || targetEntries.has(id) || !targetIds.has(id)) {
+          if (
+            entries.has(id) ||
+            targetEntries.has(id) ||
+            !targetIds.has(id) ||
+            !isDockedTargetRepresentative(id)
+          ) {
             continue;
           }
           const target = targetFor(index, id);
@@ -938,21 +1006,27 @@ export function createHighlights(
     revision++;
     const prior = priorTargets;
     priorTargets = undefined;
-    const nextIds = new Set<string>(ids);
+    const prevIds = targetIds;
+    const nextIds: ReadonlySet<string> = ids.length ? new Set<string>(ids) : EMPTY_TARGET_IDS;
+    targetIds = nextIds;
     for (const [id, entry] of targetEntries) {
-      if (!nextIds.has(id) || entries.has(id) || targets?.has(id)) {
+      if (
+        !nextIds.has(id) ||
+        entries.has(id) ||
+        targets?.has(id) ||
+        !isDockedTargetRepresentative(id)
+      ) {
         evictTarget(id, entry);
         if (!entries.has(id) && !targets?.has(id)) {
           forgetEstimate(id);
         }
       }
     }
-    for (const id of targetIds) {
+    for (const id of prevIds) {
       if (!nextIds.has(id) && !entries.has(id) && !targets?.has(id)) {
         forgetEstimate(id);
       }
     }
-    targetIds = nextIds;
     if (!index || !nextIds.size) {
       flush();
       return;
@@ -963,7 +1037,7 @@ export function createHighlights(
         if (disposed) {
           return;
         }
-        if (entries.has(id) || targetEntries.has(id)) {
+        if (entries.has(id) || targetEntries.has(id) || !isDockedTargetRepresentative(id)) {
           continue;
         }
         const target = targetFor(index, id);
@@ -982,14 +1056,37 @@ export function createHighlights(
         }
       }
     } else if (retained && prior?.targetEntries.size) {
-      for (const id of nextIds) {
-        if (disposed) {
-          return;
+      if (prior.targetEntries.size < nextIds.size) {
+        for (const id of prior.targetEntries.keys()) {
+          if (disposed) {
+            return;
+          }
+          if (
+            !nextIds.has(id) ||
+            entries.has(id) ||
+            targets?.has(id) ||
+            targetEntries.has(id) ||
+            !isDockedTargetRepresentative(id)
+          ) {
+            continue;
+          }
+          inheritTarget(id, prior);
         }
-        if (entries.has(id) || targets?.has(id) || targetEntries.has(id)) {
-          continue;
+      } else {
+        for (const id of nextIds) {
+          if (disposed) {
+            return;
+          }
+          if (
+            entries.has(id) ||
+            targets?.has(id) ||
+            targetEntries.has(id) ||
+            !isDockedTargetRepresentative(id)
+          ) {
+            continue;
+          }
+          inheritTarget(id, prior);
         }
-        inheritTarget(id, prior);
       }
     }
     flush();
@@ -1194,64 +1291,44 @@ export function createHighlights(
 
   function visitTargetHighlightId(
     id: string,
+    slot: number,
     view: LodView,
     mode: ViewMode,
     visibleGround: VisibleGround,
     out: ResourceId[],
     offset: number,
-    budget: { left: number },
-  ): { offset: number; exhausted: boolean } {
+  ): number {
     if (disposed || !index) {
-      return { offset, exhausted: false };
+      return offset;
     }
-    const slot = index.slots.get(id);
-    if (slot === undefined || !view.targets.visible(id)) {
-      return { offset, exhausted: false };
-    }
-    if (targets?.has(id) || entries.has(id)) {
-      return { offset, exhausted: false };
+    if (targets?.has(id) || entries.has(id) || !isDockedTargetRepresentative(id)) {
+      return offset;
     }
     const isContainer = slot < index.containerCount;
-    let variant: Variant = mode;
-    if (!isContainer) {
-      // Never highlight promoted peaks of collapsed summaries (including OverviewBinding).
-      if (index.storage === 'snapshot' && index.peak) {
-        return { offset, exhausted: false };
-      }
-      const rank = slot - index.containerCount;
-      const part = view.ownerAt(rank);
-      if (part < 0) {
-        return { offset, exhausted: false };
-      }
-      const level = view.level[part]!;
-      if (level !== COARSE && level !== FULL) {
-        return { offset, exhausted: false };
-      }
-      variant = mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
-    }
-    let entry = targetEntries.get(id);
-    const target = entry?.target ?? targetFor(index, id, view.targets);
-    if (!target) {
-      return { offset, exhausted: false };
-    }
-    if (target.kind === 'container') {
+    if (isContainer) {
       const fragment =
-        target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
+        index.storage === 'snapshot' ? index.primaryFragments[slot]! : primary!.get(id)!;
       const before = revision;
       const visible = visibleGround(fragment);
       if (disposed || revision !== before) {
-        return { offset, exhausted: false };
+        return offset;
       }
       let itemCost = 0;
       for (let i = 0; i < visible.length; i++) {
         itemCost += (visible[i]!.perimeter?.length ?? 0) / SEGMENT_STRIDE;
       }
-      if (itemCost > budget.left) {
-        return { offset, exhausted: true };
+      if (itemCost > targetBudgetLeft) {
+        return offset;
+      }
+      let entry = targetEntries.get(id);
+      const target = entry?.target ?? targetFor(index, id, view.targets);
+      if (!target) {
+        return offset;
       }
       entry ??= upsertTarget(target);
       const pages = (entry.ground ??= new Map<GroundContour, RetainedContour>());
-      for (const piece of visible) {
+      for (let i = 0; i < visible.length; i++) {
+        const piece = visible[i]!;
         const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
@@ -1262,7 +1339,7 @@ export function createHighlights(
           backend.setChunk(pageResourceId, { originU, originV, geometryRevision: 0 });
           if (!liveEntry(target.id, entry, target)) {
             backend.setChunk(pageResourceId, null);
-            return { offset, exhausted: false };
+            return offset;
           }
           try {
             if (docked?.has(target.id)) {
@@ -1278,42 +1355,68 @@ export function createHighlights(
           }
           if (!liveEntry(target.id, entry, target)) {
             backend.setChunk(pageResourceId, null);
-            return { offset, exhausted: false };
+            return offset;
           }
           contour = { id: pageResourceId, owners: 1 };
           pages.set(piece, contour);
         }
         out[offset++] = contour.id;
       }
-      budget.left -= itemCost;
-      return { offset, exhausted: false };
+      entry.lastSeenPass = targetVisitPass;
+      visibleTargetCount++;
+      targetBudgetLeft -= itemCost;
+      return offset;
     }
+    // Never highlight promoted peaks of collapsed summaries (including OverviewBinding).
+    if (index.storage === 'snapshot' && index.peak) {
+      return offset;
+    }
+    if (targetBudgetLeft < PLAN_EDGES) {
+      return offset;
+    }
+    const rank = slot - index.containerCount;
+    const part = view.ownerAt(rank);
+    if (part < 0) {
+      return offset;
+    }
+    const level = view.level[part]!;
+    if (level !== COARSE && level !== FULL) {
+      return offset;
+    }
+    const variant: 'plan' | AssemblyDetail =
+      mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
     const costBefore = revision;
-    const itemCost = contourCost(target.id, variant as 'plan' | AssemblyDetail, index);
+    const itemCost = contourCost(id, variant, index);
     if (disposed || revision !== costBefore) {
-      return { offset, exhausted: false };
+      return offset;
     }
-    if (itemCost > budget.left) {
-      return { offset, exhausted: true };
+    if (itemCost > targetBudgetLeft) {
+      return offset;
+    }
+    let entry = targetEntries.get(id);
+    const target = entry?.target ?? targetFor(index, id, view.targets);
+    if (!target || target.kind === 'container') {
+      return offset;
     }
     entry ??= upsertTarget(target);
-    const hasVariant =
-      variant === 'plan'
-        ? entry.contours.some((p) => p.page.variant === 'plan')
-        : entry.isoShapes.has(variant as AssemblyDetail);
-    if (!hasVariant) {
-      updateObject(entry, target, variant as 'plan' | AssemblyDetail);
+    const ready =
+      variant === 'plan' ? hasContourVariant(entry, 'plan') : entry.isoShapes.has(variant);
+    if (!ready) {
+      updateObject(entry, target, variant);
     }
     if (!liveEntry(target.id, entry, target)) {
-      return { offset, exhausted: false };
+      return offset;
     }
-    for (const { page } of entry.contours) {
+    for (let i = 0; i < entry.contours.length; i++) {
+      const page = entry.contours[i]!.page;
       if (page.variant === variant) {
         out[offset++] = page.id;
       }
     }
-    budget.left -= itemCost;
-    return { offset, exhausted: false };
+    entry.lastSeenPass = targetVisitPass;
+    visibleTargetCount++;
+    targetBudgetLeft -= itemCost;
+    return offset;
   }
 
   function visitLod(
@@ -1330,25 +1433,43 @@ export function createHighlights(
         return offset;
       }
       const before = revision;
-      const budget = { left: remaining };
+      targetVisitPass++;
+      visibleTargetCount = 0;
+      targetBudgetLeft = remaining;
       const { slots } = view.targets;
       if (slots.length < targetIds.size) {
         for (let i = 0; i < slots.length; i++) {
-          const id = idAtSlot(snapshot, slots[i]!);
+          const slot = slots[i]!;
+          const id = idAtSlot(snapshot, slot);
           if (targetIds.has(id)) {
-            const step = visitTargetHighlightId(id, view, mode, visibleGround, out, offset, budget);
-            offset = step.offset;
-            if (disposed || revision !== before || step.exhausted) {
+            offset = visitTargetHighlightId(id, slot, view, mode, visibleGround, out, offset);
+            if (disposed || revision !== before || targetBudgetLeft <= 0) {
               break;
             }
           }
         }
       } else {
         for (const id of targetIds) {
-          const step = visitTargetHighlightId(id, view, mode, visibleGround, out, offset, budget);
-          offset = step.offset;
-          if (disposed || revision !== before || step.exhausted) {
+          const slot = index.slots.get(id);
+          if (slot === undefined || !view.targets.visible(id)) {
+            continue;
+          }
+          offset = visitTargetHighlightId(id, slot, view, mode, visibleGround, out, offset);
+          if (disposed || revision !== before || targetBudgetLeft <= 0) {
             break;
+          }
+        }
+      }
+      if (!disposed && revision === before) {
+        const retentionCap = Math.max(TARGET_RETENTION_MIN, visibleTargetCount * 2);
+        if (targetEntries.size > retentionCap) {
+          for (const [id, entry] of targetEntries) {
+            if (targetVisitPass - entry.lastSeenPass > 2) {
+              evictTarget(id, entry);
+              if (targetEntries.size <= retentionCap) {
+                break;
+              }
+            }
           }
         }
       }
@@ -1406,8 +1527,19 @@ export function createHighlights(
         for (const id of active.keys()) {
           if (!next.has(id)) {
             drop(id);
-            if (!lod && targetIds.has(id)) {
-              restored.push(id);
+            if (!lod) {
+              if (targetIds.has(id)) {
+                restored.push(id);
+              }
+              const group = docked?.get(id);
+              if (group) {
+                for (let i = 0; i < group.length; i++) {
+                  const member = group[i]!;
+                  if (member !== id && targetIds.has(member)) {
+                    restored.push(member);
+                  }
+                }
+              }
             }
           }
         }
@@ -1537,6 +1669,37 @@ export function createHighlights(
       }
       return offset;
     },
+    appendChunks(chunks, mode, detail, out, offset, cells) {
+      if (disposed || !chunks.length) {
+        return offset;
+      }
+      const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
+      for (let g = 0; g < variantGroups.length; g++) {
+        const group = variantGroups[g]!;
+        let cell = 0;
+        for (let c = 0; c < chunks.length; c++) {
+          const chunk = chunks[c]!;
+          const inside = !cells || cells[cell] === chunk;
+          if (cells && inside) {
+            cell++;
+          }
+          const pages = chunkPages.get(chunk)?.get(group);
+          if (!pages) {
+            continue;
+          }
+          for (const page of pages.values()) {
+            if (page.variant === 'container' && !inside) {
+              continue;
+            }
+            if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
+              continue;
+            }
+            out[offset++] = page.id;
+          }
+        }
+      }
+      return offset;
+    },
     objectCost(id, detail, mode, index) {
       return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
@@ -1581,7 +1744,7 @@ export function createHighlights(
       }
       disposed = true;
       priorEntries = priorTargets = undefined;
-      targetIds = new Set();
+      targetIds = EMPTY_TARGET_IDS;
       for (const [id, entry] of targetEntries) {
         evictTarget(id, entry);
       }

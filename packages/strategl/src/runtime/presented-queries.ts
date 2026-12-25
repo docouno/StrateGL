@@ -20,7 +20,7 @@ import { assertPyramidAttached } from './pyramid-view.js';
 import type { RegionView } from './region-view.js';
 import type { ExplicitSceneBinding, ProgressiveSceneBinding, SceneBinding } from './scene.js';
 import type { RuntimeSummaryRegion } from './selector.js';
-import { visibleGround, visibleRank } from './visibility.js';
+import { intersects, visibleGround, visibleRank } from './visibility.js';
 
 export interface PresentedContainer {
   readonly kind: 'container';
@@ -42,20 +42,10 @@ export interface PresentedObject {
 
 export type PresentedTarget = PresentedContainer | PresentedObject;
 
-export const EMPTY_PRESENTED_CONTAINERS: readonly PresentedContainer[] =
-  /* @__PURE__ */ Object.freeze([]);
-export const EMPTY_PRESENTED_OBJECTS: readonly PresentedObject[] = /* @__PURE__ */ Object.freeze(
-  [],
-);
+const EMPTY_PRESENTED_CONTAINERS: readonly PresentedContainer[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_PRESENTED_OBJECTS: readonly PresentedObject[] = /* @__PURE__ */ Object.freeze([]);
 
-export interface ValidatedRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export function readScreenRect(rectCss: CssRect): ValidatedRect {
+export function readScreenRect(rectCss: CssRect): CssRect {
   check(rectCss !== null && typeof rectCss === 'object', 'Invalid screen rect');
   const { x, y, width, height } = rectCss;
   check(
@@ -114,6 +104,17 @@ function makePresentedContainer(
       z: 0,
     }),
   });
+}
+
+function projectScreenX(camera: CameraView, u: number, v: number): number {
+  const iso = camera.mode === 'isometric';
+  const scale = iso ? camera.zoom / 2 : camera.zoom;
+  const a = u - camera.centerU;
+  return camera.widthCss / 2 + scale * (iso ? a - (v - camera.centerV) : a);
+}
+
+function projectPlanY(camera: CameraView, v: number): number {
+  return camera.heightCss / 2 + camera.zoom * (v - camera.centerV);
 }
 
 function projectPresented(
@@ -409,16 +410,18 @@ export function collectPresentedContainers(
       );
     }
   } else {
+    const scratchBounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     for (let slot = 0; slot < index.containerCount; slot++) {
       const container = index.snapshot.containers[slot]!;
       const fragment = index.snapshot.fragments[index.primaryFragments[slot]!]!;
-      const bounds = containerBounds(fragment);
-      if (!visibleGround(camera, bounds, 0)) {
+      scratchBounds.minU = fragment.u;
+      scratchBounds.minV = fragment.v;
+      scratchBounds.maxU = fragment.u + fragment.spanU;
+      scratchBounds.maxV = fragment.v + fragment.spanV;
+      if (!visibleGround(camera, scratchBounds, 0)) {
         continue;
       }
-      result.push(
-        makePresentedContainer(container.id, container.parentId, 'open', fragment, bounds),
-      );
+      result.push(makePresentedContainer(container.id, container.parentId, 'open', fragment));
     }
   }
   return result.length ? Object.freeze(result) : EMPTY_PRESENTED_CONTAINERS;
@@ -430,7 +433,7 @@ export function queryPresentedObjectsInRect(
   regions: RegionView | undefined,
   camera: CameraView,
   directDetail: AssemblyDetail,
-  rect: ValidatedRect,
+  rect: CssRect,
   previewContains: (x: number, y: number) => boolean,
 ): readonly PresentedObject[] {
   const left = Math.max(0, rect.x);
@@ -440,8 +443,38 @@ export function queryPresentedObjectsInRect(
   if (left >= right || top >= bottom) {
     return EMPTY_PRESENTED_OBJECTS;
   }
+  const iso = camera.mode === 'isometric';
+  const scale = iso ? camera.zoom / 2 : camera.zoom;
+  const dx = ((left + right) / 2 - camera.widthCss / 2) / scale;
+  const dy = ((top + bottom) / 2 - camera.heightCss / 2) / scale;
+  const subCenterU = camera.centerU + (iso ? dy + dx / 2 : dx);
+  const subCenterV = camera.centerV + (iso ? dy - dx / 2 : dy);
+  const queryCamera: CameraView =
+    Number.isFinite(subCenterU) && Number.isFinite(subCenterV)
+      ? {
+          mode: camera.mode,
+          centerU: subCenterU,
+          centerV: subCenterV,
+          zoom: camera.zoom,
+          widthCss: right - left,
+          heightCss: bottom - top,
+        }
+      : camera;
   const scratch: ScreenPoint = { x: 0, y: 0 };
   const matches: PresentedObject[] = [];
+  const inRectX = (anchorU: number, anchorV: number): boolean => {
+    const x = projectScreenX(camera, anchorU, anchorV);
+    if (x < left || x > right || x >= camera.widthCss) {
+      return false;
+    }
+    if (!iso) {
+      const y = projectPlanY(camera, anchorV);
+      if (y < top || y > bottom || y >= camera.heightCss) {
+        return false;
+      }
+    }
+    return true;
+  };
   const accept = (resolved: ResolvedObjectGeometry | null): void => {
     if (!resolved) {
       return;
@@ -459,6 +492,105 @@ export function queryPresentedObjectsInRect(
     ) {
       matches.push(freezeObject(resolved));
     }
+  };
+  const trySnapshotRow = (
+    snapBinding: ExplicitSceneBinding | ProgressiveSceneBinding,
+    snapIndex: SnapshotTargets,
+    ci: number,
+    row: number,
+    isLandmark: boolean,
+    part: number,
+    representation: 'exact' | 'peak',
+  ): void => {
+    const origin = snapIndex.chunkOrigins[ci]!;
+    const columns = (isLandmark ? snapIndex.chunkLandmarks : snapIndex.chunkNodes)[ci]!;
+    const originU = origin[0];
+    const originV = origin[1];
+    const u = columns.u[row];
+    const v = columns.v[row];
+    const spanU = columns.spanU[row];
+    const spanV = columns.spanV[row];
+    check(
+      originU !== undefined &&
+        originV !== undefined &&
+        u !== undefined &&
+        v !== undefined &&
+        spanU !== undefined &&
+        spanV !== undefined,
+      'Interaction snapshot has detached geometry',
+    );
+    if (!inRectX(originU + (u + spanU / 2), originV + (v + spanV / 2))) {
+      return;
+    }
+    accept(
+      readSnapshotObjectRow(
+        snapBinding,
+        snapIndex,
+        regions,
+        camera,
+        directDetail,
+        ci,
+        row,
+        isLandmark,
+        part,
+        representation,
+      ),
+    );
+  };
+  const tryRegionRank = (rank: number, part: number, representation: 'exact' | 'peak'): void => {
+    if (index.storage === 'pyramid') {
+      const object = index.snapshot.objects[rank]!;
+      const anchorU = object.u + object.spanU / 2;
+      const anchorV = object.v + object.spanV / 2;
+      if (!inRectX(anchorU, anchorV)) {
+        return;
+      }
+      const anchorZ = iso ? object.height : 0;
+      projectPresented(camera, anchorU, anchorV, anchorZ, scratch);
+      const { x, y } = scratch;
+      if (
+        x >= left &&
+        x <= right &&
+        y >= top &&
+        y <= bottom &&
+        x < camera.widthCss &&
+        y < camera.heightCss &&
+        !previewContains(x, y)
+      ) {
+        matches.push(
+          Object.freeze({
+            kind: object.landmarkKind === undefined ? 'node' : 'landmark',
+            id: object.id,
+            containerId: object.containerId,
+            representation,
+            bounds: Object.freeze({
+              minU: object.u,
+              minV: object.v,
+              minZ: 0,
+              maxU: object.u + object.spanU,
+              maxV: object.v + object.spanV,
+              maxHeightZ: object.heightEnvelope,
+            }),
+            anchor: Object.freeze({ u: anchorU, v: anchorV, z: anchorZ }),
+          }),
+        );
+      }
+      return;
+    }
+    if (binding.kind !== 'explicit' && binding.kind !== 'graph') {
+      return;
+    }
+    const slot = index.containerCount + rank;
+    assertSlotAttached(index, slot);
+    trySnapshotRow(
+      binding,
+      index,
+      index.entityChunks[rank]!,
+      index.entityRows[rank]!,
+      rank >= index.nodeCount,
+      part,
+      representation,
+    );
   };
 
   if (regions) {
@@ -478,32 +610,31 @@ export function queryPresentedObjectsInRect(
       if (index.storage === 'pyramid') {
         assertPyramidAttached(index.snapshot);
       }
-      const { slots } = regions.targets;
-      for (let i = 0; i < slots.length; i++) {
-        const slot = slots[i]!;
-        if (slot >= index.containerCount) {
-          accept(resolveObjectAtSlot(binding, index, regions, camera, directDetail, slot, false));
+      const { active, model, level } = regions;
+      for (let i = 0; i < active.length; i++) {
+        const part = active[i]!;
+        const region = model.regions[part]!;
+        if (!intersects(queryCamera, region.bounds, 1)) {
+          continue;
+        }
+        const partLevel = level[part]!;
+        if (partLevel === SUMMARY) {
+          const rank = region.peak?.rank;
+          if (rank !== undefined && regions.ownerAt(rank) === part) {
+            tryRegionRank(rank, part, 'peak');
+          }
+        } else if (partLevel === COARSE || partLevel === FULL) {
+          const rows = region.rows;
+          for (let j = 0; j < rows.length; j++) {
+            const rank = rows[j]!;
+            if (regions.ownerAt(rank) === part) {
+              tryRegionRank(rank, part, 'exact');
+            }
+          }
         }
       }
     }
   } else if (binding.kind === 'explicit' && index.storage === 'snapshot') {
-    const iso = camera.mode === 'isometric';
-    const scale = iso ? camera.zoom / 2 : camera.zoom;
-    const dx = ((left + right) / 2 - camera.widthCss / 2) / scale;
-    const dy = ((top + bottom) / 2 - camera.heightCss / 2) / scale;
-    const subCenterU = camera.centerU + (iso ? dy + dx / 2 : dx);
-    const subCenterV = camera.centerV + (iso ? dy - dx / 2 : dy);
-    const queryCamera: CameraView =
-      Number.isFinite(subCenterU) && Number.isFinite(subCenterV)
-        ? {
-            mode: camera.mode,
-            centerU: subCenterU,
-            centerV: subCenterV,
-            zoom: camera.zoom,
-            widthCss: right - left,
-            heightCss: bottom - top,
-          }
-        : camera;
     const queryChunks: number[] = [];
     queryFrustumChunks(binding.index, queryCamera, { out: queryChunks, marginCss: 1 });
     for (let i = 0; i < queryChunks.length; i++) {
@@ -511,36 +642,10 @@ export function queryPresentedObjectsInRect(
       assertChunkAttached(index, ci);
       const chunk = index.snapshot.chunks[ci]!;
       for (let row = 0, n = typedArrayLength(chunk.nodes.entityIndex); row < n; row++) {
-        accept(
-          readSnapshotObjectRow(
-            binding,
-            index,
-            undefined,
-            camera,
-            directDetail,
-            ci,
-            row,
-            false,
-            -1,
-            'exact',
-          ),
-        );
+        trySnapshotRow(binding, index, ci, row, false, -1, 'exact');
       }
       for (let row = 0, n = typedArrayLength(chunk.landmarks.entityIndex); row < n; row++) {
-        accept(
-          readSnapshotObjectRow(
-            binding,
-            index,
-            undefined,
-            camera,
-            directDetail,
-            ci,
-            row,
-            true,
-            -1,
-            'exact',
-          ),
-        );
+        trySnapshotRow(binding, index, ci, row, true, -1, 'exact');
       }
     }
   }
