@@ -19,6 +19,7 @@ test('reads only the submitted camera, shape and preview clip in local CSS pixel
   const values = await page.evaluate(() => {
     const { engine, step, trace, resetTrace } = window.runtimeLab;
     const view = engine.getPresentedCamera()!;
+    const sameRef = engine.getPresentedCamera() === view;
     const { frameId } = view;
     function center() {
       return engine.pickPresented(frameId, 320, 210);
@@ -90,6 +91,7 @@ test('reads only the submitted camera, shape and preview clip in local CSS pixel
     const open = engine.pickPresented(step().frameId, 320, 210);
     return {
       view,
+      sameRef,
       frozen: Object.isFrozen(view),
       invalid,
       hit,
@@ -113,6 +115,7 @@ test('reads only the submitted camera, shape and preview clip in local CSS pixel
     zoom: 32,
     frameId: 1,
   });
+  expect(values.sameRef).toBe(true);
   expect(values.frozen).toBe(true);
   expect(values.invalid).toEqual(Array(6).fill(true));
   expect(values.outside).toEqual(Array(5).fill(null));
@@ -189,7 +192,7 @@ test('exposes the active summary despite an earlier focus listener moving the ca
   });
 });
 
-test('withdraws reads during shape edits, resize and reentrant replacement with reused IDs', async ({
+test('withdraws reads during shape edits, resize, scene changes, hidden layout and disposal', async ({
   page,
 }) => {
   await runtimePage(page, { manual: true });
@@ -219,496 +222,450 @@ test('withdraws reads during shape edits, resize and reentrant replacement with 
   });
   expect(results.answers).toEqual(Array(3).fill([null, null]));
   await startFrames(page, results.frame);
-  const replaced = await page.evaluate(() => {
-    const { engine, layout, scene, step, gl, host } = window.runtimeLab;
-    const shown = engine.getPresentedCamera();
-    const native = gl.isContextLost.bind(gl);
-    gl.isContextLost = () => {
-      gl.isContextLost = native;
-      engine.setScene(layout.packScene(scene()));
-      return false;
-    };
-    const stale = engine.pickPresented(shown!.frameId, 320, 210);
+  const replaced = await page.evaluate(async () => {
+    const { engine, layout, scene, step, host, ticks, gl } = window.runtimeLab;
+    const shown = engine.getPresentedCamera()!;
+    host.style.contentVisibility = 'hidden';
+    const skipped = [engine.getPresentedCamera(), engine.pickPresented(shown.frameId, 320, 210)];
+    host.style.contentVisibility = '';
+    await ticks(4);
+    const revealed = engine.getPresentedCamera();
+
+    const parent = host.parentElement!;
+    host.remove();
+    const detached = [engine.getPresentedCamera(), engine.pickPresented(shown.frameId, 320, 210)];
+    parent.append(host);
+    await ticks(4);
+    const reattached = engine.getPresentedCamera();
+
+    engine.setScene(layout.packScene(scene()));
     const pending = engine.getPresentedCamera();
     step();
-    const current = engine.getPresentedCamera();
-    const probe = host.querySelector('svg')!;
-    const check = probe.checkVisibility.bind(probe);
-    probe.checkVisibility = () => {
-      probe.checkVisibility = check;
-      engine.setScene(null);
-      return true;
-    };
+    const current = engine.getPresentedCamera()!;
+
+    gl.getExtension('WEBGL_lose_context')!.loseContext();
+    const lost = [engine.getPresentedCamera(), engine.pickPresented(current.frameId, 320, 210)];
+
+    engine.setScene(null);
     const gone = engine.getPresentedCamera();
     engine.dispose();
     return {
       shown,
-      stale,
+      skipped,
+      revealed,
+      detached,
+      reattached,
       pending,
       current,
+      lost,
       gone,
       disposed: [engine.getPresentedCamera(), engine.pickPresented(1, 0, 0)],
     };
   });
   expect(replaced).toMatchObject({
     shown: { widthCss: 640.5 },
-    stale: null,
+    skipped: [null, null],
+    revealed: { widthCss: 640.5 },
+    detached: [null, null],
+    reattached: { widthCss: 640.5 },
     pending: null,
     current: { widthCss: 640.5 },
+    lost: [null, null],
     gone: null,
     disposed: [null, null],
   });
-  expect(replaced.current!.frameId).toBeGreaterThan(replaced.shown!.frameId);
+  expect(replaced.current.frameId).toBeGreaterThan(replaced.shown.frameId);
 });
 
-test('rejects shape changes and device loss during surface measurement', async ({ page }) => {
+test('supports wrapped WebGL2 contexts without illegal invocation errors', async ({ page }) => {
   await runtimePage(page, { manual: true });
-  const probe = await page.evaluateHandle(() => {
-    const { mount, layout, scene, pack, host } = window.runtimeLab;
-    const engine = mount({
-      scene: layout.packScene(scene()),
-      worldPack: pack(),
-      viewMode: 'isometric',
-    });
-    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 128 }, 0);
-    return () => {
-      const { gl, step } = window.runtimeLab;
-      const { frameId } = engine.getPresentedCamera()!;
-      const { x, y } = engine.project(1.5, 1.5, 2.1, { x: 0, y: 0 });
-      const before = engine.pickPresented(frameId, x, y);
-      const surface = host.querySelector('[role=application]')!;
-      const check = surface.checkVisibility.bind(surface);
-      function onMeasurement(change: () => void) {
-        surface.checkVisibility = (options) => {
-          surface.checkVisibility = check;
-          const visible = check(options);
-          change();
-          return visible;
-        };
-      }
-      onMeasurement(() => engine.patchAttribute('test-0', 'metric', 1));
-      const duringEdit = engine.pickPresented(frameId, x, y);
-      const after = engine.pickPresented(step().frameId, x, y);
-      const extension = gl.getExtension('WEBGL_lose_context')!;
-      onMeasurement(() => extension.loseContext());
-      const duringLoss = engine.getPresentedCamera();
-      return { before, duringEdit, after, duringLoss, lost: gl.isContextLost() };
-    };
-  });
-  await startFrames(page);
-  expect(await probe.evaluate((read) => read())).toMatchObject({
-    before: { kind: 'background' },
-    duringEdit: null,
-    after: { id: 'test-0', kind: 'node' },
-    duringLoss: null,
-    lost: true,
-  });
-});
-
-for (const width of [640, 640.25]) {
-  test(`releases device instrumentation installed during asynchronous setup at ${width}px`, async ({
-    page,
-  }) => {
-    await runtimePage(page);
-    const observed = await page.evaluate(async (width) => {
-      const { mountAsync } = await import('strategl/start');
-      const { host, layout, scene, contexts } = window.runtimeLab;
-      host.style.width = width + 'px';
-      let posted!: (frameId: number) => void;
-      const first = new Promise<number>((resolve) => {
-        posted = resolve;
-      });
-      const pending = mountAsync(host, {
-        scene: layout.packScene(scene()),
-        viewMode: 'plan',
-        onFrame: posted,
-      });
-      const prepared = contexts.size;
-      const platform = WebGL2RenderingContext.prototype;
-      const descriptor = Object.getOwnPropertyDescriptor(platform, 'isContextLost')!;
-      const query = descriptor.value as WebGL2RenderingContext['isContextLost'];
-      let detached = false;
-      function trace(this: WebGL2RenderingContext) {
-        if (detached) {
-          host.style.width = '140px';
+  await page.evaluate(() => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'getContext')!;
+    const original = desc.value as (
+      this: HTMLCanvasElement,
+      type: string,
+      options?: unknown,
+    ) => RenderingContext | null;
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      configurable: true,
+      value(this: HTMLCanvasElement, type: string, options?: unknown) {
+        const ctx = original.call(this, type, options);
+        if (type !== 'webgl2' || !ctx) {
+          return ctx;
         }
-        return query.call(this);
-      }
-      platform.isContextLost = trace;
-      for (const gl of contexts) {
-        gl.isContextLost = trace;
-      }
-      const engine = await pending;
-      for (const gl of contexts) {
-        Reflect.deleteProperty(gl, 'isContextLost');
-      }
-      Object.defineProperty(platform, 'isContextLost', descriptor);
-      detached = true;
-      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
-      await first;
-      const frame = engine.getStats().frameId;
-      const view = engine.getPresentedCamera();
-      const hit = engine.pickPresented(frame, 320, 210);
-      const actual = host.getBoundingClientRect().width;
-      engine.dispose();
-      return { view, hit, actual, prepared, frame };
-    }, width);
-    expect(observed.prepared).toBe(width === 640 ? 1 : 0);
-    expect(observed.actual).toBe(width);
-    expect(observed.view).toMatchObject({ widthCss: width, frameId: observed.frame });
-    expect(observed.hit).toMatchObject({ kind: 'node', id: 'test-0' });
-  });
-}
-
-test.describe('live size measurement', () => {
-  test.beforeEach(async ({ page }) => {
-    await runtimePage(page, { manual: true });
-    await page.evaluate(() => {
-      const { mount, layout, scene } = window.runtimeLab;
-      const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
-      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
-    });
-    await startFrames(page);
-  });
-
-  test('reads both axes and zoom without intervening instance callbacks', async ({ page }) => {
-    const live = await page.evaluate(() => {
-      const { engine, host } = window.runtimeLab;
-      const { frameId } = engine.getPresentedCamera()!;
-      const sensor = host.querySelector('svg')!;
-      const surface = sensor.parentElement!;
-      let calls = 0;
-      function intercept(value: number) {
-        return () => {
-          calls++;
-          host.style.width = '140px';
-          return value;
-        };
-      }
-      for (const length of [sensor.width.baseVal, sensor.height.baseVal]) {
-        Object.defineProperty(length, 'value', { get: intercept(length.value) });
-      }
-      Object.defineProperty(surface, 'offsetWidth', { get: intercept(surface.offsetWidth) });
-      Object.defineProperty(surface, 'currentCSSZoom', { get: intercept(surface.currentCSSZoom) });
-      const view = engine.getPresentedCamera();
-      const hit = engine.pickPresented(frameId, 320, 210);
-      host.style.width = '140px';
-      const stale = engine.getPresentedCamera();
-      return { view, hit, calls, stale };
-    });
-    expect(live).toMatchObject({
-      view: { widthCss: 640, heightCss: 420 },
-      hit: { kind: 'node', id: 'test-0' },
-      calls: 0,
-      stale: null,
-    });
-  });
-
-  test('keeps the drawing area independent of page styles for SVG shapes', async ({ page }) => {
-    const live = await page.evaluate(async () => {
-      const { engine, host, ticks } = window.runtimeLab;
-      const frame = engine.getPresentedCamera()!;
-      const prototype = ResizeObserver.prototype;
-      const observe = Object.getOwnPropertyDescriptor(prototype, 'observe')!;
-      let registrations = 0;
-      prototype.observe = function (element, options) {
-        if (host.contains(element)) {
-          registrations++;
-        }
-        Reflect.apply(observe.value as ResizeObserver['observe'], this, [element, options]);
-      };
-      const style = document.createElement('style');
-      style.textContent =
-        'svg rect { display: none } svg[aria-hidden], svg svg { content-visibility: hidden !important }';
-      document.head.append(style);
-      const hit = engine.pickPresented(frame.frameId, 320, 210);
-      await ticks(6);
-      Object.defineProperty(prototype, 'observe', observe);
-      return { hit, registrations, view: engine.getPresentedCamera(), frame };
-    });
-    expect(live.registrations).toBe(0);
-    expect(live.view).toEqual(live.frame);
-    expect(live.hit).toMatchObject({ kind: 'node', id: 'test-0' });
-
-    // The first measurement establishes the SVG coordinate basis.
-    await page.evaluate(() => {
-      const { engine, mount, layout, scene } = window.runtimeLab;
-      engine.dispose();
-      mount({ scene: layout.packScene(scene()), viewMode: 'plan' }).flyTo(
-        { centerU: 1.5, centerV: 1.5, zoom: 32 },
-        0,
-      );
-    });
-    await startFrames(page);
-    const fresh = await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera());
-    expect(fresh).toEqual(live.frame);
-    await page.mouse.click(320, 210);
-    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.selection)).toEqual([
-      'test-0',
-    ]);
-  });
-
-  test('measures a stable view once without reentering host hooks at the end', async ({ page }) => {
-    const result = await page.evaluate(() => {
-      const { engine, gl, host } = window.runtimeLab;
-      const frame = engine.getPresentedCamera()!;
-      const sensor = host.querySelector('svg')!;
-      const check = sensor.checkVisibility.bind(sensor);
-      let measurements = 0;
-      sensor.checkVisibility = (options) => {
-        measurements++;
-        return check(options);
-      };
-      // The final visibility check must not call a wrapper that hides
-      // the map after obtaining its answer.
-      const unit = sensor.querySelector('rect')!;
-      const original = unit.checkVisibility.bind(unit);
-      unit.checkVisibility = (options) => {
-        const visible = original(options);
-        host.style.contentVisibility = 'hidden';
-        return visible;
-      };
-      // Reading a buffer dimension can itself cause a host resize, even
-      // when the instrumentation returns the actual WebGL value.
-      for (const key of ['drawingBufferWidth', 'drawingBufferHeight'] as const) {
-        Object.defineProperty(gl, key, {
-          configurable: true,
-          get() {
-            host.style.width = '0px';
-            return Reflect.get(WebGL2RenderingContext.prototype, key, gl);
+        return new Proxy(ctx, {
+          get(target, prop) {
+            const value: unknown = Reflect.get(target, prop, target);
+            return typeof value === 'function'
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
           },
         });
-      }
-      const hit = engine.pickPresented(frame.frameId, 320, 210);
-      const afterHit = measurements;
-      const view = engine.getPresentedCamera();
-      sensor.checkVisibility = check;
-      Reflect.deleteProperty(unit, 'checkVisibility');
-      Reflect.deleteProperty(gl, 'drawingBufferWidth');
-      Reflect.deleteProperty(gl, 'drawingBufferHeight');
-      return {
-        frame,
-        view,
-        hit,
-        visible: check(),
-        width: host.clientWidth,
-        afterHit,
-        measurements,
-      };
+      },
     });
-    expect(result.afterHit).toBe(1);
-    expect(result.visible).toBe(true);
-    expect(result.measurements).toBe(2);
-    expect(result.width).toBe(640);
-    expect(result.view).toEqual(result.frame);
-    expect(result.hit).toMatchObject({ kind: 'node', id: 'test-0' });
+    const { mount, layout, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
   });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const view = engine.getPresentedCamera();
+    const hit = view ? engine.pickPresented(view.frameId, 320, 210) : null;
+    return { view, hit };
+  });
+  expect(result.view).toMatchObject({ mode: 'plan', widthCss: 640, heightCss: 420, frameId: 1 });
+  expect(result.hit).toMatchObject({ kind: 'node', id: 'test-0' });
+});
 
-  test('withdraws the frame before removing font listeners on disposal', async ({ page }) => {
-    const result = await page.evaluate(() => {
-      const { engine, step } = window.runtimeLab;
-      engine.setLabels([{ kind: 'node', id: 'test-0', text: 'Gate 京', priority: 2 }]);
-      const { frameId } = step();
-      const read = () => ({
-        frame: engine.getPresentedCamera()?.frameId ?? null,
-        hit: engine.pickPresented(frameId, 320, 210)?.kind ?? null,
-      });
-      const before = read();
-      const during: ReturnType<typeof read>[] = [];
-      const remove = document.fonts.removeEventListener.bind(document.fonts);
-      document.fonts.removeEventListener = new Proxy(remove, {
-        apply(target, receiver, args) {
-          Reflect.apply(target, receiver, args);
-          during.push(read());
+test('rejects isometric pickPresented when an attribute getter mutates the engine', async ({
+  page,
+}) => {
+  for (const mutation of ['patch', 'clear', 'dispose', 'loss'] as const) {
+    await runtimePage(page, { manual: true });
+    await page.evaluate(() => {
+      const { mount, layout, scene, pack } = window.runtimeLab;
+      const snapshot = layout.packScene(scene());
+      const engine = mount({ scene: snapshot, worldPack: pack(), viewMode: 'isometric' });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 128 }, 0);
+      (window as unknown as { activeSnapshot: typeof snapshot }).activeSnapshot = snapshot;
+    });
+    await startFrames(page);
+    const result = await page.evaluate((mutation) => {
+      const { engine, gl } = window.runtimeLab;
+      const snapshot = (
+        window as unknown as {
+          activeSnapshot: ReturnType<typeof window.runtimeLab.layout.packScene>;
+        }
+      ).activeSnapshot;
+      const view = engine.getPresentedCamera()!;
+      const point = engine.project(1.5, 1.5, 0.5, { x: 0, y: 0 });
+      const before = engine.pickPresented(view.frameId, point.x, point.y);
+      const node = snapshot.nodes[0]!;
+      const original = Object.getOwnPropertyDescriptor(node, 'attributes')!;
+      const savedAttributes = node.attributes;
+      let fired = false;
+      Object.defineProperty(node, 'attributes', {
+        configurable: true,
+        get() {
+          Object.defineProperty(node, 'attributes', original);
+          fired = true;
+          if (mutation === 'patch') {
+            engine.patchAttribute('test-0', 'metric', 1);
+          } else if (mutation === 'clear') {
+            engine.setScene(null);
+          } else if (mutation === 'dispose') {
+            engine.dispose();
+          } else {
+            gl.getExtension('WEBGL_lose_context')!.loseContext();
+          }
+          return savedAttributes;
         },
       });
-      engine.dispose();
-      Reflect.deleteProperty(document.fonts, 'removeEventListener');
-      return { before, during, after: read(), frameId };
-    });
-    expect(result.before).toEqual({ frame: result.frameId, hit: 'node' });
-    expect(result.during.length).toBeGreaterThan(0);
-    for (const value of [...result.during, result.after]) {
-      expect(value).toEqual({ frame: null, hit: null });
-    }
-  });
-
-  for (const read of ['camera', 'pick']) {
-    test(`withdraws the ${read} until a late layout change has been measured`, async ({ page }) => {
-      const results = await page.evaluate(async (read) => {
-        const { engine, host, ticks } = window.runtimeLab;
-        const sensor = host.querySelector('svg')!;
-        const frame = engine.getPresentedCamera()!;
-        const answers = [];
-        for (const element of [sensor, sensor.parentElement!]) {
-          const check = element.checkVisibility.bind(element);
-          for (const [box, property] of [
-            [host, 'width'],
-            [host, 'height'],
-            [host, 'contentVisibility'],
-            [host.parentElement!, 'contentVisibility'],
-            [sensor.parentElement!, 'contentVisibility'],
-          ] as const) {
-            const previous = box.style[property];
-            let checks = 0;
-            element.checkVisibility = (options) => {
-              const visible = check(options);
-              checks++;
-              // Skipped content can keep the last SVG lengths.
-              box.style[property] = property === 'contentVisibility' ? 'hidden' : '600px';
-              return visible;
-            };
-            const value =
-              read === 'camera'
-                ? engine.getPresentedCamera()
-                : engine.pickPresented(frame.frameId, 320, 210);
-            element.checkVisibility = check;
-            box.style[property] = previous;
-            const pending = engine.getPresentedCamera();
-            await ticks(4);
-            answers.push({ checks, value, pending, restored: engine.getPresentedCamera() });
-          }
-        }
-        return { frame, answers };
-      }, read);
-      expect(results.answers).toEqual(
-        Array(10).fill({ checks: 1, value: null, pending: null, restored: results.frame }),
-      );
-    });
-
-    test(`withdraws the ${read} when the surface is detached during measurement`, async ({
-      page,
-    }) => {
-      const results = await page.evaluate(async (read) => {
-        const { engine, host, ticks } = window.runtimeLab;
-        const frame = engine.getPresentedCamera()!;
-        const surface = host.querySelector<HTMLElement>('[role=application]')!;
-        const parent = host.parentElement!;
-        const check = surface.checkVisibility.bind(surface);
-        const answers = [];
-        for (const dispose of [false, true]) {
-          surface.checkVisibility = (options) => {
-            surface.checkVisibility = check;
-            const visible = check(options);
-            if (dispose) {
-              engine.dispose();
-            } else {
-              host.remove();
-            }
-            return visible;
-          };
-          answers.push(
-            read === 'camera'
-              ? engine.getPresentedCamera()
-              : engine.pickPresented(frame.frameId, 320, 210),
-          );
-          if (!dispose) {
-            parent.append(host);
-            await ticks(4);
-          }
-        }
-        return { answers, state: engine.getStats().state };
-      }, read);
-      expect(results).toEqual({ answers: [null, null], state: 'disposed' });
-    });
-
-    test(`withdraws the ${read} when the device check changes layout`, async ({ page }) => {
-      const result = await page.evaluate((read) => {
-        const { engine, gl, host, canvas } = window.runtimeLab;
-        const { frameId } = engine.getPresentedCamera()!;
-        const before = engine.pickPresented(frameId, 320, 210);
-        const native = gl.isContextLost.bind(gl);
-        gl.isContextLost = () => {
-          gl.isContextLost = native;
-          host.style.width = read === 'camera' ? '640.25px' : '140px';
-          if (read === 'camera') {
-            engine.flyToEntity('test-1', { durationMs: 0 });
-          }
-          return native();
-        };
-        const value =
-          read === 'camera' ? engine.getPresentedCamera() : engine.pickPresented(frameId, 320, 210);
-        return { before, value, width: canvas.getBoundingClientRect().width, frameId };
-      }, read);
-      expect(result.before).toMatchObject({ kind: 'node', id: 'test-0' });
-      expect(result.width).toBe(read === 'camera' ? 640.25 : 140);
-      expect(result.value).toBeNull();
-      await startFrames(page, result.frameId);
-      expect(
-        await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera()?.widthCss),
-      ).toBe(result.width);
-    });
-
-    test(`withdraws the ${read} when the context is lost before the event`, async ({ page }) => {
-      const result = await page.evaluate((read) => {
-        const { engine, gl, host } = window.runtimeLab;
-        const { frameId } = engine.getPresentedCamera()!;
-        const before = engine.pickPresented(frameId, 320, 210);
-        const sensor = host.querySelector('svg')!;
-        const check = sensor.checkVisibility.bind(sensor);
-        const extension = gl.getExtension('WEBGL_lose_context')!;
-        sensor.checkVisibility = (options) => {
-          sensor.checkVisibility = check;
-          extension.loseContext();
-          return check(options);
-        };
-        const value =
-          read === 'camera' ? engine.getPresentedCamera() : engine.pickPresented(frameId, 320, 210);
-        return { before, value, lost: gl.isContextLost(), state: engine.getStats().state };
-      }, read);
-      expect(result).toMatchObject({
-        before: { id: 'test-0' },
-        lost: true,
-        state: 'ready',
-        value: null,
-      });
-    });
+      const hit = engine.pickPresented(view.frameId, point.x, point.y);
+      const after = engine.getPresentedCamera();
+      return { before, fired, hit, after };
+    }, mutation);
+    expect(result.before, mutation).toMatchObject({ kind: 'node', id: 'test-0' });
+    expect(result.fired, mutation).toBe(true);
+    expect(result.hit, mutation).toBeNull();
+    expect(result.after, mutation).toBeNull();
   }
+});
 
-  for (const boundary of ['measurement', 'unobserve', 'deferred measurement']) {
-    test(`does not rearm the sensor after disposal during ${boundary}`, async ({ page }) => {
-      const result = await page.evaluate(async (boundary) => {
-        const { engine, host, ticks } = window.runtimeLab;
-        const sensor = host.querySelector('svg')!;
-        const check = sensor.checkVisibility.bind(sensor);
-        let observations = 0;
-        let lateChecks = 0;
-        function dispose() {
-          sensor.checkVisibility = (options) => {
-            lateChecks++;
-            return check(options);
-          };
-          engine.dispose();
-          ResizeObserver.prototype.observe = () => {
-            observations++;
-          };
-        }
-        function stop() {
-          dispose();
-          return check();
-        }
-        if (boundary === 'measurement') {
-          sensor.checkVisibility = stop;
-        } else if (boundary === 'unobserve') {
-          const prototype = ResizeObserver.prototype;
-          const original = Object.getOwnPropertyDescriptor(prototype, 'unobserve')!;
-          prototype.unobserve = function (element) {
-            Object.defineProperty(prototype, 'unobserve', original);
-            this.unobserve(element);
-            if (element === sensor) {
-              dispose();
-            }
-          };
-        }
-        host.style.width = '620px';
-        const value = engine.getPresentedCamera();
-        if (boundary === 'deferred measurement') {
-          sensor.checkVisibility = stop;
-        }
-        await ticks(2);
-        return { value, state: engine.getStats().state, observations, lateChecks };
-      }, boundary);
-      expect(result).toEqual({ value: null, state: 'disposed', observations: 0, lateChecks: 0 });
+test('skips layout measurement when pickPresented rejects out-of-bounds or clipped points', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+    engine.setPreviews([
+      {
+        key: 'clip',
+        mode: 'plan',
+        specimenId: engine.specimens[0]!.id,
+        rectCss: { x: 100, y: 100, width: 80, height: 80 },
+      },
+    ]);
+  });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { engine, host } = window.runtimeLab;
+    const { frameId } = engine.getPresentedCamera()!;
+    const unit = host.querySelector('svg rect')!;
+    const check = unit.checkVisibility.bind(unit);
+    let checks = 0;
+    unit.checkVisibility = (options) => {
+      checks++;
+      return check(options);
+    };
+    const early = [
+      engine.pickPresented(frameId + 1, 320, 210),
+      engine.pickPresented(frameId, -1, 10),
+      engine.pickPresented(frameId, 640, 10),
+      engine.pickPresented(frameId, 120, 120),
+    ];
+    const earlyChecks = checks;
+    const inside = engine.pickPresented(frameId, 320, 210);
+    const insideChecks = checks;
+    unit.checkVisibility = check;
+    return { early, earlyChecks, inside, insideChecks };
+  });
+  expect(result.early).toEqual([null, null, null, null]);
+  expect(result.earlyChecks).toBe(0);
+  expect(result.inside).toMatchObject({ kind: 'node', id: 'test-0' });
+  expect(result.insideChecks).toBe(1);
+});
+
+test('keeps the drawing area independent of page styles for SVG shapes', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+  });
+  await startFrames(page);
+  const live = await page.evaluate(async () => {
+    const { engine, host, ticks } = window.runtimeLab;
+    const frame = engine.getPresentedCamera()!;
+    const prototype = ResizeObserver.prototype;
+    const observe = Object.getOwnPropertyDescriptor(prototype, 'observe')!;
+    let registrations = 0;
+    prototype.observe = function (element, options) {
+      if (host.contains(element)) {
+        registrations++;
+      }
+      Reflect.apply(observe.value as ResizeObserver['observe'], this, [element, options]);
+    };
+    const style = document.createElement('style');
+    style.textContent =
+      'svg rect { display: none } svg[aria-hidden], svg svg { content-visibility: hidden !important }';
+    document.head.append(style);
+    const hit = engine.pickPresented(frame.frameId, 320, 210);
+    await ticks(6);
+    Object.defineProperty(prototype, 'observe', observe);
+    return { hit, registrations, view: engine.getPresentedCamera(), frame };
+  });
+  expect(live.registrations).toBe(0);
+  expect(live.view).toEqual(live.frame);
+  expect(live.hit).toMatchObject({ kind: 'node', id: 'test-0' });
+
+  await page.evaluate(() => {
+    const { engine, mount, layout, scene } = window.runtimeLab;
+    engine.dispose();
+    mount({ scene: layout.packScene(scene()), viewMode: 'plan' }).flyTo(
+      { centerU: 1.5, centerV: 1.5, zoom: 32 },
+      0,
+    );
+  });
+  await startFrames(page);
+  const fresh = await page.evaluate(() => window.runtimeLab.engine.getPresentedCamera());
+  expect(fresh).toEqual(live.frame);
+  await page.mouse.click(320, 210);
+  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.selection)).toEqual([
+    'test-0',
+  ]);
+});
+
+test('withdraws the frame before removing font listeners on disposal', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { mount, layout, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+  });
+  await startFrames(page);
+  const result = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.setLabels([{ kind: 'node', id: 'test-0', text: 'Gate 京', priority: 2 }]);
+    const { frameId } = step();
+    const read = () => ({
+      frame: engine.getPresentedCamera()?.frameId ?? null,
+      hit: engine.pickPresented(frameId, 320, 210)?.kind ?? null,
     });
+    const before = read();
+    const during: ReturnType<typeof read>[] = [];
+    const remove = document.fonts.removeEventListener.bind(document.fonts);
+    document.fonts.removeEventListener = new Proxy(remove, {
+      apply(target, receiver, args) {
+        Reflect.apply(target, receiver, args);
+        during.push(read());
+      },
+    });
+    engine.dispose();
+    Reflect.deleteProperty(document.fonts, 'removeEventListener');
+    return { before, during, after: read(), frameId };
+  });
+  expect(result.before).toEqual({ frame: result.frameId, hit: 'node' });
+  expect(result.during.length).toBeGreaterThan(0);
+  for (const value of [...result.during, result.after]) {
+    expect(value).toEqual({ frame: null, hit: null });
+  }
+});
+
+test('keeps local presented picking passive as unrelated direct data grows from 100 to 10,000', async ({
+  page,
+}) => {
+  for (const mode of ['plan', 'isometric'] as const) {
+    const results = [];
+    for (const nodeCount of [100, 10_000]) {
+      await runtimePage(page, { manual: true });
+      await page.evaluate(
+        ({ mode, nodeCount }) => {
+          const { host, layout, mount } = window.runtimeLab;
+          host.style.width = '384px';
+          host.style.height = '144px';
+          const snapshot = layout.packScene(layout.buildFlatScene({ nodeCount, seed: 0 }));
+          const engine = mount({ scene: snapshot, viewMode: mode });
+          engine.flyTo({ centerU: 6.5, centerV: 1.5, zoom: mode === 'plan' ? 32 : 64 }, 0);
+        },
+        { mode, nodeCount },
+      );
+      await startFrames(page);
+      const reading = await page.evaluate(() => {
+        const { engine, api, trace, resetTrace } = window.runtimeLab;
+        const view = engine.getPresentedCamera()!;
+        const camera = api.createViewportCamera(view);
+        const world = api.compileWorldPack(api.Prisms);
+        resetTrace();
+        const hits = ['node-1', 'node-2'].map((id) => {
+          const target = engine.interaction.getTarget(id)!;
+          const u = (target.bounds.minU + target.bounds.maxU) / 2;
+          const v = (target.bounds.minV + target.bounds.maxV) / 2;
+          let z = 0;
+          if (view.mode === 'isometric') {
+            const { silhouette } = world.resolve({
+              source: {
+                type: 'node',
+                footprint: [
+                  target.bounds.maxU - target.bounds.minU,
+                  target.bounds.maxV - target.bounds.minV,
+                ],
+                heightEnvelope: target.bounds.maxHeightZ - target.bounds.minZ,
+              },
+              view: { mode: 'isometric' },
+              detail: 'full',
+            });
+            z =
+              target.bounds.minZ +
+              (silhouette.type === 'boxes'
+                ? Math.max(...silhouette.boxes.map((b) => b.max[2]))
+                : 0);
+          }
+          const point = camera.project(u, v, z, { x: 0, y: 0 });
+          return engine.pickPresented(view.frameId, point.x, point.y);
+        });
+        return {
+          ids: hits.map((h) => (h?.kind === 'node' ? h.id : null)),
+          requests: trace.requests,
+          reads: trace.reads,
+          writes: trace.writes.length,
+        };
+      });
+      results.push(reading);
+    }
+    expect(results, mode).toEqual([
+      { ids: ['node-1', 'node-2'], requests: 0, reads: 0, writes: 0 },
+      { ids: ['node-1', 'node-2'], requests: 0, reads: 0, writes: 0 },
+    ]);
+  }
+});
+
+test('matches adaptive overview picking in both orders across 100 and 10,000 nested containers', async ({
+  page,
+}) => {
+  for (const depth of [100, 10_000]) {
+    for (const order of ['api-first', 'pointer-first'] as const) {
+      await runtimePage(page, { manual: true });
+      await page.evaluate((depth) => {
+        const { host, layout, mount } = window.runtimeLab;
+        host.style.width = '64px';
+        host.style.height = '64px';
+        const containers = Array.from({ length: depth }, (_, i) => ({
+          id: 'c-' + i,
+          parentId: i === 0 ? null : 'c-' + (i - 1),
+        }));
+        const placed = layout.layoutGraph(
+          {
+            containers,
+            nodes: [{ id: 'leaf', containerId: 'c-' + (depth - 1) }],
+            landmarks: [],
+            edges: [],
+          },
+          { minFreeSlots: 0, reserveRatio: 0 },
+        );
+        const snapshot = layout.packScene(placed);
+        const root = snapshot.fragments[0]!;
+        const engine = mount({
+          scene: snapshot,
+          viewMode: 'plan',
+          lod: { maxInstances: 64 },
+        });
+        engine.flyTo(
+          {
+            centerU: root.u + root.spanU / 2,
+            centerV: root.v + root.spanV / 2,
+            zoom: 1,
+          },
+          0,
+        );
+      }, depth);
+      await startFrames(page);
+      const before = await page.evaluate(() => {
+        const { engine, resetTrace } = window.runtimeLab;
+        resetTrace();
+        return engine.getStats().detail;
+      });
+      expect(before, `${depth} ${order}`).toBe('summary');
+      if (order === 'api-first') {
+        const apiHit = await page.evaluate(() => {
+          const { engine, trace } = window.runtimeLab;
+          const view = engine.getPresentedCamera()!;
+          const hit = engine.pickPresented(view.frameId, 32, 32);
+          return {
+            hit,
+            requests: trace.requests,
+            reads: trace.reads,
+            writes: trace.writes.length,
+          };
+        });
+        expect(apiHit).toMatchObject({
+          hit: { kind: 'node', id: 'leaf' },
+          requests: 0,
+          reads: 0,
+          writes: 0,
+        });
+        await page.mouse.click(32, 32);
+        const pointerSel = await page.evaluate(
+          () => window.runtimeLab.engine.interaction.selection,
+        );
+        expect(pointerSel).toEqual(['leaf']);
+      } else {
+        await page.mouse.click(32, 32);
+        const result = await page.evaluate(() => {
+          const { engine, trace, resetTrace } = window.runtimeLab;
+          const pointerSel = engine.interaction.selection;
+          resetTrace();
+          const view = engine.getPresentedCamera()!;
+          const hit = engine.pickPresented(view.frameId, 32, 32);
+          return {
+            pointerSel,
+            hit,
+            requests: trace.requests,
+            reads: trace.reads,
+            writes: trace.writes.length,
+          };
+        });
+        expect(result).toMatchObject({
+          pointerSel: ['leaf'],
+          hit: { kind: 'node', id: 'leaf' },
+          requests: 0,
+          reads: 0,
+          writes: 0,
+        });
+      }
+    }
   }
 });

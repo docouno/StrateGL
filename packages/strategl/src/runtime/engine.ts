@@ -1,4 +1,4 @@
-import { capturePlatform, mounted, mountView, type MountRequest } from './mount-host.js';
+import { mounted, mountView, type MountRequest } from './mount-host.js';
 import {
   prepareHighlight,
   preparePyramidHighlight,
@@ -256,6 +256,10 @@ export interface EngineStats {
   readonly idle: boolean;
 }
 
+export interface PresentedCamera extends CameraView {
+  readonly frameId: number;
+}
+
 export interface Engine {
   /** Available after the first successful frame and until replacement or revocation. */
   readonly pyramid: PyramidNavigation | null;
@@ -288,7 +292,7 @@ export interface Engine {
   flyToEntity(id: string, options?: FitOptions): boolean;
   project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
   /** Frozen copy of the last pickable view, independent of pending camera commands. */
-  getPresentedCamera(): (CameraView & { readonly frameId: number }) | null;
+  getPresentedCamera(): PresentedCamera | null;
   /** Read the active CPU hit at local CSS coordinates on this engine's presented frame. */
   pickPresented(frameId: number, xCss: number, yCss: number): PickResult | null;
   setPreviews(views: readonly SpecimenPreview[]): void;
@@ -400,7 +404,6 @@ export function installEngine(
   startup?: MountRequest,
 ): Engine {
   let view: (Window & typeof globalThis) | null = mountView(container, startup);
-  const platform = startup?.platform ?? capturePlatform(view);
   const asynchronous = startup !== undefined;
   check(hasPlainObject(options), 'Expected engine options');
   const { scene: initial, graph, workerFactory, onGraphState } = options;
@@ -672,6 +675,7 @@ export function installEngine(
     widthCss: 0,
     heightCss: 0,
   };
+  let presentedSnapshot: PresentedCamera | null = null;
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedRoute | undefined;
   let diagramCommand = 0;
@@ -826,6 +830,7 @@ export function installEngine(
 
   function discardPresentation(): void {
     shown = false;
+    presentedSnapshot = null;
     lodFrame?.reset();
     pressed = undefined;
     shownShape = -1;
@@ -1892,22 +1897,35 @@ export function installEngine(
     );
   }
 
-  function presentedScene(frameId: number): SceneBinding | null {
-    const binding = scene;
-    if (!binding || frameId !== sample.frameId || !canPick()) {
-      return null;
-    }
-    // canPick already measured layout after the host's device query.
-    // Finish with the platform loss check and the publication's own state.
-    return backend?.canPresent() &&
+  function presentedIntact(binding: SceneBinding, frameId: number): boolean {
+    return (
       shown &&
       shownShape === shapeRevision &&
       !awaitingSurfaceSize &&
       scene === binding &&
       frameId === sample.frameId &&
+      backend?.state === 'ready' &&
+      !backend.contextLost &&
       !regions?.targets.unsupported
-      ? binding
-      : null;
+    );
+  }
+
+  function presentedScene(frameId: number): SceneBinding | null {
+    const binding = scene;
+    if (
+      !binding ||
+      !shown ||
+      shownShape !== shapeRevision ||
+      frameId !== sample.frameId ||
+      backend?.state !== 'ready' ||
+      regions?.targets.unsupported ||
+      camera.widthCss !== presented.widthCss ||
+      camera.heightCss !== presented.heightCss ||
+      !confirmSurfaceSize()
+    ) {
+      return null;
+    }
+    return presentedIntact(binding, frameId) ? binding : null;
   }
 
   function panBy(x: number, y: number): void {
@@ -2288,6 +2306,7 @@ export function installEngine(
       } else if (replacingSnapshot || replacingRegions) {
         // A synchronous upload callback must not see the old frame on the new binding.
         shown = false;
+        presentedSnapshot = null;
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -2801,6 +2820,7 @@ export function installEngine(
     disposed = true;
     // Removing the font listeners can synchronously call back into the engine.
     shown = false;
+    presentedSnapshot = null;
     const attached = attachment;
     if (attached && (request || hadShownLabels)) {
       attached.canvas.style.visibility = 'hidden';
@@ -3304,14 +3324,20 @@ export function installEngine(
     },
     getPresentedCamera() {
       const { frameId } = sample;
-      return presentedScene(frameId) ? Object.freeze({ ...presented, frameId }) : null;
+      if (!presentedScene(frameId)) {
+        return null;
+      }
+      if (presentedSnapshot?.frameId !== frameId) {
+        presentedSnapshot = Object.freeze({ ...presented, frameId });
+      }
+      return presentedSnapshot;
     },
     pickPresented(frameId, xCss, yCss) {
       check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
       check(Number.isFinite(xCss) && Number.isFinite(yCss), 'Invalid screen point');
-      const binding = presentedScene(frameId);
       if (
-        !binding ||
+        !shown ||
+        frameId !== sample.frameId ||
         xCss < 0 ||
         yCss < 0 ||
         xCss >= presented.widthCss ||
@@ -3320,7 +3346,12 @@ export function installEngine(
       ) {
         return null;
       }
-      return pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
+      const binding = presentedScene(frameId);
+      if (!binding) {
+        return null;
+      }
+      const hit = pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
+      return presentedIntact(binding, frameId) ? hit : null;
     },
     setPreviews(views) {
       const { token } = active();
@@ -3399,14 +3430,13 @@ export function installEngine(
   try {
     container.append(surface);
     startup?.validate();
-    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize, platform);
+    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     // This first layout is only a storage hint. ResizeObserver still publishes
     // the camera size, and each frame confirms the live layout before drawing.
     const size = surfaceSize.readSize();
     backend = createOwnedWebGL2Backend(
       canvas,
       {
-        isContextLost: platform.isContextLost,
         initialSize: { width: size.width * dpr, height: size.height * dpr },
         // Let the Worker or map supplier start before a color format query
         // can block the caller on a new WebGL context.

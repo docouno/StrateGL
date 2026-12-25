@@ -73,25 +73,11 @@ vi.mock(import('../src/interaction/accessibility.js'), () => ({
 const world = assemblies.compileWorldPack(Prisms);
 const lod = { maxInstances: 10_000 };
 
-class TestContext {
-  readonly NO_ERROR = 0;
-  lost = true;
-
-  getError() {
-    return this.NO_ERROR;
-  }
-
-  isContextLost() {
-    return this.lost;
-  }
-}
-
 it('keeps frame interruption and resolve tracking on the engine-owned backend', () => {
-  const gl = new TestContext();
+  const gl = { isContextLost: () => true };
   for (const create of [webgl.createWebGL2Backend, webgl.createExperimentalLodBackend]) {
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = create(canvas as unknown as HTMLCanvasElement);
-    expect(backend).not.toHaveProperty('canPresent');
     expect(backend).not.toHaveProperty('interruptDraw');
     expect(backend).not.toHaveProperty('enteredResolve');
     expect(backend).not.toHaveProperty('didEnterResolve');
@@ -104,15 +90,17 @@ it('stays disposed when a renderer query disposes the backend', () => {
   const release = vi.spyOn(WebGLRenderer.prototype, 'dispose');
   try {
     const states: string[] = [];
-    const gl = Object.assign(new TestContext(), {
-      lost: false,
+    const gl = {
+      NO_ERROR: 0,
+      getError: () => 0,
+      isContextLost: () => false,
       getExtension(name: string) {
         if (name === 'WEBGL_debug_renderer_info') {
           backend.dispose();
         }
         return null;
       },
-    });
+    };
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement, {
       onStateChange: (state) => states.push(state),
@@ -130,17 +118,21 @@ it('stays disposed when a renderer query disposes the backend', () => {
 it('does not restart shader polling after disposal during a context restore', () => {
   vi.useFakeTimers();
   try {
-    const gl = Object.assign(new TestContext(), {
+    let lost = true;
+    const gl = {
+      NO_ERROR: 0,
+      getError: () => 0,
+      isContextLost: () => lost,
       getExtension(name: string) {
         if (name === 'KHR_parallel_shader_compile') {
           backend.dispose();
         }
         return null;
       },
-    });
+    };
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
     const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement);
-    gl.lost = false;
+    lost = false;
     canvas.dispatchEvent(new Event('webglcontextrestored'));
     expect(backend.state).toBe('disposed');
     expect(vi.getTimerCount()).toBe(0);
@@ -159,20 +151,14 @@ function container(): HTMLElement {
     remove() {}
     setAttribute() {}
     getContext() {
-      return new TestContext();
+      return { isContextLost: () => true };
     }
   }
   const doc = {
     defaultView: {
-      Element,
       HTMLElement: Element,
-      WebGL2RenderingContext: TestContext,
-      SVGLength: class {
-        get value() {
-          return 0;
-        }
-      },
       AbortController,
+      AbortSignal,
       performance,
       matchMedia: () => new EventTarget(),
     },
@@ -180,6 +166,19 @@ function container(): HTMLElement {
   };
   return new Element() as unknown as HTMLElement;
 }
+
+it('validates options and abort signals in minimal DOM realms without SVGLength or WebGL2', async () => {
+  const host = container();
+  expect(() => mount(host, null as unknown as Parameters<typeof mount>[1])).toThrow(RangeError);
+  const { mountAsync } = await import('../src/start.js');
+  await expect(
+    mountAsync(
+      host,
+      { graph: { input: summaryGraph(), version }, lod },
+      AbortSignal.abort(new Error('stopped')),
+    ),
+  ).rejects.toThrow('stopped');
+});
 
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 
@@ -514,9 +513,6 @@ function graphSurface() {
     setTemplate() {},
     setMaterialAtlas() {},
     patchInstances() {},
-    canPresent() {
-      return this.state === 'ready' && !this.contextLost;
-    },
     resizeDrawingBuffer() {
       return false;
     },

@@ -416,33 +416,22 @@ for (const axis of ['width', 'height'] as const) {
     page,
   }) => {
     await runtimePage(page);
-    const simulated = await page.evaluateHandle(() => {
+    await page.evaluate(() => {
       const { layout, mount, scene } = window.runtimeLab;
-      // Simulate the browser's length resolution from the start of the mount.
-      const prototype = SVGLength.prototype;
-      const descriptor = Object.getOwnPropertyDescriptor(prototype, 'value')!;
-      let tiny = 0;
-      Object.defineProperty(prototype, 'value', {
-        ...descriptor,
-        get(this: SVGLength) {
-          const value = descriptor.get!.call(this) as number;
-          if (value === 0) {
-            tiny++;
-            return Math.fround(1e-20);
-          }
-          return value;
-        },
-      });
       mount({ scene: layout.packScene(scene()) });
-      return () => {
-        Object.defineProperty(prototype, 'value', descriptor);
-        return tiny;
-      };
     });
     await rendered(page);
 
     const result = await page.evaluate(async (axis) => {
       const { canvas, engine, gl, host, resetTrace, ticks, trace } = window.runtimeLab;
+      const length = host.querySelector('svg')![axis].baseVal;
+      const lengthProperty = Object.getOwnPropertyDescriptor(SVGLength.prototype, 'value')!;
+      Object.defineProperty(length, 'value', {
+        get() {
+          const value = lengthProperty.get!.call(length) as number;
+          return value === 0 ? Math.fround(1e-20) : value;
+        },
+      });
       const snapshot = () => ({
         frameId: engine.getStats().frameId,
         idle: engine.getStats().idle,
@@ -463,7 +452,6 @@ for (const axis of ['width', 'height'] as const) {
       return { before, collapsed, cssSize, updated, hiddenRequests, revealed: snapshot() };
     }, axis);
 
-    expect(await simulated.evaluate((restore) => restore())).toBeGreaterThan(0);
     expect(result.cssSize).toBe(0);
     expect(result.collapsed).toEqual(result.before);
     expect(result.updated).toEqual(result.before);

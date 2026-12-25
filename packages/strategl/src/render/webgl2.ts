@@ -51,7 +51,6 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
-  canPresent(): boolean;
   didEnterResolve(): boolean;
   interruptDraw(): void;
   /** Main view only, committed with the last successful draw. */
@@ -89,7 +88,6 @@ export interface WebGL2BackendOptions {
 }
 
 interface OwnedBackendOptions extends WebGL2BackendOptions {
-  readonly isContextLost?: WebGL2RenderingContext['isContextLost'] | undefined;
   readonly initialSize?: { width: number; height: number };
   readonly deferTarget?: boolean;
   readonly deferReady?: boolean;
@@ -163,8 +161,6 @@ function createBackend(
   const size = ownsContext ? options.initialSize : undefined;
   const sizeKnown = canPrepare(size);
   const context = pending?.context ?? openContext(canvas, ownsContext, size);
-  const isContextLost = ownsContext ? options.isContextLost : undefined;
-  const deviceLost = (isContextLost ?? context.isContextLost).bind(context);
   pending?.assertLive();
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
@@ -712,9 +708,6 @@ function createBackend(
   };
 
   const scene = {
-    canPresent() {
-      return state === 'ready' && !deviceLost();
-    },
     didEnterResolve() {
       return enteredResolve;
     },

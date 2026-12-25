@@ -42,6 +42,7 @@ import {
   type MapLabel,
   type PickFace,
   type PickResult,
+  type PresentedCamera,
   type PyramidEdgeEnd,
   type PyramidEdgeRequest,
   type PyramidEdgeResult,
@@ -239,7 +240,7 @@ getTransferList(snapshot);
 getTransferList(index);
 
 declare const runtime: Engine;
-const shown = runtime.getPresentedCamera();
+const shown: PresentedCamera | null = runtime.getPresentedCamera();
 if (shown) {
   const projection = createViewportCamera(shown);
   const hit: PickResult | null = runtime.pickPresented(shown.frameId, 10, 20);

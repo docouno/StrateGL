@@ -146,13 +146,26 @@ for (const dpr of [1, 2]) {
               expect(frame.actual).toBeLessThanOrEqual(512);
             }
             const targets = [];
+            const presentedTargets = [];
             for (const { x, y } of await probe.evaluate(({ seam }) => seam())) {
               await page.mouse.move(x, y);
               targets.push(await probe.evaluate(({ state }) => state().hover));
+              presentedTargets.push(
+                await page.evaluate(
+                  ({ x, y }) => {
+                    const engine = window.runtimeLab.engine;
+                    const view = engine.getPresentedCamera();
+                    const hit = view ? engine.pickPresented(view.frameId, x, y) : null;
+                    return hit && 'id' in hit ? hit.id : null;
+                  },
+                  { x, y },
+                ),
+              );
             }
-            expect(targets).toEqual(
-              placement === 'separated' ? ['west', 'west', 'root'] : ['west', 'wing', 'wing'],
-            );
+            const expectedSeam =
+              placement === 'separated' ? ['west', 'west', 'root'] : ['west', 'wing', 'wing'];
+            expect(targets).toEqual(expectedSeam);
+            expect(presentedTargets).toEqual(expectedSeam);
             if (!adaptive) {
               await page.mouse.move(2, 2);
             }
@@ -213,12 +226,30 @@ for (const dpr of [1, 2]) {
             );
             await page.mouse.move(point.x, point.y);
             const frame = await probe.evaluate(({ state }) => state());
+            const presentedHit = await page.evaluate(
+              ({ x, y }) => {
+                const engine = window.runtimeLab.engine;
+                const view = engine.getPresentedCamera()!;
+                return engine.pickPresented(view.frameId, x, y);
+              },
+              { x: point.x, y: point.y },
+            );
             expect(frame).toMatchObject({
               ...selected,
               hover: id,
               hit: { kind: 'node', id, containerId, fragmentId: 'p:' + containerId },
               edgeHighlight: { edgeId: 'Cross', status: 'hidden' },
             });
+            expect(presentedHit).toMatchObject({
+              kind: 'node',
+              id,
+              containerId,
+              fragmentId: 'p:' + containerId,
+              address: frame.hit!.address,
+            });
+            expect(presentedHit!.worldPoint.u).toBeCloseTo(point.u, 2);
+            expect(presentedHit!.worldPoint.v).toBeCloseTo(point.v, 2);
+            expect(presentedHit!.worldPoint.z).toBeCloseTo(mode === 'plan' ? 0 : z);
             expect(frame.hit!.worldPoint.u).toBeCloseTo(point.u, 2);
             expect(frame.hit!.worldPoint.v).toBeCloseTo(point.v, 2);
             expect(frame.hit!.worldPoint.z).toBeCloseTo(mode === 'plan' ? 0 : z);
