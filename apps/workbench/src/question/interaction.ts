@@ -56,7 +56,6 @@ export function connectQuestion(
   let pointer: number | undefined;
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
-  let transforming = false;
 
   let candidate: { frame: Frame; id: string; point: ScreenPoint | null } | undefined;
 
@@ -470,16 +469,34 @@ export function connectQuestion(
   // changing any layout size or submitting a new frame.
   const host = session.host;
   const root = host.parentElement!;
+  const geometrySources = [host, root];
+  // An inherited value can move the host for the duration of a transition
+  // on its parent. Only wait for motion that sends CSS end or cancel events.
+  function moving(element: HTMLElement) {
+    return element.getAnimations().some((animation) => {
+      if (animation.playState !== 'running') {
+        return false;
+      }
+      return (
+        animation instanceof CSSTransition ||
+        (animation instanceof CSSAnimation && animation.effect?.getTiming().iterations !== Infinity)
+      );
+    });
+  }
+  let transforming = geometrySources.some(moving);
   function geometryChanged() {
-    // During a CSS transition the map can slide under the stationary
-    // specimen strip. Withdraw the layer until the coordinates settle.
-    transforming = host.getAnimations().some((animation) => animation.playState === 'running');
+    transforming = geometrySources.some(moving);
     refresh();
   }
   const transform = new MutationObserver(geometryChanged);
-  for (const element of [host, root]) {
+  for (const element of geometrySources) {
     // Attribute selectors can move the host just like a class or inline style.
     transform.observe(element, { attributes: true });
+  }
+  function motionChanged(event: Event) {
+    if (event.target === host || event.target === root) {
+      geometryChanged();
+    }
   }
   for (const event of [
     'transitionrun',
@@ -489,7 +506,7 @@ export function connectQuestion(
     'animationend',
     'animationcancel',
   ]) {
-    host.addEventListener(event, geometryChanged, { signal: abort.signal });
+    root.addEventListener(event, motionChanged, options);
   }
   window.addEventListener('resize', geometryChanged, options);
   const stop = session.watchPresentation(visit, {

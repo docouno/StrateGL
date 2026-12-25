@@ -704,6 +704,37 @@ test('withdraws the action and lines when their source leaves the window', async
   }
 });
 
+test('rechecks the link after a transition inherited from the map parent', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await drag(page, await center(page), { x: 70, y: 175 });
+  await button(page, 'Close panel').click();
+  await waitIdle(page);
+  const prior = await saved(page);
+  const id = (await frame(page)).stats.frameId;
+  await page.addStyleTag({
+    content: `
+      main { font-size: 16px; transition: font-size 120ms linear }
+      main[data-slide] { font-size: 32px }
+      .graph-host { transform: translateX(calc(400px - 25em)) }
+    `,
+  });
+  const action = page.locator('.question-card button');
+  await action.focus();
+  for (const away of [true, false]) {
+    await page.locator('main').evaluate(async (parent, slide) => {
+      parent.toggleAttribute('data-slide', slide);
+      await Promise.all(parent.getAnimations().map((animation) => animation.finished));
+    }, away);
+    await expect(page.locator('.question-lines line')).toHaveCount(away ? 0 : 1);
+    await button(page, 'Assets').focus();
+    await page.keyboard.press('Shift+Tab');
+    expect(await action.evaluate((el) => el === document.activeElement)).toBe(!away);
+    expect(await saved(page)).toEqual(prior);
+    expect((await frame(page)).stats.frameId).toBe(id);
+  }
+});
+
 test('skips the action while dragging behind the drawer or out of the window', async ({ page }) => {
   await enable(page);
   const start = await center(page);

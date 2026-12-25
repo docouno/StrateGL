@@ -44,7 +44,7 @@ The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record u
 
 The card and its SVG lines occupy the same grid cell as the map. This keeps padding on the host outside all three. Scaling the map with CSS moves a placed handle and the line endpoints together. The handle and text keep their size in screen CSS pixels. In either orientation the caption can wrap or move to the other side of the handle. A placed handle stays at the same map point, including when you Tab to the action. If it leaves the window, the card and lines disappear until it returns.
 
-To translate or scale `.graph-host` on an idle map, switch the CSS rule with a class, inline style or attribute on the host or its Workbench parent. Workbench watches both elements so it can update the card without a new map frame. Editing a stylesheet alone can leave the card waiting for the next update.
+To translate or scale `.graph-host` on an idle map, switch the CSS rule with a class, inline style or attribute on the host or its Workbench parent. Workbench watches both elements so it can update the card without a new map frame. During a CSS transition or finite CSS animation on either element, it hides the layer and rechecks the geometry when the motion ends or is cancelled. Editing a stylesheet alone can leave the card waiting for the next update.
 
 **Auto** and **Column** start from the visible part of the map and adjust the position to fit the caption, including its tilt. A status message can wrap beside the card. If the card cannot fit or would cover the only space for feedback, Workbench hides the card and lines until there is room again.
 
