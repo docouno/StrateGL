@@ -73,6 +73,28 @@ test('keeps both ends aligned when tabbing to an action at the viewport edge', a
   await checkLink(page, { x: 1207, y: 674 });
 });
 
+test('keeps the grip at the saved point in a right-to-left host', async ({ page }) => {
+  await enable(page);
+  await linkHall(page);
+  await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
+  await button(page, 'Center').click();
+  await button(page, 'Close panel').click();
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    host.dir = 'rtl';
+  });
+  await checkLink(page, { x: 640, y: 360 });
+  const point = { x: 185, y: 193 };
+  await drag(page, await center(page), point);
+  await checkLink(page, point);
+  const { placement } = await saved(page);
+  if (placement.kind !== 'map') {
+    throw new Error('Expected a point on the map');
+  }
+  const stored = projection(await frame(page)).project(placement.u, placement.v);
+  expect(stored.x).toBeCloseTo(point.x, 1);
+  expect(stored.y).toBeCloseTo(point.y, 1);
+});
+
 test('keeps a placed point on the included edge after zooming far from the origin', async ({
   page,
 }) => {
@@ -660,19 +682,23 @@ test('withdraws the action and lines when their source leaves the window', async
   const prior = await saved(page);
   const host = page.locator('.graph-host');
   const action = page.locator('.question-card button');
-  for (const transform of ['scaleY(0)', 'translateX(-395px)']) {
+  await page.addStyleTag({
+    content: '.graph-host[data-away], [data-away] > .graph-host { transform: translateX(-395px) }',
+  });
+  for (const [element, name, value] of [
+    [host, 'style', 'transform: scaleY(0)'],
+    [host, 'style', 'transform: translateX(-395px)'],
+    [host, 'data-away', ''],
+    [page.locator('main'), 'data-away', ''],
+  ] as const) {
     await action.focus();
-    await host.evaluate((el: HTMLElement, transform) => {
-      el.style.transform = transform;
-    }, transform);
+    await element.evaluate((el, attr) => el.setAttribute(attr.name, attr.value), { name, value });
     await expect(action).not.toBeFocused();
     await expect(page.locator('.question-lines line')).toHaveCount(0);
     await button(page, 'Assets').focus();
     await page.keyboard.press('Shift+Tab');
     await expect(action).not.toBeFocused();
-    await host.evaluate((el: HTMLElement) => {
-      el.style.transform = '';
-    });
+    await element.evaluate((el, attr) => el.removeAttribute(attr), name);
     await expect(page.locator('.question-lines line')).toHaveCount(1);
     expect(await saved(page)).toEqual(prior);
   }

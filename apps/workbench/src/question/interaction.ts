@@ -478,7 +478,8 @@ export function connectQuestion(
   }
   const transform = new MutationObserver(geometryChanged);
   for (const element of [host, root]) {
-    transform.observe(element, { attributeFilter: ['class', 'style'] });
+    // Attribute selectors can move the host just like a class or inline style.
+    transform.observe(element, { attributes: true });
   }
   for (const event of [
     'transitionrun',

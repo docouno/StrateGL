@@ -298,6 +298,7 @@ function QuestionView({
               <div className="question-pin" data-orientation={orientation}>
                 <div
                   className="question-card"
+                  dir="ltr"
                   onClickCapture={(event) => {
                     if (!visit.ownsScene()) {
                       event.preventDefault();
