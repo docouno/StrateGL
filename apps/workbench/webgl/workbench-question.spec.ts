@@ -882,3 +882,36 @@ test('rejects preview updates when the shared scene was replaced externally', as
   await button(page, 'Controls').click();
   await expect(show(page)).toHaveCount(0);
 });
+
+test('revokes the visit on frame when Show question is off and on focused card click after setScene(null)', async ({
+  page,
+}) => {
+  await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+  const plan = await page.evaluateHandle(() => window.appTrace.scene!.diagram!);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await expect(show(page)).not.toBeChecked();
+
+  // External scene replacement with Show question disabled revokes visit on next frame.
+  await plan.evaluate((diagram) => window.appTrace.engine!.setScene(diagram));
+  await expect(show(page)).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+
+  // Reopen shared-corridors, enable question, focus Details button, then revoke externally.
+  await preset.selectOption('prisms-100');
+  await waitIdle(page);
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await show(page).check();
+  await button(page, 'Close panel').click();
+  const details = button(page, 'Check deadlines · Details');
+  await details.focus();
+  await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(page.locator('.question-layer')).toBeHidden();
+  await button(page, 'Controls').click();
+  await expect(show(page)).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+});

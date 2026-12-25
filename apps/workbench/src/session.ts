@@ -218,6 +218,18 @@ export function openSession(
     }
   }
 
+  function notifyPresentationFrame() {
+    if (!presentation) {
+      return;
+    }
+    const { visit, events } = presentation;
+    if (events) {
+      events.frame();
+    } else if (!visit.ownsScene()) {
+      queueMicrotask(() => verifyVisit(visit));
+    }
+  }
+
   function interactionChanged() {
     if (source?.kind === 'diagram') {
       onPlanChange();
@@ -354,6 +366,7 @@ export function openSession(
       return true;
     }
     onPlanChange();
+    notifyPresentationFrame();
     if (!graph && previewBatch) {
       forgetPreviews();
     }
@@ -401,7 +414,14 @@ export function openSession(
         },
       }),
       onFocusChange(event) {
-        presentation?.events?.focusChanged(event);
+        if (presentation) {
+          const { visit, events } = presentation;
+          if (visit.ownsScene()) {
+            events?.focusChanged(event);
+          } else {
+            queueMicrotask(() => verifyVisit(visit));
+          }
+        }
         const { source: origin, next } = event;
         if (
           origin === 'keyboard' &&
@@ -431,7 +451,7 @@ export function openSession(
           return;
         }
         frameListener?.(submittedAt);
-        presentation?.events?.frame();
+        notifyPresentationFrame();
         // An observer can replace the sheet or navigate before we return.
         const current = plan && currentPlan();
         if (
@@ -500,7 +520,7 @@ export function openSession(
         backend = state;
         // A subscriber can dispose the engine between setScene and publication.
         const terminal = state === 'failed' || state === 'disposed';
-        presentation?.events?.frame();
+        notifyPresentationFrame();
         if (source?.kind === 'diagram' && !terminal) {
           sceneFrameId = engine.getStats().frameId;
           publish(source.shown ? { ...source, shown: false } : source);
@@ -1412,7 +1432,7 @@ export function openSession(
       const { interaction } = engine;
       if (interaction.focusedId !== id) {
         const notice = interactionError(() => interaction.setFocus(null));
-        if (!live() || prepared !== owner || (visit && !visit.ownsScene())) {
+        if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
           return false;
         }
         if (notice) {
@@ -1614,7 +1634,12 @@ export function openSession(
     dispose() {
       active = false;
       interactionWatch?.stop();
+      interactionWatch = undefined;
       presentation = null;
+      prepared = null;
+      source = null;
+      pending = null;
+      previewBatch = undefined;
       frameListener = null;
       stateListener = null;
       hud.detach();

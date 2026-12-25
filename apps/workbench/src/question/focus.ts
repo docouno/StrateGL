@@ -35,8 +35,12 @@ export function targetFocus(
   let shown: Destination | null = null;
 
   function cancel(announce = true) {
+    const hadItem = pending?.item !== undefined;
     const interrupted = pending !== null;
     pending = null;
+    if (announce && hadItem) {
+      onPresentedFocus();
+    }
     if (announce && interrupted) {
       notify('Focus cancelled.');
     }
@@ -45,7 +49,11 @@ export function targetFocus(
 
   function fail(attempt: Attempt) {
     if (pending === attempt) {
+      const hadItem = attempt.item !== undefined;
       pending = shown = null;
+      if (hadItem) {
+        onPresentedFocus();
+      }
       notify(attempt.goal ? 'Cannot focus ' + attempt.goal.id + ' here.' : 'Target unavailable.');
     }
   }

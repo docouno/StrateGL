@@ -660,6 +660,7 @@ export function Workbench({
           tools={questionTools}
           footer={questionFooter}
           drawer={drawer}
+          metricsOpen={metricsOpen}
           mapError={Boolean(!inPanel && failureNotice)}
           revealMap={revealMap}
         />

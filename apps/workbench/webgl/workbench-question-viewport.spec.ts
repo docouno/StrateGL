@@ -596,16 +596,15 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
       'getBoundingClientRect',
     )!;
     const origRect = origRectDesc.value as (this: Element) => DOMRect;
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!;
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'offsetHeight',
+    )!;
     const origToggle = pin.toggleAttribute.bind(pin);
     let wroteInFrame = false;
     let readsAfterWrite = 0;
     let writes = 0;
-    const engine = window.appTrace.engine!;
-    const origGetPresented = engine.getPresentedCamera.bind(engine);
-    engine.getPresentedCamera = () => {
-      wroteInFrame = false;
-      return origGetPresented();
-    };
     Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
       configurable: true,
       value(this: Element) {
@@ -615,24 +614,54 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
         return origRect.call(this);
       },
     });
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (wroteInFrame) {
+          readsAfterWrite++;
+        }
+        return origOffsetWidth.get!.call(this) as number;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (wroteInFrame) {
+          readsAfterWrite++;
+        }
+        return origOffsetHeight.get!.call(this) as number;
+      },
+    });
     pin.toggleAttribute = (name: string, force?: boolean) => {
       wroteInFrame = true;
       writes++;
       return origToggle(name, force);
     };
-    return () => {
-      engine.getPresentedCamera = origGetPresented;
-      Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
-      pin.toggleAttribute = origToggle;
-      return { writes, readsAfterWrite };
+    return {
+      beginStep() {
+        wroteInFrame = false;
+      },
+      finish() {
+        Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
+        Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+        pin.toggleAttribute = origToggle;
+        return { writes, readsAfterWrite };
+      },
     };
   });
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
+    await probe.evaluate((p) => p.beginStep());
     await page.evaluate((dx) => window.appTrace.engine!.panBy(dx, 8), i % 2 === 0 ? 15 : -10);
     await waitIdle(page);
   }
-  const result = await probe.evaluate((finish) => finish());
+  for (const factor of [1.15, 0.9]) {
+    await probe.evaluate((p) => p.beginStep());
+    await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
+    await waitIdle(page);
+  }
+  const result = await probe.evaluate((p) => p.finish());
   expect(result.writes).toBeGreaterThanOrEqual(6);
   expect(result.readsAfterWrite).toBe(0);
 });

@@ -80,13 +80,15 @@ export function prepareAnchors(snapshot: SceneSnapshot, world: () => CompiledWor
     const ids = new Array<string>(nodes.entityIndex.length);
     for (let row = 0; row < nodes.entityIndex.length; row++) {
       const node = snapshot.nodes[nodes.entityIndex[row]!]!;
+      const spanU = nodes.spanU[row]!;
+      const spanV = nodes.spanV[row]!;
       ids[row] = node.id;
       anchors.set(node.id, {
-        u: originU + nodes.u[row]!,
-        v: originV + nodes.v[row]!,
+        u: originU + (nodes.u[row]! + spanU / 2),
+        v: originV + (nodes.v[row]! + spanV / 2),
         baseZ: nodes.baseZ[row]!,
-        spanU: nodes.spanU[row]!,
-        spanV: nodes.spanV[row]!,
+        spanU,
+        spanV,
         heightEnvelope: nodes.heightEnvelope[row]!,
         attributes: node.attributes,
       });
@@ -101,7 +103,7 @@ export function prepareAnchors(snapshot: SceneSnapshot, world: () => CompiledWor
       return null;
     }
     const z = frame.camera.mode === 'plan' ? 0 : (anchor.roof ??= roof(anchor, world()));
-    frame.camera.project(anchor.u + anchor.spanU / 2, anchor.v + anchor.spanV / 2, z, scratch);
+    frame.camera.project(anchor.u, anchor.v, z, scratch);
     const { x, y } = scratch;
     if (
       !inside(frame.camera, scratch) ||

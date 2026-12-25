@@ -13,6 +13,7 @@ interface Props {
   tools: HTMLDivElement | null;
   footer: HTMLDivElement | null;
   drawer: 'assets' | 'controls' | 'closed';
+  metricsOpen: boolean;
   mapError: boolean;
   revealMap: (point?: ScreenPoint) => void;
 }
@@ -48,6 +49,7 @@ function QuestionView({
   tools,
   footer,
   drawer,
+  metricsOpen,
   mapError,
   revealMap,
   lines,
@@ -118,7 +120,7 @@ function QuestionView({
 
   useLayoutEffect(() => {
     commands.current?.display(question, lines, drawer === 'assets');
-  }, [question, lines, drawer, mapError]);
+  }, [question, lines, drawer, metricsOpen, mapError]);
 
   // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
@@ -298,7 +300,7 @@ function QuestionView({
   );
 
   const status = (
-    <div className="question-message" data-armed={available.mode ?? undefined}>
+    <div className="question-message">
       {message && <span>{message}</span>}
       {warning === 'invalid' && <div role="alert">Invalid saved question. Edit to replace it.</div>}
       {warning === 'unavailable' && (
@@ -331,6 +333,7 @@ function QuestionView({
                     if (!visit.ownsScene()) {
                       event.preventDefault();
                       event.stopPropagation();
+                      queueMicrotask(() => session.verifyVisit(visit));
                     }
                   }}
                 >

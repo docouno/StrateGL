@@ -1,6 +1,7 @@
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 import {
+  allNodesBox,
   query,
   button,
   show,
@@ -71,8 +72,9 @@ test('updates the displayed endpoints on every frame, including an exact blend t
 }) => {
   await openApp(page, query.replace('motion=reduce', 'motion=allow'));
   await show(page).check();
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await drag(page, box.from, box.to);
   await lines(page).check();
   await waitIdle(page);
   const samples = await page.evaluate(() => {
@@ -245,8 +247,9 @@ test('maps CSS transforms both ways and keeps previews and lost frames out of th
 
 test('discards all stale endpoints when the surface changes during a hit', async ({ page }) => {
   await enable(page);
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await drag(page, box.from, box.to);
   await lines(page).check();
   await button(page, 'Close panel').click();
   await page.mouse.move(400, 200);

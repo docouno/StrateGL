@@ -53,28 +53,18 @@ function cardScreenGeometry(
   const x1 = left ? handle / 2 : width - handle / 2;
   const y0 = -height / 2;
   const y1 = height / 2;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const lx of [x0, x1]) {
-    for (const ly of [y0, y1]) {
-      const sx = pinX + lx * cos - ly * sin;
-      const sy = pinY + lx * sin + ly * cos;
-      if (sx < minX) {
-        minX = sx;
-      }
-      if (sx > maxX) {
-        maxX = sx;
-      }
-      if (sy < minY) {
-        minY = sy;
-      }
-      if (sy > maxY) {
-        maxY = sy;
-      }
-    }
-  }
+  const sx00 = pinX + x0 * cos - y0 * sin;
+  const sy00 = pinY + x0 * sin + y0 * cos;
+  const sx01 = pinX + x0 * cos - y1 * sin;
+  const sy01 = pinY + x0 * sin + y1 * cos;
+  const sx10 = pinX + x1 * cos - y0 * sin;
+  const sy10 = pinY + x1 * sin + y0 * cos;
+  const sx11 = pinX + x1 * cos - y1 * sin;
+  const sy11 = pinY + x1 * sin + y1 * cos;
+  const minX = Math.min(sx00, sx01, sx10, sx11);
+  const maxX = Math.max(sx00, sx01, sx10, sx11);
+  const minY = Math.min(sy00, sy01, sy10, sy11);
+  const maxY = Math.max(sy00, sy01, sy10, sy11);
   const actionOffset = left ? -width / 2 : width / 2;
   return {
     bounds: { left: minX, top: minY, right: maxX, bottom: maxY },
@@ -113,6 +103,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   let lastPinScale = '';
   let lastPinLeft = '';
   let lastPinTop = '';
+  let lastColScale = '';
+  let lastColLeft = '';
+  let lastColTop = '';
+  let lastColWidth = '';
+  let lastColHeight = '';
   let alive = true;
 
   function syncCamera(view: PresentedCamera): ViewportCamera {
@@ -132,7 +127,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       reusableCamera.centerV !== view.centerV ||
       reusableCamera.zoom !== view.zoom
     ) {
-      reusableCamera.flyTo({ centerU: view.centerU, centerV: view.centerV, zoom: view.zoom }, 0);
+      reusableCamera.flyTo(view, 0);
     }
     return reusableCamera;
   }
@@ -350,34 +345,39 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       tilted,
       reverse,
     );
+    const visMin = clientAt(frame, surfaceRect, { x: start, y: top });
+    const visMax = clientAt(frame, surfaceRect, { x: right, y: bottom });
+    const visibleScreen: Area = {
+      left: visMin.x,
+      top: visMin.y,
+      right: visMax.x,
+      bottom: visMax.y,
+    };
     const actionInert =
       drag !== null ||
-      actionCenter.x < 0 ||
-      actionCenter.x >= window.innerWidth ||
-      actionCenter.y < 0 ||
-      actionCenter.y >= window.innerHeight ||
+      !within(visibleScreen, actionCenter) ||
       coveredByChrome(actionCenter, panelRect, hudRect, noticeRect);
 
-    const showColumn = question.column && pinInArea;
     const colLeft = start + 16 * scaleX;
     const colTop = top + 70 * scaleY;
     const colWidth = Math.min(255, Math.max(0, room - 32));
     const colHeight = Math.max(0, height - 140);
-    const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
-    const columnBounds: Area = {
-      left: colScreen.x,
-      top: colScreen.y,
-      right: colScreen.x + colWidth,
-      bottom: colScreen.y + colHeight,
-    };
+    const showColumn = question.column && pinInArea && colWidth > 0 && colHeight > 0;
 
     let hideForFocus = false;
     if (focused) {
       const { x, y } = clientAt(frame, surfaceRect, focused);
       const target: Area = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
-      hideForFocus =
-        (pinInArea && overlaps(target, cardBounds)) ||
-        (showColumn && overlaps(target, columnBounds));
+      hideForFocus = pinInArea && overlaps(target, cardBounds);
+      if (!hideForFocus && showColumn) {
+        const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
+        hideForFocus = overlaps(target, {
+          left: colScreen.x,
+          top: colScreen.y,
+          right: colScreen.x + Math.max(34, colWidth),
+          bottom: colScreen.y + Math.max(34, colHeight),
+        });
+      }
     }
 
     // Run CPU picking BEFORE any DOM writes so surface-size checks read clean layout.
@@ -392,6 +392,12 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
           }
         }
         if (read() !== frame) {
+          ends.clear();
+          linkedFrame = linkedTargets = undefined;
+          if (lines.size) {
+            svg.replaceChildren();
+            lines.clear();
+          }
           return false;
         }
         linkedFrame = frame;
@@ -441,11 +447,30 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     }
     columnPanel.hidden = !showColumn;
     if (showColumn) {
-      columnPanel.style.scale = lastPinScale;
-      columnPanel.style.left = colLeft + 'px';
-      columnPanel.style.top = colTop + 'px';
-      columnPanel.style.width = colWidth + 'px';
-      columnPanel.style.height = colHeight + 'px';
+      const nextColLeft = colLeft + 'px';
+      const nextColTop = colTop + 'px';
+      const nextColWidth = colWidth + 'px';
+      const nextColHeight = colHeight + 'px';
+      if (lastPinScale !== lastColScale) {
+        columnPanel.style.scale = lastPinScale;
+        lastColScale = lastPinScale;
+      }
+      if (nextColLeft !== lastColLeft) {
+        columnPanel.style.left = nextColLeft;
+        lastColLeft = nextColLeft;
+      }
+      if (nextColTop !== lastColTop) {
+        columnPanel.style.top = nextColTop;
+        lastColTop = nextColTop;
+      }
+      if (nextColWidth !== lastColWidth) {
+        columnPanel.style.width = nextColWidth;
+        lastColWidth = nextColWidth;
+      }
+      if (nextColHeight !== lastColHeight) {
+        columnPanel.style.height = nextColHeight;
+        lastColHeight = nextColHeight;
+      }
     }
 
     if (!activeEnds) {
@@ -518,23 +543,65 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     exposed(frame: PresentedFrame, point: ScreenPoint, ignoreOpenDrawer = false) {
       const at = client(frame, point);
       const panelRect = panel.getBoundingClientRect();
-      const navRect = panelNav.getBoundingClientRect();
       const hudRect = hud.getBoundingClientRect();
       const notice = root.querySelector<HTMLElement>(':scope > .workbench-error');
       const noticeRect = notice?.getBoundingClientRect() ?? null;
       const openDrawer = panel.classList.contains('open');
-      if (within(navRect, at) || ((!ignoreOpenDrawer || !openDrawer) && within(panelRect, at))) {
-        return false;
-      }
       if (
-        within(hudRect, at) ||
         (noticeRect !== null && within(noticeRect, at)) ||
         within(brand.getBoundingClientRect(), at) ||
         !session.canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true })
       ) {
         return false;
       }
-      if (ignoreOpenDrawer && openDrawer && within(panelRect, at)) {
+      if (!ignoreOpenDrawer) {
+        if (within(panelRect, at) || within(hudRect, at)) {
+          return false;
+        }
+        const hit = document.elementFromPoint(at.x, at.y);
+        return hit === session.canvas || layer.contains(hit);
+      }
+      // Pre-reveal check: only reject permanent chrome that closing the
+      // drawer and collapsing .perf-hud-metrics cannot uncover.
+      if (!openDrawer) {
+        if (within(panelRect, at)) {
+          return false;
+        }
+      } else {
+        const navRect = panelNav.getBoundingClientRect();
+        const firstTab = panelNav.children[0]?.getBoundingClientRect();
+        const secondTab = panelNav.children[1]?.getBoundingClientRect();
+        const collapsedNav: Area =
+          firstTab && secondTab
+            ? {
+                left:
+                  panelRect.right -
+                  (secondTab.right -
+                    firstTab.left +
+                    2 * Math.max(0, firstTab.left - panelRect.left)),
+                top: panelRect.top,
+                right: panelRect.right,
+                bottom: navRect.bottom,
+              }
+            : navRect;
+        if (within(collapsedNav, at)) {
+          return false;
+        }
+      }
+      let underCollapsibleMetrics = false;
+      if (within(hudRect, at)) {
+        for (const child of hud.children) {
+          if (!within(child.getBoundingClientRect(), at)) {
+            continue;
+          }
+          if (child.classList.contains('perf-hud-metrics')) {
+            underCollapsibleMetrics = true;
+          } else {
+            return false;
+          }
+        }
+      }
+      if ((openDrawer && within(panelRect, at)) || underCollapsibleMetrics) {
         return true;
       }
       const hit = document.elementFromPoint(at.x, at.y);

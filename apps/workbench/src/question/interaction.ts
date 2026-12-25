@@ -104,8 +104,11 @@ export function connectQuestion(
 
   function draw(frame: PresentedFrame) {
     const id = focus.marker(frame.view);
-    const target = id && anchors.exact(frame, id);
-    return view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
+    const target = id ? anchors.exact(frame, id) : null;
+    if (id && !target && view.read() !== frame) {
+      return false;
+    }
+    return view.draw(frame, question, lines, gesture?.drag ?? null, target, assets);
   }
 
   function canEdit(kind: Gesture['kind']) {
@@ -145,10 +148,11 @@ export function connectQuestion(
     if (abort.signal.aborted) {
       return;
     }
-    if (gesture && frame && !matches(frame, gesture)) {
+    const intact = frame && view.read() === frame;
+    if (gesture && intact && !matches(frame, gesture)) {
       mapChanged();
     }
-    const ready = !!frame && draw(frame);
+    const ready = !!intact && draw(frame);
     if (abort.signal.aborted) {
       return;
     }

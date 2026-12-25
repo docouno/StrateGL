@@ -542,18 +542,61 @@ test('closes the drawer based on the projected isometric peak of an elevated tar
     .getByRole('button', { name: 'Isometric' })
     .click();
   await waitIdle(page);
-  // Place the host so the elevated tower peak sits under the right-hand drawer.
+  // Position the host so the map center is below the open drawer (y = 715 > 704),
+  // while the elevated isometric tower peak projects strictly inside the open drawer.
   await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    Object.assign(host.style, { width: '500px', height: '600px', inset: '80px auto auto 730px' });
+    Object.assign(host.style, { width: '500px', height: '600px', inset: '415px auto auto 730px' });
   });
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
     .toBe(500);
+  await waitIdle(page);
+  // Verify the precondition: map center is outside the drawer, but tower's projected
+  // peak after fitting lands inside the drawer.
+  const pre = await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>('.panel.open')!.getBoundingClientRect();
+    const surface = document
+      .querySelector<HTMLElement>('[role="application"]')!
+      .getBoundingClientRect();
+    const centerY = surface.top + surface.height / 2;
+    return {
+      panelBottom: panel.bottom,
+      centerY,
+      centerCovered: centerY >= panel.top && centerY < panel.bottom,
+    };
+  });
+  expect(pre.centerCovered).toBe(false);
   await button(page, 'Focus tower').press('Enter');
   await waitIdle(page);
+  const peak = await nodeCenter(page, 'tower');
+  expect(peak.y).toBeLessThan(pre.panelBottom);
   await expect(page.locator('.question-message')).toHaveText('Focused tower.');
   await expect(page.getByRole('application')).toBeFocused();
   await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('collapses expanded PerfHud metrics when focusing a target behind them', async ({ page }) => {
+  await page.setViewportSize({ width: 440, height: 500 });
+  await linkAll(page);
+  await button(page, 'Performance and state').click();
+  await expect(page.locator('.perf-hud-metrics')).toBeVisible();
+  // Verify the expanded metrics table (not the permanent toggle pill) covers
+  // the map center (220, 250) where Focus hall lands.
+  const pre = await page.evaluate(() => {
+    const metrics = document
+      .querySelector<HTMLElement>('.perf-hud-metrics')!
+      .getBoundingClientRect();
+    const toggle = document.querySelector<HTMLElement>('.perf-hud-toggle')!.getBoundingClientRect();
+    const inRect = (r: DOMRect) => 220 >= r.left && 220 < r.right && 250 >= r.top && 250 < r.bottom;
+    return { inMetrics: inRect(metrics), inToggle: inRect(toggle) };
+  });
+  expect(pre).toEqual({ inMetrics: true, inToggle: false });
+  await button(page, 'Controls').click();
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.perf-hud-metrics')).toBeHidden();
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await expect(page.getByRole('application')).toBeFocused();
 });
 
 test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {

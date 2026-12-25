@@ -460,13 +460,14 @@ test('rejects a middle click on the link while a finger owns the handle', async 
 test('checks capture ownership before a first move or release', async ({ page }) => {
   await enable(page);
   const before = await saved(page);
+  const box = await allNodesBox(page);
   const field = page.locator('.question-field');
   for (const mode of ['drag', 'Place', 'Box select']) {
     const drag = mode === 'drag';
     if (!drag) {
       await button(page, mode).click();
     }
-    const start = drag ? await center(page) : { x: 480, y: 76 };
+    const start = drag ? await center(page) : box.from;
     await page.mouse.move(start.x, start.y);
     await page.mouse.down();
     const captured = await (drag ? marker(page) : field).evaluate((target, transfer) => {
@@ -482,7 +483,7 @@ test('checks capture ownership before a first move or release', async ({ page })
     }, !drag);
     expect(captured).toBe(true);
     if (mode !== 'Place') {
-      await page.mouse.move(780, 650);
+      await page.mouse.move(box.to.x, box.to.y);
       await expect(field).toBeHidden();
       expect(await center(page)).toEqual({ x: 54, y: 100 });
     }
@@ -499,11 +500,12 @@ test('consumes the original click after another button takes capture', async ({ 
   await waitIdle(page);
   await button(page, '+ hall').click();
   const clear = button(page, 'Clear');
+  const box = await allNodesBox(page);
   for (const mode of ['drag', 'Place', 'Box select']) {
     if (mode !== 'drag') {
       await button(page, mode).click();
     }
-    const start = mode === 'drag' ? await center(page) : { x: 480, y: 76 };
+    const start = mode === 'drag' ? await center(page) : box.from;
     await page.mouse.move(start.x, start.y);
     await page.mouse.down();
     if (mode !== 'Place') {
@@ -786,9 +788,10 @@ test('keeps touch capture exclusive and returns the map to one-finger navigation
       expect(await saved(page)).toEqual(moved);
       expect(await center(page)).toEqual(at);
     }
+    const upper = await allNodesBox(page, ['block', 'court', 'tower'], 10);
     await button(page, 'Box select').click();
-    await touch('touchStart', { x: 490, y: 80 });
-    await touch('touchMove', { x: 780, y: 258 });
+    await touch('touchStart', upper.from);
+    await touch('touchMove', upper.to);
     await touch('touchEnd');
     await waitIdle(page);
     expect((await saved(page)).targets).toEqual(['block', 'court', 'tower']);
@@ -882,6 +885,12 @@ test('recovers from a lost pointerup without self-colliding on the same pointer'
   await button(page, '+ hall').click();
   expect((await saved(page)).targets).toEqual(['hall']);
 
+  // Move over Clear first so no intervening pointermove clears the stale entry
+  // before the next pointerdown exercises active.delete(pointerId) directly.
+  const clearBox = (await button(page, 'Clear').boundingBox())!;
+  const clearCenter = { x: clearBox.x + clearBox.width / 2, y: clearBox.y + clearBox.height / 2 };
+  await page.mouse.move(clearCenter.x, clearCenter.y);
+
   // Simulate a lost mouse release (pointerdown without matching pointerup).
   await page.evaluate(() => {
     window.dispatchEvent(
@@ -896,8 +905,9 @@ test('recovers from a lost pointerup without self-colliding on the same pointer'
     );
   });
 
-  // Subsequent normal click on Clear with the same mouse pointer must succeed.
-  await button(page, 'Clear').click();
+  // Subsequent direct press on Clear with the same mouse pointer must succeed.
+  await page.mouse.down();
+  await page.mouse.up();
   expect((await saved(page)).targets).toEqual([]);
   // Subsequent drag of the handle must also succeed.
   const dest = { x: 340, y: 240 };
