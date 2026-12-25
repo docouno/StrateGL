@@ -923,6 +923,8 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
   let emitState: ((state: RenderBackendState) => void) | undefined;
   let emitSource: ((source: unknown) => void) | undefined;
   let batchFailAndSource = false;
+  let applyMode: 'none' | 'lost-then-throw-queue' | 'unavailable-and-throw' = 'none';
+  let applyStep = 0;
   let backendState: RenderBackendState = 'ready';
   const surface = document.createElement('div');
   surface.tabIndex = 0;
@@ -954,7 +956,26 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
       specimenSource: { nodes: [], landmarks: [] },
       hasPlacement: false,
       ownsActiveScene: () => true,
-      apply() {},
+      apply() {
+        if (applyMode === 'lost-then-throw-queue') {
+          applyStep++;
+          if (applyStep === 1) {
+            // Queue a second settings change while applying.current === true so iteration 1 arms
+            // restorePlacementFocus and iteration 2 triggers flushSync('lost') + throws.
+            history.replaceState(null, '', '?scene=prisms-100&drawer=controls&mode=plan');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+            return;
+          }
+          applyMode = 'none';
+          emitState!('lost');
+          throw new Error('queued apply failed');
+        }
+        if (applyMode === 'unavailable-and-throw') {
+          applyMode = 'none';
+          emitSource!({ kind: 'unavailable', error: 'scene lost during apply' });
+          throw new Error('scene lost during apply');
+        }
+      },
       setPreviews(views: unknown[]) {
         if (views.length > 0 && batchFailAndSource) {
           batchFailAndSource = false;
@@ -1005,6 +1026,42 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     surface.removeAttribute('tabindex');
     const closeBtn = screen.getByRole('button', { name: 'Close panel' });
     fireEvent.click(closeBtn);
+    expect(document.activeElement).toBe(controls);
+
+    // 4. Intervening flushSync('lost') during applying.current === true must NOT disarm
+    //    restorePlacementFocus before applyPending's finally setSettings unmounts Assets.
+    act(() => {
+      emitSource!({ kind: 'placed', routes: [] });
+      emitState!('ready');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Assets' }));
+    const projection4 = await screen.findByLabelText('Preview projection');
+    projection4.focus();
+    expect(document.activeElement).toBe(projection4);
+    applyMode = 'lost-then-throw-queue';
+    applyStep = 0;
+    act(() => {
+      history.replaceState(null, '', '?scene=prisms-100&drawer=controls');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(applyStep).toBe(2);
+    expect(document.activeElement).toBe(controls);
+
+    // 5. Failing applyPending that emits a batched 'unavailable' source while focus is inside
+    //    SOURCE_CONTROLS must still restore focus to Controls when React commits unmount.
+    act(() => {
+      emitSource!({ kind: 'placed', routes: [] });
+      emitState!('ready');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Assets' }));
+    const projection5 = await screen.findByLabelText('Preview projection');
+    projection5.focus();
+    expect(document.activeElement).toBe(projection5);
+    applyMode = 'unavailable-and-throw';
+    act(() => {
+      history.replaceState(null, '', '?scene=prisms-100&drawer=assets&mode=plan');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     expect(document.activeElement).toBe(controls);
 
     const flushSyncWarnings = errorSpy.mock.calls.filter((args) =>

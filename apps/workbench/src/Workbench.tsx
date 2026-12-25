@@ -490,7 +490,6 @@ export function Workbench({
               }
             } else {
               if (
-                !applying.current &&
                 changed &&
                 next.kind !== 'placed' &&
                 next.kind !== 'diagram' &&

@@ -909,7 +909,7 @@ export function createInteractionControllerWithLifetime(
         return;
       }
       if (isWaitingScene()) {
-        if (!dirtySubscribe) {
+        if (!dirtySubscribe || !accessibilityListeners.size) {
           return;
         }
         const wasDraining = draining;
@@ -994,7 +994,7 @@ export function createInteractionControllerWithLifetime(
           try {
             if (accessibilityListeners.size === 1) {
               const refresh = accessibilityListeners.values().next().value!;
-              if (skipped?.get(refresh) !== revision && !skippedInWaiting(refresh)) {
+              if (skipped?.get(refresh) !== revision) {
                 runDrained(refresh, rejectScene);
               }
             } else if (accessibilityListeners.size > 1) {

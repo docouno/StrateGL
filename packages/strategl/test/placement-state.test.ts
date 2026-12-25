@@ -704,3 +704,27 @@ it('normalizes negative-zero initial revision to positive zero', () => {
   expect(Object.is(model.revision, 0)).toBe(true);
   expect(Object.is(model.save().revision, 0)).toBe(true);
 });
+
+it('floors slotAt coordinates before subtracting grid origin on grids straddling zero', () => {
+  // Build a wide grid starting at origin.u = -102 (grid.u = -101, columns >= 55) so u = -1
+  // is a valid slot cell ([-1, 0)) while [-2, -1) is a routing gap straddling zero.
+  const layout = layoutGraph(
+    {
+      containers: [root],
+      nodes: Array.from({ length: 4000 }, (_, i) => ({ id: String(i), containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    },
+    { origin: { u: -102, v: -102 } },
+  );
+  const model = createPlacement(validate(layout), baseKey);
+  const sampleV = -100.5;
+  // Strictly inside gap [-2, -1) yet (-1 - 1e-15) - (-101) rounds to 100 in Float64:
+  expect(model.slotAt('0', -1 - 1e-15, sampleV)).toBeNull();
+  // Strictly inside slot [-1, 0) yet (-1e-15) - (-101) rounds to 101 in Float64:
+  expect(model.slotAt('0', -1e-15, sampleV)).toEqual({
+    explicitContainerId: 'root',
+    localU: 101,
+    localV: 1,
+  });
+});

@@ -411,13 +411,35 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  const handle = attachRuntimeAccessibility(surface, options);
+  const handle = createAccessibility(surface, options, false);
   return { dispose: () => handle.dispose() };
 }
 
 export function attachRuntimeAccessibility(
   surface: Surface,
   options: RuntimeAccessibilityOptions,
+  keys?: SurfaceKeys,
+  explicitReceiver?: object,
+  onAttach?: (handle: RuntimeAccessibilityHandle) => void,
+  nodeName?: (id: string) => string | undefined,
+  cancelPlacement?: () => boolean,
+): RuntimeAccessibilityHandle {
+  return createAccessibility(
+    surface,
+    options,
+    true,
+    keys,
+    explicitReceiver,
+    onAttach,
+    nodeName,
+    cancelPlacement,
+  );
+}
+
+function createAccessibility(
+  surface: Surface,
+  options: RuntimeAccessibilityOptions,
+  runtime: boolean,
   keys?: SurfaceKeys,
   explicitReceiver?: object,
   onAttach?: (handle: RuntimeAccessibilityHandle) => void,
@@ -444,7 +466,7 @@ export function attachRuntimeAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
-  const deferDescription = onAttach && options.deferDescription;
+  const deferDescription = runtime ? options.deferDescription : undefined;
   const fallbackName = (target: FocusTargetInfo) =>
     (target.kind === 'node' ? nodeName?.(target.id) : undefined) ?? defaultDescription(target);
   const displayName = (target: FocusTargetInfo): string => {
@@ -943,6 +965,7 @@ export function attachRuntimeAccessibility(
       }
       return;
     }
+    const descriptionFailed = Boolean(failure);
     if (target && failure) {
       name = fallbackName(target);
     }
@@ -1065,7 +1088,7 @@ export function attachRuntimeAccessibility(
     // Only confirm a delta after both formatters have seen the same state.
     // In particular, keep the previous set intact through a nested setScene.
     pendingFocus = false;
-    activeDomDirty = !!failure;
+    activeDomDirty = descriptionFailed;
     if (changedSelection) {
       if (nextSelection.length === 0) {
         selectedIds.clear();

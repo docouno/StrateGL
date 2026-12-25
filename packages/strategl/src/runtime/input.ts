@@ -678,7 +678,7 @@ export function attachRuntimeInput(
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
       if (settle === 'ack') {
-        if (proposalSample === hoverSample) {
+        if (!proposalPreserved && proposalSample === hoverSample) {
           clearProposal();
         }
         if (id === undefined) {
@@ -709,13 +709,13 @@ export function attachRuntimeInput(
       } else if (settle === 'sync') {
         if (
           proposalSample === -1 ||
-          proposalSample === hoverSample ||
+          (!proposalPreserved && proposalSample === hoverSample) ||
           previewSample === hoverSample ||
           (proposalPreserved && id !== proposalTarget)
         ) {
           settledHoverSample = hoverSample;
         } else if (settledHoverSample === hoverSample && id === proposalTarget) {
-          settledHoverSample = proposalSample;
+          settledHoverSample = -1;
         }
         clearProposal();
       } else if (publishingSample !== -1) {

@@ -1,7 +1,6 @@
 import { check, forEachDense, isPlainObject, own } from '../guards.js';
 import type { LayoutLeaf, Point } from './model.js';
 import { routingSlot } from './route-index.js';
-import { SLOT_PITCH } from './shelves.js';
 import type { ValidatedSnapshotStructure } from './validate-snapshot.js';
 
 /** Lower corner in world units relative to the explicit owner's primary fragment. */
@@ -175,10 +174,6 @@ function slotIndex(field: Field, slot: NodeSlot): number {
   return routingSlot(field.grid, point.u, point.v);
 }
 
-function insideUnit(offset: number, count: number): boolean {
-  return offset >= 0 && offset < count * SLOT_PITCH && offset % SLOT_PITCH < 1;
-}
-
 /** Requires captured targets and fully validated routing geometry, even without a visible route. */
 export function createPlacement(
   validated: ValidatedSnapshotStructure,
@@ -253,12 +248,9 @@ export function createPlacement(
     }
     const { explicitContainerId } = original(nodeId);
     const { grid, origin } = fields.get(explicitContainerId)!;
-    const du = u - grid.u;
-    const dv = v - grid.v;
-    if (!insideUnit(du, grid.columns) || !insideUnit(dv, grid.rows)) {
-      return null;
-    }
-    return localSlot(explicitContainerId, origin, grid.u + Math.floor(du), grid.v + Math.floor(dv));
+    const cu = Math.floor(u);
+    const cv = Math.floor(v);
+    return routingSlot(grid, cu, cv) >= 0 ? localSlot(explicitContainerId, origin, cu, cv) : null;
   }
 
   function destination(nodeId: string, slot: NodeSlot): PlacementReason | null {

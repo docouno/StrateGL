@@ -1924,6 +1924,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     doc.activeElement = surface;
     surface.ownerDocument = doc;
     let canPickFlag = true;
+    let coveredFlag = false;
     let viewFlag: typeof camera | null = camera;
     const { controller, presentation } = createInteractionControllerWithLifetime(
       {
@@ -1977,7 +1978,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
         canResolve: () => canPickFlag,
         canPick: () => canPickFlag,
         previews: {
-          contains: () => false,
+          contains: () => coveredFlag,
           exposedPixel: (x, y, _c, out) => {
             out.x = x;
             out.y = y;
@@ -2028,6 +2029,9 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       dispatchPointer,
       setCanPick(value: boolean) {
         canPickFlag = value;
+      },
+      setCovered(value: boolean) {
+        coveredFlag = value;
       },
       setView(value: typeof camera | null) {
         viewFlag = value;
@@ -2200,6 +2204,97 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     } finally {
       extH0.input.dispose();
     }
+  }
+
+  // 4i. Stationary pointer (proposalSample === hoverSample) returning to hoveredId via camera pan
+  //     or DOM/preview cover preserves proposalTarget across delayed sync({ hover: 'n1' }) and
+  //     intervening no-op acks, while unrelated sync({ hover: 'n2' }) stays settled at 0 FPS.
+  for (const withAck of [false, true] as const) {
+    const extI0 = mountExtended({ controlled: true, initialHover: 'n0' });
+    try {
+      const p0 = extI0.pt('n0');
+      const p1 = extI0.pt('n1');
+      extI0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+      // Pan 'n0' underneath the stationary pointer (hoverSample stays unchanged).
+      extI0.camera.panBy(p1.x - p0.x, p1.y - p0.y);
+      const hitBack = extI0.input.prepareHover(extI0.camera, 'full', false);
+      expect(hitBack && hitBack.kind === 'node' ? hitBack.id : null).toBe('n0');
+      expect(extI0.presentation.prepare(undefined, hitBack)).not.toBe(false);
+      extI0.presentation.commit();
+      extI0.input.commitHover();
+      expect(extI0.input.hoverPending).toBe(false);
+      if (withAck) {
+        extI0.controller.sync({ hover: 'n0' });
+      }
+      // Delayed acceptance of stale 'n1' must un-settle and re-probe 'n0' on the next frame.
+      extI0.controller.sync({ hover: 'n1' });
+      expect(extI0.input.hoverPending).toBe(true);
+      const hitProbe = extI0.input.prepareHover(extI0.camera, 'full', false);
+      expect(hitProbe && hitProbe.kind === 'node' ? hitProbe.id : null).toBe('n0');
+      expect(extI0.presentation.prepare(undefined, hitProbe)).not.toBe(false);
+      extI0.presentation.commit();
+      extI0.input.commitHover();
+      expect(extI0.input.hoverPending).toBe(false);
+    } finally {
+      extI0.input.dispose();
+    }
+  }
+
+  // Stationary pointer covered by a preview/overlay while initialHover === null:
+  const extI1 = mountExtended({ controlled: true });
+  try {
+    const p1 = extI1.pt('n1');
+    extI1.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI1.setCovered(true);
+    extI1.input.flush(true);
+    expect(extI1.input.hoverPending).toBe(false);
+    extI1.controller.sync({ hover: 'n1' });
+    expect(extI1.input.hoverPending).toBe(true);
+    expect(extI1.input.prepareHover(extI1.camera, 'full', false)).toBeNull();
+    extI1.input.discardHover();
+  } finally {
+    extI1.input.dispose();
+  }
+
+  // Negative control: stationary return + unrelated sync({ hover: 'n2' }) stays settled at 0 FPS.
+  const extI2 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extI2.pt('n0');
+    const p1 = extI2.pt('n1');
+    extI2.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI2.camera.panBy(p1.x - p0.x, p1.y - p0.y);
+    const hitBack = extI2.input.prepareHover(extI2.camera, 'full', false);
+    expect(extI2.presentation.prepare(undefined, hitBack)).not.toBe(false);
+    extI2.presentation.commit();
+    extI2.input.commitHover();
+    extI2.controller.sync({ hover: 'n2' });
+    expect(extI2.input.hoverPending).toBe(false);
+  } finally {
+    extI2.input.dispose();
+  }
+
+  // syncProposal preservation branch: stale proposal 'n1' -> no-op ack sets proposed='n0' ->
+  // frame probes 'n0' (!needsHover -> commitHover -> syncProposal sets proposalPreserved=true) ->
+  // unsettled move onto 'n2' -> unrelated sync({ hover: 'n2' }) settles at 0 FPS.
+  const extI3 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extI3.pt('n0');
+    const p1 = extI3.pt('n1');
+    const p2 = extI3.pt('n2');
+    extI3.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extI3.setCanPick(false);
+    extI3.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    extI3.controller.sync({ hover: 'n0' });
+    extI3.setCanPick(true);
+    expect(extI3.input.prepareHover(extI3.camera, 'full', false)).toBeUndefined();
+    extI3.input.commitHover();
+    extI3.setCanPick(false);
+    extI3.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extI3.input.hoverPending).toBe(true);
+    extI3.controller.sync({ hover: 'n2' });
+    expect(extI3.input.hoverPending).toBe(false);
+  } finally {
+    extI3.input.dispose();
   }
 
   // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (report),
@@ -2426,4 +2521,35 @@ it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso cor
     undefined,
   );
   expect(visible).toBe(true);
+
+  // Symmetric top-edge case: bottom corner at (bottomX = 99.8, bottom = 0.3) has span 0.8 <= 1
+  // and middle = 99.6 !== bottomX; exposing only the bottomX sliver proves column(bottomX)
+  // succeeds where bottom - 0.5 (-0.2) would lie above y = 0.
+  const u1 = u + page.geometry[base + 3]!;
+  const v1 = v + page.geometry[base + 4]!;
+  const z0 = page.geometry[base + 2]!;
+  const deltaBottom = probeCam.unproject(99.8, 0.3, z0, { u: 0, v: 0, z: 0 });
+  const topEdgeCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: chunk.origin[0]! + u1 - deltaBottom.u,
+    centerV: chunk.origin[1]! + v1 - deltaBottom.v,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const visibleBottomCorner = visibleNode(
+    topEdgeCam,
+    chunk,
+    row,
+    entry,
+    'coarse',
+    (x, y) => {
+      if (x < 99.75 || x > 99.85 || y <= 0) {
+        return null;
+      }
+      return { x, y, marginX: 0.01, marginY: 0.01 };
+    },
+    undefined,
+  );
+  expect(visibleBottomCorner).toBe(true);
 });
