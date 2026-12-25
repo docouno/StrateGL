@@ -131,12 +131,12 @@ function visibleCellRuns(
   margin: number,
   useCellHeight = false,
 ): boolean {
-  if (!intersects(camera, cell.bounds, margin)) {
-    return false;
-  }
   const { centerU, centerV } = camera;
   const { runs, blockHeight, peakOffset } = cell;
   const topZ = useCellHeight ? cell.bounds.maxHeightZ : blockHeight;
+  if (!intersects(camera, cell.bounds, margin, topZ)) {
+    return false;
+  }
   let row = 0;
   for (let i = 0; i < runs.length; i += RUN_STRIDE) {
     const baseV = originV + runs[i + 1]!;
@@ -177,33 +177,8 @@ function visibleSummaryRuns(
   return false;
 }
 
-export function visibleSummary(
-  camera: CameraView,
-  region: SummaryRegion,
-  raisedPortZ?: (rank: number) => number,
-): boolean {
-  const { peak, fragment, cells } = region;
-  if (peak !== null) {
-    const { centerU, centerV } = camera;
-    const height = raisedPortZ
-      ? Math.max(peak.heightEnvelope, raisedPortZ(peak.rank))
-      : peak.heightEnvelope;
-    if (
-      intersectsLocal(
-        camera,
-        0,
-        peak.u - centerU,
-        peak.v - centerV,
-        0,
-        peak.u + peak.spanU - centerU,
-        peak.v + peak.spanV - centerV,
-        height,
-      )
-    ) {
-      return true;
-    }
-  }
-  return visibleSummaryRuns(camera, fragment.u, fragment.v, cells, 0, true);
+export function visibleSummaryBlocks(camera: CameraView, region: SummaryRegion): boolean {
+  return visibleSummaryRuns(camera, region.fragment.u, region.fragment.v, region.cells, 0, false);
 }
 
 /** 0 = nothing visible, 1 = proven member visible, 2 = promoted peak visible.

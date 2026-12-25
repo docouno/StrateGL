@@ -819,3 +819,88 @@ it('shows Could not apply settings when switching away from a revoked Mermaid sh
     history.replaceState(null, '', original);
   }
 });
+
+it('recovers focus to Controls without flushSync warnings when Assets layout preview upload fails backend', async () => {
+  const original = location.href;
+  const restoreLayout = stubPlacementLayout();
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 240,
+    bottom: 80,
+    width: 240,
+    height: 80,
+    toJSON: () => ({}),
+  });
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let emitState: ((state: RenderBackendState) => void) | undefined;
+  let failOnNextPreview = false;
+  let triggeredFailure = false;
+  const surface = document.createElement('div');
+  surface.tabIndex = 0;
+  openSessionMock.mockImplementation((host, _initial, _hud, onState, onSource) => {
+    emitState = onState;
+    host.append(surface);
+    onState('ready');
+    onSource({ kind: 'placed', routes: [] });
+    return {
+      engine: {
+        getStats: () => ({ state: triggeredFailure ? 'failed' : 'ready' }),
+        specimens: [
+          {
+            id: 'prism',
+            roles: ['node'],
+            assembly: 'prism',
+            variant: 'node',
+            stage: 'base',
+            footprint: [1, 1],
+            heightEnvelope: 1,
+          },
+        ],
+      },
+      surface,
+      specimenSource: { nodes: [], landmarks: [] },
+      hasPlacement: false,
+      ownsActiveScene: () => true,
+      apply() {},
+      setPreviews(views: unknown[]) {
+        if (views.length > 0 && failOnNextPreview) {
+          failOnNextPreview = false;
+          triggeredFailure = true;
+          emitState!('failed');
+        }
+      },
+      subscribeFrame: () => () => {},
+      subscribeState: () => () => {},
+      dispose() {
+        surface.remove();
+      },
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=prisms-100&drawer=assets');
+    render(<Workbench />);
+    const projection = await screen.findByLabelText('Preview projection');
+    projection.focus();
+    expect(document.activeElement).toBe(projection);
+
+    failOnNextPreview = true;
+    fireEvent.change(projection, { target: { value: 'plan' } });
+
+    expect(triggeredFailure).toBe(true);
+    const controls = screen.getByRole('button', { name: 'Controls' });
+    expect(screen.queryByLabelText('Preview projection')).toBeNull();
+    expect(document.activeElement).toBe(controls);
+    const flushSyncWarnings = errorSpy.mock.calls.filter((args) =>
+      args.some((arg) => String(arg).includes('flushSync')),
+    );
+    expect(flushSyncWarnings).toEqual([]);
+  } finally {
+    errorSpy.mockRestore();
+    rectSpy.mockRestore();
+    restoreLayout();
+    history.replaceState(null, '', original);
+  }
+});

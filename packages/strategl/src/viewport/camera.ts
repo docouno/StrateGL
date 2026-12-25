@@ -55,6 +55,11 @@ export type CameraView = Pick<
   'mode' | 'centerU' | 'centerV' | 'zoom' | 'widthCss' | 'heightCss'
 >;
 
+/** Projected CSS length of an axial ground step for a raw CameraView. */
+export function cellPitch(camera: CameraView, extent = 1): number {
+  return extent * (camera.mode === 'plan' ? camera.zoom : (camera.zoom / 2) * Math.sqrt(1.25));
+}
+
 /** Use a local origin when a fractional hit would round into a neighboring
  * cell at a large absolute coordinate. */
 export function unprojectView(

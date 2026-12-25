@@ -3713,23 +3713,31 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
         };
       }
       // syncLostRestoredMutate: webglcontextlost + webglcontextrestored both fire synchronously
-      // inside mutate() (coalescing stateNotification 'lost' -> 'pending'); flushBackendState()
-      // must flush deferredPackFlush on 'pending' as well as 'lost'.
+      // inside non-pack mutatePages (coalescing stateNotification 'lost' -> 'pending');
+      // flushBackendState() must flush deferredPackFlush on 'pending' as well as 'lost'.
       let coalesced = false;
-      Object.defineProperty(gl13, 'isContextLost', {
+      const realGetError13 = gl13.getError.bind(gl13);
+      Object.defineProperty(gl13, 'getError', {
         configurable: true,
         value() {
           if (!coalesced) {
             coalesced = true;
-            delete (gl13 as unknown as Record<string, unknown>).isContextLost;
+            delete (gl13 as unknown as Record<string, unknown>).getError;
             canvas13.dispatchEvent(new Event('webglcontextlost'));
             canvas13.dispatchEvent(new Event('webglcontextrestored'));
           }
-          return realLost13();
+          return realGetError13();
         },
       });
-      local13.setWorldPack(api.Prisms);
-      delete (gl13 as unknown as Record<string, unknown>).isContextLost;
+      local13.setPreviews([
+        {
+          key: 'p',
+          specimenId: local13.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: { x: 0, y: 0, width: 32, height: 32 },
+        },
+      ]);
+      delete (gl13 as unknown as Record<string, unknown>).getError;
       const stateAfter = local13.getStats().state;
       const active13 = box13.querySelector('[aria-activedescendant]');
       const pos13 = active13
@@ -3899,6 +3907,285 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       labelCollapsed: 'A:c0',
       labelBefore: 'A:c0',
       labelOffline: 'B:n5',
+    },
+  });
+});
+
+test('handles sync lost-to-pending context checks, reentrant dispose preview flush, and presented-view placement seams', async ({
+  page,
+}) => {
+  await placementPage(page);
+  const result = await page.evaluate(async () => {
+    const { api, layout, host, step } = window.runtimeLab;
+    const ticks = (n: number) =>
+      new Promise<void>((resolve) => {
+        let left = n;
+        const next = () => {
+          if (--left <= 0) {
+            resolve();
+          } else {
+            setTimeout(next, 16);
+          }
+        };
+        setTimeout(next, 16);
+      });
+
+    // 1. Presented-camera / pickPresented / flyToEntity seam across placement.move() and undo().
+    const seamBox = document.createElement('div');
+    seamBox.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:260px;';
+    host.parentElement!.append(seamBox);
+    const seamSnap = layout.packScene(
+      layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [
+            { id: 'n0', containerId: 'root' },
+            { id: 'n1', containerId: 'root' },
+          ],
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 4 },
+      ),
+    );
+    const seamEngine = api.mount(seamBox, {
+      scene: seamSnap,
+      viewMode: 'plan',
+      reducedMotion: true,
+      placement: { baseKey: 'seam-presented', canMove: () => true },
+    });
+    for (let i = 0; i < 60 && seamEngine.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    step();
+    step();
+    const editor = seamEngine.placement!;
+    const beforePlace = editor.get('n0')!;
+    const dest = {
+      explicitContainerId: 'root',
+      localU: beforePlace.slot.localU,
+      localV: beforePlace.slot.localV + 2,
+    };
+    const view1 = seamEngine.getPresentedCamera()!;
+    const cam1 = api.createViewportCamera(view1);
+    const oldTarget = seamEngine.interaction.getTarget('n0')!.bounds;
+    const oldCenter = {
+      u: (oldTarget.minU + oldTarget.maxU) / 2,
+      v: (oldTarget.minV + oldTarget.maxV) / 2,
+    };
+    const oldPt1 = cam1.project(oldCenter.u, oldCenter.v, 0, { x: 0, y: 0 });
+    const hitBeforeMove = seamEngine.pickPresented(view1.frameId, oldPt1.x, oldPt1.y);
+
+    const moved = editor.move('n0', dest);
+    const viewRightAfterMove = seamEngine.getPresentedCamera();
+    const pickRightAfterMove = seamEngine.pickPresented(view1.frameId, oldPt1.x, oldPt1.y);
+    step();
+    step();
+    const view2 = seamEngine.getPresentedCamera()!;
+    const cam2 = api.createViewportCamera(view2);
+    const newTarget = seamEngine.interaction.getTarget('n0')!.bounds;
+    const newCenter = {
+      u: (newTarget.minU + newTarget.maxU) / 2,
+      v: (newTarget.minV + newTarget.maxV) / 2,
+    };
+    const newPt2 = cam2.project(newCenter.u, newCenter.v, 0, { x: 0, y: 0 });
+    const oldPt2 = cam2.project(oldCenter.u, oldCenter.v, 0, { x: 0, y: 0 });
+    const hitNewAfterMove = seamEngine.pickPresented(view2.frameId, newPt2.x, newPt2.y);
+    const hitOldAfterMove = seamEngine.pickPresented(view2.frameId, oldPt2.x, oldPt2.y);
+
+    const flewToMoved = seamEngine.flyToEntity('n0', { durationMs: 0 });
+    step();
+    step();
+    const viewFly = seamEngine.getPresentedCamera()!;
+    const flyDist = Math.hypot(viewFly.centerU - newCenter.u, viewFly.centerV - newCenter.v);
+
+    const undid = moved.ok ? editor.undo(moved.transaction) : { ok: false as const };
+    const viewRightAfterUndo = seamEngine.getPresentedCamera();
+    seamEngine.flyTo({ centerU: view1.centerU, centerV: view1.centerV, zoom: view1.zoom }, 0);
+    step();
+    step();
+    const view3 = seamEngine.getPresentedCamera()!;
+    const cam3 = api.createViewportCamera(view3);
+    const oldPt3 = cam3.project(oldCenter.u, oldCenter.v, 0, { x: 0, y: 0 });
+    const hitOldAfterUndo = seamEngine.pickPresented(view3.frameId, oldPt3.x, oldPt3.y);
+    seamEngine.dispose();
+    seamBox.remove();
+
+    // 2. Reentrant dispose() inside mutate() (via onInstall during setScene) must flush
+    //    deferred onPreview(null) before dispose() returns.
+    const dispBox = document.createElement('div');
+    dispBox.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:260px;';
+    host.parentElement!.append(dispBox);
+    const dispSnapA = layout.packScene(
+      layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n0', containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 2 },
+      ),
+      { geometryRevision: 1 },
+    );
+    const dispSnapB = layout.packScene(
+      layout.layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n0', containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 2 },
+      ),
+      { geometryRevision: 2 },
+    );
+    const previewEvents: (string | null)[] = [];
+    const dispEngine = api.mount(dispBox, {
+      scene: dispSnapA,
+      viewMode: 'plan',
+      reducedMotion: true,
+      placement: {
+        baseKey: 'disp-a',
+        canMove: () => true,
+        onPreview(p) {
+          previewEvents.push(p ? (p.reason ?? 'ok') : null);
+        },
+      },
+    });
+    for (let i = 0; i < 60 && dispEngine.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    step();
+    step();
+    const beganDisp = dispEngine.placement!.begin('n0').ok;
+    let sawNullBeforeDisposeReturned = false;
+    dispEngine.setScene(dispSnapB, {
+      placement: {
+        baseKey: 'disp-b',
+        canMove: () => true,
+        onInstall() {
+          previewEvents.length = 0;
+          dispEngine.dispose();
+          sawNullBeforeDisposeReturned = previewEvents.at(-1) === null;
+        },
+      },
+    });
+    dispBox.remove();
+
+    // 3. Synchronous webglcontextlost + webglcontextrestored (state 'ready' -> 'pending') inside
+    //    gl.isContextLost() during publishPendingScene (after onInstall) must publish offline
+    //    (not online) while backend is 'pending'.
+    const pendBox = document.createElement('div');
+    pendBox.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:260px;';
+    host.parentElement!.append(pendBox);
+    const describedPend: string[] = [];
+    const pendEngine = api.mount(pendBox, {
+      scene: dispSnapA,
+      viewMode: 'plan',
+      reducedMotion: true,
+      accessibility: {
+        describeTarget(target) {
+          describedPend.push(target.id);
+          return 'Pend:' + target.id;
+        },
+      },
+      placement: { baseKey: 'pend-a', canMove: () => true },
+    });
+    for (let i = 0; i < 60 && pendEngine.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    step();
+    step();
+    pendEngine.interaction.setFocus('n0');
+    const pendCanvas = pendBox.querySelector('canvas')!;
+    const pendGl = pendCanvas.getContext('webgl2')!;
+    const realPendLost = pendGl.isContextLost.bind(pendGl);
+    let pendSubs = 0;
+    const stopPend = pendEngine.interaction.subscribe(() => {
+      pendSubs++;
+    });
+    describedPend.length = 0;
+    let flippedToPending = false;
+    pendEngine.setScene(dispSnapB, {
+      placement: {
+        baseKey: 'pend-b',
+        canMove: () => true,
+        onInstall() {
+          Object.defineProperty(pendGl, 'isContextLost', {
+            configurable: true,
+            value() {
+              if (!flippedToPending) {
+                flippedToPending = true;
+                delete (pendGl as unknown as Record<string, unknown>).isContextLost;
+                pendCanvas.dispatchEvent(new Event('webglcontextlost'));
+                pendCanvas.dispatchEvent(new Event('webglcontextrestored'));
+              }
+              return realPendLost();
+            },
+          });
+        },
+      },
+    });
+    delete (pendGl as unknown as Record<string, unknown>).isContextLost;
+    const pendStateAfter = pendEngine.getStats().state;
+    const pendSubsWhilePending = pendSubs;
+    const pendDescribedWhilePending = [...describedPend];
+    stopPend();
+    pendEngine.dispose();
+    pendBox.remove();
+
+    return {
+      seam: {
+        hitBeforeMove: hitBeforeMove?.kind === 'node' ? hitBeforeMove.id : null,
+        movedOk: moved.ok,
+        viewRightAfterMove,
+        pickRightAfterMove,
+        frameAdvanced: view2.frameId > view1.frameId,
+        hitNewAfterMove: hitNewAfterMove?.kind === 'node' ? hitNewAfterMove.id : null,
+        hitOldAfterMoveKind: hitOldAfterMove?.kind ?? null,
+        flewToMoved,
+        flyCentered: flyDist < 1e-6,
+        undidOk: undid.ok,
+        viewRightAfterUndo,
+        hitOldAfterUndo: hitOldAfterUndo?.kind === 'node' ? hitOldAfterUndo.id : null,
+      },
+      reentrantDispose: {
+        beganDisp,
+        sawNullBeforeDisposeReturned,
+      },
+      syncPendingPublish: {
+        flippedToPending,
+        pendStateAfter,
+        pendSubsWhilePending,
+        pendDescribedWhilePending,
+      },
+    };
+  });
+  expect(result).toEqual({
+    seam: {
+      hitBeforeMove: 'n0',
+      movedOk: true,
+      viewRightAfterMove: null,
+      pickRightAfterMove: null,
+      frameAdvanced: true,
+      hitNewAfterMove: 'n0',
+      hitOldAfterMoveKind: 'container',
+      flewToMoved: true,
+      flyCentered: true,
+      undidOk: true,
+      viewRightAfterUndo: null,
+      hitOldAfterUndo: 'n0',
+    },
+    reentrantDispose: {
+      beganDisp: true,
+      sawNullBeforeDisposeReturned: true,
+    },
+    syncPendingPublish: {
+      flippedToPending: true,
+      pendStateAfter: 'pending',
+      pendSubsWhilePending: 0,
+      pendDescribedWhilePending: ['n0'],
     },
   });
 });

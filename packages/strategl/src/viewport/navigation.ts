@@ -20,7 +20,7 @@ interface Contact {
  * The tap can expire over a different face before travel reaches the threshold. */
 export interface PointerAction {
   readonly blocksTap: boolean;
-  move(x: number, y: number, dragging: boolean): void;
+  move(x: number, y: number, dragging: boolean, remember?: boolean): void;
   release(x: number, y: number, dragging: boolean): void;
 }
 
@@ -517,7 +517,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
                 c.action?.blocksTap &&
                 contacts[0] === c
               ) {
-                c.action.move(clientX, clientY, false);
+                c.action.move(clientX, clientY, false, false);
               }
               if (dragging || contacts[0] !== c) {
                 break;
@@ -692,6 +692,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         ((travel || contact.action.blocksTap) &&
           (event.shiftKey || pathHasControl(event.composedPath(), view)))
       ) {
+        const rejectHover = event.defaultPrevented || pathHasControl(event.composedPath(), view);
+        if (rejectHover && contacts[0] === undefined) {
+          const hoverToken = pointer!.hoverToken;
+          pointer!.clearPointer();
+          runBoth(
+            () => pointer!.interrupt(),
+            () => {
+              if (contacts[0] === undefined) {
+                clearIfCurrent(hoverToken);
+              }
+            },
+          );
+          return;
+        }
         pointer!.interrupt();
       } else {
         contact.action.release(x, y, travel);

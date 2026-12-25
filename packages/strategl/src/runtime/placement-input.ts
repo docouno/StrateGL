@@ -8,8 +8,9 @@ import {
   type PlacementModel,
   type PlacementReason,
 } from '../layout/placement.js';
+import { SLOT_PITCH } from '../layout/summary-partition.js';
 import { placementRegion } from '../layout/summary.js';
-import { unprojectView, type CameraView } from '../viewport/camera.js';
+import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';
 import type { ScreenPoint } from '../viewport/geometry.js';
 import type { PointerAction } from '../viewport/navigation.js';
 import type { AssemblyDetail } from '../world/types.js';
@@ -24,7 +25,8 @@ import {
 import type { ExposedPixel } from './previews.js';
 import type { RegionView } from './region-view.js';
 import type { ExplicitSceneBinding } from './scene.js';
-import { visibleNode, visibleSummary } from './visibility.js';
+import { OPEN_PITCH, reaches, visibleExtent } from './selector.js';
+import { visibleNode, visibleSummaryBlocks } from './visibility.js';
 
 type Notice = (() => void) | undefined;
 
@@ -202,15 +204,19 @@ function openSlot(s: Gesture, target: NodeSlot, view?: RegionView): boolean {
   if (region < 0) {
     return false;
   }
+  let slotOpen: boolean | undefined;
   for (; region >= 0; region = view.model.regions[region]!.parent) {
-    const part = view.model.regions[region]!;
-    if (
-      view.level[region] === SUMMARY &&
-      part.count &&
-      (part.kind !== 'direct' ||
-        visibleSummary(s.camera, part, s.scene.overview?.model.raisedPortZ))
-    ) {
-      return false;
+    if (view.level[region] === SUMMARY) {
+      const part = view.model.regions[region]!;
+      if (
+        part.kind !== 'direct' ||
+        !(slotOpen ??= reaches(cellPitch(s.camera, SLOT_PITCH), OPEN_PITCH)) ||
+        (part.count &&
+          (visibleSummaryBlocks(s.camera, part) ||
+            visibleExtent(view.targetIndex, view.model, region, s.camera) > 0))
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -353,11 +359,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return false;
     }
     try {
-      if (s.x !== undefined) {
-        input.preview(() => notify(next));
-      } else {
-        notify(next);
-      }
+      input.preview(() => notify(next));
     } catch (error) {
       if (gesture === s) {
         const cleanup = detach();
@@ -425,7 +427,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       let primary: unknown;
       try {
         if (final) {
-          notify(final);
+          input.preview(() => notify(final));
         }
       } catch (error) {
         failed = true;
@@ -433,7 +435,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (token === revision) {
         try {
-          notify(null);
+          input.preview(() => notify(null));
         } catch (error) {
           if (!failed) {
             throw error;
@@ -750,8 +752,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     return {
       blocksTap: s.phase === 'choice',
-      move(x, y, dragging) {
-        travel(s, x, y, dragging);
+      move(x, y, dragging, remember = true) {
+        travel(s, x, y, dragging, false, remember);
       },
       release(x, y, dragging) {
         if (!current(s) || s.phase === 'released') {

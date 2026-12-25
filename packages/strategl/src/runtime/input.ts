@@ -1,4 +1,9 @@
-import { dispatchInput, getNativeInput, type ActiveController } from '../interaction/controller.js';
+import {
+  dispatchInput,
+  getNativeInput,
+  type ActiveController,
+  type HoverSettle,
+} from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
@@ -52,10 +57,7 @@ interface RuntimeInput {
   readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  recordHover(
-    id: string | null | undefined,
-    settle?: 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose',
-  ): void;
+  recordHover(id: string | null | undefined, settle?: HoverSettle): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commitHover(): void;
   discardHover(): void;
@@ -103,6 +105,7 @@ export function attachRuntimeInput(
   let preparedHoverSample = -1;
   let publishingSample = -1;
   let proposalSample = -1;
+  let proposalTarget: string | null | undefined;
   let previewSample = -1;
 
   function resolve(
@@ -179,17 +182,36 @@ export function attachRuntimeInput(
     return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
   }
 
-  function keepProposal(sample: number): number {
-    return proposalSample !== -1 && controller.hoverControlled && proposed !== controller.hoveredId
-      ? sample
-      : -1;
+  function clearProposal(): void {
+    proposalSample = -1;
+    proposalTarget = undefined;
+  }
+
+  function preserveProposal(id: string | null): boolean {
+    return (
+      controller.hoverControlled &&
+      proposalSample !== -1 &&
+      id === controller.hoveredId &&
+      proposalTarget !== id
+    );
+  }
+
+  function syncProposal(sample: number): void {
+    if (!controller.hoverControlled || proposalSample === -1) {
+      clearProposal();
+    } else if (proposed !== controller.hoveredId) {
+      proposalSample = sample;
+      proposalTarget = proposed;
+    } else if (proposalTarget === controller.hoveredId) {
+      clearProposal();
+    }
   }
 
   function publishHover(hit: PickResult | null, sample: number): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
       settledHoverSample = sample;
-      proposalSample = keepProposal(sample);
+      syncProposal(sample);
       hover.pending = settledHoverSample !== hoverSample;
       return;
     }
@@ -268,7 +290,7 @@ export function attachRuntimeInput(
       publishHover(hit, sample);
     } else {
       settledHoverSample = sample;
-      proposalSample = keepProposal(sample);
+      syncProposal(sample);
       hover.pending = settledHoverSample !== hoverSample;
     }
   }
@@ -648,17 +670,20 @@ export function attachRuntimeInput(
       // Undefined requests a fresh hit on the next pointer check.
       if (settle === 'ack') {
         if (proposalSample === hoverSample) {
-          proposalSample = -1;
+          clearProposal();
         }
         if (id === undefined) {
           return;
         }
       } else if (id === undefined) {
-        proposalSample = -1;
+        clearProposal();
       } else if (settle === 'frame-propose') {
         proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
+        proposalTarget = id;
       } else if (settle === 'frame') {
-        proposalSample = -1;
+        if (!preserveProposal(id)) {
+          clearProposal();
+        }
       } else if (settle === 'propose') {
         if (publishingSample !== -1) {
           settledHoverSample = publishingSample;
@@ -666,9 +691,10 @@ export function attachRuntimeInput(
         } else {
           proposalSample = hoverSample;
         }
+        proposalTarget = id;
       } else if (settle === 'always') {
         settledHoverSample = hoverSample;
-        proposalSample = -1;
+        clearProposal();
       } else if (settle === 'sync') {
         if (
           proposalSample === -1 ||
@@ -676,11 +702,18 @@ export function attachRuntimeInput(
           previewSample === hoverSample
         ) {
           settledHoverSample = hoverSample;
-          proposalSample = -1;
+          clearProposal();
+        } else if (settledHoverSample === hoverSample) {
+          if (id === proposalTarget) {
+            settledHoverSample = proposalSample;
+          }
+          clearProposal();
         }
       } else if (publishingSample !== -1) {
         settledHoverSample = publishingSample;
-        proposalSample = -1;
+        if (!preserveProposal(id)) {
+          clearProposal();
+        }
       }
       proposed = id;
       hover.pending = settledHoverSample !== hoverSample;
@@ -721,7 +754,7 @@ export function attachRuntimeInput(
           settledHoverSample = hoverSample;
           hover.pending = false;
           if (proposalSample !== sample) {
-            proposalSample = keepProposal(sample);
+            syncProposal(sample);
           }
         } else if (
           sample !== hoverSample &&
@@ -741,6 +774,7 @@ export function attachRuntimeInput(
       placement.commit();
       navigation.recheck();
       if (taps.length) {
+        const wasDraining = draining;
         draining = true;
         try {
           const rect = surface.getBoundingClientRect();
@@ -755,7 +789,7 @@ export function attachRuntimeInput(
           }
           taps.length = kept;
         } finally {
-          draining = false;
+          draining = wasDraining;
         }
       }
     },
@@ -800,7 +834,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = -1;
       preparedHoverSample = -1;
       publishingSample = -1;
-      proposalSample = -1;
+      clearProposal();
       previewSample = -1;
       if (clearPointer) {
         pointerClears++;

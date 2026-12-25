@@ -760,6 +760,15 @@ function createBackend(
     }
     try {
       try {
+        if (
+          batchingSceneChunks &&
+          (!onlyIfMutated || batchedGpuOps) &&
+          state === 'ready' &&
+          renderer === active
+        ) {
+          batchedGpuOps = false;
+          (deferred ??= []).push((target) => target.resources.check('Replace scene chunks'));
+        }
         flushGpu(active);
       } catch (cause) {
         fail(cause);

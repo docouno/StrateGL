@@ -5742,10 +5742,10 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         idle: local.getStats().idle,
       };
 
-      // 7u. (a) Reentrant frame inside live publishHover's drain() uses preparedHoverSample
-      // ('frame-propose'), not outer publishingSample, so a mid-draw no-op sync still lets
-      // the nested proposal settle cleanly and preserve a subsequent explicit sync('n0');
-      // (b) commitMove() inside onHoverChange does not leak publishingSample after generation bumps.
+      // 7u. Browser integration check: (a) reentrant frame inside live publishHover's drain()
+      // settles cleanly and preserves a subsequent explicit sync('n0'); (b) commitMove() inside
+      // onHoverChange leaves subsequent hover updates settling at 0 FPS (exact sample-isolation
+      // oracles are independently falsified in packages/strategl/test/placement-input.test.ts).
       local.interaction.sync({ hover: null });
       step();
       step();
@@ -6074,6 +6074,46 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         choicePreventedOverride,
       };
 
+      // 7y. Zero-mock async controlled hover return-to-background: pointermove onto 'n1' queues
+      // microtask sync('n1'), pointermove onto background arrives before microtask -> delayed
+      // sync('n1') must NOT strand 'n1' at 0 FPS, reprobing null cleanly on the next frame.
+      local.interaction.sync({ hover: null });
+      step();
+      step();
+      deferSyncN1 = true;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 125,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      deferSyncN1 = false;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 125,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: rect.left + 2,
+          clientY: rect.top + 2,
+        }),
+      );
+      await Promise.resolve();
+      const idleAfterAsyncBgSync = local.getStats().idle;
+      step();
+      step();
+      const asyncReturnToBackground = {
+        idleAfterAsyncBgSync,
+        hover: local.interaction.hoveredId,
+        idleAfter: local.getStats().idle,
+      };
+
       // Release local before mounting localU so WebGL context count never evicts local.
       surface.setPointerCapture = realSet;
       surface.releasePointerCapture = realRelease;
@@ -6172,7 +6212,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       const hoverCall6 = runUncontrolledHoverReentrant(6);
       const hoverCall7 = runUncontrolledHoverReentrant(7);
 
-      // Reentrant select('n2') inside applyClickHit (#8), changeSelection (#9), and commit (#10).
+      // Reentrant select('n2') inside applyClickHit (#9), changeSelection (#10), and commit (#11).
       function runClickReentrant(targetCall: number) {
         localU.interaction.clearSelection();
         step();
@@ -6253,6 +6293,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         coalescedChoiceCancel,
         publishingSampleEdge,
         asyncDownDragCarry,
+        asyncReturnToBackground,
         isHitCurrentReentrant,
         preventedPlacementMove,
       };
@@ -6379,6 +6420,11 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     asyncDownDragCarry: {
       idleAfterAsyncDragSync: false,
       hover: 'n2',
+      idleAfter: true,
+    },
+    asyncReturnToBackground: {
+      idleAfterAsyncBgSync: false,
+      hover: null,
       idleAfter: true,
     },
     isHitCurrentReentrant: {

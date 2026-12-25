@@ -601,6 +601,8 @@ export function validateInteractionOptions(
   };
 }
 
+export type HoverSettle = 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose';
+
 export function createInteractionControllerWithLifetime(
   {
     interaction: options = {},
@@ -617,10 +619,7 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (
-    id: string | null | undefined,
-    settle?: 'always' | 'sync' | 'propose' | 'ack' | 'frame' | 'frame-propose',
-  ) => void,
+  recordHover?: (id: string | null | undefined, settle?: HoverSettle) => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -883,24 +882,54 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function isWaitingScene(): boolean {
+    return Boolean(pendingScene?.waiting);
+  }
+
   function drain(): void {
     if (pendingScene?.waiting) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
       if (isLive()) {
         flushHighlights();
-        if (dirtySubscribe) {
-          for (const refresh of [...accessibilityListeners]) {
-            try {
-              refresh();
-            } catch (error) {
+        if (dirtySubscribe && !refreshingAccessibility) {
+          const wasDraining = draining;
+          let failed = false;
+          let primary: unknown;
+          draining = true;
+          refreshingAccessibility = true;
+          try {
+            for (const refresh of [...accessibilityListeners]) {
               try {
-                rejectScene();
-              } catch {
-                // Keep the original description error.
+                refresh();
+              } catch (error) {
+                try {
+                  rejectScene();
+                } catch {
+                  // Keep the original description error.
+                }
+                if (!failed) {
+                  failed = true;
+                  primary = error;
+                }
+                break;
               }
-              throw error;
             }
+          } finally {
+            refreshingAccessibility = false;
+            draining = wasDraining;
+          }
+          if (!wasDraining && !pendingScene?.waiting && isLive()) {
+            try {
+              drain();
+            } catch (error) {
+              if (!failed) {
+                throw error;
+              }
+            }
+          }
+          if (failed) {
+            throw primary;
           }
         }
       }
@@ -951,6 +980,10 @@ export function createInteractionControllerWithLifetime(
             runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
             for (const entry of [...listeners]) {
+              if (isWaitingScene()) {
+                dirtySubscribe = true;
+                break;
+              }
               if (listeners.has(entry)) {
                 runDrained(entry.listener!);
                 // A host listener can also change the active descendant.

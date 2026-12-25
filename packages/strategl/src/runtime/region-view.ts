@@ -6,13 +6,15 @@ import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { PyramidAddress } from '../layout/pyramid.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { AssemblyDetail } from '../world/types.js';
-import type { Selection } from './selector.js';
+import type { RuntimeSummaryTree, Selection } from './selector.js';
 import type { Overview } from './summary-pages.js';
 import { contains, visibleRank } from './visibility.js';
 
 export type FrameDetail = AssemblyDetail | 'empty' | 'summary' | 'mixed';
 
 export interface RegionView extends PickOverview {
+  readonly model: RuntimeSummaryTree;
+  readonly targetIndex: TargetIndex;
   readonly targets: TargetView;
   readonly visibleInstances: number;
   readonly detail: FrameDetail;
@@ -105,6 +107,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       // A spread here can leave the first getter (and its packet) reachable
       // from V8's cached object shape after the scene has been released.
       model: overview.model,
+      targetIndex: index,
       index: overview.index,
       sections: overview.sections,
       silhouettes: overview.silhouettes,

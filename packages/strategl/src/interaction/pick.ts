@@ -1073,6 +1073,9 @@ function scanChunk(
     entityTreeIndices: indices,
   } = section ?? tree;
   let level = (section ? levels.length : tree.chunkEntityLevelOffsets[ci + 1]! - levelOffset) - 1;
+  if (level < 0) {
+    return;
+  }
   let start = level > 0 ? levels[levelOffset + level - 1]! : 0;
   let end = levels[levelOffset + level]!;
   let sp = 0;

@@ -126,17 +126,22 @@ export function placementRegion(
     if (!region.children.length) {
       return index;
     }
-    const next = region.children.find((child) => {
+    let next = -1;
+    for (let i = 0; i < region.children.length; i++) {
+      const child = region.children[i]!;
       const { kind, bounds } = model.regions[child]!;
-      return (
+      if (
         kind === 'direct' &&
         u >= bounds.minU &&
         v >= bounds.minV &&
         u < bounds.maxU &&
         v < bounds.maxV
-      );
-    });
-    if (next === undefined) {
+      ) {
+        next = child;
+        break;
+      }
+    }
+    if (next < 0) {
       return -1;
     }
     index = next;

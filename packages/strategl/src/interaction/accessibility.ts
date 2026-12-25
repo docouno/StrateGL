@@ -996,13 +996,23 @@ export function attachRuntimeAccessibility(
       const messages: string[] = [];
       const announceFocus = focusUpdated || pendingFocus;
       try {
-        if (announceFocus && owner === revision && stillCurrent(nextFocus, nextSelection)) {
+        if (
+          announceFocus &&
+          owner === revision &&
+          !awaitingScene(controller) &&
+          stillCurrent(nextFocus, nextSelection)
+        ) {
           const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
           if (msg.length > 0) {
             messages.push(msg);
           }
         }
-        if (event && owner === revision && stillCurrent(nextFocus, nextSelection)) {
+        if (
+          event &&
+          owner === revision &&
+          !awaitingScene(controller) &&
+          stillCurrent(nextFocus, nextSelection)
+        ) {
           const msg = formatEvent(event);
           if (msg.length > 0) {
             messages.push(msg);
@@ -1017,6 +1027,17 @@ export function attachRuntimeAccessibility(
           pendingFocus = announceFocus;
           refreshPending = true;
         }
+        if (failure) {
+          throw failure.error;
+        }
+        return;
+      }
+      if (awaitingScene(controller)) {
+        // A nested same-snapshot offline bindScene must keep announcements
+        // pending until the new installation publishes.
+        pendingFocus = announceFocus;
+        refreshPending = true;
+        activeDomDirty = Boolean(failure);
         if (failure) {
           throw failure.error;
         }

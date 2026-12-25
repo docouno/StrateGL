@@ -574,6 +574,104 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       stop();
       liveHandle.dispose();
     }
+
+    // 4. Multi-subscriber drain(): if sub1 installs an offline waiting scene on the same snapshot,
+    //    sub2 must NOT fire until publishScene() runs.
+    const sameIdx4 = getControllerTargetIndex(controller)!;
+    const subOrder: string[] = [];
+    let bindInSub1 = true;
+    const stop1 = controller.subscribe(() => {
+      subOrder.push('sub1');
+      if (bindInSub1) {
+        bindInSub1 = false;
+        presentation.bindScene(sameIdx4);
+      }
+    });
+    const stop2 = controller.subscribe(() => {
+      subOrder.push('sub2');
+    });
+    try {
+      controller.setFocus('n2');
+      expect(subOrder).toEqual(['sub1']);
+      presentation.publishScene();
+      expect(subOrder).toEqual(['sub1', 'sub1', 'sub2']);
+    } finally {
+      stop1();
+      stop2();
+    }
+
+    // 5. Same-snapshot offline bindScene() inside formatAnnouncement must suppress publishLive
+    //    and keep focus/selection announcements pending until publishScene() runs.
+    const sameIdx5 = getControllerTargetIndex(controller)!;
+    const el5 = new Element();
+    const surf5 = el5 as unknown as HTMLElement;
+    let bindInFormat = true;
+    const formatted5: string[] = [];
+    const handle5 = attachRuntimeAccessibility(surf5, {
+      controller,
+      camera,
+      formatAnnouncement(event) {
+        formatted5.push(event.type);
+        if (bindInFormat && event.type === 'focus') {
+          bindInFormat = false;
+          presentation.bindScene(sameIdx5);
+        }
+        return `Announced ${event.type}`;
+      },
+    });
+    try {
+      const [, liveA5, liveB5] = el5.children[0]!.children;
+      controller.setFocus('n3');
+      expect(bindInFormat).toBe(false);
+      // Offline bind suppressed live-region publication and kept focus pending.
+      expect(liveA5!.textContent + liveB5!.textContent).toBe('');
+      presentation.publishScene();
+      expect(liveA5!.textContent + liveB5!.textContent).toContain('Announced focus');
+    } finally {
+      handle5.dispose();
+    }
+
+    // 6. Reentrant publishScene() inside offline describeTarget must not notify host subscribers
+    //    until accessibilityListeners finishes updating ARIA DOM attributes.
+    const el6 = new Element();
+    const surf6 = el6 as unknown as HTMLElement;
+    const sameIdx6 = getControllerTargetIndex(controller)!;
+    const log6: string[] = [];
+    let publishInDescribe = false;
+    const handle6 = attachRuntimeAccessibility(surf6, {
+      controller,
+      camera,
+      describeTarget(target) {
+        log6.push('describe:' + target.id);
+        if (publishInDescribe && target.id === 'n4') {
+          publishInDescribe = false;
+          presentation.publishScene();
+        }
+        return `Fresh ${target.id}`;
+      },
+    });
+    const stop6 = controller.subscribe(() => {
+      const [tree6] = el6.children[0]!.children;
+      const activeId = surf6.getAttribute('aria-activedescendant');
+      const label = tree6!.children
+        .find((entry) => entry.id === activeId)
+        ?.getAttribute('aria-label');
+      log6.push('sub:' + (label ?? 'none'));
+    });
+    try {
+      controller.setFocus('n4');
+      log6.length = 0;
+      publishInDescribe = true;
+      presentation.bindScene(buildTargetIndex(snapB));
+      presentation.flush();
+      expect(publishInDescribe).toBe(false);
+      // describeTarget completed and wrote Fresh n4 BEFORE the subscriber observed the state.
+      expect(log6).toEqual(['describe:n4', 'sub:Fresh n4']);
+      void sameIdx6;
+    } finally {
+      stop6();
+      handle6.dispose();
+    }
   } finally {
     handle.dispose();
   }

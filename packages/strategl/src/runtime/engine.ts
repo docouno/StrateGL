@@ -938,8 +938,19 @@ export function installEngine(
     input?.detach(resetPress, endInput);
   }
 
-  function flushInput(): void {
-    if (mutationDepth || !endInput.length) {
+  function isBackendOnline(renderer = backend): renderer is NonNullable<typeof backend> {
+    return (
+      !!renderer &&
+      renderer === backend &&
+      renderer.state === 'ready' &&
+      !renderer.contextLost &&
+      renderer === backend &&
+      renderer.state === 'ready'
+    );
+  }
+
+  function flushInput(force = false): void {
+    if ((!force && mutationDepth) || !endInput.length) {
       return;
     }
     // Capture release and preview callbacks can replace the scene, dispose
@@ -1049,7 +1060,7 @@ export function installEngine(
       const hadInstall = pendingInstall !== undefined;
       runBoth(flushPendingInstall, () => {
         if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
-          const online = !hadInstall || (backend?.state === 'ready' && !backend.contextLost);
+          const online = !hadInstall || isBackendOnline();
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
             offlineAriaPending = false;
             if (online) {
@@ -1147,7 +1158,7 @@ export function installEngine(
     if (token !== lifetime || backend?.state !== 'ready') {
       return false;
     }
-    const ready = !backend.contextLost && camera.widthCss > 0 && camera.heightCss > 0;
+    const ready = isBackendOnline() && camera.widthCss > 0 && camera.heightCss > 0;
     if (token !== lifetime) {
       return false;
     }
@@ -1583,8 +1594,7 @@ export function installEngine(
         : scene === binding || staging === binding);
     if (
       !binding ||
-      renderer?.state !== 'ready' ||
-      renderer.contextLost ||
+      !isBackendOnline(renderer) ||
       !stillCurrent() ||
       !camera.widthCss ||
       !camera.heightCss
@@ -1610,7 +1620,7 @@ export function installEngine(
     let preparedLod = replacement ? undefined : lodFrame;
     let nextMap: PyramidBinding | undefined;
     // A context query can itself release the scene. Check ownership last.
-    const frameReady = () => renderer.state === 'ready' && !renderer.contextLost && stillCurrent();
+    const frameReady = () => isBackendOnline(renderer) && stillCurrent();
     const canSubmit = () => frameReady() && frameViewIntact() && presentation!.isPrepared();
     preparing = true;
     try {
@@ -2125,7 +2135,7 @@ export function installEngine(
         scene.snapshot === explicitBinding.snapshot &&
         controller !== null &&
         !awaitingScene(controller);
-      const flushOfflinePack = isSamePack() && (renderer.state !== 'ready' || renderer.contextLost);
+      const flushOfflinePack = isSamePack() && !isBackendOnline(renderer);
       const stillSamePack = isSamePack();
       if (
         presentation === committedPresentation &&
@@ -2243,7 +2253,7 @@ export function installEngine(
         presentedSnapshot = null;
         detachInput(true);
         input?.reset();
-        if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
+        if (isBackendOnline(renderer) && widthPx > 0 && heightPx > 0) {
           invalidate();
         }
       }
@@ -2275,7 +2285,7 @@ export function installEngine(
     }
     // The context query can synchronously hide or replace the displayed scene.
     const binding = scene;
-    return !backend.contextLost && shown && scene === binding ? presented : null;
+    return isBackendOnline() && shown && scene === binding ? presented : null;
   }
 
   function canResolve(): boolean {
@@ -2774,7 +2784,7 @@ export function installEngine(
       if (!targets) {
         nextHighlights.sync(getHighlightTargets(controller));
       }
-      if (!changingPack && renderer.state === 'ready' && !renderer.contextLost && current()) {
+      if (!changingPack && isBackendOnline(renderer) && current()) {
         // Contours belong to the same upload.
         presentation!.flushHighlights();
       }
@@ -3216,7 +3226,7 @@ export function installEngine(
               !renderer ||
               (installingEditor !== undefined && placement.editor === installingEditor) ||
               renderer.hasBindings() ||
-              (renderer.state === 'ready' && !renderer.contextLost)
+              isBackendOnline(renderer)
             );
           },
         }),
@@ -3444,7 +3454,7 @@ export function installEngine(
                   () =>
                     runBoth(
                       () => pendingHighlights?.dispose(),
-                      () => runBoth(disposeHighlights, flushInput),
+                      () => runBoth(disposeHighlights, () => flushInput(true)),
                     ),
                 );
               },

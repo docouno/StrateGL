@@ -137,7 +137,7 @@ function summaryThreshold(retained: number | undefined): number {
   return retained ? CLOSE_PITCH : OPEN_PITCH;
 }
 
-function reaches(pitch: number, threshold: number): boolean {
+export function reaches(pitch: number, threshold: number): boolean {
   return pitch >= threshold - 4 * Number.EPSILON * threshold;
 }
 

@@ -39,7 +39,16 @@ import { summaryGraph } from './summary-fixture.js';
 
 vi.mock('../src/render/webgl-renderer.js', () => ({
   WebGLRenderer: class {
-    readonly resources = { check() {} };
+    readonly resources: { check: () => void };
+    constructor(gl?: { NO_ERROR?: number; getError?: () => number }) {
+      this.resources = {
+        check() {
+          if (gl?.getError && gl.getError() !== (gl.NO_ERROR ?? 0)) {
+            throw new Error('Mock GL error');
+          }
+        },
+      };
+    }
     poll() {
       return true;
     }
@@ -442,6 +451,47 @@ it('defers publishCatalog through batchSceneChunks across mid-batch context loss
       expect(events3).toEqual(['pending:false']);
     } finally {
       backend3.dispose();
+    }
+
+    // 5. Nested online commitSceneChunks(..., false, publish) inside batchSceneChunks(..., true)
+    //    must flush resources.check() on commit so OUT_OF_MEMORY fails the backend immediately
+    //    and suppresses publish.
+    let failNextCheck = false;
+    const canvas4 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost: () => false,
+        getError() {
+          if (failNextCheck) {
+            failNextCheck = false;
+            return 0x0505;
+          }
+          return 0;
+        },
+      }),
+    });
+    const backend4 = webgl.createOwnedWebGL2Backend(canvas4 as unknown as HTMLCanvasElement, {});
+    const events4: string[] = [];
+    let stateDuringBatch = '';
+    try {
+      vi.runAllTimers();
+      expect(backend4.state).toBe('ready');
+      backend4.batchSceneChunks(() => {
+        backend4.commitSceneChunks(
+          () => {
+            failNextCheck = true;
+          },
+          false,
+          (online) => events4.push('oom:' + online),
+        );
+        stateDuringBatch = backend4.state;
+      }, true);
+      expect(failNextCheck).toBe(false);
+      expect(stateDuringBatch).toBe('failed');
+      expect(backend4.state).toBe('failed');
+      expect(events4).toEqual([]);
+    } finally {
+      backend4.dispose();
     }
   } finally {
     backend.dispose();

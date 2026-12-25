@@ -162,7 +162,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
           const { state } = renderer;
           return state === 'pending' ||
             state === 'lost' ||
-            (state === 'ready' && renderer.contextLost)
+            (state === 'ready' && (renderer.contextLost || renderer.state !== 'ready'))
             ? wait
             : undefined;
         },

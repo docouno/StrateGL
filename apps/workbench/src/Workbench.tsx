@@ -182,9 +182,16 @@ export function Workbench({
   const runButton = useRef<HTMLButtonElement>(null);
   const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const latestBackend = useRef<RenderBackendState>('pending');
   const failed = backend === 'failed' || backend === 'disposed';
-  const [source, setSource] = useState<SourceState>(null);
+  const [sourceEntry, setSourceEntry] = useState<{ value: SourceState; version: number }>({
+    value: null,
+    version: 0,
+  });
+  const source = sourceEntry.value;
+  const sourceVersion = sourceEntry.version;
   const latestSource = useRef<SourceState>(null);
+  const latestSourceVersion = useRef(0);
   const restoreFailed = source?.kind === 'restore-failed';
   const controlsOnly = failed || restoreFailed;
   const graph = source?.kind === 'graph' ? source.state : null;
@@ -211,7 +218,20 @@ export function Workbench({
   const measurement = useRef<AbortController | null>(null);
   const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
   const applying = useRef(false);
-  const restorePlacementFocus = useRef(false);
+  const restorePlacementFocus = useRef<{
+    backend: RenderBackendState;
+    sourceVersion: number;
+    settings: Settings;
+  } | null>(null);
+  const layoutEffectDepth = useRef(0);
+  const runInLayout = useCallback((run: () => void) => {
+    layoutEffectDepth.current++;
+    try {
+      run();
+    } finally {
+      layoutEffectDepth.current--;
+    }
+  }, []);
 
   // Root reads and cancellations can synchronously navigate again. Compare
   // each request against the last installed scene, including on failure.
@@ -223,7 +243,7 @@ export function Workbench({
       return;
     }
     applying.current = true;
-    restorePlacementFocus.current = false;
+    restorePlacementFocus.current = null;
     setError(null);
     try {
       while (queue.length) {
@@ -256,7 +276,11 @@ export function Workbench({
             if (focusLost()) {
               controlsButton.current?.focus({ preventScroll: true });
             } else {
-              restorePlacementFocus.current = true;
+              restorePlacementFocus.current = {
+                backend: latestBackend.current,
+                sourceVersion: latestSourceVersion.current,
+                settings: latest.current,
+              };
             }
           }
         } catch (failure) {
@@ -303,14 +327,20 @@ export function Workbench({
   }, [notice]);
 
   useLayoutEffect(() => {
-    if (!restorePlacementFocus.current) {
+    const target = restorePlacementFocus.current;
+    if (
+      !target ||
+      target.backend !== backend ||
+      target.sourceVersion !== sourceVersion ||
+      target.settings !== settings
+    ) {
       return;
     }
-    restorePlacementFocus.current = false;
+    restorePlacementFocus.current = null;
     if (focusLost()) {
       controlsButton.current?.focus({ preventScroll: true });
     }
-  }, [backend, settings, source]);
+  }, [backend, settings, sourceVersion]);
 
   const change = useCallback(
     (patch: Partial<Settings>, action: SettingsAction = 'change') => {
@@ -409,10 +439,21 @@ export function Workbench({
         if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
-        function focusControlsIfSourceLost(update: () => void) {
+        function focusControlsIfSourceLost(update: () => void, changed = true) {
           const hadSourceFocus =
             document.activeElement instanceof Element &&
             !!document.activeElement.closest(SOURCE_CONTROLS);
+          if (layoutEffectDepth.current > 0) {
+            if (hadSourceFocus && changed) {
+              restorePlacementFocus.current = {
+                backend: latestBackend.current,
+                sourceVersion: latestSourceVersion.current,
+                settings: latest.current,
+              };
+            }
+            update();
+            return;
+          }
           flushSync(update);
           if (hadSourceFocus && focusLost()) {
             controlsButton.current?.focus({ preventScroll: true });
@@ -423,14 +464,23 @@ export function Workbench({
           initial,
           hud,
           (state) => {
+            const changed = latestBackend.current !== state;
+            latestBackend.current = state;
             if (state === 'failed' || state === 'disposed' || state === 'lost') {
-              focusControlsIfSourceLost(() => setBackend(state));
+              focusControlsIfSourceLost(() => setBackend(state), changed);
             } else {
               setBackend(state);
             }
           },
           (next) => {
+            const changed = latestSource.current !== next;
+            const version = changed ? ++latestSourceVersion.current : latestSourceVersion.current;
             latestSource.current = next;
+            const commit = () => {
+              if (changed) {
+                setSourceEntry({ value: next, version });
+              }
+            };
             // Remove the previous actions before the source can observe the
             // first root read, or an outgoing map can observe cancellation.
             if (
@@ -438,20 +488,29 @@ export function Workbench({
               (!applying.current &&
                 (!next || (next.kind === 'precomputed' && next.state === 'loading')))
             ) {
-              focusControlsIfSourceLost(() => setSource(next));
+              focusControlsIfSourceLost(commit, changed);
             } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
-              flushSync(() => setSource(next));
+              if (layoutEffectDepth.current > 0) {
+                commit();
+              } else {
+                flushSync(commit);
+              }
             } else {
               if (
                 !applying.current &&
+                changed &&
                 next.kind !== 'placed' &&
                 next.kind !== 'diagram' &&
                 document.activeElement instanceof Element &&
                 document.activeElement.closest(SOURCE_CONTROLS)
               ) {
-                restorePlacementFocus.current = true;
+                restorePlacementFocus.current = {
+                  backend: latestBackend.current,
+                  sourceVersion: version,
+                  settings: latest.current,
+                };
               }
-              setSource(next);
+              commit();
               // A blur handler can publish a different source synchronously.
               if (next.kind === 'unavailable') {
                 blurEditor(panel.current);
@@ -492,6 +551,7 @@ export function Workbench({
       active = false;
       measurement.current?.abort();
       measurement.current = null;
+      latestSource.current = null;
       owned?.dispose();
     };
   }, [applyPending, hud]);
@@ -652,9 +712,13 @@ export function Workbench({
           // to the new installation, so withdraw the old ones before it opens.
           flushSync(() => {
             // A terminal failure may already have published read-only recovery text.
-            setSource((current) =>
-              current?.kind === 'unavailable' && 'text' in current ? current : null,
-            );
+            const keep =
+              latestSource.current?.kind === 'unavailable' && 'text' in latestSource.current;
+            if (!keep && latestSource.current !== null) {
+              latestSource.current = null;
+              const version = ++latestSourceVersion.current;
+              setSourceEntry({ value: null, version });
+            }
             setRunning(false);
           });
           const visit = pending.current[0];
@@ -791,6 +855,7 @@ export function Workbench({
           metricsOpen={metricsOpen}
           mapError={Boolean(!inPanel && failureNotice)}
           revealMap={revealMap}
+          onLayout={runInLayout}
         />
       )}
       <header className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
@@ -885,6 +950,7 @@ export function Workbench({
                 settings={settings}
                 onChange={change}
                 onFocusEntity={focusEntity}
+                onLayout={runInLayout}
               />
             ))}
           {drawer === 'controls' && notice && (
