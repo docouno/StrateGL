@@ -809,7 +809,7 @@ export function prepareExplicit(
   if (options) {
     const { initial, ...policy } = options;
     placement = createPlacement(validated, policy.baseKey, initial);
-    placementOptions = policy;
+    placementOptions = Object.freeze(policy);
     verifySnapshotBuffers(validated.targets!);
     working = createPlacementGeometry(validated, placement);
     if (routing) {

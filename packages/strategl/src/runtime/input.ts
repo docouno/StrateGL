@@ -57,7 +57,7 @@ interface RuntimeInput {
   readonly placement: ReturnType<typeof createPlacementInput>;
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  recordHover(id: string | null | undefined, settle?: HoverSettle): void;
+  recordHover(id: string | null | undefined, settle?: HoverSettle, hidden?: boolean): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commitHover(): void;
   discardHover(): void;
@@ -674,7 +674,7 @@ export function attachRuntimeInput(
         (pointerKnown && proposed === undefined)
       );
     },
-    recordHover(id, settle) {
+    recordHover(id, settle, hidden) {
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
       if (settle === 'ack') {
@@ -724,7 +724,7 @@ export function attachRuntimeInput(
           clearProposal();
         }
       }
-      proposed = id;
+      proposed = hidden ? undefined : id;
       hover.pending = settledHoverSample !== hoverSample;
     },
     prepareHover(candidate, detail, visibilityChanged) {

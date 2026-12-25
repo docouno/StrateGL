@@ -647,7 +647,7 @@ export function installEngine(
       },
       () => !disposed && token === lifetime,
       canPick,
-      (id, settle) => input?.recordHover(id, settle),
+      (id, settle, hidden) => input?.recordHover(id, settle, hidden),
       () => presentedView() !== null,
     );
     // A snapshot can receive interaction during its first GPU upload,
@@ -2737,8 +2737,9 @@ export function installEngine(
       }
       const previousInstalling = installingEditor;
       installingEditor = installed;
+      const onInstall = next.placementOptions?.onInstall;
       try {
-        next.placementOptions?.onInstall?.(installed);
+        onInstall?.(installed);
       } finally {
         installingEditor = previousInstalling;
       }
@@ -3449,6 +3450,7 @@ export function installEngine(
     alive();
     if (inputScene === null) {
       check(sceneOptions?.placement === undefined, 'Placement requires a packed grid snapshot');
+      alive();
       revoke(undefined, true);
       return;
     }
@@ -4059,13 +4061,9 @@ export function installEngine(
     // User-supplied options and DOM hooks can cancel or move the host
     // during installation. Roll back before exposing any live callbacks.
     startup?.validate();
-    if (
-      scene?.kind === 'explicit' &&
-      placement.editor &&
-      !backendFailed() &&
-      scene.placementOptions?.onInstall
-    ) {
-      scene.placementOptions.onInstall(placement.editor);
+    const onInstall = scene?.kind === 'explicit' ? scene.placementOptions?.onInstall : undefined;
+    if (placement.editor && !backendFailed() && onInstall) {
+      onInstall(placement.editor);
       startup?.validate();
     }
     if (!disposed) {

@@ -446,7 +446,7 @@ it('rejects re-entrant sync() when reading state clears or replaces the installa
   expect(second.controller.installation).toBe(replacement);
 });
 
-it('passes undefined to recordHover when sync() adopts a hidden controlled hover target', () => {
+it('marks recordHover hidden when sync() adopts a hidden controlled hover target', () => {
   const recordHover = vi.fn();
   const graph = summaryGraph();
   const flow = produceGraph({ ...graph, edges: encodeEdges(graph) }, {});
@@ -481,5 +481,5 @@ it('passes undefined to recordHover when sync() adopts a hidden controlled hover
   recordHover.mockClear();
   controller.sync({ hover: 'n1' });
   expect(controller.hoveredId).toBe('n1');
-  expect(recordHover).toHaveBeenCalledWith(undefined);
+  expect(recordHover).toHaveBeenCalledWith('n1', 'sync', true);
 });

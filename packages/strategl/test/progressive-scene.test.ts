@@ -59,7 +59,10 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
   },
 }));
 vi.mock('../src/runtime/surface-size.js', () => ({
-  observeRuntimeSurface: () => ({ readSize: () => ({ width: 0, height: 0 }) }),
+  observeRuntimeSurface: () => ({
+    readSize: () => ({ width: 0, height: 0 }),
+    sizeIsCurrent: () => true,
+  }),
 }));
 vi.mock('../src/runtime/input.js', () => ({
   attachRuntimeInput: () => ({
@@ -2365,4 +2368,66 @@ it('renders valid heightEnvelope at MAX_VOLUME_EXTENT (2^32) in isometric and ac
   const rows = lodFrame.append(view, ids);
   expect(rows).not.toBeNull();
   expect(rows!).toBeGreaterThan(0);
+});
+
+it('invokes PlacementOptions.onInstall unbound with frozen policy and guards setScene(null) disposal', () => {
+  const snapA = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const snapB = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }),
+  );
+  const prepared = prepareScene(snapA, world, 'frozen-policy', {
+    placement: { baseKey: 'frozen', canMove: () => true },
+  });
+  expect(Object.isFrozen(prepared.placementOptions)).toBe(true);
+
+  const receivers: unknown[] = [];
+  const makePlacement = (baseKey: string) => ({
+    baseKey,
+    canMove: () => true,
+    onInstall(this: unknown) {
+      receivers.push(this);
+    },
+  });
+  const engine = mount(container(), {
+    scene: snapA,
+    worldPack: Prisms,
+    placement: makePlacement('mount-key'),
+  });
+  try {
+    engine.setScene(snapB, { placement: makePlacement('set-scene-key') });
+    expect(receivers).toEqual([undefined, undefined]);
+
+    // Untyped getter on setScene(null, options) disposing the engine must throw alive(), not crash.
+    const hostile = {
+      get placement() {
+        engine.dispose();
+        return undefined;
+      },
+    };
+    expect(() =>
+      (engine.setScene as (scene: null, options?: unknown) => void)(null, hostile),
+    ).toThrow('Engine is disposed');
+  } finally {
+    if (engine.getStats().state !== 'disposed') {
+      engine.dispose();
+    }
+  }
 });

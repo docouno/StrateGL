@@ -473,6 +473,59 @@ it('ignores unrelated receiver properties on public attachAccessibility options'
   handle.dispose();
 });
 
+it('ignores deferDescription on public attachAccessibility and honors it on attachRuntimeAccessibility without onAttach', () => {
+  const { controller, element, surface } = fixture();
+  const snapB = packScene(sampleScene());
+  let publicGetterRead = false;
+  const hostile = {
+    controller: controller as unknown as InteractionController,
+    camera,
+    get deferDescription() {
+      publicGetterRead = true;
+      throw new Error('public attachAccessibility must not read deferDescription');
+    },
+  };
+  const publicHandle = attachAccessibility(surface, hostile);
+  try {
+    expect(publicGetterRead).toBe(false);
+    element.key('End');
+    expect(publicGetterRead).toBe(false);
+  } finally {
+    publicHandle.dispose();
+  }
+
+  const runtimeFixture = fixture();
+  let describeCalls = 0;
+  const runtimeHandle = attachRuntimeAccessibility(runtimeFixture.surface, {
+    controller: runtimeFixture.controller,
+    camera,
+    deferDescription: () => awaitingScene(runtimeFixture.controller),
+    describeTarget(target) {
+      describeCalls++;
+      return `Deferred ${target.id}`;
+    },
+  });
+  try {
+    runtimeFixture.controller.setFocus('a');
+    describeCalls = 0;
+    runtimeFixture.presentation.bindScene(buildTargetIndex(snapB));
+    runtimeFixture.controller.setFocus('b');
+    // Offline update must defer describeTarget and render provisional fallback label.
+    expect(describeCalls).toBe(0);
+    const [tree] = runtimeFixture.element.children[0]!.children;
+    const readActive = () =>
+      tree!.children
+        .find((item) => item.id === runtimeFixture.surface.getAttribute('aria-activedescendant'))
+        ?.getAttribute('aria-label');
+    expect(readActive()).not.toBe('Deferred b');
+    runtimeFixture.presentation.publishScene();
+    expect(describeCalls).toBe(1);
+    expect(readActive()).toBe('Deferred b');
+  } finally {
+    runtimeHandle.dispose();
+  }
+});
+
 it('keeps offline ARIA updates O(1) without Set allocations and skips redundant describeTarget on unchanged restore', () => {
   const layout = layoutGraph({
     containers: [{ id: 'root', parentId: null }],

@@ -1446,6 +1446,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
   expect(rpR.peak?.rank).not.toBe(
     realPortScene.scene.targets.slots.get(skyNodeId)! - realPortScene.scene.targets.containerCount,
   );
+  const pinnedEvents: (PlacementPreview | null)[] = [];
   const pinnedScene = prepareScene(
     packScene(
       layoutGraph(
@@ -1478,6 +1479,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
         baseKey: 'adaptive-open-slot',
         initial: realPortScene.editor.save(),
         canMove: () => true,
+        onPreview: (p) => pinnedEvents.push(p),
       },
     },
   );
@@ -1520,7 +1522,6 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
   expect(pinnedRegions.level[pRIdx]).toBe(SUMMARY);
   expect(visibleSummaryBlocks(pinnedCam, pR)).toBe(false);
   expect(visibleExtent(pinnedIndex, pinnedOverview.model, pRIdx, pinnedCam)).toBeGreaterThan(0);
-  const pinnedEvents: (PlacementPreview | null)[] = [];
   const pinnedRuntime = createPlacementRuntime({
     scene: () => pinnedScene,
     ready: () => true,
@@ -1563,9 +1564,6 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
       abandon: vi.fn(),
     },
   );
-  // Hook onPreview directly on pinnedScene options to capture openSlot rejection.
-  (pinnedScene.placementOptions as { onPreview?: (p: PlacementPreview | null) => void }).onPreview =
-    (p) => pinnedEvents.push(p);
   pinnedRuntime.install();
   expect(pinnedRuntime.editor!.begin(isoSrcId)).toEqual({ ok: true });
   const ptRes = pinnedCam.project(isoResU + 0.5, isoResV + 0.5, 0, { x: 0, y: 0 });
@@ -1710,7 +1708,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       },
       () => true,
       () => canPickFlag,
-      (id, settle) => runtimeInput.recordHover(id, settle),
+      (id, settle, hidden) => runtimeInput.recordHover(id, settle, hidden),
     );
     const runtime = createPlacementRuntime({
       scene: () => scene,
@@ -1925,11 +1923,15 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     surface.ownerDocument = doc;
     let canPickFlag = true;
     let coveredFlag = false;
+    let invalidations = 0;
     let viewFlag: typeof camera | null = camera;
     const { controller, presentation } = createInteractionControllerWithLifetime(
       {
         snapshot: scene.snapshot,
         validatedTargets: scene.targets,
+        invalidate() {
+          invalidations++;
+        },
         interaction: {
           ...(options.controlled ? { hover: options.initialHover ?? null } : {}),
           onHoverChange(event) {
@@ -1942,7 +1944,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       },
       () => true,
       () => canPickFlag,
-      (id, settle) => runtimeInput.recordHover(id, settle),
+      (id, settle, hidden) => runtimeInput.recordHover(id, settle, hidden),
     );
     const runtime = createPlacementRuntime({
       scene: () => scene,
@@ -2035,6 +2037,10 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       },
       setView(value: typeof camera | null) {
         viewFlag = value;
+      },
+      invalidations: () => invalidations,
+      resetInvalidations() {
+        invalidations = 0;
       },
     };
   }
@@ -2297,6 +2303,100 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extI3.input.dispose();
   }
 
+  // 4j. Hidden LOD targets (displayedHover !== nextHover) must preserve sync/ack settlement
+  //     semantics while clearing proposed to undefined.
+  //     (A1) pointerleave + target collapses to hidden + delayed sync({ hover: 'n1' }) must
+  //          un-settle, invalidate a follow-up frame, and probe null.
+  //     (A2) stationary background return + target collapses to hidden + delayed sync({ hover: 'n1' })
+  //          must invalidate a follow-up frame and probe null.
+  //     (A3) negative control: pointerleave + unrelated hidden sync({ hover: 'n2' }) stays settled at 0 FPS.
+  //     (B) hidden hoveredId='n0' + active proposal 'n1' + unsettled move to 'n2' + hidden no-op
+  //         ack sync({ hover: 'n0' }) + decline sync({ hover: null }) must keep 'n2' unsettled.
+  const hiddenView = (visibleIds: readonly string[]) => ({
+    slots: visibleIds.map((id) => 0 * id.length),
+    unsupported: false,
+    visible: (id: string) => visibleIds.includes(id),
+    parent: () => -1,
+  });
+
+  // (A1) pointerleave + collapse + delayed sync({ hover: 'n1' })
+  const extJ1 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ1.pt('n1');
+    extJ1.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ1.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extJ1.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ1.presentation.commit();
+    extJ1.input.commitHover();
+    extJ1.resetInvalidations();
+    extJ1.controller.sync({ hover: 'n1' });
+    expect(extJ1.invalidations()).toBe(1);
+    expect(extJ1.input.hoverPending).toBe(true);
+    expect(extJ1.input.prepareHover(extJ1.camera, 'full', false)).toBeNull();
+    extJ1.input.discardHover();
+  } finally {
+    extJ1.input.dispose();
+  }
+
+  // (A2) stationary background + collapse + delayed sync({ hover: 'n1' })
+  const extJ2 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ2.pt('n1');
+    extJ2.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ2.camera.panBy(250, 250);
+    expect(extJ2.presentation.prepare(hiddenView(['root']), null)).not.toBe(false);
+    extJ2.presentation.commit();
+    extJ2.input.commitHover();
+    extJ2.resetInvalidations();
+    extJ2.controller.sync({ hover: 'n1' });
+    expect(extJ2.invalidations()).toBe(1);
+    expect(extJ2.input.hoverPending).toBe(true);
+    const hitBg = extJ2.input.prepareHover(extJ2.camera, 'full', false);
+    expect(hitBg && hitBg.kind).toBe('background');
+    extJ2.input.discardHover();
+  } finally {
+    extJ2.input.dispose();
+  }
+
+  // (A3) negative control: pointerleave + unrelated hidden sync({ hover: 'n2' }) stays 0 FPS
+  const extJ3 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ3.pt('n1');
+    extJ3.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ3.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extJ3.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ3.presentation.commit();
+    extJ3.input.commitHover();
+    extJ3.resetInvalidations();
+    extJ3.controller.sync({ hover: 'n2' });
+    expect(extJ3.invalidations()).toBe(0);
+    expect(extJ3.input.hoverPending).toBe(false);
+  } finally {
+    extJ3.input.dispose();
+  }
+
+  // (B) hidden hoveredId='n0' no-op ack must not clear active stale proposal 'n1'
+  const extJ4 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p1 = extJ4.pt('n1');
+    const p2 = extJ4.pt('n2');
+    expect(extJ4.presentation.prepare(hiddenView(['root', 'n1', 'n2']))).not.toBe(false);
+    extJ4.presentation.commit();
+    extJ4.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ4.setCanPick(false);
+    extJ4.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    // Intervening hidden no-op ack for 'n0' (displayedHover=null !== 'n0'):
+    extJ4.controller.sync({ hover: 'n0' });
+    extJ4.controller.sync({ hover: null });
+    extJ4.setCanPick(true);
+    expect(extJ4.input.hoverPending).toBe(true);
+    const hit2 = extJ4.input.prepareHover(extJ4.camera, 'full', false);
+    expect(hit2 && hit2.kind === 'node' ? hit2.id : null).toBe('n2');
+    extJ4.input.discardHover();
+  } finally {
+    extJ4.input.dispose();
+  }
+
   // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (report),
   //    onPreview(null) (detach), and onPreview(final: 'cancelled') (detach) during an unsettled
   //    hover sample (proposalSample !== hoverSample && settledHoverSample !== hoverSample)
@@ -2469,12 +2569,13 @@ it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso cor
   expect(previews.exposedPixel(799.5, 10, true, out)).not.toBeNull();
   expect(out.x).toBeLessThan(800);
 
-  // Asymmetric clipped isometric node whose top corner sits 0.3 CSS px above heightCss and
-  // 0.2 CSS px left of widthCss (right - left = 0.8 <= 1, middle = 99.6 !== topX = 99.8):
-  // exposing only the topX sliver proves column(topX) probes inside (lo, hi) where top + 0.5 fails.
+  // Non-square [3, 1] coarse prism box separates topX and bottomX by k * (3 - 1) = 10 CSS px:
+  // bottom-edge clip (topX=99.8, top=99.7) puts bottomX=109.8 outside [99.2, 100], so ONLY
+  // column(topX) can pass; symmetric top-edge clip (bottomX=99.8, bottom=0.3) puts topX=89.8
+  // outside [99.2, 100], so ONLY column(bottomX) can pass.
   const layout = layoutGraph({
     containers: [{ id: 'root', parentId: null }],
-    nodes: [{ id: 'n0', containerId: 'root' }],
+    nodes: [{ id: 'n0', containerId: 'root', footprint: [3, 1] }],
     landmarks: [],
     edges: [],
   });
@@ -2486,6 +2587,8 @@ it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso cor
   const { page, offset, capacity } = entry.addresses[1];
   expect(capacity).toBe(1);
   const base = offset * INSTANCE_STRIDE;
+  expect(page.geometry[base + 3]).toBe(3);
+  expect(page.geometry[base + 4]).toBe(1);
   const u = page.geometry[base]!;
   const v = page.geometry[base + 1]!;
   const z1 = page.geometry[base + 2]! + page.geometry[base + 5]!;

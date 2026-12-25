@@ -619,7 +619,7 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (id: string | null | undefined, settle?: HoverSettle) => void,
+  recordHover?: (id: string | null | undefined, settle?: HoverSettle, hidden?: boolean) => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -2160,11 +2160,7 @@ export function createInteractionControllerWithLifetime(
         hoverInput.revision++;
         if (changedHover || hoverInput.pending || pendingHoverProposal) {
           pendingHoverProposal = undefined;
-          if (displayedHover === nextHover) {
-            recordHover?.(nextHover, changedHover ? 'sync' : 'ack');
-          } else {
-            recordHover?.(undefined);
-          }
+          recordHover?.(nextHover, changedHover ? 'sync' : 'ack', displayedHover !== nextHover);
         } else {
           recordHover?.(undefined, 'ack');
         }
