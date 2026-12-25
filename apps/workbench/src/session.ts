@@ -187,10 +187,16 @@ export function openSession(
     return null;
   }
 
-  function withdrawPlan(plan: Plan) {
+  function planText(view?: PlanState | null) {
+    return view && 'draft' in view && view.plan.preset === 'mermaid-flowchart'
+      ? (view.draft ?? view.plan.text)
+      : undefined;
+  }
+
+  function withdrawPlan(plan: Plan, fallbackText?: string) {
     if (plan.preset === 'mermaid-flowchart') {
       prepared = null;
-      publish({ kind: 'unavailable', text: editorState()?.text ?? plan.text });
+      publish({ kind: 'unavailable', text: editorState()?.text ?? fallbackText ?? plan.text });
     } else {
       unavailable();
     }
@@ -277,7 +283,7 @@ export function openSession(
   function verifyPlan(current = currentPlan(), owner = interactionWatch?.owner) {
     // Only an installation by this session can transfer commands to a new controller.
     if (current && (owner !== engine.interaction || !hasPlan(engine, current.plan))) {
-      withdrawPlan(current.plan);
+      withdrawPlan(current.plan, planText(current));
       return null;
     }
     return current;
@@ -540,7 +546,7 @@ export function openSession(
           // still mounted graph can report its own terminal failure.
           const sheet = savedPlan(source);
           if (sheet) {
-            withdrawPlan(sheet.plan);
+            withdrawPlan(sheet.plan, planText(sheet));
           } else if (
             source?.kind === 'restore-failed' ||
             source?.kind === 'precomputed' ||
@@ -663,15 +669,16 @@ export function openSession(
 
   // A subscriber may throw before or after publication, or put the
   // previous sheet back. Identify both sides by their container IDs.
-  function installPlan(next: Plan, previous?: PlanState, restoring = false) {
+  function installPlan(next: Plan, previous?: PlanState, restoring = false, fallbackText?: string) {
     const expected = prepared;
+    const recoveryText = fallbackText ?? planText(previous);
     replacedSheet = false;
     const notice = interactionError(() => engine.setScene(next.diagram));
     if (!active || prepared !== expected) {
       return;
     }
     if (!live()) {
-      withdrawPlan(next);
+      withdrawPlan(next, recoveryText);
       return;
     }
     const installed = hasPlan(engine, next);
@@ -680,7 +687,7 @@ export function openSession(
       if (restoring) {
         throw new Error(notice ?? 'Could not restore the diagram.');
       }
-      withdrawPlan(next);
+      withdrawPlan(next, recoveryText);
       return;
     }
 
@@ -702,7 +709,7 @@ export function openSession(
         if (restoring && live()) {
           throw new Error(failure ?? 'Could not restore the diagram.');
         }
-        withdrawPlan(next);
+        withdrawPlan(next, recoveryText);
         return;
       }
       if (retained) {
@@ -985,7 +992,13 @@ export function openSession(
     if (visit.ownsScene()) {
       return true;
     }
-    if (source?.kind === 'placed' && source.question === visit && live()) {
+    if (
+      !frameListener &&
+      !stateListener &&
+      source?.kind === 'placed' &&
+      source.question === visit &&
+      live()
+    ) {
       unavailable('Choose another scene preset.');
     }
     return false;
@@ -1021,7 +1034,7 @@ export function openSession(
           return null;
         }
         if (failed) {
-          withdrawPlan(view.plan);
+          withdrawPlan(view.plan, planText(view));
           return null;
         }
       }
@@ -1177,7 +1190,7 @@ export function openSession(
   // A map can fail after detaching a sheet. Restore the reading state
   // even if drawing is suspended until the WebGL context returns.
   function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
-    const result = installPlan(sheet.plan);
+    const result = installPlan(sheet.plan, undefined, false, planText(sheet));
     if (!result) {
       return;
     }
@@ -1211,7 +1224,10 @@ export function openSession(
     }
     if (!live()) {
       // History can end the visit even when the renderer no longer accepts commands.
-      if (source?.kind === 'unavailable' && settings.scene !== 'mermaid-flowchart') {
+      if (
+        source?.kind === 'unavailable' &&
+        (!('text' in source) || settings.scene !== 'mermaid-flowchart')
+      ) {
         publish(null);
       }
       return;
@@ -1405,7 +1421,7 @@ export function openSession(
     checkAfterFocus(this: void) {
       if (!syncQueued && currentPlan()) {
         queueMicrotask(verifyPlan);
-      } else if (source?.kind === 'placed' && source.question) {
+      } else if (!frameListener && !stateListener && source?.kind === 'placed' && source.question) {
         const visit = source.question;
         queueMicrotask(() => verifyVisit(visit));
       }

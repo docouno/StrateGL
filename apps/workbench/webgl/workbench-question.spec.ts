@@ -312,6 +312,12 @@ test('withdraws the field across import cancellation and restores it after a ben
   await run.click();
   await page.waitForFunction(() => window.appTrace.frames.at(-1)!.stats.visibleInstances === 101);
   await expect(marker(page)).toHaveCount(0);
+  // Moving focus inside <main> during an active benchmark must not trigger
+  // shared-corridors visit verification or tear down the benchmark scene.
+  await page.getByRole('button', { name: 'Performance and state' }).focus();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  await expect(button(page, 'Cancel benchmark')).toBeVisible();
+  await expect(page.getByText(/Scene unavailable/)).toHaveCount(0);
   await button(page, 'Cancel benchmark').click();
   await waitIdle(page);
   await expect(marker(page)).toBeVisible();

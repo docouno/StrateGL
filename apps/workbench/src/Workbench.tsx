@@ -542,7 +542,9 @@ export function Workbench({
           // to the new installation, so withdraw the old ones before it opens.
           flushSync(() => {
             // A terminal failure may already have published read-only recovery text.
-            setSource((current) => (current?.kind === 'unavailable' ? current : null));
+            setSource((current) =>
+              current?.kind === 'unavailable' && 'text' in current ? current : null,
+            );
             setRunning(false);
           });
           const visit = pending.current[0];
@@ -575,6 +577,7 @@ export function Workbench({
   // Drawer callbacks can share a closure with the cleanup for a longer-lived report.
   // Capture the source kind without retaining the document and its draft.
   const sourceKind = source?.kind;
+  const hasSavedText = source?.kind === 'unavailable' && 'text' in source;
   const available = isPlan(settings.scene)
     ? sourceKind === 'diagram'
     : settings.scene === 'precomputed'
@@ -629,7 +632,7 @@ export function Workbench({
   }, [drawer, flowchart, metricsOpen]);
 
   // Keep the failure beside the saved text or in the footer, clear of the metrics.
-  const savedSource = flowchart && sourceKind === 'unavailable';
+  const savedSource = flowchart && hasSavedText;
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   const inPanel = drawer === 'controls' && !failed;

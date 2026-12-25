@@ -72,6 +72,8 @@ export function connectQuestion(
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
   let lastFrameId = engine.getStats().frameId;
+  let lastFocused = engine.interaction.focusedId;
+  let lastSelected = selectedId();
 
   let candidate: { frame: PresentedFrame; id: string; point: ScreenPoint | null } | undefined;
 
@@ -149,6 +151,7 @@ export function connectQuestion(
     if (abort.signal.aborted || !question) {
       return;
     }
+    const wasRefreshing = refreshing;
     refreshing = true;
     try {
       const frame = view.read();
@@ -189,7 +192,7 @@ export function connectQuestion(
         setAvailable(available);
       }
     } finally {
-      refreshing = false;
+      refreshing = wasRefreshing;
     }
   }
 
@@ -502,6 +505,8 @@ export function connectQuestion(
   const stop = session.watchPresentation(visit, {
     frame() {
       lastFrameId = engine.getStats().frameId;
+      lastFocused = engine.interaction.focusedId;
+      lastSelected = selectedId();
       clearedHover = false;
       refresh();
       // The engine reports idle only after all frame listeners return.
@@ -514,13 +519,22 @@ export function connectQuestion(
     interaction() {
       focus.interaction();
       const current = engine.interaction.hoveredId;
-      if (hover !== current) {
+      const hoverChanged = hover !== current;
+      if (hoverChanged) {
         clearedHover = current === null;
         hover = current;
       }
+      const currentFocused = engine.interaction.focusedId;
+      const currentSelected = selectedId();
+      const selectionOrFocusChanged =
+        currentFocused !== lastFocused || currentSelected !== lastSelected;
+      lastFocused = currentFocused;
+      lastSelected = currentSelected;
       // During frame publication, interaction flushes right before onFrame;
       // let frame() perform the single Read-Compute-Write pass without reflow.
-      if (engine.getStats().frameId === lastFrameId) {
+      // A pure hover change also leaves the overlay unaffected and schedules
+      // a WebGL frame of its own, so avoid redundant outside-RAF draws.
+      if (engine.getStats().frameId === lastFrameId && (!hoverChanged || selectionOrFocusChanged)) {
         refresh();
       }
     },

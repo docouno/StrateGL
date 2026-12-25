@@ -862,3 +862,41 @@ it.each([false, true])(
     }
   },
 );
+
+it('keeps the unsaved draft when rolling back to Mermaid fails after a rejected preset switch', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    app.setScene.mockImplementation((next) => {
+      if (next !== null) {
+        throw new Error('rejected switch and rollback');
+      }
+      app.install(null);
+    });
+    expect(() => session.apply({ ...settings, scene: 'prisms-100' }, 'change')).toThrow(
+      'rejected switch and rollback',
+    );
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('clears a non-text unavailable error when navigating back to Mermaid after a fatal failure', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    const shared = { ...settings, scene: 'shared-corridors' as const };
+    session.apply(shared, 'change');
+    app.targets.clear();
+    session.ownsActiveScene();
+    expect(changes.at(-1)).toEqual({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Choose another scene preset.',
+    });
+    app.state('failed');
+    session.apply(settings, 'navigate');
+    expect(changes.at(-1)).toBeNull();
+  } finally {
+    session.dispose();
+  }
+});

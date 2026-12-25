@@ -489,3 +489,25 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
     history.replaceState(null, '', original);
   }
 });
+
+it('keeps Workbench unavailable visible on Mermaid when unavailable source carries an error instead of saved text', async () => {
+  const original = location.href;
+  openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+    onState('failed');
+    onSource({ kind: 'unavailable', error: 'Scene unavailable. Choose another scene preset.' });
+    return {
+      apply() {},
+      dispose() {},
+      ownsActiveScene: () => true,
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=mermaid-flowchart&drawer=closed');
+    render(<Workbench />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Workbench unavailable');
+    expect(alert.textContent).not.toContain('Open Controls to copy the source.');
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
