@@ -54,7 +54,12 @@ export function connectQuestion(
     }
   };
   const view = presentation(session, visit, layer);
-  const focus = targetFocus(session, visit, view, revealMap, announce, () => refresh());
+  let refreshing = false;
+  const focus = targetFocus(session, visit, view, revealMap, announce, () => {
+    if (!refreshing) {
+      refresh();
+    }
+  });
   const { field, marker, box } = view;
   // Draw what React has committed. Commands read the latest accepted edit,
   // even if the previous buttons are still mounted.
@@ -66,6 +71,7 @@ export function connectQuestion(
   let pointer: number | undefined;
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
+  let lastFrameId = engine.getStats().frameId;
 
   let candidate: { frame: PresentedFrame; id: string; point: ScreenPoint | null } | undefined;
 
@@ -143,42 +149,47 @@ export function connectQuestion(
     if (abort.signal.aborted || !question) {
       return;
     }
-    const frame = view.read();
-    const selection = frame && selected(frame);
-    if (abort.signal.aborted) {
-      return;
-    }
-    const intact = frame && view.read() === frame;
-    if (gesture && intact && !matches(frame, gesture)) {
-      mapChanged();
-    }
-    const ready = !!intact && draw(frame);
-    if (abort.signal.aborted) {
-      return;
-    }
-    if (!ready) {
-      if (gesture || pointer !== undefined) {
+    refreshing = true;
+    try {
+      const frame = view.read();
+      const selection = frame && selected(frame);
+      if (abort.signal.aborted) {
+        return;
+      }
+      const intact = frame && view.read() === frame;
+      if (gesture && intact && !matches(frame, gesture)) {
         mapChanged();
       }
-      focus.cancel();
-      view.hide();
-      // A hit can invalidate the size and restore it in the same task.
-      // Ask for one new measurement on the transition to unavailable.
-      if (available?.ready) {
-        observer.unobserve(surface);
-        observer.observe(surface);
+      const ready = !!intact && draw(frame);
+      if (abort.signal.aborted) {
+        return;
       }
-    }
-    const add = ready ? selection : null;
-    const mode = gesture && !gesture.pending && gesture.kind !== 'drag' ? gesture.kind : null;
-    if (
-      !available ||
-      available.ready !== ready ||
-      available.add !== add ||
-      available.mode !== mode
-    ) {
-      available = { ready, add, mode };
-      setAvailable(available);
+      if (!ready) {
+        if (gesture || pointer !== undefined) {
+          mapChanged();
+        }
+        focus.cancel();
+        view.hide();
+        // A hit can invalidate the size and restore it in the same task.
+        // Ask for one new measurement on the transition to unavailable.
+        if (available?.ready) {
+          observer.unobserve(surface);
+          observer.observe(surface);
+        }
+      }
+      const add = ready ? selection : null;
+      const mode = gesture && !gesture.pending && gesture.kind !== 'drag' ? gesture.kind : null;
+      if (
+        !available ||
+        available.ready !== ready ||
+        available.add !== add ||
+        available.mode !== mode
+      ) {
+        available = { ready, add, mode };
+        setAvailable(available);
+      }
+    } finally {
+      refreshing = false;
     }
   }
 
@@ -490,6 +501,7 @@ export function connectQuestion(
   window.addEventListener('resize', refresh, options);
   const stop = session.watchPresentation(visit, {
     frame() {
+      lastFrameId = engine.getStats().frameId;
       clearedHover = false;
       refresh();
       // The engine reports idle only after all frame listeners return.
@@ -506,7 +518,11 @@ export function connectQuestion(
         clearedHover = current === null;
         hover = current;
       }
-      refresh();
+      // During frame publication, interaction flushes right before onFrame;
+      // let frame() perform the single Read-Compute-Write pass without reflow.
+      if (engine.getStats().frameId === lastFrameId) {
+        refresh();
+      }
     },
     focusChanged: focus.focusChanged,
   });

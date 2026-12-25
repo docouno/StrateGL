@@ -599,6 +599,26 @@ test('collapses expanded PerfHud metrics when focusing a target behind them', as
   await expect(page.getByRole('application')).toBeFocused();
 });
 
+test('focuses a target beside the collapsed nav in an RTL document', async ({ page }) => {
+  await linkAll(page);
+  await page.evaluate(() => {
+    document.documentElement.dir = 'rtl';
+  });
+  // Place host so the center (960, 35) sits under the left side of the open
+  // 350px RTL drawer nav, strictly clear of the right-aligned collapsed tabs.
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '120px', height: '70px', inset: '0 auto auto 900px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(120);
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await expect(page.getByRole('application')).toBeFocused();
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+});
+
 test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {
   await linkAll(page);
   await page.locator('.graph-host').evaluate((host: HTMLElement) => {

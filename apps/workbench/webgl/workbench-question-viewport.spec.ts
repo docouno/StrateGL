@@ -602,13 +602,22 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
       'offsetHeight',
     )!;
     const origToggle = pin.toggleAttribute.bind(pin);
-    let wroteInFrame = false;
+    const origRaf = window.requestAnimationFrame.bind(window);
+    let wroteInTurn = false;
+    let drawsInTurn = 0;
+    let maxDrawsPerTurn = 0;
     let readsAfterWrite = 0;
-    let writes = 0;
+    let draws = 0;
+    window.requestAnimationFrame = (callback) =>
+      origRaf((time) => {
+        wroteInTurn = false;
+        drawsInTurn = 0;
+        callback(time);
+      });
     Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
       configurable: true,
       value(this: Element) {
-        if (wroteInFrame) {
+        if (wroteInTurn) {
           readsAfterWrite++;
         }
         return origRect.call(this);
@@ -617,7 +626,7 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
     Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
       configurable: true,
       get(this: HTMLElement) {
-        if (wroteInFrame) {
+        if (wroteInTurn) {
           readsAfterWrite++;
         }
         return origOffsetWidth.get!.call(this) as number;
@@ -626,42 +635,51 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
     Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
       configurable: true,
       get(this: HTMLElement) {
-        if (wroteInFrame) {
+        if (wroteInTurn) {
           readsAfterWrite++;
         }
         return origOffsetHeight.get!.call(this) as number;
       },
     });
     pin.toggleAttribute = (name: string, force?: boolean) => {
-      wroteInFrame = true;
-      writes++;
+      wroteInTurn = true;
+      if (name === 'data-left') {
+        draws++;
+        drawsInTurn++;
+        if (drawsInTurn > maxDrawsPerTurn) {
+          maxDrawsPerTurn = drawsInTurn;
+        }
+      }
       return origToggle(name, force);
     };
     return {
-      beginStep() {
-        wroteInFrame = false;
-      },
       finish() {
+        window.requestAnimationFrame = origRaf;
         Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
         Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
         Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
         pin.toggleAttribute = origToggle;
-        return { writes, readsAfterWrite };
+        return { draws, maxDrawsPerTurn, readsAfterWrite };
       },
     };
   });
 
-  for (let i = 0; i < 4; i++) {
-    await probe.evaluate((p) => p.beginStep());
-    await page.evaluate((dx) => window.appTrace.engine!.panBy(dx, 8), i % 2 === 0 ? 15 : -10);
+  // Position the cursor on a node so pan/zoom changes hover, and pan/zoom far
+  // enough to push nodes across the viewport boundary (updating TargetView).
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.move(hall.x, hall.y);
+  await waitIdle(page);
+
+  for (const dx of [15, -10, 500, -500]) {
+    await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
     await waitIdle(page);
   }
-  for (const factor of [1.15, 0.9]) {
-    await probe.evaluate((p) => p.beginStep());
+  for (const factor of [1.15, 2.5, 0.4]) {
     await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
     await waitIdle(page);
   }
   const result = await probe.evaluate((p) => p.finish());
-  expect(result.writes).toBeGreaterThanOrEqual(6);
+  expect(result.draws).toBeGreaterThanOrEqual(7);
+  expect(result.maxDrawsPerTurn).toBe(1);
   expect(result.readsAfterWrite).toBe(0);
 });

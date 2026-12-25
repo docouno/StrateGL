@@ -120,7 +120,19 @@ function QuestionView({
 
   useLayoutEffect(() => {
     commands.current?.display(question, lines, drawer === 'assets');
-  }, [question, lines, drawer, metricsOpen, mapError]);
+  }, [
+    question,
+    lines,
+    drawer,
+    metricsOpen,
+    mapError,
+    enabled,
+    revealMap,
+    save,
+    session,
+    store,
+    visit,
+  ]);
 
   // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
@@ -139,6 +151,14 @@ function QuestionView({
     }
     if (save(before, patch)) {
       setMessage('');
+    }
+  }
+
+  function guardCardClick(event: { preventDefault(): void; stopPropagation(): void }) {
+    if (!visit.ownsScene()) {
+      event.preventDefault();
+      event.stopPropagation();
+      queueMicrotask(() => session.verifyVisit(visit));
     }
   }
 
@@ -329,13 +349,8 @@ function QuestionView({
                 <div
                   className="question-card"
                   dir="ltr"
-                  onClickCapture={(event) => {
-                    if (!visit.ownsScene()) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      queueMicrotask(() => session.verifyVisit(visit));
-                    }
-                  }}
+                  onClickCapture={guardCardClick}
+                  onAuxClickCapture={guardCardClick}
                 >
                   <span
                     className="question-marker"

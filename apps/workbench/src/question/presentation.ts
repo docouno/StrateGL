@@ -290,6 +290,15 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const tilted = question.orientation === 'isometric';
     const automatic = !drag && (question.column || question.placement.kind === 'auto');
 
+    const sizeMatches = cardMetrics.key.startsWith(question.size + ':');
+    const width = (sizeMatches ? cardMetrics.width : 0) || (question.size === 'icon' ? 76 : 196);
+    const cardHeight = (sizeMatches ? cardMetrics.height : 0) || 46;
+    const handle = cardMetrics.handle || 36;
+    const cos = tilted ? ISO_COS : 1;
+    const sin = tilted ? ISO_SIN : 0;
+    const reach = (width - handle / 2) * cos + (cardHeight / 2) * sin;
+    const rise = (width - handle / 2) * sin + (cardHeight / 2) * cos;
+
     if (drag) {
       origin.x = drag.x;
       origin.y = drag.y;
@@ -304,28 +313,15 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         origin.y = visible.top;
       }
     } else {
-      const offset = Math.min(question.column ? 148 : 100, height / 2);
-      origin.x = start + 54 * scaleX;
-      origin.y = top + offset * scaleY;
-    }
-
-    const pinInArea = drag !== null || within(visible, origin);
-    const width = cardMetrics.width || (question.size === 'icon' ? 76 : 196);
-    const cardHeight = cardMetrics.height || 46;
-    const handle = cardMetrics.handle || 36;
-    const cos = tilted ? ISO_COS : 1;
-    const sin = tilted ? ISO_SIN : 0;
-    const reach = (width - handle / 2) * cos + (cardHeight / 2) * sin;
-    const rise = (width - handle / 2) * sin + (cardHeight / 2) * cos;
-
-    if (pinInArea && automatic) {
       const clampedX = clamp(54, handle / 2, Math.max(handle / 2, room - reach));
-      origin.x = start + clampedX * scaleX;
       const baseY = question.column ? 148 : 100;
       const minY = Math.min(height / 2, rise + 8);
       const maxY = Math.max(minY, height - rise - 8);
+      origin.x = start + clampedX * scaleX;
       origin.y = top + clamp(baseY, minY, maxY) * scaleY;
     }
+
+    const pinInArea = drag !== null || within(visible, origin);
 
     const acrossMap = (origin.x - start) / scaleX;
     const above = (origin.y - top) / scaleY;
@@ -571,35 +567,40 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
         const navRect = panelNav.getBoundingClientRect();
         const firstTab = panelNav.children[0]?.getBoundingClientRect();
         const secondTab = panelNav.children[1]?.getBoundingClientRect();
-        const collapsedNav: Area =
-          firstTab && secondTab
-            ? {
-                left:
-                  panelRect.right -
-                  (secondTab.right -
-                    firstTab.left +
-                    2 * Math.max(0, firstTab.left - panelRect.left)),
-                top: panelRect.top,
-                right: panelRect.right,
-                bottom: navRect.bottom,
-              }
-            : navRect;
+        let collapsedNav: Area = navRect;
+        if (firstTab && secondTab) {
+          const tabsWidth =
+            Math.max(firstTab.right, secondTab.right) - Math.min(firstTab.left, secondTab.left);
+          const pad = Math.max(
+            0,
+            firstTab.left > secondTab.left
+              ? panelRect.right - firstTab.right
+              : firstTab.left - panelRect.left,
+          );
+          collapsedNav = {
+            left: panelRect.right - (tabsWidth + 2 * pad),
+            top: panelRect.top,
+            right: panelRect.right,
+            bottom: navRect.bottom,
+          };
+        }
         if (within(collapsedNav, at)) {
           return false;
         }
       }
       let underCollapsibleMetrics = false;
       if (within(hudRect, at)) {
+        let hasMetrics = false;
         for (const child of hud.children) {
-          if (!within(child.getBoundingClientRect(), at)) {
+          if (child.classList.contains('perf-hud-metrics')) {
+            hasMetrics = true;
             continue;
           }
-          if (child.classList.contains('perf-hud-metrics')) {
-            underCollapsibleMetrics = true;
-          } else {
+          if (within(child.getBoundingClientRect(), at)) {
             return false;
           }
         }
+        underCollapsibleMetrics = hasMetrics;
       }
       if ((openDrawer && within(panelRect, at)) || underCollapsibleMetrics) {
         return true;
@@ -625,6 +626,25 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     },
     dispose() {
       alive = false;
+      svg.replaceChildren();
+      lines.clear();
+      ends.clear();
+      linkedFrame = linkedTargets = undefined;
+      lastView = null;
+      last = undefined;
+      reusableCamera = null;
+      layer.style.visibility = '';
+      layer.style.clipPath = '';
+      pin.style.scale = '';
+      pin.style.left = '';
+      pin.style.top = '';
+      columnPanel.style.scale = '';
+      columnPanel.style.left = '';
+      columnPanel.style.top = '';
+      columnPanel.style.width = '';
+      columnPanel.style.height = '';
+      svg.style.visibility = '';
+      svg.removeAttribute('viewBox');
     },
   };
 }
