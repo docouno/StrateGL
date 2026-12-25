@@ -3539,6 +3539,188 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     local12.dispose();
     box12.remove();
 
+    // 13a. A follow-up online setWorldPack before Frame 2 must preserve deferredPackFlush
+    // so a subsequent context loss before Frame 2 still flushes Frame 1 ARIA and subscribers.
+    async function runDeferredPackEdge(mode: 'doubleOnline' | 'syncLossRaf' | 'offlineStyle') {
+      const box13 = makeBox();
+      const s13 = makeScene(mode === 'doubleOnline' ? 221 : mode === 'syncLossRaf' ? 222 : 223);
+      const local13 = api.mount(box13, {
+        scene: s13,
+        viewMode: 'plan',
+        placement: { baseKey: 'deferred-edge-' + mode, canMove: () => true },
+      });
+      const gl13 = box13.querySelector('canvas')!.getContext('webgl2')!;
+      const ext13 = gl13.getExtension('WEBGL_lose_context')!;
+      for (let i = 0; i < 60 && local13.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      step();
+      step();
+      local13.interaction.setFocus('n0');
+      step();
+      const before13 = local13.getStats().frameId;
+      local13.placement!.move('n0', { explicitContainerId: 'root', localU: 1, localV: 3 });
+      let subs13 = 0;
+      const stop13 = local13.interaction.subscribe(() => {
+        subs13++;
+      });
+      const realLost13 = gl13.isContextLost.bind(gl13);
+      let switched13 = false;
+      Object.defineProperty(gl13, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!switched13 && local13.getStats().frameId > before13) {
+            switched13 = true;
+            delete (gl13 as unknown as Record<string, unknown>).isContextLost;
+            local13.setWorldPack(api.Prisms);
+          }
+          return realLost13();
+        },
+      });
+      step();
+      delete (gl13 as unknown as Record<string, unknown>).isContextLost;
+      const frameAfterSwitch = local13.getStats().frameId;
+      if (mode === 'doubleOnline') {
+        local13.setWorldPack(api.Prisms);
+        const subsAfterSecondPack = subs13;
+        ext13.loseContext();
+        for (let i = 0; i < 60 && local13.getStats().state !== 'lost'; i++) {
+          await ticks(1);
+        }
+        const active13 = box13.querySelector('[aria-activedescendant]');
+        const pos13 = active13
+          ? Number(
+              document
+                .getElementById(active13.getAttribute('aria-activedescendant')!)
+                ?.getAttribute('aria-posinset'),
+            )
+          : null;
+        stop13();
+        local13.dispose();
+        box13.remove();
+        return {
+          switched: switched13,
+          subsBefore: subsAfterSecondPack,
+          subsAfter: subs13,
+          posAfter: pos13,
+          frameUnchanged: local13.getStats().frameId === frameAfterSwitch,
+        };
+      }
+      if (mode === 'syncLossRaf') {
+        ext13.loseContext();
+        // Run RAF immediately BEFORE async webglcontextlost arrives.
+        step();
+        const active13 = box13.querySelector('[aria-activedescendant]');
+        const pos13 = active13
+          ? Number(
+              document
+                .getElementById(active13.getAttribute('aria-activedescendant')!)
+                ?.getAttribute('aria-posinset'),
+            )
+          : null;
+        const idleAfter = local13.getStats().idle;
+        const frameUnchanged = local13.getStats().frameId === frameAfterSwitch;
+        stop13();
+        local13.dispose();
+        box13.remove();
+        return {
+          switched: switched13,
+          subsAfter: subs13,
+          posAfter: pos13,
+          idleAfter,
+          frameUnchanged,
+        };
+      }
+      // offlineStyle: non-placement LOD scene where Frame 1 restores focus ('root' -> 'n0'),
+      // post-draw online setWorldPack defers flush, and sync loseContext + same-snapshot style
+      // setScene({ lod, routing: true }) must still flush the deferred Frame 1 ARIA while offline.
+      stop13();
+      local13.dispose();
+      box13.remove();
+      const box13s = makeBox();
+      const s13s = layout.packScene(
+        layout.layoutGraph({
+          containers: [
+            { id: 'root', parentId: null },
+            { id: 'c0', parentId: 'root' },
+          ],
+          nodes: Array.from({ length: 300 }, (_, i) => ({ id: 'n' + i, containerId: 'c0' })),
+          landmarks: [],
+          edges: [],
+        }),
+        { geometryRevision: 224 },
+      );
+      let tag13s = 'A';
+      const local13s = api.mount(box13s, {
+        scene: s13s,
+        viewMode: 'plan',
+        reducedMotion: true,
+        lod: { maxInstances: 200 },
+        accessibility: {
+          describeTarget(target) {
+            return `${tag13s}:${target.id}`;
+          },
+        },
+      });
+      const gl13s = box13s.querySelector('canvas')!.getContext('webgl2')!;
+      const ext13s = gl13s.getExtension('WEBGL_lose_context')!;
+      for (let i = 0; i < 60 && local13s.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      // Focus a non-peak node ('n5') while zoomed in (local section fits maxInstances=150),
+      // then zoom far out so 'c0' (300 nodes > 150) collapses to SUMMARY and focus falls back to 'c0'.
+      const b5 = local13s.interaction.getTarget('n5')!.bounds;
+      const c5u = (b5.minU + b5.maxU) / 2;
+      const c5v = (b5.minV + b5.maxV) / 2;
+      local13s.flyTo({ centerU: c5u, centerV: c5v, zoom: 40 }, 0);
+      step();
+      step();
+      local13s.interaction.setFocus('n5');
+      step();
+      local13s.flyTo({ centerU: 20, centerV: 20, zoom: 0.5 }, 0);
+      step();
+      step();
+      const labelCollapsed13s = activeLabel(box13s);
+      tag13s = 'B';
+      // Zoom back in so Frame 1 opens 'c0' and commits focus restore ('c0' -> 'n5').
+      local13s.flyTo({ centerU: c5u, centerV: c5v, zoom: 40 }, 0);
+      const before13s = local13s.getStats().frameId;
+      const realLost13s = gl13s.isContextLost.bind(gl13s);
+      let switched13s = false;
+      Object.defineProperty(gl13s, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!switched13s && local13s.getStats().frameId > before13s) {
+            switched13s = true;
+            delete (gl13s as unknown as Record<string, unknown>).isContextLost;
+            local13s.setWorldPack(api.Prisms);
+          }
+          return realLost13s();
+        },
+      });
+      step();
+      delete (gl13s as unknown as Record<string, unknown>).isContextLost;
+      const focusedAfterFrame1 = local13s.interaction.focusedId;
+      const labelBeforeOfflineStyle = activeLabel(box13s);
+      ext13s.loseContext();
+      local13s.setScene(s13s, { lod: { maxInstances: 200 }, routing: true });
+      const labelAfterOfflineStyle = activeLabel(box13s);
+      local13s.dispose();
+      box13s.remove();
+      return {
+        switched: switched13s,
+        focusedAfterFrame1,
+        labelCollapsed: labelCollapsed13s,
+        labelBefore: labelBeforeOfflineStyle,
+        labelOffline: labelAfterOfflineStyle,
+      };
+    }
+    const deferredPackDoubleOnline = await runDeferredPackEdge('doubleOnline');
+    const deferredPackSyncLossRaf = await runDeferredPackEdge('syncLossRaf');
+    const deferredPackOfflineStyle = await runDeferredPackEdge('offlineStyle');
+
     return {
       calls1,
       label1,
@@ -3583,6 +3765,9 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
         label12Restored,
         subs12Restored,
       },
+      deferredPackDoubleOnline,
+      deferredPackSyncLossRaf,
+      deferredPackOfflineStyle,
     };
   });
   expect(result).toEqual({
@@ -3648,6 +3833,27 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       label12Offline: 'B:n0',
       label12Restored: 'B:n0',
       subs12Restored: 1,
+    },
+    deferredPackDoubleOnline: {
+      switched: true,
+      subsBefore: 0,
+      subsAfter: 1,
+      posAfter: 2,
+      frameUnchanged: true,
+    },
+    deferredPackSyncLossRaf: {
+      switched: true,
+      subsAfter: 1,
+      posAfter: 2,
+      idleAfter: true,
+      frameUnchanged: true,
+    },
+    deferredPackOfflineStyle: {
+      switched: true,
+      focusedAfterFrame1: 'n5',
+      labelCollapsed: 'A:c0',
+      labelBefore: 'A:c0',
+      labelOffline: 'B:n5',
     },
   });
 });

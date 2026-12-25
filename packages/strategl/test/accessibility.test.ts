@@ -10,11 +10,19 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
-import { getControllerTargetIndex } from '../src/interaction/target-index.js';
+import {
+  buildPyramidTargetIndex,
+  buildTargetIndex,
+  getControllerTargetIndex,
+} from '../src/interaction/target-index.js';
 import { packScene } from '../src/layout/pack.js';
 import { compileWorldPack, Prisms } from '../src/index.js';
-import { buildPyramidTargetIndex } from '../src/interaction/target-index.js';
-import { buildLayoutPyramid, openPyramidPart, type PyramidPart } from '../src/layout.js';
+import {
+  buildLayoutPyramid,
+  layoutGraph,
+  openPyramidPart,
+  type PyramidPart,
+} from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { createPyramidView } from '../src/runtime/pyramid-view.js';
 import { createRegionView } from '../src/runtime/region-view.js';
@@ -460,4 +468,76 @@ it('ignores unrelated receiver properties on public attachAccessibility options'
   ).toBe('Own b');
   expect([first!.textContent, second!.textContent]).toContain('Own select');
   handle.dispose();
+});
+
+it('keeps offline ARIA updates O(1) without Set allocations and skips redundant describeTarget on unchanged restore', () => {
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 64 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+    landmarks: [],
+    edges: [],
+  });
+  const snapA = packScene(layout, { geometryRevision: 1 });
+  const snapB = packScene(layout, { geometryRevision: 2 });
+  const described: string[] = [];
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      snapshot: snapA,
+      interaction: { selection: [] },
+    },
+    () => true,
+  );
+  const element = new Element();
+  const surface = element as unknown as HTMLElement;
+  const handle = attachRuntimeAccessibility(surface, {
+    controller,
+    camera,
+    describeTarget(target) {
+      described.push(target.id);
+      return `Item ${target.id}`;
+    },
+  });
+  try {
+    controller.setFocus('n0');
+    expect(described).toEqual(['n0']);
+
+    // 1. Offline replacement with unchanged focus/selection/view describes once offline,
+    //    and online publishScene() does not spuriously re-invoke describeTarget.
+    described.length = 0;
+    presentation.bindScene(buildTargetIndex(snapB));
+    presentation.flush();
+    expect(described).toEqual(['n0']);
+    presentation.publishScene();
+    expect(described).toEqual(['n0']);
+
+    // 2. Offline selection change + repeated offline hover updates must not allocate Set
+    //    or re-invoke describeTarget when active focus/selected state is unchanged.
+    described.length = 0;
+    presentation.bindScene(buildTargetIndex(snapA));
+    presentation.flush();
+    expect(described).toEqual(['n0']);
+    controller.sync({ selection: Array.from({ length: 50 }, (_, i) => 'n' + (i + 1)) });
+    let setAllocations = 0;
+    const RealSet = globalThis.Set;
+    globalThis.Set = new Proxy(RealSet, {
+      construct(target, args, newTarget) {
+        setAllocations++;
+        return Reflect.construct(target, args, newTarget) as Set<unknown>;
+      },
+    });
+    try {
+      for (let i = 1; i <= 25; i++) {
+        controller.setHover('n' + i);
+      }
+    } finally {
+      globalThis.Set = RealSet;
+    }
+    expect(setAllocations).toBe(0);
+    expect(described).toEqual(['n0']);
+    // Online restore confirms the pending selection change cleanly.
+    presentation.publishScene();
+    expect(controller.selection).toHaveLength(50);
+  } finally {
+    handle.dispose();
+  }
 });

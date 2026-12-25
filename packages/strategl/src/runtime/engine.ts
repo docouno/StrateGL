@@ -999,6 +999,7 @@ export function installEngine(
     | undefined;
   let offlineAriaPending = false;
   let deferredPackFlush = false;
+  let pendingFrameFlush = false;
   let installingEditor: PlacementEditor | undefined;
 
   function flushDeferredPack(): void {
@@ -1041,10 +1042,13 @@ export function installEngine(
           const online = !hadInstall || (backend?.state === 'ready' && !backend.contextLost);
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
             offlineAriaPending = false;
-            deferredPackFlush = false;
             if (online) {
-              active();
+              if (controller && awaitingScene(controller)) {
+                deferredPackFlush = false;
+                active();
+              }
             } else {
+              deferredPackFlush = false;
               presentation?.flush();
             }
           }
@@ -1534,6 +1538,16 @@ export function installEngine(
     } catch (error) {
       failed = true;
       primary = error;
+    }
+    try {
+      if (frameStatus === 'idle' && !deferredSurfaceFrame) {
+        flushDeferredPack();
+      }
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        primary = error;
+      }
     }
     try {
       flushInput();
@@ -2050,6 +2064,7 @@ export function installEngine(
       const committedPresentation = presentation!;
       committedPresentation.commit();
       committedFrame = true;
+      pendingFrameFlush = true;
       committedInput.commitHover();
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
@@ -2093,33 +2108,32 @@ export function installEngine(
       }
       // An online post-draw pack switch defers flush until the new pack draws;
       // an offline switch has no pending draw and must finish publishing now.
-      const samePackSnapshot =
+      const explicitBinding = binding.kind === 'explicit' ? binding : null;
+      const isSamePack = () =>
         presentation === committedPresentation &&
-        binding.kind === 'explicit' &&
+        explicitBinding !== null &&
         scene?.kind === 'explicit' &&
-        scene !== binding &&
-        scene.snapshot === binding.snapshot;
-      const flushOfflinePack =
-        samePackSnapshot &&
-        !awaitingScene(controller!) &&
-        (renderer.state !== 'ready' || renderer.contextLost);
+        scene !== explicitBinding &&
+        scene.snapshot === explicitBinding.snapshot &&
+        controller !== null &&
+        !awaitingScene(controller);
+      const flushOfflinePack = isSamePack() && (renderer.state !== 'ready' || renderer.contextLost);
+      const stillSamePack = isSamePack();
       if (
         presentation === committedPresentation &&
-        (scene === binding ||
-          (flushOfflinePack &&
-            scene?.kind === 'explicit' &&
-            scene.snapshot === binding.snapshot &&
-            !awaitingScene(controller!)))
+        (scene === binding || ((flushOfflinePack || renderer.state !== 'ready') && stillSamePack))
       ) {
         deferredPackFlush = false;
+        pendingFrameFlush = false;
         try {
           committedPresentation.flush();
         } catch (error) {
           failure ??= { error };
         }
-      } else if (samePackSnapshot && !awaitingScene(controller!)) {
+      } else if (stillSamePack) {
         deferredPackFlush = true;
       }
+      pendingFrameFlush = false;
       if (nextMap) {
         renderer.commitSceneChunks(() => {
           nextMap!.commit(renderer);
@@ -2231,6 +2245,7 @@ export function installEngine(
       }
       candidate = undefined;
       preparing = false;
+      pendingFrameFlush = false;
       continuous = committedFrame && frameStatus !== 'idle';
       const affected = frameHighlights;
       frameHighlights = undefined;
@@ -2329,6 +2344,7 @@ export function installEngine(
     presentation = undefined;
     offlineAriaPending = false;
     deferredPackFlush = false;
+    pendingFrameFlush = false;
     const oldInput = input;
     input = undefined;
     const root = tree?.detach();
@@ -2382,6 +2398,7 @@ export function installEngine(
     pendingInstall = undefined;
     offlineAriaPending = false;
     deferredPackFlush = false;
+    pendingFrameFlush = false;
     placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
@@ -2694,8 +2711,9 @@ export function installEngine(
       }
       bound = true;
       if (!changingPack) {
+        const hadPendingFlush = deferredPackFlush || pendingFrameFlush;
         deferredPackFlush = false;
-        if (targets || resetInput) {
+        if (targets || resetInput || hadPendingFlush) {
           offlineAriaPending = true;
         }
       }

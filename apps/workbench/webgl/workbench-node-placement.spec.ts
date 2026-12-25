@@ -2490,3 +2490,35 @@ test('recovers DOM focus when edge actions, placement actions, or Assets control
   });
   expect(escapeForeign).toEqual({ began: { ok: true }, prevented: false, stillActive: true });
 });
+
+for (const [label, viewport, query, target] of [
+  ['mobile 360x740 plan', { width: 360, height: 740 }, plan + controls, [5, 17]],
+  [
+    'compact 680x640 isometric',
+    { width: 680, height: 640 },
+    'scene=placement&mode=isometric&motion=reduce' + controls,
+    [5, 17],
+  ],
+] as const) {
+  test(`closes narrow Controls before starting Choose destination on ${label}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await openApp(page, query);
+    // Select movable node A via keyboard while Controls is open and covers the map.
+    await named(page, 'Controls').click();
+    await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+    await select(page, points(await frame(page)).roof(1, 1));
+    await named(page, 'Controls').click();
+    await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'true');
+    const choose = named(page, 'Choose destination');
+    await expect(choose).toBeEnabled();
+    await choose.click();
+    await expect(named(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('application')).toBeFocused();
+    await expect(status(page)).toContainText('Point inside a grid slot.');
+    const dest = points(await frame(page)).floor(target[0], target[1]);
+    await page.mouse.click(dest.x, dest.y);
+    await position(page, target[0], target[1], true);
+  });
+}

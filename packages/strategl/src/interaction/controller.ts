@@ -232,6 +232,7 @@ interface ControllerObservers {
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
   awaitingScene(): boolean;
+  isSelected(id: string): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<BaseController, ControllerObservers>();
 
@@ -264,6 +265,10 @@ export function awaitingFocus(controller: BaseController): boolean {
 
 export function awaitingScene(controller: BaseController): boolean {
   return observers.get(controller)?.awaitingScene() ?? false;
+}
+
+export function isControllerSelected(controller: BaseController, id: string): boolean | undefined {
+  return observers.get(controller)?.isSelected(id);
 }
 
 type AccessibilityListener = (clear?: boolean) => void;
@@ -2075,6 +2080,8 @@ export function createInteractionControllerWithLifetime(
           } else {
             recordHover?.(undefined);
           }
+        } else {
+          recordHover?.(undefined, 'ack');
         }
         if (hoverInput.pending) {
           dirtyInvalidate = true;
@@ -2111,6 +2118,7 @@ export function createInteractionControllerWithLifetime(
     hasPresentation: () => hasPresentation() && !awaitingPlacement(),
     awaitingFocus: () => restoreId !== null || pendingReveal,
     awaitingScene: () => pendingScene?.waiting ?? false,
+    isSelected: (id) => selectionSet.has(id),
   });
   return {
     controller,

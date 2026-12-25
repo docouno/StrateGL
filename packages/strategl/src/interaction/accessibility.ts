@@ -6,6 +6,7 @@ import {
   awaitingFocus,
   awaitingScene,
   dispatchInput,
+  isControllerSelected,
   subscribeAccessibility,
   type BaseController,
   type InteractionController,
@@ -475,7 +476,6 @@ export function attachRuntimeAccessibility(
   let activeSelected = false;
   let activeDomDirty = false;
   let activeViewDirty = false;
-  let awaitingOnline = false;
   let pendingFocus = false;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
@@ -748,7 +748,6 @@ export function attachRuntimeAccessibility(
     selectedIds.clear();
     activeDomDirty = false;
     activeViewDirty = false;
-    awaitingOnline = false;
     activeSelected = false;
     lives[0].textContent = '';
     lives[1].textContent = '';
@@ -842,7 +841,6 @@ export function attachRuntimeAccessibility(
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = !sameArray(nextSelection, selection);
     const viewChanged = nextTargets !== targets;
     const rebind = viewChanged || nextSnapshot !== snapshot || nextIndex !== index;
     const nextPlacement = placementVersion(nextIndex);
@@ -867,15 +865,32 @@ export function attachRuntimeAccessibility(
     }
     placement = nextPlacement;
     const awaitingNow = awaitingScene(controller);
+    let selectionChecked = false;
+    let selectionChanged = false;
+    function isSelectionChanged(): boolean {
+      if (!selectionChecked) {
+        selectionChecked = true;
+        selectionChanged = !sameArray(nextSelection, selection);
+      }
+      return selectionChanged;
+    }
+    const knownSelected =
+      nextFocus === null || nextSelection.length === 0
+        ? false
+        : isControllerSelected(controller, nextFocus);
+    const selected =
+      knownSelected !== undefined
+        ? knownSelected
+        : !isSelectionChanged()
+          ? selectedIds.has(nextFocus!)
+          : nextSelection.includes(nextFocus!);
     if (
       notify &&
       !activeDomDirty &&
       !presentationChanged &&
-      (awaitingNow
-        ? nextFocus === activeId &&
-          (nextFocus === null ||
-            (!selectionChanged && selectedIds.has(nextFocus) === activeSelected))
-        : !awaitingOnline && !focusChanged && !selectionChanged)
+      nextFocus === activeId &&
+      (nextFocus === null || selected === activeSelected) &&
+      (awaitingNow || (!activeViewDirty && !pendingFocus && !focusChanged && !isSelectionChanged()))
     ) {
       return;
     }
@@ -891,43 +906,6 @@ export function attachRuntimeAccessibility(
     }
     if (presentationChanged || activeId !== nextFocus) {
       focusedTarget = null;
-    }
-    let nextIds = selectedIds;
-    let singleDelta: SelectionDelta | undefined;
-    if (selectionChanged) {
-      if (nextSelection.length === 0) {
-        if (
-          intent?.kind === 'toggle-off' &&
-          selectedIds.size === 1 &&
-          selectedIds.has(intent.targetId)
-        ) {
-          singleDelta = { id: intent.targetId, added: false };
-        }
-      } else {
-        const delta =
-          selectedIds.size === selection.length
-            ? findSingleSelectionDelta(selection, nextSelection)
-            : undefined;
-        if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
-          singleDelta = delta;
-        } else {
-          nextIds = new Set(nextSelection);
-        }
-      }
-    }
-    const selected =
-      nextFocus !== null &&
-      nextSelection.length > 0 &&
-      (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
-    if (
-      notify &&
-      awaitingNow &&
-      !activeDomDirty &&
-      !presentationChanged &&
-      nextFocus === activeId &&
-      selected === activeSelected
-    ) {
-      return;
     }
     activeDomDirty = true;
     const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
@@ -972,18 +950,40 @@ export function attachRuntimeAccessibility(
       // with the last confirmed focus and selection, even across a second
       // replacement that keeps the same IDs but supplies different names.
       activeDomDirty = Boolean(fallback || provisional || failure);
-      awaitingOnline = true;
       if (failure) {
         throw failure.error;
       }
       return;
     }
-    awaitingOnline = false;
     activeViewDirty = false;
+    const changedSelection = isSelectionChanged();
+    let nextIds = selectedIds;
+    let singleDelta: SelectionDelta | undefined;
+    if (changedSelection) {
+      if (nextSelection.length === 0) {
+        if (
+          intent?.kind === 'toggle-off' &&
+          selectedIds.size === 1 &&
+          selectedIds.has(intent.targetId)
+        ) {
+          singleDelta = { id: intent.targetId, added: false };
+        }
+      } else {
+        const delta =
+          selectedIds.size === selection.length
+            ? findSingleSelectionDelta(selection, nextSelection)
+            : undefined;
+        if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
+          singleDelta = delta;
+        } else {
+          nextIds = new Set(nextSelection);
+        }
+      }
+    }
     const announce =
       !failure && !fallback && notify && surface.matches(':focus') && nextTargets !== null;
     if (announce) {
-      const event = selectionChanged
+      const event = changedSelection
         ? classifySelection(
             selectedIds,
             nextIds,
@@ -1029,7 +1029,7 @@ export function attachRuntimeAccessibility(
     if (
       failure ||
       fallback ||
-      (!announce && nextIndex?.storage === 'pyramid' && (focusChanged || selectionChanged))
+      (!announce && nextIndex?.storage === 'pyramid' && (focusChanged || changedSelection))
     ) {
       lives[0].textContent = '';
       lives[1].textContent = '';
@@ -1039,7 +1039,7 @@ export function attachRuntimeAccessibility(
     // In particular, keep the previous set intact through a nested setScene.
     pendingFocus = false;
     activeDomDirty = !!failure;
-    if (selectionChanged) {
+    if (changedSelection) {
       if (nextSelection.length === 0) {
         selectedIds.clear();
       } else if (singleDelta) {
@@ -1053,7 +1053,7 @@ export function attachRuntimeAccessibility(
       }
       selection = nextSelection;
     }
-    if (selectionChanged || focusChanged) {
+    if (changedSelection || focusChanged) {
       resetIntent();
     }
     focusedId = nextFocus;

@@ -5257,6 +5257,9 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
             }
             return true;
           },
+          onPreview() {
+            previewHook?.();
+          },
         },
       });
       step();
@@ -5390,6 +5393,333 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         idleAfter: local.getStats().idle,
       };
 
+      // 7o. Reentrant no-op sync inside navigation.hover()'s options.view() (Call #1)
+      // still records the new pointer position and schedules a reprobe frame.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 110,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      step();
+      step();
+      let syncedInHoverCall1 = false;
+      Object.defineProperty(gl, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!syncedInHoverCall1) {
+            syncedInHoverCall1 = true;
+            delete (gl as unknown as Record<string, unknown>).isContextLost;
+            local.interaction.sync({ hover: 'n1' });
+          }
+          return realLost7n();
+        },
+      });
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 110,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p2.x,
+          clientY: p2.y,
+        }),
+      );
+      delete (gl as unknown as Record<string, unknown>).isContextLost;
+      const call1IdleBefore = local.getStats().idle;
+      step();
+      step();
+      const reentrantNoOpHoverCall1 = {
+        syncedInHoverCall1,
+        idleBefore: call1IdleBefore,
+        hover: local.interaction.hoveredId,
+        idleAfter: local.getStats().idle,
+      };
+
+      // 7p. Reentrant no-op sync inside applyHoverHit/changeHover's isHitCurrent() (after resolve)
+      // must not see a prematurely settled sample and drop hover to 0 FPS.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 111,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      step();
+      step();
+      let lostCalls7p = 0;
+      let syncedInPublish = false;
+      Object.defineProperty(gl, 'isContextLost', {
+        configurable: true,
+        value() {
+          lostCalls7p++;
+          if (!syncedInPublish && lostCalls7p === 6) {
+            syncedInPublish = true;
+            delete (gl as unknown as Record<string, unknown>).isContextLost;
+            local.interaction.sync({ hover: 'n1' });
+          }
+          return realLost7n();
+        },
+      });
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 111,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p2.x,
+          clientY: p2.y,
+        }),
+      );
+      delete (gl as unknown as Record<string, unknown>).isContextLost;
+      const publishIdleBefore = local.getStats().idle;
+      step();
+      step();
+      const reentrantNoOpPublish = {
+        syncedInPublish,
+        idleBefore: publishIdleBefore,
+        hover: local.interaction.hoveredId,
+        idleAfter: local.getStats().idle,
+      };
+
+      // 7q. Stationary controlled hover decline (no-op sync keeping current hover) clears
+      // proposalSample so a later explicit sync after blur/exit is not overwritten on next frame.
+      local.interaction.sync({ hover: null });
+      step();
+      step();
+      declineN1 = true;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 112,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      declineN1 = false;
+      step();
+      // Start placement, trigger blur (clearPointerLocation advances hoverSample), then sync('n2') in onPreview(null).
+      local.placement!.begin('n0');
+      let syncedOnBlurNull = false;
+      previewHook = () => {
+        if (!syncedOnBlurNull) {
+          syncedOnBlurNull = true;
+          local.interaction.sync({ hover: 'n2' });
+        }
+      };
+      surface.dispatchEvent(new FocusEvent('blur'));
+      previewHook = null;
+      step();
+      step();
+      const stationaryDeclineSync = {
+        syncedOnBlurNull,
+        hover: local.interaction.hoveredId,
+        idle: local.getStats().idle,
+      };
+
+      // 7r. Live pointermove during open prepareHover() stamps proposalSample with the live
+      // sample (not stale preparedHoverSample), so synchronous sync clears it cleanly.
+      local.interaction.sync({ hover: null });
+      step();
+      step();
+      // Queue a pending hover via drag so prepareHover runs on the next step().
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 113,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p0.x,
+          clientY: p0.y,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 113,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      local.placement!.cancel();
+      const realRect7r = surface.getBoundingClientRect.bind(surface);
+      let liveMoveInPrepare = false;
+      surface.getBoundingClientRect = () => {
+        if (!liveMoveInPrepare) {
+          liveMoveInPrepare = true;
+          surface.getBoundingClientRect = realRect7r;
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 113,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: p2.x,
+              clientY: p2.y,
+            }),
+          );
+        }
+        return realRect7r();
+      };
+      step();
+      surface.getBoundingClientRect = realRect7r;
+      step();
+      // Now trigger a deferred move via drag + explicit sync('n1') outside onPreview
+      // (distinct from 'n0' hovered on pointerdown so sync takes the changing 'sync' path).
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 114,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p0.x,
+          clientY: p0.y,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 114,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      local.interaction.sync({ hover: 'n1' });
+      step();
+      step();
+      const liveMoveInPrepareResult = {
+        liveMoveInPrepare,
+        hover: local.interaction.hoveredId,
+        idle: local.getStats().idle,
+      };
+      local.placement!.cancel();
+      step();
+
+      // 7s. Armed pointerdown at unchanged coordinates after setHover('n0') with no-op sync
+      // in onPreview still keeps hover pending and reprobes 'n3'.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 115,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      step();
+      step();
+      local.interaction.setHover('n0');
+      local.placement!.begin('n0');
+      let sameCoordDownNoOp = false;
+      previewHook = () => {
+        if (!sameCoordDownNoOp) {
+          sameCoordDownNoOp = true;
+          local.interaction.sync({ hover: 'n0' });
+        }
+      };
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 115,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      previewHook = null;
+      step();
+      step();
+      const armedDownSameCoord = {
+        sameCoordDownNoOp,
+        hover: local.interaction.hoveredId,
+        idle: local.getStats().idle,
+      };
+      local.placement!.cancel();
+      step();
+
+      // 7t. Coalesced pointermove cancelling an armed 'choice' gesture via an intermediate sample
+      // updates hover to the final event coordinates instead of sticking on the intermediate sample.
+      local.placement!.begin('n0');
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 116,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p2.x,
+          clientY: p2.y,
+        }),
+      );
+      const coalesced = new PointerEvent('pointermove', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        buttons: 1,
+        pointerId: 116,
+        pointerType: 'mouse',
+        isPrimary: true,
+        clientX: p2.x + 1,
+        clientY: p2.y,
+      });
+      Object.defineProperty(coalesced, 'getCoalescedEvents', {
+        value: () => [
+          new PointerEvent('pointermove', {
+            clientX: p1.x,
+            clientY: p1.y,
+            pointerId: 116,
+            pointerType: 'mouse',
+            isPrimary: true,
+          }),
+        ],
+      });
+      surface.dispatchEvent(coalesced);
+      step();
+      step();
+      const coalescedChoiceCancel = {
+        hover: local.interaction.hoveredId,
+        idle: local.getStats().idle,
+      };
+
       return {
         acceptStale,
         declineFromNonNull,
@@ -5407,6 +5737,12 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         pressedAllowCancel,
         reentrantNoOpRefresh,
         reentrantNoOpClear,
+        reentrantNoOpHoverCall1,
+        reentrantNoOpPublish,
+        stationaryDeclineSync,
+        liveMoveInPrepareResult,
+        armedDownSameCoord,
+        coalescedChoiceCancel,
       };
     } finally {
       surface.setPointerCapture = realSet;
@@ -5476,6 +5812,37 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       idleBefore: false,
       hover: null,
       idleAfter: true,
+    },
+    reentrantNoOpHoverCall1: {
+      syncedInHoverCall1: true,
+      idleBefore: false,
+      hover: 'n2',
+      idleAfter: true,
+    },
+    reentrantNoOpPublish: {
+      syncedInPublish: true,
+      idleBefore: false,
+      hover: 'n2',
+      idleAfter: true,
+    },
+    stationaryDeclineSync: {
+      syncedOnBlurNull: true,
+      hover: 'n2',
+      idle: true,
+    },
+    liveMoveInPrepareResult: {
+      liveMoveInPrepare: true,
+      hover: 'n1',
+      idle: true,
+    },
+    armedDownSameCoord: {
+      sameCoordDownNoOp: true,
+      hover: 'n3',
+      idle: true,
+    },
+    coalescedChoiceCancel: {
+      hover: 'n2',
+      idle: true,
     },
   });
 });

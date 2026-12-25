@@ -754,10 +754,12 @@ test('skips empty debug entries and retains hover estimates for portless nodes u
   const releasesAfterB1 = recB.calls.released;
   // 1 hover estimate + 1 debug sizing + 1 rows===0 guard check (no upsert/writeDebug read).
   expect(reads7).toBe(3);
+  // Run debug before hover on Frame 2 so an empty upserted Entry (debugRows === 0) would not be
+  // hidden by retireInvisible('hover') and would fail by skipping the 2 debug reads.
   const outB2: string[] = [];
-  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB2, 0, 3)).toBe(0);
-  expect(reads7).toBe(3);
   expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outB2, 0, 3)).toBe(1);
+  expect(reads7).toBe(5);
+  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB2, 0, 3)).toBe(0);
   expect(reads7).toBe(5);
   expect(recB.calls.uploads).toBe(uploadsAfterB1);
   expect(recB.calls.released).toBe(releasesAfterB1);

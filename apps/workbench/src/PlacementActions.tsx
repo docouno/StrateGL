@@ -172,9 +172,11 @@ export function PlacementActions({
           <button
             disabled={active || !id || !place || !movable(id)}
             onClick={() => {
-              if (id && actions.begin(id)) {
-                onBegin();
+              if (!id) {
+                return;
               }
+              onBegin();
+              actions.begin(id);
             }}
           >
             Choose destination

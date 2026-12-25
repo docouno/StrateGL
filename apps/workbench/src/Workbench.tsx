@@ -525,9 +525,17 @@ export function Workbench({
     };
   }, [change, controlsOnly, returnFocus, session]);
 
-  function closeNarrowPanel() {
-    if (panel.current && panel.current.getBoundingClientRect().left <= window.innerWidth / 2) {
-      change({ drawer: 'closed' });
+  function closeNarrowPanel(sync = false) {
+    if (
+      latest.current.drawer !== 'closed' &&
+      panel.current &&
+      panel.current.getBoundingClientRect().left <= window.innerWidth / 2
+    ) {
+      if (sync) {
+        flushSync(() => change({ drawer: 'closed' }));
+      } else {
+        change({ drawer: 'closed' });
+      }
     }
   }
 
@@ -694,7 +702,7 @@ export function Workbench({
       editing={settings.edit}
       disabled={backend !== 'ready'}
       onEdit={(edit) => change({ edit })}
-      onBegin={closeNarrowPanel}
+      onBegin={() => closeNarrowPanel(true)}
       onReset={() => change({}, 'reopen')}
       onFinish={returnFocus}
     />

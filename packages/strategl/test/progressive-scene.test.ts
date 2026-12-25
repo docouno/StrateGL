@@ -372,6 +372,39 @@ it('defers publishCatalog through batchSceneChunks across mid-batch context loss
       'end-of-batch:hasBindings=false',
       'inner-offline:false',
     ]);
+
+    // 3. No-op onlyIfMutated batchSceneChunks must not invoke pendingPublish if context.isContextLost()
+    // synchronously disposes the backend during exit flush.
+    const canvas2 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (disposeOnCheck) {
+            disposeOnCheck = false;
+            backend2.dispose();
+          }
+          return false;
+        },
+      }),
+    });
+    let disposeOnCheck = false;
+    const backend2 = webgl.createOwnedWebGL2Backend(canvas2 as unknown as HTMLCanvasElement, {});
+    const events2: string[] = [];
+    try {
+      vi.runAllTimers();
+      expect(backend2.state).toBe('ready');
+      backend2.batchSceneChunks(() => {
+        backend2.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events2.push('disposed:' + online),
+        );
+        disposeOnCheck = true;
+      }, true);
+      expect(events2).toEqual([]);
+    } finally {
+      backend2.dispose();
+    }
   } finally {
     backend.dispose();
     vi.useRealTimers();

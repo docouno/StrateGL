@@ -7,6 +7,7 @@ import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
 import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
 import { createPlacementInput } from '../src/runtime/placement-input.js';
+import { visibleMarker } from '../src/runtime/placement-overlay.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -810,4 +811,43 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   tightDrag.release(330, 210, true);
   expect(tight.events.slice(beforeRelease)).toEqual([null]);
   expect(tight.editor.revision).toBe(0);
+});
+
+it('visibleMarker clips offscreen axis-aligned edges in plan mode without probing exposed()', () => {
+  const camera = {
+    mode: 'plan' as const,
+    centerU: 0,
+    centerV: 0,
+    widthCss: 100,
+    heightCss: 100,
+    zoom: 10,
+  };
+  const exposed = vi.fn(() => true);
+  // Tile projects outside viewport on each of the four sides (left, right, top, bottom).
+  for (const point of [
+    { u: -10, v: 0 },
+    { u: 10, v: 0 },
+    { u: 0, v: -10 },
+    { u: 0, v: 10 },
+  ]) {
+    expect(visibleMarker(camera, point, exposed)).toBe(false);
+  }
+  expect(exposed).not.toHaveBeenCalled();
+
+  // Partially visible tile on the right boundary clips the offscreen right vertical edge
+  // and only probes in-viewport coordinates.
+  const probed: Array<[number, number]> = [];
+  expect(
+    visibleMarker(camera, { u: 4.5, v: 0 }, (x, y) => {
+      probed.push([x, y]);
+      return false;
+    }),
+  ).toBe(false);
+  expect(probed.length).toBeGreaterThan(0);
+  for (const [x, y] of probed) {
+    expect(x).toBeGreaterThanOrEqual(0);
+    expect(x).toBeLessThan(camera.widthCss);
+    expect(y).toBeGreaterThanOrEqual(0);
+    expect(y).toBeLessThan(camera.heightCss);
+  }
 });

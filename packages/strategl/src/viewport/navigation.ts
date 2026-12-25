@@ -531,6 +531,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           c.x !== event.clientX ||
           c.y !== event.clientY
         ) {
+          if (contacts[0] === undefined && currentHover(intent)) {
+            reportHover(event, true);
+          }
           return;
         }
       }

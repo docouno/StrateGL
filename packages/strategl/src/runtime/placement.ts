@@ -62,11 +62,7 @@ export interface PlacementEditor {
 
 const OK_BEGIN: PlacementBeginResult = Object.freeze({ ok: true as const });
 
-function refuse(reason: PlacementReason): PlacementResult {
-  return Object.freeze({ ok: false as const, reason });
-}
-
-function refuseBegin(reason: PlacementReason): PlacementBeginResult {
+function refuse(reason: PlacementReason): { readonly ok: false; readonly reason: PlacementReason } {
   return Object.freeze({ ok: false as const, reason });
 }
 
@@ -240,20 +236,20 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       },
       begin(nodeId) {
         if (owner !== editor) {
-          return refuseBegin('stale');
+          return refuse('stale');
         }
         const ready = !checking && !host.active() && host.ready();
         if (owner !== editor) {
-          return refuseBegin('stale');
+          return refuse('stale');
         }
         if (!ready) {
-          return refuseBegin('unavailable');
+          return refuse('unavailable');
         }
         const reason = host.begin(nodeId);
         if (owner !== editor) {
-          return refuseBegin('stale');
+          return refuse('stale');
         }
-        return reason ? refuseBegin(reason) : OK_BEGIN;
+        return reason ? refuse(reason) : OK_BEGIN;
       },
       cancel() {
         return owner === editor && host.cancel();

@@ -111,6 +111,9 @@ export function visibleMarker(
   const { widthCss, heightCss, zoom } = camera;
 
   function edge(x: number, y: number, dx: number, dy: number): boolean {
+    if ((!dx && (x < 0 || x >= widthCss)) || (!dy && (y < 0 || y >= heightCss))) {
+      return false;
+    }
     // Enumerate sides from left to right, or from top to bottom if vertical.
     const lo = Math.max(0, dx ? -x / dx : 0, dy ? (dy < 0 ? heightCss - y : -y) / dy : 0);
     const hi = Math.min(

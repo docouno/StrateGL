@@ -597,6 +597,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
     dragging: boolean,
     releasing = false,
+    remember = true,
   ):
     | { readonly over: SurfaceSample | null; readonly notified: boolean; readonly step: number }
     | undefined {
@@ -605,8 +606,10 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = ++s.step;
     const stillStep = () => currentStep(s, step);
-    s.moved = true;
-    input.remember(x, y);
+    if (remember) {
+      s.moved = true;
+      input.remember(x, y);
+    }
     let initial: Destination | undefined;
     if (s.phase === 'pressed') {
       const original = sample(s, s.x!, s.y!);
@@ -709,7 +712,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
-      s.moved = true;
       input.remember(event.clientX, event.clientY);
       s.x = event.clientX;
       s.y = event.clientY;
@@ -802,7 +804,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       if (s?.phase === 'armed') {
         if (allowed) {
-          const sampled = travel(s, x, y, false);
+          const sampled = travel(s, x, y, false, false, false);
           if (sampled?.over && !sampled.notified && current(s)) {
             return sampled.over.hit;
           }

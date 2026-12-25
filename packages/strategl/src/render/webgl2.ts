@@ -179,9 +179,7 @@ function createBackend(
   let offlineCommitDepth = 0;
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
-  let publishCatalog: ((online: boolean) => void) | undefined;
-  let publishToken = 0;
-  let publishCatalogToken = 0;
+  let pendingPublish: { readonly fn: (online: boolean) => void } | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -250,14 +248,26 @@ function createBackend(
     }
   }
 
+  function deliverPublish(
+    publish: { readonly fn: (online: boolean) => void },
+    active?: WebGLRenderer,
+  ): void {
+    const online =
+      state === 'ready' &&
+      !context.isContextLost() &&
+      (active !== undefined ? renderer === active : renderer !== null);
+    if (canUpdate()) {
+      publish.fn(online);
+    }
+  }
+
   function releaseBindings(active: WebGLRenderer, suppressPublish = false): void {
     // Lazy batches release bindings between writes. A scene installed by
     // one of those writes still belongs to the enclosing batch and final check.
     const flush = !batchingSceneChunks;
-    const publish = flush && !suppressPublish ? publishCatalog : undefined;
+    const publish = flush && !suppressPublish ? pendingPublish : undefined;
     if (flush) {
-      publishCatalog = undefined;
-      publishCatalogToken = 0;
+      pendingPublish = undefined;
     }
     deferred = undefined;
     bindingOwner = null;
@@ -271,11 +281,7 @@ function createBackend(
     // A replacement made during loss or replay is still CPU-only.
     // Its controller publishes on ready, after replay has relinquished GL.
     if (publish) {
-      if (state === 'ready' && !context.isContextLost() && renderer === active) {
-        publish(true);
-      } else if (state !== 'failed' && state !== 'disposed') {
-        publish(false);
-      }
+      deliverPublish(publish, active);
     }
   }
 
@@ -297,8 +303,7 @@ function createBackend(
 
   function clearDescriptors(): void {
     retainedRevision++;
-    publishCatalog = undefined;
-    publishCatalogToken = 0;
+    pendingPublish = undefined;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -666,13 +671,10 @@ function createBackend(
       if (!onlyIfMutated || checkNeeded) {
         updateGpu((active) => active.resources.check('Replace scene chunks'));
       }
-      if (!bindingOwner && offlineCommitDepth === 0 && publishCatalog) {
-        const publish = publishCatalog;
-        publishCatalog = undefined;
-        publishCatalogToken = 0;
-        if (canUpdate()) {
-          publish(state === 'ready' && !context.isContextLost() && renderer !== null);
-        }
+      if (!bindingOwner && offlineCommitDepth === 0 && pendingPublish) {
+        const publish = pendingPublish;
+        pendingPublish = undefined;
+        deliverPublish(publish);
       }
     } catch (error) {
       if (!failed) {
@@ -690,13 +692,10 @@ function createBackend(
     publish?: (online: boolean) => void,
   ): void {
     const active = renderer;
-    const previousPublish = publishCatalog;
-    const previousToken = publishCatalogToken;
-    const registered = Boolean(publish && canUpdate());
-    const token = registered ? ++publishToken : 0;
-    if (registered) {
-      publishCatalog = publish;
-      publishCatalogToken = token;
+    const previousPublish = pendingPublish;
+    const entry = publish && canUpdate() ? { fn: publish } : undefined;
+    if (entry) {
+      pendingPublish = entry;
     }
     if (bindingOwner || state !== 'ready' || !active) {
       const trackOffline = !bindingOwner;
@@ -711,9 +710,8 @@ function createBackend(
       } catch (error) {
         failed = true;
         primary = error;
-        if (registered && publishCatalogToken === token) {
-          publishCatalog = previousPublish;
-          publishCatalogToken = previousToken;
+        if (entry && pendingPublish === entry) {
+          pendingPublish = previousPublish;
         }
       } finally {
         if (trackOffline) {
@@ -725,18 +723,15 @@ function createBackend(
         offlineCommitDepth === 0 &&
         !bindingOwner &&
         !batchingSceneChunks &&
-        publishCatalog
+        pendingPublish
       ) {
-        const flush = publishCatalog;
-        publishCatalog = undefined;
-        publishCatalogToken = 0;
-        if (canUpdate()) {
-          try {
-            flush(state === 'ready' && !context.isContextLost() && renderer !== null);
-          } catch (error) {
-            if (!failed) {
-              throw error;
-            }
+        const flush = pendingPublish;
+        pendingPublish = undefined;
+        try {
+          deliverPublish(flush);
+        } catch (error) {
+          if (!failed) {
+            throw error;
           }
         }
       }
@@ -756,9 +751,8 @@ function createBackend(
     } catch (error) {
       failed = true;
       primary = error;
-      if (registered && publishCatalogToken === token) {
-        publishCatalog = previousPublish;
-        publishCatalogToken = previousToken;
+      if (entry && pendingPublish === entry) {
+        pendingPublish = previousPublish;
       }
     }
     try {
