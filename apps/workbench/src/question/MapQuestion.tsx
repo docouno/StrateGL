@@ -544,10 +544,25 @@ function QuestionView({
           type="checkbox"
           checked={enabled}
           onChange={(event) => {
+            const nextEnabled = event.target.checked;
             setLines(false);
             setFocusedMatchId(null);
             setActiveRegionId(null);
-            change({ enabled: event.target.checked });
+            if (nextEnabled) {
+              setHostErrors((prev) =>
+                prev.meta !== undefined || prev.group !== undefined || prev.fixed !== undefined
+                  ? {
+                      meta: hostMeta === null ? undefined : prev.meta,
+                      fixed: hostFixedIndex === null ? undefined : prev.fixed,
+                      group:
+                        source.kind === 'group' && !hostGroups[source.groupId]
+                          ? undefined
+                          : prev.group,
+                    }
+                  : prev,
+              );
+            }
+            change({ enabled: nextEnabled });
           }}
         />
         Show question
@@ -559,9 +574,23 @@ function QuestionView({
             <select
               value={encodeSource(source)}
               onChange={(event) => {
+                const nextSource = decodeSource(event.target.value);
                 setFocusedMatchId(null);
                 setActiveRegionId(null);
-                change({ source: decodeSource(event.target.value) });
+                if (nextSource.kind === 'fixed') {
+                  if (hostFixedIndex === null) {
+                    setHostErrors((prev) =>
+                      prev.fixed !== undefined ? { ...prev, fixed: undefined } : prev,
+                    );
+                  }
+                } else if (!hostGroups[nextSource.groupId]) {
+                  setHostErrors((prev) =>
+                    prev.group?.groupId === nextSource.groupId
+                      ? { ...prev, group: undefined }
+                      : prev,
+                  );
+                }
+                change({ source: nextSource });
               }}
             >
               {hostMeta ? (

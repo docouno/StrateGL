@@ -285,9 +285,18 @@ test('hides collapsed badges under open Column and marks badges inert while Box 
     false,
   );
 
-  // Opening Column stacks .question-column above .question-regions and hides badges inside its rect.
+  // Pan left so the 'orders' badge sits squarely inside .question-column's rect (x in [16, 271]),
+  // proving Column actively hides overlapping badges rather than passing vacuously!
+  await page.evaluate(() => window.appTrace.engine!.panBy(-300, 0));
+  await waitIdle(page);
+  const ordersBoxBefore = (await badge(page, 'orders').boundingBox())!;
+  expect(ordersBoxBefore.x + ordersBoxBefore.width / 2).toBeGreaterThan(16);
+  expect(ordersBoxBefore.x + ordersBoxBefore.width / 2).toBeLessThan(271);
+
+  // Opening Column stacks .question-column above .question-regions and hides the covered 'orders' badge.
   await button(page, 'Column').click();
   await waitIdle(page);
+  await expect(badge(page, 'orders')).toHaveCount(0);
   const columnCheck = await page.evaluate(() => {
     const col = document.querySelector<HTMLElement>('.question-column')!;
     const regions = document.querySelector<HTMLElement>('.question-regions')!;
@@ -308,6 +317,11 @@ test('hides collapsed badges under open Column and marks badges inert while Box 
   });
   expect(columnCheck.colZ).toBeGreaterThan(columnCheck.regionsZ);
   expect(columnCheck.overlappingBadges).toEqual([]);
+
+  // Leaving Column restores the 'orders' badge immediately.
+  await button(page, 'Auto').click();
+  await waitIdle(page);
+  await expect(badge(page, 'orders')).toBeVisible();
 });
 
 test('keeps specimen windows clear of cards, columns, badges, messages and lines', async ({

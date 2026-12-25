@@ -309,27 +309,36 @@ test('presented queries work across PlanDiagram, direct snapshot with previews, 
     engine.flyTo({ centerU: 4, centerV: 4, zoom: 1.5 }, 0);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     let observedTransition = false;
-    let activeTargetOk = false;
+    let observedActiveB = false;
+    let allTransitionFramesOk = true;
     engine.flyTo({ centerU: 4, centerV: 4, zoom: 24 }, 0);
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 60; i++) {
       await new Promise((r) => requestAnimationFrame(r));
       const stats = engine.getStats();
       if (stats.detailTransition) {
         observedTransition = true;
+        if (stats.detailTransition.active === 'b') {
+          observedActiveB = true;
+        }
         const view = engine.getPresentedCamera();
         const t = view ? engine.getPresentedTarget(view.frameId, 'n0') : null;
-        activeTargetOk =
-          t !== null &&
-          t.kind === 'node' &&
-          t.representation === (stats.detailTransition.active === 'b' ? 'exact' : 'peak');
+        if (
+          t === null ||
+          t.kind !== 'node' ||
+          t.representation !== (stats.detailTransition.active === 'b' ? 'exact' : 'peak')
+        ) {
+          allTransitionFramesOk = false;
+        }
+      } else if (observedTransition && stats.idle) {
         break;
       }
     }
     engine.setReducedMotion(true);
-    return { observedTransition, activeTargetOk };
+    return { observedTransition, observedActiveB, allTransitionFramesOk };
   });
   expect(transitionCheck.observedTransition).toBe(true);
-  expect(transitionCheck.activeTargetOk).toBe(true);
+  expect(transitionCheck.observedActiveB).toBe(true);
+  expect(transitionCheck.allTransitionFramesOk).toBe(true);
   await waitEngineIdle(page);
 
   // 3. Pyramid unloaded empty parent (childCount > 0, count === 0) and empty leaf
@@ -547,13 +556,50 @@ test('target highlights skip summary peaks, render exact/container contours, sur
   expect(fullCheck.hit).toBe('nodeL');
   await verifyIdleZeroFps(page);
 
-  // Context loss & restore preserves rendered target highlight pixels (not just the JS array).
-  await page.evaluate(() => {
-    const gl = window.runtimeLab.gl;
+  // Context loss & restore preserves rendered target highlight pixels (not just the JS array):
+  // await webglcontextlost + state='lost', restoreContext(), webglcontextrestored + a strictly
+  // newer frameId > beforeLossFrameId before reading post-restore pixels.
+  const restoreLifecycle = await page.evaluate(async () => {
+    const { engine, canvas, gl } = window.runtimeLab;
+    const beforeLossFrameId = engine.getStats().frameId;
+    const lost = new Promise<void>((resolve) =>
+      canvas.addEventListener('webglcontextlost', () => resolve(), { once: true }),
+    );
+    const restored = new Promise<void>((resolve) =>
+      canvas.addEventListener('webglcontextrestored', () => resolve(), { once: true }),
+    );
     const ext = gl.getExtension('WEBGL_lose_context')!;
     ext.loseContext();
-    setTimeout(() => ext.restoreContext(), 20);
+    await lost;
+    await new Promise((r) => requestAnimationFrame(r));
+    const stateWhileLost = engine.getStats().state;
+    const presentedWhileLost = engine.getPresentedCamera();
+    ext.restoreContext();
+    await restored;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+      const stats = engine.getStats();
+      if (
+        stats.state === 'ready' &&
+        stats.idle &&
+        stats.detailTransition === null &&
+        stats.frameId > beforeLossFrameId
+      ) {
+        break;
+      }
+    }
+    return {
+      beforeLossFrameId,
+      stateWhileLost,
+      presentedWhileLost,
+      stateAfterRestore: engine.getStats().state,
+      afterFrameId: engine.getStats().frameId,
+    };
   });
+  expect(restoreLifecycle.stateWhileLost).toBe('lost');
+  expect(restoreLifecycle.presentedWhileLost).toBeNull();
+  expect(restoreLifecycle.stateAfterRestore).toBe('ready');
+  expect(restoreLifecycle.afterFrameId).toBeGreaterThan(restoreLifecycle.beforeLossFrameId);
   await waitEngineIdle(page);
   const restoredCheck = await page.evaluate(
     ({ rect, baseline, highlightedPixels }) => {
@@ -731,21 +777,24 @@ test('target highlights skip summary peaks, render exact/container contours, sur
     );
     engine.setTargetHighlights(['g0', 'g1']);
     const duringGraph = engine.highlightedTargetIds.slice();
+    let graphPresented = false;
     for (let i = 0; i < 60; i++) {
       await new Promise((r) => requestAnimationFrame(r));
       const view = engine.getPresentedCamera();
       const t = view ? engine.getPresentedTarget(view.frameId, 'g0') : null;
       if (t !== null && engine.getStats().idle) {
+        graphPresented = true;
         break;
       }
     }
     const afterGraphReady = engine.highlightedTargetIds.slice();
     engine.revokeGraph();
     const afterRevoke = engine.highlightedTargetIds.slice();
-    return { diagramRejected, duringGraph, afterGraphReady, afterRevoke };
+    return { diagramRejected, duringGraph, graphPresented, afterGraphReady, afterRevoke };
   }, diagramForReject);
   expect(lifecycleCheck.diagramRejected).toBe(true);
   expect(lifecycleCheck.duringGraph).toEqual(['g0', 'g1']);
+  expect(lifecycleCheck.graphPresented).toBe(true);
   expect(lifecycleCheck.afterGraphReady).toEqual(['g0', 'g1']);
   expect(lifecycleCheck.afterRevoke).toEqual([]);
 });
@@ -1250,7 +1299,9 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
             : null;
           const b1bPick = b1bPt ? engine.pickPresented(b1bFrame.frameId, b1bPt.x, b1bPt.y) : null;
 
-          // --- B3: warm repeat reveal (zero delta parts & locates) ---
+          // --- B3: warm repeat reveal from distant overview (zero delta parts & locates) ---
+          engine.flyTo({ centerU, centerV, zoom: 0.05 }, 0);
+          await waitReadyAndIdle(engine);
           const b3BeforeParts = partIdsLoaded.length;
           const b3BeforeLocates = locateCalls;
           const tB3Start = performance.now();

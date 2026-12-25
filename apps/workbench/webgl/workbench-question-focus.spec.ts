@@ -204,7 +204,10 @@ test('handles reentrant focus commands (latest wins), zero pickPresented during 
   await waitIdle(page);
   expect((await frame(page)).focusedId).toBe('order-64');
 
-  // Dragging the question card calls pickPresented zero times during move frames.
+  // Dragging the question card with Show lines enabled calls pickPresented zero times during move frames
+  // (verifying linkedFrame/linkedKey exact-line cache reuse) and persists the moved map placement.
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['order-64']);
   const start = await center(page);
   await page.evaluate(() => {
     const engine = window.appTrace.engine!;
@@ -228,8 +231,13 @@ test('handles reentrant focus commands (latest wins), zero pickPresented during 
   await page.mouse.up();
   await waitIdle(page);
   expect(movePicks).toBe(0);
+  const moved = await center(page);
+  expect(moved.x).toBeCloseTo(start.x + 80, 1);
+  expect(moved.y).toBeCloseTo(start.y + 40, 1);
+  expect((await saved(page))!.placement.kind).toBe('map');
 
-  // Native <select> skipping pointerup must NOT block subsequent keyboard Box select or Center.
+  // Native <select> skipping pointerup (mouse change, touch cancel without change, and contextmenu + Escape)
+  // must NOT block subsequent touch or keyboard Box select / Center controls.
   await page.evaluate(() => {
     const select = document.querySelector<HTMLSelectElement>('.question-tools select')!;
     select.dispatchEvent(
@@ -237,6 +245,7 @@ test('handles reentrant focus commands (latest wins), zero pickPresented during 
         bubbles: true,
         pointerId: 42,
         pointerType: 'mouse',
+        isPrimary: true,
         button: 0,
         buttons: 1,
       }),
@@ -245,6 +254,69 @@ test('handles reentrant focus commands (latest wins), zero pickPresented during 
   });
   await button(page, 'Center').press('Enter');
   await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+
+  // Touch-dismissing <select> without a value change (no pointerup, no change, no blur) must not deadlock
+  // the next primary touch on a button in .question-tools.
+  const centerBtn = button(page, 'Center');
+  const touchUnblocked = await centerBtn.evaluate((btn: HTMLElement) => {
+    const select = document.querySelector<HTMLSelectElement>('.question-tools select')!;
+    select.focus();
+    select.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 51,
+        pointerType: 'touch',
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+      }),
+    );
+    // Next primary touch gets a new pointerId (52) and must NOT be default-prevented as a second finger.
+    const nextDown = new PointerEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      pointerId: 52,
+      pointerType: 'touch',
+      isPrimary: true,
+      button: 0,
+      buttons: 1,
+    });
+    btn.dispatchEvent(nextDown);
+    btn.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 52,
+        pointerType: 'touch',
+        isPrimary: true,
+        button: 0,
+        buttons: 0,
+      }),
+    );
+    return !nextDown.defaultPrevented;
+  });
+  expect(touchUnblocked).toBe(true);
+
+  // Right-click contextmenu + Escape without mouse movement clears active contacts for keyboard controls.
+  await page.evaluate(() => {
+    const surface = document.querySelector<HTMLElement>('[role="application"]')!;
+    surface.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        pointerId: 60,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 2,
+        buttons: 2,
+      }),
+    );
+    surface.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  await page.keyboard.press('Escape');
+  await button(page, 'Box select').press('Enter');
+  await expect(page.locator('.question-message')).toContainText('Drag a box around node centers');
+  await page.keyboard.press('Escape');
 });
 
 test('closes narrow drawer and collapses PerfHud metrics when focusing a target behind them', async ({

@@ -30,23 +30,35 @@ import {
 } from './question-fixture.js';
 
 function countOverlayNetwork(page: Page) {
+  const pending = new Set<Promise<void>>();
   const stats = {
     parts: [] as string[],
     partBytes: 0,
     locates: [] as string[],
     host: [] as string[],
+    async flush() {
+      while (pending.size > 0) {
+        await Promise.all([...pending]);
+      }
+    },
   };
-  page.on('response', async (response) => {
+  page.on('response', (response) => {
     const pathname = new URL(response.url()).pathname;
     if (!pathname.startsWith('/assets/overlay-regions/')) {
       return;
     }
     if (pathname.endsWith('.bin')) {
       stats.parts.push(pathname);
-      const body = await response.body().catch(() => null);
-      if (body) {
-        stats.partBytes += body.byteLength;
-      }
+      const task = response
+        .body()
+        .then((body) => {
+          stats.partBytes += body.byteLength;
+        })
+        .catch(() => {})
+        .finally(() => {
+          pending.delete(task);
+        });
+      pending.add(task);
     } else if (pathname.includes('/location/')) {
       stats.locates.push(pathname);
     } else if (pathname.includes('/host/')) {
@@ -286,12 +298,40 @@ test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when
   await expect(dialog).not.toContainText('returns');
   await expect(dialog).not.toContainText('audit');
   await dialog.getByRole('button', { name: 'Close' }).click();
-  const ariaTexts = await page
-    .locator('[role="treeitem"]')
-    .evaluateAll((els) => els.map((el) => el.textContent ?? ''));
-  for (const label of ariaTexts) {
+  // Focus the map surface and traverse visible ARIA treeitems via keyboard, inspecting aria-label
+  // (where accessibility.ts publishes names) plus engine.interaction.getTarget for revoked IDs.
+  const surface = page.getByRole('application');
+  await surface.focus();
+  await page.keyboard.press('Home');
+  await waitIdle(page);
+  const visitedAriaLabels: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const label = await page.evaluate(() => {
+      const app = document.querySelector<HTMLElement>('[role="application"]')!;
+      const activeId = app.getAttribute('aria-activedescendant');
+      const active = activeId ? document.getElementById(activeId) : null;
+      return active?.getAttribute('aria-label') ?? '';
+    });
+    if (label && !visitedAriaLabels.includes(label)) {
+      visitedAriaLabels.push(label);
+    }
+    await page.keyboard.press(']');
+    await waitIdle(page);
+  }
+  expect(visitedAriaLabels.length).toBeGreaterThan(0);
+  expect(visitedAriaLabels.some((l) => /campus|orders|warehouse|archive/i.test(l))).toBe(true);
+  for (const label of visitedAriaLabels) {
     expect(label).not.toMatch(/finance|returns|audit/i);
   }
+  const revokedTargets = await page.evaluate(() => {
+    const interaction = window.appTrace.engine!.interaction;
+    return {
+      finance: interaction.getTarget('finance'),
+      returns: interaction.getTarget('returns'),
+      audit: interaction.getTarget('audit'),
+    };
+  });
+  expect(revokedTargets).toEqual({ finance: null, returns: null, audit: null });
 
   // Verify scrubbing ALSO occurs when opening v2-restricted directly with enabled=false & source=group!
   await page.evaluate((storageKey) => {
@@ -509,6 +549,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     // Close the right-side Controls drawer so isometric Finance is unobstructed by chrome.
     await button(page, 'Close panel').click();
     await waitIdle(page);
+    await net.flush();
     const a1WallMs = Date.now() - tA1;
     const a1Parts = net.parts.length;
     const a1Bytes = net.partBytes;
@@ -534,6 +575,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     await badge(page, 'warehouse').click();
     await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
     await waitIdle(page);
+    await net.flush();
     const a2WallMs = Date.now() - tA2;
     const a2PartsDelta = net.parts.length - beforeA2Parts;
     const a2BytesDelta = net.partBytes - beforeA2Bytes;
@@ -569,6 +611,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     await button(page, 'Focus match ↗').click();
     await expect(page.locator('.question-message')).toHaveText('Focused bay-01.');
     await waitIdle(page);
+    await net.flush();
     const a3WallMs = Date.now() - tA3;
     const a3PartsDelta = net.parts.length - a3StartParts;
     const a3BytesDelta = net.partBytes - a3StartBytes;
@@ -580,17 +623,26 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(await links(page)).toEqual(['bay-01']);
     expect((await frame(page)).selection).toEqual([]);
 
-    // --- A4: Warm repeat focus of bay-01 (zero parts & zero locates delta) ---
+    // --- A4: Warm repeat focus of bay-01 from overview (zero parts & zero locates delta) ---
+    await page.evaluate(() => {
+      const engine = window.appTrace.engine!;
+      const view = engine.getPresentedCamera()!;
+      const root = engine.getPresentedContainers(view.frameId)!.find((c) => c.parentId === null)!;
+      engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
+    });
+    await waitIdle(page);
+    await net.flush();
+    if ((await button(page, 'Controls').getAttribute('aria-expanded')) !== 'true') {
+      await button(page, 'Controls').click();
+    }
     const a4StartParts = net.parts.length;
     const a4StartBytes = net.partBytes;
     const a4StartLocates = net.locates.length;
     const tA4 = Date.now();
-    if ((await button(page, 'Controls').getAttribute('aria-expanded')) !== 'true') {
-      await button(page, 'Controls').click();
-    }
     await button(page, 'Focus match ↗').click();
     await expect(page.locator('.question-message')).toHaveText('Focused bay-01.');
     await waitIdle(page);
+    await net.flush();
     const a4WallMs = Date.now() - tA4;
     const a4PartsDelta = net.parts.length - a4StartParts;
     const a4BytesDelta = net.partBytes - a4StartBytes;
@@ -599,6 +651,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(a4PartsDelta).toBe(0);
     expect(a4BytesDelta).toBe(0);
     expect(a4LocatesDelta).toBe(0);
+    expect(await links(page)).toEqual(['bay-01']);
     expect((await frame(page)).selection).toEqual([]);
 
     // --- A5: Normal LRU eviction under cache=tight preserving fixedTargets and group counts ---
@@ -646,12 +699,14 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect((await saved(page))!.fixedTargets).toEqual(['audit', 'bay-01', 'requests']);
 
     // Return to evicted 'requests' reloads only orders part (+1 part).
+    await net.flush();
     const beforeReturn = net.parts.length;
     const beforeReturnBytes = net.partBytes;
     await matchSelect(page).selectOption('requests');
     await button(page, 'Focus match ↗').click();
     await expect(page.locator('.question-message')).toHaveText('Focused requests.');
     await waitIdle(page);
+    await net.flush();
     const a5ReturnParts = net.parts.length - beforeReturn;
     const a5ReturnBytes = net.partBytes - beforeReturnBytes;
     const a5WallMs = Date.now() - tA5;

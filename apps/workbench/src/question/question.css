@@ -50,6 +50,10 @@
   color: var(--panel);
   font-weight: 600;
 }
+.question-targets button[aria-pressed='true']:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
+}
 .question-match-picker {
   display: flex;
   gap: 8px;

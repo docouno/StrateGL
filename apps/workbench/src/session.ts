@@ -567,9 +567,12 @@ export function openSession(
         return;
       }
       if (handleSourceUpdate(map)) {
-        if (map.state === 'loading' && !openingPyramid) {
-          unavailable('The map changed during installation.');
-          return;
+        if (map.state === 'loading') {
+          if (!openingPyramid) {
+            unavailable('The map changed during installation.');
+            return;
+          }
+          openingPyramid = false;
         }
         if (prepared?.kind === 'precomputed' && 'hostClient' in prepared) {
           const owner = prepared;
@@ -934,6 +937,12 @@ export function openSession(
     const previousVisit = currentVisit;
     if ((wasOverlay && !deferPrecomputedTeardown) || isOverlay) {
       hostEpoch++;
+      if (wasOverlay && !deferPrecomputedTeardown && live() && engine.highlightedTargetIds.length) {
+        engine.setTargetHighlights([]);
+        if (!live()) {
+          return;
+        }
+      }
       currentVisit = undefined;
     }
     if (!replace && savedPlan(source)) {
@@ -963,12 +972,6 @@ export function openSession(
     }
     if (!live()) {
       return;
-    }
-    if (wasOverlay && !deferPrecomputedTeardown) {
-      engine.setTargetHighlights([]);
-      if (!live()) {
-        return;
-      }
     }
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
       // An abort listener can reopen a map or install a sheet. Cancel
@@ -1019,6 +1022,9 @@ export function openSession(
         engine.setScene(next.scene, next.options);
       } finally {
         openingPyramid = false;
+      }
+      if (live() && prepared === next && engine.getStats().pyramid === null) {
+        unavailable('The map changed during installation.');
       }
       return;
     }
@@ -1908,6 +1914,9 @@ export function openSession(
       }
       hostEpoch++;
       onOverlayRevoke?.();
+      if (live() && engine.highlightedTargetIds.length) {
+        engine.setTargetHighlights([]);
+      }
       currentVisit = undefined;
       publish({ kind: 'precomputed', state: 'revoked' });
       prepared = null;
@@ -1915,7 +1924,7 @@ export function openSession(
       hostAbort = undefined;
       interactionWatch?.stop();
       interactionWatch = undefined;
-      if (live()) {
+      if (live() && !prepared) {
         cancellingSource = true;
         try {
           engine.setScene(null);

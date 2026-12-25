@@ -29,9 +29,13 @@ export function observePointers() {
   function down(event: PointerEvent) {
     const { pointerId } = event;
     // A native <select>, context menu or off-window release can skip pointerup.
-    // Clear any stale contact for this pointer before checking for a second one.
+    // Clear any stale contact for this pointer (or any prior modal <select> contact
+    // when a new primary contact starts) before checking for a second one.
     active.delete(pointerId);
     selectContacts.delete(pointerId);
+    if (event.isPrimary) {
+      clearSelectContacts();
+    }
     // A release need not produce a click. Retire it on the next press.
     for (const id of presses.keys()) {
       if (id === pointerId || !active.has(id)) {
@@ -109,6 +113,7 @@ export function observePointers() {
   window.addEventListener('change', clearSelectContacts, options);
   window.addEventListener('blur', clearSelectContacts, options);
   window.addEventListener('keydown', clearSelectContacts, options);
+  window.addEventListener('contextmenu', clearOnBlur, options);
   window.addEventListener('click', click, options);
   window.addEventListener('auxclick', click, options);
   window.addEventListener('blur', clearOnBlur, { signal: abort.signal });
