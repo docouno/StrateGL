@@ -1190,31 +1190,37 @@ export function openSession(
   // A map can fail after detaching a sheet. Restore the reading state
   // even if drawing is suspended until the WebGL context returns.
   function resumeSheet(sheet: PlanState, selection: readonly string[], focus: string | null) {
-    const result = installPlan(sheet.plan, undefined, false, planText(sheet));
-    if (!result) {
-      return;
-    }
-    const view = highlight({ ...sheet, shown: false, error: result.error ?? sheet.error });
-    if (!view) {
-      return;
-    }
-    const owner = engine.interaction;
-    const valid = () => current(sheet.plan) && verifyPlan(view, owner) !== null;
-    let notice: string | null = null;
-    for (const id of selection) {
-      if (!valid()) {
+    try {
+      const result = installPlan(sheet.plan, undefined, false, planText(sheet));
+      if (!result) {
         return;
       }
-      notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
-    }
-    if (focus !== null && valid()) {
-      notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
-    }
-    if (valid()) {
-      readPlan(engine, host, sheet.plan);
-    }
-    if (valid()) {
-      publishPlan(notice ? { ...view, error: 'Notification failed. ' + notice } : view);
+      const view = highlight({ ...sheet, shown: false, error: result.error ?? sheet.error });
+      if (!view) {
+        return;
+      }
+      const owner = engine.interaction;
+      const valid = () => current(sheet.plan) && verifyPlan(view, owner) !== null;
+      let notice: string | null = null;
+      for (const id of selection) {
+        if (!valid()) {
+          return;
+        }
+        notice = interactionError(() => engine.interaction.select(id, 'add')) ?? notice;
+      }
+      if (focus !== null && valid()) {
+        notice = interactionError(() => engine.interaction.setFocus(focus)) ?? notice;
+      }
+      if (valid()) {
+        readPlan(engine, host, sheet.plan);
+      }
+      if (valid()) {
+        publishPlan(notice ? { ...view, error: 'Notification failed. ' + notice } : view);
+      }
+    } finally {
+      if (active && !live() && !source) {
+        withdrawPlan(sheet.plan, planText(sheet));
+      }
     }
   }
 
@@ -1224,12 +1230,18 @@ export function openSession(
     }
     if (!live()) {
       // History can end the visit even when the renderer no longer accepts commands.
-      if (
+      const keepSavedText =
         source?.kind === 'unavailable' &&
-        (!('text' in source) || settings.scene !== 'mermaid-flowchart')
+        'text' in source &&
+        settings.scene === 'mermaid-flowchart';
+      if (
+        source &&
+        !keepSavedText &&
+        (settings.scene !== applied.scene || source.kind === 'unavailable')
       ) {
         publish(null);
       }
+      applied = settings;
       return;
     }
     const restoreScene = action === 'restore' || source?.kind === 'restore-failed';
@@ -1407,10 +1419,27 @@ export function openSession(
     surface,
     previewEdge,
     ownsActiveScene() {
-      if (source?.kind === 'placed' && source.question) {
-        return verifyVisit(source.question);
+      if (
+        !live() ||
+        !prepared ||
+        !source ||
+        source.kind === 'unavailable' ||
+        source.kind === 'restore-failed'
+      ) {
+        return false;
       }
-      return true;
+      if (source.kind === 'placed') {
+        return source.question
+          ? verifyVisit(source.question)
+          : prepared.kind === 'placed' && installedSnapshot(prepared.snapshot);
+      }
+      if (source.kind === 'diagram') {
+        return !!verifyPlan(source);
+      }
+      if (source.kind === 'graph') {
+        return source.state?.stage === 'ready' && !!engine.interaction.installation;
+      }
+      return source.state === 'ready' && !!engine.pyramid;
     },
     verifyVisit,
     get editing() {

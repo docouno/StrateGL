@@ -511,3 +511,33 @@ it('keeps Workbench unavailable visible on Mermaid when unavailable source carri
     history.replaceState(null, '', original);
   }
 });
+
+it('shows Could not apply settings when switching away from a revoked Mermaid sheet fails while ready', async () => {
+  const original = location.href;
+  const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
+  openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+    onState('ready');
+    onSource({ kind: 'unavailable', text: 'flowchart TD\nA --> B' });
+    return {
+      apply,
+      dispose() {},
+      ownsActiveScene: () => false,
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=mermaid-flowchart&drawer=controls');
+    render(<Workbench />);
+    await screen.findByLabelText('Mermaid source');
+    const preset = screen.getByLabelText('Scene preset');
+    apply.mockImplementationOnce(() => {
+      throw new Error('Switch rejected');
+    });
+    fireEvent.change(preset, { target: { value: 'prisms-100' } });
+    const alerts = await screen.findAllByRole('alert');
+    const notice = alerts.find((element) => element.classList.contains('workbench-error'));
+    expect(notice?.textContent).toContain('Could not apply settings');
+    expect(notice?.textContent).toContain('Switch rejected');
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});

@@ -636,7 +636,7 @@ export function Workbench({
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   const inPanel = drawer === 'controls' && !failed;
-  const failureNotice = message && !savedSource && (
+  const failureNotice = message && !(savedSource && failed) && (
     <div className="workbench-error" role="alert">
       <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
       <span>{message}</span>

@@ -900,3 +900,44 @@ it('clears a non-text unavailable error when navigating back to Mermaid after a 
     session.dispose();
   }
 });
+
+it('keeps the unsaved draft when a fatal backend failure occurs during resumeSheet rollback', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    let calls = 0;
+    app.setScene.mockImplementation((next) => {
+      if (next === null) {
+        app.install(null);
+        return;
+      }
+      calls++;
+      if (calls === 1) {
+        throw new Error('rejected switch');
+      }
+      app.state('failed');
+    });
+    expect(() => session.apply({ ...settings, scene: 'prisms-100' }, 'change')).toThrow(
+      'rejected switch',
+    );
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('clears stale preset controls when navigating to another preset after a fatal failure', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    const shared = { ...settings, scene: 'shared-corridors' as const };
+    session.apply(shared, 'change');
+    app.state('failed');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    session.apply({ ...shared, drawer: 'closed' }, 'change');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    session.apply({ ...settings, scene: 'prisms-100' }, 'navigate');
+    expect(changes.at(-1)).toBeNull();
+  } finally {
+    session.dispose();
+  }
+});

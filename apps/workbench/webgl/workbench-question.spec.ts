@@ -558,6 +558,42 @@ for (const interrupt of ['replace', 'cancel']) {
   });
 }
 
+test('aborts benchmark start when the scene is revoked by focus during benchmark import', async ({
+  page,
+}) => {
+  await enable(page);
+  let markStarted!: () => void;
+  const importStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseImport!: () => void;
+  await page.route('https://workbench.test/assets/benchmark-*.js', async (route) => {
+    markStarted();
+    await new Promise<void>((done) => {
+      releaseImport = done;
+    });
+    await route.fallback();
+  });
+  await button(page, 'Run benchmark').click();
+  await importStarted;
+  const framesBefore = await page.evaluate(() => {
+    window.appTrace.engine!.setScene(null);
+    return window.appTrace.frames.length;
+  });
+  // Trigger checkAfterFocus while the benchmark module is still loading so
+  // verifyVisit transitions source to unavailable before ownsActiveScene runs.
+  await page.getByRole('button', { name: 'Performance and state' }).focus();
+  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+    'MAP UNAVAILABLE',
+  );
+  releaseImport();
+  await expect(page.locator('.run-state')).toHaveCount(0);
+  await expect(show(page)).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Scene unavailable');
+  await expect(page.getByText(/Benchmark failed|Diagnostic run|Invalid run/)).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(framesBefore);
+});
+
 test('releases the map when a benchmark report outlives the question', async ({ page }) => {
   const installed = await enterSharedMap(page);
   const preset = page.getByLabel('Scene preset');
