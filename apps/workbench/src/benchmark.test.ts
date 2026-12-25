@@ -302,6 +302,8 @@ async function runSimulatedFrames(
     setTheme: vi.fn(),
     setReducedMotion: vi.fn(),
     getStats: () => stats,
+    getPresentedCamera: () => null,
+    pickPresented: () => null,
     setViewMode: (...args) => camera.setViewMode(...args),
     fitBounds: (...args) => camera.fitBounds(...args),
     panBy: (...args) => camera.panBy(...args),

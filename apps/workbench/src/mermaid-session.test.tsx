@@ -639,6 +639,41 @@ function directSession() {
   return { app, session, settings, changes, plan };
 }
 
+it('keeps new specimen windows when the old drawer finishes closing', async () => {
+  const { app, session } = directSession();
+  const view = {
+    key: 'first',
+    specimenId: 'node',
+    mode: 'plan' as const,
+    rectCss: { x: 640, y: 0, width: 80, height: 80 },
+  };
+  try {
+    session.setPreviews([view]);
+    session.setPreviews([]);
+    session.setPreviews([{ ...view, key: 'second' }]);
+    await Promise.resolve();
+    expect(app.setPreviews).toHaveBeenCalledTimes(2);
+    expect(session.previewEdge(1)).toBe(640);
+    session.setPreviews([]);
+    await Promise.resolve();
+    expect(app.setPreviews).toHaveBeenLastCalledWith([]);
+    expect(session.previewEdge(1)).toBe(Infinity);
+  } finally {
+    session.dispose();
+  }
+});
+
+it('preserves the unsaved flowchart draft as unavailable when the engine is disposed', () => {
+  const { app, session, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    app.state('disposed');
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
 it.each(['scene', 'frame', 'state', 'previews'] as const)(
   'withdraws the document when the %s observer revokes the edited sheet',
   (phase) => {
@@ -827,3 +862,105 @@ it.each([false, true])(
     }
   },
 );
+
+it('keeps the unsaved draft when rolling back to Mermaid fails after a rejected preset switch', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    app.setScene.mockImplementation((next) => {
+      if (next !== null) {
+        throw new Error('rejected switch and rollback');
+      }
+      app.install(null);
+    });
+    expect(() => session.apply({ ...settings, scene: 'prisms-100' }, 'change')).toThrow(
+      'rejected switch and rollback',
+    );
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('clears a non-text unavailable error when navigating back to Mermaid after a fatal failure', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    const shared = { ...settings, scene: 'shared-corridors' as const };
+    session.apply(shared, 'change');
+    app.targets.clear();
+    session.ownsActiveScene();
+    expect(changes.at(-1)).toEqual({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Choose another scene preset.',
+    });
+    app.state('failed');
+    session.apply(settings, 'navigate');
+    expect(changes.at(-1)).toBeNull();
+  } finally {
+    session.dispose();
+  }
+});
+
+it('keeps the unsaved draft when a fatal backend failure occurs during resumeSheet rollback', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    let calls = 0;
+    app.setScene.mockImplementation((next) => {
+      if (next === null) {
+        app.install(null);
+        return;
+      }
+      calls++;
+      if (calls === 1) {
+        throw new Error('rejected switch');
+      }
+      app.state('failed');
+    });
+    expect(() => session.apply({ ...settings, scene: 'prisms-100' }, 'change')).toThrow(
+      'rejected switch',
+    );
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
+it('clears stale preset controls when navigating to another preset after a fatal failure', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    const shared = { ...settings, scene: 'shared-corridors' as const };
+    session.apply(shared, 'change');
+    app.state('failed');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    session.apply({ ...shared, drawer: 'closed' }, 'change');
+    expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    session.apply({ ...settings, scene: 'prisms-100' }, 'navigate');
+    expect(changes.at(-1)).toBeNull();
+  } finally {
+    session.dispose();
+  }
+});
+
+it('revokes stale UI in ownsActiveScene for non-question placed scenes and stays silent during benchmark ownership', () => {
+  const { app, session, settings, changes } = directSession();
+  try {
+    session.apply({ ...settings, scene: 'prisms-100' }, 'change');
+    expect(session.ownsActiveScene()).toBe(true);
+    const stop = session.subscribeState(() => {});
+    try {
+      app.targets.clear();
+      expect(session.ownsActiveScene()).toBe(false);
+      expect(changes.at(-1)).toMatchObject({ kind: 'placed' });
+    } finally {
+      stop();
+    }
+    expect(session.ownsActiveScene()).toBe(false);
+    expect(changes.at(-1)).toEqual({
+      kind: 'unavailable',
+      error: 'Scene unavailable. Choose another scene preset.',
+    });
+  } finally {
+    session.dispose();
+  }
+});

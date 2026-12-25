@@ -35,6 +35,7 @@ describe('loading the benchmark', () => {
       onSource({ kind: 'graph', state: { stage: 'ready', execution: 'main' } as GraphState });
       return {
         engine: { getStats: () => ({ state: 'ready' }) },
+        ownsActiveScene: () => true,
         apply,
         dispose() {},
       } as unknown as ReturnType<typeof openSession>;
@@ -484,6 +485,58 @@ it('keeps Run benchmark focusable while precomputed overview reloads, updates on
     });
     expect(runBtn.disabled).toBe(true);
     expect(runBtn.getAttribute('aria-disabled')).toBeNull();
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
+it('keeps Workbench unavailable visible on Mermaid when unavailable source carries an error instead of saved text', async () => {
+  const original = location.href;
+  openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+    onState('failed');
+    onSource({ kind: 'unavailable', error: 'Scene unavailable. Choose another scene preset.' });
+    return {
+      apply() {},
+      dispose() {},
+      ownsActiveScene: () => true,
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=mermaid-flowchart&drawer=closed');
+    render(<Workbench />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Workbench unavailable');
+    expect(alert.textContent).not.toContain('Open Controls to copy the source.');
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
+it('shows Could not apply settings when switching away from a revoked Mermaid sheet fails while ready', async () => {
+  const original = location.href;
+  const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
+  openSessionMock.mockImplementation((_host, _initial, _hud, onState, onSource) => {
+    onState('ready');
+    onSource({ kind: 'unavailable', text: 'flowchart TD\nA --> B' });
+    return {
+      apply,
+      dispose() {},
+      ownsActiveScene: () => false,
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=mermaid-flowchart&drawer=controls');
+    render(<Workbench />);
+    await screen.findByLabelText('Mermaid source');
+    const preset = screen.getByLabelText('Scene preset');
+    apply.mockImplementationOnce(() => {
+      throw new Error('Switch rejected');
+    });
+    fireEvent.change(preset, { target: { value: 'prisms-100' } });
+    const alerts = await screen.findAllByRole('alert');
+    const notice = alerts.find((element) => element.classList.contains('workbench-error'));
+    expect(notice?.textContent).toContain('Could not apply settings');
+    expect(notice?.textContent).toContain('Switch rejected');
   } finally {
     history.replaceState(null, '', original);
   }

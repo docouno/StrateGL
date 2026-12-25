@@ -89,6 +89,13 @@ for (const mode of ['plan', 'isometric'] as const) {
       expect(forward.rows).toBe(forward.submittedInstances);
       expect(forward.rows).toBeGreaterThan(regions.maxInstances);
 
+      const hit = await page.evaluate(
+        (id) => window.runtimeLab.engine.pickPresented(id, 640, 360),
+        forward.frameId,
+      );
+      expect(hit).toMatchObject(
+        active === 'a' ? { kind: 'container', id: 'L' } : { kind: 'node', id: 'l1' },
+      );
       await page.mouse.click(640, 360);
       if (active === 'b') {
         // The host can confirm hover while declining the selection proposal.

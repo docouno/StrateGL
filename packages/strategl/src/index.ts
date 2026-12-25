@@ -88,6 +88,7 @@ export {
   type EngineOptions,
   type GraphOptions,
   type EngineStats,
+  type PresentedCamera,
   type PyramidDetail,
   type PyramidNavigation,
   type PyramidRevealResult,

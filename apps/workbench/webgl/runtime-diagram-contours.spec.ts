@@ -36,8 +36,10 @@ for (const dpr of [1, 2]) {
         return sheet.steps.map(({ u, v, shape }) => {
           function at(x: number, y: number) {
             engine.flyTo({ centerU: u + x, centerV: v + y, zoom: 48 }, 0);
-            step();
-            return engine.interaction.hoveredId;
+            const hit = engine.pickPresented(step().frameId, 320, 288);
+            return hit && hit.kind !== 'background' && hit.id === engine.interaction.hoveredId
+              ? hit.id
+              : null;
           }
           // The half-chord at pi/16 lies inside the circle.
           const t = Math.PI / 16,

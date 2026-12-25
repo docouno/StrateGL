@@ -237,11 +237,21 @@ for (const dpr of [1, 2]) {
         [290, 96, true],
       ] as const) {
         await page.mouse.move(x, y);
-        const hover = await page.evaluate(() => {
-          window.runtimeLab.step();
-          return window.runtimeLab.engine.interaction.hoveredId;
-        });
+        const { hover, presented } = await page.evaluate(
+          ({ x, y }) => {
+            window.runtimeLab.step();
+            const engine = window.runtimeLab.engine;
+            const view = engine.getPresentedCamera()!;
+            const picked = engine.pickPresented(view.frameId, x, y);
+            return {
+              hover: engine.interaction.hoveredId,
+              presented: picked && 'id' in picked ? picked.id : null,
+            };
+          },
+          { x, y },
+        );
         expect(hover).toBe(hit ? 'check' : 'sheet');
+        expect(presented).toBe(hit ? 'check' : 'sheet');
         await page.mouse.click(x, y);
         const selection = await page.evaluate(() => {
           window.runtimeLab.step();

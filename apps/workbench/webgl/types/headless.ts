@@ -42,6 +42,7 @@ import {
   type MapLabel,
   type PickFace,
   type PickResult,
+  type PresentedCamera,
   type PyramidEdgeEnd,
   type PyramidEdgeRequest,
   type PyramidEdgeResult,
@@ -239,6 +240,16 @@ getTransferList(snapshot);
 getTransferList(index);
 
 declare const runtime: Engine;
+const shown: PresentedCamera | null = runtime.getPresentedCamera();
+if (shown) {
+  const projection = createViewportCamera(shown);
+  const hit: PickResult | null = runtime.pickPresented(shown.frameId, 10, 20);
+  void [projection, hit];
+  // @ts-expect-error Presented cameras are immutable values.
+  shown.frameId = 0;
+  // @ts-expect-error Both coordinates and the frame ID are required.
+  runtime.pickPresented(10, 20);
+}
 const frameId: number = runtime.getStats().frameId;
 const edgeHighlight: EdgeHighlight | null = runtime.getStats().edgeHighlight;
 const frameDetail: FrameDetail = runtime.getStats().detail;

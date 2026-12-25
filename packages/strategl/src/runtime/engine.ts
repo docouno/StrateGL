@@ -22,7 +22,7 @@ import {
   type InteractionTarget,
   type SelectionMode,
 } from '../interaction/controller.js';
-import { pickScene, type PressGeometry } from '../interaction/pick.js';
+import { pickScene, type PickResult, type PressGeometry } from '../interaction/pick.js';
 import {
   buildPyramidTargetIndex,
   buildTargetIndex,
@@ -256,6 +256,10 @@ export interface EngineStats {
   readonly idle: boolean;
 }
 
+export interface PresentedCamera extends CameraView {
+  readonly frameId: number;
+}
+
 export interface Engine {
   /** Available after the first successful frame and until replacement or revocation. */
   readonly pyramid: PyramidNavigation | null;
@@ -287,6 +291,10 @@ export interface Engine {
   fitBounds(bounds: Bounds, options?: FitOptions): void;
   flyToEntity(id: string, options?: FitOptions): boolean;
   project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
+  /** Frozen copy of the last pickable view, independent of pending camera commands. */
+  getPresentedCamera(): PresentedCamera | null;
+  /** Read the active CPU hit at local CSS coordinates on this engine's presented frame. */
+  pickPresented(frameId: number, xCss: number, yCss: number): PickResult | null;
   setPreviews(views: readonly SpecimenPreview[]): void;
   setDebug(flags: DebugFlags): void;
   getStats(): EngineStats;
@@ -667,6 +675,7 @@ export function installEngine(
     widthCss: 0,
     heightCss: 0,
   };
+  let presentedSnapshot: PresentedCamera | null = null;
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   let requested: RequestedRoute | undefined;
   let diagramCommand = 0;
@@ -821,6 +830,7 @@ export function installEngine(
 
   function discardPresentation(): void {
     shown = false;
+    presentedSnapshot = null;
     lodFrame?.reset();
     pressed = undefined;
     shownShape = -1;
@@ -872,6 +882,7 @@ export function installEngine(
 
   function pauseNavigation() {
     shown = false;
+    presentedSnapshot = null;
     const current = cache;
     navigation?.cancel();
     current?.pause();
@@ -1017,17 +1028,13 @@ export function installEngine(
     token: number,
     bounds: Bounds,
     options: Required<FitOptions>,
-    rev?: number,
-  ): void {
+    rev: number,
+  ): boolean {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     alive();
-    if (
-      token !== lifetime ||
-      (rev !== undefined && rev !== generation) ||
-      (!scene && !graphHost.active)
-    ) {
-      return;
+    if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
+      return false;
     }
     if (camera.mode === 'isometric') {
       validateIsometricFitBounds(next);
@@ -1038,6 +1045,7 @@ export function installEngine(
       applyFit();
     }
     navigation?.cancel();
+    return true;
   }
 
   function resize(width: number, height: number): void {
@@ -1842,6 +1850,7 @@ export function installEngine(
         // offscreen pass alone leaves the previous image and gesture intact.
         attachment.canvas.style.visibility = 'hidden';
         shown = false;
+        presentedSnapshot = null;
         input?.reset();
         if (renderer.state === 'ready' && !renderer.contextLost && widthPx > 0 && heightPx > 0) {
           invalidate();
@@ -1888,6 +1897,46 @@ export function installEngine(
       camera.heightCss === presented.heightCss &&
       confirmSurfaceSize()
     );
+  }
+
+  function presentedStateIntact(binding: SceneBinding, frameId: number): boolean {
+    return (
+      shown &&
+      shownShape === shapeRevision &&
+      !awaitingSurfaceSize &&
+      scene === binding &&
+      frameId === sample.frameId &&
+      backend?.state === 'ready' &&
+      !regions?.targets.unsupported &&
+      camera.widthCss === presented.widthCss &&
+      camera.heightCss === presented.heightCss
+    );
+  }
+
+  function presentedIntact(binding: SceneBinding, frameId: number): boolean {
+    if (!presentedStateIntact(binding, frameId)) {
+      return false;
+    }
+    // Re-check ownership and size after the external WebGL context query.
+    return !backend!.contextLost && presentedStateIntact(binding, frameId);
+  }
+
+  function presentedScene(frameId: number): SceneBinding | null {
+    const binding = scene;
+    if (
+      !binding ||
+      !shown ||
+      shownShape !== shapeRevision ||
+      frameId !== sample.frameId ||
+      backend?.state !== 'ready' ||
+      regions?.targets.unsupported ||
+      camera.widthCss !== presented.widthCss ||
+      camera.heightCss !== presented.heightCss ||
+      !confirmSurfaceSize()
+    ) {
+      return null;
+    }
+    return presentedIntact(binding, frameId) ? binding : null;
   }
 
   function panBy(x: number, y: number): void {
@@ -2005,6 +2054,7 @@ export function installEngine(
     const pose = poseBeforeFit;
     poseBeforeFit = undefined;
     shown = false;
+    presentedSnapshot = null;
     shownShape = -1;
     directDetail = 'full';
     lodFrame = undefined;
@@ -2266,6 +2316,9 @@ export function installEngine(
         }
         previewsDirty = true;
       } else if (replacingSnapshot || replacingRegions) {
+        // A synchronous upload callback must not see the old frame on the new binding.
+        shown = false;
+        presentedSnapshot = null;
         regions = undefined;
         selection = undefined;
         directDetail = 'full';
@@ -2777,6 +2830,9 @@ export function installEngine(
       return;
     }
     disposed = true;
+    // Removing the font listeners can synchronously call back into the engine.
+    shown = false;
+    presentedSnapshot = null;
     const attached = attachment;
     if (attached && (request || hadShownLabels)) {
       attached.canvas.style.visibility = 'hidden';
@@ -3260,25 +3316,54 @@ export function installEngine(
     flyToEntity(id, fitOptions) {
       alive();
       const token = lifetime;
-      if (!interaction.api.getTarget(id)) {
+      // Options may install another scene in the same lifetime. Each ID
+      // lookup must still start and finish in a single scene.
+      const initial = generation;
+      if (!interaction.api.getTarget(id) || initial !== generation) {
         return false;
       }
       const settings = readFitOptions(fitOptions);
       alive();
-      // Same-lifetime scene replacements keep the controller and resolve the ID
-      // against the newly installed scene. A new lifetime revokes the fit.
       if (token !== lifetime || (!scene && !graphHost.active)) {
         return false;
       }
+      const rev = generation;
       const target = interaction.api.getTarget(id);
-      if (!target) {
-        return false;
-      }
-      requestFit(token, target.bounds, settings);
-      return true;
+      return target !== null && requestFit(token, target.bounds, settings, rev);
     },
     project(u, v, z, out) {
       return camera.project(u, v, z, out);
+    },
+    getPresentedCamera() {
+      const { frameId } = sample;
+      if (!presentedScene(frameId)) {
+        return null;
+      }
+      if (presentedSnapshot?.frameId !== frameId) {
+        presentedSnapshot = Object.freeze({ ...presented, frameId });
+      }
+      return presentedSnapshot;
+    },
+    pickPresented(frameId, xCss, yCss) {
+      check(Number.isSafeInteger(frameId) && frameId > 0, 'Invalid frame ID');
+      check(Number.isFinite(xCss) && Number.isFinite(yCss), 'Invalid screen point');
+      if (
+        !shown ||
+        frameId !== sample.frameId ||
+        xCss < 0 ||
+        yCss < 0 ||
+        xCss >= presented.widthCss ||
+        yCss >= presented.heightCss ||
+        previews!.contains(xCss, yCss)
+      ) {
+        return null;
+      }
+      const binding = presentedScene(frameId);
+      if (!binding) {
+        return null;
+      }
+      const hit = pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
+      return presentedIntact(binding, frameId) ? hit : null;
     },
     setPreviews(views) {
       const { token } = active();

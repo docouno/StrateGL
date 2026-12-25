@@ -18,6 +18,7 @@ import {
 } from 'strategl/layout';
 import { drakonPlan } from './drakon/review.js';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
+import { prepareAnchors, type Anchors } from './question/anchors.js';
 import { regionNames, streetMap } from './label-presets.js';
 import { placementGraph } from './placement-graph.js';
 import { mermaidPlan } from './mermaid-plan.js';
@@ -279,6 +280,7 @@ export function preparePreset(
 ): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
+  anchors?: Anchors;
   options: SceneOptions;
   labels?: typeof regionNames;
   specimenSource: SpecimenSource;
@@ -286,7 +288,13 @@ export function preparePreset(
   const { input, ...preset } = buildPreset(scene, placement);
   const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
-  return { ...preset, snapshot: packScene(input, { geometryRevision }), specimenSource };
+  const snapshot = packScene(input, { geometryRevision });
+  return {
+    ...preset,
+    snapshot,
+    specimenSource,
+    ...(scene === 'shared-corridors' && { anchors: prepareAnchors(snapshot, prisms) }),
+  };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {
@@ -294,6 +302,9 @@ export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnaps
 }
 
 let compiled: ReturnType<typeof compileWorldPack> | undefined;
+function prisms() {
+  return (compiled ??= compileWorldPack(Prisms));
+}
 export type SpecimenSource = Pick<LayoutGraph, 'nodes' | 'landmarks'> &
   Partial<Pick<PlacedScene, 'placements'>>;
 const targetCache = new WeakMap<SpecimenSource, ReadonlyMap<string, string>>();
@@ -304,7 +315,7 @@ export function specimenTargets(scene: SpecimenSource): ReadonlyMap<string, stri
   if (cached) {
     return cached;
   }
-  const world = (compiled ??= compileWorldPack(Prisms));
+  const world = prisms();
   const result = new Map<string, string>();
   const heights = scene.placements
     ? new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]))

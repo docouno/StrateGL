@@ -28,6 +28,40 @@ Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select
 
 Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
+### Link a question to map objects
+
+Open `/?scene=shared-corridors&mode=plan&drawer=controls`. Turn on **Show question** in Controls. On a new visit **Check deadlines** starts at the top left with no targets.
+
+1. Select the lower left node (`hall`). Press **+ hall**. Selecting another node or moving the card over it leaves the list alone. Press **+** again to add the new selection. The button only adds the node it names, and only while that node is still the sole selection. You can also focus the map, use Home and the bracket keys to reach a node, press Enter or Space to select it, then Tab to the controls.
+2. Choose **Box select** and drag across the centers of several nodes. A nonempty box result replaces the list. An empty result keeps it. Use **Clear** to remove all links. Escape cancels a box or a move. A second pointer, a change of projection or a resize also cancels the gesture.
+3. Drag the dotted handle with a mouse or one finger. Alternatively, choose **Place** and tap the map, or pan with the arrow keys and choose **Center**. The handle stays at that ground point when you pan, zoom or switch projections. **Column** puts the same question beside the map. **Return** restores its previous position. Use **Auto** to recover a card that has gone off screen.
+4. Try **Icon** or **Card** and either orientation in both projections. **Details** opens the question and its target list. **External link** makes the question open this guide in a new tab. Reload the page to check the saved position, appearance, action and target IDs.
+5. Turn on **Show lines** and switch between edge highlights **A** and **B**. The orange lines connect the question to its targets. You can still select and pan through them. Zoom out until the line to a target disappears. Click its name under **Targets**, or press Enter or Space on the button. The camera frames that node. Workbench checks its visible center and live tree item before moving keyboard focus to the map. The selection stays put. A status message reports success or explains why the jump failed. Escape cancels a pending jump and leaves the drawer open.
+
+The [example](../apps/workbench/src/question/MapQuestion.tsx) saves one record under `strategl.workbench.shared-corridors.question` in local storage on this origin. Turning the question off keeps the record. Lines start off each time you reopen the question. If Workbench rejects a scene change, the current map keeps its lines. An invalid record is ignored until you explicitly edit the question. If the browser denies storage, Workbench warns you and keeps your changes for the page's lifetime.
+
+### How the links follow the map
+
+The card and its SVG lines occupy the same grid cell as the map so host padding stays outside both layers. Scaling the map with CSS moves a placed handle and the line endpoints together while keeping the handle and text in screen CSS pixels. Near the right or bottom edges of the visible map, the card flips to stay inside the view while its placed handle stays pinned to the exact map point. If the handle leaves the visible map, the card and lines hide until it returns.
+
+Opening **Assets** clips the question layer at the drawer so specimen previews stay clear. Dropping on a specimen cancels the move. After you close the drawer, the preview area stays reserved until the map replaces the last preview frame.
+
+The drawer, performance HUD and error banners take precedence over the card. If any of them covers the center of the card action, Tab skips it. Close the drawer, collapse the HUD or use **Auto** to reach it again. When a jump lands under the card or column, Workbench hides the question while the map holds focus at that point. You can drag a visible card across a focused node without hiding the card or moving focus.
+
+The camera can move before keyboard focus reaches the map. An explicit external focus change, manual navigation or Escape cancels the pending jump during that interval, while ordinary pointer hover and selection updates leave it intact.
+
+A benchmark suspends the question until the map returns. If the scene is withdrawn, the question, route controls and specimen previews go away together. Choose a different preset and return to **Shared corridors** to reopen the saved question.
+
+The application owns the DOM card, SVG lines and stable target IDs. It builds a spatial index and copies packed node coordinates before lending the snapshot to the engine. A box queries the chunks under the visible rectangle once on release. The [anchor check](../apps/workbench/src/question/anchors.ts) projects the footprint center in plan and the center of the actual Prisms roof in isometric. The height envelope can extend above that roof. A center qualifies only when a [CPU hit on the presented frame](picking-and-focus.md#read-a-mounted-frame) returns the same node. A covering prism, summary, preview or viewport edge can hide a line without removing the target. During a blend the active side supplies the hit.
+
+To check the example, run `make test-webgl group=workbench`. The question and edge tests compare the installed map, both routes, blocked edge, visible and submitted counts, and pointer hits on the visible line. They exercise both projections at DPR 1 and 2, recovery from context loss, a held animation frame and return to **IDLE 0 FPS**. Run `make test-webgl group=engine` for direct checks of frame ownership and picking.
+
+#### Check how much work a link needs
+
+The [box tests](../apps/workbench/src/question/anchors.test.ts) run real CPU `pick()` over `buildFlatScene({ nodeCount, seed: 0 })` with 100 and 10,000 nodes (`384 × 144` CSS, center `(6.5, 1.5)`, zoom `32` plan or `64` isometric, box `(187, 10)` to `(357, 78)`). In both sizes the box visits one chunk, checks 12 nodes and picks two centers, `node-1` and `node-2`. The [presented-frame WebGL suite](../apps/workbench/webgl/runtime-presented.spec.ts) automates the same 100 vs 10,000 comparison on a mounted WebGL engine for both direct flat scenes and adaptive nested container chains (`64 × 64` plan, centered on the root fragment, zoom `1`, testing `pickPresented` before pointer input and in reverse order so the shared overview ranges build once), verifying zero extra frames, GPU reads or buffer writes.
+
+Measure setup separately: the packed host index uses 3,808 and 340,568 bytes respectively, plus one ID reference and an anchor record per node. During map motion or handle drag, Workbench batches DOM reads before writes and reuses line endpoints on a stationary map. To verify idle, sample the frame ID, RAF requests and buffer writes over 300 ms using a timer after **IDLE 0 FPS**. These checks describe work and cache ownership; hardware frame times require a separate measurement.
+
 ## Edit a Mermaid flowchart
 
 Open `/?scene=mermaid-flowchart&mode=plan&drawer=controls`. At 1280 × 720 the entire refund example fits beside the drawer at reading size. Follow **Expired?** to **Issue refund** or **Explain refusal**. Both routes end at **Notify buyer**.

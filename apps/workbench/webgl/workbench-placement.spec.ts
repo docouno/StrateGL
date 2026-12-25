@@ -10,6 +10,15 @@ import {
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
+import {
+  center,
+  drag,
+  enable as enableQuestion,
+  lines,
+  links,
+  nodeCenter,
+  show,
+} from './question-fixture.js';
 
 const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
 
@@ -383,6 +392,126 @@ async function refuseNextMap(page: Page) {
     };
   });
 }
+
+test('keeps the visible question links when placement is rejected', async ({ page }) => {
+  await enableQuestion(page);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
+  await button(page, '+ hall').click();
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['hall']);
+  const picker = page.getByLabel('Scene preset');
+  await refuseNextMap(page);
+  await picker.selectOption('placement-modes');
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await expect(picker).toHaveValue('shared-corridors');
+  await expect(lines(page)).toBeChecked();
+  await expect.poll(() => links(page)).toEqual(['hall']);
+  await button(page, 'Focus hall').press('Enter');
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await picker.selectOption('placement-modes');
+  await expect(show(page)).toHaveCount(0);
+  await picker.selectOption('shared-corridors');
+  await expect(lines(page)).not.toBeChecked();
+  await expect(button(page, 'Focus hall')).toBeEnabled();
+});
+
+async function rejectBack(page: Page) {
+  await page.evaluate(() => {
+    const url = location.href;
+    history.replaceState(null, '', '?scene=placement-modes&mode=plan&motion=reduce');
+    history.pushState(null, '', url);
+  });
+  await refuseNextMap(page);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Could not apply settings');
+  await waitIdle(page);
+}
+
+test('skips the covered question action while a history error is over the map', async ({
+  page,
+}) => {
+  await enableQuestion(page);
+  await button(page, 'Center').click();
+  await button(page, 'Icon').click();
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await rejectBack(page);
+  const link = page.locator('.question-card a');
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(link).not.toBeFocused();
+  await button(page, 'Controls').click();
+  await button(page, 'Close panel').click();
+  await button(page, 'Assets').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(link).toBeFocused();
+});
+
+async function denyStorage(page: Page) {
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new Error('Storage disabled');
+    };
+  });
+}
+
+test('keeps the storage warning clear of a history error on the map', async ({ page }) => {
+  await enableQuestion(page);
+  await button(page, 'External link ↗').click();
+  await button(page, 'Close panel').click();
+  await page.setViewportSize({ width: 360, height: 720 });
+  await rejectBack(page);
+  await denyStorage(page);
+  await drag(page, await center(page), { x: 162, y: 658 });
+  const warning = page.locator('.question-message [role=alert]');
+  await expect(warning).toContainText('lost on reload');
+  for (const [width, height] of [
+    [360, 720],
+    [480, 360],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await waitIdle(page);
+    await expect(warning).toBeInViewport({ ratio: 0.99 });
+    await expect(page.locator('.workbench-error')).toBeInViewport({ ratio: 0.99 });
+    expect(
+      await warning.evaluate((alert) => {
+        const r = alert.getBoundingClientRect();
+        const error = document.querySelector('.workbench-error')!.getBoundingClientRect();
+        return (
+          r.bottom <= error.top ||
+          r.top >= error.bottom ||
+          r.right <= error.left ||
+          r.left >= error.right
+        );
+      }),
+    ).toBe(true);
+  }
+  await button(page, 'Controls').click();
+  await expect(page.locator('.workbench-error')).toHaveCount(0);
+});
+
+test('leaves room for keyboard commands between two notices in a compact drawer', async ({
+  page,
+}) => {
+  await enableQuestion(page);
+  await denyStorage(page);
+  await button(page, 'Icon').click();
+  await page.setViewportSize({ width: 580, height: 320 });
+  await refuseNextMap(page);
+  await page.getByLabel('Scene preset').selectOption('placement-modes');
+  await expect(page.getByText('Could not apply settings')).toBeVisible();
+  await waitIdle(page);
+  await button(page, 'Center').press('Enter');
+  await expect(page.locator('.question-message')).toContainText('Placed at the center.');
+  await page.keyboard.press('Tab');
+  const column = button(page, 'Column');
+  await expect(column).toBeFocused();
+  await expect(column).toBeInViewport({ ratio: 0.99 });
+  await expect(page.locator('.question-message [role=alert]')).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Return')).toBeFocused();
+});
 
 test('retains the selection and focus only on the confirmed map after a rejected preset', async ({
   page,

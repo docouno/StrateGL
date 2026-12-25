@@ -1,6 +1,6 @@
 import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import { flushSync } from 'react-dom';
-import type { EdgeEnd, RenderBackendState, SceneSnapshot } from 'strategl';
+import type { EdgeEnd, RenderBackendState } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
@@ -14,12 +14,13 @@ function endpoint({ entityId, portId }: EdgeEnd) {
 function EdgeControls({
   session,
   monitor,
-  edges,
+  source,
 }: {
   session: WorkbenchSession;
   monitor: PerfMonitor;
-  edges: SceneSnapshot['edges'];
+  source: Extract<SourceState, { kind: 'placed' }>;
 }) {
+  const { routes } = source;
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [, setRevision] = useState(0);
   const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
@@ -27,9 +28,9 @@ function EdgeControls({
   const currentFrame =
     reading.frame && reading.frame.frameId > session.sceneFrameId ? reading.frame : null;
   const highlight = currentFrame?.edgeHighlight;
-  const current = edges.find((edge) => edge.id === highlight?.edgeId);
+  const current = routes?.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {
-    session.engine.setEdgeHighlight(edgeId);
+    session.highlightEdge(source, edgeId);
     setRevision((value) => value + 1);
   }
   return (
@@ -44,7 +45,7 @@ function EdgeControls({
         >
           Off
         </button>
-        {edges.map(({ id }) => (
+        {routes?.map(({ id }) => (
           <button
             key={id}
             type="button"
@@ -192,6 +193,7 @@ export function Controls({
   available = true,
   mapLoading = false,
   mapActions,
+  questionTools,
   source,
   onRevoke,
   onReopen,
@@ -205,6 +207,7 @@ export function Controls({
   available?: boolean;
   mapLoading?: boolean;
   mapActions?: ReactNode;
+  questionTools?: Ref<HTMLDivElement>;
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
@@ -215,8 +218,9 @@ export function Controls({
   const statusId = useId();
   const isGraph = source?.kind === 'graph';
   const graph = isGraph ? source.state : null;
+  const question = source?.kind === 'placed' ? source.question : undefined;
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
-  const failed = backend === 'failed';
+  const failed = backend === 'failed' || backend === 'disposed';
   const saved = source?.kind === 'restore-failed' ? source.saved : null;
   const recoveryText =
     saved && 'draft' in saved && saved.plan.preset === 'mermaid-flowchart'
@@ -303,8 +307,9 @@ export function Controls({
             <p role="status">Diagram unavailable.</p>
           ))}
         {session && source?.kind === 'placed' && source.routes && (
-          <EdgeControls session={session} monitor={monitor} edges={source.routes} />
+          <EdgeControls session={session} monitor={monitor} source={source} />
         )}
+        {question && <div ref={questionTools} />}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>

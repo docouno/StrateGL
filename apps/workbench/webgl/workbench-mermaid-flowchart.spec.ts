@@ -13,6 +13,7 @@ import {
 } from './app-fixture.js';
 import { down, expectTraces, type Segment } from './plan-traces.js';
 import { delivery, limits } from './pyramid-fixture.js';
+import { expectContextLoss } from './question-fixture.js';
 
 const query = 'scene=mermaid-flowchart&drawer=controls';
 const a = `flowchart TD
@@ -598,6 +599,12 @@ test('clears the specimen windows if another sheet replaces the diagram', async 
   await page.mouse.click(point.x, point.y);
   await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
   await press(page, 'Close panel');
+  const hit = await page.evaluate(({ x, y, width, height }) => {
+    const engine = window.appTrace.engine!;
+    const { frameId } = engine.getPresentedCamera()!;
+    return engine.pickPresented(frameId, x + width / 2, y + height / 2);
+  }, clip);
+  expect(hit?.kind).toBe('background');
   const closed = await page.screenshot({ clip });
   await page.evaluate(() => window.appTrace.engine!.setPreviews([]));
   await waitIdle(page);
@@ -925,4 +932,19 @@ test('wraps long commands and returns from overview to a focused step on a small
   expect((await frame(page)).origin).toEqual(focused.origin);
   await press(page, 'Controls');
   await expect(input(page)).toHaveValue(long + '\n');
+});
+
+test('keeps the unsaved Mermaid draft read-only after external engine disposal', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  const draft = a + '\n  E --> F[Recovered]';
+  await input(page).fill(draft);
+  await page.evaluate(() => window.appTrace.engine!.dispose());
+  await expectContextLoss(page);
+  const field = input(page);
+  await expect(field).toHaveValue(draft);
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await expect(button(page, 'Apply')).toHaveCount(0);
 });

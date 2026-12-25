@@ -158,6 +158,7 @@ function container(): HTMLElement {
     defaultView: {
       HTMLElement: Element,
       AbortController,
+      AbortSignal,
       performance,
       matchMedia: () => new EventTarget(),
     },
@@ -165,6 +166,19 @@ function container(): HTMLElement {
   };
   return new Element() as unknown as HTMLElement;
 }
+
+it('validates options and abort signals in minimal DOM realms without SVGLength or WebGL2', async () => {
+  const host = container();
+  expect(() => mount(host, null as unknown as Parameters<typeof mount>[1])).toThrow(RangeError);
+  const { mountAsync } = await import('../src/start.js');
+  await expect(
+    mountAsync(
+      host,
+      { graph: { input: summaryGraph(), version }, lod },
+      AbortSignal.abort(new Error('stopped')),
+    ),
+  ).rejects.toThrow('stopped');
+});
 
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 
