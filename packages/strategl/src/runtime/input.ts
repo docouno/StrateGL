@@ -106,6 +106,7 @@ export function attachRuntimeInput(
   let publishingSample = -1;
   let proposalSample = -1;
   let proposalTarget: string | null | undefined;
+  let proposalPreserved = false;
   let previewSample = -1;
 
   function resolve(
@@ -185,15 +186,20 @@ export function attachRuntimeInput(
   function clearProposal(): void {
     proposalSample = -1;
     proposalTarget = undefined;
+    proposalPreserved = false;
   }
 
   function preserveProposal(id: string | null): boolean {
-    return (
+    if (
       controller.hoverControlled &&
       proposalSample !== -1 &&
       id === controller.hoveredId &&
       proposalTarget !== id
-    );
+    ) {
+      proposalPreserved = true;
+      return true;
+    }
+    return false;
   }
 
   function syncProposal(sample: number): void {
@@ -202,8 +208,11 @@ export function attachRuntimeInput(
     } else if (proposed !== controller.hoveredId) {
       proposalSample = sample;
       proposalTarget = proposed;
+      proposalPreserved = false;
     } else if (proposalTarget === controller.hoveredId) {
       clearProposal();
+    } else {
+      proposalPreserved = true;
     }
   }
 
@@ -680,6 +689,7 @@ export function attachRuntimeInput(
       } else if (settle === 'frame-propose') {
         proposalSample = preparedHoverSample !== -1 ? preparedHoverSample : hoverSample;
         proposalTarget = id;
+        proposalPreserved = false;
       } else if (settle === 'frame') {
         if (!preserveProposal(id)) {
           clearProposal();
@@ -692,6 +702,7 @@ export function attachRuntimeInput(
           proposalSample = hoverSample;
         }
         proposalTarget = id;
+        proposalPreserved = false;
       } else if (settle === 'always') {
         settledHoverSample = hoverSample;
         clearProposal();
@@ -700,7 +711,7 @@ export function attachRuntimeInput(
           proposalSample === -1 ||
           proposalSample === hoverSample ||
           previewSample === hoverSample ||
-          (proposed !== proposalTarget && id !== proposalTarget)
+          (proposalPreserved && id !== proposalTarget)
         ) {
           settledHoverSample = hoverSample;
         } else if (settledHoverSample === hoverSample && id === proposalTarget) {

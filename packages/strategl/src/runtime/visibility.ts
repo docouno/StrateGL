@@ -389,9 +389,7 @@ function exposedBox(
     (!!preferred && column(preferred.x, preferred.y)) ||
     column(middle) ||
     (right - left > 1 && (column(left + 0.5) || column(right - 0.5))) ||
-    (iso &&
-      ((topX !== middle && column(topX, top + 0.5)) ||
-        (bottomX !== middle && column(bottomX, bottom - 0.5))))
+    (iso && ((topX !== middle && column(topX)) || (bottomX !== middle && column(bottomX))))
   );
 }
 

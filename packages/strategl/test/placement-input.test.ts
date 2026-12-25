@@ -6,15 +6,16 @@ import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '.
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { placementRegion } from '../src/layout/summary.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
-import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { INSTANCE_STRIDE, SEGMENT_STRIDE } from '../src/render/descriptors.js';
 import { attachRuntimeInput } from '../src/runtime/input.js';
 import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
 import { createPlacementInput } from '../src/runtime/placement-input.js';
 import { visibleMarker } from '../src/runtime/placement-overlay.js';
+import { createPreviews } from '../src/runtime/previews.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { prepareScene } from '../src/runtime/scene.js';
 import { createSelector, visibleExtent } from '../src/runtime/selector.js';
-import { visibleSummaryBlocks } from '../src/runtime/visibility.js';
+import { visibleNode, visibleSummaryBlocks } from '../src/runtime/visibility.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { createSurfaceKeys } from '../src/viewport/surface-events.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -2163,6 +2164,44 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extG0.input.dispose();
   }
 
+  // 4h. Intervening no-op ack sync({ hover: 'n0' }) on an active stale proposal (both
+  //     frame-propose and live propose) must NOT alias it into a preserved historical proposal
+  //     when a later decline sync({ hover: null }) arrives during an unsettled move to 'n2'.
+  for (const mode of ['frame-propose', 'propose'] as const) {
+    const extH0 = mountExtended({ controlled: true, initialHover: 'n0' });
+    try {
+      const p1 = extH0.pt('n1');
+      const p2 = extH0.pt('n2');
+      if (mode === 'frame-propose') {
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+        extH0.setCanPick(true);
+        const hit1 = extH0.input.prepareHover(extH0.camera, 'full', false);
+        expect(hit1 && hit1.kind === 'node' ? hit1.id : null).toBe('n1');
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+        extH0.setCanPick(true);
+        expect(extH0.presentation.prepare(undefined, hit1)).not.toBe(false);
+        extH0.presentation.commit();
+        extH0.input.commitHover();
+      } else {
+        extH0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+        extH0.setCanPick(false);
+        extH0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+        extH0.setCanPick(true);
+      }
+      // No-op ack mutates proposed back to 'n0' while proposalSample !== hoverSample.
+      extH0.controller.sync({ hover: 'n0' });
+      extH0.controller.sync({ hover: null });
+      expect(extH0.input.hoverPending).toBe(true);
+      const hit2 = extH0.input.prepareHover(extH0.camera, 'full', false);
+      expect(hit2 && hit2.kind === 'node' ? hit2.id : null).toBe('n2');
+      extH0.input.discardHover();
+    } finally {
+      extH0.input.dispose();
+    }
+  }
+
   // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (report),
   //    onPreview(null) (detach), and onPreview(final: 'cancelled') (detach) during an unsettled
   //    hover sample (proposalSample !== hoverSample && settledHoverSample !== hoverSample)
@@ -2311,4 +2350,80 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
   } finally {
     extG.input.dispose();
   }
+});
+
+it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso corners inside thin spans', () => {
+  const previews = createPreviews({
+    setChunk() {},
+  } as unknown as Parameters<typeof createPreviews>[0]);
+  const cam = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
+  previews.collect(
+    {
+      camera: cam,
+      widthPx: 880,
+      heightPx: 660,
+      background: [0, 0, 0, 1],
+      chunks: [],
+    } as unknown as Parameters<typeof previews.collect>[0],
+    'dark',
+    false,
+  );
+  const out = { x: 0, y: 0, marginX: 0, marginY: 0 };
+  // Float64 upper boundary where x < widthCss yet x * (880 / 800) === 880 (out of framebuffer).
+  expect(previews.exposedPixel(799.9999999999999, 10, true, out)).toBeNull();
+  expect(previews.exposedPixel(799.5, 10, true, out)).not.toBeNull();
+  expect(out.x).toBeLessThan(800);
+
+  // Asymmetric clipped isometric node whose top corner sits 0.3 CSS px above heightCss and
+  // 0.2 CSS px left of widthCss (right - left = 0.8 <= 1, middle = 99.6 !== topX = 99.8):
+  // exposing only the topX sliver proves column(topX) probes inside (lo, hi) where top + 0.5 fails.
+  const layout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  });
+  const scene = prepareScene(packScene(layout), world, 'thin-span');
+  const rank = scene.targets.slots.get('n0')! - scene.targets.containerCount;
+  const chunk = scene.snapshot.chunks[scene.targets.entityChunks[rank]!]!;
+  const row = scene.targets.entityRows[rank]!;
+  const entry = scene.objectById('n0')!;
+  const { page, offset, capacity } = entry.addresses[1];
+  expect(capacity).toBe(1);
+  const base = offset * INSTANCE_STRIDE;
+  const u = page.geometry[base]!;
+  const v = page.geometry[base + 1]!;
+  const z1 = page.geometry[base + 2]! + page.geometry[base + 5]!;
+  const probeCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 0,
+    centerV: 0,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const delta = probeCam.unproject(99.8, 99.7, z1, { u: 0, v: 0, z: 0 });
+  const thinCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: chunk.origin[0]! + u - delta.u,
+    centerV: chunk.origin[1]! + v - delta.v,
+    zoom: 10,
+    widthCss: 100,
+    heightCss: 100,
+  });
+  const visible = visibleNode(
+    thinCam,
+    chunk,
+    row,
+    entry,
+    'coarse',
+    (x, y) => {
+      if (x < 99.75 || x > 99.85 || y >= 100) {
+        return null;
+      }
+      return { x, y, marginX: 0.01, marginY: 0.01 };
+    },
+    undefined,
+  );
+  expect(visible).toBe(true);
 });

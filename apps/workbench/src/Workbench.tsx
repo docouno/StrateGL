@@ -445,7 +445,9 @@ export function Workbench({
             return;
           }
           flushSync(update);
-          restorePlacementFocus.current = false;
+          if (!applying.current) {
+            restorePlacementFocus.current = false;
+          }
           if (hadSourceFocus && focusLost()) {
             controlsButton.current?.focus({ preventScroll: true });
           }

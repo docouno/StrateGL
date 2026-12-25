@@ -288,7 +288,14 @@ function fitSpecimen(specimen: AssemblySpecimen, options: SpecimenPreview) {
 }
 
 function coverage() {
-  return { masks: [] as Mutable<PreviewMask>[], count: 0, ratioX: 0, ratioY: 0 };
+  return {
+    masks: [] as Mutable<PreviewMask>[],
+    count: 0,
+    ratioX: 0,
+    ratioY: 0,
+    widthPx: 0,
+    heightPx: 0,
+  };
 }
 
 export function createPreviews(backend: RenderBackend): Previews {
@@ -447,6 +454,8 @@ export function createPreviews(backend: RenderBackend): Previews {
       const { masks } = pending;
       pending.ratioX = frame.widthPx / widthCss;
       pending.ratioY = frame.heightPx / heightCss;
+      pending.widthPx = frame.widthPx;
+      pending.heightPx = frame.heightPx;
       let count = 0;
       if (widthCss && heightCss && world) {
         for (let i = 0; i < ordered.length; i++) {
@@ -504,9 +513,12 @@ export function createPreviews(backend: RenderBackend): Previews {
       if (this.contains(x, y, candidate)) {
         return null;
       }
-      const { masks, count, ratioX, ratioY } = candidate ? pending : committed;
+      const { masks, count, ratioX, ratioY, widthPx, heightPx } = candidate ? pending : committed;
       const px = Math.floor(x * ratioX);
       const py = Math.floor(y * ratioY);
+      if (!(px >= 0 && py >= 0 && px < widthPx && py < heightPx)) {
+        return null;
+      }
       for (let i = 0; i < count; i++) {
         const { left, top, right, bottom } = masks[i]!;
         if (

@@ -729,6 +729,7 @@ export function createInteractionControllerWithLifetime(
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
   let refreshingAccessibilityDepth = 0;
+  let skippedAccessibility: Map<AccessibilityListener, number> | undefined;
   let highlightChanges: HighlightUpdate | undefined;
   let drainFailed = false;
   let drainError: unknown;
@@ -890,11 +891,13 @@ export function createInteractionControllerWithLifetime(
     return Boolean(pendingScene?.waiting);
   }
 
+  function skippedInWaiting(refresh: AccessibilityListener): boolean {
+    return skippedAccessibility?.get(refresh) === revision;
+  }
+
   function drain(): void {
     let waitingFailed = false;
     let waitingError: unknown;
-    let waitingRevision = -1;
-    let skippedAccessibility: Set<() => void> | undefined;
     if (pendingScene?.waiting) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
@@ -912,27 +915,34 @@ export function createInteractionControllerWithLifetime(
         const wasDraining = draining;
         draining = true;
         refreshingAccessibilityDepth++;
+        const runWaiting = (refresh: AccessibilityListener): void => {
+          try {
+            refresh();
+          } catch (error) {
+            if (!isWaitingScene()) {
+              (skippedAccessibility ??= new Map()).set(refresh, revision);
+            }
+            if (!waitingFailed) {
+              waitingFailed = true;
+              waitingError = error;
+              try {
+                rejectScene();
+              } catch {
+                // Keep the original description error.
+              }
+            }
+          }
+        };
         try {
-          for (const refresh of [...accessibilityListeners]) {
-            if (!isLive() || !isWaitingScene()) {
-              break;
-            }
-            if (!accessibilityListeners.has(refresh)) {
-              continue;
-            }
-            try {
-              refresh();
-            } catch (error) {
-              (skippedAccessibility ??= new Set()).add(refresh);
-              waitingRevision = revision;
-              if (!waitingFailed) {
-                waitingFailed = true;
-                waitingError = error;
-                try {
-                  rejectScene();
-                } catch {
-                  // Keep the original description error.
-                }
+          if (accessibilityListeners.size === 1) {
+            runWaiting(accessibilityListeners.values().next().value!);
+          } else if (accessibilityListeners.size > 1) {
+            for (const refresh of [...accessibilityListeners]) {
+              if (!isLive() || !isWaitingScene()) {
+                break;
+              }
+              if (accessibilityListeners.has(refresh)) {
+                runWaiting(refresh);
               }
             }
           }
@@ -941,6 +951,9 @@ export function createInteractionControllerWithLifetime(
           draining = wasDraining;
         }
         if (wasDraining || pendingScene?.waiting || !isLive()) {
+          if (!wasDraining) {
+            skippedAccessibility = undefined;
+          }
           if (waitingFailed) {
             throw waitingError;
           }
@@ -979,14 +992,22 @@ export function createInteractionControllerWithLifetime(
           skippedAccessibility = undefined;
           refreshingAccessibilityDepth++;
           try {
-            for (const refresh of [...accessibilityListeners]) {
-              if (
-                !accessibilityListeners.has(refresh) ||
-                (skipped !== undefined && revision === waitingRevision && skipped.has(refresh))
-              ) {
-                continue;
+            if (accessibilityListeners.size === 1) {
+              const refresh = accessibilityListeners.values().next().value!;
+              if (skipped?.get(refresh) !== revision && !skippedInWaiting(refresh)) {
+                runDrained(refresh, rejectScene);
               }
-              runDrained(refresh, rejectScene);
+            } else if (accessibilityListeners.size > 1) {
+              for (const refresh of [...accessibilityListeners]) {
+                if (
+                  !accessibilityListeners.has(refresh) ||
+                  skipped?.get(refresh) === revision ||
+                  skippedInWaiting(refresh)
+                ) {
+                  continue;
+                }
+                runDrained(refresh, rejectScene);
+              }
             }
           } finally {
             refreshingAccessibilityDepth--;
@@ -1046,6 +1067,7 @@ export function createInteractionControllerWithLifetime(
         dirtySubscribe = false;
         highlightChanges = undefined;
       }
+      skippedAccessibility = undefined;
       drainFailed = false;
       drainError = undefined;
       draining = false;
@@ -1568,6 +1590,7 @@ export function createInteractionControllerWithLifetime(
       }
     },
     bindScene(nextIndex = index, rejectInitial) {
+      skippedAccessibility = undefined;
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
         if (pendingScene) {
@@ -2197,6 +2220,7 @@ export function createInteractionControllerWithLifetime(
       for (const entry of listeners) {
         entry.listener = undefined;
       }
+      skippedAccessibility = undefined;
       listeners.clear();
       overlayListeners.clear();
       accessibilityListeners.clear();

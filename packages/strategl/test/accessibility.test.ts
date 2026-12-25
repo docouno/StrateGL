@@ -8,6 +8,8 @@ import {
 import {
   awaitingScene,
   createInteractionControllerWithLifetime,
+  subscribeAccessibility,
+  subscribeHighlightChanges,
   type InteractionController,
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
@@ -767,7 +769,7 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
           ctrl8.setFocus('n4');
           publishingAfterNestedWait = pres8.publishing;
         }
-        if (mode8 === 'dispose-sibling' && target.id === 'n0') {
+        if (mode8 === 'dispose-sibling') {
           mode8 = 'none';
           disposeSibling?.();
         }
@@ -778,18 +780,38 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     const stop8 = ctrl8.subscribe(() => {
       subCalls8++;
     });
+    const el8s = new Element();
+    const surf8s = el8s as unknown as HTMLElement;
+    let sibCalls8s = 0;
+    const handle8s = attachRuntimeAccessibility(surf8s, {
+      controller: ctrl8,
+      camera,
+      describeTarget(target) {
+        sibCalls8s++;
+        return `Sib8 ${target.id}`;
+      },
+    });
     try {
+      // Surviving sibling during waiting publish-throw: handle8 runs once (skipped on recovery),
+      // while surviving handle8s does not run offline after publishScene() and refreshes online.
       ctrl8.setFocus('n4');
       describeCalls8 = 0;
+      sibCalls8s = 0;
       subCalls8 = 0;
       focusEvents8 = 0;
       mode8 = 'publish-throw';
       pres8.bindScene(buildTargetIndex(snapB));
       expect(() => ctrl8.setFocus('n0')).toThrow('offline primary 8a');
       expect(describeCalls8).toBe(1);
+      expect(sibCalls8s).toBe(1);
       expect(focusEvents8).toBe(0);
       expect(subCalls8).toBe(1);
       expect(pres8.publishing).toBe(false);
+      const [tree8s] = el8s.children[0]!.children;
+      const activeId8s = surf8s.getAttribute('aria-activedescendant');
+      expect(
+        tree8s!.children.find((entry) => entry.id === activeId8s)?.getAttribute('aria-label'),
+      ).toBe('Sib8 n0');
 
       // Recovery with invalidate() advancing revision to 'n2' must refresh ARIA DOM to 'n2'.
       ctrl8.setFocus('n4');
@@ -807,23 +829,29 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       expect(label8).toBe('Name8 n2');
       expect(pres8.publishing).toBe(false);
 
-      // Sibling listener disposed by first listener must not be invoked.
-      const el8b = new Element();
-      const surf8b = el8b as unknown as HTMLElement;
-      let siblingCalls8b = 0;
-      const handle8b = attachRuntimeAccessibility(surf8b, {
-        controller: ctrl8,
-        camera,
-        describeTarget(target) {
-          siblingCalls8b++;
-          return `Sib ${target.id}`;
-        },
+      // Raw subscribeAccessibility sibling unsubscribed by first listener must be skipped in BOTH
+      // online drain (controller.ts online loop) and waiting drain (controller.ts waiting loop).
+      let rawOnlineCalls = 0;
+      const stopRawOnline = subscribeAccessibility(ctrl8, () => {
+        rawOnlineCalls++;
       });
-      disposeSibling = () => handle8b.dispose();
-      siblingCalls8b = 0;
+      disposeSibling = stopRawOnline;
       mode8 = 'dispose-sibling';
       ctrl8.setFocus('n0');
-      expect(siblingCalls8b).toBe(0);
+      expect(mode8).toBe('none');
+      expect(rawOnlineCalls).toBe(0);
+
+      let rawWaitingCalls = 0;
+      const stopRawWaiting = subscribeAccessibility(ctrl8, () => {
+        rawWaitingCalls++;
+      });
+      disposeSibling = stopRawWaiting;
+      mode8 = 'dispose-sibling';
+      pres8.bindScene(buildTargetIndex(snapB));
+      ctrl8.setFocus('n4');
+      expect(mode8).toBe('none');
+      expect(rawWaitingCalls).toBe(0);
+      pres8.publishScene();
 
       // Nested depth >= 2: inner waiting refresh must not clear outer presentation.publishing.
       publishingAfterNestedWait = false;
@@ -842,7 +870,173 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       expect(pres8.publishing).toBe(false);
     } finally {
       stop8();
+      handle8s.dispose();
       handle8.dispose();
+    }
+
+    // 10. Multi-listener offline failures, nested wasDraining skip preservation, and
+    //     waiting-scene flushHighlights exit guards.
+    const readLabel = (el: Element, surf: HTMLElement): string | null | undefined => {
+      const [tree] = el.children[0]!.children;
+      const active = surf.getAttribute('aria-activedescendant');
+      return tree!.children.find((entry) => entry.id === active)?.getAttribute('aria-label');
+    };
+    const readLive = (el: Element): string => {
+      const [, liveA, liveB] = el.children[0]!.children;
+      return `${liveA!.textContent}${liveB!.textContent}`;
+    };
+
+    // 10(a) L1 throws offline at R0, L2 publishes at same R0 -> L1 still reconciles online at R0
+    //       and does NOT leak a stale live announcement on a later unrelated hover.
+    // 10(b) L1 throws offline at R0, L2 publishes + advances focus to 'n2' (R1) + throws ->
+    //       L1 updates online to 'n2' while L2 is skipped on recovery at R1.
+    // 10(c) Nested wasDraining === true waiting publish-throw skips L1 once in outer recovery
+    //       while surviving L2 still runs online.
+    const el10a = new Element();
+    const surf10a = el10a as unknown as HTMLElement;
+    const el10b = new Element();
+    const surf10b = el10b as unknown as HTMLElement;
+    const { controller: ctrl10, presentation: pres10 } = createInteractionControllerWithLifetime(
+      { snapshot: snapA, validatedTargets: buildTargetIndex(snapA), interaction: undefined },
+      () => true,
+    );
+    let mode10: 'none' | 'a-same-rev' | 'b-advance-throw' | 'c-nested-publish-throw' = 'none';
+    let calls10a = 0;
+    let calls10b = 0;
+    const handle10a = attachRuntimeAccessibility(surf10a, {
+      controller: ctrl10,
+      camera,
+      describeTarget(target) {
+        calls10a++;
+        if (
+          (mode10 === 'a-same-rev' || mode10 === 'b-advance-throw') &&
+          awaitingScene(ctrl10) &&
+          target.id === 'n0'
+        ) {
+          throw new Error('offline L1 boom');
+        }
+        if (mode10 === 'c-nested-publish-throw' && target.id === 'n0') {
+          mode10 = 'none';
+          pres10.publishScene();
+          throw new Error('nested L1 publish-throw');
+        }
+        return `A1 ${target.id}`;
+      },
+      formatAnnouncement(event) {
+        return event.type === 'focus' ? `Ann10 ${event.target.id}` : event.type;
+      },
+    });
+    const handle10b = attachRuntimeAccessibility(surf10b, {
+      controller: ctrl10,
+      camera,
+      describeTarget(target) {
+        calls10b++;
+        if (mode10 === 'a-same-rev' && awaitingScene(ctrl10) && target.id === 'n0') {
+          mode10 = 'none';
+          pres10.publishScene();
+        } else if (mode10 === 'b-advance-throw' && awaitingScene(ctrl10) && target.id === 'n0') {
+          mode10 = 'none';
+          pres10.publishScene();
+          ctrl10.setFocus('n2');
+          throw new Error('online L2 boom');
+        }
+        return `A2 ${target.id}`;
+      },
+    });
+    let nestInSub10 = false;
+    const stopSub10 = ctrl10.subscribe(() => {
+      if (nestInSub10) {
+        nestInSub10 = false;
+        mode10 = 'c-nested-publish-throw';
+        pres10.bindScene(buildTargetIndex(snapB));
+        ctrl10.setFocus('n0');
+      }
+    });
+    try {
+      // 10(a): same-revision offline throw in L1 + publish in L2
+      ctrl10.setFocus('n4');
+      calls10a = 0;
+      calls10b = 0;
+      mode10 = 'a-same-rev';
+      pres10.bindScene(buildTargetIndex(snapB));
+      expect(() => ctrl10.setFocus('n0')).toThrow('offline L1 boom');
+      expect(calls10a).toBe(2);
+      expect(readLabel(el10a, surf10a)).toBe('A1 n0');
+      expect(readLabel(el10b, surf10b)).toBe('A2 n0');
+      // Clear live regions and trigger unrelated hover: L1 already reconciled online, so no stale announcement.
+      const [, live10a0, live10a1] = el10a.children[0]!.children;
+      live10a0!.textContent = '';
+      live10a1!.textContent = '';
+      ctrl10.setHover('n2');
+      expect(readLive(el10a)).toBe('');
+
+      // 10(b): offline throw in L1 at R0 + publish + setFocus('n2') + throw in L2
+      ctrl10.setFocus('n4');
+      calls10a = 0;
+      calls10b = 0;
+      mode10 = 'b-advance-throw';
+      pres10.bindScene(buildTargetIndex(snapB));
+      expect(() => ctrl10.setFocus('n0')).toThrow('offline L1 boom');
+      expect(ctrl10.focusedId).toBe('n2');
+      expect(readLabel(el10a, surf10a)).toBe('A1 n2');
+      expect(readLabel(el10b, surf10b)).toBe('A2 n2');
+      // L2 ran for 'n0' (threw) + pass 1 for 'n2', and was NOT re-invoked in online recovery at R1.
+      expect(calls10b).toBe(2);
+
+      // 10(c): nested wasDraining === true waiting publish-throw in L1
+      ctrl10.setFocus('n4');
+      calls10a = 0;
+      calls10b = 0;
+      nestInSub10 = true;
+      expect(() => ctrl10.setFocus('n2')).toThrow('nested L1 publish-throw');
+      expect(ctrl10.focusedId).toBe('n0');
+      // L1 ran for outer 'n2' + once for nested 'n0' (skipped on outer recovery); surviving L2 updated to 'n0'.
+      expect(calls10a).toBe(2);
+      expect(readLabel(el10b, surf10b)).toBe('A2 n0');
+    } finally {
+      stopSub10();
+      handle10b.dispose();
+      handle10a.dispose();
+    }
+
+    // 10(d): waiting-scene flushHighlights exit guards (publish or dispose during flushHighlights).
+    for (const action of ['publish', 'dispose'] as const) {
+      let live10d = true;
+      const { controller: ctrl10d, presentation: pres10d } =
+        createInteractionControllerWithLifetime(
+          { snapshot: snapA, validatedTargets: buildTargetIndex(snapA), interaction: undefined },
+          () => live10d,
+        );
+      let accOnline = 0;
+      let accOffline = 0;
+      const stopAcc = subscribeAccessibility(ctrl10d, () => {
+        if (awaitingScene(ctrl10d)) {
+          accOffline++;
+        } else {
+          accOnline++;
+        }
+      });
+      let triggered = false;
+      const stopHl = subscribeHighlightChanges(ctrl10d, () => {
+        if (!triggered && awaitingScene(ctrl10d)) {
+          triggered = true;
+          if (action === 'publish') {
+            pres10d.publishScene();
+          } else {
+            live10d = false;
+          }
+        }
+      });
+      try {
+        pres10d.bindScene(buildTargetIndex(snapB));
+        ctrl10d.setFocus('n0');
+        expect(triggered).toBe(true);
+        expect(accOffline).toBe(0);
+        expect(accOnline).toBe(action === 'publish' ? 1 : 0);
+      } finally {
+        stopHl();
+        stopAcc();
+      }
     }
 
     // 9. Nested same-view offline fallback syncDom (revision++) during formatAnnouncement on a
