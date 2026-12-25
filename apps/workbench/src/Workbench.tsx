@@ -218,11 +218,7 @@ export function Workbench({
   const measurement = useRef<AbortController | null>(null);
   const pending = useRef<{ patch: Partial<Settings>; action: SettingsAction }[]>([]);
   const applying = useRef(false);
-  const restorePlacementFocus = useRef<{
-    backend: RenderBackendState;
-    sourceVersion: number;
-    settings: Settings;
-  } | null>(null);
+  const restorePlacementFocus = useRef(false);
   const layoutEffectDepth = useRef(0);
   const runInLayout = useCallback((run: () => void) => {
     layoutEffectDepth.current++;
@@ -243,7 +239,7 @@ export function Workbench({
       return;
     }
     applying.current = true;
-    restorePlacementFocus.current = null;
+    restorePlacementFocus.current = false;
     setError(null);
     try {
       while (queue.length) {
@@ -276,11 +272,7 @@ export function Workbench({
             if (focusLost()) {
               controlsButton.current?.focus({ preventScroll: true });
             } else {
-              restorePlacementFocus.current = {
-                backend: latestBackend.current,
-                sourceVersion: latestSourceVersion.current,
-                settings: latest.current,
-              };
+              restorePlacementFocus.current = true;
             }
           }
         } catch (failure) {
@@ -327,16 +319,15 @@ export function Workbench({
   }, [notice]);
 
   useLayoutEffect(() => {
-    const target = restorePlacementFocus.current;
     if (
-      !target ||
-      target.backend !== backend ||
-      target.sourceVersion !== sourceVersion ||
-      target.settings !== settings
+      !restorePlacementFocus.current ||
+      backend !== latestBackend.current ||
+      sourceVersion !== latestSourceVersion.current ||
+      settings !== latest.current
     ) {
       return;
     }
-    restorePlacementFocus.current = null;
+    restorePlacementFocus.current = false;
     if (focusLost()) {
       controlsButton.current?.focus({ preventScroll: true });
     }
@@ -387,6 +378,9 @@ export function Workbench({
       current.kind === 'unavailable' ||
       current.kind === 'restore-failed' ||
       (current.kind === 'placed' && !!current.placement && !session?.hasPlacement) ||
+      (current.kind === 'graph' &&
+        (!current.state ||
+          (current.state.stage !== 'ready' && current.state.stage !== 'overview'))) ||
       (current.kind === 'precomputed' && current.state !== 'ready') ||
       session?.engine.getStats().state === 'failed' ||
       session?.engine.getStats().state === 'disposed';
@@ -445,16 +439,13 @@ export function Workbench({
             !!document.activeElement.closest(SOURCE_CONTROLS);
           if (layoutEffectDepth.current > 0) {
             if (hadSourceFocus && changed) {
-              restorePlacementFocus.current = {
-                backend: latestBackend.current,
-                sourceVersion: latestSourceVersion.current,
-                settings: latest.current,
-              };
+              restorePlacementFocus.current = true;
             }
             update();
             return;
           }
           flushSync(update);
+          restorePlacementFocus.current = false;
           if (hadSourceFocus && focusLost()) {
             controlsButton.current?.focus({ preventScroll: true });
           }
@@ -504,11 +495,7 @@ export function Workbench({
                 document.activeElement instanceof Element &&
                 document.activeElement.closest(SOURCE_CONTROLS)
               ) {
-                restorePlacementFocus.current = {
-                  backend: latestBackend.current,
-                  sourceVersion: version,
-                  settings: latest.current,
-                };
+                restorePlacementFocus.current = true;
               }
               commit();
               // A blur handler can publish a different source synchronously.
@@ -543,6 +530,7 @@ export function Workbench({
         applyPending(owned);
       } catch (failure) {
         hud.state('failed');
+        latestBackend.current = 'failed';
         setBackend('failed');
         setError(errorMessage(failure));
       }

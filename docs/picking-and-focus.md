@@ -68,7 +68,7 @@ Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. Th
 
 When a mounted [engine](engine.md) accepts a move or undo, `engine.interaction.getTarget(id)` immediately reports the updated bounds. Pointer hits resume once the engine presents the new geometry. A stationary pointer can leave the moved node and enter its container. Selection and focus follow IDs, including when a neighboring row changes position in a chunk's object table. A move alone never proposes a new selection.
 
-The `address` on an interaction target or event hit still identifies the row in the snapshot supplied by the host. Read the current bounds from the target and the current slot and pin from `engine.placement.get(id)`. A standalone spatial index and `pick()` built on the supplied snapshot continue to describe the base arrangement. Keep its buffers attached for the lifetime of the installation.
+The `address` on an interaction target, event hit or `engine.pickPresented` result still identifies the row in the snapshot supplied by the host. Read the current bounds from the target and the current slot and pin from `engine.placement.get(id)`. A standalone spatial index and `pick()` built on the supplied snapshot continue to describe the base arrangement. Keep its buffers attached for the lifetime of the installation.
 
 ## Diagram steps
 

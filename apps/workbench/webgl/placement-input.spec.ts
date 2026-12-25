@@ -2470,8 +2470,8 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
   await page.evaluate((free) => {
     const { engine, canvas } = window.runtimeLab;
     const surface = canvas.parentElement!;
-    const sensor = surface.querySelector('svg')!;
-    const realCheck = sensor.checkVisibility.bind(sensor);
+    const unit = surface.querySelector('svg rect')!;
+    const realCheck = unit.checkVisibility.bind(unit);
     const pointerId = (window as unknown as { __drainPointerId: number }).__drainPointerId;
     let movedOk = false;
     let hadCaptureAtHook = true;
@@ -2488,12 +2488,12 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
         armed = true;
         document.elementFromPoint = origEfp;
         // Hook confirmSurfaceSize() (after canResolve() already passed) inside drain()'s while-condition canPick().
-        Object.defineProperty(sensor, 'checkVisibility', {
+        Object.defineProperty(unit, 'checkVisibility', {
           configurable: true,
           value(...args: Parameters<typeof realCheck>) {
             const visible = realCheck(...args);
             if (!surface.hasPointerCapture(pointerId)) {
-              delete (sensor as unknown as Record<string, unknown>).checkVisibility;
+              delete (unit as unknown as Record<string, unknown>).checkVisibility;
               hadCaptureAtHook = false;
               movedOk = engine.placement!.move('n0', {
                 explicitContainerId: 'root',
@@ -2738,8 +2738,8 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
   await page.evaluate((away) => {
     const { canvas } = window.runtimeLab;
     const surface = canvas.parentElement!;
-    const sensor = surface.querySelector('svg')!;
-    const realCheck = sensor.checkVisibility.bind(sensor);
+    const unit = surface.querySelector('svg rect')!;
+    const realCheck = unit.checkVisibility.bind(unit);
     const origEfp = document.elementFromPoint.bind(document);
     let efpCalls = 0;
     let movedInDrainPick = false;
@@ -2750,10 +2750,10 @@ test('guards armed capture probes, early rect/focus shifts, release throws, hove
       // 1st probe is checkTap; 2nd probe is drain()'s allowsPoint() right before post-allowsPoint canPick().
       if (++efpCalls === 2) {
         document.elementFromPoint = origEfp;
-        Object.defineProperty(sensor, 'checkVisibility', {
+        Object.defineProperty(unit, 'checkVisibility', {
           configurable: true,
           value(...args: Parameters<typeof realCheck>) {
-            delete (sensor as unknown as Record<string, unknown>).checkVisibility;
+            delete (unit as unknown as Record<string, unknown>).checkVisibility;
             movedInDrainPick = true;
             surface.dispatchEvent(
               new PointerEvent('pointermove', {

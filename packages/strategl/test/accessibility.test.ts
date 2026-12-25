@@ -6,6 +6,7 @@ import {
   type FocusTargetInfo,
 } from '../src/interaction/accessibility.js';
 import {
+  awaitingScene,
   createInteractionControllerWithLifetime,
   type InteractionController,
   type InteractionControllerOptions,
@@ -635,7 +636,6 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     //    until accessibilityListeners finishes updating ARIA DOM attributes.
     const el6 = new Element();
     const surf6 = el6 as unknown as HTMLElement;
-    const sameIdx6 = getControllerTargetIndex(controller)!;
     const log6: string[] = [];
     let publishInDescribe = false;
     const handle6 = attachRuntimeAccessibility(surf6, {
@@ -667,10 +667,115 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       expect(publishInDescribe).toBe(false);
       // describeTarget completed and wrote Fresh n4 BEFORE the subscriber observed the state.
       expect(log6).toEqual(['describe:n4', 'sub:Fresh n4']);
-      void sameIdx6;
     } finally {
       stop6();
       handle6.dispose();
+    }
+
+    // 7. Same-snapshot offline bindScene inside a throwing formatAnnouncement must not trigger
+    //    an immediate re-pass that clobbers the custom aria-label or re-calls describeTarget.
+    const el7 = new Element();
+    const surf7 = el7 as unknown as HTMLElement;
+    let describeCalls7 = 0;
+    let bindAndThrow7 = false;
+    const handle7 = attachRuntimeAccessibility(surf7, {
+      controller,
+      camera,
+      deferDescription: () => awaitingScene(controller),
+      describeTarget(target) {
+        describeCalls7++;
+        return `Custom7 ${target.id}`;
+      },
+      formatAnnouncement() {
+        if (bindAndThrow7) {
+          bindAndThrow7 = false;
+          presentation.bindScene(getControllerTargetIndex(controller)!);
+          throw new Error('format boom 7');
+        }
+        return 'Announced7';
+      },
+    });
+    try {
+      controller.setFocus('n0');
+      describeCalls7 = 0;
+      bindAndThrow7 = true;
+      expect(() => controller.setFocus('n4')).toThrow('format boom 7');
+      expect(describeCalls7).toBe(1);
+      const [tree7] = el7.children[0]!.children;
+      const activeId7 = surf7.getAttribute('aria-activedescendant');
+      const label7 = tree7!.children
+        .find((entry) => entry.id === activeId7)
+        ?.getAttribute('aria-label');
+      expect(label7).toBe('Custom7 n4');
+      presentation.publishScene();
+    } finally {
+      handle7.dispose();
+    }
+
+    // 8. (a) Offline describeTarget that publishes the scene and then throws must not re-run
+    //        accessibilityListeners or deliver eventQueue, while still flushing subscribers.
+    //    (b) Throwing rejectInitial inside runDrained must preserve the primary description error
+    //        and leave presentation.publishing === false.
+    const el8 = new Element();
+    const surf8 = el8 as unknown as HTMLElement;
+    let focusEvents8 = 0;
+    const { controller: ctrl8, presentation: pres8 } = createInteractionControllerWithLifetime(
+      {
+        snapshot: snapA,
+        validatedTargets: buildTargetIndex(snapA),
+        interaction: {
+          onFocusChange() {
+            focusEvents8++;
+          },
+        },
+      },
+      () => true,
+    );
+    let describeCalls8 = 0;
+    let mode8: 'none' | 'publish-throw' | 'reject-throw' = 'none';
+    const handle8 = attachRuntimeAccessibility(surf8, {
+      controller: ctrl8,
+      camera,
+      describeTarget(target) {
+        describeCalls8++;
+        if (mode8 === 'publish-throw' && target.id === 'n0') {
+          mode8 = 'none';
+          pres8.publishScene();
+          throw new Error('offline primary 8a');
+        }
+        if (mode8 === 'reject-throw' && target.id === 'n0') {
+          mode8 = 'none';
+          throw new Error('online primary 8b');
+        }
+        return `Name8 ${target.id}`;
+      },
+    });
+    let subCalls8 = 0;
+    const stop8 = ctrl8.subscribe(() => {
+      subCalls8++;
+    });
+    try {
+      ctrl8.setFocus('n4');
+      describeCalls8 = 0;
+      subCalls8 = 0;
+      focusEvents8 = 0;
+      mode8 = 'publish-throw';
+      pres8.bindScene(buildTargetIndex(snapB));
+      expect(() => ctrl8.setFocus('n0')).toThrow('offline primary 8a');
+      expect(describeCalls8).toBe(1);
+      expect(focusEvents8).toBe(0);
+      expect(subCalls8).toBe(1);
+      expect(pres8.publishing).toBe(false);
+
+      mode8 = 'reject-throw';
+      pres8.bindScene(buildTargetIndex(snapA), () => {
+        throw new Error('secondary reject 8b');
+      });
+      expect(() => pres8.publishScene()).toThrow('online primary 8b');
+      expect(pres8.publishing).toBe(false);
+    } finally {
+      stop8();
+      handle8.dispose();
     }
   } finally {
     handle.dispose();

@@ -32,6 +32,7 @@ import {
   buildPyramidTargetIndex,
   buildTargetIndex,
   getControllerTargetIndex,
+  sourceAddress,
 } from '../interaction/target-index.js';
 import {
   bindOwners,
@@ -1054,21 +1055,26 @@ export function installEngine(
     }
   }
 
-  function publishPendingScene(expected: SceneBinding | null = scene, publish?: () => void): void {
+  function publishPendingScene(
+    expected: SceneBinding | null = scene,
+    publish?: () => void,
+    online = true,
+  ): void {
     const active = publish ?? presentation?.publishScene;
     if (active) {
       const hadInstall = pendingInstall !== undefined;
       runBoth(flushPendingInstall, () => {
         if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
-          const online = !hadInstall || isBackendOnline();
+          const ready = online && (!hadInstall || isBackendOnline());
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
-            offlineAriaPending = false;
-            if (online) {
+            if (ready) {
+              offlineAriaPending = false;
               if (controller && awaitingScene(controller)) {
                 deferredPackFlush = false;
                 active();
               }
-            } else {
+            } else if (offlineAriaPending || deferredPackFlush || online) {
+              offlineAriaPending = false;
               deferredPackFlush = false;
               presentation?.flush();
             }
@@ -2139,7 +2145,7 @@ export function installEngine(
       const stillSamePack = isSamePack();
       if (
         presentation === committedPresentation &&
-        (scene === binding || ((flushOfflinePack || renderer.state !== 'ready') && stillSamePack))
+        (scene === binding || (flushOfflinePack && stillSamePack))
       ) {
         deferredPackFlush = false;
         pendingFrameFlush = false;
@@ -2268,8 +2274,8 @@ export function installEngine(
       continuous = committedFrame && frameStatus !== 'idle';
       const affected = frameHighlights;
       frameHighlights = undefined;
-      if (stagedHighlights && stagedHighlights === highlights) {
-        const restore = affected === null ? null : presentation!.restoreHighlights(affected ?? []);
+      if (stagedHighlights && stagedHighlights === highlights && affected !== undefined) {
+        const restore = affected === null ? null : presentation!.restoreHighlights(affected);
         if (!restore) {
           batchHighlights(() => highlights!.sync(getHighlightTargets(controller!)));
         } else if (restore.length) {
@@ -2714,12 +2720,6 @@ export function installEngine(
     let installed: PlacementEditor | null = null;
     let bound = false;
     let delivered = false;
-    const stillOwned = () =>
-      !disposed &&
-      !backendFailed() &&
-      scene?.kind === 'explicit' &&
-      scene.snapshot === next.snapshot &&
-      (!installed || placement.editor === installed);
     function deliverInstalled(): void {
       if (
         delivered ||
@@ -2852,34 +2852,7 @@ export function installEngine(
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      const activePresentation = presentation!;
-      const publish = activePresentation.publishScene;
-      function finishOffline(): void {
-        if (!bound) {
-          return;
-        }
-        if (changingPack) {
-          runBoth(flushPendingInstall, () => {
-            if (
-              !disposed &&
-              !backendFailed() &&
-              sameSceneOrPlacement(scene, next) &&
-              (offlineAriaPending || deferredPackFlush)
-            ) {
-              offlineAriaPending = false;
-              deferredPackFlush = false;
-              activePresentation.flush();
-            }
-          });
-        } else {
-          runBoth(deliverInstalled, () => {
-            if (stillOwned() && offlineAriaPending) {
-              offlineAriaPending = false;
-              activePresentation.flush();
-            }
-          });
-        }
-      }
+      const publish = presentation!.publishScene;
       renderer.commitSceneChunks(
         () => {
           if (replacingPlacement || changingPack) {
@@ -2911,17 +2884,14 @@ export function installEngine(
         false,
         (online) => {
           if (
-            changingPack &&
-            installingEditor !== undefined &&
-            placement.editor === installingEditor
+            !bound ||
+            (changingPack &&
+              installingEditor !== undefined &&
+              placement.editor === installingEditor)
           ) {
             return;
           }
-          if (online) {
-            publishPendingScene(next, publish);
-          } else {
-            finishOffline();
-          }
+          publishPendingScene(next, publish, online);
         },
       );
       if (!changingPack) {
@@ -3954,7 +3924,11 @@ export function installEngine(
         return null;
       }
       const hit = pickScene(binding, presented, xCss, yCss, directDetail, undefined, regions);
-      return presentedIntact(binding, frameId) ? hit : null;
+      if (!presentedIntact(binding, frameId)) {
+        return null;
+      }
+      const index = controller ? getControllerTargetIndex(controller) : null;
+      return index ? sourceAddress(index, hit) : hit;
     },
     setPreviews(views) {
       const { token } = active();

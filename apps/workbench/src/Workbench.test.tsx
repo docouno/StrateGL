@@ -904,3 +904,117 @@ it('recovers focus to Controls without flushSync warnings when Assets layout pre
     history.replaceState(null, '', original);
   }
 });
+
+it('recovers focus across batched layout updates, clears armed recovery after flushSync, and avoids focusing a revoked graph surface', async () => {
+  const original = location.href;
+  const restoreLayout = stubPlacementLayout();
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 240,
+    bottom: 80,
+    width: 240,
+    height: 80,
+    toJSON: () => ({}),
+  });
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let emitState: ((state: RenderBackendState) => void) | undefined;
+  let emitSource: ((source: unknown) => void) | undefined;
+  let batchFailAndSource = false;
+  let backendState: RenderBackendState = 'ready';
+  const surface = document.createElement('div');
+  surface.tabIndex = 0;
+  openSessionMock.mockImplementation((host, _initial, _hud, onState, onSource) => {
+    emitState = (next) => {
+      backendState = next;
+      onState(next);
+    };
+    emitSource = onSource as (source: unknown) => void;
+    host.append(surface);
+    emitState('ready');
+    emitSource({ kind: 'placed', routes: [] });
+    return {
+      engine: {
+        getStats: () => ({ state: backendState }),
+        specimens: [
+          {
+            id: 'prism',
+            roles: ['node'],
+            assembly: 'prism',
+            variant: 'node',
+            stage: 'base',
+            footprint: [1, 1],
+            heightEnvelope: 1,
+          },
+        ],
+      },
+      surface,
+      specimenSource: { nodes: [], landmarks: [] },
+      hasPlacement: false,
+      ownsActiveScene: () => true,
+      apply() {},
+      setPreviews(views: unknown[]) {
+        if (views.length > 0 && batchFailAndSource) {
+          batchFailAndSource = false;
+          // Emit both state failure AND a subsequent placed source update inside layout effect.
+          emitState!('failed');
+          emitSource!({ kind: 'placed', routes: [] });
+        }
+      },
+      subscribeFrame: () => () => {},
+      subscribeState: () => () => {},
+      dispose() {
+        surface.remove();
+      },
+    } as unknown as ReturnType<typeof openSession>;
+  });
+  try {
+    history.replaceState(null, '', '?scene=prisms-100&drawer=assets');
+    render(<Workbench />);
+    const projection = await screen.findByLabelText('Preview projection');
+    projection.focus();
+    expect(document.activeElement).toBe(projection);
+
+    // 1. Batched backend='lost' + new placed source inside layout effect still recovers focus.
+    batchFailAndSource = true;
+    fireEvent.change(projection, { target: { value: 'plan' } });
+    const controls = screen.getByRole('button', { name: 'Controls' });
+    expect(document.activeElement).toBe(controls);
+
+    // 2. Armed recovery cleared on flushSync('lost') must NOT steal focus later on 'ready'.
+    act(() => {
+      emitState!('ready');
+    });
+    const projection2 = await screen.findByLabelText('Preview projection');
+    projection2.focus();
+    expect(document.activeElement).toBe(projection2);
+    act(() => {
+      emitSource!({ kind: 'graph', state: { stage: 'revoked' } });
+      emitState!('lost');
+    });
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    act(() => {
+      emitState!('ready');
+    });
+    expect(document.activeElement).toBe(document.body);
+
+    // 3. Closing drawer on a revoked graph focuses Controls instead of unfocusable surface.
+    surface.removeAttribute('tabindex');
+    const closeBtn = screen.getByRole('button', { name: 'Close panel' });
+    fireEvent.click(closeBtn);
+    expect(document.activeElement).toBe(controls);
+
+    const flushSyncWarnings = errorSpy.mock.calls.filter((args) =>
+      args.some((arg) => String(arg).includes('flushSync')),
+    );
+    expect(flushSyncWarnings).toEqual([]);
+  } finally {
+    errorSpy.mockRestore();
+    rectSpy.mockRestore();
+    restoreLayout();
+    history.replaceState(null, '', original);
+  }
+});

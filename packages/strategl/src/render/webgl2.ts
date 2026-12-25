@@ -180,6 +180,7 @@ function createBackend(
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
   let pendingPublish: { readonly fn: (online: boolean) => void } | undefined;
+  let latestPublish: { readonly fn: (online: boolean) => void } | undefined;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -259,7 +260,8 @@ function createBackend(
       !context.isContextLost() &&
       state === 'ready' &&
       renderer === current;
-    if (canUpdate()) {
+    if (canUpdate() && latestPublish === publish) {
+      latestPublish = undefined;
       publish.fn(online);
     }
   }
@@ -271,6 +273,9 @@ function createBackend(
     const publish = flush && !suppressPublish ? pendingPublish : undefined;
     if (flush) {
       pendingPublish = undefined;
+      if (suppressPublish) {
+        latestPublish = undefined;
+      }
     }
     deferred = undefined;
     bindingOwner = null;
@@ -307,6 +312,7 @@ function createBackend(
   function clearDescriptors(): void {
     retainedRevision++;
     pendingPublish = undefined;
+    latestPublish = undefined;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -565,10 +571,12 @@ function createBackend(
   // immediately, but the current upload or draw still owns the bindings.
   // Drain nested writes in order before returning to the outer caller.
   function flushGpu(active: WebGLRenderer): void {
-    if (deferred) {
-      for (const apply of deferred) {
+    while (deferred) {
+      const queue = deferred;
+      deferred = undefined;
+      for (const apply of queue) {
         if (context.isContextLost() || renderer !== active || state !== 'ready') {
-          break;
+          return;
         }
         apply(active);
       }
@@ -696,9 +704,11 @@ function createBackend(
   ): void {
     const active = renderer;
     const previousPublish = pendingPublish;
+    const previousLatest = latestPublish;
     const entry = publish && canUpdate() ? { fn: publish } : undefined;
     if (entry) {
       pendingPublish = entry;
+      latestPublish = entry;
     }
     if (bindingOwner || state !== 'ready' || !active) {
       const trackOffline = !bindingOwner;
@@ -715,6 +725,9 @@ function createBackend(
         primary = error;
         if (entry && pendingPublish === entry) {
           pendingPublish = previousPublish;
+        }
+        if (entry && latestPublish === entry) {
+          latestPublish = previousLatest;
         }
       } finally {
         if (trackOffline) {
@@ -757,19 +770,28 @@ function createBackend(
       if (entry && pendingPublish === entry) {
         pendingPublish = previousPublish;
       }
+      if (entry && latestPublish === entry) {
+        latestPublish = previousLatest;
+      }
     }
     try {
       try {
-        if (
+        let forceCheck = batchingSceneChunks && !onlyIfMutated;
+        flushGpu(active);
+        while (
           batchingSceneChunks &&
-          (!onlyIfMutated || batchedGpuOps) &&
+          (forceCheck || batchedGpuOps) &&
           state === 'ready' &&
           renderer === active
         ) {
+          forceCheck = false;
           batchedGpuOps = false;
-          (deferred ??= []).push((target) => target.resources.check('Replace scene chunks'));
+          if (context.isContextLost() || renderer !== active || state !== 'ready') {
+            break;
+          }
+          active.resources.check('Replace scene chunks');
+          flushGpu(active);
         }
-        flushGpu(active);
       } catch (cause) {
         fail(cause);
       } finally {

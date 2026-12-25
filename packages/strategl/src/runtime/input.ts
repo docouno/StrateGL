@@ -699,16 +699,14 @@ export function attachRuntimeInput(
         if (
           proposalSample === -1 ||
           proposalSample === hoverSample ||
-          previewSample === hoverSample
+          previewSample === hoverSample ||
+          id !== proposalTarget
         ) {
           settledHoverSample = hoverSample;
-          clearProposal();
         } else if (settledHoverSample === hoverSample) {
-          if (id === proposalTarget) {
-            settledHoverSample = proposalSample;
-          }
-          clearProposal();
+          settledHoverSample = proposalSample;
         }
+        clearProposal();
       } else if (publishingSample !== -1) {
         settledHoverSample = publishingSample;
         if (!preserveProposal(id)) {
@@ -722,7 +720,7 @@ export function attachRuntimeInput(
       preparedHoverRevision = hover.revision;
       preparedHoverSample = hoverSample;
       if (!pointerKnown) {
-        return hover.pending ? null : undefined;
+        return hover.pending && (visibilityChanged || needsHover(null)) ? null : undefined;
       }
       const owner = generation;
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {

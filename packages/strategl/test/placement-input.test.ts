@@ -1923,6 +1923,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     doc.activeElement = surface;
     surface.ownerDocument = doc;
     let canPickFlag = true;
+    let viewFlag: typeof camera | null = camera;
     const { controller, presentation } = createInteractionControllerWithLifetime(
       {
         snapshot: scene.snapshot,
@@ -1970,7 +1971,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
         size: () => ({ width: 600, height: 600 }),
         scale: () => ({ x: 1, y: 1 }),
         zoomAt() {},
-        view: () => camera,
+        view: () => viewFlag,
         shapeRevision: () => 1,
         canResolve: () => canPickFlag,
         canPick: () => canPickFlag,
@@ -1993,6 +1994,15 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     const pt = (id: string) => {
       const b = controller.getTarget(id)!.bounds;
       return camera.project((b.minU + b.maxU) / 2, (b.minV + b.maxV) / 2, 0, { x: 0, y: 0 });
+    };
+    const freePoint = () => {
+      const slot = runtime.editor!.get('n0')!.slot;
+      const worldSlot = scene.placement!.world({
+        explicitContainerId: slot.explicitContainerId,
+        localU: slot.localU,
+        localV: slot.localV + 2,
+      });
+      return camera.project(worldSlot.u + 0.5, worldSlot.v + 0.5, 0, { x: 0, y: 0 });
     };
     const dispatchPointer = (
       type: string,
@@ -2023,9 +2033,13 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       surface,
       control,
       pt,
+      freePoint,
       dispatchPointer,
       setCanPick(value: boolean) {
         canPickFlag = value;
+      },
+      setView(value: typeof camera | null) {
+        viewFlag = value;
       },
     };
   }
@@ -2089,31 +2103,117 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extD.input.dispose();
   }
 
-  // 5. Explicit sync({ hover: 'n2' }) inside onPreview(OUTSIDE) (s.x === undefined) and
-  //    onPreview(null) (detach) after silent hover decline must settle cleanly at 0 FPS.
+  // 4e. Silent decline on 'n1' -> return to 'n0' -> unsettled move onto 'n2' -> explicit unrelated
+  //     sync({ hover: 'n2' }) settles immediately (0 FPS) and clears proposalTarget so a later
+  //     sidebar sync({ hover: 'n1' }) stays settled instead of waking a frame.
+  const extE0 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extE0.pt('n0');
+    const p1 = extE0.pt('n1');
+    const p2 = extE0.pt('n2');
+    extE0.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE0.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    extE0.setCanPick(false);
+    extE0.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE0.input.hoverPending).toBe(true);
+    extE0.controller.sync({ hover: 'n2' });
+    expect(extE0.input.hoverPending).toBe(false);
+    extE0.setCanPick(true);
+    const hit = extE0.input.prepareHover(extE0.camera, 'full', false);
+    expect(hit).toBeUndefined();
+    extE0.input.commitHover();
+    expect(extE0.input.hoverPending).toBe(false);
+    extE0.controller.sync({ hover: 'n1' });
+    expect(extE0.input.hoverPending).toBe(false);
+  } finally {
+    extE0.input.dispose();
+  }
+
+  // 4f. Declined null hover exit followed by pointerleave while view() is null must not re-propose
+  //     null on the next frame when needsHover(null) is false.
+  const extF0 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    extF0.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extF0.input.hoverPending).toBe(false);
+    extF0.setView(null);
+    extF0.dispatchPointer('pointerleave', { clientX: 0, clientY: 0 });
+    expect(extF0.input.hoverPending).toBe(true);
+    extF0.setView(extF0.camera);
+    expect(extF0.input.prepareHover(extF0.camera, 'full', false)).toBeUndefined();
+    extF0.input.commitHover();
+    expect(extF0.input.hoverPending).toBe(false);
+  } finally {
+    extF0.input.dispose();
+  }
+
+  // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (s.x === undefined),
+  //    onPreview(final) (detach commit), and onPreview(null) (detach) during an unsettled
+  //    hover sample (proposalSample !== hoverSample && settledHoverSample !== hoverSample)
+  //    must settle via previewSample === hoverSample.
   let syncOnInitialPreview = false;
+  let syncOnFinalPreview = false;
   let syncOnNullPreview = false;
   const extE = mountExtended({
     controlled: true,
     onPreview(preview) {
       if (preview && preview.reason === 'outside' && !syncOnInitialPreview) {
         syncOnInitialPreview = true;
-        extE.controller.sync({ hover: 'n2' });
+        extE.controller.sync({ hover: 'n1' });
+      } else if (preview && preview.reason === null && !syncOnFinalPreview) {
+        syncOnFinalPreview = true;
+        extE.controller.sync({ hover: 'n1' });
       } else if (preview === null && !syncOnNullPreview) {
         syncOnNullPreview = true;
-        extE.controller.sync({ hover: 'n0' });
+        extE.controller.sync({ hover: 'n1' });
       }
     },
   });
   try {
     const p1 = extE.pt('n1');
+    const p2 = extE.pt('n2');
+    // (a) onPreview(OUTSIDE) via begin() with unsettled sample gap (proposalSample = 1 < hoverSample = 2)
     extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
     expect(extE.editor.begin('n0')).toEqual({ ok: true });
     expect(syncOnInitialPreview).toBe(true);
     expect(extE.input.hoverPending).toBe(false);
-    extE.dispatchPointer('pointermove', { clientX: p1.x + 1, clientY: p1.y });
+
+    // (b) onPreview(null) via cancel() with unsettled sample gap
+    extE.controller.sync({ hover: null });
+    extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
     expect(extE.editor.cancel()).toBe(true);
     expect(syncOnNullPreview).toBe(true);
+    expect(extE.input.hoverPending).toBe(false);
+
+    // (c) onPreview(final) via detach commit during choice drop with unsettled sample gap
+    extE.controller.sync({ hover: null });
+    expect(extE.editor.begin('n0')).toEqual({ ok: true });
+    extE.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    const free = extE.freePoint();
+    extE.setCanPick(false);
+    extE.dispatchPointer('pointermove', { clientX: p2.x, clientY: p2.y });
+    expect(extE.input.hoverPending).toBe(true);
+    extE.setCanPick(true);
+    extE.dispatchPointer('pointerdown', {
+      clientX: free.x,
+      clientY: free.y,
+      button: 0,
+      buttons: 1,
+    });
+    extE.dispatchPointer('pointerup', {
+      clientX: free.x,
+      clientY: free.y,
+      button: 0,
+      buttons: 0,
+    });
+    expect(syncOnFinalPreview).toBe(true);
     expect(extE.input.hoverPending).toBe(false);
   } finally {
     extE.input.dispose();

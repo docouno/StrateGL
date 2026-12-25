@@ -493,6 +493,110 @@ it('defers publishCatalog through batchSceneChunks across mid-batch context loss
     } finally {
       backend4.dispose();
     }
+
+    // 6. Reentrant GPU writes queued during flushGpu inside nested batchSceneChunks +
+    //    commitSceneChunks must be drained before resources.check() (failing immediately on
+    //    reentrant OOM and using a single gl.getError() round trip on success).
+    for (const oomOnReentrant of [true, false] as const) {
+      let getErrorCalls5 = 0;
+      let reentrantFailed5 = false;
+      const canvas5 = Object.assign(new EventTarget(), {
+        getContext: () => ({
+          ...gl,
+          isContextLost: () => false,
+          getError() {
+            getErrorCalls5++;
+            return reentrantFailed5 ? 0x0505 : 0;
+          },
+        }),
+      });
+      const backend5 = webgl.createOwnedWebGL2Backend(canvas5 as unknown as HTMLCanvasElement, {});
+      let atlasCalls = 0;
+      const atlasSpy = vi.spyOn(WebGLRenderer.prototype, 'setAtlas').mockImplementation(() => {
+        if (++atlasCalls === 1) {
+          backend5.setMaterialAtlas(null);
+        } else if (atlasCalls === 2 && oomOnReentrant) {
+          reentrantFailed5 = true;
+        }
+      });
+      const events5: string[] = [];
+      let stateDuringBatch5 = '';
+      try {
+        vi.runAllTimers();
+        expect(backend5.state).toBe('ready');
+        getErrorCalls5 = 0;
+        backend5.batchSceneChunks(() => {
+          backend5.commitSceneChunks(
+            () => {
+              backend5.setMaterialAtlas(null);
+            },
+            true,
+            (online) => events5.push('reentrant:' + online),
+          );
+          stateDuringBatch5 = backend5.state;
+        }, true);
+        expect(atlasCalls).toBe(2);
+        expect(getErrorCalls5).toBe(1);
+        if (oomOnReentrant) {
+          expect(stateDuringBatch5).toBe('failed');
+          expect(backend5.state).toBe('failed');
+          expect(events5).toEqual([]);
+        } else {
+          expect(stateDuringBatch5).toBe('ready');
+          expect(events5).toEqual(['reentrant:true']);
+        }
+      } finally {
+        atlasSpy.mockRestore();
+        backend5.dispose();
+      }
+    }
+
+    // 7. A replacement commitSceneChunks installed synchronously during deliverPublish's
+    //    context.isContextLost() probe must supersede the outgoing publish callback so stale
+    //    pub1 is never delivered out of order after pub2.
+    let replaceOnLostCheck = false;
+    let lost6 = false;
+    const events6: string[] = [];
+    const canvas6 = Object.assign(new EventTarget(), {
+      getContext: () => ({
+        ...gl,
+        isContextLost() {
+          if (replaceOnLostCheck) {
+            replaceOnLostCheck = false;
+            lost6 = true;
+            canvas6.dispatchEvent(new Event('webglcontextlost'));
+          }
+          return lost6;
+        },
+      }),
+    });
+    const backend6 = webgl.createOwnedWebGL2Backend(canvas6 as unknown as HTMLCanvasElement, {
+      onStateChange(nextState) {
+        if (nextState === 'lost') {
+          backend6.commitSceneChunks(
+            () => {},
+            false,
+            (online) => events6.push('pub2:' + online),
+          );
+        }
+      },
+    });
+    try {
+      vi.runAllTimers();
+      expect(backend6.state).toBe('ready');
+      backend6.batchSceneChunks(() => {
+        backend6.commitSceneChunks(
+          () => {},
+          true,
+          (online) => events6.push('pub1:' + online),
+        );
+        replaceOnLostCheck = true;
+      }, true);
+      expect(replaceOnLostCheck).toBe(false);
+      expect(events6).toEqual(['pub2:false']);
+    } finally {
+      backend6.dispose();
+    }
   } finally {
     backend.dispose();
     vi.useRealTimers();

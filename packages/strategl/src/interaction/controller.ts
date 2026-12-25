@@ -728,7 +728,7 @@ export function createInteractionControllerWithLifetime(
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
-  let refreshingAccessibility = false;
+  let refreshingAccessibilityDepth = 0;
   let highlightChanges: HighlightUpdate | undefined;
   let drainFailed = false;
   let drainError: unknown;
@@ -859,7 +859,11 @@ export function createInteractionControllerWithLifetime(
       if (!drainFailed) {
         drainFailed = true;
         drainError = error;
-        onError?.();
+        try {
+          onError?.();
+        } catch {
+          // Keep the original description error.
+        }
       }
     }
   }
@@ -887,60 +891,59 @@ export function createInteractionControllerWithLifetime(
   }
 
   function drain(): void {
+    let waitingFailed = false;
+    let waitingError: unknown;
     if (pendingScene?.waiting) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
-      if (isLive()) {
-        flushHighlights();
-        if (dirtySubscribe && !refreshingAccessibility) {
-          const wasDraining = draining;
-          let failed = false;
-          let primary: unknown;
-          draining = true;
-          refreshingAccessibility = true;
+      if (!isLive()) {
+        return;
+      }
+      flushHighlights();
+      if (!dirtySubscribe) {
+        return;
+      }
+      const wasDraining = draining;
+      draining = true;
+      refreshingAccessibilityDepth++;
+      try {
+        for (const refresh of [...accessibilityListeners]) {
           try {
-            for (const refresh of [...accessibilityListeners]) {
-              try {
-                refresh();
-              } catch (error) {
-                try {
-                  rejectScene();
-                } catch {
-                  // Keep the original description error.
-                }
-                if (!failed) {
-                  failed = true;
-                  primary = error;
-                }
-                break;
-              }
-            }
-          } finally {
-            refreshingAccessibility = false;
-            draining = wasDraining;
-          }
-          if (!wasDraining && !pendingScene?.waiting && isLive()) {
+            refresh();
+          } catch (error) {
             try {
-              drain();
-            } catch (error) {
-              if (!failed) {
-                throw error;
-              }
+              rejectScene();
+            } catch {
+              // Keep the original description error.
             }
-          }
-          if (failed) {
-            throw primary;
+            if (!waitingFailed) {
+              waitingFailed = true;
+              waitingError = error;
+            }
+            break;
           }
         }
+      } finally {
+        refreshingAccessibilityDepth--;
+        draining = wasDraining;
+      }
+      if (wasDraining || pendingScene?.waiting || !isLive()) {
+        if (waitingFailed) {
+          throw waitingError;
+        }
+        return;
+      }
+    }
+    if (draining) {
+      if (waitingFailed) {
+        throw waitingError;
       }
       return;
     }
-    if (draining) {
-      return;
-    }
     draining = true;
-    drainFailed = false;
-    drainError = undefined;
+    drainFailed = waitingFailed;
+    drainError = waitingError;
+    let skipAccessibility = waitingFailed;
     let recoveryPasses = 0;
     try {
       // System observers see reentrant commits before the next queued user event.
@@ -962,11 +965,18 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
-          refreshingAccessibility = true;
-          for (const refresh of accessibilityListeners) {
-            runDrained(refresh, rejectScene);
+          if (skipAccessibility) {
+            skipAccessibility = false;
+          } else {
+            refreshingAccessibilityDepth++;
+            try {
+              for (const refresh of [...accessibilityListeners]) {
+                runDrained(refresh, rejectScene);
+              }
+            } finally {
+              refreshingAccessibilityDepth--;
+            }
           }
-          refreshingAccessibility = false;
           releasePublished();
           // A description or announcement can commit a newer state. Finish
           // publishing its highlights and ARIA tree before notifying the host.
@@ -1860,7 +1870,7 @@ export function createInteractionControllerWithLifetime(
       }
     },
     get publishing() {
-      return dirtySubscribe || refreshingAccessibility;
+      return dirtySubscribe || refreshingAccessibilityDepth > 0;
     },
     afterAccessibility(release) {
       if (presentation.publishing) {

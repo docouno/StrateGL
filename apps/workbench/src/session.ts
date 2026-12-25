@@ -1609,7 +1609,7 @@ export function openSession(
         if (source.question) {
           return verifyVisit(source.question);
         }
-        if (prepared.kind === 'placed' && ownsPlacedSource(prepared)) {
+        if (ownsPlaced()) {
           return true;
         }
         unavailable(placedReplacedMessage());
@@ -1756,7 +1756,9 @@ export function openSession(
           }
           if (
             previewOwner() === batch.owner &&
-            !(prepared?.kind === 'placed' && !ownsPlacedSource(prepared))
+            prepared &&
+            !(prepared.kind === 'placed' && !ownsPlacedSource(prepared)) &&
+            !(prepared.kind === 'diagram' && !hasPlan(engine, prepared))
           ) {
             applyPreviews([]);
           } else {

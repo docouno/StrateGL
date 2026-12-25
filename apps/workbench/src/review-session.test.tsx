@@ -728,3 +728,137 @@ it('does not publish a restoration superseded by navigation inside setScene', ()
   ]);
   commands.dispose();
 });
+
+it('checks controller identity in ownsActiveScene and preserves foreign previews after diagram swap', async () => {
+  // 1. Non-question placed preset whose controller was replaced externally fails ownsActiveScene().
+  let mountedSnap: {
+    readonly geometryRevision: number;
+    readonly fragments: readonly {
+      readonly logicalContainerId: string;
+      readonly fragmentId: string;
+    }[];
+  } | null = null;
+  const makePlacedInteraction = () => ({
+    getTarget(id: string) {
+      const fragment = mountedSnap?.fragments.at(-1);
+      return fragment && fragment.logicalContainerId === id
+        ? {
+            kind: 'container',
+            storage: 'snapshot',
+            geometryRevision: mountedSnap!.geometryRevision,
+            fragmentIds: [fragment.fragmentId],
+          }
+        : null;
+    },
+    subscribe: () => () => {},
+  });
+  let interaction1: Record<string, unknown> = makePlacedInteraction();
+  vi.mocked(mount).mockImplementation((host, options) => {
+    mountedSnap = options.scene as typeof mountedSnap;
+    host.append(document.createElement('canvas'));
+    return {
+      getStats: () => ({ state: 'ready', frameId: 0 }),
+      get interaction() {
+        return interaction1;
+      },
+      specimens: [],
+      flyTo() {},
+      fitBounds() {},
+      project: () => ({ x: 0, y: 0 }),
+      setLabelsVisible() {},
+      setReducedMotion() {},
+      setTheme() {},
+      setViewMode() {},
+      setEdgeHighlight() {},
+      setPreviews() {},
+      setDebug() {},
+      setScene(next: unknown) {
+        mountedSnap = next as typeof mountedSnap;
+      },
+      dispose() {},
+    } as unknown as Engine;
+  });
+  let latest1: SourceState = null;
+  const readLatest1 = () => latest1;
+  const placedSession = openSession(
+    document.createElement('div'),
+    parseSettings('?scene=prisms-100'),
+    new PerfMonitor(),
+    () => {},
+    (s) => {
+      latest1 = s;
+    },
+    () => {},
+  );
+  expect(placedSession.ownsActiveScene()).toBe(true);
+  // External detach/re-mount replaces controller object while keeping the same snapshot.
+  interaction1 = makePlacedInteraction();
+  expect(placedSession.ownsActiveScene()).toBe(false);
+  expect(readLatest1()?.kind).toBe('unavailable');
+  placedSession.dispose();
+
+  // 2. Unmounting Assets (setPreviews([])) after a diagram was replaced on the same controller
+  //    must NOT wipe previews owned by the foreign scene.
+  vi.mocked(mount).mockReset();
+  const previewCalls: unknown[][] = [];
+  let diagramScene: PlanDiagram | null = null;
+  const sharedInteraction = {
+    getTarget(id: string) {
+      return diagramScene?.containerId === id || diagramScene?.steps.some((s) => s.id === id)
+        ? {
+            kind: diagramScene?.containerId === id ? 'container' : 'node',
+            storage: 'snapshot',
+            bounds: { minU: 0, minV: 0, maxU: 3, maxV: 1 },
+          }
+        : null;
+    },
+    subscribe: () => () => {},
+    selection: [] as string[],
+    focusedId: null as string | null,
+    hoveredId: null as string | null,
+    select() {},
+    setFocus() {},
+    clearSelection() {},
+    setHover() {},
+  };
+  vi.mocked(mount).mockImplementation((host, options) => {
+    diagramScene = options.scene as PlanDiagram;
+    host.append(document.createElement('canvas'));
+    return {
+      getStats: () => ({ state: 'ready', frameId: 0 }),
+      interaction: sharedInteraction,
+      flyTo() {},
+      project: () => ({ x: 0, y: 0 }),
+      setDiagramHighlight() {},
+      setLabelsVisible() {},
+      setReducedMotion() {},
+      setTheme() {},
+      setViewMode() {},
+      setPreviews(views: unknown[]) {
+        previewCalls.push(views);
+      },
+      setScene(next: PlanDiagram | null) {
+        diagramScene = next;
+      },
+      dispose() {},
+    } as unknown as Engine;
+  });
+  const diagramSession = openSession(
+    document.createElement('div'),
+    parseSettings('?scene=drakon'),
+    new PerfMonitor(),
+    () => {},
+    () => {},
+    () => {},
+  );
+  diagramSession.setPreviews([
+    { key: 'p', specimenId: 'prism', mode: 'plan', rectCss: { x: 0, y: 0, width: 32, height: 32 } },
+  ]);
+  expect(previewCalls.length).toBe(1);
+  // Foreign snapshot replaces the diagram on the SAME controller.
+  diagramScene = null;
+  diagramSession.setPreviews([]);
+  await Promise.resolve();
+  expect(previewCalls.length).toBe(1);
+  diagramSession.dispose();
+});

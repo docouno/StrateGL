@@ -3729,6 +3729,7 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
           return realGetError13();
         },
       });
+      const subsBefore13 = subs13;
       local13.setPreviews([
         {
           key: 'p',
@@ -3755,6 +3756,7 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
         switched: switched13,
         coalesced,
         stateAfter,
+        subsBefore: subsBefore13,
         subsAfter: subs13,
         posAfter: pos13,
         frameUnchanged,
@@ -3897,6 +3899,7 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       switched: true,
       coalesced: true,
       stateAfter: 'pending',
+      subsBefore: 0,
       subsAfter: 1,
       posAfter: 2,
       frameUnchanged: true,
@@ -3930,7 +3933,9 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
         setTimeout(next, 16);
       });
 
-    // 1. Presented-camera / pickPresented / flyToEntity seam across placement.move() and undo().
+    // 1. Presented-camera / pickPresented / flyToEntity seam across cross-chunk placement.move(),
+    //    undo(), and initial pins: pickPresented() must invalidate immediately and remap hit.address
+    //    to the host's base snapshot for moved nodes and shifted neighbors alike.
     const seamBox = document.createElement('div');
     seamBox.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:260px;';
     host.parentElement!.append(seamBox);
@@ -3945,7 +3950,7 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
           landmarks: [],
           edges: [],
         },
-        { minFreeSlots: 4 },
+        { minFreeSlots: 120 },
       ),
     );
     const seamEngine = api.mount(seamBox, {
@@ -3961,10 +3966,31 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
     step();
     const editor = seamEngine.placement!;
     const beforePlace = editor.get('n0')!;
+    const baseAddr = (id: string) => {
+      const target = seamEngine.interaction.getTarget(id);
+      return target && target.storage === 'snapshot' && target.kind !== 'container'
+        ? target.address
+        : null;
+    };
+    const resolveHostId = (
+      address:
+        | { readonly chunk: number; readonly kind: 'nodes' | 'landmarks'; readonly row: number }
+        | null
+        | undefined,
+    ) => {
+      if (!address || address.kind !== 'nodes') {
+        return null;
+      }
+      const entityIndex = seamSnap.chunks[address.chunk]?.nodes.entityIndex[address.row];
+      return entityIndex === undefined ? null : (seamSnap.nodes[entityIndex]?.id ?? null);
+    };
+    const baseAddrN0 = baseAddr('n0');
+    const baseAddrN1 = baseAddr('n1');
+    // Pick a destination slot in a different 16x16 chunk so n0 crosses chunks and n1 shifts rows.
     const dest = {
       explicitContainerId: 'root',
-      localU: beforePlace.slot.localU,
-      localV: beforePlace.slot.localV + 2,
+      localU: beforePlace.slot.localU + 18,
+      localV: beforePlace.slot.localV,
     };
     const view1 = seamEngine.getPresentedCamera()!;
     const cam1 = api.createViewportCamera(view1);
@@ -3988,18 +4014,69 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
       u: (newTarget.minU + newTarget.maxU) / 2,
       v: (newTarget.minV + newTarget.maxV) / 2,
     };
+    const n1Target = seamEngine.interaction.getTarget('n1')!.bounds;
+    const n1Center = {
+      u: (n1Target.minU + n1Target.maxU) / 2,
+      v: (n1Target.minV + n1Target.maxV) / 2,
+    };
     const newPt2 = cam2.project(newCenter.u, newCenter.v, 0, { x: 0, y: 0 });
     const oldPt2 = cam2.project(oldCenter.u, oldCenter.v, 0, { x: 0, y: 0 });
+    const n1Pt2 = cam2.project(n1Center.u, n1Center.v, 0, { x: 0, y: 0 });
     const hitNewAfterMove = seamEngine.pickPresented(view2.frameId, newPt2.x, newPt2.y);
     const hitOldAfterMove = seamEngine.pickPresented(view2.frameId, oldPt2.x, oldPt2.y);
+    const hitNeighborAfterMove = seamEngine.pickPresented(view2.frameId, n1Pt2.x, n1Pt2.y);
+    const movedAddrHostId =
+      hitNewAfterMove?.storage === 'snapshot' && hitNewAfterMove.kind === 'node'
+        ? resolveHostId(hitNewAfterMove.address)
+        : null;
+    const neighborAddrHostId =
+      hitNeighborAfterMove?.storage === 'snapshot' && hitNeighborAfterMove.kind === 'node'
+        ? resolveHostId(hitNeighborAfterMove.address)
+        : null;
+    const movedAddrMatchesBase =
+      hitNewAfterMove?.storage === 'snapshot' &&
+      hitNewAfterMove.kind === 'node' &&
+      hitNewAfterMove.address !== null &&
+      baseAddrN0 !== null &&
+      hitNewAfterMove.address.chunk === baseAddrN0.chunk &&
+      hitNewAfterMove.address.row === baseAddrN0.row;
+    const neighborAddrMatchesBase =
+      hitNeighborAfterMove?.storage === 'snapshot' &&
+      hitNeighborAfterMove.kind === 'node' &&
+      hitNeighborAfterMove.address !== null &&
+      baseAddrN1 !== null &&
+      hitNeighborAfterMove.address.chunk === baseAddrN1.chunk &&
+      hitNeighborAfterMove.address.row === baseAddrN1.row;
 
+    // Reopen with saved initial pin and verify pickPresented still maps to host base addresses.
+    const savedState = editor.save();
+    seamEngine.setScene(seamSnap, {
+      placement: { baseKey: 'seam-presented', initial: savedState, canMove: () => true },
+    });
+    step();
+    step();
+    const viewInit = seamEngine.getPresentedCamera()!;
+    const camInit = api.createViewportCamera(viewInit);
+    const initPtN0 = camInit.project(newCenter.u, newCenter.v, 0, { x: 0, y: 0 });
+    const initPtN1 = camInit.project(n1Center.u, n1Center.v, 0, { x: 0, y: 0 });
+    const hitInitN0 = seamEngine.pickPresented(viewInit.frameId, initPtN0.x, initPtN0.y);
+    const hitInitN1 = seamEngine.pickPresented(viewInit.frameId, initPtN1.x, initPtN1.y);
+    const initialAddressesMatchHost =
+      hitInitN0?.storage === 'snapshot' &&
+      hitInitN0.kind === 'node' &&
+      resolveHostId(hitInitN0.address) === 'n0' &&
+      hitInitN1?.storage === 'snapshot' &&
+      hitInitN1.kind === 'node' &&
+      resolveHostId(hitInitN1.address) === 'n1';
+
+    const reopenedEditor = seamEngine.placement!;
     const flewToMoved = seamEngine.flyToEntity('n0', { durationMs: 0 });
     step();
     step();
     const viewFly = seamEngine.getPresentedCamera()!;
     const flyDist = Math.hypot(viewFly.centerU - newCenter.u, viewFly.centerV - newCenter.v);
 
-    const undid = moved.ok ? editor.undo(moved.transaction) : { ok: false as const };
+    const undid = moved.ok ? reopenedEditor.undo(moved.transaction) : { ok: false as const };
     const viewRightAfterUndo = seamEngine.getPresentedCamera();
     seamEngine.flyTo({ centerU: view1.centerU, centerV: view1.centerV, zoom: view1.zoom }, 0);
     step();
@@ -4144,6 +4221,11 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
         frameAdvanced: view2.frameId > view1.frameId,
         hitNewAfterMove: hitNewAfterMove?.kind === 'node' ? hitNewAfterMove.id : null,
         hitOldAfterMoveKind: hitOldAfterMove?.kind ?? null,
+        movedAddrHostId,
+        neighborAddrHostId,
+        movedAddrMatchesBase,
+        neighborAddrMatchesBase,
+        initialAddressesMatchHost,
         flewToMoved,
         flyCentered: flyDist < 1e-6,
         undidOk: undid.ok,
@@ -4171,6 +4253,11 @@ test('handles sync lost-to-pending context checks, reentrant dispose preview flu
       frameAdvanced: true,
       hitNewAfterMove: 'n0',
       hitOldAfterMoveKind: 'container',
+      movedAddrHostId: 'n0',
+      neighborAddrHostId: 'n1',
+      movedAddrMatchesBase: true,
+      neighborAddrMatchesBase: true,
+      initialAddressesMatchHost: true,
       flewToMoved: true,
       flyCentered: true,
       undidOk: true,

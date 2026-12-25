@@ -1034,10 +1034,10 @@ export function attachRuntimeAccessibility(
       }
       if (awaitingScene(controller)) {
         // A nested same-snapshot offline bindScene must keep announcements
-        // pending until the new installation publishes.
+        // pending until the new installation publishes. The active DOM item
+        // was already rendered above; controller.ts re-arms dirtySubscribe.
         pendingFocus = announceFocus;
-        refreshPending = true;
-        activeDomDirty = Boolean(failure);
+        activeDomDirty = false;
         if (failure) {
           throw failure.error;
         }
