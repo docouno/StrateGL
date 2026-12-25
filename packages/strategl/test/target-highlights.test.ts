@@ -1160,3 +1160,89 @@ test('LOD isometric target highlights allocate only isometric pages (zero unused
   highlights.dispose();
   expect(overlays.size).toBe(0);
 });
+
+test('LOD isometric tight budget caps cold silhouette probes and reuses warm pieces with zero extra probes', () => {
+  const ids = Array.from({ length: 10 }, (_, i) => `p${i}`);
+  const placed = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: ids.map((id) => ({
+      id,
+      containerId: 'root',
+      footprint: [1, 1],
+      attributes: { metric: 0 },
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(placed);
+  const binding = prepareScene(snapshot, world, 'iso-cap', { lod: { maxInstances: 8192 } });
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  let probeReads = 0;
+  for (const node of binding.snapshot.nodes) {
+    const original = node.attributes;
+    Object.defineProperty(node, 'attributes', {
+      configurable: true,
+      get() {
+        probeReads++;
+        return original;
+      },
+    });
+  }
+  const overlays = new Map<string, RenderOverlay>();
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          overlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        }
+      },
+    },
+    binding.snapshot,
+    world,
+    'cap/',
+    {},
+    true,
+    undefined,
+    binding,
+    index,
+  );
+  const views = createRegionView(index, binding.overview!);
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
+  camera.fitBounds(binding.bounds!, { durationMs: 0 });
+  const view = views.prepare(camera, {
+    active: [0],
+    level: Uint8Array.of(FULL),
+    requiredInstances: null,
+  });
+
+  // Budget = 5 (< 6-edge 3D prism): cold isometric probes are capped at MAX_COLD_ISO_REJECTS (4)
+  // instead of probing all 10 visible targets, and 0 GPU pages are uploaded.
+  highlights.syncTargetHighlights(ids);
+  const tightOut: string[] = [];
+  highlights.appendLod(view, 'isometric', () => [], 'target', tightOut, 0, 5);
+  expect(tightOut).toHaveLength(0);
+  expect(overlays.size).toBe(0);
+  expect(probeReads).toBe(4);
+
+  // Relaxing budget admits all 10 targets once; a second frame reuses warmPiece with zero probes!
+  probeReads = 0;
+  const admittedOut: string[] = [];
+  highlights.appendLod(view, 'isometric', () => [], 'target', admittedOut, 0, 200);
+  expect(admittedOut).toHaveLength(10);
+  expect(overlays.size).toBe(10);
+  expect(probeReads).toBe(10);
+
+  probeReads = 0;
+  const warmOut: string[] = [];
+  highlights.appendLod(view, 'isometric', () => [], 'target', warmOut, 0, 200);
+  expect(warmOut).toEqual(admittedOut);
+  expect(probeReads).toBe(0);
+
+  highlights.dispose();
+  expect(overlays.size).toBe(0);
+});

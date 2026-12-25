@@ -11,7 +11,7 @@ import type { Bounds, PackedFragment, PackedLandmark } from '../layout/snapshot.
 import type { SummaryRegion } from '../layout/summary.js';
 import type { CameraView } from '../viewport/camera.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
-import { ISO_HEIGHT, type ScreenPoint, type WorldPoint } from '../viewport/geometry.js';
+import { ISO_HEIGHT, upper, type ScreenPoint, type WorldPoint } from '../viewport/geometry.js';
 import { getHeightSpec } from '../world/compile.js';
 import { resolveSpecHeight } from '../world/heights.js';
 import type { AssemblyDetail } from '../world/types.js';
@@ -536,11 +536,10 @@ export function queryPresentedObjectsInRect(
       return;
     }
     if (iso && heightEnvelope >= 0) {
-      const midY =
-        camera.heightCss / 2 +
-        scale * ((anchorU - camera.centerU + (anchorV - camera.centerV)) / 2);
-      const yGround = midY - scale * ISO_HEIGHT * baseZ;
-      const yEnvTop = midY - scale * ISO_HEIGHT * (baseZ + heightEnvelope);
+      const halfSum = (anchorU - camera.centerU) / 2 + (anchorV - camera.centerV) / 2;
+      const yGround = camera.heightCss / 2 + scale * (halfSum - ISO_HEIGHT * baseZ);
+      const yEnvTop =
+        camera.heightCss / 2 + scale * (halfSum - ISO_HEIGHT * upper(baseZ + heightEnvelope));
       if (yGround < top || yEnvTop > bottom || yEnvTop >= camera.heightCss) {
         return;
       }

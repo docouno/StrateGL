@@ -121,6 +121,128 @@ test('direct SceneSnapshot reports physical isometric roof, plan z=0, frozen rec
   const lm = resolvePresentedTarget(binding, index, undefined, iso, 'full', 'lm');
   expect(lm).toMatchObject({ kind: 'landmark', id: 'lm', representation: 'exact' });
 
+  // Isometric queryPresentedObjectsInRect exercises trySnapshotRow's vertical-envelope pre-cull:
+  // tight rect around tall's elevated roof hits 'tall' even when ground y > bottom; rects strictly
+  // below roof or strictly above yEnvTop return [].
+  const tallRoof = iso.project(tall!.anchor.u, tall!.anchor.v, tall!.anchor.z, { x: 0, y: 0 });
+  const tallGround = iso.project(tall!.anchor.u, tall!.anchor.v, 2, { x: 0, y: 0 });
+  const tallEnvTop = iso.project(tall!.anchor.u, tall!.anchor.v, 6, { x: 0, y: 0 });
+  expect(tallGround.y).toBeGreaterThan(tallRoof.y + 4);
+  expect(
+    queryPresentedObjectsInRect(
+      binding,
+      index,
+      undefined,
+      iso,
+      'full',
+      { x: tallRoof.x - 4, y: tallRoof.y - 4, width: 8, height: 8 },
+      () => false,
+    ).map((o) => o.id),
+  ).toEqual(['tall']);
+  expect(
+    queryPresentedObjectsInRect(
+      binding,
+      index,
+      undefined,
+      iso,
+      'full',
+      { x: tallRoof.x - 4, y: tallRoof.y + 2, width: 8, height: tallGround.y - tallRoof.y },
+      () => false,
+    ),
+  ).toEqual([]);
+  expect(
+    queryPresentedObjectsInRect(
+      binding,
+      index,
+      undefined,
+      iso,
+      'full',
+      { x: tallRoof.x - 4, y: Math.max(0, tallEnvTop.y - 20), width: 8, height: 10 },
+      () => false,
+    ),
+  ).toEqual([]);
+
+  // Inclusive boundary precision check: baseZ > 0 with heightEnvelope === 0 must never be falsely
+  // culled by IEEE-754 cancellation when rect top or bottom equals the projected anchor y.
+  const flatElevatedSnap = packScene({
+    origin: { u: 0, v: 0 },
+    containers: [{ id: 'root', parentId: null }],
+    fragments: [
+      {
+        fragmentId: 'f0',
+        logicalContainerId: 'root',
+        spatialHostId: 'root',
+        role: 'primary',
+        u: 0,
+        v: 0,
+        spanU: 120,
+        spanV: 120,
+      },
+    ],
+    nodes: [
+      { id: 'flatA', containerId: 'root', footprint: [1, 1] },
+      { id: 'flatB', containerId: 'root', footprint: [1, 1] },
+    ],
+    landmarks: [],
+    edges: [],
+    routes: [],
+    corridors: [],
+    placements: [
+      { entityId: 'flatA', fragmentId: 'f0', u: 80, v: 85, baseZ: 1.5, heightEnvelope: 0 },
+      { entityId: 'flatB', fragmentId: 'f0', u: 93, v: 93, baseZ: 1.5, heightEnvelope: 0 },
+    ],
+  });
+  const flatBinding = prepareScene(flatElevatedSnap, world, 'flat-iso', {});
+  const flatIndex = buildTargetIndex(flatElevatedSnap, flatBinding.targets);
+  const flatCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 100,
+    centerV: 100,
+    zoom: 30,
+    widthCss: 800,
+    heightCss: 600,
+  });
+  const flatA = resolvePresentedTarget(
+    flatBinding,
+    flatIndex,
+    undefined,
+    flatCam,
+    'full',
+    'flatA',
+  )!;
+  const flatB = resolvePresentedTarget(
+    flatBinding,
+    flatIndex,
+    undefined,
+    flatCam,
+    'full',
+    'flatB',
+  )!;
+  const ptA = flatCam.project(flatA.anchor.u, flatA.anchor.v, flatA.anchor.z, { x: 0, y: 0 });
+  const ptB = flatCam.project(flatB.anchor.u, flatB.anchor.v, flatB.anchor.z, { x: 0, y: 0 });
+  expect(
+    queryPresentedObjectsInRect(
+      flatBinding,
+      flatIndex,
+      undefined,
+      flatCam,
+      'full',
+      { x: ptA.x - 10, y: ptA.y, width: 20, height: 20 },
+      () => false,
+    ).map((o) => o.id),
+  ).toEqual(['flatA']);
+  expect(
+    queryPresentedObjectsInRect(
+      flatBinding,
+      flatIndex,
+      undefined,
+      flatCam,
+      'full',
+      { x: ptB.x - 10, y: 0, width: 20, height: ptB.y },
+      () => false,
+    ).map((o) => o.id),
+  ).toEqual(['flatB']);
+
   const containers = collectPresentedContainers(index, undefined, iso);
   expect(containers).toHaveLength(1);
   expect(containers[0]).toMatchObject({
@@ -493,45 +615,62 @@ test('LOD SceneSnapshot distinguishes summary vs open containers and peak vs exa
 
 test('queryPresentedObjectsInRect preserves matches under Float64 subCenter rounding at large Floating Origins', () => {
   const originU = 2 ** 52;
-  const placed = layoutGraph({
+  // Construct a PlacedScene directly at origin { u: 2**52, v: 0 } so region.bounds.minU ===
+  // target.anchor.u === 2**52 + 2 (under IEEE-754 ties-to-even). Mutating queryMarginCss back to 1
+  // would yield halfX = 0.527 < 1.0 and falsely cull the region.
+  const snapshot = packScene({
+    origin: { u: originU, v: 0 },
     containers: [{ id: 'root', parentId: null }],
+    fragments: [
+      {
+        fragmentId: 'f0',
+        logicalContainerId: 'root',
+        spatialHostId: 'root',
+        role: 'primary',
+        u: originU + 2,
+        v: 0,
+        spanU: 1,
+        spanV: 1,
+      },
+    ],
     nodes: [{ id: 'far-node', containerId: 'root', footprint: [1, 1], attributes: { metric: 1 } }],
     landmarks: [],
     edges: [],
+    routes: [],
+    corridors: [],
+    placements: [
+      { entityId: 'far-node', fragmentId: 'f0', u: originU + 2, v: 0, baseZ: 0, heightEnvelope: 1 },
+    ],
   });
-  const shifted = {
-    ...placed,
-    origin: [originU, 0] as readonly [number, number],
-  };
-  const snapshot = packScene(shifted);
+  expect(snapshot.origin.u).toBe(originU);
+
   const directBinding = prepareScene(snapshot, world, 'far-direct');
   const directIndex = buildTargetIndex(directBinding.snapshot, directBinding.targets);
-  const lookupCam = createViewportCamera({ mode: 'plan', widthCss: 1000, heightCss: 600 });
-  lookupCam.fitBounds(directBinding.bounds!, { durationMs: 0 });
-  const target = resolvePresentedTarget(
-    directBinding,
-    directIndex,
-    undefined,
-    lookupCam,
-    'full',
-    'far-node',
-  )!;
-  expect(target.kind).toBe('node');
-
-  // Position camera at a 2**52-scale integer centerU (ULP = 1.0) so subCenterU = centerU + dx
-  // rounds away from the true rect center by ~0.4 world units (~52 CSS px at zoom 128).
   const camera = createViewportCamera({
     mode: 'plan',
-    centerU: Math.floor(target.anchor.u) - 2,
-    centerV: target.anchor.v,
+    centerU: originU,
+    centerV: 0.5,
     zoom: 128,
     widthCss: 1000,
     heightCss: 600,
   });
+  const target = resolvePresentedTarget(
+    directBinding,
+    directIndex,
+    undefined,
+    camera,
+    'full',
+    'far-node',
+  )!;
+  expect(target.kind).toBe('node');
+  expect(target.anchor.u).toBeGreaterThanOrEqual(originU);
+
   const pt = camera.project(target.anchor.u, target.anchor.v, 0, { x: 0, y: 0 });
-  expect(pt.x).toBeGreaterThan(200);
-  expect(pt.x).toBeLessThan(980);
-  const rect = { x: pt.x - 156, y: pt.y - 10, width: 160, height: 20 };
+  const rect = { x: pt.x - 132, y: pt.y - 10, width: 133, height: 20 };
+  const dx = ((rect.x + rect.x + rect.width) / 2 - camera.widthCss / 2) / camera.zoom;
+  const subCenterU = camera.centerU + dx;
+  const errU = Math.abs(subCenterU - camera.centerU - dx);
+  expect(errU).toBeGreaterThan(0.4);
 
   const directHits = queryPresentedObjectsInRect(
     directBinding,
@@ -544,7 +683,7 @@ test('queryPresentedObjectsInRect preserves matches under Float64 subCenter roun
   );
   expect(directHits.map((o) => o.id)).toEqual(['far-node']);
 
-  // Also verify LOD region culling handles the same Float64 rounding margin.
+  // Also verify LOD region culling handles the exact same Float64 rounding margin.
   const lodBinding = prepareScene(snapshot, world, 'far-lod', { lod: { maxInstances: 4096 } });
   const lodIndex = buildTargetIndex(lodBinding.snapshot, lodBinding.targets);
   const lodViews = createRegionView(lodIndex, lodBinding.overview!);
