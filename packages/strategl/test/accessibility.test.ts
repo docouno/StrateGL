@@ -496,10 +496,14 @@ it('ignores deferDescription on public attachAccessibility and honors it on atta
 
   const runtimeFixture = fixture();
   let describeCalls = 0;
+  let deferCalls = 0;
   const runtimeHandle = attachRuntimeAccessibility(runtimeFixture.surface, {
     controller: runtimeFixture.controller,
     camera,
-    deferDescription: () => awaitingScene(runtimeFixture.controller),
+    deferDescription: () => {
+      deferCalls++;
+      return awaitingScene(runtimeFixture.controller);
+    },
     describeTarget(target) {
       describeCalls++;
       return `Deferred ${target.id}`;
@@ -507,10 +511,13 @@ it('ignores deferDescription on public attachAccessibility and honors it on atta
   });
   try {
     runtimeFixture.controller.setFocus('a');
+    // Steady-state online focus changes must never invoke deferDescription (avoids WebGL isContextLost).
+    expect(deferCalls).toBe(0);
     describeCalls = 0;
     runtimeFixture.presentation.bindScene(buildTargetIndex(snapB));
     runtimeFixture.controller.setFocus('b');
-    // Offline update must defer describeTarget and render provisional fallback label.
+    // Offline update must consult deferDescription once, defer describeTarget, and render fallback.
+    expect(deferCalls).toBe(1);
     expect(describeCalls).toBe(0);
     const [tree] = runtimeFixture.element.children[0]!.children;
     const readActive = () =>
@@ -519,6 +526,7 @@ it('ignores deferDescription on public attachAccessibility and honors it on atta
         ?.getAttribute('aria-label');
     expect(readActive()).not.toBe('Deferred b');
     runtimeFixture.presentation.publishScene();
+    expect(deferCalls).toBe(1);
     expect(describeCalls).toBe(1);
     expect(readActive()).toBe('Deferred b');
   } finally {

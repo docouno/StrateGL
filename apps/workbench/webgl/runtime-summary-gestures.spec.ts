@@ -646,3 +646,43 @@ test('keeps a new press valid while a peak tint awaits its frame', async ({ page
   await page.mouse.up();
   expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
 });
+
+test('revives hover highlight on pointer move after a hidden controlled sync', async ({ page }) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  const pixels = () => page.evaluate(() => window.runtimeLab.area(303, 193, 34, 34));
+  const detail = await pixels();
+  let frame = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    engine.interaction.sync({ hover: 'n3' });
+    return frameId;
+  });
+  await rendered(page, frame);
+  const highlighted = await pixels();
+  expect(highlighted).not.toEqual(detail);
+  frame = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    engine.interaction.sync({ hover: null });
+    return frameId;
+  });
+  await rendered(page, frame);
+  expect(await pixels()).toEqual(detail);
+
+  // Syncing a collapsed target keeps its highlight suppressed after zoom-in
+  // until a real pointer hit lands on the restored target.
+  await showPitch(page, 0.5, 'n3');
+  await page.evaluate(() => {
+    window.runtimeLab.engine.interaction.sync({ hover: 'n3' });
+  });
+  await showPitch(page, 12, 'n3');
+  expect(await pixels()).toEqual(detail);
+  expect(await hover(page)).toBe('n3');
+
+  const beforeMove = await page.evaluate(() => window.runtimeLab.engine.getStats().frameId);
+  await page.mouse.move(320, 210);
+  await rendered(page, beforeMove);
+  expect(await pixels()).toEqual(highlighted);
+  expect(await hover(page)).toBe('n3');
+  expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
+});

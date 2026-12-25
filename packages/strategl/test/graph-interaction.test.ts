@@ -459,10 +459,22 @@ it('marks recordHover hidden when sync() adopts a hidden controlled hover target
   if (!completeDelivery) {
     throw new Error('Expected complete delivery');
   }
+  let ackInsideProposal = false;
   const { controller, presentation } = createInteractionControllerWithLifetime(
     {
       snapshot: completeDelivery.snapshot,
-      interaction: { hover: null },
+      interaction: {
+        hover: null,
+        onHoverChange() {},
+        onFocusChange() {
+          if (ackInsideProposal) {
+            ackInsideProposal = false;
+            controller.setHover('R', 'pointer');
+            recordHover.mockClear();
+            controller.sync({ hover: 'n1' });
+          }
+        },
+      },
     },
     () => true,
     undefined,
@@ -476,10 +488,16 @@ it('marks recordHover hidden when sync() adopts a hidden controlled hover target
     parent: () => -1,
   });
   presentation.commit();
-  // Trigger a pending hover proposal so sync() hits the recordHover branch.
-  controller.setHover('R');
+  // Sync to hidden 'n1' exercises changedHover=true ('sync', hidden=true).
   recordHover.mockClear();
   controller.sync({ hover: 'n1' });
   expect(controller.hoveredId).toBe('n1');
   expect(recordHover).toHaveBeenCalledWith('n1', 'sync', true);
+
+  // A queued hover proposal acknowledged synchronously before delivery
+  // with unchanged hover ('n1') exercises ('ack', hidden=true).
+  ackInsideProposal = true;
+  controller.setFocus('R');
+  expect(ackInsideProposal).toBe(false);
+  expect(recordHover).toHaveBeenCalledWith('n1', 'ack', true);
 });

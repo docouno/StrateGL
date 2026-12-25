@@ -239,7 +239,6 @@ export function Workbench({
       return;
     }
     applying.current = true;
-    restorePlacementFocus.current = false;
     setError(null);
     try {
       while (queue.length) {
@@ -258,7 +257,11 @@ export function Workbench({
             next.scene === 'drakon' &&
             (action !== 'change' || latest.current.scene !== 'drakon')
           ) {
-            flushSync(() => setFitDrawer(next.drawer));
+            if (layoutEffectDepth.current > 0) {
+              setFitDrawer(next.drawer);
+            } else {
+              flushSync(() => setFitDrawer(next.drawer));
+            }
           }
           target.apply(next, action);
           latest.current = next;
@@ -484,6 +487,13 @@ export function Workbench({
               focusControlsIfSourceLost(commit, changed);
             } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
               if (layoutEffectDepth.current > 0) {
+                if (
+                  changed &&
+                  document.activeElement instanceof Element &&
+                  document.activeElement.closest(SOURCE_CONTROLS)
+                ) {
+                  restorePlacementFocus.current = true;
+                }
                 commit();
               } else {
                 flushSync(commit);

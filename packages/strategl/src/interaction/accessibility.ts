@@ -946,7 +946,13 @@ function createAccessibility(
       try {
         // Commands during an upload still need the new active item. Call the
         // host after upload so its exception reaches the application.
-        provisional = Boolean(deferDescription?.() && awaitingScene(controller));
+        provisional = Boolean(
+          !fallback &&
+          describeTarget &&
+          awaitingScene(controller) &&
+          deferDescription?.() &&
+          awaitingScene(controller),
+        );
         if (fallback || provisional) {
           name = fallbackName(target);
         } else if (owner === revision && stillCurrent(nextFocus, nextSelection)) {

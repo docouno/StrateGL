@@ -2344,7 +2344,9 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     const p1 = extJ2.pt('n1');
     extJ2.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
     extJ2.camera.panBy(250, 250);
-    expect(extJ2.presentation.prepare(hiddenView(['root']), null)).not.toBe(false);
+    const hitAway = extJ2.input.prepareHover(extJ2.camera, 'full', false);
+    expect(hitAway && hitAway.kind).toBe('background');
+    expect(extJ2.presentation.prepare(hiddenView(['root']), hitAway)).not.toBe(false);
     extJ2.presentation.commit();
     extJ2.input.commitHover();
     extJ2.resetInvalidations();
@@ -2395,6 +2397,50 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extJ4.input.discardHover();
   } finally {
     extJ4.input.dispose();
+  }
+
+  // (C) Clearing proposed to undefined when hidden=true (input.ts:727):
+  //     (C1) settled hidden sync({ hover: 'n1' }) with pointerKnown=true keeps input.hoverPending=true
+  //          and allows prepareHover to verify 'n1' once visibility returns (fails if proposed='n1').
+  const extJ5 = mountExtended({ controlled: true });
+  try {
+    const p1 = extJ5.pt('n1');
+    extJ5.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    expect(extJ5.presentation.prepare(hiddenView(['root']))).not.toBe(false);
+    extJ5.presentation.commit();
+    extJ5.controller.sync({ hover: 'n1' });
+    expect(extJ5.input.hoverPending).toBe(true);
+    // Restore visibility without moving pointer: prepareHover must return 'n1' so displayedHover restores.
+    expect(extJ5.presentation.prepare(undefined)).not.toBe(false);
+    extJ5.presentation.commit();
+    const hit1 = extJ5.input.prepareHover(extJ5.camera, 'full', false);
+    expect(hit1 && hit1.kind === 'node' ? hit1.id : null).toBe('n1');
+    extJ5.input.discardHover();
+  } finally {
+    extJ5.input.dispose();
+  }
+
+  //     (C2) hidden no-op ack sync({ hover: 'n0' }) during an unsettled move onto 'n0' clears
+  //          proposed to undefined so restoring visibility lets prepareHover verify 'n0'.
+  const extJ6 = mountExtended({ controlled: true, initialHover: 'n0' });
+  try {
+    const p0 = extJ6.pt('n0');
+    const p1 = extJ6.pt('n1');
+    expect(extJ6.presentation.prepare(hiddenView(['root', 'n1']))).not.toBe(false);
+    extJ6.presentation.commit();
+    extJ6.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    extJ6.setCanPick(false);
+    extJ6.dispatchPointer('pointermove', { clientX: p0.x, clientY: p0.y });
+    // Hidden no-op ack for 'n0' (displayedHover=null !== 'n0'): must clear proposed to undefined.
+    extJ6.controller.sync({ hover: 'n0' });
+    extJ6.setCanPick(true);
+    expect(extJ6.presentation.prepare(undefined)).not.toBe(false);
+    extJ6.presentation.commit();
+    const hit0 = extJ6.input.prepareHover(extJ6.camera, 'full', false);
+    expect(hit0 && hit0.kind === 'node' ? hit0.id : null).toBe('n0');
+    extJ6.input.discardHover();
+  } finally {
+    extJ6.input.dispose();
   }
 
   // 5. Controlled sync matching proposalTarget inside onPreview(OUTSIDE) (report),
