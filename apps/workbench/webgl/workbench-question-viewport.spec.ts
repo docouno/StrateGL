@@ -587,7 +587,17 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
   await drag(page, box.from, box.to);
   await page.getByLabel('Show lines').check();
   await button(page, 'Close panel').click();
+  // Position the cursor on a node so pan/zoom changes hover, and wait for the
+  // drawer's ResizeObserver delivery to settle before instrumenting pan/zoom.
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.move(hall.x, hall.y);
   await waitIdle(page);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
 
   const probe = await page.evaluateHandle(() => {
     const pin = document.querySelector<HTMLElement>('.question-pin')!;
@@ -603,16 +613,23 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
     )!;
     const origToggle = pin.toggleAttribute.bind(pin);
     const origRaf = window.requestAnimationFrame.bind(window);
+    let inRaf = false;
     let wroteInTurn = false;
     let drawsInTurn = 0;
     let maxDrawsPerTurn = 0;
+    let drawsOutsideRaf = 0;
     let readsAfterWrite = 0;
     let draws = 0;
     window.requestAnimationFrame = (callback) =>
       origRaf((time) => {
+        inRaf = true;
         wroteInTurn = false;
         drawsInTurn = 0;
-        callback(time);
+        try {
+          callback(time);
+        } finally {
+          inRaf = false;
+        }
       });
     Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
       configurable: true,
@@ -645,6 +662,9 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
       wroteInTurn = true;
       if (name === 'data-left') {
         draws++;
+        if (!inRaf) {
+          drawsOutsideRaf++;
+        }
         drawsInTurn++;
         if (drawsInTurn > maxDrawsPerTurn) {
           maxDrawsPerTurn = drawsInTurn;
@@ -659,17 +679,13 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
         Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
         Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
         pin.toggleAttribute = origToggle;
-        return { draws, maxDrawsPerTurn, readsAfterWrite };
+        return { draws, maxDrawsPerTurn, drawsOutsideRaf, readsAfterWrite };
       },
     };
   });
 
-  // Position the cursor on a node so pan/zoom changes hover, and pan/zoom far
-  // enough to push nodes across the viewport boundary (updating TargetView).
-  const hall = await nodeCenter(page, 'hall');
-  await page.mouse.move(hall.x, hall.y);
-  await waitIdle(page);
-
+  // Pan and zoom far enough to change hover and push nodes across the viewport
+  // boundary (updating TargetView) without forced reflows or extra draws.
   for (const dx of [15, -10, 500, -500]) {
     await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
     await waitIdle(page);
@@ -681,5 +697,6 @@ test('avoids layout reads after DOM writes during pan and zoom frames', async ({
   const result = await probe.evaluate((p) => p.finish());
   expect(result.draws).toBeGreaterThanOrEqual(7);
   expect(result.maxDrawsPerTurn).toBe(1);
+  expect(result.drawsOutsideRaf).toBe(0);
   expect(result.readsAfterWrite).toBe(0);
 });
