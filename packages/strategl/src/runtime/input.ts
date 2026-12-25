@@ -273,7 +273,11 @@ export function attachRuntimeInput(
     }
     hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
-      if (!isHoverStale(owner, intent, clearToken, sample)) {
+      if (
+        !isHoverStale(owner, intent, clearToken, sample) &&
+        options.view() &&
+        !isHoverStale(owner, intent, clearToken, sample)
+      ) {
         publishHover(null, sample);
       }
       return;
@@ -475,6 +479,7 @@ export function attachRuntimeInput(
     hover.pending = true;
     let failed = false;
     let primary: unknown;
+    const hadPlacement = notifyPlacement && placement.active;
     if (notifyPlacement) {
       try {
         placement.hover(0, 0, false);
@@ -483,7 +488,16 @@ export function attachRuntimeInput(
         primary = error;
       }
     }
-    if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
+    if (
+      !disposed &&
+      hoverToken === hover.revision - generation &&
+      clearToken === pointerClears &&
+      (!hadPlacement ||
+        (options.view() &&
+          !disposed &&
+          hoverToken === hover.revision - generation &&
+          clearToken === pointerClears))
+    ) {
       try {
         publishHover(null, hoverSample);
       } catch (error) {

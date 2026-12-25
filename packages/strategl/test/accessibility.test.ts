@@ -18,6 +18,9 @@ import {
   buildTargetIndex,
   getControllerTargetIndex,
 } from '../src/interaction/target-index.js';
+import { createPlacement } from '../src/layout/placement.js';
+import { createPlacementGeometry } from '../src/layout/placement-geometry.js';
+import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
 import { packScene } from '../src/layout/pack.js';
 import { compileWorldPack, Prisms } from '../src/index.js';
 import {
@@ -1253,6 +1256,74 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     } finally {
       handle9.dispose();
     }
+  } finally {
+    handle.dispose();
+  }
+});
+
+it('keeps rebind atomic when installedTraversal throws on detached editable geometry', () => {
+  const buildEditable = (ids: readonly string[], key: string) => {
+    const snap = packScene(
+      layoutGraph(
+        {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: ids.map((id) => ({ id, containerId: 'root' })),
+          landmarks: [],
+          edges: [],
+        },
+        { minFreeSlots: 2 },
+      ),
+    );
+    const validated = validateSceneSnapshot(snap, { collectTargets: true, buildRouting: true });
+    const placement = createPlacement(validated, key);
+    const geometry = createPlacementGeometry(validated, placement);
+    return {
+      snap,
+      geometry,
+      index: buildTargetIndex(geometry.snapshot, geometry.targets),
+    };
+  };
+  const a = buildEditable(['a0', 'a1'], 'rebind-a');
+  const b = buildEditable(['b0', 'b1', 'b2', 'b3'], 'rebind-b');
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      snapshot: a.geometry.snapshot,
+      validatedTargets: a.geometry.targets,
+      interaction: {},
+    },
+    () => true,
+  );
+  const element = new Element();
+  let keydown: ((event: Event) => void) | undefined;
+  const origListen = element.addEventListener.bind(element);
+  element.addEventListener = (
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) => {
+    if (type === 'keydown' && typeof listener === 'function') {
+      keydown = listener;
+    }
+    return origListen(type, listener, options);
+  };
+  const surface = element as unknown as HTMLElement;
+  const handle = attachRuntimeAccessibility(surface, { controller, camera });
+  try {
+    controller.setFocus('root');
+    const detached = b.geometry.targets.chunkNodeBuffers[0]!;
+    structuredClone(detached, { transfer: [detached] });
+    // Binding snapB with detached geometry fails inside installedTraversal(nextIndex) on publish.
+    presentation.bindScene(b.index);
+    expect(() => presentation.publishScene()).toThrow(/detached/);
+    // Rebind must stay atomic: keyboard navigation and subsequent syncDom must still reject
+    // snapB's detached geometry rather than reusing snapA's cached traversal or childCount.
+    const keyEvent = Object.assign(new Event('keydown', { cancelable: true }), {
+      key: ']',
+      shiftKey: false,
+      composedPath: () => [element],
+    });
+    expect(() => keydown!(keyEvent)).toThrow(/detached/);
+    expect(() => controller.select('root')).toThrow(/detached/);
   } finally {
     handle.dispose();
   }

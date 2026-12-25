@@ -267,8 +267,8 @@ export function awaitingScene(controller: BaseController): boolean {
   return observers.get(controller)?.awaitingScene() ?? false;
 }
 
-export function isControllerSelected(controller: BaseController, id: string): boolean | undefined {
-  return observers.get(controller)?.isSelected(id);
+export function isControllerSelected(controller: BaseController, id: string): boolean {
+  return observers.get(controller)!.isSelected(id);
 }
 
 type AccessibilityListener = (clear?: boolean) => void;

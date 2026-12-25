@@ -836,12 +836,15 @@ it('recovers focus to Controls without flushSync warnings when Assets layout pre
   });
   const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   let emitState: ((state: RenderBackendState) => void) | undefined;
+  let emitSource: ((source: unknown) => void) | undefined;
+  let specimenSource = { nodes: [], landmarks: [] };
   let failOnNextPreview = false;
   let triggeredFailure = false;
   const surface = document.createElement('div');
   surface.tabIndex = 0;
   openSessionMock.mockImplementation((host, _initial, _hud, onState, onSource) => {
     emitState = onState;
+    emitSource = onSource as (source: unknown) => void;
     host.append(surface);
     onState('ready');
     onSource({ kind: 'placed', routes: [] });
@@ -861,7 +864,9 @@ it('recovers focus to Controls without flushSync warnings when Assets layout pre
         ],
       },
       surface,
-      specimenSource: { nodes: [], landmarks: [] },
+      get specimenSource() {
+        return specimenSource;
+      },
       hasPlacement: false,
       ownsActiveScene: () => true,
       apply() {},
@@ -887,7 +892,10 @@ it('recovers focus to Controls without flushSync warnings when Assets layout pre
     expect(document.activeElement).toBe(projection);
 
     failOnNextPreview = true;
-    fireEvent.change(projection, { target: { value: 'plan' } });
+    act(() => {
+      specimenSource = { nodes: [], landmarks: [] };
+      emitSource!({ kind: 'placed', routes: [] });
+    });
 
     expect(triggeredFailure).toBe(true);
     const controls = screen.getByRole('button', { name: 'Controls' });
@@ -922,8 +930,9 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
   const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   let emitState: ((state: RenderBackendState) => void) | undefined;
   let emitSource: ((source: unknown) => void) | undefined;
+  let specimenSource = { nodes: [], landmarks: [] };
   let batchFailAndSource = false;
-  let layoutApplyMode: 'none' | 'null-and-throw' | 'drakon' = 'none';
+  let layoutApplyMode: 'none' | 'null-and-throw' | 'backend-roundtrip' | 'drakon' = 'none';
   let applyMode:
     'none' | 'lost-then-throw-queue' | 'unavailable-and-throw' | 'throw-only' | 'null-and-throw' =
     'none';
@@ -956,7 +965,9 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
         ],
       },
       surface,
-      specimenSource: { nodes: [], landmarks: [] },
+      get specimenSource() {
+        return specimenSource;
+      },
       hasPlacement: false,
       ownsActiveScene: () => true,
       apply() {
@@ -999,6 +1010,10 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
           applyMode = 'null-and-throw';
           history.replaceState(null, '', '?scene=prisms-100&drawer=assets&mode=plan');
           window.dispatchEvent(new PopStateEvent('popstate'));
+        } else if (views.length > 0 && layoutApplyMode === 'backend-roundtrip') {
+          layoutApplyMode = 'none';
+          emitState!('lost');
+          emitState!('ready');
         } else if (views.length > 0 && layoutApplyMode === 'drakon') {
           layoutApplyMode = 'none';
           history.replaceState(null, '', '?scene=drakon&drawer=controls');
@@ -1019,9 +1034,14 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     projection.focus();
     expect(document.activeElement).toBe(projection);
 
-    // 1. Batched backend='failed' + new placed source inside layout effect still recovers focus.
+    // 1. Batched backend='failed' + new placed source inside layout effect still recovers focus
+    //    without pre-arming restorePlacementFocus via applyPending.
     batchFailAndSource = true;
-    fireEvent.change(projection, { target: { value: 'plan' } });
+    act(() => {
+      specimenSource = { nodes: [], landmarks: [] };
+      emitSource!({ kind: 'placed', routes: [] });
+    });
+    expect(batchFailAndSource).toBe(false);
     const controls = screen.getByRole('button', { name: 'Controls' });
     expect(document.activeElement).toBe(controls);
 
@@ -1105,7 +1125,8 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     expect(document.activeElement).toBe(controls);
 
     // 7. Failing applyPending entered inside layoutEffectDepth > 0 that emits deferred null
-    //    source must still arm focus recovery without calling flushSync in useLayoutEffect.
+    //    source must still arm focus recovery without calling flushSync in useLayoutEffect
+    //    and without pre-arming restorePlacementFocus via an earlier applyPending.
     act(() => {
       emitSource!({ kind: 'placed', routes: [] });
       emitState!('ready');
@@ -1115,23 +1136,43 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     projection7.focus();
     expect(document.activeElement).toBe(projection7);
     layoutApplyMode = 'null-and-throw';
-    fireEvent.change(projection7, {
-      target: { value: projection7.value === 'plan' ? 'iso' : 'plan' },
+    act(() => {
+      specimenSource = { nodes: [], landmarks: [] };
+      emitSource!({ kind: 'placed', routes: [] });
     });
     expect(layoutApplyMode).toBe('none');
     expect(applyMode).toBe('none');
     expect(document.activeElement).toBe(controls);
 
-    // 8. Entering applyPending targeting drakon inside layoutEffectDepth > 0 must avoid
-    //    flushSync(() => setFitDrawer(...)) warnings.
+    // 8. Deferred backend round-trip ('ready' -> 'lost' -> 'ready') inside layoutEffectDepth > 0
+    //    must still commit the focus-recovery effect and disarm restorePlacementFocus so a later
+    //    blur + unrelated update does not steal focus to Controls.
     act(() => {
       emitSource!({ kind: 'placed', routes: [] });
       emitState!('ready');
     });
     const projection8 = await screen.findByLabelText<HTMLSelectElement>('Preview projection');
+    projection8.focus();
+    expect(document.activeElement).toBe(projection8);
+    layoutApplyMode = 'backend-roundtrip';
+    act(() => {
+      specimenSource = { nodes: [], landmarks: [] };
+      emitSource!({ kind: 'placed', routes: [] });
+    });
+    expect(layoutApplyMode).toBe('none');
+    projection8.blur();
+    expect(document.activeElement).toBe(document.body);
+    act(() => {
+      emitSource!({ kind: 'placed', routes: [] });
+    });
+    expect(document.activeElement).toBe(document.body);
+
+    // 9. Entering applyPending targeting drakon inside layoutEffectDepth > 0 must avoid
+    //    flushSync(() => setFitDrawer(...)) warnings.
     layoutApplyMode = 'drakon';
-    fireEvent.change(projection8, {
-      target: { value: projection8.value === 'plan' ? 'iso' : 'plan' },
+    act(() => {
+      specimenSource = { nodes: [], landmarks: [] };
+      emitSource!({ kind: 'placed', routes: [] });
     });
     expect(layoutApplyMode).toBe('none');
     expect(controls.getAttribute('aria-expanded')).toBe('true');

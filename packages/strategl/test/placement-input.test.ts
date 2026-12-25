@@ -2591,6 +2591,68 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
   } finally {
     extG.input.dispose();
   }
+
+  // 8a. exitHover must not publish null hover when onPreview(OUTSIDE) drops the presented view
+  //     and calls input.reset() (which increments generation and hover.revision equally).
+  let dropOnOutside = false;
+  let outsideDroppedView = false;
+  const hoverEventsH: (string | null)[] = [];
+  const extH = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsH.push(id);
+    },
+    onPreview(preview) {
+      if (dropOnOutside && preview?.reason === 'outside') {
+        dropOnOutside = false;
+        outsideDroppedView = true;
+        extH.setView(null);
+        extH.input.reset();
+      }
+    },
+  });
+  try {
+    const p1 = extH.pt('n1');
+    expect(extH.editor.begin('n0')).toEqual({ ok: true });
+    extH.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsH.length = 0;
+    dropOnOutside = true;
+    extH.dispatchPointer('pointerleave', { clientX: -10, clientY: -10 });
+    expect(outsideDroppedView).toBe(true);
+    expect(hoverEventsH).toEqual([]);
+    expect(extH.input.hoverPending).toBe(true);
+  } finally {
+    extH.input.dispose();
+  }
+
+  // 8b. refreshHover must not treat a silent options.view() -> null loss during
+  //     surface.getBoundingClientRect() as a pointer exit.
+  let rectDroppedView = false;
+  const hoverEventsI: (string | null)[] = [];
+  const extI = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsI.push(id);
+    },
+  });
+  try {
+    const p1 = extI.pt('n1');
+    const origRect = extI.surface.getBoundingClientRect.bind(extI.surface);
+    extI.surface.getBoundingClientRect = () => {
+      if (!rectDroppedView) {
+        rectDroppedView = true;
+        extI.setView(null);
+      }
+      return origRect();
+    };
+    extI.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    expect(rectDroppedView).toBe(true);
+    expect(hoverEventsI).toEqual([]);
+  } finally {
+    extI.input.dispose();
+  }
 });
 
 it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso corners inside thin spans', () => {

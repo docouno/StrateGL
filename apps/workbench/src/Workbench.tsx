@@ -171,6 +171,12 @@ function focusLost(): boolean {
   return !active || active === document.body || active.matches(':disabled');
 }
 
+function hasSourceFocus(): boolean {
+  return (
+    document.activeElement instanceof Element && !!document.activeElement.closest(SOURCE_CONTROLS)
+  );
+}
+
 export function Workbench({
   loadBenchmark = importBenchmark,
 }: {
@@ -181,8 +187,14 @@ export function Workbench({
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
   const controlsButton = useRef<HTMLButtonElement>(null);
-  const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const [backendEntry, setBackendEntry] = useState<{
+    value: RenderBackendState;
+    version: number;
+  }>({ value: 'pending', version: 0 });
+  const backend = backendEntry.value;
+  const backendVersion = backendEntry.version;
   const latestBackend = useRef<RenderBackendState>('pending');
+  const latestBackendVersion = useRef(0);
   const failed = backend === 'failed' || backend === 'disposed';
   const [sourceEntry, setSourceEntry] = useState<{ value: SourceState; version: number }>({
     value: null,
@@ -246,22 +258,16 @@ export function Workbench({
         // nor be retried by it. Resolve each command against its predecessor.
         const { patch, action } = queue.shift()!;
         const next = updateSettings(latest.current, patch, mapMode.current);
-        const hadPlacementFocus =
-          action !== 'reopen' &&
-          document.activeElement instanceof Element &&
-          !!document.activeElement.closest(SOURCE_CONTROLS);
+        const hadPlacementFocus = action !== 'reopen' && hasSourceFocus();
         try {
           // Only the overview measures the incoming panel. Keep its contents
           // and the live map's commands mounted until installation succeeds.
           if (
+            layoutEffectDepth.current === 0 &&
             next.scene === 'drakon' &&
             (action !== 'change' || latest.current.scene !== 'drakon')
           ) {
-            if (layoutEffectDepth.current > 0) {
-              setFitDrawer(next.drawer);
-            } else {
-              flushSync(() => setFitDrawer(next.drawer));
-            }
+            flushSync(() => setFitDrawer(next.drawer));
           }
           target.apply(next, action);
           latest.current = next;
@@ -324,7 +330,7 @@ export function Workbench({
   useLayoutEffect(() => {
     if (
       !restorePlacementFocus.current ||
-      backend !== latestBackend.current ||
+      backendVersion !== latestBackendVersion.current ||
       sourceVersion !== latestSourceVersion.current ||
       settings !== latest.current
     ) {
@@ -334,7 +340,7 @@ export function Workbench({
     if (focusLost()) {
       controlsButton.current?.focus({ preventScroll: true });
     }
-  }, [backend, settings, sourceVersion]);
+  }, [backendVersion, settings, sourceVersion]);
 
   const change = useCallback(
     (patch: Partial<Settings>, action: SettingsAction = 'change') => {
@@ -436,10 +442,12 @@ export function Workbench({
         if (isPlan(initial.scene)) {
           writeLocation(initial);
         }
-        function focusControlsIfSourceLost(update: () => void, changed = true) {
-          const hadSourceFocus =
-            document.activeElement instanceof Element &&
-            !!document.activeElement.closest(SOURCE_CONTROLS);
+        function focusControlsIfSourceLost(
+          update: () => void,
+          changed: boolean,
+          recoverNow = true,
+        ) {
+          const hadSourceFocus = hasSourceFocus();
           if (layoutEffectDepth.current > 0) {
             if (hadSourceFocus && changed) {
               restorePlacementFocus.current = true;
@@ -448,11 +456,13 @@ export function Workbench({
             return;
           }
           flushSync(update);
-          if (!applying.current) {
-            restorePlacementFocus.current = false;
-          }
-          if (hadSourceFocus && focusLost()) {
-            controlsButton.current?.focus({ preventScroll: true });
+          if (recoverNow) {
+            if (!applying.current) {
+              restorePlacementFocus.current = false;
+            }
+            if (hadSourceFocus && focusLost()) {
+              controlsButton.current?.focus({ preventScroll: true });
+            }
           }
         }
         owned = openSession(
@@ -461,11 +471,17 @@ export function Workbench({
           hud,
           (state) => {
             const changed = latestBackend.current !== state;
+            const version = changed ? ++latestBackendVersion.current : latestBackendVersion.current;
             latestBackend.current = state;
+            const commit = () => {
+              if (changed) {
+                setBackendEntry({ value: state, version });
+              }
+            };
             if (state === 'failed' || state === 'disposed' || state === 'lost') {
-              focusControlsIfSourceLost(() => setBackend(state), changed);
+              focusControlsIfSourceLost(commit, changed);
             } else {
-              setBackend(state);
+              commit();
             }
           },
           (next) => {
@@ -481,30 +497,20 @@ export function Workbench({
             // first root read, or an outgoing map can observe cancellation.
             if (
               next?.kind === 'restore-failed' ||
-              (!applying.current &&
-                (!next || (next.kind === 'precomputed' && next.state === 'loading')))
+              !next ||
+              (next.kind === 'precomputed' && next.state === 'loading')
             ) {
-              focusControlsIfSourceLost(commit, changed);
-            } else if (!next || (next.kind === 'precomputed' && next.state === 'loading')) {
-              if (layoutEffectDepth.current > 0) {
-                if (
-                  changed &&
-                  document.activeElement instanceof Element &&
-                  document.activeElement.closest(SOURCE_CONTROLS)
-                ) {
-                  restorePlacementFocus.current = true;
-                }
-                commit();
-              } else {
-                flushSync(commit);
-              }
+              focusControlsIfSourceLost(
+                commit,
+                changed,
+                next?.kind === 'restore-failed' || !applying.current,
+              );
             } else {
               if (
                 changed &&
                 next.kind !== 'placed' &&
                 next.kind !== 'diagram' &&
-                document.activeElement instanceof Element &&
-                document.activeElement.closest(SOURCE_CONTROLS)
+                hasSourceFocus()
               ) {
                 restorePlacementFocus.current = true;
               }
@@ -541,8 +547,10 @@ export function Workbench({
         applyPending(owned);
       } catch (failure) {
         hud.state('failed');
-        latestBackend.current = 'failed';
-        setBackend('failed');
+        if (latestBackend.current !== 'failed') {
+          latestBackend.current = 'failed';
+          setBackendEntry({ value: 'failed', version: ++latestBackendVersion.current });
+        }
         setError(errorMessage(failure));
       }
     });

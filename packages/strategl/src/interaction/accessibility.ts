@@ -872,10 +872,11 @@ function createAccessibility(
     const presentationChanged = moved || (rebind && !samePyramidTargets(index, nextIndex));
     // Even when the ARIA tree is unchanged, traversal must use the new slots.
     if (rebind) {
+      const nextTraversal = installedTraversal(nextIndex);
       snapshot = nextSnapshot;
       index = nextIndex;
       targets = nextTargets;
-      traversal = installedTraversal(index);
+      traversal = nextTraversal;
       fallbackIndex = undefined;
       fallbackScanWork = 0;
     } else if (moved && nextIndex?.storage === 'snapshot') {
@@ -898,16 +899,8 @@ function createAccessibility(
       }
       return selectionChanged;
     }
-    const knownSelected =
-      nextFocus === null || nextSelection.length === 0
-        ? false
-        : isControllerSelected(controller, nextFocus);
     const selected =
-      knownSelected !== undefined
-        ? knownSelected
-        : !isSelectionChanged()
-          ? selectedIds.has(nextFocus!)
-          : nextSelection.includes(nextFocus!);
+      nextFocus !== null && nextSelection.length > 0 && isControllerSelected(controller, nextFocus);
     if (
       notify &&
       !activeDomDirty &&
