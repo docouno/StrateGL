@@ -3387,6 +3387,158 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     local10.dispose();
     box10.remove();
 
+    // 11. Online post-draw setWorldPack flushes deferred ARIA and subscribers if context is lost
+    // or the surface resizes to 0x0 before Frame 2 draws.
+    async function runDeferredPackFlush(interruption: 'lost' | 'resize0') {
+      const box11 = makeBox();
+      const s11 = makeScene(interruption === 'lost' ? 217 : 218);
+      const local11 = api.mount(box11, {
+        scene: s11,
+        viewMode: 'plan',
+        placement: { baseKey: 'deferred-pack-' + interruption, canMove: () => true },
+      });
+      const gl11 = box11.querySelector('canvas')!.getContext('webgl2')!;
+      const ext11 = gl11.getExtension('WEBGL_lose_context')!;
+      for (let i = 0; i < 60 && local11.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      step();
+      step();
+      local11.interaction.setFocus('n0');
+      step();
+      const before11 = local11.getStats().frameId;
+      const moved11 = local11.placement!.move('n0', {
+        explicitContainerId: 'root',
+        localU: 1,
+        localV: 3,
+      });
+      let subs11 = 0;
+      const stop11 = local11.interaction.subscribe(() => {
+        subs11++;
+      });
+      const realLost11 = gl11.isContextLost.bind(gl11);
+      let switchedOnline11 = false;
+      Object.defineProperty(gl11, 'isContextLost', {
+        configurable: true,
+        value() {
+          if (!switchedOnline11 && local11.getStats().frameId > before11) {
+            switchedOnline11 = true;
+            delete (gl11 as unknown as Record<string, unknown>).isContextLost;
+            local11.setWorldPack(api.Prisms);
+          }
+          return realLost11();
+        },
+      });
+      step();
+      delete (gl11 as unknown as Record<string, unknown>).isContextLost;
+      const subsBeforeInterrupt = subs11;
+      const frameAfterSwitch = local11.getStats().frameId;
+      if (interruption === 'lost') {
+        ext11.loseContext();
+        for (let i = 0; i < 60 && local11.getStats().state !== 'lost'; i++) {
+          await ticks(1);
+        }
+      } else {
+        box11.style.width = '0px';
+        box11.style.height = '0px';
+        for (let i = 0; i < 60 && subs11 === 0; i++) {
+          await ticks(1);
+        }
+      }
+      const frameUnchanged = local11.getStats().frameId === frameAfterSwitch;
+      const active11 = box11.querySelector('[aria-activedescendant]');
+      const pos11 = active11
+        ? Number(
+            document
+              .getElementById(active11.getAttribute('aria-activedescendant')!)
+              ?.getAttribute('aria-posinset'),
+          )
+        : null;
+      stop11();
+      local11.dispose();
+      box11.remove();
+      return {
+        movedOk: moved11.ok,
+        switchedOnline: switchedOnline11,
+        frameUnchanged,
+        subsBeforeInterrupt,
+        subsAfterInterrupt: subs11,
+        posAfterInterrupt: pos11,
+      };
+    }
+    const deferredPackLost = await runDeferredPackFlush('lost');
+    const deferredPackResize0 = await runDeferredPackFlush('resize0');
+
+    // 12. Offline same-snapshot style setScene and offline setHover do not re-invoke describeTarget,
+    // while genuine offline selection/focus changes on the active target still update ARIA cleanly.
+    const box12 = makeBox();
+    const s12a = makeScene(219);
+    const s12b = makeScene(220);
+    let tag12 = 'A';
+    const calls12: string[] = [];
+    let subs12 = 0;
+    const local12 = api.mount(box12, {
+      scene: s12a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag12}:${target.id}`;
+          if (tag12 === 'B') {
+            calls12.push(text);
+          }
+          return text;
+        },
+      },
+    });
+    const gl12 = box12.querySelector('canvas')!.getContext('webgl2')!;
+    const ext12 = gl12.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local12.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    local12.interaction.setFocus('n0');
+    step();
+    ext12.loseContext();
+    for (let i = 0; i < 60 && local12.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    local12.interaction.subscribe(() => {
+      if (tag12 === 'B') {
+        subs12++;
+      }
+    });
+    tag12 = 'B';
+    local12.setScene(s12b);
+    local12.interaction.setFocus('n1');
+    const calls12AfterFocus = [...calls12];
+    // Unrelated offline updates must not re-invoke describeTarget.
+    local12.setScene(s12b, { routing: true });
+    local12.interaction.setHover('n0');
+    local12.interaction.select('n0');
+    const calls12AfterUnrelated = [...calls12];
+    // Active-target selection and focus changes must still update offline ARIA.
+    local12.interaction.select('n1');
+    const calls12AfterSelectActive = [...calls12];
+    const selected12Attr = document
+      .getElementById(
+        box12.querySelector('[aria-activedescendant]')!.getAttribute('aria-activedescendant')!,
+      )
+      ?.getAttribute('aria-selected');
+    local12.interaction.setFocus('n0');
+    const calls12AfterRefocus = [...calls12];
+    const label12Offline = activeLabel(box12);
+    ext12.restoreContext();
+    for (let i = 0; i < 60 && local12.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    const label12Restored = activeLabel(box12);
+    const subs12Restored = subs12;
+    local12.dispose();
+    box12.remove();
+
     return {
       calls1,
       label1,
@@ -3419,6 +3571,18 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       order10BeforeRestore,
       label10BeforeRestore,
       order10AfterRestore,
+      deferredPackLost,
+      deferredPackResize0,
+      offlineStyleA11y: {
+        calls12AfterFocus,
+        calls12AfterUnrelated,
+        calls12AfterSelectActive,
+        selected12Attr,
+        calls12AfterRefocus,
+        label12Offline,
+        label12Restored,
+        subs12Restored,
+      },
     };
   });
   expect(result).toEqual({
@@ -3459,5 +3623,31 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       'describe:B:n1',
       'subscriber',
     ],
+    deferredPackLost: {
+      movedOk: true,
+      switchedOnline: true,
+      frameUnchanged: true,
+      subsBeforeInterrupt: 0,
+      subsAfterInterrupt: 1,
+      posAfterInterrupt: 2,
+    },
+    deferredPackResize0: {
+      movedOk: true,
+      switchedOnline: true,
+      frameUnchanged: true,
+      subsBeforeInterrupt: 0,
+      subsAfterInterrupt: 1,
+      posAfterInterrupt: 2,
+    },
+    offlineStyleA11y: {
+      calls12AfterFocus: ['B:n0', 'B:n1'],
+      calls12AfterUnrelated: ['B:n0', 'B:n1'],
+      calls12AfterSelectActive: ['B:n0', 'B:n1', 'B:n1'],
+      selected12Attr: 'true',
+      calls12AfterRefocus: ['B:n0', 'B:n1', 'B:n1', 'B:n0'],
+      label12Offline: 'B:n0',
+      label12Restored: 'B:n0',
+      subs12Restored: 1,
+    },
   });
 });

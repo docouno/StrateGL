@@ -637,22 +637,23 @@ test('retains debug markers and hover cost estimates when editable LOD hover exc
   expect(chunks.size).toBe(1);
   const uploadsAfterFirst = calls.uploads;
   const releasesAfterFirst = calls.released;
+  const readsAfterFirst = attributeReads;
 
-  // Frame 2: estimates cache populates once (after frame 1 debug upsert); debug page stays resident.
+  // Frame 2: hover hits the retained estimate cache (zero attribute reads) and debug stays resident.
   writes.length = 0;
   const out2: string[] = [];
   expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out2, 0, 3)).toBe(0);
   expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out2, 0, 3)).toBe(1);
+  expect(attributeReads).toBe(readsAfterFirst);
   expect(writes).toEqual([]);
   expect(calls.uploads).toBe(uploadsAfterFirst);
   expect(calls.released).toBe(releasesAfterFirst);
 
-  // Frame 3+: zero attribute reads (estimates hit) and zero GPU churn.
-  const readsAfterSecond = attributeReads;
+  // Frame 3+: zero attribute reads and zero GPU churn.
   const out3: string[] = [];
   expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out3, 0, 3)).toBe(0);
   expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out3, 0, 3)).toBe(1);
-  expect(attributeReads).toBe(readsAfterSecond);
+  expect(attributeReads).toBe(readsAfterFirst);
   expect(calls.uploads).toBe(uploadsAfterFirst);
   expect(calls.released).toBe(releasesAfterFirst);
 
@@ -716,16 +717,20 @@ test('skips empty debug entries and retains hover estimates for portless nodes u
   const recA = record(instrumented, true, true);
   recA.highlights.setDebug({ footprint: false, ports: true, origin: false });
   recA.highlights.sync(onlyPortless.getHighlights());
+  reads7 = 0;
   const outA1: string[] = [];
   expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outA1, 0, 3)).toBe(0);
   expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outA1, 0, 3)).toBe(0);
   expect(recA.chunks.size).toBe(0);
-  const readsAfterA1 = reads7;
+  // 1 hover estimate read + 1 debug sizing read; the draw pass is skipped when needed === 0.
+  expect(reads7).toBe(2);
   const outA2: string[] = [];
   expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outA2, 0, 3)).toBe(0);
   // Frame 2 hover hits the cached isometric estimate without recomputing placement/silhouette.
-  expect(reads7).toBe(readsAfterA1);
+  expect(reads7).toBe(2);
   expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outA2, 0, 3)).toBe(0);
+  // Sizing reads once and skips draw again (no empty entry upserted).
+  expect(reads7).toBe(3);
   expect(recA.chunks.size).toBe(0);
   expect(recA.calls.uploads).toBe(0);
   expect(recA.calls.released).toBe(0);
@@ -741,16 +746,19 @@ test('skips empty debug entries and retains hover estimates for portless nodes u
   const recB = record(instrumented, true, true);
   recB.highlights.setDebug({ footprint: false, ports: true, origin: false });
   recB.highlights.sync(mixed.getHighlights());
+  reads7 = 0;
   const outB1: string[] = [];
   expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB1, 0, 3)).toBe(0);
   expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outB1, 0, 3)).toBe(1);
   const uploadsAfterB1 = recB.calls.uploads;
   const releasesAfterB1 = recB.calls.released;
-  const readsAfterB1 = reads7;
+  // 1 hover estimate + 1 debug sizing + 1 rows===0 guard check (no upsert/writeDebug read).
+  expect(reads7).toBe(3);
   const outB2: string[] = [];
   expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB2, 0, 3)).toBe(0);
-  expect(reads7).toBe(readsAfterB1);
+  expect(reads7).toBe(3);
   expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outB2, 0, 3)).toBe(1);
+  expect(reads7).toBe(5);
   expect(recB.calls.uploads).toBe(uploadsAfterB1);
   expect(recB.calls.released).toBe(releasesAfterB1);
   recB.highlights.dispose();

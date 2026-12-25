@@ -129,6 +129,9 @@ function mountInput(
       sample: pick,
       owns: () => host.visible,
       remember() {},
+      preview(deliver) {
+        deliver();
+      },
       needsHover: () => false,
       focus: () => host.focus(),
       abandon,

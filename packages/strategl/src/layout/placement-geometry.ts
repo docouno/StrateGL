@@ -17,7 +17,7 @@ import type {
   ValidatedTargetData,
 } from './validate-snapshot.js';
 
-export interface PlacementGeometryEdit extends Point {
+export interface PlacementGeometryEdit {
   readonly rank: number;
   readonly address: RowAddress;
   readonly chunks: ReadonlyMap<number, Chunk>;
@@ -298,8 +298,6 @@ export function createPlacementGeometry(
       }
       return {
         rank,
-        u,
-        v,
         address: addresses.get(rank)!,
         chunks: changed,
         addresses,

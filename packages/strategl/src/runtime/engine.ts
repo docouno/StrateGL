@@ -998,7 +998,18 @@ export function installEngine(
       }
     | undefined;
   let offlineAriaPending = false;
+  let deferredPackFlush = false;
   let installingEditor: PlacementEditor | undefined;
+
+  function flushDeferredPack(): void {
+    if (!deferredPackFlush) {
+      return;
+    }
+    deferredPackFlush = false;
+    if (!disposed && !backendFailed() && presentation && controller && !awaitingScene(controller)) {
+      presentation.flush();
+    }
+  }
 
   function sameSceneOrPlacement(a: SceneBinding | null, b: SceneBinding | null): boolean {
     return (
@@ -1030,6 +1041,7 @@ export function installEngine(
           const online = !hadInstall || (backend?.state === 'ready' && !backend.contextLost);
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
             offlineAriaPending = false;
+            deferredPackFlush = false;
             if (online) {
               active();
             } else {
@@ -1194,7 +1206,10 @@ export function installEngine(
             () => deliverState(state),
             () => {
               if (state === 'failed') {
+                deferredPackFlush = false;
                 presentation?.flush();
+              } else if (state === 'lost') {
+                flushDeferredPack();
               }
             },
           );
@@ -1344,7 +1359,14 @@ export function installEngine(
           awaitingSurfaceSize = false;
         }
       },
-      () => runBoth(flushInput, afterResize),
+      () =>
+        runBoth(flushInput, () =>
+          runBoth(() => {
+            if (!width || !height) {
+              flushDeferredPack();
+            }
+          }, afterResize),
+        ),
     );
   }
 
@@ -2071,21 +2093,32 @@ export function installEngine(
       }
       // An online post-draw pack switch defers flush until the new pack draws;
       // an offline switch has no pending draw and must finish publishing now.
-      const flushOfflinePack =
+      const samePackSnapshot =
+        presentation === committedPresentation &&
+        binding.kind === 'explicit' &&
+        scene?.kind === 'explicit' &&
         scene !== binding &&
-        scene?.snapshot === binding.snapshot &&
+        scene.snapshot === binding.snapshot;
+      const flushOfflinePack =
+        samePackSnapshot &&
         !awaitingScene(controller!) &&
         (renderer.state !== 'ready' || renderer.contextLost);
       if (
         presentation === committedPresentation &&
         (scene === binding ||
-          (flushOfflinePack && scene?.snapshot === binding.snapshot && !awaitingScene(controller!)))
+          (flushOfflinePack &&
+            scene?.kind === 'explicit' &&
+            scene.snapshot === binding.snapshot &&
+            !awaitingScene(controller!)))
       ) {
+        deferredPackFlush = false;
         try {
           committedPresentation.flush();
         } catch (error) {
           failure ??= { error };
         }
+      } else if (samePackSnapshot && !awaitingScene(controller!)) {
+        deferredPackFlush = true;
       }
       if (nextMap) {
         renderer.commitSceneChunks(() => {
@@ -2295,6 +2328,7 @@ export function installEngine(
     controller = null;
     presentation = undefined;
     offlineAriaPending = false;
+    deferredPackFlush = false;
     const oldInput = input;
     input = undefined;
     const root = tree?.detach();
@@ -2347,6 +2381,7 @@ export function installEngine(
     scene = null;
     pendingInstall = undefined;
     offlineAriaPending = false;
+    deferredPackFlush = false;
     placement.install();
     if (previous?.kind === 'explicit') {
       previous.labels?.cache.clear();
@@ -2659,7 +2694,10 @@ export function installEngine(
       }
       bound = true;
       if (!changingPack) {
-        offlineAriaPending = true;
+        deferredPackFlush = false;
+        if (targets || resetInput) {
+          offlineAriaPending = true;
+        }
       }
       highlights = nextHighlights;
       if (debug !== initialDebug) {
@@ -2748,9 +2786,10 @@ export function installEngine(
               !disposed &&
               !backendFailed() &&
               sameSceneOrPlacement(scene, next) &&
-              offlineAriaPending
+              (offlineAriaPending || deferredPackFlush)
             ) {
               offlineAriaPending = false;
+              deferredPackFlush = false;
               activePresentation.flush();
             }
           });

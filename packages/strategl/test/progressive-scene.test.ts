@@ -290,8 +290,91 @@ it('routes nested offline commitSceneChunks through publishCatalog without mid-u
     ).toThrow('outer after inner boom');
     expect(backend.hasBindings()).toBe(false);
     expect(events).toEqual(['committed-inner:false']);
+
+    // 5. Same-function-reference outer throw after a committed inner offline update keeps the inner publish.
+    events.length = 0;
+    const sharedOffline = (online: boolean) => events.push('shared:' + online);
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(() => {}, false, sharedOffline);
+          throw new Error('shared offline outer boom');
+        },
+        false,
+        sharedOffline,
+      ),
+    ).toThrow('shared offline outer boom');
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual(['shared:false']);
   } finally {
     backend.dispose();
+  }
+});
+
+it('defers publishCatalog through batchSceneChunks across mid-batch context loss and preserves same-callback inner commits', () => {
+  vi.useFakeTimers();
+  let lost = false;
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => lost,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    vi.runAllTimers();
+    expect(backend.state).toBe('ready');
+    const events: string[] = [];
+
+    // 1. Same-function-reference rollback online: outer throw after committed inner still invokes inner publish.
+    const sharedOnline = (online: boolean) => events.push('shared:' + online);
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(() => {}, false, sharedOnline);
+          throw new Error('shared online outer boom');
+        },
+        false,
+        sharedOnline,
+      ),
+    ).toThrow('shared online outer boom');
+    expect(events).toEqual(['shared:true']);
+
+    // 2. Context loss during commitSceneChunks inside batchSceneChunks must not flush mid-batch,
+    // and a follow-up offline commitSceneChunks inside the same batchSceneChunks must keep hasBindings() === true.
+    events.length = 0;
+    backend.batchSceneChunks(() => {
+      backend.commitSceneChunks(
+        () => {
+          lost = true;
+          canvas.dispatchEvent(new Event('webglcontextlost'));
+        },
+        false,
+        (online) => events.push('outer-lost:' + online),
+      );
+      events.push('between-commits:hasBindings=' + backend.hasBindings());
+      backend.commitSceneChunks(
+        () => {
+          events.push('inner-offline:hasBindings=' + backend.hasBindings());
+        },
+        false,
+        (online) => events.push('inner-offline:' + online),
+      );
+      events.push('end-of-batch:hasBindings=' + backend.hasBindings());
+    });
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual([
+      'between-commits:hasBindings=false',
+      'inner-offline:hasBindings=true',
+      'end-of-batch:hasBindings=false',
+      'inner-offline:false',
+    ]);
+  } finally {
+    backend.dispose();
+    vi.useRealTimers();
   }
 });
 

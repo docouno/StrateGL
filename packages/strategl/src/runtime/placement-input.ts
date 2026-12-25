@@ -57,6 +57,7 @@ interface SurfaceInput {
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): void;
+  preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
   abandon(pointer: number): void;
@@ -110,6 +111,7 @@ interface Gesture {
   pointer: number | undefined;
   x?: number | undefined;
   y?: number | undefined;
+  moved?: boolean;
   resynced?: boolean;
   choice?: Destination;
   intent?: PlacementPreview;
@@ -345,7 +347,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return false;
     }
     try {
-      notify(next);
+      if (s.x !== undefined) {
+        input.preview(() => notify(next));
+      } else {
+        notify(next);
+      }
     } catch (error) {
       if (gesture === s) {
         const cleanup = detach();
@@ -439,7 +445,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       return;
     }
     const notify = detach(reason);
-    if (s.intent) {
+    if (s.intent || s.moved) {
       host.invalidate();
     }
     notify?.();
@@ -599,6 +605,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = ++s.step;
     const stillStep = () => currentStep(s, step);
+    s.moved = true;
     input.remember(x, y);
     let initial: Destination | undefined;
     if (s.phase === 'pressed') {
@@ -702,6 +709,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       if (!stillStep()) {
         return;
       }
+      s.moved = true;
       input.remember(event.clientX, event.clientY);
       s.x = event.clientX;
       s.y = event.clientY;

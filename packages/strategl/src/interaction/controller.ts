@@ -612,7 +612,10 @@ export function createInteractionControllerWithLifetime(
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
-  recordHover?: (id: string | null | undefined, settle?: 'always' | 'sync') => void,
+  recordHover?: (
+    id: string | null | undefined,
+    settle?: 'always' | 'sync' | 'propose' | 'ack',
+  ) => void,
   hasPresentation = () => true,
 ): {
   controller: ActiveController;
@@ -1340,6 +1343,14 @@ export function createInteractionControllerWithLifetime(
       const recorded = suppressed && !hit ? undefined : nextId;
       if (!native && recorded !== undefined) {
         recordHover?.(recorded, 'always');
+      } else if (
+        native &&
+        changed &&
+        hoverControlled &&
+        onHoverChange !== undefined &&
+        recorded !== undefined
+      ) {
+        recordHover?.(recorded, 'propose');
       } else {
         recordHover?.(recorded);
       }
@@ -1784,7 +1795,12 @@ export function createInteractionControllerWithLifetime(
         rememberFocus(restoreId ?? focusedId, true);
       }
       if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
-        recordHover?.(frame.proposal);
+        recordHover?.(
+          frame.proposal,
+          hoverControlled && previousHoverId !== frame.proposal && onHoverChange !== undefined
+            ? 'propose'
+            : undefined,
+        );
       }
       if (previousFocusId !== focusedId && onFocusChange !== undefined) {
         enqueue(onFocusChange, {
@@ -2055,14 +2071,13 @@ export function createInteractionControllerWithLifetime(
         if (changedHover || hoverInput.pending || pendingHoverProposal) {
           pendingHoverProposal = undefined;
           if (displayedHover === nextHover) {
-            if (changedHover) {
-              recordHover?.(nextHover, 'sync');
-            } else {
-              recordHover?.(nextHover);
-            }
+            recordHover?.(nextHover, changedHover ? 'sync' : 'ack');
           } else {
             recordHover?.(undefined);
           }
+        }
+        if (hoverInput.pending) {
+          dirtyInvalidate = true;
         }
       }
       drain();

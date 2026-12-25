@@ -180,6 +180,8 @@ function createBackend(
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
   let publishCatalog: ((online: boolean) => void) | undefined;
+  let publishToken = 0;
+  let publishCatalogToken = 0;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let retainedRevision = 0;
@@ -250,11 +252,12 @@ function createBackend(
 
   function releaseBindings(active: WebGLRenderer, suppressPublish = false): void {
     // Lazy batches release bindings between writes. A scene installed by
-    // one of those writes still belongs to the final error check.
-    const flush = !batchingSceneChunks || renderer !== active;
+    // one of those writes still belongs to the enclosing batch and final check.
+    const flush = !batchingSceneChunks;
     const publish = flush && !suppressPublish ? publishCatalog : undefined;
     if (flush) {
       publishCatalog = undefined;
+      publishCatalogToken = 0;
     }
     deferred = undefined;
     bindingOwner = null;
@@ -295,6 +298,7 @@ function createBackend(
   function clearDescriptors(): void {
     retainedRevision++;
     publishCatalog = undefined;
+    publishCatalogToken = 0;
     chunks.clear();
     overlays.clear();
     templates.clear();
@@ -662,9 +666,10 @@ function createBackend(
       if (!onlyIfMutated || checkNeeded) {
         updateGpu((active) => active.resources.check('Replace scene chunks'));
       }
-      if (!bindingOwner && publishCatalog) {
+      if (!bindingOwner && offlineCommitDepth === 0 && publishCatalog) {
         const publish = publishCatalog;
         publishCatalog = undefined;
+        publishCatalogToken = 0;
         if (canUpdate()) {
           publish(state === 'ready' && !context.isContextLost() && renderer !== null);
         }
@@ -686,13 +691,17 @@ function createBackend(
   ): void {
     const active = renderer;
     const previousPublish = publishCatalog;
+    const previousToken = publishCatalogToken;
     const registered = Boolean(publish && canUpdate());
+    const token = registered ? ++publishToken : 0;
     if (registered) {
       publishCatalog = publish;
+      publishCatalogToken = token;
     }
     if (bindingOwner || state !== 'ready' || !active) {
-      const offline = !bindingOwner && !batchingSceneChunks;
-      if (offline) {
+      const trackOffline = !bindingOwner;
+      const flushOffline = trackOffline && !batchingSceneChunks;
+      if (trackOffline) {
         offlineCommitDepth++;
       }
       let failed = false;
@@ -702,16 +711,17 @@ function createBackend(
       } catch (error) {
         failed = true;
         primary = error;
-        if (registered && publishCatalog === publish) {
+        if (registered && publishCatalogToken === token) {
           publishCatalog = previousPublish;
+          publishCatalogToken = previousToken;
         }
       } finally {
-        if (offline) {
+        if (trackOffline) {
           offlineCommitDepth--;
         }
       }
       if (
-        offline &&
+        flushOffline &&
         offlineCommitDepth === 0 &&
         !bindingOwner &&
         !batchingSceneChunks &&
@@ -719,6 +729,7 @@ function createBackend(
       ) {
         const flush = publishCatalog;
         publishCatalog = undefined;
+        publishCatalogToken = 0;
         if (canUpdate()) {
           try {
             flush(state === 'ready' && !context.isContextLost() && renderer !== null);
@@ -745,8 +756,9 @@ function createBackend(
     } catch (error) {
       failed = true;
       primary = error;
-      if (registered && publishCatalog === publish) {
+      if (registered && publishCatalogToken === token) {
         publishCatalog = previousPublish;
+        publishCatalogToken = previousToken;
       }
     }
     try {

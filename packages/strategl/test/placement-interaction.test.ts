@@ -820,8 +820,11 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
 
   // Case A: stale non-pointer controlled applyHoverHit hits recoverHover,
   // decrementing queuedControlledHovers and clearing the recorded proposal.
+  // Queue a second throwing onSelectionChange behind the stale hover in the SAME drain()
+  // so that missing `queuedControlledHovers--` in recoverHover leaks into drainFailed cleanup
+  // and triggers a spurious second recordHover(undefined).
   let hitCurrent = true;
-  let throwOnSelect = false;
+  let selectionCallsA = 0;
   const recordedA: (string | null | undefined)[] = [];
   const hoverCallsA: (string | null)[] = [];
   let queuedA = false;
@@ -831,7 +834,10 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
       interaction: {
         hover: null,
         onSelectionChange() {
-          if (throwOnSelect) {
+          selectionCallsA++;
+          if (selectionCallsA === 1) {
+            a.controller.select('1');
+          } else if (selectionCallsA === 2) {
             throw new Error('later boom');
           }
         },
@@ -853,14 +859,10 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
       hitCurrent = false;
     }
   });
-  a.controller.select('0');
+  expect(() => a.controller.select('0')).toThrow('later boom');
   expect(queuedA).toBe(true);
+  expect(selectionCallsA).toBe(2);
   expect(hoverCallsA).toEqual([]);
-  expect(recordedA).toEqual(['0', undefined]);
-  // Verify queuedControlledHovers was decremented to 0: a subsequent failing drain
-  // with no queued controlled hover must not spuriously call recordHover(undefined).
-  throwOnSelect = true;
-  expect(() => a.controller.select('1')).toThrow('later boom');
   expect(recordedA).toEqual(['0', undefined]);
 
   // Case B: a throwing earlier event in drain drops a queued non-pointer controlled hover

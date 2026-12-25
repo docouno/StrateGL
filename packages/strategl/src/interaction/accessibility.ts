@@ -472,8 +472,10 @@ export function attachRuntimeAccessibility(
   const lives = [createLiveSlot(), createLiveSlot()] as const;
   let activeSlot: 0 | 1 = 1;
   let activeId: string | null = null;
+  let activeSelected = false;
   let activeDomDirty = false;
   let activeViewDirty = false;
+  let awaitingOnline = false;
   let pendingFocus = false;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
@@ -746,6 +748,8 @@ export function attachRuntimeAccessibility(
     selectedIds.clear();
     activeDomDirty = false;
     activeViewDirty = false;
+    awaitingOnline = false;
+    activeSelected = false;
     lives[0].textContent = '';
     lives[1].textContent = '';
     renderActive(null, true, '');
@@ -758,6 +762,7 @@ export function attachRuntimeAccessibility(
       hideEntry(entries[0]);
       hideEntry(entries[1]);
       activeId = null;
+      activeSelected = false;
       return;
     }
     const activate = newView || target.id !== activeId;
@@ -769,6 +774,7 @@ export function attachRuntimeAccessibility(
     setAttribute(entry, 'aria-level', String(target.level));
     setAttribute(entry, 'aria-posinset', String(target.posInSet));
     setAttribute(entry, 'aria-setsize', String(target.setSize));
+    activeSelected = target.selected;
     if (activate) {
       entry.removeAttribute('aria-hidden');
       tree.removeAttribute('aria-hidden');
@@ -860,7 +866,17 @@ export function attachRuntimeAccessibility(
       }
     }
     placement = nextPlacement;
-    if (notify && !activeDomDirty && !presentationChanged && !focusChanged && !selectionChanged) {
+    const awaitingNow = awaitingScene(controller);
+    if (
+      notify &&
+      !activeDomDirty &&
+      !presentationChanged &&
+      (awaitingNow
+        ? nextFocus === activeId &&
+          (nextFocus === null ||
+            (!selectionChanged && selectedIds.has(nextFocus) === activeSelected))
+        : !awaitingOnline && !focusChanged && !selectionChanged)
+    ) {
       return;
     }
     const intent = presentationChanged ? null : pending;
@@ -899,14 +915,25 @@ export function attachRuntimeAccessibility(
         }
       }
     }
-    activeDomDirty = true;
     const selected =
       nextFocus !== null &&
       nextSelection.length > 0 &&
       (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
+    if (
+      notify &&
+      awaitingNow &&
+      !activeDomDirty &&
+      !presentationChanged &&
+      nextFocus === activeId &&
+      selected === activeSelected
+    ) {
+      return;
+    }
+    activeDomDirty = true;
     const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
     const focusUpdated = focusChanged || (activeViewDirty && target !== null);
     let name = '';
+    let provisional = false;
     let failure: { error: unknown } | undefined;
     if (target) {
       if (describeTarget && (owner !== revision || !stillCurrent(nextFocus, nextSelection))) {
@@ -915,7 +942,7 @@ export function attachRuntimeAccessibility(
       try {
         // Commands during an upload still need the new active item. Call the
         // host after upload so its exception reaches the application.
-        const provisional = deferDescription?.() && awaitingScene(controller);
+        provisional = Boolean(deferDescription?.() && awaitingScene(controller));
         if (fallback || provisional) {
           name = fallbackName(target);
         } else if (owner === revision && stillCurrent(nextFocus, nextSelection)) {
@@ -944,11 +971,14 @@ export function attachRuntimeAccessibility(
       // Only the active item is provisional. Compare the eventual catalog
       // with the last confirmed focus and selection, even across a second
       // replacement that keeps the same IDs but supplies different names.
+      activeDomDirty = Boolean(fallback || provisional || failure);
+      awaitingOnline = true;
       if (failure) {
         throw failure.error;
       }
       return;
     }
+    awaitingOnline = false;
     activeViewDirty = false;
     const announce =
       !failure && !fallback && notify && surface.matches(':focus') && nextTargets !== null;
