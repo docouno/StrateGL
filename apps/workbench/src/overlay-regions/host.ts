@@ -218,9 +218,11 @@ export function overlayRegionsScene(
     }
   }
 
+  let loadCount = 0;
   const source: PyramidSource = {
     root,
     loadPart(ref, signal) {
+      loadCount++;
       return request(signal, async () => {
         const response = await fetch(variantBase + '/' + ref.partId + '.bin', {
           signal,
@@ -277,5 +279,6 @@ export function overlayRegionsScene(
     hostClient,
     specimenSource: null,
     options: { lod: { maxInstances } },
+    loadRequests: () => loadCount,
   };
 }

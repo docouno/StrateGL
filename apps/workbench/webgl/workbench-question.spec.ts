@@ -298,28 +298,39 @@ test('partial revocation (v2-all -> v2-restricted) scrubs fixedTargets even when
   await expect(dialog).not.toContainText('returns');
   await expect(dialog).not.toContainText('audit');
   await dialog.getByRole('button', { name: 'Close' }).click();
-  // Focus the map surface and traverse visible ARIA treeitems via keyboard, inspecting aria-label
-  // (where accessibility.ts publishes names) plus engine.interaction.getTarget for revoked IDs.
+  // Frame the full v2-restricted campus, focus the map surface, and traverse every visible ARIA
+  // treeitem via keyboard, inspecting aria-label (where accessibility.ts publishes names) plus
+  // engine.interaction.getTarget for revoked IDs.
+  await page.evaluate(() => {
+    const engine = window.appTrace.engine!;
+    const view = engine.getPresentedCamera()!;
+    const root = engine.getPresentedContainers(view.frameId)!.find((c) => c.parentId === null)!;
+    engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
+  });
+  await waitIdle(page);
   const surface = page.getByRole('application');
   await surface.focus();
   await page.keyboard.press('Home');
   await waitIdle(page);
   const visitedAriaLabels: string[] = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 16; i++) {
     const label = await page.evaluate(() => {
       const app = document.querySelector<HTMLElement>('[role="application"]')!;
       const activeId = app.getAttribute('aria-activedescendant');
       const active = activeId ? document.getElementById(activeId) : null;
       return active?.getAttribute('aria-label') ?? '';
     });
-    if (label && !visitedAriaLabels.includes(label)) {
-      visitedAriaLabels.push(label);
+    if (!label || visitedAriaLabels.includes(label)) {
+      break;
     }
+    visitedAriaLabels.push(label);
     await page.keyboard.press(']');
     await waitIdle(page);
   }
-  expect(visitedAriaLabels.length).toBeGreaterThan(0);
-  expect(visitedAriaLabels.some((l) => /campus|orders|warehouse|archive/i.test(l))).toBe(true);
+  expect(visitedAriaLabels.length).toBeGreaterThanOrEqual(7);
+  expect(visitedAriaLabels.some((l) => /orders/i.test(l))).toBe(true);
+  expect(visitedAriaLabels.some((l) => /warehouse/i.test(l))).toBe(true);
+  expect(visitedAriaLabels.some((l) => /archive/i.test(l))).toBe(true);
   for (const label of visitedAriaLabels) {
     expect(label).not.toMatch(/finance|returns|audit/i);
   }
@@ -603,6 +614,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       await button(page, 'Controls').click();
     }
     await waitHostReady(page);
+    await net.flush();
     const a3StartParts = net.parts.length;
     const a3StartBytes = net.partBytes;
     const a3StartLocates = net.locates.length;

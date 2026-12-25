@@ -126,6 +126,7 @@ function QuestionView({
   const [hostMeta, setHostMeta] = useState<HostMeta | null>(null);
   const [hostGroups, setHostGroups] = useState<Partial<Record<OverlayGroupId, HostGroupData>>>({});
   const [hostFixedIndex, setHostFixedIndex] = useState<HostFixedIndex | null>(null);
+  const [fixedRetry, setFixedRetry] = useState(0);
   const [hostErrors, setHostErrors] = useState<HostErrors>({});
   const [focusedMatchId, setFocusedMatchId] = useState<string | null>(null);
   const [selectedMatchId, setSelectedMatchId] = useState<string>('');
@@ -197,7 +198,7 @@ function QuestionView({
       unlink();
       controller.abort();
     };
-  }, [hostFixedIndex, needsFixedIndex, session, store, visit]);
+  }, [fixedRetry, hostFixedIndex, needsFixedIndex, session, store, visit]);
 
   // Load host metadata when the question is enabled for this visit.
   useEffect(() => {
@@ -549,11 +550,16 @@ function QuestionView({
             setFocusedMatchId(null);
             setActiveRegionId(null);
             if (nextEnabled) {
+              const retryFixed =
+                needsFixedIndex && hostFixedIndex === null && hostErrors.fixed !== undefined;
+              if (retryFixed) {
+                setFixedRetry((n) => n + 1);
+              }
               setHostErrors((prev) =>
-                prev.meta !== undefined || prev.group !== undefined || prev.fixed !== undefined
+                prev.meta !== undefined || prev.group !== undefined || retryFixed
                   ? {
                       meta: hostMeta === null ? undefined : prev.meta,
-                      fixed: hostFixedIndex === null ? undefined : prev.fixed,
+                      fixed: retryFixed ? undefined : prev.fixed,
                       group:
                         source.kind === 'group' && !hostGroups[source.groupId]
                           ? undefined
@@ -578,7 +584,8 @@ function QuestionView({
                 setFocusedMatchId(null);
                 setActiveRegionId(null);
                 if (nextSource.kind === 'fixed') {
-                  if (hostFixedIndex === null) {
+                  if (hostFixedIndex === null && hostErrors.fixed !== undefined) {
+                    setFixedRetry((n) => n + 1);
                     setHostErrors((prev) =>
                       prev.fixed !== undefined ? { ...prev, fixed: undefined } : prev,
                     );

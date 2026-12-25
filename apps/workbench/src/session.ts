@@ -384,15 +384,22 @@ export function openSession(
     return false;
   }
 
-  function cleanupOverlayHost(forceEpoch = false) {
+  function detachOverlayHost(forceEpoch = false) {
     if (forceEpoch || hostAbort || currentVisit) {
       hostEpoch++;
       currentVisit = undefined;
-      hostAbort?.abort();
-      hostAbort = undefined;
     }
-    interactionWatch?.stop();
+    const abort = hostAbort;
+    const watch = interactionWatch;
+    hostAbort = undefined;
     interactionWatch = undefined;
+    return { abort, watch };
+  }
+
+  function cleanupOverlayHost(forceEpoch = false) {
+    const { abort, watch } = detachOverlayHost(forceEpoch);
+    abort?.abort();
+    watch?.stop();
   }
 
   // The engine aborts pending reads before notifying us of terminal failure.
@@ -411,17 +418,10 @@ export function openSession(
         !!source.question || (prepared?.kind === 'precomputed' && 'hostClient' in prepared);
       const wasLoading = source.state === 'loading';
       const inSessionChange = changing === 'source';
-      if (hadOverlay) {
-        hostEpoch++;
-        currentVisit = undefined;
-      }
+      const detached = hadOverlay ? detachOverlayHost(true) : undefined;
       publish(null);
-      if (hadOverlay) {
-        hostAbort?.abort();
-        hostAbort = undefined;
-        interactionWatch?.stop();
-        interactionWatch = undefined;
-      }
+      detached?.abort?.abort();
+      detached?.watch?.stop();
       if ((hadOverlay || wasLoading) && !inSessionChange && !frameListener && !stateListener) {
         queueMicrotask(() => {
           if (
@@ -613,11 +613,9 @@ export function openSession(
               question = visit;
             }
           } else {
-            if (map.state === 'error') {
-              hostEpoch++;
-            }
             currentVisit = undefined;
           }
+          const detached = map.state === 'error' ? detachOverlayHost(true) : undefined;
           publish({
             kind: 'precomputed',
             state: map.state,
@@ -626,12 +624,8 @@ export function openSession(
             cache: owner.cache,
             ...(question && { question }),
           });
-          if (map.state === 'error') {
-            hostAbort?.abort();
-            hostAbort = undefined;
-            interactionWatch?.stop();
-            interactionWatch = undefined;
-          }
+          detached?.abort?.abort();
+          detached?.watch?.stop();
         } else {
           publish({ kind: 'precomputed', state: map.state });
         }
@@ -1017,13 +1011,22 @@ export function openSession(
     prepared = next;
     if (next.kind === 'precomputed') {
       sceneFrameId = engine.getStats().frameId;
+      const beforeLoads = next.loadRequests();
       openingPyramid = true;
       try {
         engine.setScene(next.scene, next.options);
       } finally {
         openingPyramid = false;
       }
-      if (live() && prepared === next && engine.getStats().pyramid === null) {
+      const pyramid = engine.getStats().pyramid;
+      if (
+        live() &&
+        prepared === next &&
+        (pyramid === null ||
+          (pyramid !== undefined &&
+            next.loadRequests() === beforeLoads &&
+            pyramid.state !== 'error'))
+      ) {
         unavailable('The map changed during installation.');
       }
       return;
@@ -1104,13 +1107,10 @@ export function openSession(
       (hostAbort === previousAbort || currentVisit === previousVisit)
     ) {
       if (superseded && source?.kind === 'precomputed') {
-        hostEpoch++;
-        currentVisit = undefined;
+        const { abort, watch } = detachOverlayHost(true);
         publish(null);
-        hostAbort?.abort();
-        hostAbort = undefined;
-        interactionWatch?.stop();
-        interactionWatch = undefined;
+        abort?.abort();
+        watch?.stop();
       } else {
         cleanupOverlayHost(true);
       }
@@ -1163,19 +1163,12 @@ export function openSession(
 
   function unavailable(reason?: string) {
     const wasOverlay = prepared?.kind === 'precomputed' && 'hostClient' in prepared;
-    if (wasOverlay || hostAbort || currentVisit) {
-      hostEpoch++;
-      currentVisit = undefined;
-    }
+    const { abort, watch } = detachOverlayHost(wasOverlay);
     prepared = null;
     publish(null);
-    if (wasOverlay || hostAbort || interactionWatch) {
-      hostAbort?.abort();
-      hostAbort = undefined;
-      interactionWatch?.stop();
-      interactionWatch = undefined;
-    }
-    if (!live()) {
+    abort?.abort();
+    watch?.stop();
+    if (!live() || prepared) {
       return;
     }
     // An unrecognized installation must not retain a selectable canvas or
@@ -1509,22 +1502,20 @@ export function openSession(
         }
         // A bad descriptor or budget can fail before the engine withdraws
         // the previous scene. Leave only the option to reopen the map.
-        if (hostAbort || currentVisit) {
-          hostEpoch++;
-          currentVisit = undefined;
-        }
+        const { abort, watch } = detachOverlayHost(false);
         prepared = null;
         publish(null);
-        hostAbort?.abort();
-        hostAbort = undefined;
-        interactionWatch?.stop();
-        interactionWatch = undefined;
+        abort?.abort();
+        watch?.stop();
+        if (!live() || prepared) {
+          return;
+        }
         try {
           engine.setScene(null);
         } catch {
           // Keep the map unavailable when detaching the previous scene throws.
         }
-        if (!live()) {
+        if (!live() || prepared) {
           return;
         }
         hud.state('unavailable');
@@ -1917,13 +1908,14 @@ export function openSession(
       if (live() && engine.highlightedTargetIds.length) {
         engine.setTargetHighlights([]);
       }
-      currentVisit = undefined;
-      publish({ kind: 'precomputed', state: 'revoked' });
+      if (!live()) {
+        return;
+      }
+      const { abort, watch } = detachOverlayHost(false);
       prepared = null;
-      hostAbort?.abort();
-      hostAbort = undefined;
-      interactionWatch?.stop();
-      interactionWatch = undefined;
+      publish({ kind: 'precomputed', state: 'revoked' });
+      abort?.abort();
+      watch?.stop();
       if (live() && !prepared) {
         cancellingSource = true;
         try {

@@ -121,9 +121,11 @@ export function precomputedScene(onAbort: () => void) {
       signal.removeEventListener('abort', onAbort);
     }
   }
+  let loadCount = 0;
   const source: PyramidSource = {
     root,
     loadPart(ref, signal) {
+      loadCount++;
       return request(signal, async () => {
         const response = await fetch(base + '/' + ref.partId + '.bin', {
           signal,
@@ -178,5 +180,6 @@ export function precomputedScene(onAbort: () => void) {
     peakId,
     specimenSource: null,
     options: { lod: { maxInstances } },
+    loadRequests: () => loadCount,
   };
 }
