@@ -701,13 +701,14 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       bindAndThrow7 = true;
       expect(() => controller.setFocus('n4')).toThrow('format boom 7');
       expect(describeCalls7).toBe(1);
-      const [tree7] = el7.children[0]!.children;
+      const [tree7, liveA7, liveB7] = el7.children[0]!.children;
       const activeId7 = surf7.getAttribute('aria-activedescendant');
       const label7 = tree7!.children
         .find((entry) => entry.id === activeId7)
         ?.getAttribute('aria-label');
       expect(label7).toBe('Custom7 n4');
       presentation.publishScene();
+      expect(liveA7!.textContent + liveB7!.textContent).toContain('Announced7');
     } finally {
       handle7.dispose();
     }
@@ -716,9 +717,13 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     //        accessibilityListeners or deliver eventQueue, while still flushing subscribers.
     //    (b) Throwing rejectInitial inside runDrained must preserve the primary description error
     //        and leave presentation.publishing === false.
+    //    (c) If invalidate() commits a newer state during recovery, accessibilityListeners MUST
+    //        still refresh for the newer revision; unsubscribed sibling listeners are skipped,
+    //        surviving sibling listeners still run, and nested depth>=2 preserves publishing=true.
     const el8 = new Element();
     const surf8 = el8 as unknown as HTMLElement;
     let focusEvents8 = 0;
+    let mutateOnInvalidate8 = false;
     const { controller: ctrl8, presentation: pres8 } = createInteractionControllerWithLifetime(
       {
         snapshot: snapA,
@@ -728,11 +733,20 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
             focusEvents8++;
           },
         },
+        invalidate() {
+          if (mutateOnInvalidate8) {
+            mutateOnInvalidate8 = false;
+            ctrl8.setFocus('n2');
+          }
+        },
       },
       () => true,
     );
     let describeCalls8 = 0;
-    let mode8: 'none' | 'publish-throw' | 'reject-throw' = 'none';
+    let mode8: 'none' | 'publish-throw' | 'reject-throw' | 'nested-depth' | 'dispose-sibling' =
+      'none';
+    let publishingAfterNestedWait = false;
+    let disposeSibling: (() => void) | undefined;
     const handle8 = attachRuntimeAccessibility(surf8, {
       controller: ctrl8,
       camera,
@@ -746,6 +760,16 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
         if (mode8 === 'reject-throw' && target.id === 'n0') {
           mode8 = 'none';
           throw new Error('online primary 8b');
+        }
+        if (mode8 === 'nested-depth' && target.id === 'n2') {
+          mode8 = 'none';
+          pres8.bindScene(buildTargetIndex(snapB));
+          ctrl8.setFocus('n4');
+          publishingAfterNestedWait = pres8.publishing;
+        }
+        if (mode8 === 'dispose-sibling' && target.id === 'n0') {
+          mode8 = 'none';
+          disposeSibling?.();
         }
         return `Name8 ${target.id}`;
       },
@@ -767,6 +791,49 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
       expect(subCalls8).toBe(1);
       expect(pres8.publishing).toBe(false);
 
+      // Recovery with invalidate() advancing revision to 'n2' must refresh ARIA DOM to 'n2'.
+      ctrl8.setFocus('n4');
+      describeCalls8 = 0;
+      mode8 = 'publish-throw';
+      mutateOnInvalidate8 = true;
+      pres8.bindScene(buildTargetIndex(snapB));
+      expect(() => ctrl8.setFocus('n0')).toThrow('offline primary 8a');
+      expect(ctrl8.focusedId).toBe('n2');
+      const [tree8] = el8.children[0]!.children;
+      const activeId8 = surf8.getAttribute('aria-activedescendant');
+      const label8 = tree8!.children
+        .find((entry) => entry.id === activeId8)
+        ?.getAttribute('aria-label');
+      expect(label8).toBe('Name8 n2');
+      expect(pres8.publishing).toBe(false);
+
+      // Sibling listener disposed by first listener must not be invoked.
+      const el8b = new Element();
+      const surf8b = el8b as unknown as HTMLElement;
+      let siblingCalls8b = 0;
+      const handle8b = attachRuntimeAccessibility(surf8b, {
+        controller: ctrl8,
+        camera,
+        describeTarget(target) {
+          siblingCalls8b++;
+          return `Sib ${target.id}`;
+        },
+      });
+      disposeSibling = () => handle8b.dispose();
+      siblingCalls8b = 0;
+      mode8 = 'dispose-sibling';
+      ctrl8.setFocus('n0');
+      expect(siblingCalls8b).toBe(0);
+
+      // Nested depth >= 2: inner waiting refresh must not clear outer presentation.publishing.
+      publishingAfterNestedWait = false;
+      mode8 = 'nested-depth';
+      ctrl8.setFocus('n2');
+      expect(publishingAfterNestedWait).toBe(true);
+      pres8.publishScene();
+      expect(pres8.publishing).toBe(false);
+
+      ctrl8.setFocus('n0');
       mode8 = 'reject-throw';
       pres8.bindScene(buildTargetIndex(snapA), () => {
         throw new Error('secondary reject 8b');
@@ -776,6 +843,91 @@ it('keeps offline ARIA updates O(1) without Set allocations and skips redundant 
     } finally {
       stop8();
       handle8.dispose();
+    }
+
+    // 9. Nested same-view offline fallback syncDom (revision++) during formatAnnouncement on a
+    //    view change must preserve pendingFocus so publishScene() still announces focus.
+    const limits9 = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    const version9 = { source: 's9', view: 'v9', data: 'd9', access: 'a9', layout: 'l9' };
+    const graph9 = summaryGraph();
+    const nodes9 = graph9.nodes.filter(({ id }) => id === 'n0' || id === 'n12');
+    const buffers9 = new Map<number, ArrayBuffer>();
+    const ref9 = buildLayoutPyramid(
+      { ...graph9, nodes: nodes9 },
+      { version: version9, limits: limits9 },
+      (entry, buffer) => {
+        buffers9.set(entry.partId, buffer);
+      },
+    );
+    const root9 = openPyramidPart(buffers9.get(ref9.partId)!, { kind: 'root', ref: ref9 }, limits9);
+    const world9 = compileWorldPack(Prisms);
+    const pySnap9 = createPyramidView(root9, world9);
+    const pyIdx9 = buildPyramidTargetIndex(pySnap9);
+    const el9 = new Element();
+    const surf9 = el9 as unknown as HTMLElement;
+    const { controller: ctrl9, presentation: pres9 } = createInteractionControllerWithLifetime(
+      {
+        snapshot: pySnap9,
+        interaction: undefined,
+        pyramid: {
+          installation: {
+            reveal: vi.fn(),
+            retry: vi.fn(),
+            loadEntityEdges: vi.fn(),
+            setEdgeHighlight: vi.fn(),
+          },
+          onIntent: vi.fn(),
+          onSelection: vi.fn(),
+        },
+      },
+      () => true,
+    );
+    let nestOnFormat9 = false;
+    const handle9 = attachRuntimeAccessibility(surf9, {
+      controller: ctrl9,
+      camera,
+      formatAnnouncement(event) {
+        if (nestOnFormat9 && event.type === 'focus') {
+          nestOnFormat9 = false;
+          pres9.bindScene(getControllerTargetIndex(ctrl9)!);
+          ctrl9.select('R');
+        }
+        return event.type === 'focus' ? `Focus9 ${event.target.id}` : event.type;
+      },
+    });
+    const show9 = (visible: Record<string, number>) => {
+      const { model, silhouettes } = pySnap9;
+      const level = Uint8Array.from(model.regions, (region) => visible[region.id] ?? 0);
+      const active = model.regions.map((_, i) => i).filter((i) => level[i]);
+      const view = createRegionView(pyIdx9, {
+        model,
+        index: pySnap9.part.index,
+        silhouettes,
+      }).prepare(
+        { ...camera, zoom: 1, widthCss: 1280, heightCss: 720 },
+        { level, active, requiredInstances: null },
+      );
+      pres9.prepare(view.targets);
+      pres9.commit();
+      pres9.flush();
+    };
+    try {
+      show9({ R: SUMMARY });
+      ctrl9.setFocus('R');
+      const [, liveA9, liveB9] = el9.children[0]!.children;
+      liveA9!.textContent = '';
+      liveB9!.textContent = '';
+      nestOnFormat9 = true;
+      // Same focus 'R', new view ({ R: OPEN, A: SUMMARY, B: SUMMARY }) -> viewChanged triggers
+      // focus announcement, inside which bindScene(sameIndex) + select('R') runs fallback syncDom.
+      show9({ R: OPEN, A: SUMMARY, B: SUMMARY });
+      expect(nestOnFormat9).toBe(false);
+      expect(liveA9!.textContent + liveB9!.textContent).toBe('');
+      // Bringing the nested offline bind online must still announce deferred Focus9 R.
+      pres9.publishScene();
+      expect(liveA9!.textContent + liveB9!.textContent).toContain('Focus9 R');
+    } finally {
+      handle9.dispose();
     }
   } finally {
     handle.dispose();

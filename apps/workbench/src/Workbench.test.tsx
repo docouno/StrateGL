@@ -977,7 +977,7 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     projection.focus();
     expect(document.activeElement).toBe(projection);
 
-    // 1. Batched backend='lost' + new placed source inside layout effect still recovers focus.
+    // 1. Batched backend='failed' + new placed source inside layout effect still recovers focus.
     batchFailAndSource = true;
     fireEvent.change(projection, { target: { value: 'plan' } });
     const controls = screen.getByRole('button', { name: 'Controls' });

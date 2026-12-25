@@ -893,6 +893,8 @@ export function createInteractionControllerWithLifetime(
   function drain(): void {
     let waitingFailed = false;
     let waitingError: unknown;
+    let waitingRevision = -1;
+    let skippedAccessibility: Set<() => void> | undefined;
     if (pendingScene?.waiting) {
       // Include contours in the upload that owns this catalog. Commands
       // can also arrive from the upload itself, before the final GL check.
@@ -900,50 +902,58 @@ export function createInteractionControllerWithLifetime(
         return;
       }
       flushHighlights();
-      if (!dirtySubscribe) {
+      if (!isLive()) {
         return;
       }
-      const wasDraining = draining;
-      draining = true;
-      refreshingAccessibilityDepth++;
-      try {
-        for (const refresh of [...accessibilityListeners]) {
-          try {
-            refresh();
-          } catch (error) {
+      if (isWaitingScene()) {
+        if (!dirtySubscribe) {
+          return;
+        }
+        const wasDraining = draining;
+        draining = true;
+        refreshingAccessibilityDepth++;
+        try {
+          for (const refresh of [...accessibilityListeners]) {
+            if (!isLive() || !isWaitingScene()) {
+              break;
+            }
+            if (!accessibilityListeners.has(refresh)) {
+              continue;
+            }
             try {
-              rejectScene();
-            } catch {
-              // Keep the original description error.
+              refresh();
+            } catch (error) {
+              (skippedAccessibility ??= new Set()).add(refresh);
+              waitingRevision = revision;
+              if (!waitingFailed) {
+                waitingFailed = true;
+                waitingError = error;
+                try {
+                  rejectScene();
+                } catch {
+                  // Keep the original description error.
+                }
+              }
             }
-            if (!waitingFailed) {
-              waitingFailed = true;
-              waitingError = error;
-            }
-            break;
           }
+        } finally {
+          refreshingAccessibilityDepth--;
+          draining = wasDraining;
         }
-      } finally {
-        refreshingAccessibilityDepth--;
-        draining = wasDraining;
-      }
-      if (wasDraining || pendingScene?.waiting || !isLive()) {
-        if (waitingFailed) {
-          throw waitingError;
+        if (wasDraining || pendingScene?.waiting || !isLive()) {
+          if (waitingFailed) {
+            throw waitingError;
+          }
+          return;
         }
-        return;
       }
     }
     if (draining) {
-      if (waitingFailed) {
-        throw waitingError;
-      }
       return;
     }
     draining = true;
     drainFailed = waitingFailed;
     drainError = waitingError;
-    let skipAccessibility = waitingFailed;
     let recoveryPasses = 0;
     try {
       // System observers see reentrant commits before the next queued user event.
@@ -965,17 +975,21 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
-          if (skipAccessibility) {
-            skipAccessibility = false;
-          } else {
-            refreshingAccessibilityDepth++;
-            try {
-              for (const refresh of [...accessibilityListeners]) {
-                runDrained(refresh, rejectScene);
+          const skipped = skippedAccessibility;
+          skippedAccessibility = undefined;
+          refreshingAccessibilityDepth++;
+          try {
+            for (const refresh of [...accessibilityListeners]) {
+              if (
+                !accessibilityListeners.has(refresh) ||
+                (skipped !== undefined && revision === waitingRevision && skipped.has(refresh))
+              ) {
+                continue;
               }
-            } finally {
-              refreshingAccessibilityDepth--;
+              runDrained(refresh, rejectScene);
             }
+          } finally {
+            refreshingAccessibilityDepth--;
           }
           releasePublished();
           // A description or announcement can commit a newer state. Finish

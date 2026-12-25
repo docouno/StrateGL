@@ -700,10 +700,10 @@ export function attachRuntimeInput(
           proposalSample === -1 ||
           proposalSample === hoverSample ||
           previewSample === hoverSample ||
-          id !== proposalTarget
+          (proposed !== proposalTarget && id !== proposalTarget)
         ) {
           settledHoverSample = hoverSample;
-        } else if (settledHoverSample === hoverSample) {
+        } else if (settledHoverSample === hoverSample && id === proposalTarget) {
           settledHoverSample = proposalSample;
         }
         clearProposal();

@@ -1756,9 +1756,7 @@ export function openSession(
           }
           if (
             previewOwner() === batch.owner &&
-            prepared &&
-            !(prepared.kind === 'placed' && !ownsPlacedSource(prepared)) &&
-            !(prepared.kind === 'diagram' && !hasPlan(engine, prepared))
+            !(prepared?.kind === 'placed' && !ownsPlacedSource(prepared))
           ) {
             applyPreviews([]);
           } else {

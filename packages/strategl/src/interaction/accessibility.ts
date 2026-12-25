@@ -488,6 +488,7 @@ export function attachRuntimeAccessibility(
   let index = getControllerTargetIndex(controller);
   let snapshot: TargetSnapshot | null | undefined = index?.snapshot ?? controller.snapshot;
   let revision = 0;
+  let announcementRevision = 0;
   let targets = index?.view;
   let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
@@ -732,6 +733,7 @@ export function attachRuntimeAccessibility(
   // is allowed to recurse. Remove both the DOM and its source immediately.
   function resetGraph(): void {
     revision++;
+    announcementRevision++;
     index = getControllerTargetIndex(controller);
     snapshot = index?.snapshot;
     targets = index?.view;
@@ -898,12 +900,14 @@ export function attachRuntimeAccessibility(
     if (presentationChanged) {
       // The lookup cache switches views before calling the host. A description
       // interrupted by sync() still owes the new view its own active slot.
+      announcementRevision++;
       activeViewDirty ||= viewChanged;
       pendingFocus = false;
       resetIntent();
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
+    const announceOwner = announcementRevision;
     if (presentationChanged || activeId !== nextFocus) {
       focusedTarget = null;
     }
@@ -1023,8 +1027,10 @@ export function attachRuntimeAccessibility(
       }
       if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
         // Retry on the new catalog, resolving the target and its name there.
-        if (owner === revision) {
+        if (announceOwner === announcementRevision) {
           pendingFocus = announceFocus;
+        }
+        if (owner === revision) {
           refreshPending = true;
         }
         if (failure) {
