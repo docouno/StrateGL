@@ -94,6 +94,36 @@ test('ignores pointer gestures until the first map frame', async ({ page }) => {
   await ready(page);
   expect(await page.evaluate(origin)).toEqual(before);
   expect(await page.evaluate(readState)).toMatchObject({ hoveredId: null, selection: [] });
+  // Match Chromium's pointer coordinates, including its rounding before unprojection.
+  const reads = await page.evaluate(
+    ({ x, y }) => {
+      const { engine, trace } = window.runtimeLab;
+      const { calls, locates, edgeReads } = window.pyramidLab;
+      const counters = () => [
+        calls.length,
+        locates.length,
+        edgeReads.length,
+        trace.requests,
+        trace.reads,
+      ];
+      const before = counters();
+      const { frameId } = engine.getPresentedCamera()!;
+      const hit = engine.pickPresented(frameId, x, y);
+      for (let i = 0; i < 10; i++) {
+        engine.pickPresented(frameId, x, y);
+      }
+      return { before, after: counters(), hit };
+    },
+    { x: Math.fround(point.x), y: Math.fround(point.y) },
+  );
+  expect(reads.after).toEqual(reads.before);
+  expect(reads.hit).toMatchObject({
+    storage: 'pyramid',
+    kind: 'node',
+    id: 'n0',
+    address: expect.any(Object),
+  });
   await page.mouse.click(point.x, point.y);
+  expect(await page.evaluate(() => window.pyramidLab.selections.at(-1)?.hit)).toEqual(reads.hit);
   expect(await page.evaluate(readState)).toMatchObject({ hoveredId: 'n0', selection: ['n0'] });
 });

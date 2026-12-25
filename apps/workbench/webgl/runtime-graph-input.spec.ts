@@ -50,7 +50,7 @@ for (const action of ['blur', 'move', 'replace graph', 'replace scene'] as const
     page,
   }) => {
     const lab = await open(page, action === 'replace scene' ? 'scene' : 'graph');
-    const { x, y } = await lab.evaluate(({ hooks, engine, scene, surface, move }, action) => {
+    const { x, y, hit } = await lab.evaluate(({ hooks, engine, scene, surface, move }, action) => {
       hooks.selected = () => {
         if (action === 'blur') {
           document.getElementById('sentinel')!.focus();
@@ -63,8 +63,13 @@ for (const action of ['blur', 'move', 'replace graph', 'replace scene'] as const
         }
       };
       const { clientX, clientY } = move('A');
-      return { x: clientX, y: clientY };
+      return {
+        x: clientX,
+        y: clientY,
+        hit: engine.pickPresented(engine.getStats().frameId, clientX, clientY),
+      };
     }, action);
+    expect(hit).toMatchObject({ kind: 'node', id: 'A' });
     await page.mouse.click(x, y);
     if (action === 'blur') {
       await expect(page.locator('#sentinel')).toBeFocused();
@@ -182,4 +187,104 @@ test('blocks native navigation from context loss until the graph is presented ag
   expect(await origin()).toEqual(loss.requested);
   await page.keyboard.press('ArrowRight');
   expect((await origin()).x).toBeCloseTo(loss.requested.x - 48);
+});
+
+test('matches presented picking while a progressive graph is in its overview stage', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const state = await page.evaluateHandle(async () => {
+    const { mount } = window.runtimeLab;
+    let releaseComplete: (() => void) | undefined;
+    let overviewReady!: () => void;
+    const overview = new Promise<void>((resolve) => {
+      overviewReady = resolve;
+    });
+    const stages: string[] = [];
+    const engine = mount({
+      viewMode: 'plan',
+      lod: { maxInstances: 4096 },
+      onGraphState(event) {
+        stages.push(event.stage);
+        if (event.stage === 'overview') {
+          overviewReady();
+        }
+      },
+      graph: {
+        version: { source: 'overview-pick', view: 'v', data: 'd', access: 'a', layout: 'l' },
+        input: {
+          containers: [
+            { id: 'root', parentId: null },
+            { id: 'inner', parentId: 'root' },
+          ],
+          nodes: Array.from({ length: 48 }, (_, i) => ({
+            id: 'n-' + i,
+            containerId: 'inner',
+            heightEnvelope: 1,
+          })),
+          landmarks: [{ id: 'peak', kind: 'tower', containerId: 'inner', heightEnvelope: 8 }],
+          edges: [],
+        },
+        workerFactory() {
+          const worker = new Worker('/layout-worker.mjs', { type: 'module' });
+          worker.addEventListener(
+            'message',
+            (event) => {
+              const data = event.data as { delivery?: { phase: string } };
+              if (!releaseComplete && data.delivery?.phase === 'complete') {
+                event.stopImmediatePropagation();
+                releaseComplete = () => {
+                  worker.dispatchEvent(new MessageEvent('message', { data }));
+                };
+              }
+            },
+            { capture: true },
+          );
+          return worker;
+        },
+      },
+    });
+    await overview;
+    return {
+      engine,
+      stages,
+      release: () => releaseComplete?.(),
+    };
+  });
+  await rendered(page);
+  const overviewHit = await state.evaluate(({ engine, stages }) => {
+    const view = engine.getPresentedCamera()!;
+    const target = engine.interaction.getTarget('peak')!;
+    const { minU, maxU, minV, maxV } = target.bounds;
+    const point = engine.project((minU + maxU) / 2, (minV + maxV) / 2, 0, { x: 0, y: 0 });
+    return {
+      stages: [...stages],
+      viewFrame: view.frameId,
+      hit: engine.pickPresented(view.frameId, point.x, point.y),
+      stale: engine.pickPresented(view.frameId + 1, point.x, point.y),
+    };
+  });
+  expect(overviewHit.stages).toContain('overview');
+  expect(overviewHit.stages).not.toContain('ready');
+  expect(overviewHit.stale).toBeNull();
+  expect(overviewHit.hit).toMatchObject({ kind: 'landmark', id: 'peak', address: null });
+  const beforeComplete = overviewHit.viewFrame;
+  await state.evaluate(({ release }) => release());
+  await rendered(page, beforeComplete);
+  const readyHit = await state.evaluate(({ engine, stages }) => {
+    const view = engine.getPresentedCamera()!;
+    const target = engine.interaction.getTarget('n-0')!;
+    const { minU, maxU, minV, maxV } = target.bounds;
+    const point = engine.project((minU + maxU) / 2, (minV + maxV) / 2, 0, { x: 0, y: 0 });
+    const hit = engine.pickPresented(view.frameId, point.x, point.y);
+    engine.dispose();
+    return { stages: [...stages], hit };
+  });
+  expect(readyHit.stages).toContain('ready');
+  expect(readyHit.hit).toMatchObject({
+    kind: 'node',
+    id: 'n-0',
+    address: { kind: 'nodes' },
+  });
+  await state.dispose();
 });

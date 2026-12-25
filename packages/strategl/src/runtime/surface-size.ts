@@ -66,18 +66,24 @@ export function observeRuntimeSurface(
   // Magnifying the observer's CSS coordinates exposes fractional changes that
   // would otherwise remain in one delivery bucket. Cache the SVGLength handles
   // so a stable frame reads scalar dimensions without allocating a DOM matrix.
+  // Keep the entire measuring subtree laid out, including the unit inside
+  // the nested viewport. Page styles for decorative SVG can hide either
+  // the boxes themselves or their contents while the canvas is visible.
   sensor.style.cssText =
-    'all:initial;position:absolute;inset:0;display:block;width:100%;height:100%;' +
-    'visibility:hidden;pointer-events:none';
+    'all:initial;position:absolute;inset:0;width:100%;height:100%;visibility:hidden;' +
+    'pointer-events:none;display:block!important;content-visibility:visible!important';
   sensor.style.zoom = String(1 / SENSOR_SCALE);
   sensor.setAttribute('width', '100%');
   sensor.setAttribute('height', '100%');
   sensor.setAttribute('aria-hidden', 'true');
   sensor.setAttribute('focusable', 'false');
-  reference.style.cssText = 'all:initial;width:1px;height:1px;visibility:hidden';
+  reference.style.cssText =
+    'all:initial;width:1px;height:1px;visibility:hidden;' +
+    'display:inline!important;content-visibility:visible!important';
   reference.setAttribute('viewBox', '0 0 1 1');
   reference.setAttribute('width', '1');
   reference.setAttribute('height', '1');
+  unit.style.setProperty('display', 'inline', 'important');
   unit.setAttribute('width', '100%');
   reference.append(unit);
   sensor.append(reference);
@@ -90,9 +96,13 @@ export function observeRuntimeSurface(
   const basis = unit.width.baseVal;
 
   function readSize(): Readonly<SurfaceSize> {
-    // WebKit refreshes live SVG lengths when HTML layout is resolved.
+    if (signal.aborted) {
+      return size;
+    }
+    // WebKit refreshes live SVG lengths on HTML layout, and Chromium updates
+    // content-visibility skip state once layout is resolved.
     void surface.offsetWidth;
-    hasLayout = sensor.checkVisibility(layoutVisibility);
+    hasLayout = sensor.isConnected && !signal.aborted && unit.checkVisibility(layoutVisibility);
     if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
@@ -140,14 +150,17 @@ export function observeRuntimeSurface(
 
   function publish(): void {
     task = null;
-    if (awaitingObservation && sensor.checkVisibility(layoutVisibility)) {
+    if (signal.aborted || (awaitingObservation && sensor.checkVisibility(layoutVisibility))) {
       return;
     }
     const measured = readSize();
-    if (!hasLayout && !awaitingObservation && observedNonempty) {
+    if (!signal.aborted && !hasLayout && !awaitingObservation && observedNonempty) {
       // The last delivery was visible. A reveal at that same size must be
       // observable again even if the browser skipped the intervening layout.
       observe();
+    }
+    if (signal.aborted) {
+      return;
     }
     Object.assign(publishedLayout, layout);
     width = measured.width;
@@ -170,7 +183,13 @@ export function observeRuntimeSurface(
   function observe(): void {
     awaitingObservation = true;
     observer.unobserve(sensor);
+    if (signal.aborted) {
+      return;
+    }
     observer.observe(sensor, { box: 'border-box' });
+    if (signal.aborted) {
+      observer.disconnect();
+    }
   }
 
   function sizeIsCurrent(): boolean {
@@ -182,13 +201,19 @@ export function observeRuntimeSurface(
       return false;
     }
     const measured = readSize();
+    // A nested measurement can already have requested a new observation.
+    if (signal.aborted || task !== null || awaitingObservation) {
+      return false;
+    }
     if (measured.width === width && measured.height === height) {
       return true;
     }
     observe();
     // A later RAF can hide the surface before the rearmed observer delivers.
     // The task publishes zero for skipped layout and otherwise waits for RO.
-    task = view.setTimeout(publish, 0);
+    if (!signal.aborted) {
+      task = view.setTimeout(publish, 0);
+    }
     return false;
   }
 

@@ -20,7 +20,8 @@ body {
 main {
   position: fixed;
   inset: 0;
-  overflow: hidden;
+  /* Focusing a control must never scroll the map under the viewport. */
+  overflow: clip;
 }
 .graph-host {
   position: absolute;

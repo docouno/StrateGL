@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { flushSync } from 'react-dom';
-import type { RenderBackendState } from 'strategl';
+import type { RenderBackendState, ScreenPoint } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { errorMessage } from './error-message.js';
@@ -18,6 +18,8 @@ import { PlacementActions, PlacementFeedback } from './PlacementActions.js';
 import { useMapActions } from './use-map-actions.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
+import { MapQuestion } from './question/MapQuestion.js';
+import { questionStore } from './question/state.js';
 import {
   openSession,
   type SettingsAction,
@@ -39,6 +41,27 @@ const sideBySideWidth = 600;
 
 function visibleDrawer({ drawer }: Settings, controlsOnly: boolean) {
   return controlsOnly && drawer === 'assets' ? 'closed' : drawer;
+}
+
+function coversPoint(panel: HTMLElement | null, point: ScreenPoint) {
+  if (!panel) {
+    return false;
+  }
+  const bounds = panel.getBoundingClientRect();
+  return (
+    point.x >= bounds.left &&
+    point.x < bounds.right &&
+    point.y >= bounds.top &&
+    point.y < bounds.bottom
+  );
+}
+
+function coversMapCenter(panel: HTMLElement | null, surface: HTMLElement) {
+  if (!panel) {
+    return false;
+  }
+  const rect = surface.getBoundingClientRect();
+  return coversPoint(panel, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
 }
 
 // Keep the sheet in the button's own closure. A benchmark report can
@@ -159,7 +182,7 @@ export function Workbench({
   const runButton = useRef<HTMLButtonElement>(null);
   const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
-  const failed = backend === 'failed';
+  const failed = backend === 'failed' || backend === 'disposed';
   const [source, setSource] = useState<SourceState>(null);
   const latestSource = useRef<SourceState>(null);
   const restoreFailed = source?.kind === 'restore-failed';
@@ -171,6 +194,9 @@ export function Workbench({
   const latest = useRef(settings);
   const mapMode = useRef(settings.mode);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
+  const [questions] = useState(questionStore);
+  const [questionTools, setQuestionTools] = useState<HTMLDivElement | null>(null);
+  const [questionFooter, setQuestionFooter] = useState<HTMLDivElement | null>(null);
   const mapActions = useMapActions(
     settings.scene === 'precomputed' && mapState === 'ready'
       ? (session?.engine.pyramid ?? null)
@@ -332,10 +358,31 @@ export function Workbench({
       current.kind === 'restore-failed' ||
       (current.kind === 'placed' && !!current.placement && !session?.hasPlacement) ||
       (current.kind === 'precomputed' && current.state !== 'ready') ||
-      session?.engine.getStats().state === 'failed';
+      session?.engine.getStats().state === 'failed' ||
+      session?.engine.getStats().state === 'disposed';
     const target = unavailableSurface ? controlsButton.current : session?.surface;
     target?.focus({ preventScroll: true });
   }, [controlsOnly, session]);
+
+  const revealMap = useCallback(
+    (point?: ScreenPoint) => {
+      // The question checks the actual hit area and focus after this handoff.
+      // Commit the drawer and HUD together before returning to that check.
+      flushSync(() => {
+        setMetricsOpen(false);
+        if (
+          latest.current.drawer !== 'closed' &&
+          session &&
+          (point
+            ? coversPoint(panel.current, point)
+            : coversMapCenter(panel.current, session.surface))
+        ) {
+          change({ drawer: 'closed' });
+        }
+      });
+    },
+    [change, session],
+  );
 
   const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
@@ -376,7 +423,7 @@ export function Workbench({
           initial,
           hud,
           (state) => {
-            if (state === 'failed' || state === 'lost') {
+            if (state === 'failed' || state === 'disposed' || state === 'lost') {
               focusControlsIfSourceLost(() => setBackend(state));
             } else {
               setBackend(state);
@@ -478,11 +525,13 @@ export function Workbench({
       ) {
         return;
       }
-      if (event.key === 'Escape' && session?.hasPlacement) {
-        if (event.repeat) {
+      if (event.key === 'Escape' && event.repeat) {
+        if (session?.hasPlacement) {
           event.preventDefault();
-          return;
         }
+        return;
+      }
+      if (event.key === 'Escape' && session?.hasPlacement) {
         try {
           if (session.cancelPlacement()) {
             event.preventDefault();
@@ -543,24 +592,14 @@ export function Workbench({
     if (!session?.focusSpecimen(id) || latest.current !== settings) {
       return;
     }
-    const rect = session.surface.getBoundingClientRect();
-    const cardPanel = panel.current?.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    if (
-      cardPanel &&
-      x >= cardPanel.left &&
-      x < cardPanel.right &&
-      y >= cardPanel.top &&
-      y < cardPanel.bottom
-    ) {
+    if (coversMapCenter(panel.current, session.surface)) {
       change({ drawer: 'closed' });
       session.surface.focus({ preventScroll: true });
     }
   }
 
   async function benchmark() {
-    if (!session || measurement.current) {
+    if (!session || measurement.current || !session.ownsActiveScene()) {
       return;
     }
     const initial = latest.current;
@@ -576,7 +615,9 @@ export function Workbench({
     cancel.current?.focus({ preventScroll: true });
     try {
       const module = await waitForBenchmark(loadBenchmark, controller.signal);
-      if (!module || controller.signal.aborted) {
+      // Resolving the fragment can also cancel the run. Only a run that
+      // actually started may restore this map.
+      if (!module || !session.ownsActiveScene() || controller.signal.aborted) {
         return;
       }
       started = true;
@@ -602,26 +643,33 @@ export function Workbench({
       }
     } finally {
       if (measurement.current === controller) {
-        const restore = started || initial.scene === 'routed-plan' || initial.scene === 'drakon';
-        // Fit the restored sheet beside the real drawer. Its commands belong
-        // to the new installation, so withdraw the old ones before it opens.
-        flushSync(() => {
-          if (restore) {
-            // A terminal failure may already have published read-only recovery text.
-            setSource((current) => (current?.kind === 'unavailable' ? current : null));
-          }
-          setRunning(false);
-        });
+        const owned = started || session.ownsActiveScene();
+        const restore =
+          started || (owned && (initial.scene === 'routed-plan' || initial.scene === 'drakon'));
         measurement.current = null;
         if (restore) {
+          // Fit the restored sheet beside the real drawer. Its commands belong
+          // to the new installation, so withdraw the old ones before it opens.
+          flushSync(() => {
+            // A terminal failure may already have published read-only recovery text.
+            setSource((current) =>
+              current?.kind === 'unavailable' && 'text' in current ? current : null,
+            );
+            setRunning(false);
+          });
           const visit = pending.current[0];
           if (visit) {
             visit.action = 'restore';
           } else {
             pending.current.push({ patch: latest.current, action: 'restore' });
           }
+          applyPending(session);
+        } else {
+          // Apply any queued navigation before remounting the question layer,
+          // avoiding flushSync inside layout effects.
+          applyPending(session);
+          flushSync(() => setRunning(false));
         }
-        applyPending(session);
         if (started) {
           hud.setQuiet(false);
         }
@@ -638,6 +686,7 @@ export function Workbench({
   // Drawer callbacks can share a closure with the cleanup for a longer-lived report.
   // Capture the source kind without retaining the document and its draft.
   const sourceKind = source?.kind;
+  const hasSavedText = source?.kind === 'unavailable' && 'text' in source;
   const available = isPlan(settings.scene)
     ? sourceKind === 'diagram'
     : settings.scene === 'precomputed'
@@ -692,7 +741,7 @@ export function Workbench({
   }, [drawer, flowchart, metricsOpen]);
 
   // Keep the failure beside the saved text or in the footer, clear of the metrics.
-  const savedSource = flowchart && sourceKind === 'unavailable';
+  const savedSource = flowchart && hasSavedText;
   const showRecovery = savedSource && failed && drawer !== 'controls';
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   const placement = source?.kind === 'placed' ? source.placement : null;
@@ -712,7 +761,7 @@ export function Workbench({
     />
   );
   const inPanel = drawer === 'controls' && !failed;
-  const failureNotice = message && !savedSource && (
+  const failureNotice = message && !(savedSource && failed) && (
     <div className="workbench-error" role="alert">
       <strong>{failed ? 'Workbench unavailable' : 'Could not apply settings'}</strong>
       <span>{message}</span>
@@ -731,6 +780,19 @@ export function Workbench({
       className={flowchart ? 'flowchart' : undefined}
     >
       <div className="graph-host" ref={host} inert={running || controlsOnly} />
+      {!running && !controlsOnly && settings.scene === 'shared-corridors' && session && (
+        <MapQuestion
+          store={questions}
+          session={session}
+          visit={source?.kind === 'placed' ? source.question : undefined}
+          tools={questionTools}
+          footer={questionFooter}
+          drawer={drawer}
+          metricsOpen={metricsOpen}
+          mapError={Boolean(!inPanel && failureNotice)}
+          revealMap={revealMap}
+        />
+      )}
       <header className={placementActions && settings.edit ? 'brand editing' : 'brand'}>
         <h1>
           <span className="brand-symbol" aria-hidden="true">
@@ -841,6 +903,7 @@ export function Workbench({
                 available={available}
                 mapLoading={mapLoading}
                 placementActions={placementActions}
+                questionTools={setQuestionTools}
                 mapActions={
                   settings.scene === 'precomputed' &&
                   session &&
@@ -872,6 +935,9 @@ export function Workbench({
                 download={report?.url ?? null}
               />
             </div>
+          )}
+          {drawer !== 'closed' && source?.kind === 'placed' && source.question && (
+            <div ref={setQuestionFooter} />
           )}
         </aside>
       )}

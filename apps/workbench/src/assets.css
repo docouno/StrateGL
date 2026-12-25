@@ -55,6 +55,25 @@
   accent-color: var(--accent);
 }
 
+/* Keep the options scrollable without squeezing out the previews. */
+@media (max-height: 260px) {
+  .specimen-options {
+    max-height: 70%;
+    overflow: auto;
+    gap: 4px 8px;
+    padding: 4px 10px;
+  }
+  .specimen-options > label {
+    gap: 2px;
+  }
+  .specimen-options select {
+    min-height: 26px;
+  }
+  .specimen-debug label {
+    min-height: 20px;
+  }
+}
+
 .specimen-list {
   flex: 1;
   min-height: 0;

@@ -25,6 +25,27 @@ interaction.applyHoverHit(hit);
 interaction.applyClickHit(hit, 'replace');
 ```
 
+## Read a mounted frame
+
+An ID can be resident while a summary or a nearer object covers its anchor. On a mounted map, check the exact hit before showing a connection. The application supplies the anchor and decides which hits count.
+
+```ts
+import { createViewportCamera, type Engine, type WorldPoint } from 'strategl';
+
+function visibleCenter(engine: Engine, id: string, anchor: WorldPoint) {
+  const view = engine.getPresentedCamera();
+  if (!view) return null;
+  const camera = createViewportCamera(view);
+  const point = camera.project(anchor.u, anchor.v, anchor.z, { x: 0, y: 0 });
+  const hit = engine.pickPresented(view.frameId, point.x, point.y);
+  return hit?.kind === 'node' && hit.id === id ? point : null;
+}
+```
+
+`engine.pickPresented(frameId, xCss, yCss)` returns a synchronous CPU `PickResult` on the same active detail view as pointer input, including during a blend. A positive safe integer frame ID and finite coordinates are required. Invalid numbers throw `RangeError`. A stale or future frame, [unavailable view](engine.md#camera-and-interaction), point outside `[0, widthCss) × [0, heightCss)` or committed preview clip returns `null`. Exposed background returns `kind: 'background'`. The engine ignores application DOM controls. For an axis-aligned scaled surface, subtract its visual rectangle origin from client coordinates, then multiply by the ratio of presented CSS size to visual size on each axis. Omit device pixel ratio.
+
+These queries leave interaction and detail priorities alone and request no map data, GPU readback or redraw. They check surface size and context availability. The first adaptive hit can build shared overview ranges, just as a pointer hit can. A later hit on the same installed view reuses them.
+
 ## Coordinates and lifetime
 
 `queryFrustumChunks(index, camera, { marginCss, out })` returns the sorted indices of the chunks intersecting the viewport. It includes chunks containing only ground or paths. Supply an optional mutable `out` array to reuse storage. `marginCss` expands the viewport on each edge. The camera, frustum margin and pointer coordinates all use CSS pixels. To convert a pointer event over an unscaled canvas, subtract the canvas's `getBoundingClientRect()` left and top from `clientX` and `clientY`.

@@ -55,9 +55,8 @@ function makeFixture(routing: boolean) {
   let sceneFrameId = 0;
   const session = {
     engine,
-    setEdgeHighlight(edgeId: string | null) {
-      engine.setEdgeHighlight(edgeId);
-      return true;
+    highlightEdge(_: unknown, id: string | null) {
+      engine.setEdgeHighlight(id);
     },
     get sceneFrameId() {
       return sceneFrameId;
