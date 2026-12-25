@@ -13,6 +13,7 @@ import {
 } from './app-fixture.js';
 import { down, expectTraces, type Segment } from './plan-traces.js';
 import { delivery, limits } from './pyramid-fixture.js';
+import { expectContextLoss } from './question-fixture.js';
 
 const query = 'scene=mermaid-flowchart&drawer=controls';
 const a = `flowchart TD
@@ -931,4 +932,19 @@ test('wraps long commands and returns from overview to a focused step on a small
   expect((await frame(page)).origin).toEqual(focused.origin);
   await press(page, 'Controls');
   await expect(input(page)).toHaveValue(long + '\n');
+});
+
+test('keeps the unsaved Mermaid draft read-only after external engine disposal', async ({
+  page,
+}) => {
+  await openApp(page, query);
+  const draft = a + '\n  E --> F[Recovered]';
+  await input(page).fill(draft);
+  await page.evaluate(() => window.appTrace.engine!.dispose());
+  await expectContextLoss(page);
+  const field = input(page);
+  await expect(field).toHaveValue(draft);
+  await expect(field).toHaveJSProperty('readOnly', true);
+  await expect(page.locator('.plan-notice')).toHaveText('Diagram unavailable.');
+  await expect(button(page, 'Apply')).toHaveCount(0);
 });

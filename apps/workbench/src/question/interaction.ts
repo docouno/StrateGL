@@ -1,8 +1,9 @@
-import type { CameraView, ScreenPoint } from 'strategl';
+import type { PresentedCamera, ScreenPoint } from 'strategl';
+import type { PointerObserver } from '../pointers.js';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { ground, within, type Frame } from './anchors.js';
+import { ground, within } from './anchors.js';
 import { targetFocus } from './focus.js';
-import { presentation, samePose } from './presentation.js';
+import { presentation, samePose, type PresentedFrame } from './presentation.js';
 import type { Question } from './state.js';
 
 type Mode = 'box' | 'place';
@@ -14,7 +15,7 @@ export interface Availability {
 
 interface Gesture {
   kind: Mode | 'drag';
-  pose: CameraView;
+  pose: PresentedCamera;
   bounds: DOMRect;
   contact?: Contact;
   drag?: ScreenPoint;
@@ -31,21 +32,30 @@ export function connectQuestion(
   session: WorkbenchSession,
   visit: QuestionVisit,
   layer: HTMLElement,
+  pointers: PointerObserver,
   {
     read,
     save,
-  }: { read: () => Question; save: (before: Question, patch: Partial<Question>) => boolean },
-  revealMap: () => void,
+  }: {
+    read: () => Question;
+    save: (before: Question, patch: Partial<Question>, confirm?: () => boolean) => boolean;
+  },
+  revealMap: (point?: ScreenPoint) => void,
   setAvailable: (state: Availability) => void,
   notify: (message: string) => void,
 ) {
-  const { engine, surface, pointers } = session;
+  const { engine, surface } = session;
   const { anchors } = visit;
-  const view = presentation(session, visit, layer);
-  const focus = targetFocus(session, visit, view, revealMap, notify);
-  const { field, marker, box } = view;
   const abort = new AbortController();
   const options = { signal: abort.signal, capture: true };
+  const announce = (text: string) => {
+    if (!abort.signal.aborted) {
+      notify(text);
+    }
+  };
+  const view = presentation(session, visit, layer);
+  const focus = targetFocus(session, visit, view, revealMap, announce, () => refresh());
+  const { field, marker, box } = view;
   // Draw what React has committed. Commands read the latest accepted edit,
   // even if the previous buttons are still mounted.
   let question: Question;
@@ -57,20 +67,18 @@ export function connectQuestion(
   let hover = engine.interaction.hoveredId;
   let clearedHover = false;
 
-  let candidate: { frame: Frame; id: string; point: ScreenPoint | null } | undefined;
+  let candidate: { frame: PresentedFrame; id: string; point: ScreenPoint | null } | undefined;
 
   function selectedId() {
     const ids = engine.interaction.selection;
     return ids.length === 1 ? ids[0] : null;
   }
 
-  function selected(frame: Frame, verify = false) {
+  function selected(frame: PresentedFrame, verify = false) {
     const id = selectedId();
     if (!id) {
       return null;
     }
-    // Resizing the caption can trigger an observation on every drag step.
-    // Recheck the visible area, but reuse the hit until the frame or ID changes.
     if (verify || candidate?.frame !== frame || candidate.id !== id) {
       const point = anchors.exact(frame, id);
       if (!point && view.read() !== frame) {
@@ -94,8 +102,8 @@ export function connectQuestion(
     }
   }
 
-  function draw(frame: Frame) {
-    const id = focus.marker(frame.camera);
+  function draw(frame: PresentedFrame) {
+    const id = focus.marker(frame.view);
     const target = id && anchors.exact(frame, id);
     return view.draw(frame, question, lines, gesture?.drag ?? null, target || null, assets);
   }
@@ -105,7 +113,7 @@ export function connectQuestion(
     return current.enabled && (kind === 'box' || !current.column);
   }
 
-  function matches(frame: Frame, action: Gesture) {
+  function matches(frame: PresentedFrame, action: Gesture) {
     const rect = surface.getBoundingClientRect();
     const { bounds, contact } = action;
     return (
@@ -117,7 +125,7 @@ export function connectQuestion(
       rect.y === bounds.y &&
       rect.width === bounds.width &&
       rect.height === bounds.height &&
-      samePose(frame.camera, action.pose) &&
+      samePose(frame.view, action.pose) &&
       !engine.getStats().detailTransition &&
       view.unchanged(frame)
     );
@@ -125,14 +133,14 @@ export function connectQuestion(
 
   function mapChanged() {
     end();
-    notify('Map changed. Try again.');
+    announce('Map changed. Try again.');
   }
 
   function refresh() {
     if (abort.signal.aborted || !question) {
       return;
     }
-    const frame = transforming ? null : view.read();
+    const frame = view.read();
     const selection = frame && selected(frame);
     if (abort.signal.aborted) {
       return;
@@ -145,7 +153,7 @@ export function connectQuestion(
       return;
     }
     if (!ready) {
-      if (gesture) {
+      if (gesture || pointer !== undefined) {
         mapChanged();
       }
       focus.cancel();
@@ -174,17 +182,20 @@ export function connectQuestion(
     focus.cancel();
     if (gesture || pointer !== undefined) {
       end();
-      notify('Cancelled.');
+      announce('Cancelled.');
     }
     refresh();
   }
 
   function stable() {
+    if (abort.signal.aborted) {
+      return null;
+    }
     const action = gesture;
     const held = pointer;
     const frame = view.read();
     const stats = engine.getStats();
-    if (held !== pointer || action !== gesture) {
+    if (abort.signal.aborted || held !== pointer || action !== gesture) {
       return null;
     }
     if (
@@ -195,7 +206,7 @@ export function connectQuestion(
       if (gesture || pointer !== undefined) {
         cancel();
       }
-      notify('Wait for a stable map.');
+      announce('Wait for a stable map.');
       return null;
     }
     return frame;
@@ -207,7 +218,7 @@ export function connectQuestion(
     if (gesture?.pending) {
       // Retire the last release without reading the map before this press.
       end();
-      notify('Cancelled.');
+      announce('Cancelled.');
     }
     const busy = pointers.count > 1;
     if (
@@ -236,7 +247,7 @@ export function connectQuestion(
       return;
     }
     const action: Gesture | null = drag
-      ? { kind: 'drag', pose: frame.camera, bounds: surface.getBoundingClientRect() }
+      ? { kind: 'drag', pose: frame.view, bounds: surface.getBoundingClientRect() }
       : gesture;
     const capture = drag ? marker : field;
     const start = view.local(frame, event.clientX, event.clientY);
@@ -248,13 +259,17 @@ export function connectQuestion(
     if (!valid) {
       return cancel();
     }
+    try {
+      capture.setPointerCapture(pointerId);
+    } catch {
+      return cancel();
+    }
     gesture = action;
     gesture.contact = {
       start,
       capture,
       offset: { x: anchor.x - start.x, y: anchor.y - start.y },
     };
-    capture.setPointerCapture(pointerId);
   }
 
   function contactFrame(action: Gesture) {
@@ -296,7 +311,7 @@ export function connectQuestion(
     }
   }
 
-  function finish(frame: Frame, kind: Gesture['kind'], write: () => void) {
+  function finish(frame: PresentedFrame, kind: Gesture['kind'], write: () => void) {
     // Both callers confirmed the frame before ending the gesture.
     end();
     if (!canEdit(kind)) {
@@ -309,11 +324,11 @@ export function connectQuestion(
       // is still the old one. Keep the release result until that submission.
       gesture = {
         kind,
-        pose: frame.camera,
+        pose: frame.view,
         bounds: surface.getBoundingClientRect(),
         pending: write,
       };
-      notify('Wait for a stable map.');
+      announce('Wait for a stable map.');
     } else {
       mapChanged();
     }
@@ -383,17 +398,17 @@ export function connectQuestion(
     finish(frame, kind, () => {
       if (targets) {
         if (!targets.length) {
-          notify('No visible centers.');
-        } else if (save(before, { targets })) {
-          notify(
+          announce('No visible centers.');
+        } else if (save(before, { targets }, () => gesture === null)) {
+          announce(
             targets.length === 1 ? 'Linked one target.' : 'Linked ' + targets.length + ' targets.',
           );
         }
       } else {
         // A release can be the first event at the new point.
-        if (save(before, { placement: ground(frame.camera, anchor) })) {
+        if (save(before, { placement: ground(frame.camera, anchor) }, () => gesture === null)) {
           focus.releaseMarker();
-          notify('Placed on the map.');
+          announce('Placed on the map.');
         }
       }
     });
@@ -450,7 +465,10 @@ export function connectQuestion(
     options,
   );
   let afterResize: number | undefined;
-  const observer = new ResizeObserver(() => {
+  const observer = new ResizeObserver((entries) => {
+    if (entries.some((entry) => entry.target === view.card)) {
+      view.invalidateCardMetrics();
+    }
     refresh();
     // The engine confirms the live size after observer delivery. A resize
     // withdrawn in the same task can leave the original frame valid without
@@ -465,50 +483,7 @@ export function connectQuestion(
   observer.observe(view.card);
   observer.observe(view.panel);
   observer.observe(view.hud);
-  // A translation or scale can move the host relative to Assets without
-  // changing any layout size or submitting a new frame.
-  const host = session.host;
-  const root = host.parentElement!;
-  const geometrySources = [host, root];
-  // An inherited value can move the host for the duration of a transition
-  // on its parent. Only wait for motion that sends CSS end or cancel events.
-  function moving(element: HTMLElement) {
-    return element.getAnimations().some((animation) => {
-      if (animation.playState !== 'running') {
-        return false;
-      }
-      return (
-        animation instanceof CSSTransition ||
-        (animation instanceof CSSAnimation && animation.effect?.getTiming().iterations !== Infinity)
-      );
-    });
-  }
-  let transforming = geometrySources.some(moving);
-  function geometryChanged() {
-    transforming = geometrySources.some(moving);
-    refresh();
-  }
-  const transform = new MutationObserver(geometryChanged);
-  for (const element of geometrySources) {
-    // Attribute selectors can move the host just like a class or inline style.
-    transform.observe(element, { attributes: true });
-  }
-  function motionChanged(event: Event) {
-    if (event.target === host || event.target === root) {
-      geometryChanged();
-    }
-  }
-  for (const event of [
-    'transitionrun',
-    'transitionend',
-    'transitioncancel',
-    'animationstart',
-    'animationend',
-    'animationcancel',
-  ]) {
-    root.addEventListener(event, motionChanged, options);
-  }
-  window.addEventListener('resize', geometryChanged, options);
+  window.addEventListener('resize', refresh, options);
   const stop = session.watchPresentation(visit, {
     frame() {
       clearedHover = false;
@@ -532,11 +507,11 @@ export function connectQuestion(
     focusChanged: focus.focusChanged,
   });
   return {
-    display(next: Question, showLines: boolean, panel: HTMLElement | null) {
+    display(next: Question, showLines: boolean, assetsOpen: boolean) {
       question = next;
       lines = showLines;
-      assets = panel;
-      view.watchMessages(observer);
+      assets = assetsOpen ? view.panel : null;
+      view.invalidateCardMetrics();
       if (assets && gesture && !gesture.contact && !gesture.pending) {
         return cancel();
       }
@@ -562,22 +537,28 @@ export function connectQuestion(
         return;
       }
       const { targets } = before;
-      if (targets.includes(id) || save(before, { targets: [...targets, id].sort() })) {
-        notify('Linked ' + id + '.');
+      if (
+        targets.includes(id) ||
+        save(before, { targets: [...targets, id].sort() }, () => selectedId() === id)
+      ) {
+        announce('Linked ' + id + '.');
       }
     },
     arm(next: Mode) {
       const close = gesture?.kind === next && !gesture.pending;
       const before = read();
       cancel();
-      const frame = stable();
-      if (close || pointers.count || !frame || read() !== before || !canEdit(next)) {
+      if (close) {
         return;
       }
-      gesture = { kind: next, pose: frame.camera, bounds: surface.getBoundingClientRect() };
+      const frame = stable();
+      if (pointers.count || !frame || read() !== before || !canEdit(next)) {
+        return;
+      }
+      gesture = { kind: next, pose: frame.view, bounds: surface.getBoundingClientRect() };
       view.card.inert = true;
       field.hidden = false;
-      notify(
+      announce(
         next === 'box'
           ? 'Drag a box around node centers. Esc cancels.'
           : 'Choose a point on the map. Esc cancels.',
@@ -592,21 +573,21 @@ export function connectQuestion(
       if (!frame || pointers.count || !canEdit('place')) {
         return;
       }
-      const { centerU: u, centerV: v, widthCss, heightCss } = frame.camera;
+      const { centerU: u, centerV: v, widthCss, heightCss } = frame.view;
       const center = { x: widthCss / 2, y: heightCss / 2 };
       if (
         !within(view.area(frame, assets), center) ||
         !engine.pickPresented(frame.id, center.x, center.y)
       ) {
-        notify('Center unavailable.');
+        announce('Center unavailable.');
         return;
       }
       if (view.read() !== frame || read() !== before || gesture) {
         return;
       }
       finish(frame, 'place', () => {
-        if (save(before, { placement: { kind: 'map', u, v } })) {
-          notify('Placed at the center.');
+        if (save(before, { placement: { kind: 'map', u, v } }, () => gesture === null)) {
+          announce('Placed at the center.');
         }
       });
     },
@@ -627,7 +608,6 @@ export function connectQuestion(
       view.dispose();
       stop();
       observer.disconnect();
-      transform.disconnect();
       window.clearTimeout(afterResize);
       end();
     },

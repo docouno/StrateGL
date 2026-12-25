@@ -3,12 +3,14 @@ import type { SceneOptions } from 'strategl';
 import type { SceneSnapshot } from 'strategl/layout';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 import {
+  allNodesBox,
   key,
   query,
   button,
   show,
   lines,
   marker,
+  nodeCenter,
   saved,
   links,
   center,
@@ -210,7 +212,8 @@ test('rejects activation when a benchmark unmounts the switch during scene confi
 for (const command of ['Clear', 'Center']) {
   test('drops ' + command + ' if the question closes during its map read', async ({ page }) => {
     await enable(page);
-    await page.mouse.click(562, 606);
+    const hall = await nodeCenter(page, 'hall');
+    await page.mouse.click(hall.x, hall.y);
     await waitIdle(page);
     await button(page, '+ hall').click();
     const before = await saved(page);
@@ -280,8 +283,9 @@ test('withdraws the field across import cancellation and restores it after a ben
   page,
 }) => {
   await enable(page);
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await drag(page, box.from, box.to);
   await lines(page).check();
   const before = await saved(page);
   const run = button(page, 'Run benchmark');
@@ -449,6 +453,8 @@ for (const visit of [
       await button(page, 'Controls').click();
     } else {
       await page.evaluate(() => window.appTrace.engine!.setScene(null));
+      // The next preview update against the withdrawn scene detects revocation cleanly.
+      await page.getByRole('checkbox', { name: 'Ports' }).click();
       await expect(page.locator('.assets-wait')).toContainText('Scene unavailable');
       await button(page, 'Controls').click();
       await preset.selectOption('prisms-100');
@@ -599,7 +605,8 @@ test('rejects a previous visit even when its IDs, fragments and routes still mat
 }) => {
   const installed = await enterSharedMap(page);
   const earlier = await installed.evaluateHandle((read) => structuredClone(read()!));
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   const preset = page.getByLabel('Scene preset');
   await preset.selectOption('placement-modes');
@@ -632,7 +639,8 @@ test('withdraws shared commands if a replacement kept the fragment but dropped r
   page,
 }) => {
   const installed = await enterSharedMap(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   await installed.evaluate((read) => window.appTrace.engine!.setScene(structuredClone(read()!)));
   await waitIdle(page);
@@ -679,9 +687,10 @@ test('cancels a box on same-scene history and withdraws input without another fr
   await expect.poll(() => links(page)).toEqual(['hall']);
   await page.evaluate(() => history.pushState(null, '', '#other'));
   await button(page, 'Box select').click();
-  await page.mouse.move(485, 80);
+  const box = await allNodesBox(page);
+  await page.mouse.move(box.from.x, box.from.y);
   await page.mouse.down();
-  await page.mouse.move(795, 630);
+  await page.mouse.move(box.to.x, box.to.y);
   await expect(page.locator('.question-box')).toBeVisible();
   await page.goBack();
   await page.mouse.up();
@@ -691,6 +700,8 @@ test('cancels a box on same-scene history and withdraws input without another fr
   await button(page, 'Box select').click();
   await expect(page.locator('.question-field')).toBeVisible();
   await page.evaluate(() => window.appTrace.engine!.setScene(null));
+  // The next user attempt against the revoked map withdraws commands cleanly.
+  await page.mouse.click(hall.x, hall.y);
   await expect(page.locator('.question-layer')).toBeHidden();
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(show(page)).toHaveCount(0);
@@ -705,7 +716,8 @@ for (const enabled of [true, false]) {
     async ({ page }) => {
       if (enabled) {
         await enable(page);
-        await page.mouse.click(562, 606);
+        const hall = await nodeCenter(page, 'hall');
+        await page.mouse.click(hall.x, hall.y);
         await button(page, '+ hall').click();
       } else {
         await openApp(page, query);
@@ -763,6 +775,7 @@ test('withdraws a hidden installation removed before its first frame', async ({ 
     });
   });
   expect(removed).toBe(true);
+  await button(page, 'A').click();
   await expect(page.getByRole('alert')).toContainText('Scene unavailable');
   await expect(show(page)).toHaveCount(0);
   await expect(button(page, 'Run benchmark')).toBeDisabled();
@@ -775,7 +788,8 @@ test('rejects shared commands from a focus listener that replaces the map', asyn
   await preset.selectOption('shared-corridors');
   await waitIdle(page);
   await show(page).check();
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   const started = await plan.evaluate((diagram) => {
     const surface = document.querySelector<HTMLElement>('[role=application]')!;
@@ -811,4 +825,60 @@ test('removes the question switch on terminal disposal', async ({ page }) => {
   await expect(button(page, 'A')).toBeDisabled();
   await expect(page.getByLabel('Scene preset')).toBeDisabled();
   await expect(button(page, 'Light')).toBeDisabled();
+});
+
+test('keeps live status mounted across drawer switches, announces in Assets, and marks Column with data-active', async ({
+  page,
+}) => {
+  await enable(page);
+  // Column/Return uses data-active rather than aria-pressed since its label changes.
+  const columnBtn = button(page, 'Column');
+  await expect(columnBtn).not.toHaveAttribute('aria-pressed');
+  await expect(columnBtn).not.toHaveAttribute('data-active');
+  await columnBtn.click();
+  const returnBtn = button(page, 'Return');
+  await expect(returnBtn).not.toHaveAttribute('aria-pressed');
+  await expect(returnBtn).toHaveAttribute('data-active', 'true');
+  await returnBtn.click();
+
+  // Permanent role="status" node stays mounted across drawer close/open and is not an ancestor of role="alert".
+  const sameLiveNode = await page.evaluateHandle(() => document.querySelector('.question-live')!);
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new Error('Full');
+    };
+  });
+  await button(page, 'Center').click();
+  await expect(page.locator('.question-live[role="status"]')).toHaveText('Placed at the center.');
+  await expect(page.locator('.question-live [role="alert"]')).toHaveCount(0);
+  await expect(page.locator('.question-message [role="alert"]')).toBeVisible();
+
+  await button(page, 'Close panel').click();
+  expect(
+    await sameLiveNode.evaluate((node) => node === document.querySelector('.question-live')),
+  ).toBe(true);
+
+  // Live status announcements continue working when Assets drawer is open.
+  await button(page, 'Assets').click();
+  await waitIdle(page);
+  await drag(page, await center(page), { x: 260, y: 260 });
+  await expect(page.locator('.question-live[role="status"]')).toHaveText('Placed on the map.');
+  await expect(page.locator('.panel .question-message')).toContainText('Placed on the map.');
+});
+
+test('rejects preview updates when the shared scene was replaced externally', async ({ page }) => {
+  await openApp(page, query.replace('shared-corridors', 'routed-plan'));
+  const plan = await page.evaluateHandle(() => window.appTrace.scene!.diagram!);
+  const preset = page.getByLabel('Scene preset');
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await show(page).check();
+  await button(page, 'Assets').click();
+  await page.waitForFunction(() => window.appTrace.previews.length > 0);
+  await waitIdle(page);
+
+  await plan.evaluate((diagram) => window.appTrace.engine!.setScene(diagram));
+  await expect(page.locator('.assets-wait')).toContainText('Scene unavailable');
+  await button(page, 'Controls').click();
+  await expect(show(page)).toHaveCount(0);
 });

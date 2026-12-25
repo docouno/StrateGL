@@ -8,56 +8,6 @@
   font-size: 12px;
   line-height: 1.4;
 }
-.question-message [role='alert'] {
-  color: #ffce99;
-}
-/* Keep a focused row in reach when both settings and storage fail. */
-.panel:has(.question-tools) > .controls-scroll {
-  flex: 1 0 42px;
-}
-.panel:has(.question-tools) > .workbench-error {
-  flex-shrink: 1;
-}
-@media (width < 300px) {
-  /* Keep the symbol when the tabs would cover part of the name. */
-  main:has(.question-layer) .brand h1 {
-    font-size: 0;
-    gap: 0;
-  }
-}
-/* A map shorter than its window also needs room for the caption. */
-main:has(.question-layer[data-short]) {
-  .panel.closed {
-    top: 0;
-  }
-  .panel.closed nav {
-    padding-block: 0;
-  }
-  .panel.closed nav button {
-    padding: 5px 6px;
-  }
-  .perf-hud {
-    bottom: max(4px, env(safe-area-inset-bottom));
-    left: max(4px, env(safe-area-inset-left));
-  }
-  .perf-hud-toggle {
-    min-height: 28px;
-    padding: 4px;
-    gap: 5px;
-  }
-}
-@media (height <= 220px) {
-  .panel.open:has(.question-tools) {
-    top: 4px;
-    bottom: 4px;
-  }
-  .panel:has(.question-tools) nav {
-    padding-block: 0;
-  }
-  .panel:has(.question-tools) > .workbench-error {
-    padding-block: 4px;
-  }
-}
 .question-tools fieldset {
   min-width: 0;
   margin-bottom: 12px;
@@ -70,6 +20,10 @@ main:has(.question-layer[data-short]) {
 }
 .question-tools .choices button {
   flex: 1 0 auto;
+}
+.question-tools .choices button[data-active] {
+  color: var(--accent);
+  background: var(--active);
 }
 .question-style {
   display: grid;
@@ -90,8 +44,7 @@ main:has(.question-layer[data-short]) {
   border-radius: 6px;
   padding: 6px 10px;
 }
-/* Use the surface's grid cell as the containing block. Absolute insets
-   against the host alone would include its padding. */
+/* Share the surface's grid cell so host padding stays outside both layers. */
 .graph-host:not([hidden]):has(> .question-layer) {
   display: grid;
   grid-template: 100% / 100%;
@@ -110,10 +63,6 @@ main:has(.question-layer[data-short]) {
   --paper: #ffdfa3;
   --ink: #342913;
 }
-/* A composited map can put the title over a live link or warning. */
-main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
-  visibility: hidden;
-}
 .question-lines {
   z-index: 1;
   width: 100%;
@@ -129,11 +78,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   left: 0;
   width: max-content;
 }
-.question-pin[inert] {
-  visibility: hidden;
-}
 .question-card {
-  --end-padding: 13px;
   display: flex;
   align-items: stretch;
   background: var(--paper);
@@ -145,7 +90,6 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   font-size: 14px;
   pointer-events: auto;
   transform: translate(-18px, -50%);
-  translate: var(--shift-x) var(--shift-y);
 }
 .question-pin[data-left] .question-card {
   flex-direction: row-reverse;
@@ -161,7 +105,6 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   display: grid;
   place-items: center;
   width: 36px;
-  translate: calc(-1 * var(--shift-x)) calc(-1 * var(--shift-y));
   background: var(--paper);
   border-radius: 12px;
   font: 20px/1 system-ui;
@@ -173,18 +116,6 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 .question-marker:active {
   cursor: grabbing;
 }
-/* Keep a displaced caption connected to its fixed grip. */
-.question-pin[data-orientation='upright'] .question-marker::before {
-  content: '';
-  position: absolute;
-  z-index: -1;
-  top: calc(50% + min(0px, var(--shift-y)));
-  bottom: calc(50% - max(0px, var(--shift-y)));
-  left: calc(50% - 4px + var(--shift-x) / 2);
-  width: 8px;
-  background: inherit;
-  pointer-events: none;
-}
 .question-column:not([hidden]) + .question-pin .question-marker {
   cursor: default;
   touch-action: auto;
@@ -192,11 +123,9 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
 .question-card :is(button, a) {
   display: flex;
   min-width: min-content;
-  /* The fixed grip can extend behind the shifted link. */
-  z-index: 1;
   align-items: center;
   gap: 9px;
-  padding: 9px var(--end-padding) 9px 0;
+  padding: 9px 13px 9px 0;
   border: none;
   background: transparent;
   cursor: pointer;
@@ -210,7 +139,7 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   outline-offset: 0;
 }
 .question-pin[data-left] .question-card :is(button, a) {
-  padding-inline: var(--end-padding) 0;
+  padding-inline: 13px 0;
 }
 .question-card small {
   display: block;
@@ -227,22 +156,6 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   width: 26px;
   line-height: 26px;
 }
-/* Keep the action text and its external link indicator on narrow maps. */
-.question-pin[data-compact] .question-card:has(small) .question-symbol {
-  display: none;
-}
-.question-pin[data-compact] .question-card:has(small) {
-  --end-padding: 4px;
-  line-height: 1.12;
-  letter-spacing: -0.025em;
-  text-wrap: balance;
-}
-/* Wrap the title and action into two lines each on a short diagonal. */
-.question-pin[data-compact][data-orientation='isometric'] span:has(small) {
-  max-width: 5.5em;
-  line-height: 1.05;
-  text-align: center;
-}
 .question-column {
   position: absolute;
   transform-origin: 0 0;
@@ -254,13 +167,6 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   padding: 16px;
   font-size: 14px;
   font-weight: 600;
-}
-.question-layer[data-short] .question-column {
-  padding: 0;
-  font-size: 0;
-}
-.question-layer[data-short] .question-card:has(small) :is(button, a) {
-  padding-block: 4px;
 }
 .question-field {
   z-index: 3;
@@ -280,67 +186,28 @@ main:has(.question-layer[data-over-title]:not([hidden])) > .brand {
   color: var(--text);
   font-size: 13px;
 }
+.question-message [role='alert'] {
+  color: #ffce99;
+}
 main > .question-message:not(:empty) {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
+  right: 16px;
+  bottom: 16px;
   width: max-content;
-  min-width: 3em;
-  pointer-events: none;
-  max-width: clamp(112px, 100vw - 164px, 420px);
+  max-width: min(420px, calc(100vw - 32px));
   overflow-wrap: anywhere;
+  pointer-events: none;
   border-radius: 8px;
   border: 1px solid var(--stroke);
 }
-main:has(.question-layer[data-preview]) > .question-message {
+.question-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
   clip-path: inset(50%);
-}
-@media (height < 480px) or (width < 300px) {
-  /* A failed navigation and a storage warning can coexist on the map. */
-  main:has(> .question-message) > .workbench-error {
-    width: min(360px, 100% - 16px);
-    max-height: calc(100% - 100px);
-    overflow: auto;
-    gap: 0;
-    padding: 2px 6px;
-    font: 12px/14px system-ui;
-  }
-  .question-card:has(small) {
-    font-size: 12px;
-  }
-  .question-card:has(small) :is(button, a) {
-    padding-block: 4px;
-    gap: 4px;
-  }
-  .question-column {
-    max-width: 230px;
-  }
-  main > .question-message:not(:empty) {
-    /* Fit a result and a warning beside the compact HUD before wrapping further. */
-    max-width: clamp(108px, 50vw - 96px, 420px);
-    padding: 1px;
-    font-size: 11px;
-    line-height: 12px;
-    letter-spacing: -0.025em;
-    text-align: center;
-  }
-}
-@media (height < 480px) {
-  /* Shorten the warning without losing its cause for screen readers. */
-  .question-message [role='alert'] > span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  .panel .question-message:not(:empty) {
-    padding: 4px 8px;
-    font-size: 12px;
-  }
-  main > .question-message[data-armed] {
-    z-index: 2;
-    max-width: calc(100vw - 152px);
-  }
+  white-space: nowrap;
 }
 .question-details {
   border-radius: 12px;

@@ -15,8 +15,18 @@ export function observePointers() {
   const active = new Set<number>();
   const presses = new Map<number, WeakRef<Element> | null>();
 
+  function invalidate(pointerId: number) {
+    active.delete(pointerId);
+    if (presses.has(pointerId)) {
+      presses.set(pointerId, null);
+    }
+  }
+
   function down(event: PointerEvent) {
     const { pointerId } = event;
+    // A native <select>, context menu or off-window release can skip pointerup.
+    // Clear any stale contact for this pointer before checking for a second one.
+    active.delete(pointerId);
     // A release need not produce a click. Retire it on the next press.
     for (const id of presses.keys()) {
       if (id === pointerId || !active.has(id)) {
@@ -32,11 +42,27 @@ export function observePointers() {
     active.add(pointerId);
   }
 
-  function release({ pointerId, type }: PointerEvent) {
-    active.delete(pointerId);
-    if (type === 'pointercancel' && presses.has(pointerId)) {
-      presses.set(pointerId, null);
+  function move(event: PointerEvent) {
+    if (event.pointerType !== 'touch' && event.buttons === 0 && active.has(event.pointerId)) {
+      invalidate(event.pointerId);
     }
+  }
+
+  function release({ pointerId, type }: PointerEvent) {
+    if (type === 'pointercancel') {
+      invalidate(pointerId);
+    } else {
+      active.delete(pointerId);
+    }
+  }
+
+  function clearOnBlur() {
+    for (const id of active) {
+      if (presses.has(id)) {
+        presses.set(id, null);
+      }
+    }
+    active.clear();
   }
 
   function click(event: MouseEvent) {
@@ -54,11 +80,12 @@ export function observePointers() {
   }
 
   window.addEventListener('pointerdown', down, options);
+  window.addEventListener('pointermove', move, { ...options, passive: true });
   window.addEventListener('pointerup', release, options);
   window.addEventListener('pointercancel', release, options);
   window.addEventListener('click', click, options);
   window.addEventListener('auxclick', click, options);
-  window.addEventListener('blur', () => active.clear(), { signal: abort.signal });
+  window.addEventListener('blur', clearOnBlur, { signal: abort.signal });
   return {
     get count() {
       return active.size;
@@ -72,3 +99,5 @@ export function observePointers() {
     },
   };
 }
+
+export type PointerObserver = ReturnType<typeof observePointers>;

@@ -2,7 +2,7 @@ import { useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref
 import { flushSync } from 'react-dom';
 import type { EdgeEnd, RenderBackendState } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
-import type { QuestionVisit, SourceState, WorkbenchSession } from './session.js';
+import type { SourceState, WorkbenchSession } from './session.js';
 import { ReviewControls } from './ReviewControls.js';
 import { planStatus, type ForkView } from './plan-view.js';
 import { isPlan, placements, sceneLabels, type Settings, type ScenePreset } from './settings.js';
@@ -211,7 +211,7 @@ export function Controls({
   source: SourceState;
   onRevoke: () => void;
   onReopen: () => void;
-  onRun: (visit: QuestionVisit | undefined) => void;
+  onRun: () => void;
   download: string | null;
   status: string | null;
 }) {
@@ -385,7 +385,7 @@ export function Controls({
           disabled={!canRun && !preparing}
           aria-disabled={preparing || undefined}
           aria-describedby={status ? statusId : undefined}
-          onClick={canRun ? () => onRun(question) : undefined}
+          onClick={canRun ? onRun : undefined}
         >
           Run benchmark
         </button>

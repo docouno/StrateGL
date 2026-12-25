@@ -35,6 +35,7 @@ describe('loading the benchmark', () => {
       onSource({ kind: 'graph', state: { stage: 'ready', execution: 'main' } as GraphState });
       return {
         engine: { getStats: () => ({ state: 'ready' }) },
+        ownsActiveScene: () => true,
         apply,
         dispose() {},
       } as unknown as ReturnType<typeof openSession>;

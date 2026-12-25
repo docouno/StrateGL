@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { flushSync } from 'react-dom';
-import type { RenderBackendState } from 'strategl';
+import type { RenderBackendState, ScreenPoint } from 'strategl';
 import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { errorMessage } from './error-message.js';
@@ -21,7 +21,6 @@ import { MapQuestion } from './question/MapQuestion.js';
 import { questionStore } from './question/state.js';
 import {
   openSession,
-  type QuestionVisit,
   type SettingsAction,
   type SourceState,
   type WorkbenchSession,
@@ -43,15 +42,25 @@ function visibleDrawer({ drawer }: Settings, controlsOnly: boolean) {
   return controlsOnly && drawer === 'assets' ? 'closed' : drawer;
 }
 
+function coversPoint(panel: HTMLElement | null, point: ScreenPoint) {
+  if (!panel) {
+    return false;
+  }
+  const bounds = panel.getBoundingClientRect();
+  return (
+    point.x >= bounds.left &&
+    point.x < bounds.right &&
+    point.y >= bounds.top &&
+    point.y < bounds.bottom
+  );
+}
+
 function coversMapCenter(panel: HTMLElement | null, surface: HTMLElement) {
   if (!panel) {
     return false;
   }
   const rect = surface.getBoundingClientRect();
-  const bounds = panel.getBoundingClientRect();
-  const x = rect.left + rect.width / 2;
-  const y = rect.top + rect.height / 2;
-  return x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom;
+  return coversPoint(panel, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
 }
 
 // Keep the sheet in the button's own closure. A benchmark report can
@@ -305,20 +314,25 @@ export function Workbench({
     target?.focus({ preventScroll: true });
   }, [controlsOnly, session]);
 
-  const revealMap = useCallback(() => {
-    // The question checks the actual hit area and focus after this handoff.
-    // Commit the drawer and HUD together before returning to that check.
-    flushSync(() => {
-      setMetricsOpen(false);
-      if (
-        latest.current.drawer !== 'closed' &&
-        session &&
-        coversMapCenter(panel.current, session.surface)
-      ) {
-        change({ drawer: 'closed' });
-      }
-    });
-  }, [change, session]);
+  const revealMap = useCallback(
+    (point?: ScreenPoint) => {
+      // The question checks the actual hit area and focus after this handoff.
+      // Commit the drawer and HUD together before returning to that check.
+      flushSync(() => {
+        setMetricsOpen(false);
+        if (
+          latest.current.drawer !== 'closed' &&
+          session &&
+          (point
+            ? coversPoint(panel.current, point)
+            : coversMapCenter(panel.current, session.surface))
+        ) {
+          change({ drawer: 'closed' });
+        }
+      });
+    },
+    [change, session],
+  );
 
   const revealPlan = useEffectEvent((rightEdge: number) => {
     setMetricsOpen(false);
@@ -476,10 +490,8 @@ export function Workbench({
     }
   }
 
-  // Only the active run needs the visit. Capturing the source in this
-  // render would keep the map alive through the report URL cleanup.
-  async function benchmark(visit: QuestionVisit | undefined) {
-    if (!session || (visit && !visit.ownsScene()) || measurement.current) {
+  async function benchmark() {
+    if (!session || !session.ownsActiveScene() || measurement.current) {
       return;
     }
     const initial = latest.current;
@@ -497,7 +509,7 @@ export function Workbench({
       const module = await waitForBenchmark(loadBenchmark, controller.signal);
       // Resolving the fragment can also cancel the run. Only a run that
       // actually started may restore this map.
-      if (!module || (visit && !visit.ownsScene()) || controller.signal.aborted) {
+      if (!module || !session.ownsActiveScene() || controller.signal.aborted) {
         return;
       }
       started = true;
@@ -524,25 +536,29 @@ export function Workbench({
     } finally {
       if (measurement.current === controller) {
         const restore = started || initial.scene === 'routed-plan' || initial.scene === 'drakon';
-        // Fit the restored sheet beside the real drawer. Its commands belong
-        // to the new installation, so withdraw the old ones before it opens.
-        flushSync(() => {
-          if (restore) {
-            // A terminal failure may already have published read-only recovery text.
-            setSource((current) => (current?.kind === 'unavailable' ? current : null));
-          }
-          setRunning(false);
-        });
         measurement.current = null;
         if (restore) {
+          // Fit the restored sheet beside the real drawer. Its commands belong
+          // to the new installation, so withdraw the old ones before it opens.
+          flushSync(() => {
+            // A terminal failure may already have published read-only recovery text.
+            setSource((current) => (current?.kind === 'unavailable' ? current : null));
+            setRunning(false);
+          });
           const visit = pending.current[0];
           if (visit) {
             visit.action = 'restore';
           } else {
             pending.current.push({ patch: latest.current, action: 'restore' });
           }
+          applyPending(session);
+        } else {
+          // Verify scene ownership and apply any queued navigation before
+          // remounting the question layer, avoiding flushSync inside layout effects.
+          session.ownsActiveScene();
+          applyPending(session);
+          flushSync(() => setRunning(false));
         }
-        applyPending(session);
         if (started) {
           hud.setQuiet(false);
         }
@@ -643,6 +659,8 @@ export function Workbench({
           visit={source?.kind === 'placed' ? source.question : undefined}
           tools={questionTools}
           footer={questionFooter}
+          drawer={drawer}
+          mapError={Boolean(!inPanel && failureNotice)}
           revealMap={revealMap}
         />
       )}
@@ -779,8 +797,8 @@ export function Workbench({
                 onRevoke={() => session?.revoke()}
                 onReopen={() => change({}, 'reopen')}
                 onChange={change}
-                onRun={(visit) => {
-                  benchmark(visit).catch((failure: unknown) => setError(errorMessage(failure)));
+                onRun={() => {
+                  benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
                 }}
                 status={report?.summary ?? null}
                 download={report?.url ?? null}

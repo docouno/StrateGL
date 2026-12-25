@@ -42,7 +42,6 @@ import {
 } from './observations.js';
 import { fitScene, prepareSource, type preparePreset, type SpecimenSource } from './scenes.js';
 import { isPlan, type Settings } from './settings.js';
-import { observePointers } from './pointers.js';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { Anchors } from './question/anchors.js';
 
@@ -79,7 +78,6 @@ export interface QuestionVisit {
   readonly id: number;
   readonly anchors: Anchors;
   ownsScene(): boolean;
-  canSave(): boolean;
 }
 
 interface PresentationListener {
@@ -142,9 +140,7 @@ export function openSession(
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial, grant, onMapAbort);
   let source: SourceState = null;
   let pending: { settings: Settings; action: SettingsAction; request: number } | null = null;
-  let interactionWatch:
-    | { owner: EngineInteraction; getTarget: EngineInteraction['getTarget']; stop: () => void }
-    | undefined;
+  let interactionWatch: { owner: EngineInteraction; stop: () => void } | undefined;
   let previewBatch: { owner: EngineInteraction | PyramidNavigation; edge: number } | undefined;
   let previewChangeFrame = 0;
   let shownEdge = Infinity;
@@ -245,7 +241,6 @@ export function openSession(
       interactionWatch?.stop();
       interactionWatch = {
         owner,
-        getTarget: owner.getTarget,
         stop: owner.subscribe(interactionChanged),
       };
     }
@@ -314,16 +309,13 @@ export function openSession(
       }
     } else if (prepared?.kind === 'placed') {
       const owner = prepared;
-      const { owner: interaction, getTarget } = watchInteraction();
+      const { owner: interaction } = watchInteraction();
       const { anchors } = owner;
-      function ownsScene(resolve = interaction.getTarget) {
+      function ownsScene() {
         return (
           active &&
           prepared === owner &&
-          installedSnapshot(owner.snapshot, resolve) &&
-          // An observer can replace the snapshot after reading the fragment
-          // without changing controllers or delivering a notification yet.
-          (resolve === getTarget || installedSnapshot(owner.snapshot, getTarget)) &&
+          installedSnapshot(owner.snapshot) &&
           source?.kind === 'placed' &&
           source.question === question &&
           engine.interaction === interaction
@@ -333,8 +325,6 @@ export function openSession(
         id: grant,
         anchors,
         ownsScene,
-        // Committing an edit must not call out again after checking its frame.
-        canSave: () => ownsScene(getTarget),
       };
       publish({
         kind: 'placed',
@@ -508,8 +498,10 @@ export function openSession(
     onStateChange(state) {
       if (active) {
         backend = state;
+        // A subscriber can dispose the engine between setScene and publication.
+        const terminal = state === 'failed' || state === 'disposed';
         presentation?.events?.frame();
-        if (source?.kind === 'diagram' && state !== 'failed') {
+        if (source?.kind === 'diagram' && !terminal) {
           sceneFrameId = engine.getStats().frameId;
           publish(source.shown ? { ...source, shown: false } : source);
         }
@@ -517,15 +509,13 @@ export function openSession(
         hud.state(
           state === 'ready' && !prepared && source?.kind === 'precomputed' ? 'unavailable' : state,
         );
-        // A subscriber can dispose the engine between setScene and publication.
-        const terminal = state === 'failed' || state === 'disposed';
         if (terminal) {
           prepared = null;
         }
         if (terminal && source?.kind === 'placed' && source.question) {
           // Keep the disabled route buttons, but release the visit and its snapshot.
           publish({ kind: 'placed', routes: source.routes });
-        } else if (state === 'failed') {
+        } else if (terminal) {
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           const sheet = savedPlan(source);
@@ -1368,24 +1358,36 @@ export function openSession(
       observePreviews(views);
     }
     verifyPlan();
+    if (source?.kind === 'placed' && source.question) {
+      const visit = source.question;
+      queueMicrotask(() => verifyVisit(visit));
+    }
   }
 
-  const pointers = observePointers();
   return {
     engine,
     host,
     canvas,
     surface,
-    pointers,
     previewEdge,
+    ownsActiveScene() {
+      if (source?.kind === 'placed' && source.question) {
+        return verifyVisit(source.question);
+      }
+      return true;
+    },
+    verifyVisit,
     get editing() {
       return changing === 'edit';
     },
-    // A native focus listener can withdraw the sheet without another
+    // A native focus listener can withdraw a sheet or map without another
     // controller event or frame. Focus alone never changes the path.
     checkAfterFocus(this: void) {
       if (!syncQueued && currentPlan()) {
         queueMicrotask(verifyPlan);
+      } else if (source?.kind === 'placed' && source.question) {
+        const visit = source.question;
+        queueMicrotask(() => verifyVisit(visit));
       }
     },
     get specimenSource(): SpecimenSource | null {
@@ -1393,11 +1395,16 @@ export function openSession(
     },
     focusSpecimen(id: string) {
       const owner = prepared;
+      const visit = source?.kind === 'placed' ? source.question : undefined;
       if (
         (source?.kind !== 'placed' && source?.kind !== 'graph') ||
         !live() ||
+        (visit && !verifyVisit(visit)) ||
         !engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })
       ) {
+        return false;
+      }
+      if (!live() || prepared !== owner || (visit && !verifyVisit(visit))) {
         return false;
       }
       // Cancel any pending return to a hidden graph target. A focus
@@ -1405,7 +1412,7 @@ export function openSession(
       const { interaction } = engine;
       if (interaction.focusedId !== id) {
         const notice = interactionError(() => interaction.setFocus(null));
-        if (!live() || prepared !== owner) {
+        if (!live() || prepared !== owner || (visit && !visit.ownsScene())) {
           return false;
         }
         if (notice) {
@@ -1418,7 +1425,7 @@ export function openSession(
       return sceneFrameId;
     },
     highlightEdge(owner: Extract<SourceState, { kind: 'placed' }>, id: string | null) {
-      if (source !== owner || !live() || (owner.question && !owner.question.ownsScene())) {
+      if (source !== owner || !live() || (owner.question && !verifyVisit(owner.question))) {
         return;
       }
       const error = interactionError(() => engine.setEdgeHighlight(id));
@@ -1456,6 +1463,8 @@ export function openSession(
         return;
       }
       if (source?.kind === 'placed' && source.question && !source.question.ownsScene()) {
+        const visit = source.question;
+        queueMicrotask(() => verifyVisit(visit));
         return;
       }
       if (prepared.kind === 'diagram' && (source?.kind !== 'diagram' || !verifyPlan(source))) {
@@ -1577,22 +1586,14 @@ export function openSession(
       applyPending();
     },
     watchPresentation(visit: QuestionVisit, events?: PresentationListener) {
+      if (!visit.ownsScene()) {
+        // Never synchronously call flushSync inside React's layout commit.
+        queueMicrotask(() => verifyVisit(visit));
+        return () => {};
+      }
       const binding = { visit, events };
-      if (verifyVisit(visit)) {
-        presentation = binding;
-      }
-      // Revocation drops the controller's subscribers and removes its
-      // accessibility tree even if the canvas was already hidden.
-      function visibilityChanged() {
-        if (verifyVisit(visit) && canvas.style.visibility === 'hidden') {
-          events?.frame();
-        }
-      }
-      const visibility = new MutationObserver(visibilityChanged);
-      visibility.observe(canvas, { attributeFilter: ['style'] });
-      visibility.observe(surface, { childList: true });
+      presentation = binding;
       return () => {
-        visibility.disconnect();
         if (presentation === binding) {
           presentation = null;
         }
@@ -1612,7 +1613,6 @@ export function openSession(
     },
     dispose() {
       active = false;
-      pointers.dispose();
       interactionWatch?.stop();
       presentation = null;
       frameListener = null;

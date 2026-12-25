@@ -1,11 +1,5 @@
-import {
-  compileWorldPack,
-  createViewportCamera,
-  Prisms,
-  type PickResult,
-  type ScreenPoint,
-} from 'strategl';
-import { buildFlatScene, packScene } from 'strategl/layout';
+import { compileWorldPack, createViewportCamera, pick, Prisms, type PickResult } from 'strategl';
+import { buildFlatScene, buildSpatialIndex, packScene, type PlacedScene } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { preparePreset } from '../scenes.js';
 import { prepareAnchors, type Frame } from './anchors.js';
@@ -72,6 +66,101 @@ it('uses the physical roof shared by both prism details, including height below 
   }
 });
 
+it('matches packed Float32 coordinates for elevated and sub-micrometer nodes', () => {
+  const scene: PlacedScene = {
+    origin: { u: 0, v: 0 },
+    containers: [{ id: 'root', parentId: null }],
+    fragments: [
+      {
+        fragmentId: 'p',
+        logicalContainerId: 'root',
+        spatialHostId: 'root',
+        role: 'primary',
+        u: 0,
+        v: 0,
+        spanU: 20,
+        spanV: 20,
+      },
+    ],
+    nodes: [
+      { id: 'high', containerId: 'root', footprint: [1, 1], attributes: { metric: 1 } },
+      { id: 'tiny', containerId: 'root', footprint: [6e-7, 6e-7] },
+    ],
+    landmarks: [],
+    placements: [
+      { entityId: 'high', fragmentId: 'p', u: 2, v: 2, baseZ: 10_000_000.4, heightEnvelope: 4 },
+      { entityId: 'tiny', fragmentId: 'p', u: 15.1, v: 15.1, baseZ: 0, heightEnvelope: 1 },
+    ],
+    edges: [],
+    corridors: [],
+    routes: [],
+  };
+  const snapshot = packScene(scene);
+  const index = buildSpatialIndex(snapshot);
+  const anchors = prepareAnchors(snapshot, () => world);
+
+  const iso = createViewportCamera({
+    mode: 'isometric',
+    centerU: 2.5,
+    centerV: 2.5,
+    widthCss: 800,
+    heightCss: 600,
+    zoom: 64,
+  });
+  iso.flyTo(
+    {
+      centerU: 2.5,
+      centerV: 2.5,
+      zoom: 64,
+    },
+    0,
+  );
+  // Center the view on the elevated roof so it lands inside the viewport.
+  const packedHighZ = snapshot.chunks[0]!.nodes.baseZ[0]!;
+  const roofOffset = packedHighZ + 4 * Math.fround(0.995);
+  const highShift = iso.unproject(400, iso.project(2.5, 2.5, roofOffset, { x: 0, y: 0 }).y, 0, {
+    u: 0,
+    v: 0,
+    z: 0,
+  });
+  iso.flyTo({ centerU: highShift.u, centerV: highShift.v, zoom: 64 }, 0);
+  expect(
+    anchors.exact(
+      {
+        id: 1,
+        camera: iso,
+        engine: {
+          pickPresented: (_id, xCss, yCss) =>
+            pick({ snapshot, index, camera: iso, world, xCss, yCss }),
+        },
+      },
+      'high',
+    ),
+  ).not.toBeNull();
+
+  const plan = createViewportCamera({
+    mode: 'plan',
+    centerU: 15.1,
+    centerV: 15.1,
+    widthCss: 800,
+    heightCss: 600,
+    zoom: 4096,
+  });
+  expect(
+    anchors.exact(
+      {
+        id: 1,
+        camera: plan,
+        engine: {
+          pickPresented: (_id, xCss, yCss) =>
+            pick({ snapshot, index, camera: plan, world, xCss, yCss }),
+        },
+      },
+      'tiny',
+    ),
+  ).not.toBeNull();
+});
+
 it('includes exact boundary centers in either direction and rejects a different owner', () => {
   const { anchors } = preparePreset('shared-corridors');
   const project = (u: number, v: number) => camera.project(u, v, 0, { x: 0, y: 0 });
@@ -84,7 +173,13 @@ it('includes exact boundary centers in either direction and rejects a different 
   const area = viewport(camera);
   expect(anchors!.inBox(f, hall, depot, area)).toEqual([]);
   expect(anchors!.inBox(f, project(3, 25), project(3.9, 25.9), area)).toEqual([]);
+  expect(anchors!.inBox(f, { x: Number.NaN, y: 0 }, b, area)).toEqual([]);
   expect(pickPresented).not.toHaveBeenCalled();
+  // Clip to visible area before picking so outside centers never trigger pickPresented.
+  const clipped = { left: depot.x, top: 0, right: camera.widthCss, bottom: camera.heightCss };
+  expect(anchors!.inBox(f, a, { x: depot.x + 10, y: depot.y + 10 }, clipped)).toEqual(['depot']);
+  expect(pickPresented).toHaveBeenCalledTimes(1);
+  pickPresented.mockClear();
   expect(anchors!.inBox(f, a, b, area)).toEqual(['depot', 'hall']);
   expect(anchors!.inBox(f, b, a, area)).toEqual(['depot', 'hall']);
   pickPresented.mockImplementation(() => hit('depot'));
@@ -147,12 +242,13 @@ for (const { id, u, v, centerU, centerV, zoom, dy, corner } of [
 }
 
 for (const mode of ['plan', 'isometric'] as const) {
-  it('keeps the same local box as unrelated ' + mode + ' data grows', () => {
+  it('keeps the same local box with real CPU picking as unrelated ' + mode + ' data grows', () => {
     for (const nodeCount of [100, 10000]) {
       const scene = buildFlatScene({ nodeCount, seed: 0 });
       const snapshot = packScene(scene);
+      const index = buildSpatialIndex(snapshot);
       const resolve = vi.fn(() => world);
-      const anchors = prepareAnchors(scene, snapshot, resolve);
+      const anchors = prepareAnchors(snapshot, resolve);
       const view = createViewportCamera({
         centerU: 6.5,
         centerV: 1.5,
@@ -161,19 +257,9 @@ for (const mode of ['plan', 'isometric'] as const) {
         mode,
         zoom: mode === 'plan' ? 32 : 64,
       });
-      const points = new Map<string, ScreenPoint>();
-      for (const node of scene.nodes.slice(1, 3)) {
-        const frame = { engine: { pickPresented: () => hit(node.id) }, camera: view, id: 1 };
-        points.set(node.id, anchors.exact(frame, node.id)!);
-      }
-      const pickPresented = vi.fn((_id: number, x: number, y: number) => {
-        for (const [id, p] of points) {
-          if (p.x === x && p.y === y) {
-            return hit(id);
-          }
-        }
-        return null;
-      });
+      const pickPresented = vi.fn((_id: number, xCss: number, yCss: number) =>
+        pick({ snapshot, index, camera: view, world, xCss, yCss }),
+      );
       const area = viewport(view);
       const f = { id: 1, camera: view, engine: { pickPresented } };
       const a = { x: 187, y: 10 },

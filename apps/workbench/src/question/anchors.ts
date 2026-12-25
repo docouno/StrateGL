@@ -6,13 +6,7 @@ import {
   type ScreenPoint,
   type ViewportCamera,
 } from 'strategl';
-import {
-  buildSpatialIndex,
-  type Node,
-  type PlacedScene,
-  type Placement,
-  type SceneSnapshot,
-} from 'strategl/layout';
+import { buildSpatialIndex, type PackedAttributes, type SceneSnapshot } from 'strategl/layout';
 
 export interface Frame {
   id: number;
@@ -28,8 +22,13 @@ export interface Area {
 }
 
 interface Anchor {
-  node: Node;
-  placement: Placement;
+  u: number;
+  v: number;
+  baseZ: number;
+  spanU: number;
+  spanV: number;
+  heightEnvelope: number;
+  attributes: PackedAttributes;
   roof?: number;
 }
 
@@ -54,66 +53,78 @@ export function ground(camera: ViewportCamera, { x, y }: ScreenPoint) {
   return { kind: 'map' as const, u, v };
 }
 
-function roof({ node, placement }: Anchor, world: CompiledWorldPack) {
+function roof(anchor: Anchor, world: CompiledWorldPack) {
   const { silhouette } = world.resolve({
     source: {
       type: 'node',
-      footprint: node.footprint ?? [1, 1],
-      heightEnvelope: placement.heightEnvelope,
+      footprint: [anchor.spanU, anchor.spanV],
+      heightEnvelope: anchor.heightEnvelope,
     },
-    ...(node.attributes && { attributes: node.attributes }),
+    attributes: anchor.attributes,
     view: { mode: 'isometric' },
     detail: 'full',
   });
   const top =
     silhouette.type === 'rectangle' ? 0 : Math.max(...silhouette.boxes.map((box) => box.max[2]));
-  return placement.baseZ + top;
+  return anchor.baseZ + top;
 }
 
-// Prepare once, before the engine borrows the snapshot. Keep IDs and host-owned
-// placement data so no interaction needs to revisit the packed buffers.
-export function prepareAnchors(
-  scene: PlacedScene,
-  snapshot: SceneSnapshot,
-  world: () => CompiledWorldPack,
-) {
+// Prepare once, before the engine borrows the snapshot. Copy the packed node
+// coordinates and IDs so no interaction needs to revisit the snapshot buffers.
+export function prepareAnchors(snapshot: SceneSnapshot, world: () => CompiledWorldPack) {
   const index = buildSpatialIndex(snapshot);
-  const chunks = snapshot.chunks.map(({ nodes }) =>
-    Array.from(nodes.entityIndex, (i) => snapshot.nodes[i]!.id),
-  );
-  const placements = new Map(scene.placements.map((p) => [p.entityId, p]));
   const anchors = new Map<string, Anchor>();
-  for (const node of scene.nodes) {
-    anchors.set(node.id, { node, placement: placements.get(node.id)! });
-  }
+  const chunks = snapshot.chunks.map(({ origin, nodes }) => {
+    const originU = origin[0]!;
+    const originV = origin[1]!;
+    const ids = new Array<string>(nodes.entityIndex.length);
+    for (let row = 0; row < nodes.entityIndex.length; row++) {
+      const node = snapshot.nodes[nodes.entityIndex[row]!]!;
+      ids[row] = node.id;
+      anchors.set(node.id, {
+        u: originU + nodes.u[row]!,
+        v: originV + nodes.v[row]!,
+        baseZ: nodes.baseZ[row]!,
+        spanU: nodes.spanU[row]!,
+        spanV: nodes.spanV[row]!,
+        heightEnvelope: nodes.heightEnvelope[row]!,
+        attributes: node.attributes,
+      });
+    }
+    return ids;
+  });
+  const scratch: ScreenPoint = { x: 0, y: 0 };
 
-  function exact(frame: Frame, id: string, box?: Area) {
+  function exact(frame: Frame, id: string, box?: Area, visible?: Area) {
     const anchor = anchors.get(id);
     if (!anchor) {
       return null;
     }
-    const { node, placement } = anchor;
-    const [w, h] = node.footprint ?? [1, 1];
     const z = frame.camera.mode === 'plan' ? 0 : (anchor.roof ??= roof(anchor, world()));
-    const point = frame.camera.project(placement.u + w / 2, placement.v + h / 2, z, { x: 0, y: 0 });
-    const { x, y } = point;
+    frame.camera.project(anchor.u + anchor.spanU / 2, anchor.v + anchor.spanV / 2, z, scratch);
+    const { x, y } = scratch;
     if (
-      !inside(frame.camera, point) ||
+      !inside(frame.camera, scratch) ||
+      (visible && !within(visible, scratch)) ||
       (box && (x < box.left || x > box.right || y < box.top || y > box.bottom))
     ) {
       return null;
     }
     const hit = frame.engine.pickPresented(frame.id, x, y);
-    return hit?.kind === 'node' && hit.id === id ? point : null;
+    return hit?.kind === 'node' && hit.id === id ? { x, y } : null;
   }
 
   function inBox(frame: Frame, from: ScreenPoint, to: ScreenPoint, visible: Area) {
     const { camera } = frame;
-    const left = Math.max(0, Math.min(from.x, to.x));
-    const top = Math.max(0, Math.min(from.y, to.y));
-    const right = Math.min(camera.widthCss, Math.max(from.x, to.x));
-    const bottom = Math.min(camera.heightCss, Math.max(from.y, to.y));
-    if (left >= right || top >= bottom) {
+    const minLeft = Math.max(0, visible.left);
+    const minTop = Math.max(0, visible.top);
+    const maxRight = Math.min(camera.widthCss, visible.right);
+    const maxBottom = Math.min(camera.heightCss, visible.bottom);
+    const left = Math.max(minLeft, Math.min(from.x, to.x));
+    const top = Math.max(minTop, Math.min(from.y, to.y));
+    const right = Math.min(maxRight, Math.max(from.x, to.x));
+    const bottom = Math.min(maxBottom, Math.max(from.y, to.y));
+    if (!(left < right && top < bottom)) {
       return [];
     }
     // A single pan can accumulate hundreds of small steps. Allow for their
@@ -141,8 +152,7 @@ export function prepareAnchors(
     const matches: string[] = [];
     for (const chunk of candidates) {
       for (const id of chunks[chunk]!) {
-        const point = exact(frame, id, box);
-        if (point && within(visible, point)) {
+        if (exact(frame, id, box, visible)) {
           matches.push(id);
         }
       }

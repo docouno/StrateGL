@@ -663,6 +663,17 @@ it('keeps new specimen windows when the old drawer finishes closing', async () =
   }
 });
 
+it('preserves the unsaved flowchart draft as unavailable when the engine is disposed', () => {
+  const { app, session, changes } = directSession();
+  try {
+    session.updateDraft(inserted);
+    app.state('disposed');
+    expect(changes.at(-1)).toEqual({ kind: 'unavailable', text: inserted });
+  } finally {
+    session.dispose();
+  }
+});
+
 it.each(['scene', 'frame', 'state', 'previews'] as const)(
   'withdraws the document when the %s observer revokes the edited sheet',
   (phase) => {

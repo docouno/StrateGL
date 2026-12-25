@@ -293,7 +293,7 @@ export function preparePreset(
     ...preset,
     snapshot,
     specimenSource,
-    ...(scene === 'shared-corridors' && { anchors: prepareAnchors(placed, snapshot, prisms) }),
+    ...(scene === 'shared-corridors' && { anchors: prepareAnchors(snapshot, prisms) }),
   };
 }
 

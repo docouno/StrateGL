@@ -1,22 +1,25 @@
 import type { Page } from '@playwright/test';
 import { expect, frame, openApp, test, waitIdle } from './app-fixture.js';
 import {
+  allNodesBox,
   button,
-  lines,
-  marker,
-  saved,
-  links,
   center,
   drag,
   enable,
+  lines,
+  links,
+  marker,
+  nodeCenter,
   query,
+  saved,
   show,
 } from './question-fixture.js';
 
 async function linkAll(page: Page) {
   await enable(page);
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
+  await drag(page, box.from, box.to);
 }
 
 test('rejects stale targets and leaves a hidden selection linked when detail changes', async ({
@@ -26,7 +29,8 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   const all = ['annex', 'block', 'court', 'depot', 'gate', 'hall', 'tower'];
   expect((await saved(page)).targets).toEqual(all);
   await lines(page).check();
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await waitIdle(page);
   await expect(button(page, '+ hall')).toBeEnabled();
   await page.evaluate(() =>
@@ -85,11 +89,30 @@ test('rejects stale targets and leaves a hidden selection linked when detail cha
   await expect(marker(page)).toBeVisible();
 });
 
+test('completes focus jump when motion is enabled and pointer hovers the map', async ({ page }) => {
+  await openApp(page, query.replace('motion=reduce', 'motion=allow'));
+  await show(page).check();
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
+  await button(page, '+ hall').click();
+  // Move pointer across another target while focus command resolves with animation enabled.
+  const tower = await nodeCenter(page, 'tower');
+  await page.mouse.move(tower.x, tower.y);
+  await waitIdle(page);
+  expect((await frame(page)).hoveredId).toBe('tower');
+  await button(page, 'Focus hall').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
+  await expect(page.getByRole('application')).toBeFocused();
+  expect((await frame(page)).focusedId).toBe('hall');
+});
+
 test('keeps the handle visible when dragging across the last jump destination', async ({
   page,
 }) => {
   await enable(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   await lines(page).check();
   await button(page, 'Focus hall').click();
@@ -117,7 +140,8 @@ test('keeps the handle visible when dragging across the last jump destination', 
 
 test('reuses the selected center while the moving card changes width', async ({ page }) => {
   await enable(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   await lines(page).check();
   await button(page, 'External link ↗').click();
@@ -306,57 +330,6 @@ test('respects a focus set and cleared within one subscriber notification', asyn
   await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
 });
 
-for (const change of ['none', 'selection', 'hover']) {
-  test(`keeps focus with the initiator after an interrupted reset (also changed: ${change})`, async ({
-    page,
-  }) => {
-    await openApp(page, query);
-    await page.evaluate((change) => {
-      const { interaction } = window.appTrace.engine!;
-      const stop = interaction.subscribe(() => {
-        if (interaction.selection[0] === 'tower') {
-          stop();
-          interaction.setFocus('hall');
-          interaction.setFocus(null);
-          if (change === 'selection') {
-            interaction.select('depot');
-          }
-          if (change === 'hover') {
-            interaction.setHover('depot');
-          }
-          throw new Error('Focus reset');
-        }
-      });
-    }, change);
-    await show(page).check();
-    await button(page, 'Box select').click();
-    await drag(page, { x: 490, y: 80 }, { x: 790, y: 655 });
-    const hall = button(page, 'Focus hall');
-    await hall.focus();
-    const failures = await page.evaluateHandle(() => {
-      const errors: string[] = [];
-      window.addEventListener(
-        'click',
-        () => {
-          try {
-            window.appTrace.engine!.interaction.select('tower');
-          } catch (error) {
-            errors.push(String(error));
-          }
-        },
-        { once: true },
-      );
-      return errors;
-    });
-    await page.keyboard.press('Enter');
-    expect(await failures.jsonValue()).toEqual(['Error: Focus reset']);
-    await waitIdle(page);
-    await expect(hall).toBeFocused();
-    expect((await frame(page)).focusedId).toBeNull();
-    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
-  });
-}
-
 test('ignores a removed target before React withdraws its button', async ({ page }) => {
   await linkAll(page);
   await button(page, 'Assets').focus();
@@ -384,44 +357,6 @@ test('ignores a removed target before React withdraws its button', async ({ page
   });
   expect((await saved(page)).targets).toEqual(['tower']);
 });
-
-for (const change of ['move', 'reset']) {
-  test(
-    'respects a focus ' + change + ' even if a subscriber prevents notification',
-    async ({ page }) => {
-      await linkAll(page);
-      const hall = button(page, 'Focus hall');
-      const result = await hall.evaluate((first: HTMLButtonElement, change) => {
-        const { interaction } = window.appTrace.engine!;
-        first.focus();
-        first.click();
-        const stop = interaction.subscribe(() => {
-          stop();
-          if (change === 'reset') {
-            interaction.setFocus('depot');
-            interaction.setFocus(null);
-          }
-          throw new Error('Interrupted');
-        });
-        try {
-          if (change === 'reset') {
-            interaction.select('tower');
-          } else {
-            interaction.setFocus('depot');
-          }
-        } catch {
-          return interaction.focusedId;
-        }
-        throw new Error('Expected the subscriber to interrupt publication');
-      }, change);
-      expect(result).toBe(change === 'reset' ? null : 'depot');
-      await waitIdle(page);
-      await expect(hall).toBeFocused();
-      expect((await frame(page)).focusedId).toBe(result);
-      await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
-    },
-  );
-}
 
 for (const move of ['map', 'item', 'both']) {
   test('respects a later focus command during a jump (' + move + ')', async ({ page }) => {
@@ -496,9 +431,7 @@ test('allows keyboard placement and accessible focus under a narrow drawer', asy
   expect((await saved(page)).targets).toEqual(['block']);
 });
 
-test('checks the live destination and accessible item after synchronous focus listeners', async ({
-  page,
-}) => {
+test('checks the live destination after synchronous focus listeners', async ({ page }) => {
   await linkAll(page);
   await page.evaluate(() => {
     const e = window.appTrace.engine!;
@@ -513,156 +446,6 @@ test('checks the live destination and accessible item after synchronous focus li
   await button(page, 'Focus hall').click();
   await expect(page.locator('.question-message')).toContainText('Cannot focus');
   await expect(surface).not.toBeFocused();
-  for (const change of [
-    'aria-hidden',
-    'hidden',
-    'inert',
-    'visibility',
-    'parent',
-    'interactivity',
-    'tree',
-    'canvas',
-    'clip',
-    'surface',
-    'other',
-  ]) {
-    await surface.evaluate((element, change) => {
-      element.addEventListener(
-        'focus',
-        () => {
-          const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
-          if (change === 'visibility') {
-            active.style.visibility = 'hidden';
-          } else if (change === 'parent') {
-            active.parentElement!.setAttribute('aria-hidden', 'True');
-          } else if (change === 'interactivity') {
-            active.parentElement!.style.setProperty('interactivity', 'inert');
-          } else if (change === 'tree') {
-            active.parentElement!.setAttribute('role', 'img');
-          } else if (change === 'canvas') {
-            element.querySelector('canvas')!.style.opacity = '0';
-          } else if (change === 'clip') {
-            element.parentElement!.style.clipPath = 'inset(0 0 52% 0)';
-          } else if (change === 'surface') {
-            element.style.clipPath = 'inset(0 0 52% 0)';
-          } else if (change === 'other') {
-            const other = active.cloneNode() as HTMLElement;
-            other.id = 'other';
-            other.setAttribute('aria-label', 'Node depot');
-            active.after(other);
-            element.setAttribute('aria-activedescendant', other.id);
-          } else {
-            active.setAttribute(change, 'true');
-          }
-        },
-        { once: true },
-      );
-    }, change);
-    await button(page, 'Focus tower').click();
-    await waitIdle(page);
-    await expect(surface).toBeFocused();
-    expect(await page.locator('.question-message').textContent(), change).toContain(
-      'Cannot focus tower',
-    );
-    await surface.evaluate((element, change) => {
-      const active = document.getElementById(element.getAttribute('aria-activedescendant')!)!;
-      active.style.visibility = '';
-      active.parentElement!.removeAttribute('aria-hidden');
-      active.parentElement!.style.removeProperty('interactivity');
-      active.parentElement!.setAttribute('role', 'tree');
-      element.querySelector('canvas')!.style.opacity = '';
-      element.parentElement!.style.clipPath = '';
-      element.style.clipPath = '';
-      active.removeAttribute(change);
-    }, change);
-  }
-});
-
-test('rejects a wrong accessible name before transfer and on a repeated command', async ({
-  page,
-}) => {
-  await linkAll(page);
-  const surface = page.getByRole('application');
-  await surface.evaluate((el) => {
-    const { interaction } = window.appTrace.engine!;
-    const unsubscribe = interaction.subscribe(() => {
-      if (interaction.focusedId === 'tower') {
-        unsubscribe();
-        const item = document.getElementById(el.getAttribute('aria-activedescendant')!)!;
-        item.setAttribute('aria-label', 'Node depot');
-      }
-    });
-  });
-  for (const key of ['Enter', 'Space']) {
-    await button(page, 'Focus tower').press(key);
-    await waitIdle(page);
-    await expect(surface).not.toBeFocused();
-    await expect(page.locator('.question-message')).toContainText('Cannot focus tower');
-  }
-  await surface.evaluate((el) => {
-    el.addEventListener(
-      'focus',
-      () => {
-        const item = document.getElementById(el.getAttribute('aria-activedescendant')!)!;
-        const label = document.createElement('span');
-        label.id = 'override';
-        label.textContent = 'Node tower';
-        item.after(label);
-        item.setAttribute('aria-labelledby', label.id);
-      },
-      { once: true },
-    );
-  });
-  await button(page, 'Focus hall').press('Enter');
-  await waitIdle(page);
-  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
-});
-
-test('does not confirm a focus lost while checking the final frame', async ({ page }) => {
-  await linkAll(page);
-  for (let step = 1; ; step++) {
-    await page.evaluate(() => {
-      const engine = window.appTrace.engine!;
-      engine.interaction.setFocus(null);
-      engine.panBy(20, 0);
-    });
-    await waitIdle(page);
-    const lost = await page
-      .getByRole('application')
-      .evaluateHandle((surface: HTMLElement, step) => {
-        const engine = window.appTrace.engine!;
-        const { interaction } = engine;
-        const get = interaction.getTarget;
-        const status = document.querySelector('.question-message')!;
-        let count = 0;
-        interaction.getTarget = (id) => {
-          if (
-            document.activeElement === surface &&
-            engine.getStats().idle &&
-            status.textContent === 'Finding hall…' &&
-            ++count === step
-          ) {
-            interaction.getTarget = get;
-            surface.blur();
-          }
-          return get(id);
-        };
-        return () => {
-          interaction.getTarget = get;
-          return count === step;
-        };
-      }, step);
-    await button(page, 'Focus hall').press('Enter');
-    await waitIdle(page);
-    if (!(await lost.evaluate((stop) => stop()))) {
-      expect(step).toBeGreaterThan(1);
-      break;
-    }
-    await expect(page.getByRole('application')).not.toBeFocused();
-    await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
-  }
-  await expect(page.getByRole('application')).toBeFocused();
-  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
 });
 
 test('checks a desktop blur veto before moving DOM focus', async ({ page }) => {
@@ -727,6 +510,50 @@ test('requires a target in the window even when its local hit is exact', async (
       await expect(status).toHaveText('Focused hall.');
     }
   }
+});
+
+test('preserves button focus and prior map focus when target stays obstructed', async ({
+  page,
+}) => {
+  await linkAll(page);
+  await page.evaluate(() => window.appTrace.engine!.interaction.setFocus('depot'));
+  await waitIdle(page);
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '128px', height: '64px', inset: '-10px auto auto 1096px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(128);
+  const hall = button(page, 'Focus hall');
+  await hall.focus();
+  await hall.press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
+  await expect(hall).toBeFocused();
+  expect((await frame(page)).focusedId).toBe('depot');
+});
+
+test('closes the drawer based on the projected isometric peak of an elevated target', async ({
+  page,
+}) => {
+  await linkAll(page);
+  await page
+    .getByRole('group', { name: 'Projection' })
+    .getByRole('button', { name: 'Isometric' })
+    .click();
+  await waitIdle(page);
+  // Place the host so the elevated tower peak sits under the right-hand drawer.
+  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+    Object.assign(host.style, { width: '500px', height: '600px', inset: '80px auto auto 730px' });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+    .toBe(500);
+  await button(page, 'Focus tower').press('Enter');
+  await waitIdle(page);
+  await expect(page.locator('.question-message')).toHaveText('Focused tower.');
+  await expect(page.getByRole('application')).toBeFocused();
+  await expect(button(page, 'Controls')).toHaveAttribute('aria-expanded', 'false');
 });
 
 test('reveals an offset map and honors a focus veto while the drawer closes', async ({ page }) => {

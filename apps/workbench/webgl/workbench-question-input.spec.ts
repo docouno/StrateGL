@@ -2,10 +2,12 @@ import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, openApp, projection, test, waitIdle } from './app-fixture.js';
 import {
+  allNodesBox,
   key,
   button,
   show,
   marker,
+  nodeCenter,
   saved,
   center,
   drag,
@@ -23,7 +25,8 @@ test.describe('question checkbox labels', () => {
       await question[action]();
       await expect(show(page)).toBeChecked();
       await button(page, 'Box select').click();
-      await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+      const box = await allNodesBox(page);
+      await drag(page, box.from, box.to);
       const lines = page.getByText('Show lines', { exact: true });
       await lines[action]();
       await expect(page.locator('.question-lines line')).toHaveCount(7);
@@ -38,7 +41,8 @@ test.describe('question checkbox labels', () => {
 
 test('only links the named selection if it survives the anchor check', async ({ page }) => {
   await enable(page);
-  await page.mouse.click(562, 606);
+  const hallPoint = await nodeCenter(page, 'hall');
+  await page.mouse.click(hallPoint.x, hallPoint.y);
   const hall = button(page, '+ hall');
   await hall.evaluate((element: HTMLButtonElement) => {
     const { interaction } = window.appTrace.engine!;
@@ -144,7 +148,8 @@ test('releases temporary target observers across scene changes', async ({ page }
   await waitIdle(page);
   expect(await observer.evaluate((watch) => watch.release())).toBe(true);
   await show(page).check();
-  await page.mouse.click(696, 236);
+  const tower = await nodeCenter(page, 'tower');
+  await page.mouse.click(tower.x, tower.y);
   await button(page, '+ tower').press('Enter');
   expect((await saved(page)).targets).toEqual(['tower']);
   expect(await observer.evaluate((watch) => watch.calls())).toBe(0);
@@ -152,7 +157,8 @@ test('releases temporary target observers across scene changes', async ({ page }
 
 test('requires a visible frame after resolving the selection and its owner', async ({ page }) => {
   await enable(page);
-  await page.mouse.click(696, 236);
+  const tower = await nodeCenter(page, 'tower');
+  await page.mouse.click(tower.x, tower.y);
   const add = button(page, '+ tower');
   await add.evaluate((element: HTMLButtonElement) => {
     const engine = window.appTrace.engine!;
@@ -208,7 +214,8 @@ test('accepts only explicit edits and commits once after a successful release', 
   await waitIdle(page);
   await button(page, '+ hall').click();
   await button(page, '+ hall').click();
-  await page.mouse.click(696, 236);
+  const tower = await nodeCenter(page, 'tower');
+  await page.mouse.click(tower.x, tower.y);
   await waitIdle(page);
   await expect(button(page, '+ tower')).toBeEnabled();
   expect((await saved(page)).targets).toEqual(['hall']);
@@ -283,8 +290,9 @@ test('rejects the interrupting pointer click but accepts the next independent co
   page,
 }) => {
   await enable(page);
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+  await drag(page, box.from, box.to);
   const at = await center(page);
   const { touch, cdp } = await touches(page);
   try {
@@ -363,8 +371,9 @@ test('keeps the rejected release out of the controls when the question is turned
 
 test('rejects every button click until the interrupting pointer is released', async ({ page }) => {
   await enable(page);
+  const box = await allNodesBox(page);
   await button(page, 'Box select').click();
-  await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+  await drag(page, box.from, box.to);
   const clear = button(page, 'Clear');
   await clear.scrollIntoViewIfNeeded();
   const hit = (await clear.boundingBox())!;
@@ -390,7 +399,8 @@ test('rejects every button click until the interrupting pointer is released', as
 
 test('keeps a mouse chord from the map out of the question controls', async ({ page }) => {
   await enable(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   const clear = button(page, 'Clear');
   await clear.scrollIntoViewIfNeeded();
@@ -484,7 +494,8 @@ test('checks capture ownership before a first move or release', async ({ page })
 
 test('consumes the original click after another button takes capture', async ({ page }) => {
   await enable(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await waitIdle(page);
   await button(page, '+ hall').click();
   const clear = button(page, 'Clear');
@@ -581,15 +592,17 @@ for (const interrupt of ['blur', 'pointercancel', 'new box']) {
     await enable(page);
     const before = await saved(page);
     if (interrupt === 'pointercancel') {
+      const box = await allNodesBox(page);
       await button(page, 'Box select').click();
-      await drag(page, { x: 480, y: 76 }, { x: 780, y: 650 });
+      await drag(page, box.from, box.to);
     } else {
       await drag(page, await center(page), { x: 400, y: 200 });
     }
     expect(await saved(page)).toEqual(before);
     await expect(page.locator('.question-field')).toBeVisible({ visible: interrupt === 'new box' });
     await page.keyboard.press('Escape');
-    await page.mouse.click(562, 606);
+    const hall = await nodeCenter(page, 'hall');
+    await page.mouse.click(hall.x, hall.y);
     await waitIdle(page);
     expect((await frame(page)).selection).toEqual(['hall']);
   });
@@ -605,7 +618,8 @@ for (const release of ['pending', 'immediate']) {
     for (let step = 1; ; step++) {
       const point = await center(page);
       if (release === 'pending') {
-        await page.mouse.move(562, 606);
+        const hall = await nodeCenter(page, 'hall');
+        await page.mouse.move(hall.x, hall.y);
       }
       await waitIdle(page);
       const resume = release === 'pending' ? await holdFrames(page) : null;
@@ -665,7 +679,8 @@ test('distinguishes a cleared hover from a queued flight at release', async ({ p
   for (const fly of [false, true]) {
     await button(page, 'Auto').click();
     const point = await center(page);
-    await page.mouse.move(562, 606);
+    const hall = await nodeCenter(page, 'hall');
+    await page.mouse.move(hall.x, hall.y);
     await waitIdle(page);
     expect((await frame(page)).hoveredId).toBe('hall');
     const resume = await holdFrames(page);
@@ -855,4 +870,77 @@ test('cancels pending placement and selection on a change of coordinates', async
   await expect(page.locator('.question-field')).toBeHidden();
   await page.mouse.click(512, 345);
   expect(await saved(page)).toEqual(before);
+});
+
+test('recovers from a lost pointerup without self-colliding on the same pointer', async ({
+  page,
+}) => {
+  await enable(page);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
+  await waitIdle(page);
+  await button(page, '+ hall').click();
+  expect((await saved(page)).targets).toEqual(['hall']);
+
+  // Simulate a lost mouse release (pointerdown without matching pointerup).
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+        bubbles: true,
+      }),
+    );
+  });
+
+  // Subsequent normal click on Clear with the same mouse pointer must succeed.
+  await button(page, 'Clear').click();
+  expect((await saved(page)).targets).toEqual([]);
+  // Subsequent drag of the handle must also succeed.
+  const dest = { x: 340, y: 240 };
+  await drag(page, await center(page), dest);
+  expect(await center(page)).toEqual(dest);
+  expect((await saved(page)).placement.kind).toBe('map');
+});
+
+test('cancels cleanly when setPointerCapture throws a DOMException', async ({ page }) => {
+  await enable(page);
+  const before = await saved(page);
+  await page.evaluate(() => {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'setPointerCapture')!;
+    Object.defineProperty(Element.prototype, 'setPointerCapture', {
+      configurable: true,
+      value() {
+        Object.defineProperty(Element.prototype, 'setPointerCapture', desc);
+        throw new DOMException('Invalid pointer', 'NotFoundError');
+      },
+    });
+  });
+  await drag(page, await center(page), { x: 400, y: 260 });
+  expect(await saved(page)).toEqual(before);
+  await expect(page.locator('.question-field')).toBeHidden();
+
+  // The next normal drag succeeds without any stuck pointer state.
+  await drag(page, await center(page), { x: 380, y: 260 });
+  expect(await center(page)).toEqual({ x: 380, y: 260 });
+  expect((await saved(page)).placement.kind).toBe('map');
+});
+
+test('disarms Place or Box select when toggled off while a frame is pending', async ({ page }) => {
+  await enable(page);
+  for (const mode of ['Place', 'Box select'] as const) {
+    await button(page, mode).click();
+    await expect(button(page, mode)).toHaveAttribute('aria-pressed', 'true');
+    const resume = await holdFrames(page);
+    await page.evaluate(() => window.appTrace.engine!.panBy(10, 0));
+    await button(page, mode).click();
+    await resume();
+    await waitIdle(page);
+    await expect(button(page, mode)).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.question-field')).toBeHidden();
+    await expect(page.locator('.question-message')).toHaveText('Cancelled.');
+  }
 });

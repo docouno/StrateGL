@@ -1,5 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { ScreenPoint } from 'strategl';
+import { observePointers, type PointerObserver } from '../pointers.js';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
 import { connectQuestion, type Availability } from './interaction.js';
 import type { Question, QuestionStore } from './state.js';
@@ -10,7 +12,9 @@ interface Props {
   store: QuestionStore;
   tools: HTMLDivElement | null;
   footer: HTMLDivElement | null;
-  revealMap: () => void;
+  drawer: 'assets' | 'controls' | 'closed';
+  mapError: boolean;
+  revealMap: (point?: ScreenPoint) => void;
 }
 
 const documentation = 'https://github.com/docouno/StrateGL/blob/main/docs/workbench.md';
@@ -43,6 +47,8 @@ function QuestionView({
   store,
   tools,
   footer,
+  drawer,
+  mapError,
   revealMap,
   lines,
   setLines,
@@ -54,14 +60,17 @@ function QuestionView({
   const layer = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const mounted = useRef(false);
+  const pointers = useRef<PointerObserver | null>(null);
   const commands = useRef<ReturnType<typeof connectQuestion> | null>(null);
   const save = useCallback(
-    (before: Question, patch: Partial<Question>) => {
-      // The command checked the selection and frame. The view and its
-      // installation can be revoked independently during those checks.
+    (before: Question, patch: Partial<Question>, confirm?: () => boolean) => {
+      if (!visit.ownsScene()) {
+        queueMicrotask(() => session.verifyVisit(visit));
+        return false;
+      }
       if (
-        !visit.canSave() ||
         !mounted.current ||
+        (confirm && !confirm()) ||
         store.read(visit.anchors.has).question !== before ||
         (!before.enabled && !patch.enabled)
       ) {
@@ -70,8 +79,19 @@ function QuestionView({
       setRecord(store.save({ ...before, ...patch }));
       return true;
     },
-    [store, visit],
+    [session, store, visit],
   );
+
+  // Scope pointer arbitration to this Shared corridors visit so other
+  // Workbench presets carry no global window click/pointer listeners.
+  useLayoutEffect(() => {
+    const observer = observePointers();
+    pointers.current = observer;
+    return () => {
+      pointers.current = null;
+      observer.dispose();
+    };
+  }, [visit]);
 
   useLayoutEffect(() => {
     const connection = enabled
@@ -79,6 +99,7 @@ function QuestionView({
           session,
           visit,
           layer.current!,
+          pointers.current!,
           { read: () => store.read(visit.anchors.has).question, save },
           revealMap,
           setAvailable,
@@ -96,8 +117,8 @@ function QuestionView({
   }, [enabled, revealMap, save, session, store, visit]);
 
   useLayoutEffect(() => {
-    commands.current?.display(question, lines, tools ? null : (footer?.closest('aside') ?? null));
-  });
+    commands.current?.display(question, lines, drawer === 'assets');
+  }, [question, lines, drawer, mapError]);
 
   // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
@@ -110,7 +131,11 @@ function QuestionView({
   function change(patch: Partial<Question>) {
     const before = store.read(visit.anchors.has).question;
     commands.current?.cancel();
-    if (visit.ownsScene() && save(before, patch)) {
+    if (!visit.ownsScene()) {
+      queueMicrotask(() => session.verifyVisit(visit));
+      return;
+    }
+    if (save(before, patch)) {
       setMessage('');
     }
   }
@@ -215,7 +240,7 @@ function QuestionView({
               >
                 Center
               </button>
-              <button aria-pressed={column} onClick={() => change({ column: !column })}>
+              <button data-active={column || undefined} onClick={() => change({ column: !column })}>
                 {column ? 'Return' : 'Column'}
               </button>
             </div>
@@ -273,19 +298,22 @@ function QuestionView({
   );
 
   const status = (
-    <div className="question-message" role="status" data-armed={available.mode ?? undefined}>
-      {message && (!footer || tools) && <span>{message}</span>}
+    <div className="question-message" data-armed={available.mode ?? undefined}>
+      {message && <span>{message}</span>}
       {warning === 'invalid' && <div role="alert">Invalid saved question. Edit to replace it.</div>}
       {warning === 'unavailable' && (
-        <div role="alert">
-          <span>Storage unavailable. </span>Edits may be lost on reload.
-        </div>
+        <div role="alert">Storage unavailable. Edits may be lost on reload.</div>
       )}
     </div>
   );
   return (
     <>
       {tools && createPortal(toolsView, tools)}
+      {enabled && (
+        <div className="question-live" role="status" aria-live="polite" aria-atomic="true">
+          {message}
+        </div>
+      )}
       {(enabled || (tools && warning)) && (footer ? createPortal(status, footer) : status)}
       {enabled && (
         <>

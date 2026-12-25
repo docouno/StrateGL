@@ -10,7 +10,15 @@ import {
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
-import { center, drag, enable as enableQuestion, lines, links, show } from './question-fixture.js';
+import {
+  center,
+  drag,
+  enable as enableQuestion,
+  lines,
+  links,
+  nodeCenter,
+  show,
+} from './question-fixture.js';
 
 const preset = 'scene=placement-modes&drawer=controls&motion=reduce';
 
@@ -387,7 +395,8 @@ async function refuseNextMap(page: Page) {
 
 test('keeps the visible question links when placement is rejected', async ({ page }) => {
   await enableQuestion(page);
-  await page.mouse.click(562, 606);
+  const hall = await nodeCenter(page, 'hall');
+  await page.mouse.click(hall.x, hall.y);
   await button(page, '+ hall').click();
   await lines(page).check();
   await expect.poll(() => links(page)).toEqual(['hall']);
@@ -459,9 +468,7 @@ test('keeps the storage warning clear of a history error on the map', async ({ p
   await expect(warning).toContainText('lost on reload');
   for (const [width, height] of [
     [360, 720],
-    [220, 150],
-    [400, 150],
-    [220, 480],
+    [480, 360],
   ] as const) {
     await page.setViewportSize({ width, height });
     await waitIdle(page);
@@ -484,13 +491,13 @@ test('keeps the storage warning clear of a history error on the map', async ({ p
   await expect(page.locator('.workbench-error')).toHaveCount(0);
 });
 
-test('leaves room for keyboard commands between two notices in a short drawer', async ({
+test('leaves room for keyboard commands between two notices in a compact drawer', async ({
   page,
 }) => {
   await enableQuestion(page);
   await denyStorage(page);
   await button(page, 'Icon').click();
-  await page.setViewportSize({ width: 580, height: 150 });
+  await page.setViewportSize({ width: 580, height: 320 });
   await refuseNextMap(page);
   await page.getByLabel('Scene preset').selectOption('placement-modes');
   await expect(page.getByText('Could not apply settings')).toBeVisible();

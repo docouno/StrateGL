@@ -1,4 +1,9 @@
-import { createViewportCamera, type CameraView, type FocusChangeEvent } from 'strategl';
+import {
+  createViewportCamera,
+  type CameraView,
+  type FocusChangeEvent,
+  type ScreenPoint,
+} from 'strategl';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
 import { within } from './anchors.js';
 import { samePose, type Presentation } from './presentation.js';
@@ -6,7 +11,6 @@ import { samePose, type Presentation } from './presentation.js';
 interface Destination {
   id: string;
   destination: CameraView;
-  label: string;
 }
 
 interface Attempt {
@@ -20,13 +24,12 @@ export function targetFocus(
   session: WorkbenchSession,
   visit: QuestionVisit,
   view: Presentation,
-  revealMap: () => void,
+  revealMap: (point?: ScreenPoint) => void,
   notify: (text: string) => void,
+  onPresentedFocus: () => void,
 ) {
   const { engine, surface } = session;
   const { interaction } = engine;
-  let lastFrame: number | undefined;
-  let lastFocus: string | null | undefined;
   let pending: Attempt | null = null;
   let flying = false;
   let shown: Destination | null = null;
@@ -50,7 +53,7 @@ export function targetFocus(
   function waitingHere({ initiator, waiting }: Attempt) {
     return (
       document.activeElement === initiator &&
-      waiting &&
+      waiting !== undefined &&
       waiting.movedTo === undefined &&
       engine.interaction.focusedId === waiting.from
     );
@@ -65,18 +68,10 @@ export function targetFocus(
     );
   }
 
-  function activeItem(label: string) {
-    const item = document.getElementById(surface.getAttribute('aria-activedescendant') ?? '');
-    return item &&
-      surface.contains(item.closest('[role="tree"]')) &&
-      item.getAttribute('role') === 'treeitem' &&
-      item.getAttribute('aria-label') === label &&
-      !item.hasAttribute('aria-labelledby') &&
-      !item.closest('[aria-hidden="true" i], [hidden], [inert]') &&
-      getComputedStyle(item).getPropertyValue('interactivity') !== 'inert' &&
-      item.checkVisibility({ visibilityProperty: true })
-      ? item
-      : null;
+  function activeItem() {
+    const activeId = surface.getAttribute('aria-activedescendant');
+    const item = activeId ? document.getElementById(activeId) : null;
+    return item !== null && surface.contains(item) ? item : null;
   }
 
   function advance(attempt: Attempt) {
@@ -91,13 +86,13 @@ export function targetFocus(
     if (!stats.idle || stats.detailTransition) {
       return;
     }
-    const { id, destination, label } = attempt.goal;
+    const { id, destination } = attempt.goal;
     const { initiator } = attempt;
     const point = visit.anchors.exact(frame, id);
     if (
       !point ||
       !visible() ||
-      !samePose(frame.camera, destination) ||
+      !samePose(frame.view, destination) ||
       !within(view.area(frame), point)
     ) {
       return fail(attempt);
@@ -109,30 +104,46 @@ export function targetFocus(
       view.read() === frame &&
       view.unchanged(frame) &&
       within(view.area(frame), point) &&
-      (!attempt.item || (view.exposed(frame, point) && activeItem(label) === attempt.item)) &&
+      (!attempt.item || (view.exposed(frame, point) && activeItem() === attempt.item)) &&
       pending === attempt &&
       engine.interaction.focusedId === id;
+
     if (!attempt.item) {
       // Until this attempt starts the transfer, even a move to the map
       // belongs to a later action.
       if (!waitingHere(attempt)) {
         return cancel();
       }
+      // Reject obstructions that closing the drawer cannot remove before
+      // mutating map focus or blurring the initiating control.
+      if (!view.exposed(frame, point, true)) {
+        return fail(attempt);
+      }
+      const previousFocus = attempt.waiting!.from;
       delete attempt.waiting;
       try {
         engine.interaction.setFocus(id);
-        const item = activeItem(label);
+        const item = activeItem();
         if (!item || !current() || document.activeElement !== initiator) {
           return fail(attempt);
         }
         attempt.item = item;
-        revealMap();
+        revealMap(view.client(frame, point));
+        // If a collapsed drawer or chrome still covers the target, restore
+        // the prior map focus without dropping keyboard focus from the button.
+        if (!current()) {
+          if (pending === attempt && engine.interaction.focusedId === id) {
+            engine.interaction.setFocus(previousFocus);
+          }
+          return fail(attempt);
+        }
         // A wide drawer stays open. Finish the button's blur before the
         // last check so a listener can veto the transfer in either layout.
         if (
           pending === attempt &&
           initiator instanceof HTMLElement &&
           initiator !== surface &&
+          initiator !== document.body &&
           document.activeElement === initiator
         ) {
           initiator.blur();
@@ -157,6 +168,7 @@ export function targetFocus(
     }
     pending = null;
     shown = attempt.goal;
+    onPresentedFocus();
     notify('Focused ' + id + '.');
   }
 
@@ -169,12 +181,10 @@ export function targetFocus(
     if (!frame || target?.kind !== 'node' || !visit.anchors.has(id)) {
       return fail(attempt);
     }
-    const paddingCss = Math.min(64, Math.min(frame.camera.widthCss, frame.camera.heightCss) / 4);
+    const paddingCss = Math.min(64, Math.min(frame.view.widthCss, frame.view.heightCss) / 4);
     const options = { paddingCss, durationMs: 0 };
-    const destination = createViewportCamera(frame.camera);
+    const destination = createViewportCamera(frame.view);
     destination.fitBounds(target.bounds, options);
-    // Shared corridors uses the default accessible names for unlabelled nodes.
-    const label = `Node ${id}, in ${target.containerId}`;
     // Finish reading the target before committing to this visit and request.
     if (!visible() || view.read() !== frame || pending !== attempt) {
       return fail(attempt);
@@ -182,7 +192,7 @@ export function targetFocus(
     if (!waitingHere(attempt)) {
       return cancel();
     }
-    attempt.goal = { id, destination, label };
+    attempt.goal = { id, destination };
     notify('Finding ' + id + '…');
     flying = true;
     try {
@@ -201,7 +211,6 @@ export function targetFocus(
   return {
     cancel,
     request(id: string) {
-      // A host measurement can itself issue a newer command.
       const attempt: Attempt = {
         initiator: document.activeElement,
         waiting: { from: interaction.focusedId },
@@ -216,42 +225,30 @@ export function targetFocus(
         start(attempt, id);
       }
     },
-    // Subscribers see committed focus before the optional focus event.
-    // That event can arrive late or be lost if a subscriber throws.
     interaction() {
-      const { frameId } = engine.getStats();
-      const { focusedId } = interaction;
-      const repeated = lastFrame === frameId && lastFocus === focusedId;
-      lastFrame = frameId;
-      lastFocus = focusedId;
       const waiting = pending?.waiting;
-      if (waiting) {
-        // A second publication of the same focus can hide a reset even
-        // when a subscriber also changed the selection or hover.
-        if (repeated) {
-          return cancel();
+      if (!waiting) {
+        return;
+      }
+      const { focusedId } = interaction;
+      if (waiting.movedTo !== undefined) {
+        if (focusedId !== waiting.movedTo) {
+          cancel();
         }
-        if (waiting.movedTo !== undefined) {
-          if (focusedId !== waiting.movedTo) {
-            cancel();
-          }
-        } else if (focusedId !== waiting.from) {
-          waiting.movedTo = focusedId;
-        }
+      } else if (focusedId !== waiting.from) {
+        waiting.movedTo = focusedId;
       }
     },
-    // Subscribers can see only the final state of a move and a reset.
-    // Follow the transition out of our starting point, ignoring a late
-    // event for the focus we already had when this command started.
     focusChanged(this: void, { source, previous, next }: FocusChangeEvent) {
-      if (pending?.waiting?.from !== (previous?.id ?? null)) {
+      const waiting = pending?.waiting;
+      if (!waiting || waiting.from !== (previous?.id ?? null)) {
         return;
       }
       const to = next?.id ?? null;
-      if (source !== 'scene' && to !== pending.waiting.from) {
+      if (source !== 'scene' && to !== waiting.from) {
         cancel();
-      } else if (pending.waiting.movedTo === to) {
-        pending.waiting = { from: to };
+      } else if (waiting.movedTo === to) {
+        pending!.waiting = { from: to };
       }
     },
     presented() {
