@@ -12,6 +12,7 @@ import {
   createInteractionControllerWithLifetime,
   dispatchInput,
   getHighlightTargets,
+  getNativeInput,
   subscribeHighlightChanges,
   type HighlightTarget,
   type HoverChangeEvent,
@@ -791,3 +792,109 @@ test(
     snapshots.mockRestore();
   },
 );
+
+test('resets recorded hover when a queued non-pointer controlled hover recovers or fails during drain', () => {
+  const source = field(12);
+  const validated = validateSceneSnapshot(source, { collectTargets: true, buildRouting: true });
+  const placement = createPlacement(validated, 'base');
+  const geometry = createPlacementGeometry(validated, placement);
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 1.5,
+    centerV: 1.5,
+    widthCss: 100,
+    heightCss: 100,
+    zoom: 32,
+  });
+  const hit0 = pick({
+    world,
+    camera,
+    snapshot: geometry.snapshot,
+    index: geometry.index,
+    xCss: 50,
+    yCss: 50,
+  });
+  if (hit0.kind !== 'node') {
+    throw new Error('Expected node hit');
+  }
+
+  // Case A: stale non-pointer controlled applyHoverHit hits recoverHover,
+  // decrementing queuedControlledHovers and clearing the recorded proposal.
+  let hitCurrent = true;
+  let throwOnSelect = false;
+  const recordedA: (string | null | undefined)[] = [];
+  const hoverCallsA: (string | null)[] = [];
+  let queuedA = false;
+  const a = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          if (throwOnSelect) {
+            throw new Error('later boom');
+          }
+        },
+        onHoverChange(event) {
+          hoverCallsA.push(event.next?.id ?? null);
+        },
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => hitCurrent,
+    (id) => recordedA.push(id),
+  );
+  getNativeInput(a.controller).hover.pending = true;
+  a.controller.subscribe(() => {
+    if (!queuedA) {
+      queuedA = true;
+      a.controller.applyHoverHit(hit0, 'programmatic');
+      hitCurrent = false;
+    }
+  });
+  a.controller.select('0');
+  expect(queuedA).toBe(true);
+  expect(hoverCallsA).toEqual([]);
+  expect(recordedA).toEqual(['0', undefined]);
+  // Verify queuedControlledHovers was decremented to 0: a subsequent failing drain
+  // with no queued controlled hover must not spuriously call recordHover(undefined).
+  throwOnSelect = true;
+  expect(() => a.controller.select('1')).toThrow('later boom');
+  expect(recordedA).toEqual(['0', undefined]);
+
+  // Case B: a throwing earlier event in drain drops a queued non-pointer controlled hover
+  // and resets recorded hover via queuedControlledHovers > 0.
+  const recordedB: (string | null | undefined)[] = [];
+  const hoverCallsB: (string | null)[] = [];
+  let queuedB = false;
+  const b = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom');
+        },
+        onHoverChange(event) {
+          hoverCallsB.push(event.next?.id ?? null);
+        },
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    (id) => recordedB.push(id),
+  );
+  getNativeInput(b.controller).hover.pending = true;
+  b.controller.subscribe(() => {
+    if (!queuedB) {
+      queuedB = true;
+      b.controller.setHover('1', 'programmatic');
+    }
+  });
+  expect(() => b.controller.select('0')).toThrow('selection boom');
+  expect(queuedB).toBe(true);
+  expect(hoverCallsB).toEqual([]);
+  expect(recordedB).toEqual(['1', undefined]);
+});

@@ -1245,6 +1245,11 @@ export function createInteractionControllerWithLifetime(
       if (pendingHoverProposal === event) {
         pendingHoverProposal = undefined;
         recordHover?.(undefined);
+      } else if (!replacesHoverProposal(event.source)) {
+        if (queuedControlledHovers > 0) {
+          queuedControlledHovers--;
+        }
+        recordHover?.(undefined);
       }
     } else if (
       hoveredTarget === event.next ||

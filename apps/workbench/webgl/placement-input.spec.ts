@@ -3855,12 +3855,12 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     const { engine, canvas, gl, step } = window.runtimeLab;
     const surface = canvas.parentElement!;
     const rect = surface.getBoundingClientRect();
-    const b2 = engine.interaction.getTarget('n2')!.bounds;
-    const p2Proj = engine.project((b2.minU + b2.maxU) / 2, (b2.minV + b2.maxV) / 2, 0, {
+    const b1 = engine.interaction.getTarget('n1')!.bounds;
+    const p1Proj = engine.project((b1.minU + b1.maxU) / 2, (b1.minV + b1.maxV) / 2, 0, {
       x: 0,
       y: 0,
     });
-    const p2 = { x: rect.left + p2Proj.x, y: rect.top + p2Proj.y };
+    const p1 = { x: rect.left + p1Proj.x, y: rect.top + p1Proj.y };
     const realLost = gl.isContextLost.bind(gl);
     let lostCalls = 0;
     let injectedLeave = false;
@@ -3899,14 +3899,16 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     step();
     const hoverAfterLeave = engine.interaction.hoveredId;
 
-    // Now test reentrant pointermove (advances hoverSample without pointerleave) inside refreshHover().
+    // Now test reentrant pointermove (advances hoverSample without pointerleave) inside refreshHover()
+    // right after outer resolve('displayed') has already found 'n0' (Call 5 is options.canResolve()).
+    // Move to a third distinct node 'n1' (previous hover was 'n2', outer target is 'n0').
     lostCalls = 0;
     let injectedMove = false;
     Object.defineProperty(gl, 'isContextLost', {
       configurable: true,
       value() {
         lostCalls++;
-        if (!injectedMove && lostCalls === 2) {
+        if (!injectedMove && lostCalls === 5) {
           injectedMove = true;
           delete (gl as unknown as Record<string, unknown>).isContextLost;
           surface.dispatchEvent(
@@ -3916,8 +3918,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
               pointerId: 1,
               pointerType: 'mouse',
               isPrimary: true,
-              clientX: p2.x,
-              clientY: p2.y,
+              clientX: p1.x,
+              clientY: p1.y,
             }),
           );
         }
@@ -3948,7 +3950,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     injectedLeave: true,
     hoverAfterLeave: 'n2',
     injectedMove: true,
-    hoverAfterMove: 'n2',
+    hoverAfterMove: 'n1',
   });
 
   // 4. Reentrant pointermove inside surface.getBoundingClientRect() during exposed() (sourceVisible in isometric)
@@ -4463,6 +4465,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     );
     const proposals: (string | null)[] = [];
     let declineN1 = false;
+    let deferSyncN1 = false;
     let overrideN1With: string | null | undefined;
     let previewHook: (() => void) | null = null;
     const local = api.mount(box, {
@@ -4477,6 +4480,9 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
             const next = overrideN1With;
             overrideN1With = undefined;
             local.interaction.setHover(next);
+          } else if (deferSyncN1 && id === 'n1') {
+            // Simulate async React useEffect syncing the stale proposal after renderFrame's finally.
+            queueMicrotask(() => local.interaction.sync({ hover: id }));
           } else if (declineN1 && id === 'n1') {
             local.interaction.sync({ hover: null });
           } else {
@@ -4764,6 +4770,251 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         proposals: [...proposals],
       };
 
+      // 7h. Async microtask sync({ hover: 'n1' }) after mid-draw pointermove (and across an interrupted
+      // retry frame where discardHover runs) still probes 'n2' because staleHoverSample tracks the sample.
+      local.setScene(localScene, {
+        placement: {
+          baseKey: 'stale-proposal-2',
+          canMove: () => true,
+          onPreview() {
+            previewHook?.();
+          },
+        },
+      });
+      step();
+      local.interaction.sync({ hover: null });
+      surface.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 101,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p0.x,
+          clientY: p0.y,
+        }),
+      );
+      local.interaction.sync({ hover: null });
+      proposals.length = 0;
+      declineN1 = false;
+      deferSyncN1 = true;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          buttons: 1,
+          pointerId: 101,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      const realDrawAsync = gl.drawArraysInstanced.bind(gl);
+      let movedMidDrawAsync = false;
+      Object.defineProperty(gl, 'drawArraysInstanced', {
+        configurable: true,
+        value(...args: Parameters<typeof realDrawAsync>) {
+          if (!movedMidDrawAsync) {
+            movedMidDrawAsync = true;
+            delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                pointerId: 101,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: p2.x,
+                clientY: p2.y,
+              }),
+            );
+          }
+          return realDrawAsync(...args);
+        },
+      });
+      step();
+      delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+      // Interrupt Frame 2 (!committedFrame -> discardHover()) before flushing the async microtask sync.
+      let interruptedFrame2 = false;
+      Object.defineProperty(gl, 'drawArraysInstanced', {
+        configurable: true,
+        value(...args: Parameters<typeof realDrawAsync>) {
+          if (!interruptedFrame2) {
+            interruptedFrame2 = true;
+            delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+            local.setTheme('light', false);
+          }
+          return realDrawAsync(...args);
+        },
+      });
+      step();
+      delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
+      // Flush microtask (simulating React useEffect syncing the stale 'n1' proposal).
+      await Promise.resolve();
+      deferSyncN1 = false;
+      local.setTheme('dark', false);
+      step();
+      const asyncStaleSync = {
+        movedMidDrawAsync,
+        interruptedFrame2,
+        proposals: [...proposals],
+        hover: local.interaction.hoveredId,
+      };
+      local.placement!.cancel();
+      step();
+
+      // 7i. No-op controlled sync inside onPreview during pointerleave, rejected pointermove,
+      // blur, and pointercancel does not prematurely settle the pointer exit.
+      const exitResults: Record<string, string | null> = {};
+      for (const trigger of ['pointerleave', 'rejectedMove', 'blur', 'pointercancel'] as const) {
+        surface.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 102,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: p3.x,
+            clientY: p3.y,
+          }),
+        );
+        step();
+        if (trigger === 'pointercancel') {
+          surface.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              buttons: 1,
+              pointerId: 103,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: p0.x,
+              clientY: p0.y,
+            }),
+          );
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              buttons: 1,
+              pointerId: 103,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: p3.x,
+              clientY: p3.y,
+            }),
+          );
+          step();
+        } else {
+          local.placement!.begin('n0');
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 102,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: p3.x,
+              clientY: p3.y,
+            }),
+          );
+          step();
+        }
+        const currentHover = local.interaction.hoveredId;
+        previewHook = () => {
+          local.interaction.sync({ hover: currentHover });
+        };
+        if (trigger === 'pointerleave') {
+          surface.dispatchEvent(
+            new PointerEvent('pointerleave', {
+              bubbles: false,
+              pointerId: 102,
+              pointerType: 'mouse',
+            }),
+          );
+        } else if (trigger === 'rejectedMove') {
+          const ev = new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 102,
+            pointerType: 'mouse',
+            isPrimary: true,
+            clientX: p3.x,
+            clientY: p3.y,
+          });
+          ev.preventDefault();
+          surface.dispatchEvent(ev);
+        } else if (trigger === 'blur') {
+          surface.dispatchEvent(new FocusEvent('blur'));
+        } else {
+          surface.dispatchEvent(
+            new PointerEvent('pointercancel', {
+              bubbles: true,
+              pointerId: 103,
+              pointerType: 'mouse',
+            }),
+          );
+        }
+        previewHook = null;
+        step();
+        exitResults[trigger] = local.interaction.hoveredId;
+        local.placement!.cancel();
+        step();
+      }
+
+      // 7j. Fresh pointermove at the exact same coordinates after setHover while armed
+      // still re-probes when onPreview calls no-op sync.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 104,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      step();
+      local.interaction.setHover('n0');
+      proposals.length = 0;
+      local.placement!.begin('n0');
+      let sameCoordNoOp = false;
+      previewHook = () => {
+        if (!sameCoordNoOp) {
+          sameCoordNoOp = true;
+          local.interaction.sync({ hover: 'n0' });
+        }
+      };
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 104,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      previewHook = null;
+      step();
+      const sameCoordReprobe = {
+        sameCoordNoOp,
+        proposals: [...proposals],
+        hover: local.interaction.hoveredId,
+      };
+      local.placement!.cancel();
+      step();
+
       return {
         acceptStale,
         declineFromNonNull,
@@ -4772,6 +5023,9 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         offlineExitAfterNoOpSync,
         pointerSupersede,
         programmaticSupersede,
+        asyncStaleSync,
+        exitResults,
+        sameCoordReprobe,
       };
     } finally {
       surface.setPointerCapture = realSet;
@@ -4789,5 +5043,22 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     offlineExitAfterNoOpSync: { proposals: [null], hover: null },
     pointerSupersede: { beforeMoveProposals: [], hover: 'n1', proposals: ['n1'] },
     programmaticSupersede: { hover: 'n1', proposals: ['n1'] },
+    asyncStaleSync: {
+      movedMidDrawAsync: true,
+      interruptedFrame2: true,
+      proposals: ['n1', 'n2'],
+      hover: 'n2',
+    },
+    exitResults: {
+      pointerleave: null,
+      rejectedMove: null,
+      blur: null,
+      pointercancel: null,
+    },
+    sameCoordReprobe: {
+      sameCoordNoOp: true,
+      proposals: ['n3'],
+      hover: 'n3',
+    },
   });
 });

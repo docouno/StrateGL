@@ -201,6 +201,100 @@ it('rolls back publishCatalog when commitSceneChunks throws online or nested', (
   }
 });
 
+it('routes nested offline commitSceneChunks through publishCatalog without mid-update or stale publishes', () => {
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => true,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    expect(backend.state).toBe('lost');
+    const events: string[] = [];
+
+    // 1. Nested offline commit defers inner publish until outer finishes and drops superseded outer publish.
+    backend.commitSceneChunks(
+      () => {
+        events.push('outer:start:' + backend.hasBindings());
+        backend.commitSceneChunks(
+          () => {
+            events.push('inner:body:' + backend.hasBindings());
+          },
+          false,
+          (online) => events.push('inner:publish:' + online),
+        );
+        events.push('outer:after-inner:' + backend.hasBindings());
+      },
+      false,
+      (online) => events.push('outer:publish:' + online),
+    );
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual([
+      'outer:start:true',
+      'inner:body:true',
+      'outer:after-inner:true',
+      'inner:publish:false',
+    ]);
+
+    // 2. Throwing nested offline commit rolls back publishCatalog to outer publish.
+    events.length = 0;
+    backend.commitSceneChunks(
+      () => {
+        expect(() =>
+          backend.commitSceneChunks(
+            () => {
+              throw new Error('offline inner boom');
+            },
+            false,
+            () => events.push('inner:failed'),
+          ),
+        ).toThrow('offline inner boom');
+      },
+      false,
+      (online) => events.push('outer:publish:' + online),
+    );
+    expect(events).toEqual(['outer:publish:false']);
+
+    // 3. Standalone throwing offline commit publishes nothing.
+    events.length = 0;
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          throw new Error('offline standalone boom');
+        },
+        false,
+        () => events.push('standalone:failed'),
+      ),
+    ).toThrow('offline standalone boom');
+    expect(events).toEqual([]);
+
+    // 4. Outer throw after a committed inner offline update still drains inner publish while preserving outer error.
+    events.length = 0;
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          backend.commitSceneChunks(
+            () => {},
+            false,
+            (online) => events.push('committed-inner:' + online),
+          );
+          throw new Error('outer after inner boom');
+        },
+        false,
+        () => events.push('outer:stale'),
+      ),
+    ).toThrow('outer after inner boom');
+    expect(backend.hasBindings()).toBe(false);
+    expect(events).toEqual(['committed-inner:false']);
+  } finally {
+    backend.dispose();
+  }
+});
+
 // Hold the context lost so lifecycle tests never need a drawing surface.
 function container(): HTMLElement {
   class Element extends EventTarget {

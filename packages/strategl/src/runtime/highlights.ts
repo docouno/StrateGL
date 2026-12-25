@@ -889,7 +889,6 @@ export function createHighlights(
         isoShapes: new Map(),
       };
       entries.set(target.id, entry);
-      forgetEstimate(target.id);
     }
     return entry;
   }
@@ -1257,7 +1256,26 @@ export function createHighlights(
       if (existing?.debugRows === 0) {
         return offset;
       }
-      entry = existing ?? upsert(target);
+      let rows: number | undefined;
+      if (!existing) {
+        const activeDebug = debug;
+        const beforeDebug = debugRevision;
+        const before = revision;
+        rows = gridDebugRows(placement(target), field.contact.radiusWorld, activeDebug);
+        if (
+          rows === 0 ||
+          disposed ||
+          revision !== before ||
+          debugRevision !== beforeDebug ||
+          (targets && targets.get(target.id) !== target)
+        ) {
+          return offset;
+        }
+      }
+      entry = existing ?? entries.get(target.id) ?? upsert(target);
+      if (rows !== undefined) {
+        entry.debugRows = rows;
+      }
       if (editable) {
         entry.debugFrame = debugPass;
       }
@@ -1510,10 +1528,14 @@ export function createHighlights(
       }
       let visited = false;
       if (!disposed && remaining > 0) {
-        const fits =
-          layer !== 'debug' ||
-          ((debug.ports || debug.footprint || debug.origin) &&
-            visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
+        let fits = true;
+        if (layer === 'debug') {
+          const needed =
+            debug.ports || debug.footprint || debug.origin
+              ? visitLod(view, mode, visibleGround, layer, undefined, 0)
+              : 0;
+          fits = needed > 0 && needed <= remaining;
+        }
         if (
           fits &&
           !disposed &&

@@ -3271,6 +3271,122 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     local8.dispose();
     box8.remove();
 
+    // 9. Offline post-draw setWorldPack flushes committed ARIA and subscribers immediately.
+    const box9 = makeBox();
+    const s9 = makeScene(214);
+    const local9 = api.mount(box9, {
+      scene: s9,
+      viewMode: 'plan',
+      placement: { baseKey: 'offline-post-draw-pack', canMove: () => true },
+    });
+    const gl9 = box9.querySelector('canvas')!.getContext('webgl2')!;
+    const ext9 = gl9.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local9.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    step();
+    local9.interaction.setFocus('n0');
+    step();
+    const before9 = local9.getStats().frameId;
+    const moved9 = local9.placement!.move('n0', {
+      explicitContainerId: 'root',
+      localU: 1,
+      localV: 3,
+    });
+    let subs9 = 0;
+    const stop9 = local9.interaction.subscribe(() => {
+      subs9++;
+    });
+    const realLost9 = gl9.isContextLost.bind(gl9);
+    let switchedOffline9 = false;
+    Object.defineProperty(gl9, 'isContextLost', {
+      configurable: true,
+      value() {
+        if (!switchedOffline9 && local9.getStats().frameId > before9) {
+          switchedOffline9 = true;
+          delete (gl9 as unknown as Record<string, unknown>).isContextLost;
+          ext9.loseContext();
+          local9.setWorldPack(api.Prisms);
+        }
+        return realLost9();
+      },
+    });
+    step();
+    delete (gl9 as unknown as Record<string, unknown>).isContextLost;
+    const active9 = box9.querySelector('[aria-activedescendant]');
+    const pos9 = active9
+      ? Number(
+          document
+            .getElementById(active9.getAttribute('aria-activedescendant')!)
+            ?.getAttribute('aria-posinset'),
+        )
+      : null;
+    stop9();
+    local9.dispose();
+    box9.remove();
+
+    // 10. Direct loseContext() inside onInstall (without nested setWorldPack) flushes offline ARIA
+    // once and withholds online subscribers until context restoration.
+    const box10 = makeBox();
+    const s10a = makeScene(215);
+    const s10b = makeScene(216);
+    let tag10 = 'A';
+    const order10: string[] = [];
+    const local10 = api.mount(box10, {
+      scene: s10a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag10}:${target.id}`;
+          if (tag10 === 'B') {
+            order10.push('describe:' + text);
+          }
+          return text;
+        },
+      },
+    });
+    const gl10 = box10.querySelector('canvas')!.getContext('webgl2')!;
+    const ext10 = gl10.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local10.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    local10.interaction.setFocus('n0');
+    local10.interaction.subscribe(() => {
+      if (tag10 === 'B') {
+        order10.push('subscriber');
+      }
+    });
+    tag10 = 'B';
+    local10.setScene(s10b, {
+      placement: {
+        baseKey: 'direct-lost-on-install',
+        canMove: () => true,
+        onInstall() {
+          order10.push('onInstall:start');
+          local10.interaction.setFocus('n1');
+          ext10.loseContext();
+          order10.push('onInstall:end');
+        },
+      },
+    });
+    const order10BeforeRestore = [...order10];
+    const label10BeforeRestore = activeLabel(box10);
+    for (let i = 0; i < 60 && local10.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    ext10.restoreContext();
+    for (let i = 0; i < 60 && local10.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    const order10AfterRestore = [...order10];
+    local10.dispose();
+    box10.remove();
+
     return {
       calls1,
       label1,
@@ -3296,6 +3412,13 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
       label7Online,
       swapped8,
       calls8,
+      moved9Ok: moved9.ok,
+      switchedOffline9,
+      subs9,
+      pos9,
+      order10BeforeRestore,
+      label10BeforeRestore,
+      order10AfterRestore,
     };
   });
   expect(result).toEqual({
@@ -3323,5 +3446,18 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     label7Online: 'C:n1',
     swapped8: true,
     calls8: ['S8:n0'],
+    moved9Ok: true,
+    switchedOffline9: true,
+    subs9: 1,
+    pos9: 2,
+    order10BeforeRestore: ['onInstall:start', 'onInstall:end', 'describe:B:n1'],
+    label10BeforeRestore: 'B:n1',
+    order10AfterRestore: [
+      'onInstall:start',
+      'onInstall:end',
+      'describe:B:n1',
+      'describe:B:n1',
+      'subscriber',
+    ],
   });
 });

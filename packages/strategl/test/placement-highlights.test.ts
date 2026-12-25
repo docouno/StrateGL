@@ -664,3 +664,94 @@ test('retains debug markers and hover cost estimates when editable LOD hover exc
 
   highlights.dispose();
 });
+
+test('skips empty debug entries and retains hover estimates for portless nodes under tight editable LOD budget', () => {
+  const layout = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 12 }, (_, index) => ({
+        id: 'n' + index,
+        containerId: 'root',
+        ...(index === 0
+          ? { ports: [{ id: 'out', u: 1, v: 0.5, z: 0.5, side: 'uMax' as const }] }
+          : {}),
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 1 },
+  );
+  const source = packScene(layout);
+  let reads7 = 0;
+  const instrumented: SceneSnapshot = {
+    ...source,
+    nodes: source.nodes.map((node, index) =>
+      index === 7
+        ? {
+            ...node,
+            get attributes() {
+              reads7++;
+              return node.attributes;
+            },
+          }
+        : node,
+    ),
+  };
+  const view = {
+    detailAt: () => 'full' as const,
+    targets: {
+      visible: () => true,
+      slots: instrumented.nodes.map((_, i) => i + 1),
+      unsupported: false,
+      parent: () => -1,
+    },
+  };
+  const visibleGround = () => [];
+
+  // Part A: all visible highlighted targets are portless (needed === 0) with debug.ports=true.
+  const onlyPortless = createInteractionController({
+    snapshot: instrumented,
+    defaultHover: 'n7',
+  });
+  const recA = record(instrumented, true, true);
+  recA.highlights.setDebug({ footprint: false, ports: true, origin: false });
+  recA.highlights.sync(onlyPortless.getHighlights());
+  const outA1: string[] = [];
+  expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outA1, 0, 3)).toBe(0);
+  expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outA1, 0, 3)).toBe(0);
+  expect(recA.chunks.size).toBe(0);
+  const readsAfterA1 = reads7;
+  const outA2: string[] = [];
+  expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outA2, 0, 3)).toBe(0);
+  // Frame 2 hover hits the cached isometric estimate without recomputing placement/silhouette.
+  expect(reads7).toBe(readsAfterA1);
+  expect(recA.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outA2, 0, 3)).toBe(0);
+  expect(recA.chunks.size).toBe(0);
+  expect(recA.calls.uploads).toBe(0);
+  expect(recA.calls.released).toBe(0);
+  recA.highlights.dispose();
+
+  // Part B: n0 has a port (needed > 0) while hovered n7 is portless and exceeds hover budget.
+  reads7 = 0;
+  const mixed = createInteractionController({
+    snapshot: instrumented,
+    defaultSelection: ['n0'],
+    defaultHover: 'n7',
+  });
+  const recB = record(instrumented, true, true);
+  recB.highlights.setDebug({ footprint: false, ports: true, origin: false });
+  recB.highlights.sync(mixed.getHighlights());
+  const outB1: string[] = [];
+  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB1, 0, 3)).toBe(0);
+  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outB1, 0, 3)).toBe(1);
+  const uploadsAfterB1 = recB.calls.uploads;
+  const releasesAfterB1 = recB.calls.released;
+  const readsAfterB1 = reads7;
+  const outB2: string[] = [];
+  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'hover', outB2, 0, 3)).toBe(0);
+  expect(reads7).toBe(readsAfterB1);
+  expect(recB.highlights.appendLod(view, 'isometric', visibleGround, 'debug', outB2, 0, 3)).toBe(1);
+  expect(recB.calls.uploads).toBe(uploadsAfterB1);
+  expect(recB.calls.released).toBe(releasesAfterB1);
+  recB.highlights.dispose();
+});

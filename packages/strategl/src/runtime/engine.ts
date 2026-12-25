@@ -14,6 +14,7 @@ import {
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
 import {
+  awaitingScene,
   createInteractionControllerWithLifetime,
   getHighlightTargets,
   subscribeHighlightChanges,
@@ -993,16 +994,11 @@ export function installEngine(
   let pendingInstall:
     | {
         readonly editor: PlacementEditor;
-        readonly deliver: (onOffline?: () => void) => void;
+        readonly deliver: () => void;
       }
     | undefined;
   let offlineAriaPending = false;
-  let installing:
-    | {
-        readonly editor: PlacementEditor;
-        offline: boolean;
-      }
-    | undefined;
+  let installingEditor: PlacementEditor | undefined;
 
   function sameSceneOrPlacement(a: SceneBinding | null, b: SceneBinding | null): boolean {
     return (
@@ -1014,34 +1010,34 @@ export function installEngine(
     );
   }
 
-  function flushPendingInstall(onOffline?: () => void): void {
+  function flushPendingInstall(): void {
     const pending = pendingInstall;
     if (!pending) {
       return;
     }
     pendingInstall = undefined;
     if (!disposed && !backendFailed() && placement.editor === pending.editor) {
-      pending.deliver(onOffline);
+      pending.deliver();
     }
   }
 
   function publishPendingScene(expected: SceneBinding | null = scene, publish?: () => void): void {
     const active = publish ?? presentation?.publishScene;
     if (active) {
-      let downgradedOffline = false;
-      runBoth(
-        () => flushPendingInstall(() => (downgradedOffline = true)),
-        () => {
+      const hadInstall = pendingInstall !== undefined;
+      runBoth(flushPendingInstall, () => {
+        if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
+          const online = !hadInstall || (backend?.state === 'ready' && !backend.contextLost);
           if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
             offlineAriaPending = false;
-            if (downgradedOffline) {
-              presentation?.flush();
-            } else {
+            if (online) {
               active();
+            } else {
+              presentation?.flush();
             }
           }
-        },
-      );
+        }
+      });
     } else {
       flushPendingInstall();
     }
@@ -2073,7 +2069,18 @@ export function installEngine(
           failure = { error };
         }
       }
-      if (presentation === committedPresentation && scene === binding) {
+      // An online post-draw pack switch defers flush until the new pack draws;
+      // an offline switch has no pending draw and must finish publishing now.
+      const flushOfflinePack =
+        scene !== binding &&
+        scene?.snapshot === binding.snapshot &&
+        !awaitingScene(controller!) &&
+        (renderer.state !== 'ready' || renderer.contextLost);
+      if (
+        presentation === committedPresentation &&
+        (scene === binding ||
+          (flushOfflinePack && scene?.snapshot === binding.snapshot && !awaitingScene(controller!)))
+      ) {
         try {
           committedPresentation.flush();
         } catch (error) {
@@ -2148,8 +2155,8 @@ export function installEngine(
       }
       if (!committedFrame) {
         placer?.discard();
+        input?.discardHover();
       }
-      input?.discardHover();
       if (nextMap && staging === nextMap) {
         // A text-only interruption leaves immutable pages valid for the retry.
         const keepPages =
@@ -2601,7 +2608,7 @@ export function installEngine(
       scene?.kind === 'explicit' &&
       scene.snapshot === next.snapshot &&
       (!installed || placement.editor === installed);
-    function deliverInstalled(onOffline?: () => void): void {
+    function deliverInstalled(): void {
       if (
         delivered ||
         !bound ||
@@ -2616,16 +2623,12 @@ export function installEngine(
       if (pendingInstall?.editor === installed) {
         pendingInstall = undefined;
       }
-      const previousInstalling = installing;
-      const activeInstall = { editor: installed, offline: false };
-      installing = activeInstall;
+      const previousInstalling = installingEditor;
+      installingEditor = installed;
       try {
         next.placementOptions?.onInstall?.(installed);
       } finally {
-        installing = previousInstalling;
-        if (activeInstall.offline) {
-          onOffline?.();
-        }
+        installingEditor = previousInstalling;
       }
     }
 
@@ -2790,10 +2793,11 @@ export function installEngine(
         },
         false,
         (online) => {
-          if (changingPack && installing && placement.editor === installing.editor) {
-            if (!online) {
-              installing.offline = true;
-            }
+          if (
+            changingPack &&
+            installingEditor !== undefined &&
+            placement.editor === installingEditor
+          ) {
             return;
           }
           if (online) {
@@ -3103,7 +3107,7 @@ export function installEngine(
             const renderer = backend;
             return (
               !renderer ||
-              (installing !== undefined && placement.editor === installing.editor) ||
+              (installingEditor !== undefined && placement.editor === installingEditor) ||
               renderer.hasBindings() ||
               (renderer.state === 'ready' && !renderer.contextLost)
             );

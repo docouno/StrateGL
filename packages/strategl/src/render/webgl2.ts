@@ -176,6 +176,7 @@ function createBackend(
   let viewNumber = 0;
   let batchingSceneChunks = false;
   let batchedGpuOps = false;
+  let offlineCommitDepth = 0;
   let bindingOwner: WebGLRenderer | null = null;
   let deferred: GpuUpdate[] | undefined;
   let publishCatalog: ((online: boolean) => void) | undefined;
@@ -685,25 +686,51 @@ function createBackend(
   ): void {
     const active = renderer;
     const previousPublish = publishCatalog;
-    const registered = Boolean(
-      publish &&
-      canUpdate() &&
-      (bindingOwner || batchingSceneChunks || (state === 'ready' && active)),
-    );
+    const registered = Boolean(publish && canUpdate());
     if (registered) {
       publishCatalog = publish;
     }
     if (bindingOwner || state !== 'ready' || !active) {
+      const offline = !bindingOwner && !batchingSceneChunks;
+      if (offline) {
+        offlineCommitDepth++;
+      }
+      let failed = false;
+      let primary: unknown;
       try {
         batchSceneChunks(update, onlyIfMutated);
       } catch (error) {
+        failed = true;
+        primary = error;
         if (registered && publishCatalog === publish) {
           publishCatalog = previousPublish;
         }
-        throw error;
+      } finally {
+        if (offline) {
+          offlineCommitDepth--;
+        }
       }
-      if (!bindingOwner && !batchingSceneChunks && publish && canUpdate()) {
-        publish(false);
+      if (
+        offline &&
+        offlineCommitDepth === 0 &&
+        !bindingOwner &&
+        !batchingSceneChunks &&
+        publishCatalog
+      ) {
+        const flush = publishCatalog;
+        publishCatalog = undefined;
+        if (canUpdate()) {
+          try {
+            flush(state === 'ready' && !context.isContextLost() && renderer !== null);
+          } catch (error) {
+            if (!failed) {
+              throw error;
+            }
+          }
+        }
+      }
+      if (failed) {
+        throw primary;
       }
       return;
     }
@@ -794,7 +821,7 @@ function createBackend(
 
   const scene = {
     hasBindings() {
-      return bindingOwner !== null;
+      return bindingOwner !== null || offlineCommitDepth > 0;
     },
     didEnterResolve() {
       return enteredResolve;
