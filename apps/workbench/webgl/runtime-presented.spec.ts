@@ -318,6 +318,48 @@ test('supports wrapped WebGL2 contexts without illegal invocation errors', async
   expect(result.hit).toMatchObject({ kind: 'node', id: 'test-0' });
 });
 
+test('rejects presented reads when a wrapped isContextLost mutates the engine', async ({
+  page,
+}) => {
+  for (const mutation of ['clear', 'dispose', 'patch'] as const) {
+    await runtimePage(page, { manual: true });
+    await page.evaluate(() => {
+      const { mount, layout, scene, pack } = window.runtimeLab;
+      const engine = mount({
+        scene: layout.packScene(scene()),
+        worldPack: pack(),
+        viewMode: 'isometric',
+        lod: { maxInstances: 64 },
+      });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 128 }, 0);
+    });
+    await startFrames(page);
+    const result = await page.evaluate((mutation) => {
+      const { engine, gl } = window.runtimeLab;
+      const view = engine.getPresentedCamera()!;
+      const point = engine.project(1.5, 1.5, 0.5, { x: 0, y: 0 });
+      const orig = gl.isContextLost.bind(gl);
+      let fired = false;
+      gl.isContextLost = () => {
+        gl.isContextLost = orig;
+        fired = true;
+        if (mutation === 'clear') {
+          engine.setScene(null);
+        } else if (mutation === 'dispose') {
+          engine.dispose();
+        } else {
+          engine.patchAttribute('test-0', 'metric', 1);
+        }
+        return false;
+      };
+      const hit = engine.pickPresented(view.frameId, point.x, point.y);
+      const after = engine.getPresentedCamera();
+      return { fired, hit, after };
+    }, mutation);
+    expect(result, mutation).toEqual({ fired: true, hit: null, after: null });
+  }
+});
+
 test('rejects isometric pickPresented when an attribute getter mutates the engine', async ({
   page,
 }) => {

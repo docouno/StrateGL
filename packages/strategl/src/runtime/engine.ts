@@ -1899,7 +1899,7 @@ export function installEngine(
     );
   }
 
-  function presentedIntact(binding: SceneBinding, frameId: number): boolean {
+  function presentedStateIntact(binding: SceneBinding, frameId: number): boolean {
     return (
       shown &&
       shownShape === shapeRevision &&
@@ -1907,9 +1907,18 @@ export function installEngine(
       scene === binding &&
       frameId === sample.frameId &&
       backend?.state === 'ready' &&
-      !backend.contextLost &&
-      !regions?.targets.unsupported
+      !regions?.targets.unsupported &&
+      camera.widthCss === presented.widthCss &&
+      camera.heightCss === presented.heightCss
     );
+  }
+
+  function presentedIntact(binding: SceneBinding, frameId: number): boolean {
+    if (!presentedStateIntact(binding, frameId)) {
+      return false;
+    }
+    // Re-check ownership and size after the external WebGL context query.
+    return !backend!.contextLost && presentedStateIntact(binding, frameId);
   }
 
   function presentedScene(frameId: number): SceneBinding | null {
