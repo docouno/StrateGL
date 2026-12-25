@@ -490,3 +490,77 @@ test('LOD SceneSnapshot distinguishes summary vs open containers and peak vs exa
     representation: 'peak',
   });
 });
+
+test('queryPresentedObjectsInRect preserves matches under Float64 subCenter rounding at large Floating Origins', () => {
+  const originU = 2 ** 52;
+  const placed = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'far-node', containerId: 'root', footprint: [1, 1], attributes: { metric: 1 } }],
+    landmarks: [],
+    edges: [],
+  });
+  const shifted = {
+    ...placed,
+    origin: [originU, 0] as readonly [number, number],
+  };
+  const snapshot = packScene(shifted);
+  const directBinding = prepareScene(snapshot, world, 'far-direct');
+  const directIndex = buildTargetIndex(directBinding.snapshot, directBinding.targets);
+  const lookupCam = createViewportCamera({ mode: 'plan', widthCss: 1000, heightCss: 600 });
+  lookupCam.fitBounds(directBinding.bounds!, { durationMs: 0 });
+  const target = resolvePresentedTarget(
+    directBinding,
+    directIndex,
+    undefined,
+    lookupCam,
+    'full',
+    'far-node',
+  )!;
+  expect(target.kind).toBe('node');
+
+  // Position camera at a 2**52-scale integer centerU (ULP = 1.0) so subCenterU = centerU + dx
+  // rounds away from the true rect center by ~0.4 world units (~52 CSS px at zoom 128).
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: Math.floor(target.anchor.u) - 2,
+    centerV: target.anchor.v,
+    zoom: 128,
+    widthCss: 1000,
+    heightCss: 600,
+  });
+  const pt = camera.project(target.anchor.u, target.anchor.v, 0, { x: 0, y: 0 });
+  expect(pt.x).toBeGreaterThan(200);
+  expect(pt.x).toBeLessThan(980);
+  const rect = { x: pt.x - 156, y: pt.y - 10, width: 160, height: 20 };
+
+  const directHits = queryPresentedObjectsInRect(
+    directBinding,
+    directIndex,
+    undefined,
+    camera,
+    'full',
+    rect,
+    () => false,
+  );
+  expect(directHits.map((o) => o.id)).toEqual(['far-node']);
+
+  // Also verify LOD region culling handles the same Float64 rounding margin.
+  const lodBinding = prepareScene(snapshot, world, 'far-lod', { lod: { maxInstances: 4096 } });
+  const lodIndex = buildTargetIndex(lodBinding.snapshot, lodBinding.targets);
+  const lodViews = createRegionView(lodIndex, lodBinding.overview!);
+  const lodView = lodViews.prepare(camera, {
+    active: [0],
+    level: Uint8Array.of(COARSE),
+    requiredInstances: null,
+  });
+  const lodHits = queryPresentedObjectsInRect(
+    lodBinding,
+    lodIndex,
+    lodView,
+    camera,
+    'coarse',
+    rect,
+    () => false,
+  );
+  expect(lodHits.map((o) => o.id)).toEqual(['far-node']);
+});

@@ -447,19 +447,26 @@ export function queryPresentedObjectsInRect(
   const scale = iso ? camera.zoom / 2 : camera.zoom;
   const dx = ((left + right) / 2 - camera.widthCss / 2) / scale;
   const dy = ((top + bottom) / 2 - camera.heightCss / 2) / scale;
-  const subCenterU = camera.centerU + (iso ? dy + dx / 2 : dx);
-  const subCenterV = camera.centerV + (iso ? dy - dx / 2 : dy);
-  const queryCamera: CameraView =
-    Number.isFinite(subCenterU) && Number.isFinite(subCenterV)
-      ? {
-          mode: camera.mode,
-          centerU: subCenterU,
-          centerV: subCenterV,
-          zoom: camera.zoom,
-          widthCss: right - left,
-          heightCss: bottom - top,
-        }
-      : camera;
+  const expectedU = iso ? dy + dx / 2 : dx;
+  const expectedV = iso ? dy - dx / 2 : dy;
+  const subCenterU = camera.centerU + expectedU;
+  const subCenterV = camera.centerV + expectedV;
+  const errU = Math.abs(subCenterU - camera.centerU - expectedU);
+  const errV = Math.abs(subCenterV - camera.centerV - expectedV);
+  const padCss = 1 + (iso ? errU + errV : Math.max(errU, errV)) * scale;
+  const useSub =
+    Number.isFinite(subCenterU) && Number.isFinite(subCenterV) && Number.isFinite(padCss);
+  const queryCamera: CameraView = useSub
+    ? {
+        mode: camera.mode,
+        centerU: subCenterU,
+        centerV: subCenterV,
+        zoom: camera.zoom,
+        widthCss: right - left,
+        heightCss: bottom - top,
+      }
+    : camera;
+  const queryMarginCss = useSub ? padCss : 1;
   const scratch: ScreenPoint = { x: 0, y: 0 };
   const matches: PresentedObject[] = [];
   const inRectX = (anchorU: number, anchorV: number): boolean => {
@@ -508,19 +515,35 @@ export function queryPresentedObjectsInRect(
     const originV = origin[1];
     const u = columns.u[row];
     const v = columns.v[row];
+    const baseZ = columns.baseZ[row];
     const spanU = columns.spanU[row];
     const spanV = columns.spanV[row];
+    const heightEnvelope = columns.heightEnvelope[row];
     check(
       originU !== undefined &&
         originV !== undefined &&
         u !== undefined &&
         v !== undefined &&
+        baseZ !== undefined &&
         spanU !== undefined &&
-        spanV !== undefined,
+        spanV !== undefined &&
+        heightEnvelope !== undefined,
       'Interaction snapshot has detached geometry',
     );
-    if (!inRectX(originU + (u + spanU / 2), originV + (v + spanV / 2))) {
+    const anchorU = originU + (u + spanU / 2);
+    const anchorV = originV + (v + spanV / 2);
+    if (!inRectX(anchorU, anchorV)) {
       return;
+    }
+    if (iso && heightEnvelope >= 0) {
+      const midY =
+        camera.heightCss / 2 +
+        scale * ((anchorU - camera.centerU + (anchorV - camera.centerV)) / 2);
+      const yGround = midY - scale * ISO_HEIGHT * baseZ;
+      const yEnvTop = midY - scale * ISO_HEIGHT * (baseZ + heightEnvelope);
+      if (yGround < top || yEnvTop > bottom || yEnvTop >= camera.heightCss) {
+        return;
+      }
     }
     accept(
       readSnapshotObjectRow(
@@ -614,7 +637,7 @@ export function queryPresentedObjectsInRect(
       for (let i = 0; i < active.length; i++) {
         const part = active[i]!;
         const region = model.regions[part]!;
-        if (!intersects(queryCamera, region.bounds, 1)) {
+        if (!intersects(queryCamera, region.bounds, queryMarginCss)) {
           continue;
         }
         const partLevel = level[part]!;
@@ -636,7 +659,7 @@ export function queryPresentedObjectsInRect(
     }
   } else if (binding.kind === 'explicit' && index.storage === 'snapshot') {
     const queryChunks: number[] = [];
-    queryFrustumChunks(binding.index, queryCamera, { out: queryChunks, marginCss: 1 });
+    queryFrustumChunks(binding.index, queryCamera, { out: queryChunks, marginCss: queryMarginCss });
     for (let i = 0; i < queryChunks.length; i++) {
       const ci = queryChunks[i]!;
       assertChunkAttached(index, ci);

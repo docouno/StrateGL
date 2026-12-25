@@ -1062,7 +1062,7 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   controller.select('a');
   highlights.sync(controller.getHighlights());
   const fullBefore: string[] = [];
-  highlights.append(0, 'isometric', 'full', fullBefore, 0, true);
+  highlights.appendChunks([0], 'isometric', 'full', fullBefore, 0);
   expect(fullBefore).toHaveLength(1);
   const revBeforePatch = overlayRevisions.get(fullBefore[0]!)!;
   const segsBeforePatch = overlaySegments.get(fullBefore[0]!)!;
@@ -1089,8 +1089,8 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   expect(mode).toBe('none');
   const fullPages: string[] = [];
   const coarsePages: string[] = [];
-  highlights.append(0, 'isometric', 'full', fullPages, 0, true);
-  highlights.append(0, 'isometric', 'coarse', coarsePages, 0, true);
+  highlights.appendChunks([0], 'isometric', 'full', fullPages, 0);
+  highlights.appendChunks([0], 'isometric', 'coarse', coarsePages, 0);
   // 3 pages each: isometric debugOutline + hovered('b') + selected('a').
   expect(fullPages).toHaveLength(3);
   expect(coarsePages).toHaveLength(3);
@@ -1281,7 +1281,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   );
   // Every page emitted by append() must remain registered on the backend.
   const emittedAfterOriginFail: string[] = [];
-  originHighlights.append(0, 'isometric', 'full', emittedAfterOriginFail, 0, true);
+  originHighlights.appendChunks([0], 'isometric', 'full', emittedAfterOriginFail, 0);
   expect(emittedAfterOriginFail.length).toBeGreaterThan(0);
   for (const id of emittedAfterOriginFail) {
     expect(originRegistered.has(id)).toBe(true);
@@ -1374,22 +1374,21 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   }
   expect(failRegistered.size).toBe(0);
   const emittedAfterUploadFail: string[] = [];
-  failHighlights.append(0, 'isometric', 'full', emittedAfterUploadFail, 0, true);
-  failHighlights.append(
-    0,
+  failHighlights.appendChunks([0], 'isometric', 'full', emittedAfterUploadFail, 0);
+  failHighlights.appendChunks(
+    [0],
     'plan',
     'full',
     emittedAfterUploadFail,
     emittedAfterUploadFail.length,
-    true,
   );
   expect(emittedAfterUploadFail).toHaveLength(0);
   // Retrying sync() after the transient failure must restore both plan and isometric contours cleanly.
   failHighlights.sync(failCtrl.getHighlights());
   const planAfterRetry: string[] = [];
   const isoAfterRetry: string[] = [];
-  failHighlights.append(0, 'plan', 'full', planAfterRetry, 0, true);
-  failHighlights.append(0, 'isometric', 'full', isoAfterRetry, 0, true);
+  failHighlights.appendChunks([0], 'plan', 'full', planAfterRetry, 0);
+  failHighlights.appendChunks([0], 'isometric', 'full', isoAfterRetry, 0);
   expect(planAfterRetry).toHaveLength(1);
   expect(isoAfterRetry).toHaveLength(1);
   expect(failRegistered.has(planAfterRetry[0]!)).toBe(true);
@@ -1632,7 +1631,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       expect(dbgRegistered.size).toBe(0);
       dbgHighlights.sync(dbgCtrl.getHighlights());
       const isoRecoveredDbg: string[] = [];
-      dbgHighlights.append(0, 'isometric', 'full', isoRecoveredDbg, 0, true);
+      dbgHighlights.appendChunks([0], 'isometric', 'full', isoRecoveredDbg, 0);
       expect(isoRecoveredDbg).toHaveLength(2);
     }
     dbgHighlights.dispose();

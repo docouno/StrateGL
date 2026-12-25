@@ -42,6 +42,7 @@ import { traceSilhouette } from './silhouette.js';
 const PAGE_SIZE = 32;
 // Grid footprints have positive, integer sides.
 const PLAN_EDGES = 4;
+const MAX_COLD_ISO_REJECTS = 4;
 const TARGET_RETENTION_MIN = 512;
 const EMPTY_TARGET_IDS: ReadonlySet<string> = /* @__PURE__ */ new Set();
 const LAYERS = [
@@ -134,14 +135,6 @@ export interface RuntimeHighlights {
   patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
   prepareSheet(chunks: readonly number[]): void;
-  append(
-    chunk: number,
-    mode: ViewMode,
-    detail: AssemblyDetail,
-    out: ResourceId[],
-    offset: number,
-    includeContainer: boolean,
-  ): number;
   appendChunks(
     chunks: readonly number[],
     mode: ViewMode,
@@ -226,6 +219,7 @@ export function createHighlights(
   let targetVisitPass = 0;
   let targetBudgetLeft = 0;
   let visibleTargetCount = 0;
+  let coldIsoRejects = 0;
   let disposed = false;
   let priorEntries = previous;
   let priorTargets = previous;
@@ -241,6 +235,8 @@ export function createHighlights(
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
+  const activeChunkGroups: Map<string, Map<string, Page>>[] = [];
+  const activeChunkInside: boolean[] = [];
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const retained: PyramidContours | undefined = pyramid
@@ -541,7 +537,10 @@ export function createHighlights(
     }
     const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
     const role = entryRole(entry);
-    if (!entry.contours.length) {
+    if (
+      (!requested || requested === 'plan' || !entry.isTargetLayer) &&
+      !hasContourVariant(entry, 'plan')
+    ) {
       const segments: number[] = [];
       addPolyline(
         segments,
@@ -718,21 +717,25 @@ export function createHighlights(
     return entry;
   }
 
-  function isDockedTargetRepresentative(id: string): boolean {
+  function isDockedTargetRepresentative(id: string, view?: LodView): boolean {
     const group = docked?.get(id);
     if (!group) {
       return true;
     }
+    let firstTarget: string | undefined;
     for (let i = 0; i < group.length; i++) {
       const member = group[i]!;
+      if (view && !view.targets.visible(member)) {
+        continue;
+      }
       if (entries.has(member) || targets?.has(member)) {
         return false;
       }
-      if (targetIds.has(member)) {
-        return member === id;
+      if (firstTarget === undefined && targetIds.has(member)) {
+        firstTarget = member;
       }
     }
-    return true;
+    return firstTarget === undefined || firstTarget === id;
   }
 
   function hasContourVariant(entry: Entry, variant: Variant): boolean {
@@ -1115,6 +1118,9 @@ export function createHighlights(
 
   function evictTarget(id: string, entry: Entry): void {
     targetEntries.delete(id);
+    if (!entries.has(id) && !targets?.has(id)) {
+      forgetEstimate(id);
+    }
     releaseGround(entry);
     remove(entry.contours);
     remove(entry.decorations);
@@ -1301,7 +1307,7 @@ export function createHighlights(
     if (disposed || !index) {
       return offset;
     }
-    if (targets?.has(id) || entries.has(id) || !isDockedTargetRepresentative(id)) {
+    if (targets?.has(id) || entries.has(id) || !isDockedTargetRepresentative(id, view)) {
       return offset;
     }
     const isContainer = slot < index.containerCount;
@@ -1385,34 +1391,87 @@ export function createHighlights(
     }
     const variant: 'plan' | AssemblyDetail =
       mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
-    const costBefore = revision;
-    const itemCost = contourCost(id, variant, index);
-    if (disposed || revision !== costBefore) {
-      return offset;
-    }
-    if (itemCost > targetBudgetLeft) {
-      return offset;
-    }
     let entry = targetEntries.get(id);
+    if (variant === 'plan') {
+      const target = entry?.target ?? targetFor(index, id, view.targets);
+      if (!target || target.kind === 'container') {
+        return offset;
+      }
+      entry ??= upsertTarget(target);
+      if (!hasContourVariant(entry, 'plan')) {
+        updateObject(entry, target, 'plan');
+      }
+      if (!liveEntry(target.id, entry, target)) {
+        return offset;
+      }
+      for (let i = 0; i < entry.contours.length; i++) {
+        const page = entry.contours[i]!.page;
+        if (page.variant === 'plan') {
+          out[offset++] = page.id;
+        }
+      }
+      entry.lastSeenPass = targetVisitPass;
+      visibleTargetCount++;
+      targetBudgetLeft -= PLAN_EDGES;
+      return offset;
+    }
+    // Warm resident isometric contour: exact segment count with zero allocations.
+    const warmPiece = entry?.isoShapes.get(variant)?.piece;
+    if (warmPiece) {
+      const itemCost = warmPiece.page.slots.get(warmPiece.row)!.length / SEGMENT_STRIDE;
+      if (itemCost > targetBudgetLeft) {
+        return offset;
+      }
+      out[offset++] = warmPiece.page.id;
+      entry!.lastSeenPass = targetVisitPass;
+      visibleTargetCount++;
+      targetBudgetLeft -= itemCost;
+      return offset;
+    }
+    // Cold isometric target: bound rejected silhouette probes under tight budgets and
+    // build/upload the silhouette once on admission without growing `estimates`.
+    if (coldIsoRejects >= MAX_COLD_ISO_REJECTS) {
+      return offset;
+    }
+    const cachedCost = estimates[variant].get(id);
+    if (cachedCost !== undefined && cachedCost > targetBudgetLeft) {
+      return offset;
+    }
+    const before = revision;
     const target = entry?.target ?? targetFor(index, id, view.targets);
     if (!target || target.kind === 'container') {
       return offset;
     }
-    entry ??= upsertTarget(target);
-    const ready =
-      variant === 'plan' ? hasContourVariant(entry, 'plan') : entry.isoShapes.has(variant);
-    if (!ready) {
-      updateObject(entry, target, variant);
+    const object = placement(target);
+    if (disposed || revision !== before) {
+      return offset;
     }
+    const { stage, height, flat, silhouette } = resolveIso(object, variant);
+    if (disposed || revision !== before) {
+      return offset;
+    }
+    const segments = isoSegments(object, silhouette, false);
+    const itemCost = segments.length / SEGMENT_STRIDE;
+    if (itemCost > targetBudgetLeft) {
+      coldIsoRejects++;
+      return offset;
+    }
+    entry ??= upsertTarget(target);
     if (!liveEntry(target.id, entry, target)) {
       return offset;
     }
-    for (let i = 0; i < entry.contours.length; i++) {
-      const page = entry.contours[i]!.page;
-      if (page.variant === variant) {
-        out[offset++] = page.id;
-      }
-    }
+    const piece = write(
+      object.chunk,
+      object.kind,
+      object.row,
+      variant,
+      'target',
+      segments,
+      object.anchor,
+    );
+    entry.contours.push(piece);
+    entry.isoShapes.set(variant, { stage, height, flat, piece });
+    out[offset++] = piece.page.id;
     entry.lastSeenPass = targetVisitPass;
     visibleTargetCount++;
     targetBudgetLeft -= itemCost;
@@ -1435,6 +1494,7 @@ export function createHighlights(
       const before = revision;
       targetVisitPass++;
       visibleTargetCount = 0;
+      coldIsoRejects = 0;
       targetBudgetLeft = remaining;
       const { slots } = view.targets;
       if (slots.length < targetIds.size) {
@@ -1644,60 +1704,47 @@ export function createHighlights(
         flush();
       }
     },
-    append(chunk, mode, detail, out, offset, includeContainer) {
-      if (disposed) {
+    appendChunks(chunks, mode, detail, out, offset, cells) {
+      if (disposed || !chunks.length || !chunkPages.size) {
         return offset;
       }
-      const groups = chunkPages.get(chunk);
-      if (!groups) {
-        return offset;
-      }
-      const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
-      for (const group of variantGroups) {
-        const pages = groups.get(group);
-        if (pages) {
-          for (const page of pages.values()) {
-            if (page.variant === 'container' && !includeContainer) {
-              continue;
-            }
-            if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
-              continue;
-            }
-            out[offset++] = page.id;
-          }
+      let activeCount = 0;
+      let cell = 0;
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c]!;
+        const inside = !cells || cells[cell] === chunk;
+        if (cells && inside) {
+          cell++;
+        }
+        const groups = chunkPages.get(chunk);
+        if (groups) {
+          activeChunkGroups[activeCount] = groups;
+          activeChunkInside[activeCount] = inside;
+          activeCount++;
         }
       }
-      return offset;
-    },
-    appendChunks(chunks, mode, detail, out, offset, cells) {
-      if (disposed || !chunks.length) {
+      if (!activeCount) {
         return offset;
       }
-      const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
+      const variantGroups =
+        mode === 'plan' ? PLAN_GROUPS : detail === 'full' ? ISO_FULL_GROUPS : ISO_COARSE_GROUPS;
       for (let g = 0; g < variantGroups.length; g++) {
         const group = variantGroups[g]!;
-        let cell = 0;
-        for (let c = 0; c < chunks.length; c++) {
-          const chunk = chunks[c]!;
-          const inside = !cells || cells[cell] === chunk;
-          if (cells && inside) {
-            cell++;
-          }
-          const pages = chunkPages.get(chunk)?.get(group);
+        for (let i = 0; i < activeCount; i++) {
+          const pages = activeChunkGroups[i]!.get(group);
           if (!pages) {
             continue;
           }
+          const inside = activeChunkInside[i]!;
           for (const page of pages.values()) {
             if (page.variant === 'container' && !inside) {
               continue;
             }
-            if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
-              continue;
-            }
             out[offset++] = page.id;
           }
         }
       }
+      activeChunkGroups.length = 0;
       return offset;
     },
     objectCost(id, detail, mode, index) {
@@ -1765,9 +1812,13 @@ const PLAN_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
   'container' + layer,
   'plan' + layer,
 ]);
-const ISO_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
+const ISO_FULL_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
   'container' + layer,
   'full' + layer,
+  'isometric' + layer,
+]);
+const ISO_COARSE_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
+  'container' + layer,
   'coarse' + layer,
   'isometric' + layer,
 ]);

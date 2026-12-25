@@ -90,7 +90,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
   highlights.syncTargetHighlights(['a', 'b', 'unknown']);
   const chunkIndex = index.entityChunks[0]!;
   const initialPages: string[] = [];
-  highlights.append(chunkIndex, 'plan', 'full', initialPages, 0, true);
+  highlights.appendChunks([chunkIndex], 'plan', 'full', initialPages, 0);
   expect(initialPages).toHaveLength(1);
   expect(overlays.get(initialPages[0]!)!.polylines[0]).toMatchObject({
     color: 'accent',
@@ -100,7 +100,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
   // Select 'a': 'a' leaves targetEntries and moves to selected; 'b' stays on target layer drawn BEFORE selected.
   controller.select('a');
   const mixedPages: string[] = [];
-  highlights.append(chunkIndex, 'plan', 'full', mixedPages, 0, true);
+  highlights.appendChunks([chunkIndex], 'plan', 'full', mixedPages, 0);
   expect(mixedPages).toHaveLength(2);
   expect(overlays.get(mixedPages[0]!)!.polylines[0]).toMatchObject({ color: 'accent', width: 2.5 });
   expect(overlays.get(mixedPages[1]!)!.polylines[0]).toMatchObject({ color: 'outline', width: 3 });
@@ -108,7 +108,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
   // Patch unselected target 'b': updates iso contour height in place.
   const handle = openSnapshot(snapshot);
   const beforeIso: string[] = [];
-  highlights.append(chunkIndex, 'isometric', 'full', beforeIso, 0, true);
+  highlights.appendChunks([chunkIndex], 'isometric', 'full', beforeIso, 0);
   const targetIsoBefore = overlays.get(beforeIso[0]!)!.polylines[0]!.segments.slice();
   handle.patchAttribute('b', 'metric', 1);
   highlights.patch('b');
@@ -118,7 +118,7 @@ test('direct mode draws target layer before interaction, restores on unselect, p
   // Clear selection: two-phase restore brings 'a' back to target layer without duplicates.
   controller.clearSelection();
   const restoredPages: string[] = [];
-  highlights.append(chunkIndex, 'plan', 'full', restoredPages, 0, true);
+  highlights.appendChunks([chunkIndex], 'plan', 'full', restoredPages, 0);
   expect(restoredPages).toHaveLength(1);
   expect(overlays.get(restoredPages[0]!)!.polylines[0]!.segments.length).toBe(
     overlays.get(initialPages[0]!)!.polylines[0]!.segments.length,
@@ -151,7 +151,7 @@ test('LOD target highlights skip promoted SUMMARY peaks (including OverviewBindi
     },
     binding.snapshot,
     world,
-    'd31/',
+    'lod/',
     {},
     true,
     undefined,
@@ -1008,6 +1008,155 @@ test('docked unary wrapper chains coalesce target highlights and yield when a si
   controller.clearSelection();
   expect(countTargetPages()).toBe(1);
 
+  // Cross-wrapper (inner selected while outer/inner targeted): suppresses outer's target contour and restores on clear.
+  controller.select('inner');
+  expect(countTargetPages()).toBe(0);
+  controller.clearSelection();
+  expect(countTargetPages()).toBe(1);
+
+  // Also test fresh syncTargetHighlights while inner is already selected.
+  controller.select('inner');
+  highlights.syncTargetHighlights(['outer']);
+  expect(countTargetPages()).toBe(0);
+  controller.clearSelection();
+  expect(countTargetPages()).toBe(1);
+
+  // Reverse cross-wrapper: only inner targeted while outer is selected.
+  highlights.syncTargetHighlights(['inner']);
+  expect(countTargetPages()).toBe(1);
+  controller.select('outer');
+  expect(countTargetPages()).toBe(0);
+  controller.clearSelection();
+  expect(countTargetPages()).toBe(1);
+
   unsub();
   highlights.dispose();
+
+  // LOD mode: visible inner selection suppresses outer target contour, while hidden inner selection
+  // under a collapsed SUMMARY outer container still permits outer's visible SUMMARY target contour.
+  const lodBinding = prepareScene(snapshot, world, 'dock-lod', { lod: { maxInstances: 8192 } });
+  const lodIndex = buildTargetIndex(lodBinding.snapshot, lodBinding.targets);
+  const lodOverlays = new Map<string, RenderOverlay>();
+  const lodHighlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          lodOverlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          lodOverlays.set(id, overlay);
+        }
+      },
+    },
+    lodBinding.snapshot,
+    world,
+    'dkl/',
+    {},
+    true,
+    undefined,
+    lodBinding,
+    lodIndex,
+  );
+  const lodController = createInteractionController({ snapshot: lodBinding.snapshot });
+  const lodViews = createRegionView(lodIndex, lodBinding.overview!);
+  const lodCamera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  lodCamera.fitBounds(lodBinding.bounds!, { durationMs: 0 });
+  const groundFor = () => [{ originU: 0, originV: 0, perimeter: new Float64Array(4 * 15).fill(1) }];
+
+  const lodRegions = lodBinding.overview!.model.regions;
+  const openLevels = Uint8Array.from(lodRegions, (r) => (r.children.length > 0 ? OPEN : FULL));
+  const openView = lodViews.prepare(lodCamera, {
+    active: lodRegions.map((_, i) => i),
+    level: openLevels,
+    requiredInstances: null,
+  });
+  lodController.select('inner');
+  lodHighlights.sync(lodController.getHighlights());
+  lodHighlights.syncTargetHighlights(['outer', 'inner']);
+  const openOut: string[] = [];
+  lodHighlights.appendLod(openView, 'plan', groundFor, 'target', openOut, 0, 100);
+  expect(openOut).toHaveLength(0);
+
+  // Collapsed summary: only outer is visible (inner is hidden inside outer's SUMMARY); outer still highlights!
+  const rootPart = lodRegions.findIndex((r) => r.parent < 0);
+  const summaryLevels = new Uint8Array(lodRegions.length);
+  summaryLevels[rootPart] = OPEN;
+  const summaryActive = [rootPart, ...lodRegions[rootPart]!.children];
+  for (const child of lodRegions[rootPart]!.children) {
+    summaryLevels[child] = SUMMARY;
+  }
+  const summaryView = lodViews.prepare(lodCamera, {
+    active: summaryActive,
+    level: summaryLevels,
+    requiredInstances: null,
+  });
+  expect(summaryView.targets.visible('outer')).toBe(true);
+  expect(summaryView.targets.visible('inner')).toBe(false);
+  const summaryOut: string[] = [];
+  lodHighlights.appendLod(summaryView, 'plan', groundFor, 'target', summaryOut, 0, 100);
+  expect(summaryOut).toHaveLength(1);
+  expect(lodOverlays.get(summaryOut[0]!)?.polylines[0]?.color).toBe('accent');
+
+  lodHighlights.dispose();
+});
+
+test('LOD isometric target highlights allocate only isometric pages (zero unused plan GPU buffers)', () => {
+  const placed = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [
+      { id: 'n0', containerId: 'root', footprint: [1, 1], attributes: { metric: 0 } },
+      { id: 'n1', containerId: 'root', footprint: [1, 1], attributes: { metric: 1 } },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(placed);
+  const binding = prepareScene(snapshot, world, 'iso-only', { lod: { maxInstances: 8192 } });
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  const overlays = new Map<string, RenderOverlay>();
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          overlays.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        }
+      },
+    },
+    binding.snapshot,
+    world,
+    'iso/',
+    {},
+    true,
+    undefined,
+    binding,
+    index,
+  );
+  const views = createRegionView(index, binding.overview!);
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 800, heightCss: 600 });
+  camera.fitBounds(binding.bounds!, { durationMs: 0 });
+  const view = views.prepare(camera, {
+    active: [0],
+    level: Uint8Array.of(FULL),
+    requiredInstances: null,
+  });
+  highlights.syncTargetHighlights(['n0', 'n1']);
+  const out: string[] = [];
+  highlights.appendLod(view, 'isometric', () => [], 'target', out, 0, 100);
+  expect(out).toHaveLength(2);
+  // Exactly 1 isometric page per target — zero extra unused 'plan' GPU pages (would be 4 otherwise)!
+  expect(overlays.size).toBe(2);
+  for (const id of out) {
+    const line = overlays.get(id)!.polylines[0]!;
+    expect(line.color).toBe('accent');
+    expect(line.segments.length / 15).toBeGreaterThanOrEqual(6);
+  }
+  highlights.dispose();
+  expect(overlays.size).toBe(0);
 });
