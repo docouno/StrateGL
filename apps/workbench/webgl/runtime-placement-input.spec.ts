@@ -245,7 +245,7 @@ for (const dpr of [1, 2]) {
               id,
               containerId,
               fragmentId: 'p:' + containerId,
-              address: frame.hit!.address,
+              address: frame.hit?.kind === 'node' ? frame.hit.address : null,
             });
             expect(presentedHit!.worldPoint.u).toBeCloseTo(point.u, 2);
             expect(presentedHit!.worldPoint.v).toBeCloseTo(point.v, 2);
