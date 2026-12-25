@@ -1503,3 +1503,171 @@ test('reveals a primary from its parent without waiting for its contents', async
     events: [['A1', 'programmatic']],
   });
 });
+
+test('commits pyramid opening on post-draw context loss and settles deferred controlled hover declines', async ({
+  page,
+}) => {
+  const graph = mapData();
+  const data = fullDelivery(graph);
+  await pyramidPage(page, { controlled: true, initial: data, cache: data.rootCache });
+  await ready(page);
+
+  // 1. Pyramid opening with immediate post-draw context loss transitions once to ready (no duplicate loading)
+  // and attaches engine.interaction before subscribers.
+  // 2. Declining a deferred pyramid hover with an unchanged sync({ installation, hover }) settles
+  // the pointer sample cleanly instead of re-proposing on subsequent stationary frames.
+  const openingLossProof = await page.evaluate(async (data) => {
+    const { api, host, step, ticks } = window.runtimeLab;
+    const { prepare } = window.pyramidLab;
+    const box = document.createElement('div');
+    box.style.position = 'fixed';
+    box.style.left = '0';
+    box.style.top = '0';
+    box.style.width = '360px';
+    box.style.height = '260px';
+    box.style.zIndex = '100';
+    host.parentElement!.append(box);
+    const states: string[] = [];
+    const proposals: (string | null)[] = [];
+    let interactionReadableInSub = false;
+    let declineTarget = false;
+    const scene = prepare(data);
+    const local = api.mount(box, {
+      scene,
+      lod: { maxInstances: 32_000 },
+      interaction: {
+        hover: null,
+        onHoverChange(event) {
+          const id = event.next?.id ?? null;
+          proposals.push(id);
+          const installation = event.installation!;
+          if (declineTarget) {
+            local.interaction.sync({ installation, hover: 'A' });
+          } else {
+            local.interaction.sync({ installation, hover: id });
+          }
+        },
+      },
+      onPyramidStateChange(next) {
+        states.push(next.state);
+      },
+    });
+    const canvas = box.querySelector('canvas')!;
+    const surface = canvas.parentElement!;
+    const gl = canvas.getContext('webgl2')!;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    // Wait for root part load so the next step() runs the opening frame.
+    const realDraw = gl.drawArrays.bind(gl);
+    let drewOpening = false;
+    Object.defineProperty(gl, 'drawArrays', {
+      configurable: true,
+      value(...args: Parameters<typeof realDraw>) {
+        drewOpening = true;
+        return realDraw(...args);
+      },
+    });
+    const realLost = gl.isContextLost.bind(gl);
+    let lostCalls = 0;
+    let lostOnOpening = false;
+    Object.defineProperty(gl, 'isContextLost', {
+      configurable: true,
+      value() {
+        if (drewOpening && !lostOnOpening) {
+          lostCalls++;
+          if (lostCalls === 3) {
+            lostOnOpening = true;
+            delete (gl as unknown as Record<string, unknown>).drawArrays;
+            delete (gl as unknown as Record<string, unknown>).isContextLost;
+            ext.loseContext();
+          }
+        }
+        return realLost();
+      },
+    });
+    local.interaction.subscribe(() => {
+      try {
+        interactionReadableInSub = local.interaction.getTarget('A') !== null;
+      } catch {
+        interactionReadableInSub = false;
+      }
+    });
+    for (let i = 0; i < 20 && !drewOpening; i++) {
+      await ticks(1);
+      step();
+    }
+    delete (gl as unknown as Record<string, unknown>).drawArrays;
+    delete (gl as unknown as Record<string, unknown>).isContextLost;
+    const statesAfterOpeningLoss = [...states];
+
+    // Wait for async webglcontextlost before restoring so restoreContext actually restores a lost context.
+    for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    ext.restoreContext();
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(2);
+    step();
+    step();
+    const rect = surface.getBoundingClientRect();
+    const bB = local.interaction.getTarget('B')!.bounds;
+    const pBProj = local.project((bB.minU + bB.maxU) / 2, (bB.minV + bB.maxV) / 2, 0, {
+      x: 0,
+      y: 0,
+    });
+    const pB = { x: rect.left + pBProj.x, y: rect.top + pBProj.y };
+    local.interaction.sync({ installation: local.interaction.installation!, hover: 'A' });
+    step();
+    ext.loseContext();
+    for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    proposals.length = 0;
+    declineTarget = true;
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 72,
+        pointerType: 'mouse',
+        isPrimary: true,
+        clientX: pB.x,
+        clientY: pB.y,
+      }),
+    );
+    ext.restoreContext();
+    for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    const afterDecline = [...proposals];
+    local.interaction.setFocus('A');
+    step();
+    const afterRedraw = [...proposals];
+    const hoveredAfterDecline = local.interaction.hoveredId;
+    local.dispose();
+    box.remove();
+    return {
+      lostOnOpening,
+      statesAfterOpeningLoss,
+      interactionReadableInSub,
+      afterDecline,
+      afterRedraw,
+      hoveredAfterDecline,
+    };
+  }, data);
+  expect(openingLossProof).toEqual({
+    lostOnOpening: true,
+    statesAfterOpeningLoss: ['loading', 'ready'],
+    interactionReadableInSub: true,
+    afterDecline: ['B'],
+    afterRedraw: ['B'],
+    hoveredAfterDecline: 'A',
+  });
+});

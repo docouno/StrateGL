@@ -113,6 +113,7 @@ interface Piece {
 interface Entry {
   target: HighlightTarget;
   frame?: number;
+  debugFrame?: number;
   readonly source: PyramidObject | PackedFragment | undefined;
   patchRevision: number;
   readonly contours: Piece[];
@@ -281,6 +282,7 @@ export function createHighlights(
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
   const byChunk = direct && editable ? new Map<number, Set<string>>() : undefined;
   let pass = 0;
+  let debugPass = 0;
   const sheet = stepContours && direct ? direct.fragments[0] : undefined;
   const fragmentRows =
     direct &&
@@ -788,16 +790,37 @@ export function createHighlights(
     }
   }
 
-  // Only materialized entries participate in a sweep. LOD appends mandatory
-  // and optional hover contours in separate passes.
+  // Only materialized entries participate in a sweep. LOD appends mandatory,
+  // hover and debug layers in separate passes.
   function retireInvisible(layer?: LodLayer): void {
     const before = revision;
+    if (layer === 'debug') {
+      for (const entry of entries.values()) {
+        if (entry.decorations.length && entry.debugFrame !== debugPass) {
+          remove(entry.decorations);
+          if (!entry.contours.length && !entry.ground?.size && !entry.tiles?.size) {
+            entries.delete(entry.target.id);
+          }
+        }
+        if (disposed || before !== revision) {
+          return;
+        }
+      }
+      return;
+    }
     for (const entry of entries.values()) {
       if (layer && (layer === 'hover') !== (dominantRole(entry.target) === 'hovered')) {
         continue;
       }
       if (entry.frame !== pass) {
-        evict(entry.target.id, entry);
+        if (layer && entry.decorations.length) {
+          releaseGround(entry);
+          remove(entry.contours);
+          entry.isoShapes.clear();
+          entry.sheetChunks?.clear();
+        } else {
+          evict(entry.target.id, entry);
+        }
       } else if (entry.tiles || entry.ground) {
         releaseGround(entry, pass);
       }
@@ -1161,17 +1184,17 @@ export function createHighlights(
     if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
       return offset;
     }
-    const entry = entries.get(target.id) ?? upsert(target);
     if (target.kind === 'container') {
       if (layer === 'debug') {
         return offset;
       }
       // Ground pages have their own anchors, even in a package that has
       // no object rows. Retain the contour by the resident page identity.
+      const before = revision;
       const fragment =
         target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
       const visible = visibleGround(fragment);
-      if (!liveEntry(target.id, entry, target)) {
+      if (disposed || revision !== before || (targets && targets.get(target.id) !== target)) {
         return offset;
       }
       if (layer === 'hover') {
@@ -1182,6 +1205,7 @@ export function createHighlights(
           }
         }
       }
+      const entry = entries.get(target.id) ?? upsert(target);
       if (editable) {
         entry.frame = pass;
       }
@@ -1227,9 +1251,15 @@ export function createHighlights(
       return offset;
     }
     let variant: Variant = mode;
+    let entry: Entry;
     if (layer === 'debug') {
-      if (entry.debugRows === 0) {
+      const existing = entries.get(target.id);
+      if (existing?.debugRows === 0) {
         return offset;
+      }
+      entry = existing ?? upsert(target);
+      if (editable) {
+        entry.debugFrame = debugPass;
       }
       writeDebug(entry, mode);
     } else {
@@ -1250,11 +1280,13 @@ export function createHighlights(
       if (
         layer === 'hover' &&
         (contourCost(target.id, variant) > remaining ||
+          disposed ||
           revision !== costBefore ||
-          !liveEntry(target.id, entry, target))
+          (targets && targets.get(target.id) !== target))
       ) {
         return offset;
       }
+      entry = entries.get(target.id) ?? upsert(target);
       if (editable) {
         entry.frame = pass;
       }
@@ -1469,9 +1501,12 @@ export function createHighlights(
       const start = offset;
       const before = revision;
       const beforeDebug = debugRevision;
-      const sweep = editable && layer !== 'debug';
-      if (sweep) {
-        pass++;
+      if (editable) {
+        if (layer === 'debug') {
+          debugPass++;
+        } else {
+          pass++;
+        }
       }
       let visited = false;
       if (!disposed && remaining > 0) {
@@ -1489,11 +1524,16 @@ export function createHighlights(
           visited = true;
         }
       }
-      if (sweep && !disposed && before === revision) {
+      if (
+        editable &&
+        !disposed &&
+        before === revision &&
+        (layer !== 'debug' || beforeDebug === debugRevision)
+      ) {
         retireInvisible(layer);
       }
       if (
-        (visited || sweep) &&
+        (visited || editable) &&
         !disposed &&
         revision === before &&
         (layer !== 'debug' || debugRevision === beforeDebug) &&

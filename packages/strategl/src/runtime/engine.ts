@@ -993,32 +993,55 @@ export function installEngine(
   let pendingInstall:
     | {
         readonly editor: PlacementEditor;
-        readonly deliver: () => void;
+        readonly deliver: (onOffline?: () => void) => void;
       }
     | undefined;
   let offlineAriaPending = false;
-  let installingScene: ExplicitSceneBinding | undefined;
+  let installing:
+    | {
+        readonly editor: PlacementEditor;
+        offline: boolean;
+      }
+    | undefined;
 
-  function flushPendingInstall(): void {
+  function sameSceneOrPlacement(a: SceneBinding | null, b: SceneBinding | null): boolean {
+    return (
+      a === b ||
+      (a?.kind === 'explicit' &&
+        b?.kind === 'explicit' &&
+        b.placement !== undefined &&
+        a.placement === b.placement)
+    );
+  }
+
+  function flushPendingInstall(onOffline?: () => void): void {
     const pending = pendingInstall;
     if (!pending) {
       return;
     }
     pendingInstall = undefined;
     if (!disposed && !backendFailed() && placement.editor === pending.editor) {
-      pending.deliver();
+      pending.deliver(onOffline);
     }
   }
 
   function publishPendingScene(expected: SceneBinding | null = scene, publish?: () => void): void {
     const active = publish ?? presentation?.publishScene;
     if (active) {
-      runBoth(flushPendingInstall, () => {
-        if (!disposed && !backendFailed() && scene === expected) {
-          offlineAriaPending = false;
-          active();
-        }
-      });
+      let downgradedOffline = false;
+      runBoth(
+        () => flushPendingInstall(() => (downgradedOffline = true)),
+        () => {
+          if (!disposed && !backendFailed() && sameSceneOrPlacement(scene, expected)) {
+            offlineAriaPending = false;
+            if (downgradedOffline) {
+              presentation?.flush();
+            } else {
+              active();
+            }
+          }
+        },
+      );
     } else {
       flushPendingInstall();
     }
@@ -2009,6 +2032,7 @@ export function installEngine(
       const committedPresentation = presentation!;
       committedPresentation.commit();
       committedFrame = true;
+      committedInput.commitHover();
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         if (oldHighlights || previous) {
@@ -2018,41 +2042,38 @@ export function installEngine(
           }, true);
         }
       }
-      let liveFrame = owner === graphHost.opening && scene === binding && presentedView() !== null;
-      if (binding.storage !== 'pyramid' && liveFrame) {
-        committedInput.commit();
+      let liveFrame = true;
+      if (binding.storage !== 'pyramid') {
         liveFrame = owner === graphHost.opening && scene === binding && presentedView() !== null;
+        if (liveFrame) {
+          committedInput.commit();
+          liveFrame = owner === graphHost.opening && scene === binding && presentedView() !== null;
+        }
       }
       if (liveFrame) {
         const { canvas } = attachment!;
         if (canvas.style.visibility) {
           canvas.style.visibility = '';
         }
-        if (opening && binding.storage === 'pyramid') {
-          poseBeforeFit = undefined;
-          pyramid = readyPyramid();
-          const { source, view } = binding.snapshot.part.ref.version;
-          cameraMap = { source, view };
-          interaction.set(controller!);
-        }
+      }
+      if (opening && binding.storage === 'pyramid' && scene === binding) {
+        poseBeforeFit = undefined;
+        pyramid = readyPyramid();
+        const { source, view } = binding.snapshot.part.ref.version;
+        cameraMap = { source, view };
+        interaction.set(controller!);
       }
       // The submitted focus, its command result and ARIA belong to one frame.
       // Even a press recheck or retiring old GPU pages can report context loss.
       let failure: { error: unknown } | undefined;
-      if (liveFrame && navigation && !opening) {
+      if (navigation && !opening && scene === binding) {
         try {
           navigation.commit(lodFrame!);
         } catch (error) {
           failure = { error };
         }
       }
-      if (
-        presentation === committedPresentation &&
-        (scene === binding ||
-          (scene?.kind === 'explicit' &&
-            binding.kind === 'explicit' &&
-            scene.snapshot === binding.snapshot))
-      ) {
+      if (presentation === committedPresentation && scene === binding) {
         try {
           committedPresentation.flush();
         } catch (error) {
@@ -2066,7 +2087,11 @@ export function installEngine(
         }, true);
         stagedOverlay = undefined;
       }
-      if (liveFrame && scene === binding && (animated || lodFrame?.transitioning)) {
+      if (
+        scene === binding &&
+        (animated || lodFrame?.transitioning) &&
+        (binding.storage === 'pyramid' ? presentedView() !== null : liveFrame)
+      ) {
         invalidate();
       }
       if (binding.storage === 'pyramid' && scene === binding && presentedView()) {
@@ -2123,8 +2148,8 @@ export function installEngine(
       }
       if (!committedFrame) {
         placer?.discard();
-        input?.discardHover();
       }
+      input?.discardHover();
       if (nextMap && staging === nextMap) {
         // A text-only interruption leaves immutable pages valid for the retry.
         const keepPages =
@@ -2576,7 +2601,7 @@ export function installEngine(
       scene?.kind === 'explicit' &&
       scene.snapshot === next.snapshot &&
       (!installed || placement.editor === installed);
-    function deliverInstalled(): void {
+    function deliverInstalled(onOffline?: () => void): void {
       if (
         delivered ||
         !bound ||
@@ -2591,12 +2616,16 @@ export function installEngine(
       if (pendingInstall?.editor === installed) {
         pendingInstall = undefined;
       }
-      const previousInstalling = installingScene;
-      installingScene = next;
+      const previousInstalling = installing;
+      const activeInstall = { editor: installed, offline: false };
+      installing = activeInstall;
       try {
         next.placementOptions?.onInstall?.(installed);
       } finally {
-        installingScene = previousInstalling;
+        installing = previousInstalling;
+        if (activeInstall.offline) {
+          onOffline?.();
+        }
       }
     }
 
@@ -2712,7 +2741,12 @@ export function installEngine(
         }
         if (changingPack) {
           runBoth(flushPendingInstall, () => {
-            if (!disposed && !backendFailed() && scene === next && offlineAriaPending) {
+            if (
+              !disposed &&
+              !backendFailed() &&
+              sameSceneOrPlacement(scene, next) &&
+              offlineAriaPending
+            ) {
               offlineAriaPending = false;
               activePresentation.flush();
             }
@@ -2756,6 +2790,12 @@ export function installEngine(
         },
         false,
         (online) => {
+          if (changingPack && installing && placement.editor === installing.editor) {
+            if (!online) {
+              installing.offline = true;
+            }
+            return;
+          }
           if (online) {
             publishPendingScene(next, publish);
           } else {
@@ -3063,7 +3103,7 @@ export function installEngine(
             const renderer = backend;
             return (
               !renderer ||
-              installingScene === scene ||
+              (installing !== undefined && placement.editor === installing.editor) ||
               renderer.hasBindings() ||
               (renderer.state === 'ready' && !renderer.contextLost)
             );

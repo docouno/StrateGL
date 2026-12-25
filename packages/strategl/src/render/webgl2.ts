@@ -684,15 +684,24 @@ function createBackend(
     publish?: (online: boolean) => void,
   ): void {
     const active = renderer;
-    if (
+    const previousPublish = publishCatalog;
+    const registered = Boolean(
       publish &&
       canUpdate() &&
-      (bindingOwner || batchingSceneChunks || (state === 'ready' && active))
-    ) {
+      (bindingOwner || batchingSceneChunks || (state === 'ready' && active)),
+    );
+    if (registered) {
       publishCatalog = publish;
     }
     if (bindingOwner || state !== 'ready' || !active) {
-      batchSceneChunks(update, onlyIfMutated);
+      try {
+        batchSceneChunks(update, onlyIfMutated);
+      } catch (error) {
+        if (registered && publishCatalog === publish) {
+          publishCatalog = previousPublish;
+        }
+        throw error;
+      }
       if (!bindingOwner && !batchingSceneChunks && publish && canUpdate()) {
         publish(false);
       }
@@ -709,6 +718,9 @@ function createBackend(
     } catch (error) {
       failed = true;
       primary = error;
+      if (registered && publishCatalog === publish) {
+        publishCatalog = previousPublish;
+      }
     }
     try {
       try {

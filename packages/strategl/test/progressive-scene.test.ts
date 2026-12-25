@@ -64,6 +64,7 @@ vi.mock('../src/runtime/input.js', () => ({
     detach() {},
     reset() {},
     prepareHover() {},
+    commitHover() {},
     discardHover() {},
     recordHover() {},
     commit() {},
@@ -147,6 +148,55 @@ it('does not restart shader polling after disposal during a context restore', ()
     expect(backend.state).toBe('disposed');
     expect(vi.getTimerCount()).toBe(0);
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('rolls back publishCatalog when commitSceneChunks throws online or nested', () => {
+  vi.useFakeTimers();
+  const gl = {
+    NO_ERROR: 0,
+    RENDERER: 0x1f01,
+    getError: () => 0,
+    getParameter: () => 'MockGL',
+    isContextLost: () => false,
+    getExtension: () => null,
+  };
+  const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+  const backend = webgl.createOwnedWebGL2Backend(canvas as unknown as HTMLCanvasElement, {});
+  try {
+    vi.runAllTimers();
+    expect(backend.state).toBe('ready');
+    const published: string[] = [];
+    expect(() =>
+      backend.commitSceneChunks(
+        () => {
+          throw new Error('online boom');
+        },
+        false,
+        () => published.push('online-failed'),
+      ),
+    ).toThrow('online boom');
+    expect(published).toEqual([]);
+
+    backend.commitSceneChunks(
+      () => {
+        expect(() =>
+          backend.commitSceneChunks(
+            () => {
+              throw new Error('nested boom');
+            },
+            false,
+            () => published.push('nested-failed'),
+          ),
+        ).toThrow('nested boom');
+      },
+      false,
+      (online) => published.push('outer:' + online),
+    );
+    expect(published).toEqual(['outer:true']);
+  } finally {
+    backend.dispose();
     vi.useRealTimers();
   }
 });

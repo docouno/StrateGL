@@ -2897,10 +2897,12 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
         canMove: () => true,
         onInstall() {
           order2.push('onInstall');
+          local2.interaction.setFocus('n1');
         },
       },
     });
     delete (gl2 as unknown as Record<string, unknown>).bufferData;
+    const label2 = activeLabel(box2);
     local2.dispose();
     box2.remove();
 
@@ -3014,6 +3016,12 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     step();
     delete (gl4 as unknown as Record<string, unknown>).drawArrays;
     delete (gl4 as unknown as Record<string, unknown>).isContextLost;
+    const active4Id = box4
+      .querySelector('[aria-activedescendant]')
+      ?.getAttribute('aria-activedescendant');
+    const postDrawPos4 = active4Id
+      ? Number(document.getElementById(active4Id)?.getAttribute('aria-posinset'))
+      : null;
     local4.dispose();
     box4.remove();
 
@@ -3120,41 +3128,200 @@ test('handles offline onInstall focus, mid-upload pack order, active-binding los
     local6.dispose();
     box6.remove();
 
+    // 7. Nested setWorldPack inside onInstall defers describeTarget and subscribers until onInstall returns
+    // (both offline and online) and invokes describeTarget once.
+    const box7 = makeBox();
+    const s7a = makeScene(210);
+    const s7b = makeScene(211);
+    const s7c = makeScene(212);
+    let tag7 = 'A';
+    const order7Offline: string[] = [];
+    const order7Online: string[] = [];
+    const local7 = api.mount(box7, {
+      scene: s7a,
+      viewMode: 'plan',
+      accessibility: {
+        describeTarget(target) {
+          const text = `${tag7}:${target.id}`;
+          if (tag7 === 'B') {
+            order7Offline.push('describe:' + text);
+          } else if (tag7 === 'C') {
+            order7Online.push('describe:' + text);
+          }
+          return text;
+        },
+      },
+    });
+    const gl7 = box7.querySelector('canvas')!.getContext('webgl2')!;
+    const ext7 = gl7.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local7.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    local7.interaction.setFocus('n0');
+    // Offline onInstall calling setWorldPack + setFocus:
+    ext7.loseContext();
+    for (let i = 0; i < 60 && local7.getStats().state !== 'lost'; i++) {
+      await ticks(1);
+    }
+    tag7 = 'B';
+    local7.setScene(s7b, {
+      placement: {
+        baseKey: 'offline-install-pack',
+        canMove: () => true,
+        onInstall() {
+          order7Offline.push('onInstall:start');
+          local7.setWorldPack(api.Prisms);
+          local7.interaction.setFocus('n1');
+          order7Offline.push('onInstall:end');
+        },
+      },
+    });
+    const label7Offline = activeLabel(box7);
+    const offlineCalls7 = [...order7Offline];
+    // Restore online and verify online onInstall calling setWorldPack + setFocus:
+    ext7.restoreContext();
+    for (let i = 0; i < 60 && local7.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    local7.interaction.subscribe(() => {
+      if (tag7 === 'C') {
+        order7Online.push('subscriber');
+      }
+    });
+    tag7 = 'C';
+    local7.setScene(s7c, {
+      placement: {
+        baseKey: 'online-install-pack',
+        canMove: () => true,
+        onInstall() {
+          order7Online.push('onInstall:start');
+          local7.setWorldPack(api.Prisms);
+          local7.interaction.setFocus('n1');
+          order7Online.push('onInstall:end');
+        },
+      },
+    });
+    const label7Online = activeLabel(box7);
+    local7.dispose();
+    box7.remove();
+
+    // 8. Post-draw context loss + offline same-snapshot style change does not double-invoke describeTarget.
+    const box8 = makeBox();
+    const s8 = makeScene(213);
+    const calls8: string[] = [];
+    let recording8 = false;
+    const local8 = api.mount(box8, {
+      scene: s8,
+      viewMode: 'plan',
+      lod: { maxInstances: 100 },
+      accessibility: {
+        describeTarget(target) {
+          const text = 'S8:' + target.id;
+          if (recording8) {
+            calls8.push(text);
+          }
+          return text;
+        },
+      },
+    });
+    const gl8 = box8.querySelector('canvas')!.getContext('webgl2')!;
+    const ext8 = gl8.getExtension('WEBGL_lose_context')!;
+    for (let i = 0; i < 60 && local8.getStats().state !== 'ready'; i++) {
+      await ticks(1);
+    }
+    await ticks(1);
+    step();
+    local8.interaction.setFocus('n0');
+    step();
+    const realDraw8 = gl8.drawArrays.bind(gl8);
+    let drew8 = false;
+    Object.defineProperty(gl8, 'drawArrays', {
+      configurable: true,
+      value(...args: Parameters<typeof realDraw8>) {
+        drew8 = true;
+        return realDraw8(...args);
+      },
+    });
+    const realLost8 = gl8.isContextLost.bind(gl8);
+    let lostCalls8 = 0;
+    let swapped8 = false;
+    Object.defineProperty(gl8, 'isContextLost', {
+      configurable: true,
+      value() {
+        if (drew8 && !swapped8) {
+          lostCalls8++;
+          if (lostCalls8 === 3) {
+            swapped8 = true;
+            delete (gl8 as unknown as Record<string, unknown>).drawArrays;
+            delete (gl8 as unknown as Record<string, unknown>).isContextLost;
+            ext8.loseContext();
+            recording8 = true;
+            local8.setScene(s8);
+          }
+        }
+        return realLost8();
+      },
+    });
+    local8.interaction.setHover('n1');
+    step();
+    delete (gl8 as unknown as Record<string, unknown>).drawArrays;
+    delete (gl8 as unknown as Record<string, unknown>).isContextLost;
+    local8.dispose();
+    box8.remove();
+
     return {
       calls1,
       label1,
       switchedMid,
       order2,
+      label2,
       lostInDraw,
       replacedOnLost,
       calls3,
       label3,
       lostAfterDraw,
       postDrawSubs,
+      postDrawPos4,
       began5,
       interrupted5,
       threwCancel,
       moveAfterFrameThrowOk: moveAfterFrameThrow.ok,
       planPackMoveOk: planPackMove.ok,
       isoPackMoveReason: isoPackMove.ok ? null : isoPackMove.reason,
+      order7Offline: offlineCalls7,
+      label7Offline,
+      order7Online,
+      label7Online,
+      swapped8,
+      calls8,
     };
   });
   expect(result).toEqual({
     calls1: ['B:n0'],
     label1: 'B:n0',
     switchedMid: true,
-    order2: ['onInstall', 'describe:B:n0'],
+    order2: ['onInstall', 'describe:B:n1'],
+    label2: 'B:n1',
     lostInDraw: true,
     replacedOnLost: true,
     calls3: ['B:n0'],
     label3: 'B:n0',
     lostAfterDraw: true,
     postDrawSubs: 1,
+    postDrawPos4: 2,
     began5: true,
     interrupted5: true,
     threwCancel: true,
     moveAfterFrameThrowOk: true,
     planPackMoveOk: true,
     isoPackMoveReason: 'unavailable',
+    order7Offline: ['onInstall:start', 'onInstall:end', 'describe:B:n1'],
+    label7Offline: 'B:n1',
+    order7Online: ['onInstall:start', 'onInstall:end', 'describe:C:n1', 'subscriber'],
+    label7Online: 'C:n1',
+    swapped8: true,
+    calls8: ['S8:n0'],
   });
 });

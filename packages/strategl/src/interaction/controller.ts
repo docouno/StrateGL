@@ -717,6 +717,7 @@ export function createInteractionControllerWithLifetime(
       }
     | undefined;
   let pendingHoverProposal: HoverChangeEvent | undefined;
+  let queuedControlledHovers = 0;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
@@ -792,8 +793,9 @@ export function createInteractionControllerWithLifetime(
     // even inside a listener or while waiting for WebGL to recover.
     eventQueue.length = 0;
     eventHead = 0;
-    if (pendingHoverProposal) {
+    if (pendingHoverProposal || queuedControlledHovers > 0) {
       pendingHoverProposal = undefined;
+      queuedControlledHovers = 0;
       recordHover?.(undefined);
     }
   }
@@ -956,7 +958,7 @@ export function createInteractionControllerWithLifetime(
         }
       }
       if (drainFailed) {
-        if (pendingHoverProposal) {
+        if (pendingHoverProposal || queuedControlledHovers > 0) {
           recordHover?.(undefined);
         }
         throw drainError;
@@ -969,6 +971,7 @@ export function createInteractionControllerWithLifetime(
       } else {
         eventQueue.length = 0;
         pendingHoverProposal = undefined;
+        queuedControlledHovers = 0;
       }
       eventHead = 0;
       if (!pendingScene?.waiting) {
@@ -1258,14 +1261,24 @@ export function createInteractionControllerWithLifetime(
 
   function enqueueHover(event: HoverChangeEvent): void {
     let deliver = onHoverChange!;
-    if (hoverControlled && replacesHoverProposal(event.source)) {
-      pendingHoverProposal = event;
-      deliver = (current) => {
-        if (pendingHoverProposal === event) {
-          pendingHoverProposal = undefined;
+    if (hoverControlled) {
+      if (replacesHoverProposal(event.source)) {
+        pendingHoverProposal = event;
+        deliver = (current) => {
+          if (pendingHoverProposal === event) {
+            pendingHoverProposal = undefined;
+            onHoverChange?.(current);
+          }
+        };
+      } else {
+        queuedControlledHovers++;
+        deliver = (current) => {
+          if (queuedControlledHovers > 0) {
+            queuedControlledHovers--;
+          }
           onHoverChange?.(current);
-        }
-      };
+        };
+      }
     }
     enqueue(deliver, event, event.hit !== null, recoverHover);
   }

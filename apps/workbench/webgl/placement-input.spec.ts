@@ -3841,7 +3841,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     usedCoords: { sx: true, fx: true },
   });
 
-  // 3. Reentrant pointerleave inside options.view() during refreshHover() must not republish hover.
+  // 3. Reentrant pointerleave AND reentrant pointermove inside options.view() during refreshHover()
+  // must not republish the stale outer hover target.
   await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
     const { scene, options } = window.placementLab;
@@ -3853,16 +3854,23 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
   const refreshReentry = await page.evaluate((start) => {
     const { engine, canvas, gl, step } = window.runtimeLab;
     const surface = canvas.parentElement!;
+    const rect = surface.getBoundingClientRect();
+    const b2 = engine.interaction.getTarget('n2')!.bounds;
+    const p2Proj = engine.project((b2.minU + b2.maxU) / 2, (b2.minV + b2.maxV) / 2, 0, {
+      x: 0,
+      y: 0,
+    });
+    const p2 = { x: rect.left + p2Proj.x, y: rect.top + p2Proj.y };
     const realLost = gl.isContextLost.bind(gl);
     let lostCalls = 0;
-    let injected = false;
+    let injectedLeave = false;
     Object.defineProperty(gl, 'isContextLost', {
       configurable: true,
       value() {
         lostCalls++;
         // Call 1 is navigation.hover()'s options.view(); Call 2 is refreshHover()'s options.view().
-        if (!injected && lostCalls === 2) {
-          injected = true;
+        if (!injectedLeave && lostCalls === 2) {
+          injectedLeave = true;
           delete (gl as unknown as Record<string, unknown>).isContextLost;
           surface.dispatchEvent(
             new PointerEvent('pointerleave', {
@@ -3889,12 +3897,62 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     );
     delete (gl as unknown as Record<string, unknown>).isContextLost;
     step();
-    return { injected, hoveredId: engine.interaction.hoveredId };
+    const hoverAfterLeave = engine.interaction.hoveredId;
+
+    // Now test reentrant pointermove (advances hoverSample without pointerleave) inside refreshHover().
+    lostCalls = 0;
+    let injectedMove = false;
+    Object.defineProperty(gl, 'isContextLost', {
+      configurable: true,
+      value() {
+        lostCalls++;
+        if (!injectedMove && lostCalls === 2) {
+          injectedMove = true;
+          delete (gl as unknown as Record<string, unknown>).isContextLost;
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: p2.x,
+              clientY: p2.y,
+            }),
+          );
+        }
+        return realLost();
+      },
+    });
+    surface.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: 'mouse',
+        isPrimary: true,
+        clientX: start.x,
+        clientY: start.y,
+      }),
+    );
+    delete (gl as unknown as Record<string, unknown>).isContextLost;
+    step();
+    return {
+      injectedLeave,
+      hoverAfterLeave,
+      injectedMove,
+      hoverAfterMove: engine.interaction.hoveredId,
+    };
   }, start);
-  expect(refreshReentry).toEqual({ injected: true, hoveredId: 'n2' });
+  expect(refreshReentry).toEqual({
+    injectedLeave: true,
+    hoverAfterLeave: 'n2',
+    injectedMove: true,
+    hoverAfterMove: 'n2',
+  });
 
   // 4. Reentrant pointermove inside surface.getBoundingClientRect() during exposed() (sourceVisible in isometric)
-  // does not corrupt the scratch pixel passed to coversPixel().
+  // does not corrupt the scratch pixel passed to coversPixel() on every fallback probe.
   const exposedReentry = await page.evaluate(() => {
     const { engine, canvas, step } = window.runtimeLab;
     const { scene, options } = window.placementLab;
@@ -3922,7 +3980,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       captured.delete(id);
     };
     surface.hasPointerCapture = (id) => captured.has(id);
-    let injected = false;
+    let injected = 0;
+    let reentering = false;
     try {
       surface.dispatchEvent(
         new PointerEvent('pointerdown', {
@@ -3950,26 +4009,33 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
           clientY: isoFree.y,
         }),
       );
-      // During step() -> placement.prepare() -> sourceVisible() -> input.exposed() (measured === undefined),
-      // surface.getBoundingClientRect() is called inside exposed()! Dispatch a reentrant pointermove to isoOther
-      // that overwrites the shared scratch pixel inside targetVisible().
+      // Settle hover first so the next focus-only frame skips prepareHover() and enters
+      // placement.prepare() -> sourceVisible() -> input.exposed() on the first getBoundingClientRect().
+      step();
+      engine.interaction.setFocus('n1');
+      // Corrupt the shared scratch pixel on EVERY exposedBox() probe via a reentrant pointermove to isoOther.
       surface.getBoundingClientRect = () => {
-        if (!injected) {
-          injected = true;
-          surface.getBoundingClientRect = realRect;
-          surface.dispatchEvent(
-            new PointerEvent('pointermove', {
-              bubbles: true,
-              cancelable: true,
-              button: 0,
-              buttons: 1,
-              pointerId: 61,
-              pointerType: 'mouse',
-              isPrimary: true,
-              clientX: isoOther.x,
-              clientY: isoOther.y,
-            }),
-          );
+        if (!reentering) {
+          reentering = true;
+          injected++;
+          const jitter = (injected % 2) * 0.1;
+          try {
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: 1,
+                pointerId: 61,
+                pointerType: 'mouse',
+                isPrimary: true,
+                clientX: isoOther.x + jitter,
+                clientY: isoOther.y,
+              }),
+            );
+          } finally {
+            reentering = false;
+          }
         }
         return realRect();
       };
@@ -3991,7 +4057,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       );
       step();
       const result = {
-        injected,
+        injected: injected > 0,
         revision: engine.placement!.save().revision,
         place: engine.placement!.get('n0')?.slot ?? null,
       };
@@ -4365,13 +4431,18 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     place: slot(1, 3),
   });
 
-  // 7. Declining a stale mid-draw controlled hover proposal still probes the mid-draw target,
-  // and supersedeScene clears pendingHoverProposal so pointer re-entry still proposes it.
-  const controlledStaleAndSupersede = await page.evaluate(async () => {
+  // 7. Controlled stale mid-draw proposals (accept from null, decline from non-null, mid-draw explicit setHover),
+  // supersedeScene clearing pending pointer & programmatic controlled hover proposals, armed no-op sync,
+  // and offline pointerleave + no-op sync.
+  const controlledHoverMatrix = await page.evaluate(async () => {
     const { api, layout, host, step, ticks } = window.runtimeLab;
     const box = document.createElement('div');
+    box.style.position = 'fixed';
+    box.style.left = '0';
+    box.style.top = '0';
     box.style.width = '360px';
     box.style.height = '260px';
+    box.style.zIndex = '100';
     host.parentElement!.append(box);
     const localScene = layout.packScene(
       layout.layoutGraph({
@@ -4382,6 +4453,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         ],
         nodes: [
           { id: 'n0', containerId: 'c1' },
+          { id: 'n3', containerId: 'c1' },
           { id: 'n1', containerId: 'c2' },
           { id: 'n2', containerId: 'c2' },
         ],
@@ -4391,6 +4463,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     );
     const proposals: (string | null)[] = [];
     let declineN1 = false;
+    let overrideN1With: string | null | undefined;
+    let previewHook: (() => void) | null = null;
     const local = api.mount(box, {
       scene: localScene,
       viewMode: 'plan',
@@ -4399,14 +4473,24 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         onHoverChange(event) {
           const id = event.next?.id ?? null;
           proposals.push(id);
-          if (declineN1 && id === 'n1') {
+          if (overrideN1With !== undefined && id === 'n1') {
+            const next = overrideN1With;
+            overrideN1With = undefined;
+            local.interaction.setHover(next);
+          } else if (declineN1 && id === 'n1') {
             local.interaction.sync({ hover: null });
           } else {
             local.interaction.sync({ hover: id });
           }
         },
       },
-      placement: { baseKey: 'stale-proposal', canMove: () => true },
+      placement: {
+        baseKey: 'stale-proposal',
+        canMove: () => true,
+        onPreview() {
+          previewHook?.();
+        },
+      },
     });
     const canvas = box.querySelector('canvas')!;
     const surface = canvas.parentElement!;
@@ -4426,6 +4510,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     const p0 = nodeClient('n0');
     const p1 = nodeClient('n1');
     const p2 = nodeClient('n2');
+    const p3 = nodeClient('n3');
     const captured = new Set<number>();
     const realSet = surface.setPointerCapture.bind(surface);
     const realRelease = surface.releasePointerCapture.bind(surface);
@@ -4437,31 +4522,38 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       captured.delete(id);
     };
     surface.hasPointerCapture = (id) => captured.has(id);
-    try {
-      // Drag n0 over n1 (same refused preview), then mid-draw move to n2 while declining stale n1.
+
+    function runMidDraw(
+      pointerId: number,
+      startHover: string | null,
+      decline: boolean,
+      overrideWith?: string | null,
+    ) {
+      local.interaction.sync({ hover: startHover });
       surface.dispatchEvent(
         new PointerEvent('pointerdown', {
           bubbles: true,
           cancelable: true,
           button: 0,
           buttons: 1,
-          pointerId: 95,
+          pointerId,
           pointerType: 'mouse',
           isPrimary: true,
           clientX: p0.x,
           clientY: p0.y,
         }),
       );
-      local.interaction.sync({ hover: null });
+      local.interaction.sync({ hover: startHover });
       proposals.length = 0;
-      declineN1 = true;
+      declineN1 = decline;
+      overrideN1With = overrideWith;
       surface.dispatchEvent(
         new PointerEvent('pointermove', {
           bubbles: true,
           cancelable: true,
           button: 0,
           buttons: 1,
-          pointerId: 95,
+          pointerId,
           pointerType: 'mouse',
           isPrimary: true,
           clientX: p1.x,
@@ -4482,7 +4574,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
                 cancelable: true,
                 button: 0,
                 buttons: 1,
-                pointerId: 95,
+                pointerId,
                 pointerType: 'mouse',
                 isPrimary: true,
                 clientX: p2.x,
@@ -4496,20 +4588,111 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       step();
       delete (gl as unknown as Record<string, unknown>).drawArraysInstanced;
       step();
-      const midDrawProposals = [...proposals];
-      const midDrawHover = local.interaction.hoveredId;
+      const out = {
+        movedMidDraw,
+        proposals: [...proposals],
+        hover: local.interaction.hoveredId,
+      };
       local.placement!.cancel();
+      step();
+      return out;
+    }
 
-      // Now test supersedeScene clearing pendingHoverProposal via offline setScene + same-snapshot setScene.
+    try {
+      // 7a. Accepting stale mid-draw 'n1' from null (changedHover=true, settle='sync', id===proposed) still probes 'n2'.
+      const acceptStale = runMidDraw(95, null, false);
+      // 7b. Declining stale mid-draw 'n1' from non-null 'n0' (changedHover=true, settle='sync', id!==proposed) still probes 'n2'.
+      const declineFromNonNull = runMidDraw(96, 'n0', true);
+      // 7c. Explicit setHover('n0') inside stale onHoverChange('n1') (settle='always') overrides staleProposal
+      // and settles the mid-draw sample so the follow-up frame does not overwrite 'n0' with 'n2'.
+      const explicitMidDraw = runMidDraw(97, null, false, 'n0');
+
+      // 7d. Armed onPreview no-op sync({ hover: 'n0' }) does not settle the unsettled pointer sample on 'n3'
+      // (same container c1 -> preview changes from outside to occupied, synchronously invoking onPreview).
+      declineN1 = false;
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 98,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p0.x,
+          clientY: p0.y,
+        }),
+      );
+      step();
+      proposals.length = 0;
+      const beganArmed = local.placement!.begin('n0').ok;
+      let syncedNoOp = false;
+      previewHook = () => {
+        if (!syncedNoOp) {
+          syncedNoOp = true;
+          local.interaction.sync({ hover: 'n0' });
+        }
+      };
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 98,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p3.x,
+          clientY: p3.y,
+        }),
+      );
+      previewHook = null;
+      step();
+      const armedNoOpSync = {
+        beganArmed,
+        syncedNoOp,
+        proposals: [...proposals],
+        hover: local.interaction.hoveredId,
+      };
+      local.placement!.cancel();
+      step();
+
+      // 7e. Offline pointerleave + offline no-op sync({ hover: 'n3' }) still clears hover to null on recovery.
       const ext = gl.getExtension('WEBGL_lose_context')!;
+      ext.loseContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
+        await ticks(1);
+      }
+      proposals.length = 0;
+      surface.dispatchEvent(
+        new PointerEvent('pointerleave', {
+          bubbles: false,
+          pointerId: 98,
+          pointerType: 'mouse',
+        }),
+      );
+      local.interaction.sync({ hover: 'n3' });
+      ext.restoreContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      step();
+      const offlineExitAfterNoOpSync = {
+        proposals: [...proposals],
+        hover: local.interaction.hoveredId,
+      };
+
+      // 7f. supersedeScene clears pending pointer proposal (with pointerKnown=false so restore cannot mask it).
+      surface.dispatchEvent(
+        new PointerEvent('pointerleave', {
+          bubbles: false,
+          pointerId: 98,
+          pointerType: 'mouse',
+        }),
+      );
       ext.loseContext();
       for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
         await ticks(1);
       }
       local.interaction.sync({ hover: null });
       proposals.length = 0;
-      // Offline setScene queues pendingScene; setHover('n1', 'pointer') sets proposed='n1' and pendingHoverProposal;
-      // same-snapshot setScene calls supersedeScene() -> resetEvents() must reset proposed so pointer move onto n1 still proposes it.
       local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'A', priority: 1 }] });
       local.interaction.setHover('n1', 'pointer');
       local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'B', priority: 1 }] });
@@ -4520,13 +4703,12 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       await ticks(1);
       step();
       step();
-      proposals.length = 0;
-      declineN1 = false;
+      const beforeMoveProposals = [...proposals];
       surface.dispatchEvent(
         new PointerEvent('pointermove', {
           bubbles: true,
           cancelable: true,
-          pointerId: 96,
+          pointerId: 99,
           pointerType: 'mouse',
           isPrimary: true,
           clientX: p1.x,
@@ -4534,12 +4716,62 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         }),
       );
       step();
+      const pointerSupersede = {
+        beforeMoveProposals,
+        hover: local.interaction.hoveredId,
+        proposals: [...proposals],
+      };
+
+      // 7g. supersedeScene also clears queued programmatic controlled hover proposal so post-restore probe proposes 'n1'.
+      surface.dispatchEvent(
+        new PointerEvent('pointerleave', {
+          bubbles: false,
+          pointerId: 99,
+          pointerType: 'mouse',
+        }),
+      );
+      ext.loseContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'lost'; i++) {
+        await ticks(1);
+      }
+      local.interaction.sync({ hover: null });
+      proposals.length = 0;
+      local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'C', priority: 1 }] });
+      // Offline pointer move sets hover.pending=true; programmatic setHover('n1') records proposed='n1';
+      // same-snapshot setScene supersedes and must reset proposed so recovery at p1 still proposes 'n1'.
+      surface.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 100,
+          pointerType: 'mouse',
+          isPrimary: true,
+          clientX: p1.x,
+          clientY: p1.y,
+        }),
+      );
+      local.interaction.setHover('n1');
+      local.setScene(localScene, { labels: [{ kind: 'node', id: 'n0', text: 'D', priority: 1 }] });
+      ext.restoreContext();
+      for (let i = 0; i < 60 && local.getStats().state !== 'ready'; i++) {
+        await ticks(1);
+      }
+      await ticks(1);
+      step();
+      step();
+      const programmaticSupersede = {
+        hover: local.interaction.hoveredId,
+        proposals: [...proposals],
+      };
+
       return {
-        movedMidDraw,
-        midDrawProposals,
-        midDrawHover,
-        afterSupersedeHover: local.interaction.hoveredId,
-        afterSupersedeProposals: [...proposals],
+        acceptStale,
+        declineFromNonNull,
+        explicitMidDraw,
+        armedNoOpSync,
+        offlineExitAfterNoOpSync,
+        pointerSupersede,
+        programmaticSupersede,
       };
     } finally {
       surface.setPointerCapture = realSet;
@@ -4549,11 +4781,13 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       box.remove();
     }
   });
-  expect(controlledStaleAndSupersede).toEqual({
-    movedMidDraw: true,
-    midDrawProposals: ['n1', 'n2'],
-    midDrawHover: 'n2',
-    afterSupersedeHover: 'n1',
-    afterSupersedeProposals: ['n1'],
+  expect(controlledHoverMatrix).toEqual({
+    acceptStale: { movedMidDraw: true, proposals: ['n1', 'n2'], hover: 'n2' },
+    declineFromNonNull: { movedMidDraw: true, proposals: ['n1', 'n2'], hover: 'n2' },
+    explicitMidDraw: { movedMidDraw: true, proposals: ['n1', 'n0'], hover: 'n0' },
+    armedNoOpSync: { beganArmed: true, syncedNoOp: true, proposals: ['n3'], hover: 'n3' },
+    offlineExitAfterNoOpSync: { proposals: [null], hover: null },
+    pointerSupersede: { beforeMoveProposals: [], hover: 'n1', proposals: ['n1'] },
+    programmaticSupersede: { hover: 'n1', proposals: ['n1'] },
   });
 });

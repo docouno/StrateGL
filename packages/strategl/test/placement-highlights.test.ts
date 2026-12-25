@@ -595,3 +595,72 @@ test.each([
     expect(current.chunks.size).toBe(0);
   },
 );
+
+test('retains debug markers and hover cost estimates when editable LOD hover exceeds remaining budget', () => {
+  const layout = grid(12);
+  const source = packScene(layout);
+  let attributeReads = 0;
+  const instrumented: SceneSnapshot = {
+    ...source,
+    nodes: source.nodes.map((node, index) =>
+      index === 7
+        ? {
+            ...node,
+            get attributes() {
+              attributeReads++;
+              return node.attributes;
+            },
+          }
+        : node,
+    ),
+  };
+  const controller = createInteractionController({ snapshot: instrumented, defaultHover: 'n7' });
+  const recorded = record(instrumented, true, true);
+  const { highlights, calls, chunks, writes } = recorded;
+  highlights.setDebug({ footprint: false, ports: false, origin: true });
+  highlights.sync(controller.getHighlights());
+  const view = {
+    detailAt: () => 'full' as const,
+    targets: {
+      visible: () => true,
+      slots: instrumented.nodes.map((_, i) => i + 1),
+      unsupported: false,
+      parent: () => -1,
+    },
+  };
+  const visibleGround = () => [];
+
+  // Frame 1: remaining=3 rejects isometric hover contour while fitting 2-row origin debug.
+  const out1: string[] = [];
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out1, 0, 3)).toBe(0);
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out1, 0, 3)).toBe(1);
+  expect(chunks.size).toBe(1);
+  const uploadsAfterFirst = calls.uploads;
+  const releasesAfterFirst = calls.released;
+
+  // Frame 2: estimates cache populates once (after frame 1 debug upsert); debug page stays resident.
+  writes.length = 0;
+  const out2: string[] = [];
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out2, 0, 3)).toBe(0);
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out2, 0, 3)).toBe(1);
+  expect(writes).toEqual([]);
+  expect(calls.uploads).toBe(uploadsAfterFirst);
+  expect(calls.released).toBe(releasesAfterFirst);
+
+  // Frame 3+: zero attribute reads (estimates hit) and zero GPU churn.
+  const readsAfterSecond = attributeReads;
+  const out3: string[] = [];
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out3, 0, 3)).toBe(0);
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out3, 0, 3)).toBe(1);
+  expect(attributeReads).toBe(readsAfterSecond);
+  expect(calls.uploads).toBe(uploadsAfterFirst);
+  expect(calls.released).toBe(releasesAfterFirst);
+
+  // When debug budget drops to 0, the debug pass cleanly retires the retained decoration page.
+  const out4: string[] = [];
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'hover', out4, 0, 0)).toBe(0);
+  expect(highlights.appendLod(view, 'isometric', visibleGround, 'debug', out4, 0, 0)).toBe(0);
+  expect(chunks.size).toBe(0);
+
+  highlights.dispose();
+});
