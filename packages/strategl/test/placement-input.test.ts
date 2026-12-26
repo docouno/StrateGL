@@ -502,6 +502,43 @@ it.each([true, false])(
   },
 );
 
+it.each(['move', 'release'])(
+  'cancels a free choice interrupted by another %s during a trip outside',
+  (nested) => {
+    const { host, press, editor, input, frame, events } = exchangeInput();
+    expect(editor.begin('n0')).toEqual({ ok: true });
+    input.hover(239, 330, true);
+    expect(frame()).toBe(8);
+    const choice = press(239, 330)!;
+    const inside = {
+      pointerId: 7,
+      pointerType: 'mouse',
+      clientX: 239,
+      clientY: 330,
+    } as PointerEvent;
+    const move = input.guardMotion((event) => {
+      choice.move(event.clientX, event.clientY, false, event.getCoalescedEvents?.());
+    });
+    const release = () => choice.release(239, 330, false, choice.captureRelease());
+    const interrupt = vi.fn(() => {
+      host.onSample = undefined;
+      if (nested === 'move') {
+        move(inside);
+      } else {
+        release();
+      }
+    });
+    host.onSample = interrupt;
+    move({ ...inside, getCoalescedEvents: () => [{ ...inside, clientX: 240 }, inside] });
+    expect(interrupt).toHaveBeenCalledOnce();
+    release();
+    expect(input.active).toBe(false);
+    expect(frame()).toBe(0);
+    expect(editor.revision).toBe(0);
+    expect(events.at(-2)).toMatchObject({ reason: 'cancelled' });
+  },
+);
+
 it('retires a displayed pair if an intervening sample fails', () => {
   const { host, press, editor, input, frame, events } = exchangeInput();
   const drag = press(210, 210)!;

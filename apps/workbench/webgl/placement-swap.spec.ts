@@ -228,8 +228,18 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
   const from = await point(page, 1.5, 1.5);
   const to = await point(page, 3.5, 1.5);
   const via = await point(page, 5.5, 1.5);
-  for (const phase of ['capture', 'samples', 'hit', 'coalesced', 'move', 'press'] as const) {
-    const held = phase !== 'press';
+  for (const phase of [
+    'capture',
+    'samples',
+    'hit',
+    'coalesced',
+    'move',
+    'press',
+    'repeat',
+    'hover',
+  ] as const) {
+    const repeat = phase === 'repeat' || phase === 'hover';
+    const held = phase !== 'press' && phase !== 'hover';
     if (phase === 'capture') {
       await begin(page);
       await page.mouse.move(to.x, to.y);
@@ -244,7 +254,7 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
     await step(page);
     expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
     const invoked = await page.evaluate(
-      ({ phase, to, via, held }) => {
+      ({ phase, to, via, held, repeat }) => {
         const target = window.runtimeLab.canvas.parentElement!;
         const pointer = (type: string, p: typeof to, buttons: number) =>
           new PointerEvent(type, {
@@ -265,8 +275,8 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
             return;
           }
           ran = true;
-          if (phase === 'move') {
-            target.dispatchEvent(move(to));
+          if (phase === 'move' || repeat) {
+            target.dispatchEvent(move(repeat ? via : to));
           } else {
             if (!held) {
               target.dispatchEvent(pointer('pointerdown', to, 1));
@@ -293,7 +303,7 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
           const event = move(phase === 'hit' ? via : to);
           Object.defineProperty(event, 'getCoalescedEvents', {
             value: () => {
-              if (phase === 'samples' || phase === 'press') {
+              if (phase === 'samples' || phase === 'press' || repeat) {
                 interrupt();
               }
               return phase === 'hit' ? [] : [move(via), move(to)];
@@ -306,9 +316,15 @@ test('cancels a shown swap if dispatch reenters an unfinished pointermove', asyn
           target.hasPointerCapture = capture;
         }
       },
-      { phase, via, to, held },
+      { phase, via, to, held, repeat },
     );
     expect(invoked, phase).toBe(true);
+    if (repeat) {
+      // The nested move ended on the third node. Check before another
+      // event can refresh the pointer.
+      await step(page);
+      expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('n2');
+    }
     if (held) {
       await page.mouse.up();
     }

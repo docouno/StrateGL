@@ -457,10 +457,14 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       event.pointerType !== 'touch'
     ) {
       const mouse = event.pointerType === 'mouse';
-      const samples =
-        mouse && !held && pointer?.active && event.type === 'pointermove'
-          ? event.getCoalescedEvents?.()
-          : undefined;
+      let samples: readonly PointerEvent[] | undefined;
+      if (mouse && !held && pointer?.active && event.type === 'pointermove') {
+        const { hoverRevision, hoverSample } = pointer;
+        samples = event.getCoalescedEvents?.();
+        if (!currentHover(hoverRevision, hoverSample)) {
+          return;
+        }
+      }
       pointer?.hover(
         event.clientX,
         event.clientY,

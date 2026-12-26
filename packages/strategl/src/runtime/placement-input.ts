@@ -1006,11 +1006,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return undefined;
         }
         s.pointer = undefined;
+        // A pressed choice must stay on the same target throughout the
+        // trip, including when its destination is free.
         if (
-          admission &&
-          (admission.token !== s.token ||
-            admission.step !== s.step ||
-            admission.revision !== preview.revision)
+          (s.phase === 'choice' && moving === s) ||
+          (admission &&
+            (admission.token !== s.token ||
+              admission.step !== s.step ||
+              admission.revision !== preview.revision))
         ) {
           finish(s, 'cancelled');
           return;
@@ -1062,7 +1065,16 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           return handle(event);
         }
         const previous = moving;
-        if (previous === s && s.intent?.swap) {
+        if (previous === s && (s.phase === 'choice' || s.intent?.swap)) {
+          // Neither move may reach the usual hover path once we release
+          // capture. Retain the newest position before notifying the host.
+          if (
+            !event.defaultPrevented &&
+            event.pointerType === 'mouse' &&
+            (s.phase === 'armed' || event.pointerId === s.pointer)
+          ) {
+            input.remember(event.clientX, event.clientY);
+          }
           finish(s, 'cancelled');
           return;
         }
