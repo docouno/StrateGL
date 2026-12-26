@@ -136,7 +136,7 @@ function mountInput(
           : null,
       sample: pick,
       owns: () => host.visible,
-      remember() {},
+      remember: () => 0,
       preview(deliver) {
         deliver();
       },
@@ -956,7 +956,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
           return { x, y, hit: pickScene(scene, camera, x, y, 'full', undefined, regions)! };
         },
         owns: () => true,
-        remember() {},
+        remember: () => 0,
         preview(deliver) {
           deliver();
         },
@@ -1557,7 +1557,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
         hit: pickScene(pinnedScene, pinnedCam, x, y, 'full', undefined, pinnedRegions)!,
       }),
       owns: () => true,
-      remember() {},
+      remember: () => 0,
       preview: (deliver) => deliver(),
       needsHover: () => false,
       focus: () => true,
@@ -2754,6 +2754,207 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extK.input.discardHover();
   } finally {
     extK.input.dispose();
+  }
+
+  // 8e. navigation up() with index < 0 after interruptStart must guard reportHover(event)
+  //     with currentHover(intent, sample) so a reentrant remember() at p2 inside cancelled preview
+  //     is not overwritten by the stale outer p1 event.
+  let nestedUpFired = false;
+  let rearmedOnCancelL = false;
+  let cancelledChoiceL = false;
+  const hoverEventsL: (string | null)[] = [];
+  const extL = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsL.push(id);
+    },
+    onPreview(preview) {
+      if (!nestedUpFired && preview?.reason === 'occupied') {
+        nestedUpFired = true;
+        const p1 = extL.pt('n1');
+        extL.dispatchPointer('pointerup', {
+          pointerId: 1,
+          clientX: p1.x,
+          clientY: p1.y,
+          buttons: 0,
+        });
+      } else if (nestedUpFired && !rearmedOnCancelL && preview?.reason === 'cancelled') {
+        rearmedOnCancelL = true;
+        expect(extL.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extL.pt('n2');
+        extL.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (rearmedOnCancelL && !cancelledChoiceL && preview?.reason === 'occupied') {
+        cancelledChoiceL = true;
+        extL.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extL.pt('n1');
+    expect(extL.editor.begin('n0')).toEqual({ ok: true });
+    hoverEventsL.length = 0;
+    extL.dispatchPointer('pointerdown', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    expect(nestedUpFired).toBe(true);
+    expect(rearmedOnCancelL).toBe(true);
+    expect(cancelledChoiceL).toBe(true);
+    expect(hoverEventsL).toEqual([]);
+    const hitL = extL.input.prepareHover(extL.camera, 'full', false);
+    expect(hitL && hitL.kind === 'node' ? hitL.id : null).toBe('n2');
+    extL.input.discardHover();
+  } finally {
+    extL.input.dispose();
+  }
+
+  // 8f. navigation up() currentHover(intent, sample) after contact.action.release() and
+  //     pointer.tap() must preserve a reentrant remember(p2) instead of overwriting with p1.
+  let rearmedOnReleaseM = false;
+  let cancelledChoiceM = false;
+  let tapReenteredM = false;
+  let cancelledTapChoiceM = false;
+  const hoverEventsM: (string | null)[] = [];
+  const extM = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsM.push(id);
+    },
+    onPreview(preview) {
+      if (rearmedOnReleaseM && !cancelledChoiceM && preview?.reason === 'occupied') {
+        cancelledChoiceM = true;
+        extM.editor.cancel();
+      } else if (!rearmedOnReleaseM && preview?.reason === 'occupied') {
+        // Occupied refusal on release() fires preview then cancels on release.
+      } else if (
+        !rearmedOnReleaseM &&
+        preview?.reason === 'cancelled' &&
+        hoverEventsM.length === 0
+      ) {
+        rearmedOnReleaseM = true;
+        expect(extM.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extM.pt('n2');
+        extM.dispatchPointer('pointerdown', {
+          pointerId: 3,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (tapReenteredM && !cancelledTapChoiceM && preview?.reason === 'occupied') {
+        cancelledTapChoiceM = true;
+        extM.editor.cancel();
+      }
+    },
+    onSelect() {
+      if (!tapReenteredM) {
+        tapReenteredM = true;
+        expect(extM.editor.begin('n0')).toEqual({ ok: true });
+        const p2 = extM.pt('n2');
+        extM.dispatchPointer('pointerdown', {
+          pointerId: 4,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      }
+    },
+  });
+  try {
+    const p1 = extM.pt('n1');
+    // Part 1: release() on armed choice at occupied p1 (shiftKey cancels via pointer.interrupt()).
+    expect(extM.editor.begin('n0')).toEqual({ ok: true });
+    extM.dispatchPointer('pointerdown', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    hoverEventsM.length = 0;
+    extM.dispatchPointer('pointerup', {
+      pointerId: 1,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+      shiftKey: true,
+    });
+    expect(rearmedOnReleaseM).toBe(true);
+    expect(cancelledChoiceM).toBe(true);
+    expect(hoverEventsM).toEqual([]);
+    const hitM1 = extM.input.prepareHover(extM.camera, 'full', false);
+    expect(hitM1 && hitM1.kind === 'node' ? hitM1.id : null).toBe('n2');
+    extM.input.discardHover();
+
+    // Part 2: normal tap at p1 whose onSelectionChange re-arms + remembers p2 + cancels.
+    hoverEventsM.length = 0;
+    extM.dispatchPointer('pointerdown', {
+      pointerId: 2,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    extM.dispatchPointer('pointerup', {
+      pointerId: 2,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(tapReenteredM).toBe(true);
+    expect(cancelledTapChoiceM).toBe(true);
+    expect(hoverEventsM).toEqual([]);
+    const hitM2 = extM.input.prepareHover(extM.camera, 'full', false);
+    expect(hitM2 && hitM2.kind === 'node' ? hitM2.id : null).toBe('n2');
+    extM.input.discardHover();
+  } finally {
+    extM.input.dispose();
+  }
+
+  // 8g. prepareHover() must check preparedHoverSample === hoverSample across getBoundingClientRect()
+  //     so a reentrant remember() invalidates the stale hit instead of returning p1.
+  let rectRememberedN = false;
+  let cancelledChoiceN = false;
+  const extN = mountExtended({
+    controlled: true,
+    onPreview(preview) {
+      if (rectRememberedN && !cancelledChoiceN && preview?.reason === 'occupied') {
+        cancelledChoiceN = true;
+        extN.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extN.pt('n1');
+    const p2 = extN.pt('n2');
+    extN.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    const origRect = extN.surface.getBoundingClientRect.bind(extN.surface);
+    extN.surface.getBoundingClientRect = () => {
+      if (!rectRememberedN) {
+        rectRememberedN = true;
+        expect(extN.editor.begin('n0')).toEqual({ ok: true });
+        extN.dispatchPointer('pointerdown', {
+          pointerId: 5,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      }
+      return origRect();
+    };
+    const hitN = extN.input.prepareHover(extN.camera, 'full', true);
+    expect(rectRememberedN).toBe(true);
+    expect(cancelledChoiceN).toBe(true);
+    expect(hitN).toBeUndefined();
+    extN.input.discardHover();
+  } finally {
+    extN.input.dispose();
   }
 });
 

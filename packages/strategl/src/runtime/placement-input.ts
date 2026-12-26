@@ -58,7 +58,7 @@ interface SurfaceInput {
   ): ExposedPixel | null;
   sample(x: number, y: number): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
-  remember(x: number, y: number): void;
+  remember(x: number, y: number): number;
   preview(deliver: () => void): void;
   needsHover(hit: PickResult | null): boolean;
   focus(): boolean;
@@ -757,16 +757,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       },
       release(x, y, dragging) {
         if (!current(s) || s.phase === 'released') {
-          return;
+          return undefined;
         }
         s.pointer = undefined;
         if (s.phase === 'pressed' && !dragging) {
           detach();
-          return;
+          return undefined;
         }
+        s.moved = true;
+        const remembered = input.remember(x, y);
         let sampled: ReturnType<typeof travel>;
         try {
-          sampled = travel(s, x, y, dragging, true);
+          sampled = travel(s, x, y, dragging, true, false);
         } catch (error) {
           if (current(s)) {
             try {
@@ -778,14 +780,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           throw error;
         }
         if (!sampled || !currentStep(s, sampled.step)) {
-          return;
+          return remembered;
         }
         if (s.intent!.reason) {
           finish(s, covers(s.intent!, available) ? s.intent!.reason : 'unavailable');
-          return;
+          return remembered;
         }
         s.phase = 'released';
         accept(s, !sampled.notified ? sampled.over : undefined);
+        return remembered;
       },
     };
   }

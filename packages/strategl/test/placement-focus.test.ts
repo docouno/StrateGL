@@ -6,8 +6,12 @@ import {
 } from '../src/interaction/controller.js';
 import * as order from '../src/interaction/focus-order.js';
 import * as spatial from '../src/interaction/focus-spatial.js';
-import { buildFocusTraversal, type FocusTraversal } from '../src/interaction/focus-traversal.js';
-import { buildTargetIndex } from '../src/interaction/target-index.js';
+import {
+  buildFocusTraversal,
+  focusTargetInfo,
+  type FocusTraversal,
+} from '../src/interaction/focus-traversal.js';
+import { buildTargetIndex, getControllerTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene, type GraphLayout, type PlacementState } from '../src/layout.js';
 import { createPlacement, type PlacementDraft } from '../src/layout/placement.js';
 import {
@@ -308,7 +312,8 @@ it.each(
       throw new Error(move);
     }
     const rank = accept(move, presentation);
-    expect(index.entityChunks[rank]!).toBeGreaterThan(index.fragmentMaxChunk[0]!);
+    expect(index.entityChunks[rank]!).toBeGreaterThan(index.base!.fragmentMaxChunk[0]!);
+    expect(index.entityChunks[rank]!).toBeLessThanOrEqual(index.fragmentMaxChunk[0]!);
     // The active placement traversal must never use these stale extrema.
     index.fragmentMinChunk.fill(0xffffffff);
     index.fragmentMaxChunk.fill(0xffffffff);
@@ -330,3 +335,99 @@ it.each(
   },
   30_000,
 );
+
+it('computes cold non-LOD focusTargetInfo across cross-chunk moves, pre-commit placement, and initial pins', () => {
+  const count = 100;
+  const graph = layoutGraph(
+    { containers: [root], nodes: units(count), landmarks: [], edges: [] },
+    { minFreeSlots: count },
+  );
+  const { geometry, state, accept } = install(graph);
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: geometry.snapshot, validatedTargets: geometry.targets, interaction: {} },
+    () => true,
+  );
+  const index = getControllerTargetIndex(controller)!;
+  if (index.storage !== 'snapshot') {
+    throw new Error('Expected snapshot target index');
+  }
+
+  // Pick the last node originally residing in chunk 0 (base row will exceed working chunk 0 length
+  // after n0 moves out of chunk 0 into a reserve chunk beyond base.fragmentMaxChunk[0]).
+  const chunk0Count = index.chunkNodeCounts[0]!;
+  expect(chunk0Count).toBeGreaterThan(1);
+  const lastChunk0Rank = geometry.snapshot.chunks[0]!.nodes.entityIndex[chunk0Count - 1]!;
+  const lastChunk0Id = geometry.snapshot.nodes[lastChunk0Rank]!.id;
+  const baseMaxChunk = index.base!.fragmentMaxChunk[0]!;
+
+  // Find a free slot residing in a chunk strictly beyond base.fragmentMaxChunk[0].
+  const bounds = controller.getTarget(root.id)!.bounds;
+  let farSlot: { explicitContainerId: string; localU: number; localV: number } | undefined;
+  for (let localV = Math.floor(bounds.maxV - bounds.minV) - 1; localV >= 1 && !farSlot; localV--) {
+    for (
+      let localU = Math.floor(bounds.maxU - bounds.minU) - 1;
+      localU >= 1 && !farSlot;
+      localU--
+    ) {
+      const candidate = { explicitContainerId: root.id, localU, localV };
+      const probe = state.move('n0', candidate);
+      if (typeof probe !== 'string') {
+        const chunkCol = Math.floor((probe.point.u - geometry.snapshot.origin.u) / 16);
+        const chunkRow = Math.floor((probe.point.v - geometry.snapshot.origin.v) / 16);
+        const stride = geometry.snapshot.chunks.at(-1)!.cellV + 1;
+        if (chunkCol * stride + chunkRow > baseMaxChunk) {
+          farSlot = candidate;
+        }
+      }
+    }
+  }
+  expect(farSlot).toBeDefined();
+
+  // Stage and accept move without committing the frame yet (previousPlacement active).
+  const draft = state.move('n0', farSlot!);
+  const rank = accept(draft, presentation);
+  expect(index.entityChunks[rank]!).toBeGreaterThan(baseMaxChunk);
+  expect(index.fragmentMaxChunk[0]!).toBeGreaterThanOrEqual(index.entityChunks[rank]!);
+
+  // Pre-commit: focusTargetInfo must honor previousPlacement for n0 and resolve lastChunk0Id
+  // via working entityChunks/entityRows instead of crashing on base-remapped target.address.
+  const preMovedN0 = focusTargetInfo(index, controller.getTarget('n0')!, false);
+  const preMovedLast = focusTargetInfo(index, controller.getTarget(lastChunk0Id)!, false);
+  expect(preMovedN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: 1, setSize: count });
+  expect(preMovedLast).toMatchObject({ kind: 'node', id: lastChunk0Id, setSize: count });
+  expect(preMovedLast!.posInSet).toBeGreaterThan(1);
+
+  // Commit frame: previousPlacement clears; n0 now sorts at the far reserve slot and lastChunk0Id
+  // shifts forward by 1 without throwing Unexpected scene entity count or reading a wrong node.
+  expect(presentation.prepare(undefined)).not.toBe(false);
+  presentation.commit();
+  const postMovedN0 = focusTargetInfo(index, controller.getTarget('n0')!, false);
+  const postMovedLast = focusTargetInfo(index, controller.getTarget(lastChunk0Id)!, false);
+  expect(postMovedN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: count, setSize: count });
+  expect(postMovedLast).toMatchObject({
+    kind: 'node',
+    id: lastChunk0Id,
+    posInSet: preMovedLast!.posInSet - 1,
+    setSize: count,
+  });
+
+  // Cold reopen with initial pins must also widen fragmentMaxChunk and resolve n0 cleanly.
+  const reopened = install(graph, state.save());
+  const reopenedCtrl = createInteractionControllerWithLifetime(
+    {
+      snapshot: reopened.geometry.snapshot,
+      validatedTargets: reopened.geometry.targets,
+      interaction: {},
+    },
+    () => true,
+  );
+  expect(reopened.index.fragmentMaxChunk[0]!).toBeGreaterThanOrEqual(
+    reopened.index.entityChunks[rank]!,
+  );
+  const coldReopenedN0 = focusTargetInfo(
+    reopened.index,
+    reopenedCtrl.controller.getTarget('n0')!,
+    false,
+  );
+  expect(coldReopenedN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: count, setSize: count });
+});

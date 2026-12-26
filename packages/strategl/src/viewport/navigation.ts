@@ -21,7 +21,7 @@ interface Contact {
 export interface PointerAction {
   readonly blocksTap: boolean;
   move(x: number, y: number, dragging: boolean, remember?: boolean): void;
-  release(x: number, y: number, dragging: boolean): void;
+  release(x: number, y: number, dragging: boolean): number | undefined;
 }
 
 interface PointerNavigation<Press> {
@@ -109,8 +109,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
 
-  function currentHover(intent: number | undefined): boolean {
-    return !disposed && pointer?.hoverRevision === intent;
+  function currentHover(intent: number | undefined, sample: number | undefined): boolean {
+    return !disposed && pointer?.hoverRevision === intent && pointer?.hoverSample === sample;
   }
 
   function resetBaselines(): void {
@@ -396,6 +396,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     startingId = undefined;
+    const sample = pointer?.hoverSample;
     const contact = {
       id: event.pointerId,
       x,
@@ -419,7 +420,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       blur();
       return;
     }
-    if (!currentHover(intent)) {
+    if (!currentHover(intent, sample)) {
       return;
     }
     if (contacts.length === 2) {
@@ -469,14 +470,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function move(event: PointerEvent): void {
+    const intent = pointer?.hoverRevision;
+    const sample = pointer?.hoverSample;
     interruptStart(event.pointerId);
     let index = contactIndex(event.pointerId);
     if (index < 0) {
-      reportHover(event);
+      if (currentHover(intent, sample)) {
+        reportHover(event);
+      }
       return;
     }
     const c = contacts[index]!;
-    const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const valid = usable(rect);
     index = contacts.indexOf(c);
@@ -532,7 +536,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           c.x !== event.clientX ||
           c.y !== event.clientY
         ) {
-          if (contacts[0] === undefined && currentHover(intent)) {
+          if (contacts[0] === undefined && currentHover(intent, sample)) {
             reportHover(event, true);
           }
           return;
@@ -565,11 +569,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         camera.panBy((c.x - panX) * sx, (c.y - panY) * sy);
         panX = c.x;
         panY = c.y;
-        if (currentHover(intent)) {
+        if (currentHover(intent, sample)) {
           pointer?.clearHover();
         }
       }
-      if (!dragging && currentHover(intent)) {
+      if (!dragging && currentHover(intent, sample)) {
         reportHover(event, true);
       }
       return;
@@ -635,14 +639,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   function up(event: PointerEvent): void {
+    const intent = pointer?.hoverRevision;
+    let sample = pointer?.hoverSample;
     interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index < 0) {
-      reportHover(event);
+      if (currentHover(intent, sample)) {
+        reportHover(event);
+      }
       return;
     }
     const contact = contacts[index]!;
-    const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     const usablePoint = usable(rect);
@@ -711,7 +718,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         pointer!.interrupt();
       } else {
-        contact.action.release(x, y, travel);
+        const releasedSample = contact.action.release(x, y, travel);
+        if (releasedSample !== undefined) {
+          sample = releasedSample;
+        }
       }
     }
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
@@ -722,7 +732,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
     // A hit getter or selection callback may already have moved the
     // pointer, redirected focus or replaced the scene.
-    if (currentHover(intent)) {
+    if (currentHover(intent, sample)) {
       reportHover(event);
     }
   }

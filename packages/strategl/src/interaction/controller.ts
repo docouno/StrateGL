@@ -724,7 +724,7 @@ export function createInteractionControllerWithLifetime(
       }
     | undefined;
   let pendingHoverProposal: HoverChangeEvent | undefined;
-  let queuedControlledHovers = 0;
+  let recordedHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
@@ -801,9 +801,9 @@ export function createInteractionControllerWithLifetime(
     // even inside a listener or while waiting for WebGL to recover.
     eventQueue.length = 0;
     eventHead = 0;
-    if (pendingHoverProposal || queuedControlledHovers > 0) {
+    if (pendingHoverProposal || recordedHoverProposal) {
       pendingHoverProposal = undefined;
-      queuedControlledHovers = 0;
+      recordedHoverProposal = undefined;
       recordHover?.(undefined);
     }
   }
@@ -1045,7 +1045,7 @@ export function createInteractionControllerWithLifetime(
         }
       }
       if (drainFailed) {
-        if (pendingHoverProposal || queuedControlledHovers > 0) {
+        if (pendingHoverProposal || recordedHoverProposal) {
           recordHover?.(undefined);
         }
         throw drainError;
@@ -1058,7 +1058,7 @@ export function createInteractionControllerWithLifetime(
       } else {
         eventQueue.length = 0;
         pendingHoverProposal = undefined;
-        queuedControlledHovers = 0;
+        recordedHoverProposal = undefined;
       }
       eventHead = 0;
       if (!pendingScene?.waiting) {
@@ -1333,10 +1333,8 @@ export function createInteractionControllerWithLifetime(
       if (pendingHoverProposal === event) {
         pendingHoverProposal = undefined;
         recordHover?.(undefined);
-      } else if (!replacesHoverProposal(event.source)) {
-        if (queuedControlledHovers > 0) {
-          queuedControlledHovers--;
-        }
+      } else if (recordedHoverProposal === event) {
+        recordedHoverProposal = undefined;
         recordHover?.(undefined);
       }
     } else if (
@@ -1352,7 +1350,7 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
-  function enqueueHover(event: HoverChangeEvent): void {
+  function enqueueHover(event: HoverChangeEvent, recorded = false): void {
     let deliver = onHoverChange!;
     if (hoverControlled) {
       if (replacesHoverProposal(event.source)) {
@@ -1363,11 +1361,11 @@ export function createInteractionControllerWithLifetime(
             onHoverChange?.(current);
           }
         };
-      } else {
-        queuedControlledHovers++;
+      } else if (recorded) {
+        recordedHoverProposal = event;
         deliver = (current) => {
-          if (queuedControlledHovers > 0) {
-            queuedControlledHovers--;
+          if (recordedHoverProposal === event) {
+            recordedHoverProposal = undefined;
           }
           onHoverChange?.(current);
         };
@@ -1423,9 +1421,14 @@ export function createInteractionControllerWithLifetime(
     if (!native) {
       hoverInput.revision++;
     }
-    if (hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source)) {
+    const shouldRecord =
+      hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source);
+    let recordedEvent = false;
+    if (shouldRecord) {
       pendingHoverProposal = undefined;
+      recordedHoverProposal = undefined;
       const recorded = suppressed && !hit ? undefined : nextId;
+      recordedEvent = recorded !== undefined;
       if (!native && recorded !== undefined) {
         recordHover?.(recorded, 'always');
       } else if (
@@ -1441,14 +1444,17 @@ export function createInteractionControllerWithLifetime(
       }
     }
     if (changed && onHoverChange !== undefined) {
-      enqueueHover({
-        ...(installation ? { installation } : {}),
-        previousId,
-        previous,
-        next,
-        hit: sourceAddress(index, hit),
-        source,
-      });
+      enqueueHover(
+        {
+          ...(installation ? { installation } : {}),
+          previousId,
+          previous,
+          next,
+          hit: sourceAddress(index, hit),
+          source,
+        },
+        recordedEvent,
+      );
     }
     if (changed || refreshHover) {
       drain();
@@ -1881,6 +1887,7 @@ export function createInteractionControllerWithLifetime(
         rememberFocus(restoreId ?? focusedId, true);
       }
       if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
+        recordedHoverProposal = undefined;
         recordHover?.(
           frame.proposal,
           hoverControlled && previousHoverId !== frame.proposal && onHoverChange !== undefined
@@ -2160,6 +2167,7 @@ export function createInteractionControllerWithLifetime(
         hoverInput.revision++;
         if (changedHover || hoverInput.pending || pendingHoverProposal) {
           pendingHoverProposal = undefined;
+          recordedHoverProposal = undefined;
           recordHover?.(nextHover, changedHover ? 'sync' : 'ack', displayedHover !== nextHover);
         } else {
           recordHover?.(undefined, 'ack');

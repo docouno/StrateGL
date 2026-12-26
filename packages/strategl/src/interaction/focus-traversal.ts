@@ -337,14 +337,22 @@ export function focusTargetInfo(
   }
 
   check(target.address !== null, 'Expected a resident target');
-  assertChunkAttached(index, target.address.chunk);
-  const targetChunk = snapshot.chunks[target.address.chunk]!;
-  const targetColumns = targetChunk[target.address.kind];
+  const slot = index.slots.get(target.id);
+  check(slot !== undefined && slot >= index.containerCount, 'Expected a resident target');
+  const rank = slot - index.containerCount;
+  const isNode = rank < index.nodeCount;
+  const targetChunkIndex = index.entityChunks[rank]!;
+  const targetRow = index.entityRows[rank]!;
+  assertChunkAttached(index, targetChunkIndex);
+  const targetChunk = snapshot.chunks[targetChunkIndex]!;
+  const targetColumns = isNode ? targetChunk.nodes : targetChunk.landmarks;
   const targetOrigin = targetChunk.origin;
-  const targetRow = target.address.row;
   const recordIndex = targetColumns.entityIndex[targetRow]!;
-  const targetU = targetOrigin[0]! + targetColumns.u[targetRow]!;
-  const targetV = targetOrigin[1]! + targetColumns.v[targetRow]!;
+  const previous = index.previousPlacement;
+  const targetU =
+    previous?.rank === rank ? previous.bounds.minU : targetOrigin[0]! + targetColumns.u[targetRow]!;
+  const targetV =
+    previous?.rank === rank ? previous.bounds.minV : targetOrigin[1]! + targetColumns.v[targetRow]!;
   const targetFragIndex = target.fragmentIndex;
 
   const minChunk = index.fragmentMinChunk[targetFragIndex]!;
@@ -405,7 +413,11 @@ export function focusTargetInfo(
         continue;
       }
       directEntities++;
-      const v = ov + vs[row]!;
+      const prevBounds =
+        table === 'nodes' && previous !== undefined && previous.rank === columns.entityIndex[row]
+          ? previous.bounds
+          : undefined;
+      const v = prevBounds ? prevBounds.minV : ov + vs[row]!;
       if (v < targetV) {
         beforeEntities++;
         continue;
@@ -413,7 +425,7 @@ export function focusTargetInfo(
       if (v > targetV) {
         continue;
       }
-      const u = ou + us[row]!;
+      const u = prevBounds ? prevBounds.minU : ou + us[row]!;
       if (u < targetU) {
         beforeEntities++;
         continue;

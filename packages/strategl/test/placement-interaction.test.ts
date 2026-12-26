@@ -899,4 +899,102 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   expect(queuedB).toBe(true);
   expect(hoverCallsB).toEqual([]);
   expect(recordedB).toEqual(['1', undefined]);
+
+  // Case C: an unrecorded programmatic hover (hoverInput.pending === false) dropped by a throwing
+  // drain must NOT reset recordHover(undefined) and wipe an unrelated stationary proposed target.
+  const recordedC: (string | null | undefined)[] = [];
+  let queuedC = false;
+  const c = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom C');
+        },
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    (id) => recordedC.push(id),
+  );
+  c.controller.subscribe(() => {
+    if (!queuedC) {
+      queuedC = true;
+      c.controller.setHover('1', 'programmatic');
+    }
+  });
+  expect(() => c.controller.select('0')).toThrow('selection boom C');
+  expect(queuedC).toBe(true);
+  expect(recordedC).toEqual([]);
+
+  // Case D: a recorded programmatic hover superseded by sync({ hover: '1' }) before a throwing
+  // drain must NOT reset recordHover(undefined) and wipe the newly synced '1'.
+  const recordedD: (string | null | undefined)[] = [];
+  let queuedD = false;
+  const d = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom D');
+        },
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    (id) => recordedD.push(id),
+  );
+  getNativeInput(d.controller).hover.pending = true;
+  d.controller.subscribe(() => {
+    if (!queuedD) {
+      queuedD = true;
+      d.controller.setHover('0', 'programmatic');
+      d.controller.sync({ hover: '1' });
+    }
+  });
+  expect(() => d.controller.select('0')).toThrow('selection boom D');
+  expect(queuedD).toBe(true);
+  expect(recordedD).toEqual(['0', '1']);
+
+  // Case E: a stale programmatic applyHoverHit superseded by a pointer setHover('1', 'pointer')
+  // must NOT call recordHover(undefined) from recoverHover and clobber the newer pointer proposal.
+  const recordedE: (string | null | undefined)[] = [];
+  const hoverCallsE: (string | null)[] = [];
+  let hitCurrentE = true;
+  let queuedE = false;
+  const e = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {},
+        onHoverChange(event) {
+          hoverCallsE.push(event.next?.id ?? null);
+        },
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => hitCurrentE,
+    (id) => recordedE.push(id),
+  );
+  getNativeInput(e.controller).hover.pending = true;
+  e.controller.subscribe(() => {
+    if (!queuedE) {
+      queuedE = true;
+      e.controller.applyHoverHit(hit0, 'programmatic');
+      hitCurrentE = false;
+      e.controller.setHover('1', 'pointer');
+    }
+  });
+  e.controller.select('0');
+  expect(queuedE).toBe(true);
+  expect(recordedE).toEqual(['0', '1']);
+  expect(hoverCallsE).toEqual(['1']);
 });

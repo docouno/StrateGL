@@ -475,6 +475,15 @@ export function attachRuntimeInput(
     }
   }
 
+  function isCurrentHoverIntent(hoverToken: number, clearToken: number, sample: number): boolean {
+    return (
+      !disposed &&
+      hoverToken === hover.revision - generation &&
+      clearToken === pointerClears &&
+      sample === hoverSample
+    );
+  }
+
   function exitHover(
     notifyPlacement: boolean,
     hoverToken: number,
@@ -494,16 +503,8 @@ export function attachRuntimeInput(
       }
     }
     if (
-      !disposed &&
-      hoverToken === hover.revision - generation &&
-      clearToken === pointerClears &&
-      sample === hoverSample &&
-      (!hadPlacement ||
-        (options.view() &&
-          !disposed &&
-          hoverToken === hover.revision - generation &&
-          clearToken === pointerClears &&
-          sample === hoverSample))
+      isCurrentHoverIntent(hoverToken, clearToken, sample) &&
+      (!hadPlacement || (options.view() && isCurrentHoverIntent(hoverToken, clearToken, sample)))
     ) {
       try {
         publishHover(null, sample);
@@ -574,6 +575,7 @@ export function attachRuntimeInput(
     },
     remember(x, y) {
       deferHover(x, y);
+      return hoverSample;
     },
     preview(deliver) {
       const previous = previewSample;
@@ -632,26 +634,11 @@ export function attachRuntimeInput(
         deferHover(x, y);
       }
       const sample = hoverSample;
-      if (!options.view()) {
+      if (!options.view() || !isCurrentHoverIntent(hoverToken, clearToken, sample)) {
         return;
       }
       if (!accepted) {
-        if (
-          !disposed &&
-          hoverToken === hover.revision - generation &&
-          clearToken === pointerClears &&
-          sample === hoverSample
-        ) {
-          exitHover(mouse, hoverToken, clearToken, sample);
-        }
-        return;
-      }
-      if (
-        disposed ||
-        hoverToken !== hover.revision - generation ||
-        clearToken !== pointerClears ||
-        sample !== hoverSample
-      ) {
+        exitHover(mouse, hoverToken, clearToken, sample);
         return;
       }
       const afterView = hover.revision;
@@ -687,12 +674,7 @@ export function attachRuntimeInput(
       if (!options.view()) {
         return;
       }
-      if (
-        !disposed &&
-        hoverToken === hover.revision - generation &&
-        clearToken === pointerClears &&
-        sample === hoverSample
-      ) {
+      if (isCurrentHoverIntent(hoverToken, clearToken, sample)) {
         exitHover(true, hoverToken, clearToken, sample);
       }
     },
@@ -773,19 +755,27 @@ export function attachRuntimeInput(
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
         return owner === generation &&
           preparedHoverRevision === hover.revision &&
+          preparedHoverSample === hoverSample &&
           (visibilityChanged || needsHover(null))
           ? null
           : undefined;
       }
       const { x, y } = local;
-      if (owner !== generation || preparedHoverRevision !== hover.revision) {
+      if (
+        owner !== generation ||
+        preparedHoverRevision !== hover.revision ||
+        preparedHoverSample !== hoverSample
+      ) {
         return undefined;
       }
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
       const hit = resolve('candidate', x, y, needsHit, detail);
-      return owner === generation && preparedHoverRevision === hover.revision && hit
+      return owner === generation &&
+        preparedHoverRevision === hover.revision &&
+        preparedHoverSample === hoverSample &&
+        hit
         ? hit
         : undefined;
     },

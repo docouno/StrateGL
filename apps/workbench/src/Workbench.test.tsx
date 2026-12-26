@@ -932,7 +932,8 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
   let emitSource: ((source: unknown) => void) | undefined;
   let specimenSource = { nodes: [], landmarks: [] };
   let batchFailAndSource = false;
-  let layoutApplyMode: 'none' | 'null-and-throw' | 'backend-roundtrip' | 'drakon' = 'none';
+  let layoutApplyMode:
+    'none' | 'null-and-throw' | 'backend-roundtrip' | 'duplicate-lost' | 'drakon' = 'none';
   let applyMode:
     'none' | 'lost-then-throw-queue' | 'unavailable-and-throw' | 'throw-only' | 'null-and-throw' =
     'none';
@@ -1014,6 +1015,9 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
           layoutApplyMode = 'none';
           emitState!('lost');
           emitState!('ready');
+        } else if (views.length > 0 && layoutApplyMode === 'duplicate-lost') {
+          layoutApplyMode = 'none';
+          emitState!('lost');
         } else if (views.length > 0 && layoutApplyMode === 'drakon') {
           layoutApplyMode = 'none';
           history.replaceState(null, '', '?scene=drakon&drawer=controls');
@@ -1045,7 +1049,8 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     const controls = screen.getByRole('button', { name: 'Controls' });
     expect(document.activeElement).toBe(controls);
 
-    // 2. Armed recovery cleared on flushSync('lost') must NOT steal focus later on 'ready'.
+    // 2. SyncLane flushSync('lost') must preserve armed DefaultLane recovery for revoked source,
+    //    and once committed must disarm recovery so a later 'ready' does NOT steal focus.
     act(() => {
       emitState!('ready');
     });
@@ -1056,7 +1061,8 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
       emitSource!({ kind: 'graph', state: { stage: 'revoked' } });
       emitState!('lost');
     });
-    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(controls);
+    controls.blur();
     expect(document.activeElement).toBe(document.body);
     act(() => {
       emitState!('ready');
@@ -1167,11 +1173,26 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     });
     expect(document.activeElement).toBe(document.body);
 
-    // 9. Duplicate emitState('lost') (changed === false) in the same batch as a DefaultLane
-    //    source revocation must NOT prematurely clear restorePlacementFocus before unmount.
+    // 9. Duplicate emitState('lost') (changed === false) inside layoutEffectDepth > 0 (triggered
+    //    by a non-dependency metricsOpen toggle) must NOT arm stale recovery that steals focus on
+    //    a later blur + unrelated source update, and a duplicate emitState('lost') in the same
+    //    batch as a DefaultLane revocation must preserve recovery.
     act(() => {
       emitState!('lost');
     });
+    projection8.focus();
+    expect(document.activeElement).toBe(projection8);
+    layoutApplyMode = 'duplicate-lost';
+    specimenSource = { nodes: [], landmarks: [] };
+    fireEvent.click(screen.getByRole('button', { name: 'Performance and state' }));
+    expect(layoutApplyMode).toBe('none');
+    expect(document.activeElement).toBe(projection8);
+    projection8.blur();
+    expect(document.activeElement).toBe(document.body);
+    act(() => {
+      emitSource!({ kind: 'placed', routes: [] });
+    });
+    expect(document.activeElement).toBe(document.body);
     projection8.focus();
     expect(document.activeElement).toBe(projection8);
     act(() => {

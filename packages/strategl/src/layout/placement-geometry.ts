@@ -68,6 +68,8 @@ function workingTables(captured: CapturedSnapshot, base: ValidatedTargetData) {
     chunkNodeCounts: base.chunkNodeCounts.slice(),
     chunkNodes: base.chunkNodes.slice(),
     chunkNodeBuffers: base.chunkNodeBuffers.slice(),
+    fragmentMinChunk: base.fragmentMinChunk.slice(),
+    fragmentMaxChunk: base.fragmentMaxChunk.slice(),
   };
   if (independentPools(base.chunkOriginBuffers, 1)) {
     const pool = new Float64Array(chunks.length * 3);
@@ -150,7 +152,15 @@ export function createPlacementGeometry(
   const { chunks, targets } = workingTables(captured, base);
   const snapshot = { ...captured, chunks };
   const original = captured.chunks;
-  const { entityChunks, entityRows, chunkNodeCounts, chunkNodes, chunkNodeBuffers } = targets;
+  const {
+    entityChunks,
+    entityRows,
+    chunkNodeCounts,
+    chunkNodes,
+    chunkNodeBuffers,
+    fragmentMinChunk,
+    fragmentMaxChunk,
+  } = targets;
 
   // The checked routing root covers a complete rectangle in (cellU, cellV) order.
   const stride = chunks.at(-1)!.cellV + 1;
@@ -262,6 +272,13 @@ export function createPlacementGeometry(
       const rank = nodes.entityIndex[row]!;
       entityChunks[rank] = ci;
       entityRows[rank] = row;
+      const fi = nodes.fragmentIndex[row]!;
+      if (ci < fragmentMinChunk[fi]!) {
+        fragmentMinChunk[fi] = ci;
+      }
+      if (ci > fragmentMaxChunk[fi]!) {
+        fragmentMaxChunk[fi] = ci;
+      }
     }
   }
 
