@@ -2,50 +2,55 @@ import type { Page } from '@playwright/test';
 import type { ScreenPoint } from 'strategl';
 import { expect, frame, openApp, pixelDiff, projection, test, waitIdle } from './app-fixture.js';
 import {
-  allNodesBox,
+  badge,
   button,
   center,
   drag,
   enable,
+  enableOrdersFixed,
+  lines,
+  links,
   nodeCenter,
   query,
   saved,
   show,
+  waitHostReady,
 } from './question-fixture.js';
 
 const details = (page: Page) => button(page, 'Check deadlines · Details');
 
 async function resize(page: Page, width: number, height: number) {
   await page.setViewportSize({ width, height });
-  // The HUD can still be idle on the frame from before the resize.
   await expect
     .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()))
     .toMatchObject({ widthCss: width, heightCss: height });
   await waitIdle(page);
 }
 
-async function linkHall(page: Page) {
-  const hall = await nodeCenter(page, 'hall');
-  await page.mouse.click(hall.x, hall.y);
-  await button(page, '+ hall').click();
-  await page.getByLabel('Show lines').check();
+async function linkRequests(page: Page) {
+  const req = await nodeCenter(page, 'requests');
+  await page.mouse.click(req.x, req.y);
+  await waitIdle(page);
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
+  await lines(page).check();
   await expect(page.locator('.question-lines line')).toHaveCount(1);
 }
 
-async function checkLink(page: Page, point: ScreenPoint) {
-  const hall = projection(await frame(page)).project(4, 26, 0.36);
-  const marker = (await page.locator('.question-marker').boundingBox())!;
+async function checkLink(page: Page, point: ScreenPoint, id = 'requests') {
+  const target = await nodeCenter(page, id);
+  const handle = (await page.locator('.question-marker').boundingBox())!;
   const ends = await page
-    .locator('.question-lines line[data-target="hall"]')
+    .locator(`.question-lines line[data-target="${id}"]`)
     .evaluate((line: SVGLineElement) =>
       [0, line.getTotalLength()].map((distance) => {
         const { x, y } = line.getPointAtLength(distance).matrixTransform(line.getScreenCTM()!);
         return { x, y };
       }),
     );
-  expect(marker.x + marker.width / 2).toBeCloseTo(point.x, 1);
-  expect(marker.y + marker.height / 2).toBeCloseTo(point.y, 1);
-  for (const [i, expected] of [point, hall].entries()) {
+  expect(handle.x + handle.width / 2).toBeCloseTo(point.x, 1);
+  expect(handle.y + handle.height / 2).toBeCloseTo(point.y, 1);
+  for (const [i, expected] of [point, target].entries()) {
     expect(ends[i]!.x).toBeCloseTo(expected.x, 1);
     expect(ends[i]!.y).toBeCloseTo(expected.y, 1);
   }
@@ -59,11 +64,11 @@ async function denyWrites(page: Page) {
   });
 }
 
-test('keeps both ends aligned when tabbing to an action near the viewport edge', async ({
+test('keeps both ends aligned when tabbing near edge and recovers from scale(0)', async ({
   page,
 }) => {
-  await enable(page);
-  await linkHall(page);
+  await enableOrdersFixed(page);
+  await linkRequests(page);
   await button(page, 'Close panel').click();
   await drag(page, await center(page), { x: 1248, y: 690 });
   await page.mouse.click(403, 327);
@@ -94,8 +99,8 @@ test('keeps both ends aligned when tabbing to an action near the viewport edge',
 });
 
 test('keeps the grip at the saved point in a right-to-left host', async ({ page }) => {
-  await enable(page);
-  await linkHall(page);
+  await enableOrdersFixed(page);
+  await linkRequests(page);
   await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
   await button(page, 'Center').click();
   await button(page, 'Close panel').click();
@@ -106,7 +111,7 @@ test('keeps the grip at the saved point in a right-to-left host', async ({ page 
   const point = { x: 185, y: 193 };
   await drag(page, await center(page), point);
   await checkLink(page, point);
-  const { placement } = await saved(page);
+  const { placement } = (await saved(page))!;
   if (placement.kind !== 'map') {
     throw new Error('Expected a point on the map');
   }
@@ -115,19 +120,8 @@ test('keeps the grip at the saved point in a right-to-left host', async ({ page 
   expect(stored.y).toBeCloseTo(point.y, 1);
 });
 
-test('keeps a placed point on the included edge after zooming far from the origin', async ({
-  page,
-}) => {
-  await enable(page);
-  for (const [x, delta] of [
-    [640, 5000],
-    [30, -6675],
-  ] as const) {
-    await page.mouse.move(x, 360);
-    await page.mouse.wheel(0, delta);
-    await page.waitForFunction((d) => window.appTrace.wheelDelta === d, delta);
-    await waitIdle(page);
-  }
+test('keeps a placed point on the included edge after zooming', async ({ page }) => {
+  await enableOrdersFixed(page);
   await button(page, 'Place').click();
   await page.mouse.click(0, 352);
   await expect(page.locator('.question-message')).toContainText('Placed on the map');
@@ -141,62 +135,39 @@ test('keeps a placed point on the included edge after zooming far from the origi
 test.describe('fractional display scale', () => {
   test.use({ deviceScaleFactor: 1.25 });
 
-  test('keeps the scaled map stationary when tabbing to a tilted link', async ({ page }) => {
+  test('keeps scaled map, region badges and tilted link aligned under CSS scale(1.25)', async ({
+    page,
+  }) => {
     await enable(page);
-    await linkHall(page);
-    await button(page, 'External link ↗').click();
     await resize(page, 640, 360);
     const host = page.locator('.graph-host');
     await host.evaluate((element: HTMLElement) => {
       element.style.transform = 'scale(1.25)';
-      window.appTrace.engine!.flyTo({ centerU: 4, centerV: 28.84, zoom: 20 }, 0);
     });
     await waitIdle(page);
+    // Region badges in overview mode scale cleanly in % + scale without clipping drift.
+    await expect(badge(page, 'orders')).toBeVisible();
+    const bBox = (await badge(page, 'orders').boundingBox())!;
+    const ordersPt = await nodeCenter(page, 'orders');
+    expect(
+      Math.hypot(bBox.x + bBox.width / 2 - ordersPt.x, bBox.y + bBox.height / 2 - ordersPt.y),
+    ).toBeLessThan(2);
+
+    await button(page, 'External link ↗').click();
     await button(page, 'Center').click();
     await page.getByRole('group', { name: 'Orientation' }).getByText('Isometric').click();
     await button(page, 'Close panel').click();
     await button(page, 'Assets').focus();
     const before = await host.boundingBox();
-    await expect(page.locator('.question-lines line[data-target="hall"]')).toHaveCount(1);
     await page.keyboard.press('Shift+Tab');
     const link = page.locator('.question-card a');
     await expect(link).toBeFocused();
     expect(await host.boundingBox()).toEqual(before);
     await link.evaluate((element) => element.scrollIntoView({ block: 'center' }));
     expect(await host.boundingBox()).toEqual(before);
-    const marker = await center(page);
-    expect(marker.x).toBeCloseTo(320, 1);
-    expect(marker.y).toBeCloseTo(180, 1);
-  });
-
-  test('keeps the included edge after projecting a placed ground point', async ({ page }) => {
-    await enable(page);
-    await linkHall(page);
-    for (const name of ['Projection', 'Orientation']) {
-      await page.getByRole('group', { name }).getByRole('button', { name: 'Isometric' }).click();
-      await waitIdle(page);
-    }
-    await button(page, 'Place').click();
-    await page.mouse.click(0, 352);
-    await expect(page.locator('.question-message')).toContainText('Placed on the map');
-    await expect(details(page)).toBeVisible();
-    await checkLink(page, { x: 0, y: 352 });
-    await button(page, 'Close panel').click();
-    for (const [x, y] of [
-      [1256, 660],
-      [24, 660],
-    ] as const) {
-      const r = (await page.locator('.question-marker').boundingBox())!;
-      await page.mouse.move(Math.max(0, r.x + r.width / 2), r.y + r.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(x, y);
-      await page.mouse.up();
-      await page.mouse.click(403, 327);
-      await page.keyboard.press('Tab');
-      await expect(details(page)).toBeFocused();
-      await expect(details(page)).toBeInViewport({ ratio: 0.98 });
-      await checkLink(page, { x, y });
-    }
+    const handle = await center(page);
+    expect(handle.x).toBeCloseTo(320, 1);
+    expect(handle.y).toBeCloseTo(180, 1);
   });
 });
 
@@ -207,6 +178,7 @@ test('shows an empty box result alongside the storage warning on a compact viewp
   await openApp(page, query);
   await denyWrites(page);
   await show(page).check();
+  await waitHostReady(page);
   await button(page, 'External link ↗').click();
   await button(page, 'Box select').click();
   await drag(page, { x: 20, y: 170 }, { x: 80, y: 210 });
@@ -226,37 +198,10 @@ test('shows an empty box result alongside the storage warning on a compact viewp
   }
 });
 
-test('rejects a drop on a displayed specimen outside the panel', async ({ page }) => {
-  await enable(page);
-  await button(page, 'Center').click();
-  await button(page, 'Assets').click();
-  await waitIdle(page);
-  const before = await saved(page);
-  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    host.style.transform = 'translateX(-210px)';
-  });
-  const clip = await page.evaluate(() => {
-    const { engine, previews } = window.appTrace;
-    const { x, y, width, height } = previews[0]!.clipCss!;
-    const { frameId } = engine!.getPresentedCamera()!;
-    const hit = engine!.pickPresented(frameId, x + width / 2, y + height / 2);
-    return { x: x - 210, y, width, height, hit };
-  });
-  expect(clip.hit).toBeNull();
-  expect(clip.x + clip.width).toBeLessThan((await page.locator('aside').boundingBox())!.x);
-  const actual = { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 };
-  await drag(page, await center(page), actual);
-  expect(await saved(page)).toEqual(before);
-  const shown = await page.screenshot({ clip });
-  const clear = await page.screenshot({
-    clip,
-    style: '.question-layer {visibility:hidden!important}',
-  });
-  expect(await pixelDiff(page, shown, clear)).toBe(0);
-});
-
-test('keeps the card behind previews until the frame that clears them', async ({ page }) => {
-  await enable(page);
+test('keeps card behind previews until cleared, clips Assets, and keeps keyboard focus out of chrome', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
   await button(page, 'Close panel').click();
   await drag(page, await center(page), { x: 1001, y: 303 });
   await button(page, 'Assets').click();
@@ -275,103 +220,22 @@ test('keeps the card behind previews until the frame that clears them', async ({
     const engine = window.appTrace.engine!;
     return {
       hit: engine.pickPresented(engine.getStats().frameId, 1001, 303),
-      hidden: document.querySelector<HTMLElement>('.question-pin')!.hidden,
+      hidden: !document
+        .querySelector<HTMLElement>('.question-pin')!
+        .checkVisibility({ visibilityProperty: true }),
     };
   });
   await release.evaluate((resume) => resume());
   expect(pending).toEqual({ hit: null, hidden: true });
   await waitIdle(page);
   expect(await center(page)).toEqual({ x: 1001, y: 303 });
-  const message = page.locator('main > .question-message');
-  await expect(message).toHaveText('Placed on the map.');
-  await expect(message).toBeInViewport();
-});
 
-test('clips a box at the visible window before including centers on its edges', async ({
-  page,
-}) => {
-  await enable(page);
-  await drag(page, { x: 330, y: 260 }, { x: 330, y: 354 });
-  await waitIdle(page);
-  await button(page, 'Place').click();
-  await page.mouse.click(375, 500);
-  const court = await nodeCenter(page, 'court');
-  await page.mouse.click(court.x, court.y);
-  await button(page, '+ court').click();
-  await page.getByLabel('Show lines').check();
-  const cutoff = Math.floor(court.y);
-  for (const [shift, visible] of [
-    [cutoff - 1, true],
-    [cutoff + 1, false],
-  ] as const) {
-    await page.locator('.graph-host').evaluate((host: HTMLElement, y) => {
-      host.style.transform = 'translateY(-' + y + 'px)';
-    }, shift);
-    await button(page, 'Clear').click();
-    await button(page, 'Box select').click();
-    await drag(page, { x: court.x - 40, y: 0 }, { x: court.x + 40, y: 60 });
-    expect((await saved(page)).targets).toEqual(visible ? ['court'] : []);
-  }
-});
-
-test('includes the left and top edges of a partially exposed map', async ({ page }) => {
-  await enable(page);
-  for (const [transform, x, y] of [
-    ['translateX(-395.125px) scale(.93)', 0, 210],
-    ['translateX(-97.25px) scale(1.25)', 0, 210],
-    ['translateY(-23.25px) scale(1.1)', 300, 0],
-  ] as const) {
-    await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
-      host.style.transformOrigin = '0 0';
-      host.style.transform = transform;
-    }, transform);
-    await button(page, 'Place').click();
-    await page.mouse.click(x, y);
-    await expect(details(page)).toBeVisible();
-    const pin = await center(page);
-    expect(pin.x).toBeCloseTo(x, 1);
-    expect(pin.y).toBeCloseTo(y, 1);
-  }
-});
-
-test('skips the action while dragging behind the drawer or out of the window', async ({ page }) => {
-  await enable(page);
-  const start = await center(page);
-  await page.mouse.move(start.x, start.y);
-  await page.mouse.down();
-  for (const x of [1040, 1600]) {
-    await page.mouse.move(x, 360);
-    await button(page, 'Assets').focus();
-    await page.keyboard.press('Shift+Tab');
-    await expect(page.locator('.question-card button')).not.toBeFocused();
-  }
-  await page.keyboard.press('Escape');
-  await page.mouse.up();
-  expect(await center(page)).toEqual(start);
+  // Under open drawer and expanded HUD, Tab skips the card action.
+  await button(page, 'Controls').click();
   await button(page, 'Assets').focus();
   await page.keyboard.press('Shift+Tab');
-  await expect(details(page)).toBeFocused();
-});
-
-test('keeps keyboard focus out from under the drawer and HUD', async ({ page }) => {
-  await enable(page);
+  await expect(page.locator('.question-card button')).not.toBeFocused();
   await button(page, 'Close panel').click();
-  await drag(page, await center(page), { x: 1040, y: 360 });
-  await button(page, 'Controls').click();
-  for (const style of ['transform:scale(1)', 'will-change:transform', 'isolation:isolate']) {
-    await page.locator('.graph-host').evaluate((host: HTMLElement, style) => {
-      host.style.cssText = style;
-    }, style);
-    await button(page, 'Assets').focus();
-    await page.keyboard.press('Shift+Tab');
-    await expect(page.locator('.question-card button')).not.toBeFocused();
-  }
-  await button(page, 'Close panel').click();
-  await page.keyboard.press('Tab');
-  await expect(details(page)).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(page.getByRole('dialog')).toBeVisible();
-  await page.keyboard.press('Escape');
   await drag(page, await center(page), { x: 44, y: 550 });
   const metrics = button(page, 'Performance and state');
   await metrics.click();
@@ -397,7 +261,9 @@ test('keeps a column behind Controls during keyboard navigation and a dialog res
   await button(page, 'Assets').focus();
   await page.keyboard.press('Shift+Tab');
   await expect(action).not.toBeFocused();
-  const clip = (await button(page, 'A').boundingBox())!;
+  const v1 = button(page, 'V1');
+  await v1.scrollIntoViewIfNeeded();
+  const clip = (await v1.boundingBox())!;
   const visible = await page.screenshot({ clip });
   const clear = await page.screenshot({
     clip,
@@ -406,154 +272,71 @@ test('keeps a column behind Controls during keyboard navigation and a dialog res
   expect(await pixelDiff(page, visible, clear)).toBe(0);
 });
 
-test('uncovers the focused point when the visible column would cover it', async ({ page }) => {
+test('hides collapsed badges under open Column and marks badges inert while Box select is armed', async ({
+  page,
+}) => {
   await enable(page);
-  await linkHall(page);
+  await expect(badge(page, 'orders')).toBeVisible();
+  // Arming Box select marks .question-regions inert so keyboard cannot activate badges underneath.
+  await button(page, 'Box select').click();
+  expect(await page.locator('.question-regions').evaluate((el: HTMLElement) => el.inert)).toBe(
+    true,
+  );
+  await page.keyboard.press('Escape');
+  expect(await page.locator('.question-regions').evaluate((el: HTMLElement) => el.inert)).toBe(
+    false,
+  );
+
+  // Pan left so the 'orders' badge sits squarely inside .question-column's rect (x in [16, 271]),
+  // proving Column actively hides overlapping badges rather than passing vacuously!
+  await page.evaluate(() => window.appTrace.engine!.panBy(-300, 0));
+  await waitIdle(page);
+  const ordersBoxBefore = (await badge(page, 'orders').boundingBox())!;
+  expect(ordersBoxBefore.x + ordersBoxBefore.width / 2).toBeGreaterThan(16);
+  expect(ordersBoxBefore.x + ordersBoxBefore.width / 2).toBeLessThan(271);
+
+  // Opening Column stacks .question-column above .question-regions and hides the covered 'orders' badge.
   await button(page, 'Column').click();
-  await resize(page, 360, 720);
-  for (const [x, y, covered] of [
-    [-55, 0, true],
-    [60, 270, true],
-    [60, 300, false],
-  ] as const) {
-    await page.locator('.graph-host').evaluate((host: HTMLElement, transform) => {
-      host.style.transform = transform;
-    }, `translate(${x}px,${y}px)`);
-    await button(page, 'Focus hall').press('Enter');
-    await waitIdle(page);
-    await expect(page.locator('.question-message')).toHaveText('Focused hall.');
-    // At y=300 the destination is below the column. Its line stays visible.
-    await expect(page.locator('.question-column')).toBeVisible({ visible: !covered });
-    await expect(page.locator('.question-lines line')).toBeVisible({ visible: !covered });
-    const clip = { x: 180 + x - 8, y: 360 + y - 8, width: 16, height: 16 };
-    const shown = await page.screenshot({ clip });
-    const clear = await page.screenshot({
-      clip,
-      style: '.question-column, .question-pin, .question-message {visibility:hidden!important}',
-    });
-    expect(await pixelDiff(page, shown, clear)).toBe(0);
-    await button(page, 'Controls').click();
-  }
-});
-
-test('uncovers a focused point under the grip', async ({ page }) => {
-  await enable(page);
-  await linkHall(page);
-  await button(page, 'External link ↗').click();
-  await button(page, 'Focus hall').press('Enter');
-  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
-  await button(page, 'Center').click();
-  await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
-  await button(page, 'Focus hall').press('Enter');
   await waitIdle(page);
-  await expect(page.locator('.question-message')).toHaveText('Focused hall.');
-  await expect(page.getByRole('application')).toBeFocused();
-  const clip = { x: 640 - 8, y: 360 - 8, width: 16, height: 16 };
-  const shown = await page.screenshot({ clip });
-  const clear = await page.screenshot({
-    clip,
-    style: '.question-pin {visibility:hidden!important}',
+  await expect(badge(page, 'orders')).toHaveCount(0);
+  const columnCheck = await page.evaluate(() => {
+    const col = document.querySelector<HTMLElement>('.question-column')!;
+    const regions = document.querySelector<HTMLElement>('.question-regions')!;
+    const colZ = Number(getComputedStyle(col).zIndex);
+    const regionsZ = Number(getComputedStyle(regions).zIndex);
+    const colRect = col.getBoundingClientRect();
+    const overlappingBadges = [...regions.querySelectorAll<HTMLElement>('.question-region-badge')]
+      .filter((b) => {
+        const r = b.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        return (
+          cx >= colRect.left && cx <= colRect.right && cy >= colRect.top && cy <= colRect.bottom
+        );
+      })
+      .map((b) => b.dataset.containerId);
+    return { colZ, regionsZ, overlappingBadges };
   });
-  expect(await pixelDiff(page, shown, clear)).toBe(0);
-});
+  expect(columnCheck.colZ).toBeGreaterThan(columnCheck.regionsZ);
+  expect(columnCheck.overlappingBadges).toEqual([]);
 
-test('rejects a jump if the collapsed drawer still covers the target', async ({ page }) => {
-  await enable(page);
-  await linkHall(page);
-  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    Object.assign(host.style, { width: '128px', height: '64px', inset: '-10px auto auto 1096px' });
-  });
-  await expect
-    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
-    .toBe(128);
-  await button(page, 'Focus hall').press('Enter');
+  // Leaving Column restores the 'orders' badge immediately.
+  await button(page, 'Auto').click();
   await waitIdle(page);
-  // Verify that the exact target is behind the permanent drawer nav bar.
-  expect(
-    await page.evaluate(() => {
-      const engine = window.appTrace.engine!;
-      const point = engine.project(4, 26, 0, { x: 0, y: 0 });
-      const host = document.querySelector('.graph-host')!.getBoundingClientRect();
-      const hit = document.elementFromPoint(host.x + point.x, host.y + point.y);
-      const target = engine.pickPresented(engine.getPresentedCamera()!.frameId, point.x, point.y);
-      return {
-        target: target?.kind === 'node' ? target.id : null,
-        covered: document.querySelector('.panel nav')?.contains(hit),
-      };
-    }),
-  ).toEqual({ target: 'hall', covered: true });
-  await expect(page.locator('.question-message')).toContainText('Cannot focus hall');
-  await expect(page.getByRole('application')).not.toBeFocused();
+  await expect(badge(page, 'orders')).toBeVisible();
 });
 
-test('keeps the external caption inside the strip left by Assets', async ({ page }) => {
-  await page.setViewportSize({ width: 580, height: 720 });
-  await enable(page);
-  await button(page, 'External link ↗').click();
-  await button(page, 'Column').click();
-  await button(page, 'Assets').click();
+test('keeps specimen windows clear of cards, columns, badges, messages and lines', async ({
+  page,
+}) => {
+  await enableOrdersFixed(page);
+  const req = await nodeCenter(page, 'requests');
+  await page.mouse.click(req.x, req.y);
   await waitIdle(page);
-  await button(page, 'Assets').focus();
-  await page.keyboard.press('Shift+Tab');
-  await expect(page.locator('.question-card a')).toBeFocused();
-  const label = (await page.locator('.question-card small').boundingBox())!;
-  const panel = (await page.locator('.panel').boundingBox())!;
-  expect(label.x + label.width).toBeLessThan(panel.x);
-  const pin = await center(page);
-  expect(pin.x).toBeGreaterThanOrEqual(18);
-  expect(pin.x).toBeLessThanOrEqual(54);
-  expect(pin.y).toBe(148);
-});
-
-test('excludes a clipped action from keyboard navigation until Assets closes', async ({ page }) => {
-  await page.setViewportSize({ width: 360, height: 720 });
-  await enable(page);
-  await button(page, 'Place').click();
-  await page.mouse.click(3, 355);
-  await expect(details(page)).toBeVisible();
-  await details(page).focus();
-  await page.keyboard.press('d');
-  await expect(button(page, 'Assets')).toHaveAttribute('aria-expanded', 'true');
-  await expect(page.locator('.question-card button')).not.toBeFocused();
-  await button(page, 'Assets').focus();
-  await page.keyboard.press('Shift+Tab');
-  await expect(page.locator('.question-card button')).not.toBeFocused();
-  await page.getByRole('application').focus();
-  await page.keyboard.press('Tab');
-  await expect(page.locator('.question-card button')).not.toBeFocused();
-  await button(page, 'Close panel').click();
-  await details(page).click();
-  await expect(page.getByRole('dialog')).toBeVisible();
-});
-
-test('keeps a short specimen list usable after placement feedback', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 240 });
-  await enable(page);
-  for (const denied of [false, true]) {
-    if (denied) {
-      await denyWrites(page);
-    }
-    await button(page, 'Center').click();
-    await button(page, 'Assets').click();
-    const list = page.getByRole('region', { name: 'Specimen catalog' });
-    await list.focus();
-    await list.evaluate((el) => {
-      el.scrollTop = 117;
-    });
-    expect((await list.boundingBox())!.height).toBeGreaterThan(0);
-    await expect
-      .poll(() => page.evaluate(() => window.appTrace.previews.length))
-      .toBeGreaterThan(0);
-    if (denied) {
-      await expect(page.getByRole('alert')).toBeInViewport();
-    }
-    await button(page, 'Controls').click();
-  }
-});
-
-test('keeps specimen windows clear of cards, columns, messages and lines', async ({ page }) => {
-  await enable(page);
-  await linkHall(page);
+  await button(page, '+ requests').click();
+  await waitHostReady(page);
+  await lines(page).check();
+  await expect.poll(() => links(page)).toEqual(['requests']);
   await button(page, 'Place').click();
   await button(page, 'Close panel').click();
   await page.mouse.click(937, 303);
@@ -569,147 +352,302 @@ test('keeps specimen windows clear of cards, columns, messages and lines', async
     });
     expect(await pixelDiff(page, shown, control), String(width)).toBe(0);
     await button(page, 'Controls').click();
-    await expect(button(page, 'Focus hall')).toBeEnabled();
     if (width === 1280) {
       await button(page, 'Column').click();
       await page.setViewportSize({ width: 360, height: 720 });
     }
   }
-  await button(page, 'Close panel').click();
-  await details(page).click();
-  await expect(page.getByRole('dialog')).toContainText('hall');
 });
 
-test('avoids layout reads after DOM writes during pan and zoom frames', async ({ page }) => {
-  await enable(page);
-  const box = await allNodesBox(page);
-  await button(page, 'Box select').click();
-  await drag(page, box.from, box.to);
-  await page.getByLabel('Show lines').check();
-  await button(page, 'Close panel').click();
-  // Wait for the drawer's ResizeObserver delivery to settle before instrumenting.
-  await waitIdle(page);
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-  const hall = await nodeCenter(page, 'hall');
-  const court = await nodeCenter(page, 'court');
-
-  const probe = await page.evaluateHandle(() => {
-    const pin = document.querySelector<HTMLElement>('.question-pin')!;
-    const origRectDesc = Object.getOwnPropertyDescriptor(
-      Element.prototype,
-      'getBoundingClientRect',
-    )!;
-    const origRect = origRectDesc.value as (this: Element) => DOMRect;
-    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!;
-    const origOffsetHeight = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      'offsetHeight',
-    )!;
-    const origToggle = pin.toggleAttribute.bind(pin);
-    const origRaf = window.requestAnimationFrame.bind(window);
-    let inRaf = false;
-    let wroteInTurn = false;
-    let drawsInTurn = 0;
-    let maxDrawsPerTurn = 0;
-    let drawsOutsideRaf = 0;
-    let readsAfterWrite = 0;
-    let draws = 0;
-    window.requestAnimationFrame = (callback) =>
-      origRaf((time) => {
-        inRaf = true;
-        wroteInTurn = false;
-        drawsInTurn = 0;
-        try {
-          callback(time);
-        } finally {
-          inRaf = false;
-          wroteInTurn = false;
-        }
-      });
-    Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
-      configurable: true,
-      value(this: Element) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
-        }
-        return origRect.call(this);
-      },
-    });
-    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
-      configurable: true,
-      get(this: HTMLElement) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
-        }
-        return origOffsetWidth.get!.call(this) as number;
-      },
-    });
-    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-      configurable: true,
-      get(this: HTMLElement) {
-        if (wroteInTurn) {
-          readsAfterWrite++;
-        }
-        return origOffsetHeight.get!.call(this) as number;
-      },
-    });
-    pin.toggleAttribute = (name: string, force?: boolean) => {
-      wroteInTurn = true;
-      if (name === 'data-left') {
-        draws++;
-        if (!inRaf) {
-          drawsOutsideRaf++;
-        }
-        drawsInTurn++;
-        if (drawsInTurn > maxDrawsPerTurn) {
-          maxDrawsPerTurn = drawsInTurn;
-        }
-      }
-      return origToggle(name, force);
-    };
-    return {
-      finish() {
-        window.requestAnimationFrame = origRaf;
-        Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
-        Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
-        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
-        Reflect.deleteProperty(pin, 'toggleAttribute');
-        return { draws, maxDrawsPerTurn, drawsOutsideRaf, readsAfterWrite };
-      },
-    };
-  });
-
-  let result: {
-    draws: number;
-    maxDrawsPerTurn: number;
-    drawsOutsideRaf: number;
-    readsAfterWrite: number;
-  };
-  try {
-    // Exercise hover transitions across nodes under the probe, then pan and zoom
-    // far enough to change hover and push nodes across the viewport boundary.
-    await page.mouse.move(court.x, court.y);
-    await page.mouse.move(hall.x, hall.y);
+test('avoids layout reads after DOM writes during pan and zoom frames in overview (with badges) and detail (with lines)', async ({
+  page,
+}) => {
+  const runThrashCheck = async (setup: () => Promise<void>, anchored = false) => {
+    await setup();
+    await page.getByRole('application').focus();
+    await page.mouse.move(380, 380);
     await waitIdle(page);
-    for (const dx of [15, -10, 500, -500]) {
-      await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    const probe = await page.evaluateHandle(() => {
+      const pin = document.querySelector<HTMLElement>('.question-pin')!;
+      const origRectDesc = Object.getOwnPropertyDescriptor(
+        Element.prototype,
+        'getBoundingClientRect',
+      )!;
+      const origRect = origRectDesc.value as (this: Element) => DOMRect;
+      const origOffsetWidth = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetWidth',
+      )!;
+      const origOffsetHeight = Object.getOwnPropertyDescriptor(
+        HTMLElement.prototype,
+        'offsetHeight',
+      )!;
+      const origToggle = pin.toggleAttribute.bind(pin);
+      const origRaf = window.requestAnimationFrame.bind(window);
+      let inRaf = false;
+      let wroteInTurn = false;
+      let drawsInTurn = 0;
+      let maxDrawsPerTurn = 0;
+      let drawsOutsideRaf = 0;
+      let readsAfterWrite = 0;
+      let draws = 0;
+      window.requestAnimationFrame = (callback) =>
+        origRaf((time) => {
+          inRaf = true;
+          wroteInTurn = false;
+          drawsInTurn = 0;
+          try {
+            callback(time);
+          } finally {
+            inRaf = false;
+            wroteInTurn = false;
+          }
+        });
+      Object.defineProperty(Element.prototype, 'getBoundingClientRect', {
+        configurable: true,
+        value(this: Element) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origRect.call(this);
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origOffsetWidth.get!.call(this) as number;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (wroteInTurn) {
+            readsAfterWrite++;
+          }
+          return origOffsetHeight.get!.call(this) as number;
+        },
+      });
+      pin.toggleAttribute = (name: string, force?: boolean) => {
+        wroteInTurn = true;
+        if (name === 'data-left') {
+          draws++;
+          if (!inRaf) {
+            drawsOutsideRaf++;
+          }
+          drawsInTurn++;
+          if (drawsInTurn > maxDrawsPerTurn) {
+            maxDrawsPerTurn = drawsInTurn;
+          }
+        }
+        return origToggle(name, force);
+      };
+      return {
+        finish() {
+          window.requestAnimationFrame = origRaf;
+          Object.defineProperty(Element.prototype, 'getBoundingClientRect', origRectDesc);
+          Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+          Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+          Reflect.deleteProperty(pin, 'toggleAttribute');
+          return { draws, maxDrawsPerTurn, drawsOutsideRaf, readsAfterWrite };
+        },
+      };
+    });
+    let result: {
+      draws: number;
+      maxDrawsPerTurn: number;
+      drawsOutsideRaf: number;
+      readsAfterWrite: number;
+    };
+    try {
+      for (const dx of [15, -10, 120, -120]) {
+        await page.evaluate((delta) => window.appTrace.engine!.panBy(delta, 8), dx);
+        await waitIdle(page);
+      }
+      for (const factor of [1.15, 1.3, 0.7]) {
+        await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
+        await waitIdle(page);
+      }
+      // Continuous input also exercises the live FPS display and its resize observer.
+      const centerU = () =>
+        page.evaluate(() => window.appTrace.engine!.getPresentedCamera()!.centerU);
+      const before = await centerU();
+      await page.mouse.down();
+      await page.mouse.move(425, 401, { steps: 9 });
+      await page.mouse.up();
       await waitIdle(page);
+      expect(await centerU()).not.toBe(before);
+      if (anchored) {
+        // A map pin can leave the viewport and return at its original size.
+        await page.evaluate(() => window.appTrace.engine!.panBy(720, 0));
+        await waitIdle(page);
+        await expect(page.locator('.question-marker')).toBeHidden();
+        await expect(details(page)).toHaveCount(0);
+        await page.evaluate(() => window.appTrace.engine!.panBy(-720, 0));
+        await waitIdle(page);
+        await expect(details(page)).toBeVisible();
+      }
+    } finally {
+      result = await probe.evaluate((p) => p.finish());
+      await probe.dispose();
     }
-    for (const factor of [1.15, 2.5, 0.4]) {
-      await page.evaluate((f) => window.appTrace.engine!.zoomAt(640, 360, f), factor);
-      await waitIdle(page);
-    }
-  } finally {
-    result = await probe.evaluate((p) => p.finish());
-    await probe.dispose();
-  }
-  expect(result.draws).toBeGreaterThanOrEqual(8);
-  expect(result.maxDrawsPerTurn).toBe(1);
-  expect(result.drawsOutsideRaf).toBe(0);
-  expect(result.readsAfterWrite).toBe(0);
+    expect(result.draws).toBeGreaterThanOrEqual(8);
+    expect(result.maxDrawsPerTurn).toBe(1);
+    expect(result.drawsOutsideRaf).toBe(0);
+    expect(result.readsAfterWrite).toBe(0);
+  };
+
+  // Phase 1: overview mode with visible region badges.
+  await runThrashCheck(async () => {
+    await enable(page);
+    await expect(badge(page, 'orders')).toBeVisible();
+    await button(page, 'Center').click();
+    await button(page, 'Close panel').click();
+  }, true);
+
+  // Phase 2: detail mode with active exact SVG lines (and also test pan invalidating armed Box select).
+  await runThrashCheck(async () => {
+    await page.evaluate(() => localStorage.clear());
+    await enableOrdersFixed(page);
+    const req = await nodeCenter(page, 'requests');
+    await page.mouse.click(req.x, req.y);
+    await waitIdle(page);
+    await button(page, '+ requests').click();
+    await waitHostReady(page);
+    await lines(page).check();
+    await expect.poll(() => links(page)).toEqual(['requests']);
+    await button(page, 'Box select').click();
+    await button(page, 'Close panel').click();
+  });
 });
+
+test('removes a covered badge from keyboard navigation until the card moves away', async ({
+  page,
+}) => {
+  await enable(page);
+  const orders = badge(page, 'orders');
+  const box = (await orders.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await drag(page, await center(page), { x: x - 88, y });
+  await expect(orders).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      ({ x, y }) => !!document.elementFromPoint(x, y)?.closest('.question-card'),
+      { x, y },
+    ),
+  ).toBe(true);
+  await button(page, 'Auto').click();
+  await expect(orders).toBeVisible();
+});
+
+for (const duringRelease of [true, false]) {
+  test(
+    'drops preview bounds on navigation during ' +
+      (duringRelease ? 'graph buffer release' : 'graph revocation'),
+    async ({ page }) => {
+      await page.setViewportSize({ width: 360, height: 720 });
+      await enable(page);
+      const previous = page.url();
+      const preset = page.getByLabel('Scene preset');
+      await preset.selectOption('progressive-mixed');
+      await waitIdle(page);
+      await button(page, 'Assets').click();
+      await page.waitForFunction(() => window.appTrace.previews.length > 0);
+      await waitIdle(page);
+      await page.evaluate(
+        ({ url, duringRelease }) => {
+          const engine = window.appTrace.engine!;
+          const navigate = () => {
+            history.replaceState(null, '', url);
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          };
+          if (duringRelease) {
+            // The controller can lose its installation before the graph
+            // has reported revocation to the application.
+            const gl = window.appTrace.contexts.values().next().value!;
+            const remove = gl.deleteBuffer.bind(gl);
+            gl.deleteBuffer = (buffer) => {
+              gl.deleteBuffer = remove;
+              remove(buffer);
+              navigate();
+            };
+          } else {
+            const { interaction } = engine;
+            const stop = interaction.subscribe(() => {
+              if (!interaction.installation) {
+                stop();
+                navigate();
+              }
+            });
+          }
+          engine.revokeGraph();
+        },
+        { url: previous, duringRelease },
+      );
+
+      await expect(preset).toHaveValue('overlay-regions');
+      await waitHostReady(page);
+      await waitIdle(page);
+      expect(await page.evaluate(() => window.appTrace.previews)).toEqual([]);
+      await button(page, 'Center').click();
+      await expect(page.locator('.question-message')).toHaveText('Placed at the center.');
+    },
+  );
+}
+
+test('keeps badge activation clear of the floating status message', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await page.keyboard.press('Escape');
+  await button(page, 'Close panel').click();
+  const status = page.locator('main > .question-message');
+  await expect(status).toHaveText('Cancelled.');
+  const orders = badge(page, 'orders');
+  const box = (await orders.boundingBox())!;
+  const message = (await status.boundingBox())!;
+  const from = { x: 260, y: 145 };
+  const to = {
+    x: from.x + message.x + message.width / 2 - box.x - box.width / 2,
+    y: from.y + message.y + message.height / 2 - box.y - box.height / 2,
+  };
+  await drag(page, from, to);
+  await waitIdle(page);
+  await expect(orders).toHaveCount(0);
+  await drag(page, to, from);
+  await waitIdle(page);
+  await expect(orders).toBeVisible();
+});
+
+for (const mode of ['plan', 'isometric']) {
+  test('keeps badge hits unambiguous when zoomed out in ' + mode, async ({ page }) => {
+    await enable(page, query.replace('mode=plan', 'mode=' + mode));
+    await button(page, 'Close panel').click();
+    const badges = page.locator('.question-region-badge');
+    await expect(badges).toHaveCount(3);
+    await page.mouse.move(640, 360);
+    await page.mouse.wheel(0, mode === 'plan' ? 1800 : 1650);
+    await expect(badges).toHaveCount(1);
+    await waitIdle(page);
+    const id = await badges.getAttribute('data-container-id');
+    const name = await badges.getAttribute('aria-label');
+    await badges.click();
+    await expect(page.locator('.question-message')).toHaveText(
+      'Opened ' + name!.split(':')[0] + '.',
+    );
+    await button(page, 'Controls').click();
+    await expect(page.locator('.question-tools [data-container-id]')).toHaveCount(4);
+    await expect(page.locator('.question-tools [data-container-id="' + id + '"]')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+}

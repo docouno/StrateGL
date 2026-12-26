@@ -14,6 +14,7 @@ import {
   waitIdle,
   zoomTo,
 } from './app-fixture.js';
+import { enable, marker, saved as savedQuestion, setTargetSet, show } from './question-fixture.js';
 
 const key = 'strategl.workbench.placement';
 const plan = 'scene=placement&mode=plan&motion=reduce';
@@ -115,6 +116,36 @@ async function moveAcross(page: Page) {
   await expect(status(page)).toContainText('Moved A to (5, 17).');
   await position(page, 5, 17, true);
 }
+
+test('isolates overlay questions and saved moves across scene changes', async ({ page }) => {
+  await enable(page);
+  await setTargetSet(page, 'group:tag-review');
+  const question = await savedQuestion(page);
+  const preset = page.getByLabel('Scene preset');
+  const highlights = () => page.evaluate(() => window.appTrace.engine!.highlightedTargetIds);
+  const ids = await highlights();
+  expect(ids.length).toBeGreaterThan(0);
+  await preset.selectOption('placement');
+  await waitIdle(page);
+  await expect(marker(page)).toHaveCount(0);
+  await expect(show(page)).toHaveCount(0);
+  expect(await highlights()).toEqual([]);
+  await moveAcross(page);
+  const move = await raw(page);
+  await preset.selectOption('shared-corridors');
+  await waitIdle(page);
+  await expect(actions(page)).toHaveCount(0);
+  await expect(show(page)).toHaveCount(0);
+  expect(await highlights()).toEqual([]);
+  await preset.selectOption('overlay-regions');
+  await expect(marker(page)).toBeVisible();
+  await expect.poll(highlights).toEqual(ids);
+  expect(await savedQuestion(page)).toEqual(question);
+  expect(await raw(page)).toBe(move);
+  await preset.selectOption('placement');
+  await position(page, 5, 17, true);
+  expect(await highlights()).toEqual([]);
+});
 
 async function verifyHighlight(page: Page) {
   const sampleFrame = await frame(page);

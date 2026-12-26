@@ -5,14 +5,42 @@ import {
   type ScreenPoint,
   type ViewportCamera,
 } from 'strategl';
+import type { ContainerCount } from '../overlay-regions/host.js';
 import type { QuestionVisit, WorkbenchSession } from '../session.js';
-import { projectionError, within, type Area, type Frame } from './anchors.js';
+import {
+  containerBadgeAnchor,
+  exactObjectAnchor,
+  projectionError,
+  within,
+  type Area,
+  type Frame,
+} from './anchors.js';
 import type { Question } from './state.js';
 
 type VisibleMap = Area & { scaleX: number; scaleY: number };
 
 export interface PresentedFrame extends Frame {
   readonly view: PresentedCamera;
+}
+
+export interface DrawOverlayState {
+  readonly question: Question;
+  readonly showLines: boolean;
+  readonly authorizedIds: readonly string[];
+  readonly focusedMatchId: string | null;
+  readonly containerCounts: ReadonlyMap<string, ContainerCount>;
+  readonly containerLabels: Readonly<Record<string, string>>;
+  readonly overviewMode: boolean;
+}
+
+interface ComputedBadge {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly count: number;
+  readonly completeness: 'complete' | 'partial';
+  readonly text: string;
+  readonly ariaLabel: string;
 }
 
 const ISO_SIN = 1 / Math.sqrt(5);
@@ -72,7 +100,12 @@ function cardScreenGeometry(
   };
 }
 
-export function presentation(session: WorkbenchSession, visit: QuestionVisit, layer: HTMLElement) {
+export function presentation(
+  session: WorkbenchSession,
+  visit: QuestionVisit,
+  layer: HTMLElement,
+  onContainerClick: (containerId: string) => void,
+) {
   const { engine, surface } = session;
   const root = session.host.parentElement!;
   const panel = root.querySelector<HTMLElement>('.panel')!;
@@ -85,9 +118,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   const marker = layer.querySelector<HTMLElement>('.question-marker')!;
   const field = layer.querySelector<HTMLElement>('.question-field')!;
   const box = layer.querySelector<HTMLElement>('.question-box')!;
+  const regions = layer.querySelector<HTMLElement>('.question-regions')!;
   const svg = layer.querySelector('svg')!;
   const lines = new Map<string, SVGLineElement>();
   const ends = new Map<string, ScreenPoint>();
+  const badges = new Map<string, HTMLButtonElement>();
   const origin = { x: 0, y: 0 };
   const scratchCurrent = { x: 0, y: 0 };
   const scratchShown = { x: 0, y: 0 };
@@ -95,7 +130,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   let lastView: PresentedCamera | null = null;
   let last: PresentedFrame | undefined;
   let linkedFrame: PresentedFrame | undefined;
-  let linkedTargets: readonly string[] | undefined;
+  let linkedKey = '';
   let cardMetrics = { width: 0, height: 0, handle: 36, key: '' };
   let cardMetricsDirty = true;
   let lastViewBox = '';
@@ -109,6 +144,27 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
   let lastColWidth = '';
   let lastColHeight = '';
   let alive = true;
+
+  function handleRegionClick(event: MouseEvent) {
+    const button =
+      event.target instanceof Element
+        ? event.target.closest<HTMLButtonElement>('.question-region-badge')
+        : null;
+    if (!button || !regions.contains(button)) {
+      return;
+    }
+    if (!visit.ownsScene()) {
+      event.preventDefault();
+      event.stopPropagation();
+      queueMicrotask(() => session.verifyVisit(visit));
+      return;
+    }
+    const containerId = button.dataset.containerId;
+    if (containerId) {
+      onContainerClick(containerId);
+    }
+  }
+  regions.addEventListener('click', handleRegionClick);
 
   function syncCamera(view: PresentedCamera): ViewportCamera {
     if (!reusableCamera) {
@@ -226,27 +282,67 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     return true;
   }
 
+  function floatingMessageBounds() {
+    return (
+      root
+        .querySelector<HTMLElement>(':scope > .question-message:not(:empty)')
+        ?.getBoundingClientRect() ?? null
+    );
+  }
+
   function coveredByChrome(
     point: ScreenPoint,
     panelRect: DOMRectReadOnly,
     hudRect: DOMRectReadOnly,
     noticeRect: DOMRectReadOnly | null,
+    messageRect: DOMRectReadOnly | null,
+    brandRect?: DOMRectReadOnly,
   ) {
     return (
       within(panelRect, point) ||
       within(hudRect, point) ||
-      (noticeRect !== null && within(noticeRect, point))
+      (noticeRect !== null && within(noticeRect, point)) ||
+      (messageRect !== null && within(messageRect, point)) ||
+      (brandRect !== undefined && within(brandRect, point))
     );
+  }
+
+  function clearLines() {
+    if (lines.size) {
+      svg.replaceChildren();
+      lines.clear();
+    }
+  }
+
+  const keepBadgeIds = new Set<string>();
+
+  function clearBadges() {
+    if (badges.size) {
+      regions.replaceChildren();
+      badges.clear();
+    }
+    regions.hidden = true;
   }
 
   function draw(
     frame: PresentedFrame,
-    question: Question,
-    showLines: boolean,
+    overlay: DrawOverlayState,
     drag: ScreenPoint | null,
     focused: ScreenPoint | null,
     assets: HTMLElement | null,
+    armed = false,
+    keepBox = false,
   ) {
+    const {
+      question,
+      showLines,
+      authorizedIds,
+      focusedMatchId,
+      containerCounts,
+      containerLabels,
+      overviewMode,
+    } = overlay;
+
     // Phase 1: READ all layout geometry on a clean DOM before any writes.
     const surfaceRect = surface.getBoundingClientRect();
     const surfaceVisible =
@@ -255,21 +351,21 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       surface.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const panelRect = panel.getBoundingClientRect();
     const hudRect = hud.getBoundingClientRect();
+    const brandRect = brand.getBoundingClientRect();
     const assetsRect = assets?.getBoundingClientRect() ?? null;
     const notice = root.querySelector<HTMLElement>(':scope > .workbench-error');
     const noticeRect = notice?.getBoundingClientRect() ?? null;
+    const messageRect = floatingMessageBounds();
     const metricsKey =
       question.size +
       ':' +
       (question.column ? '1' : '0') +
       ':' +
-      question.targets.length +
+      authorizedIds.length +
       ':' +
       question.action;
     const needsCardMeasure =
-      !layer.hidden &&
-      !pin.hidden &&
-      (cardMetricsDirty || cardMetrics.key !== metricsKey || !cardMetrics.width);
+      !layer.hidden && (cardMetricsDirty || cardMetrics.key !== metricsKey || !cardMetrics.width);
     if (needsCardMeasure) {
       const w = card.offsetWidth;
       const h = card.offsetHeight;
@@ -280,7 +376,7 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       }
     }
 
-    // Phase 2: COMPUTE geometry purely in JS.
+    // Phase 2: COMPUTE geometry purely in JS (including read-only engine queries before DOM writes).
     const { camera, view } = frame;
     const { widthCss, heightCss } = view;
     const visible = areaFromRect(frame, surfaceRect, surfaceVisible, assetsRect);
@@ -352,60 +448,139 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     const actionInert =
       drag !== null ||
       !within(visibleScreen, actionCenter) ||
-      coveredByChrome(actionCenter, panelRect, hudRect, noticeRect);
+      coveredByChrome(actionCenter, panelRect, hudRect, noticeRect, messageRect);
 
     const colLeft = start + 16 * scaleX;
     const colTop = top + 70 * scaleY;
     const colWidth = Math.min(255, Math.max(0, room - 32));
     const colHeight = Math.max(0, height - 140);
     const showColumn = question.column && pinInArea && colWidth > 0 && colHeight > 0;
+    let colScreenRect: Area | null = null;
+    if (showColumn) {
+      const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
+      colScreenRect = {
+        left: colScreen.x,
+        top: colScreen.y,
+        right: colScreen.x + Math.max(34, colWidth),
+        bottom: colScreen.y + Math.max(34, colHeight),
+      };
+    }
 
     let hideForFocus = false;
     if (focused) {
       const { x, y } = clientAt(frame, surfaceRect, focused);
       const target: Area = { left: x - 8, right: x + 8, top: y - 8, bottom: y + 8 };
       hideForFocus = pinInArea && overlaps(target, cardBounds);
-      if (!hideForFocus && showColumn) {
-        const colScreen = clientAt(frame, surfaceRect, { x: colLeft, y: colTop });
-        hideForFocus = overlaps(target, {
-          left: colScreen.x,
-          top: colScreen.y,
-          right: colScreen.x + Math.max(34, colWidth),
-          bottom: colScreen.y + Math.max(34, colHeight),
-        });
+      if (!hideForFocus && colScreenRect) {
+        hideForFocus = overlaps(target, colScreenRect);
       }
     }
 
-    // Run CPU picking BEFORE any DOM writes so surface-size checks read clean layout.
+    // Determine exact line targets: <= 6 targets draw all visible exact lines; > 6 targets draw at most 1 line to focusedMatchId.
     let activeEnds: Map<string, ScreenPoint> | null = null;
-    if (showLines && pinInArea && !hideForFocus && question.targets.length > 0) {
-      if (linkedFrame !== frame || linkedTargets !== question.targets) {
-        ends.clear();
-        for (const id of question.targets) {
-          const to = visit.anchors.exact(frame, id);
-          if (to) {
-            ends.set(id, to);
-          }
-        }
-        if (read() !== frame) {
+    if (showLines && pinInArea && !hideForFocus && authorizedIds.length > 0) {
+      const lineTargets = !overviewMode ? authorizedIds : focusedMatchId ? [focusedMatchId] : [];
+      if (lineTargets.length > 0) {
+        const key = (overviewMode ? '1:' : '0:') + lineTargets.join('\0');
+        if (linkedFrame !== frame || linkedKey !== key) {
           ends.clear();
-          linkedFrame = linkedTargets = undefined;
-          if (lines.size) {
-            svg.replaceChildren();
-            lines.clear();
+          for (const id of lineTargets) {
+            const to = exactObjectAnchor(frame, id);
+            if (to) {
+              ends.set(id, to);
+            }
           }
-          return false;
+          if (read() !== frame) {
+            ends.clear();
+            linkedFrame = undefined;
+            linkedKey = '';
+            clearLines();
+            clearBadges();
+            return false;
+          }
+          linkedFrame = frame;
+          linkedKey = key;
         }
-        linkedFrame = frame;
-        linkedTargets = question.targets;
+        activeEnds = ends;
       }
-      activeEnds = ends;
+    }
+
+    // Compute visible summary container badges for overview mode (> 6 authorized targets).
+    const activeBadges: ComputedBadge[] = [];
+    if (overviewMode && !hideForFocus && containerCounts.size > 0) {
+      const containers = engine.getPresentedContainers(frame.id);
+      if (read() !== frame) {
+        clearLines();
+        clearBadges();
+        return false;
+      }
+      if (containers) {
+        for (const container of containers) {
+          if (container.state !== 'summary') {
+            continue;
+          }
+          if (container.parentId === null && containers.length > 1) {
+            continue;
+          }
+          const rc = containerCounts.get(container.id);
+          if (!rc || rc.count <= 0) {
+            continue;
+          }
+          const pt = containerBadgeAnchor(frame, container, visible);
+          if (!pt) {
+            continue;
+          }
+          const screenPt = clientAt(frame, surfaceRect, pt);
+          if (
+            coveredByChrome(screenPt, panelRect, hudRect, noticeRect, messageRect, brandRect) ||
+            (pinInArea && within(cardBounds, screenPt)) ||
+            (colScreenRect !== null && within(colScreenRect, screenPt))
+          ) {
+            continue;
+          }
+          // Keep the first unobstructed anchor. All regions remain
+          // available in Controls even when their projected centers coincide.
+          // Reserve the largest count pill plus space for its focus outline.
+          if (
+            activeBadges.some(
+              (other) =>
+                Math.abs(other.x - pt.x) < 52 * scaleX && Math.abs(other.y - pt.y) < 32 * scaleY,
+            )
+          ) {
+            continue;
+          }
+          const label = containerLabels[container.id] ?? container.id;
+          const text = rc.completeness === 'partial' ? `${rc.count}+` : String(rc.count);
+          const ariaLabel =
+            rc.completeness === 'partial'
+              ? `${label}: at least ${rc.count} matches (partial count), open region`
+              : `${label}: ${rc.count} ${rc.count === 1 ? 'match' : 'matches'}, open region`;
+          activeBadges.push({
+            id: container.id,
+            x: pt.x,
+            y: pt.y,
+            count: rc.count,
+            completeness: rc.completeness,
+            text,
+            ariaLabel,
+          });
+        }
+      }
     }
 
     // Phase 3: WRITE batched DOM updates, skipping unchanged values.
-    const wasHidden = layer.hidden || pin.hidden;
     if (layer.hidden) {
       layer.hidden = false;
+      cardMetricsDirty = true;
+    }
+    if (field.hidden !== !armed) {
+      field.hidden = !armed;
+    }
+    if (!keepBox && !box.hidden) {
+      box.hidden = true;
+    }
+    if (card.inert !== armed) {
+      card.inert = armed;
     }
     const nextVisibility = hideForFocus ? 'hidden' : '';
     if (layer.style.visibility !== nextVisibility) {
@@ -419,9 +594,14 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       layer.style.clipPath = nextClip;
       lastClipPath = nextClip;
     }
-    pin.hidden = !pinInArea;
+    const nextScale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
+    // Keep the measured box when the pin crosses the viewport edge.
+    // Removing it from layout would trigger a second draw on every crossing.
+    const pinVisibility = pinInArea ? '' : 'hidden';
+    if (pin.style.visibility !== pinVisibility) {
+      pin.style.visibility = pinVisibility;
+    }
     if (pinInArea) {
-      const nextScale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
       if (nextScale !== lastPinScale) {
         pin.style.scale = nextScale;
         lastPinScale = nextScale;
@@ -447,9 +627,9 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       const nextColTop = colTop + 'px';
       const nextColWidth = colWidth + 'px';
       const nextColHeight = colHeight + 'px';
-      if (lastPinScale !== lastColScale) {
-        columnPanel.style.scale = lastPinScale;
-        lastColScale = lastPinScale;
+      if (nextScale !== lastColScale) {
+        columnPanel.style.scale = nextScale;
+        lastColScale = nextScale;
       }
       if (nextColLeft !== lastColLeft) {
         columnPanel.style.left = nextColLeft;
@@ -469,11 +649,68 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       }
     }
 
-    if (!activeEnds) {
-      if (lines.size) {
-        svg.replaceChildren();
-        lines.clear();
+    // Write region badge pool in % + scale (invariant to CSS scale()).
+    if (activeBadges.length === 0) {
+      clearBadges();
+      regions.inert = false;
+    } else {
+      if (regions.hidden) {
+        regions.hidden = false;
       }
+      regions.inert = drag !== null || armed;
+      keepBadgeIds.clear();
+      for (let i = 0; i < activeBadges.length; i++) {
+        keepBadgeIds.add(activeBadges[i]!.id);
+      }
+      for (const [id, button] of badges) {
+        if (!keepBadgeIds.has(id)) {
+          button.remove();
+          badges.delete(id);
+        }
+      }
+      for (const item of activeBadges) {
+        let button = badges.get(item.id);
+        if (!button) {
+          button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'question-region-badge';
+          button.dataset.containerId = item.id;
+          regions.append(button);
+          badges.set(item.id, button);
+        }
+        const leftCss = (item.x * 100) / widthCss + '%';
+        const topCss = (item.y * 100) / heightCss + '%';
+        if (button.style.left !== leftCss) {
+          button.style.left = leftCss;
+        }
+        if (button.style.top !== topCss) {
+          button.style.top = topCss;
+        }
+        if (button.style.scale !== nextScale) {
+          button.style.scale = nextScale;
+        }
+        const countStr = String(item.count);
+        if (button.dataset.count !== countStr) {
+          button.dataset.count = countStr;
+        }
+        if (button.dataset.completeness !== item.completeness) {
+          button.dataset.completeness = item.completeness;
+        }
+        const isPartial = item.completeness === 'partial';
+        if (button.classList.contains('is-partial') !== isPartial) {
+          button.classList.toggle('is-partial', isPartial);
+        }
+        if (button.getAttribute('aria-label') !== item.ariaLabel) {
+          button.setAttribute('aria-label', item.ariaLabel);
+        }
+        if (button.textContent !== item.text) {
+          button.textContent = item.text;
+        }
+      }
+    }
+
+    if (!activeEnds) {
+      clearLines();
     } else {
       const originVisible = within(visible, origin);
       const svgVis = originVisible ? '' : 'hidden';
@@ -511,11 +748,6 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       }
     }
 
-    // If the card just became visible for the first time, mark metrics dirty
-    // so the observer / next draw captures its true measured box.
-    if (wasHidden && pinInArea) {
-      cardMetricsDirty = true;
-    }
     return true;
   }
 
@@ -542,9 +774,11 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
       const hudRect = hud.getBoundingClientRect();
       const notice = root.querySelector<HTMLElement>(':scope > .workbench-error');
       const noticeRect = notice?.getBoundingClientRect() ?? null;
+      const messageRect = floatingMessageBounds();
       const openDrawer = panel.classList.contains('open');
       if (
         (noticeRect !== null && within(noticeRect, at)) ||
+        (messageRect !== null && within(messageRect, at)) ||
         within(brand.getBoundingClientRect(), at) ||
         !session.canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true })
       ) {
@@ -619,22 +853,34 @@ export function presentation(session: WorkbenchSession, visit: QuestionVisit, la
     box,
     hide() {
       layer.hidden = true;
-      svg.replaceChildren();
-      lines.clear();
+      field.hidden = true;
+      box.hidden = true;
+      card.inert = false;
+      regions.inert = false;
+      clearLines();
+      clearBadges();
       ends.clear();
-      linkedFrame = linkedTargets = undefined;
+      linkedFrame = undefined;
+      linkedKey = '';
     },
     dispose() {
       alive = false;
-      svg.replaceChildren();
-      lines.clear();
+      regions.removeEventListener('click', handleRegionClick);
+      field.hidden = true;
+      box.hidden = true;
+      card.inert = false;
+      regions.inert = false;
+      clearLines();
+      clearBadges();
       ends.clear();
-      linkedFrame = linkedTargets = undefined;
+      linkedFrame = undefined;
+      linkedKey = '';
       lastView = null;
       last = undefined;
       reusableCamera = null;
       layer.style.visibility = '';
       layer.style.clipPath = '';
+      pin.style.visibility = '';
       pin.style.scale = '';
       pin.style.left = '';
       pin.style.top = '';

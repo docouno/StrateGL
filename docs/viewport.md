@@ -67,7 +67,7 @@ The center `(centerU, centerV)` lies on the ground at the middle of the viewport
 
 `project(u, v, z, out)` writes into a reusable `{ x, y }` object. Supply a known world height to `unproject(x, y, z, out)` with a reusable `{ u, v, z }`. In plan view the output lies on the ground. Distances and heights use isotropic world units. Coordinates near ±1,000,000 are covered by round-trip tests. Custom coordinates and bounds must keep differences from the camera and intermediate projection terms finite. `cellPitchCss(extent = 1)` gives the projected length of an axial ground step, `extent × I × sqrt(5)/4` or `extent × P`. All screen quantities use logical CSS pixels at every device pixel ratio.
 
-For a layer over a mounted map, create the camera from [the last presented view](engine.md#camera-and-interaction). A queued input can already have changed the live camera. The [Workbench example](workbench.md#how-the-links-follow-the-map) uses the displayed projection for both rectangle selection and links.
+For a layer over a mounted map, create the camera from [the last presented view](engine.md#camera-and-interaction). A queued input can already have changed the live camera. The [Workbench example](workbench.md#overlay-regions) uses the displayed projection for rectangle selection, region badges and links.
 
 Pass a physical `chunk.bounds` or `fragment.bounds` directly to `intersectsBounds(bounds, marginCss = 0)`. It intersects the closed projected solid, from `minZ` to the absolute top `maxHeightZ`, with the viewport expanded by the CSS margin. A touching edge is visible. The visibility test conservatively retains contacts within floating-point roundoff. A zero-width or zero-height viewport is empty.
 

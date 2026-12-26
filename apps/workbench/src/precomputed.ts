@@ -25,7 +25,12 @@ function discard(stream: { cancel(): Promise<void> } | null) {
 
 // A compressed length bounds the wire payload only. Fetch exposes decoded
 // chunks, so check their size separately even with a Content-Length.
-async function read(response: Response, signal: AbortSignal, limit: number, partBytes?: number) {
+export async function readStreamBytes(
+  response: Response,
+  signal: AbortSignal,
+  limit: number,
+  partBytes?: number,
+): Promise<Uint8Array<ArrayBuffer>> {
   if (response.status !== 200 || !response.body) {
     discard(response.body);
     throw new Error('Map data unavailable (' + response.status + ')');
@@ -78,18 +83,23 @@ async function read(response: Response, signal: AbortSignal, limit: number, part
   }
 }
 
-async function json(path: string, signal: AbortSignal, limit: number): Promise<unknown> {
+export async function readStreamJson(
+  path: string,
+  signal: AbortSignal,
+  limit: number,
+  allowMissing = true,
+): Promise<unknown> {
   const response = await fetch(path, {
     headers: { Accept: 'application/json' },
     signal,
     cache: 'no-store',
   });
-  if (response.status === 404) {
+  if (allowMissing && response.status === 404) {
     discard(response.body);
     signal.throwIfAborted();
     return undefined;
   }
-  const data = await read(response, signal, limit);
+  const data = await readStreamBytes(response, signal, limit);
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
 }
 
@@ -111,22 +121,28 @@ export function precomputedScene(onAbort: () => void) {
       signal.removeEventListener('abort', onAbort);
     }
   }
+  let loadCount = 0;
   const source: PyramidSource = {
     root,
     loadPart(ref, signal) {
+      loadCount++;
       return request(signal, async () => {
         const response = await fetch(base + '/' + ref.partId + '.bin', {
           signal,
           cache: 'no-store',
         });
-        const data = await read(response, signal, limits.maxBytes, ref.byteLength);
+        const data = await readStreamBytes(response, signal, limits.maxBytes, ref.byteLength);
         observe({ type: 'part', signal });
         return data.buffer;
       });
     },
     async locate(id, signal) {
       const result = await request(signal, () =>
-        json(base + '/location/' + encodeURIComponent(id) + '.json', signal, limits.maxBytes),
+        readStreamJson(
+          base + '/location/' + encodeURIComponent(id) + '.json',
+          signal,
+          limits.maxBytes,
+        ),
       );
       return result === undefined ? null : (result as PyramidLocation | null);
     },
@@ -139,7 +155,7 @@ export function precomputedScene(onAbort: () => void) {
             '/' +
             (header.cursor === null ? 'first' : 'c_' + encodeURIComponent(header.cursor));
       const result = await request(signal, () =>
-        json(
+        readStreamJson(
           base + '/edges/' + path + '.json',
           signal,
           Math.min(limits.maxBytes, requested.maxBytes),
@@ -164,5 +180,6 @@ export function precomputedScene(onAbort: () => void) {
     peakId,
     specimenSource: null,
     options: { lod: { maxInstances } },
+    loadRequests: () => loadCount,
   };
 }

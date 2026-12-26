@@ -178,6 +178,12 @@ function observeApp(observe: boolean): void {
   }
 }
 
+const abortedOverlayAllowed = new WeakSet<Page>();
+
+export function allowAbortedOverlayRequests(page: Page): void {
+  abortedOverlayAllowed.add(page);
+}
+
 /** Attach production routes and check every document, including a fresh tab
  * opened in the same context to verify persisted host data. */
 export async function connectApp(page: Page, observe = true) {
@@ -189,7 +195,15 @@ export async function connectApp(page: Page, observe = true) {
     }
   });
   page.on('requestfailed', (request) => {
-    failures.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`);
+    const errorText = request.failure()?.errorText;
+    if (
+      errorText === 'net::ERR_ABORTED' &&
+      abortedOverlayAllowed.has(page) &&
+      new URL(request.url()).pathname.startsWith('/assets/overlay-regions/')
+    ) {
+      return;
+    }
+    failures.push(`${request.method()} ${request.url()} ${errorText}`);
   });
   page.on('response', (response) => {
     if (!response.ok()) {
@@ -203,6 +217,9 @@ export async function connectApp(page: Page, observe = true) {
       path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
     if (
       /^\/assets\/precomputed\/(?:\d+\.bin|(?:location\/\w+|edges\/(?:by-id\/\w+|adjacent\/e_\w+\/(?:first|c_\w+)))\.json)$/.test(
+        path,
+      ) ||
+      /^\/assets\/overlay-regions\/(?:v1|v2)-(?:all|restricted)\/(?:\d+\.bin|(?:location\/[A-Za-z0-9_-]+|host\/(?:meta|fixed-index|groups\/[A-Za-z0-9_-]+))\.json)$/.test(
         path,
       )
     ) {

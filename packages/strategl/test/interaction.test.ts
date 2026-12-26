@@ -27,9 +27,41 @@ import {
   type GraphInstallation,
 } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { createInteractionSlot } from '../src/runtime/interaction-slot.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
+
+it('counts committed focus moves before delivering events, including a return to the same ID', () => {
+  const slot = createInteractionSlot();
+  const { api } = slot;
+  const events: number[] = [];
+  const { controller } = createInteractionControllerWithLifetime(
+    {
+      snapshot: packScene(sampleScene()),
+      interaction: { onFocusChange: () => events.push(api.focusRevision) },
+    },
+    () => true,
+  );
+  expect(api.focusRevision).toBe(0);
+  slot.set(controller);
+  const stop = api.subscribe(() => {
+    stop();
+    expect(api.focusRevision).toBe(1);
+    api.setFocus('b');
+    api.setFocus('a');
+  });
+  api.setFocus('a');
+  expect(events).toEqual([3, 3, 3]);
+  api.setHover('b');
+  api.select('b');
+  api.setFocus('a');
+  expect(api.focusRevision).toBe(3);
+  api.setFocus(null);
+  expect(api.focusRevision).toBe(4);
+  slot.revoke();
+  expect(api.focusRevision).toBe(0);
+});
 
 it('distinguishes snapshot targets with stable IDs across geometry revisions', () => {
   const events: SelectionChangeEvent[] = [];

@@ -75,6 +75,14 @@
   cursor: pointer;
 }
 
+.perf-hud-toggle [data-idle]::before {
+  /* Reserve the idle label's exact width as the live frame rate changes. */
+  content: attr(data-idle);
+  display: block;
+  height: 0;
+  visibility: hidden;
+}
+
 .perf-hud-toggle:hover {
   background: #273642;
 }

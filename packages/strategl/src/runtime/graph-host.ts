@@ -54,6 +54,7 @@ export interface GraphHostOptions {
   readonly getViewMode: () => ViewMode;
   readonly getPrewarmView: (bounds: Bounds) => PrewarmView | undefined;
   readonly getDebug: () => DebugFlags;
+  readonly getHighlightedTargetIds: () => readonly string[];
   readonly hasCompleteScene: () => boolean;
   readonly hasMountedScene: () => boolean;
   readonly needsModeSwitch: () => boolean;
@@ -190,11 +191,15 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
             targets.snapshot,
             binding.world,
             'highlight:' + id,
-            { debug: host.getDebug(), lod: true },
+            { debug: host.getDebug(), lod: true, index: targets },
           );
+          overlay.syncTargetHighlights(host.getHighlightedTargetIds());
           dropPending();
           if (signal.aborted || opening !== job) {
-            renderer.batchSceneChunks(() => binding.release(renderer));
+            renderer.batchSceneChunks(() => {
+              overlay.dispose();
+              binding.release(renderer);
+            });
             return;
           }
           pending = {

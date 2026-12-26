@@ -19,7 +19,7 @@ For a small diagram with explicit paths, try `/?scene=routed-plan&mode=plan&draw
 
 Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.
 
-In the same preset, turn on **Show question** to [link a card to map objects](docs/workbench.md#link-a-question-to-map-objects). Move the card, reload the page and follow a link back to a node. Workbench keeps the card and its targets in the browser.
+Open `/?scene=overlay-regions&mode=plan&drawer=controls` and turn on **Show question** to [reveal overlay targets across map regions](docs/workbench.md#overlay-regions). Compare a small target set against a 48-target group, open collapsed regions from their count badges, switch editions and reload, and compare LRU eviction against partial and full access revocation.
 
 To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=controls`, enter `n1` in **Map ID** and choose **List edges**. Choose **Next page**, select `e14` and follow it with **Go to n14**. Toggle **Labels** to compare the same view. The host can publish titles and names with the map so they arrive as each region loads. The [precomputed map guide](docs/precomputed-maps.md) covers building a host index, opening from one packet, tracing a link to an unloaded region, returning to an ID after eviction and revoking access. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.
 

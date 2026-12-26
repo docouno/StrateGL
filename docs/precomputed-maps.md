@@ -285,6 +285,15 @@ Let `S(s) = 4 + 2 * s.length` for a JavaScript string. Charge each occurrence in
 
 Cap actual wire and decoded bytes separately before parsing. Retained application rows, temporary validation copies and the selected line are outside the packet cache.
 
+## Host overlays, eviction and revocation
+
+When an application overlays host-owned target sets (such as saved selections, hierarchy filters or overlapping tag queries) across regions of a precomputed map:
+
+- **Keep membership and counts on the host.** The engine stays domain-neutral: it stores no tags, permissions or per-region match totals. At overview zoom, read [`engine.getPresentedContainers(frameId)`](picking-and-focus.md#read-a-mounted-frame) to place host badges on collapsed containers (`state === 'summary'`), clearly marking any host-capped totals as partial rather than substituting loaded client counts for complete totals.
+- **Highlight without selecting.** Pass authorized target IDs to [`engine.setTargetHighlights(ids)`](engine.md#highlight-target-sets). Unloaded IDs are accepted without calling `loadPart` or `locate`, do not alter `engine.interaction.selection`, and do not pin cache entries. Exact objects light up as their regions open; summary peaks are never highlighted.
+- **Reveal regions and matches on demand.** Use `engine.pyramid.reveal(containerId)` to open a collapsed region and `engine.pyramid.reveal(objectId)` to load the path to a specific match. Draw an exact application connector only after [`getPresentedTarget(frameId, id)`](picking-and-focus.md#read-a-mounted-frame) confirms `representation === 'exact'` and `pickPresented` hits that exact object.
+- **Separate LRU eviction from access revocation.** Normal cache eviction (`stats.pyramid.detail.evictions`) unloads offscreen parts while keeping host target sets, counts and `highlightedTargetIds` intact; calling `reveal()` later reloads only the evicted path. When permissions shrink or are revoked, clear host target sets and persisted IDs synchronously, abort pending host and reveal requests, drop late responses, and call `engine.setScene(nextRestrictedMap, options)` or `engine.setScene(null)`.
+
 ## Reading one part
 
 Use the same source independently of the mounted map. Request a fresh copy of the root. To open a child, pass its entry from the open parent or use `structuredClone(entry)`. The reader compares the summary exactly. A JSON round trip turns `-0` in a peak attribute into `0`, which fails that comparison.
@@ -320,7 +329,7 @@ Supply positive Uint32 values for both `maxBytes` and `maxRecords` in each of `l
 - `limits` bounds one packet or one location or edge message. A long ID, name, set of attributes or port list can exceed a limit even for one object. A location request costs one record and `4 + 2 * id.length` bytes. A successful response costs seven records for the ID, five version strings (each string priced like the ID) and a four-byte terminal number. A null result costs one record and four bytes.
 - `cache` bounds resident packets plus active reservations on both axes. Space is reserved before each read. Multiple consumers of one packet share a single request. Up to three visible reads can run at once, leaving a fourth slot for the path to an ID. One location lookup and one edge read can proceed independently.
 - The engine protects the root, both sides of a transition, active paths and accepted selections. Under pressure it evicts the least recently used unprotected leaves first. Deselect to release a branch. Focus and hover alone do not keep an offscreen part resident. If space still falls short, the engine keeps the available coverage. Packet budgets exclude host storage, JavaScript objects and GPU allocations.
-- `lod.maxInstances` independently bounds each [rendered view](spatial-summaries.md#budget-and-recovery). It counts submitted pages, mandatory contours and optional rows. Labels use only the space left after the chosen edge, hover, guides and diagnostic marks.
+- `lod.maxInstances` independently bounds each [rendered view](spatial-summaries.md#budget-and-recovery). It counts submitted pages, mandatory contours and optional rows. Labels use only the space left after the chosen edge, hover, target highlights, guides and diagnostic marks.
 
 ### Packet layout
 
