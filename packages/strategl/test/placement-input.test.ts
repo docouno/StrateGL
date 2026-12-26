@@ -3143,46 +3143,171 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
     extQ.input.dispose();
   }
 
-  let disposedInReleaseR = false;
-  let hoverRevAfterDisposeR = -1;
-  const hoverEventsR: (string | null)[] = [];
-  const extR = mountExtended({
+  // Action-bearing pointercancel: dispose() inside releasePointerCapture must skip clearPointer()
+  // so hover.pending and hoverPending stay false post-dispose.
+  let disposedInReleaseR1 = false;
+  const hoverEventsR1: (string | null)[] = [];
+  const extR1 = mountExtended({
     controlled: true,
     initialHover: 'n1',
     onHover(id) {
-      hoverEventsR.push(id);
+      hoverEventsR1.push(id);
     },
   });
   try {
-    const p1 = extR.pt('n1');
-    extR.dispatchPointer('pointerdown', {
+    const p1 = extR1.pt('n1');
+    extR1.dispatchPointer('pointerdown', {
       pointerId: 9,
       clientX: p1.x,
       clientY: p1.y,
       buttons: 1,
     });
-    const origRelease = extR.surface.releasePointerCapture.bind(extR.surface);
-    extR.surface.hasPointerCapture = () => true;
-    extR.surface.releasePointerCapture = () => {
-      if (!disposedInReleaseR) {
-        disposedInReleaseR = true;
-        extR.input.dispose();
-        hoverRevAfterDisposeR = getNativeInput(extR.controller).hover.revision;
+    expect(getNativeInput(extR1.controller).hover.pending).toBe(false);
+    expect(extR1.input.hoverPending).toBe(false);
+    const origRelease = extR1.surface.releasePointerCapture.bind(extR1.surface);
+    extR1.surface.hasPointerCapture = () => true;
+    extR1.surface.releasePointerCapture = () => {
+      if (!disposedInReleaseR1) {
+        disposedInReleaseR1 = true;
+        extR1.input.dispose();
       }
       origRelease();
     };
-    hoverEventsR.length = 0;
-    extR.dispatchPointer('pointercancel', {
+    hoverEventsR1.length = 0;
+    extR1.dispatchPointer('pointercancel', {
       pointerId: 9,
       clientX: p1.x,
       clientY: p1.y,
       buttons: 0,
     });
-    expect(disposedInReleaseR).toBe(true);
-    expect(hoverEventsR).toEqual([]);
-    expect(getNativeInput(extR.controller).hover.revision).toBe(hoverRevAfterDisposeR);
+    expect(disposedInReleaseR1).toBe(true);
+    expect(hoverEventsR1).toEqual([]);
+    expect(getNativeInput(extR1.controller).hover.pending).toBe(false);
+    expect(extR1.input.hoverPending).toBe(false);
   } finally {
-    extR.input.dispose();
+    extR1.input.dispose();
+  }
+
+  // Non-action pointercancel (background press): dispose() inside releasePointerCapture must skip
+  // clearHover() so hover.revision stays unchanged post-dispose.
+  let disposedInReleaseR2 = false;
+  let hoverRevAfterDisposeR2 = -1;
+  const hoverEventsR2: (string | null)[] = [];
+  const extR2 = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsR2.push(id);
+    },
+  });
+  try {
+    extR2.dispatchPointer('pointerdown', {
+      pointerId: 10,
+      clientX: 2,
+      clientY: 2,
+      buttons: 1,
+    });
+    const origRelease = extR2.surface.releasePointerCapture.bind(extR2.surface);
+    extR2.surface.hasPointerCapture = () => true;
+    extR2.surface.releasePointerCapture = () => {
+      if (!disposedInReleaseR2) {
+        disposedInReleaseR2 = true;
+        extR2.input.dispose();
+        hoverRevAfterDisposeR2 = getNativeInput(extR2.controller).hover.revision;
+      }
+      origRelease();
+    };
+    hoverEventsR2.length = 0;
+    extR2.dispatchPointer('pointercancel', {
+      pointerId: 10,
+      clientX: 2,
+      clientY: 2,
+      buttons: 0,
+    });
+    expect(disposedInReleaseR2).toBe(true);
+    expect(hoverEventsR2).toEqual([]);
+    expect(getNativeInput(extR2.controller).hover.revision).toBe(hoverRevAfterDisposeR2);
+  } finally {
+    extR2.input.dispose();
+  }
+
+  // pointerup pan: dispose() inside releasePointerCapture must skip post-dispose camera.panBy().
+  let disposedInUpPan = false;
+  const extR3a = mountExtended({ controlled: true });
+  try {
+    extR3a.dispatchPointer('pointerdown', {
+      pointerId: 11,
+      clientX: 10,
+      clientY: 10,
+      buttons: 1,
+    });
+    extR3a.dispatchPointer('pointermove', {
+      pointerId: 11,
+      clientX: 40,
+      clientY: 40,
+      buttons: 1,
+    });
+    const beforeCenterU = extR3a.camera.centerU;
+    const beforeCenterV = extR3a.camera.centerV;
+    const origRelease = extR3a.surface.releasePointerCapture.bind(extR3a.surface);
+    extR3a.surface.hasPointerCapture = () => true;
+    extR3a.surface.releasePointerCapture = () => {
+      if (!disposedInUpPan) {
+        disposedInUpPan = true;
+        extR3a.input.dispose();
+      }
+      origRelease();
+    };
+    extR3a.dispatchPointer('pointerup', {
+      pointerId: 11,
+      clientX: 60,
+      clientY: 60,
+      buttons: 0,
+    });
+    expect(disposedInUpPan).toBe(true);
+    expect(extR3a.camera.centerU).toBe(beforeCenterU);
+    expect(extR3a.camera.centerV).toBe(beforeCenterV);
+  } finally {
+    extR3a.input.dispose();
+  }
+
+  // pointerup tap: dispose() inside releasePointerCapture must skip post-dispose tap enqueue.
+  let disposedInUpTap = false;
+  const selectedInUpTap: (readonly string[])[] = [];
+  const extR3b = mountExtended({
+    controlled: false,
+    onSelect(ids) {
+      selectedInUpTap.push(ids);
+    },
+  });
+  try {
+    const p1 = extR3b.pt('n1');
+    extR3b.dispatchPointer('pointerdown', {
+      pointerId: 12,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 1,
+    });
+    const origRelease = extR3b.surface.releasePointerCapture.bind(extR3b.surface);
+    extR3b.surface.hasPointerCapture = () => true;
+    extR3b.surface.releasePointerCapture = () => {
+      if (!disposedInUpTap) {
+        disposedInUpTap = true;
+        extR3b.input.dispose();
+      }
+      origRelease();
+    };
+    extR3b.dispatchPointer('pointerup', {
+      pointerId: 12,
+      clientX: p1.x,
+      clientY: p1.y,
+      buttons: 0,
+    });
+    expect(disposedInUpTap).toBe(true);
+    expect(selectedInUpTap).toEqual([]);
+    expect(extR3b.input.trackingPress).toBe(false);
+  } finally {
+    extR3b.input.dispose();
   }
 });
 

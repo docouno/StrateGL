@@ -1258,7 +1258,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     h3.presentation.stage(firstTargets);
     expect(h3.presentation.prepare(undefined)).not.toBe(false);
     h3.presentation.commit();
-    recordedH3.length = 0;
+    expect(recordedH3).toEqual([]);
 
     h3.controller.subscribe(() => {
       if (!queuedH3) {
