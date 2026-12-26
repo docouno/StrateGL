@@ -33,7 +33,10 @@ export interface PointerAction {
   release(x: number, y: number, dragging: boolean, admission?: ReleaseSnapshot): number | undefined;
 }
 
+export type PointerMotion = (event: PointerEvent) => void;
+
 interface PointerNavigation<Press> {
+  guardMotion(handle: PointerMotion): PointerMotion;
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
   readonly hoverToken: number;
@@ -294,7 +297,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         pending.abort();
       }
     }
-    view.addEventListener('pointermove', verify, watch);
+    view.addEventListener('pointermove', pointer!.guardMotion(verify), watch);
     view.addEventListener('pointerup', verify, watch);
     view.addEventListener('pointercancel', verify, watch);
     return pending;
@@ -936,7 +939,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   }
 
   surface.addEventListener('pointerdown', down, options);
-  surface.addEventListener('pointermove', move, options);
+  surface.addEventListener('pointermove', pointer ? pointer.guardMotion(move) : move, options);
   surface.addEventListener('pointerup', up, options);
   surface.addEventListener('pointercancel', cancel, options);
   surface.addEventListener('lostpointercapture', cancel, options);

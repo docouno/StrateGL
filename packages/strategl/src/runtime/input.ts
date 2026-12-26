@@ -581,6 +581,7 @@ export function attachRuntimeInput(
     allowsPoint,
     startTap,
     interrupt: placement.cancel,
+    guardMotion: placement.guardMotion,
     get active() {
       return placement.active;
     },

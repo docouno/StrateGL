@@ -13,7 +13,7 @@ import { SLOT_PITCH } from '../layout/summary-partition.js';
 import { placementRegion } from '../layout/summary.js';
 import { cellPitch, unprojectView, type CameraView } from '../viewport/camera.js';
 import type { ScreenPoint } from '../viewport/geometry.js';
-import type { PointerAction } from '../viewport/navigation.js';
+import type { PointerAction, PointerMotion } from '../viewport/navigation.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { PlacementCommands, PlacementPreview } from './placement.js';
 import {
@@ -79,6 +79,7 @@ type MousePress = Pick<
 >;
 
 interface PlacementInput {
+  guardMotion(this: void, handle: PointerMotion): PointerMotion;
   readonly active: boolean;
   readonly token: number;
   begin(nodeId: string): PlacementReason | null;
@@ -585,6 +586,17 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     notify?.();
   }
 
+  function fail(s: Gesture, error: unknown): never {
+    if (current(s)) {
+      try {
+        finish(s, 'cancelled');
+      } catch {
+        // Preserve the failure that interrupted the gesture.
+      }
+    }
+    throw error;
+  }
+
   function cancel(): boolean {
     attempt++;
     if (!gesture) {
@@ -735,14 +747,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         finish(s, result.reason);
       }
     } catch (error) {
-      if (current(s)) {
-        try {
-          finish(s, 'cancelled');
-        } catch {
-          // Preserve the original failure that interrupted acceptance.
-        }
-      }
-      throw error;
+      fail(s, error);
     }
   }
 
@@ -867,14 +872,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.moved = true;
       input.remember(x, y);
     }
-    // A nested release cannot assume an unfinished trip stayed on the pair.
-    const previous = moving;
-    moving = s;
-    try {
-      return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
-    } finally {
-      moving = previous;
-    }
+    return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
   }
 
   function probe(
@@ -925,7 +923,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     let s: Gesture;
     if (gesture) {
-      if (gesture.phase !== 'armed') {
+      if (gesture.phase !== 'armed' || (moving === gesture && gesture.intent?.swap)) {
         input.abandon(event.pointerId);
         cancel();
         return;
@@ -1028,14 +1026,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         try {
           sampled = travel(s, x, y, dragging, true);
         } catch (error) {
-          if (current(s)) {
-            try {
-              finish(s, 'cancelled');
-            } catch {
-              // Preserve the original failure that interrupted release.
-            }
-          }
-          throw error;
+          fail(s, error);
         }
         if (!sampled || !currentStep(s, sampled.step)) {
           return remembered;
@@ -1062,6 +1053,29 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   }
 
   return {
+    // Capture checks, layout and coalesced events can all dispatch another
+    // input before we know whether this trip left the displayed pair.
+    guardMotion(handle) {
+      return (event) => {
+        const s = gesture;
+        if (!s) {
+          return handle(event);
+        }
+        const previous = moving;
+        if (previous === s && s.intent?.swap) {
+          finish(s, 'cancelled');
+          return;
+        }
+        moving = s;
+        try {
+          handle(event);
+        } catch (error) {
+          fail(s, error);
+        } finally {
+          moving = previous;
+        }
+      };
+    },
     get active() {
       return !!gesture;
     },

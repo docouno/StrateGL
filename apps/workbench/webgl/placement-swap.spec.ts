@@ -215,6 +215,100 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
   });
 }
 
+test('cancels a shown swap if dispatch reenters an unfinished pointermove', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  const via = await point(page, 5.5, 1.5);
+  for (const phase of ['capture', 'samples', 'hit', 'coalesced', 'move', 'press'] as const) {
+    const held = phase !== 'press';
+    if (phase === 'capture') {
+      await begin(page);
+      await page.mouse.move(to.x, to.y);
+      await step(page);
+      await page.mouse.down();
+    } else if (held) {
+      await drag(page, from, to);
+    } else {
+      await begin(page);
+      await page.mouse.move(to.x, to.y);
+    }
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+    const invoked = await page.evaluate(
+      ({ phase, to, via, held }) => {
+        const target = window.runtimeLab.canvas.parentElement!;
+        const pointer = (type: string, p: typeof to, buttons: number) =>
+          new PointerEvent(type, {
+            bubbles: true,
+            composed: true,
+            pointerType: 'mouse',
+            pointerId: 1,
+            isPrimary: true,
+            clientX: p.x,
+            clientY: p.y,
+            buttons,
+            button: 0,
+          });
+        const move = (p: typeof to) => pointer('pointermove', p, held ? 1 : 0);
+        let ran = false;
+        function interrupt() {
+          if (ran) {
+            return;
+          }
+          ran = true;
+          if (phase === 'move') {
+            target.dispatchEvent(move(to));
+          } else {
+            if (!held) {
+              target.dispatchEvent(pointer('pointerdown', to, 1));
+            }
+            target.dispatchEvent(pointer('pointerup', to, 0));
+          }
+        }
+        const capture = target.hasPointerCapture.bind(target);
+        const hit = document.elementFromPoint.bind(document);
+        if (phase === 'capture') {
+          target.hasPointerCapture = (id) => {
+            interrupt();
+            return capture(id);
+          };
+        } else if (phase === 'hit' || phase === 'coalesced' || phase === 'move') {
+          document.elementFromPoint = (x, y) => {
+            if (Math.abs(x - via.x) < 1 && Math.abs(y - via.y) < 1) {
+              interrupt();
+            }
+            return hit(x, y);
+          };
+        }
+        try {
+          const event = move(phase === 'hit' ? via : to);
+          Object.defineProperty(event, 'getCoalescedEvents', {
+            value: () => {
+              if (phase === 'samples' || phase === 'press') {
+                interrupt();
+              }
+              return phase === 'hit' ? [] : [move(via), move(to)];
+            },
+          });
+          target.dispatchEvent(event);
+          return ran;
+        } finally {
+          document.elementFromPoint = hit;
+          target.hasPointerCapture = capture;
+        }
+      },
+      { phase, via, to, held },
+    );
+    expect(invoked, phase).toBe(true);
+    if (held) {
+      await page.mouse.up();
+    }
+    await step(page);
+    expect(await snapshot(page), phase).toMatchObject({ ...original, preview: null });
+  }
+});
+
 test('rejects a covered arrow even when both nodes and the release pixel stay exposed', async ({
   page,
 }) => {

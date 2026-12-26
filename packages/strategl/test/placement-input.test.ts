@@ -486,13 +486,40 @@ it.each([true, false])(
       drag.release(330, 210, true, drag.captureRelease());
     };
     const away = { clientX: 450, clientY: 210 } as PointerEvent;
-    drag.move(coalesced ? 330 : 450, 210, true, coalesced ? [away] : undefined);
+    const move = input.guardMotion((event) => {
+      drag.move(
+        coalesced ? 330 : event.clientX,
+        event.clientY,
+        true,
+        coalesced ? [event] : undefined,
+      );
+    });
+    move(away);
     expect(events.at(-1)).toBeNull();
     expect(input.active).toBe(false);
     expect(frame()).toBe(0);
     expect(editor.revision).toBe(0);
   },
 );
+
+it('retires a displayed pair if an intervening sample fails', () => {
+  const { host, press, editor, input, frame, events } = exchangeInput();
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  frame();
+  const failure = new Error('Sample interrupted');
+  host.onSample = () => {
+    host.onSample = undefined;
+    throw failure;
+  };
+  const move = input.guardMotion((event) => drag.move(event.clientX, event.clientY, true));
+  expect(() => move({ clientX: 450, clientY: 210 } as PointerEvent)).toThrow(failure);
+  drag.release(330, 210, true, drag.captureRelease());
+  expect(events.at(-1)).toBeNull();
+  expect(input.active).toBe(false);
+  expect(frame()).toBe(0);
+  expect(editor.revision).toBe(0);
+});
 
 it.each(['drag', 'armed', 'choice', 'release'] as const)(
   'checks the hit between permission callbacks during %s',
