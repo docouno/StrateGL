@@ -447,22 +447,20 @@ export function Workbench({
           changed: boolean,
           recoverNow = true,
         ) {
+          if (!changed) {
+            return;
+          }
           const hadSourceFocus = hasSourceFocus();
           if (layoutEffectDepth.current > 0) {
-            if (hadSourceFocus && changed) {
+            if (hadSourceFocus) {
               restorePlacementFocus.current = true;
             }
             update();
             return;
           }
           flushSync(update);
-          if (recoverNow) {
-            if (!applying.current) {
-              restorePlacementFocus.current = false;
-            }
-            if (hadSourceFocus && focusLost()) {
-              controlsButton.current?.focus({ preventScroll: true });
-            }
+          if (recoverNow && hadSourceFocus && focusLost()) {
+            controlsButton.current?.focus({ preventScroll: true });
           }
         }
         owned = openSession(

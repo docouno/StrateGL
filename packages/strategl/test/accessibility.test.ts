@@ -22,7 +22,7 @@ import { createPlacement } from '../src/layout/placement.js';
 import { createPlacementGeometry } from '../src/layout/placement-geometry.js';
 import { validateSceneSnapshot } from '../src/layout/validate-snapshot.js';
 import { packScene } from '../src/layout/pack.js';
-import { compileWorldPack, Prisms } from '../src/index.js';
+import { compileWorldPack, createInteractionController, Prisms } from '../src/index.js';
 import {
   buildLayoutPyramid,
   layoutGraph,
@@ -1324,6 +1324,67 @@ it('keeps rebind atomic when installedTraversal throws on detached editable geom
     });
     expect(() => keydown!(keyEvent)).toThrow(/detached/);
     expect(() => controller.select('root')).toThrow(/detached/);
+  } finally {
+    handle.dispose();
+  }
+});
+
+it('supports external delegating InteractionController wrappers with focus and selection on public attachAccessibility', () => {
+  const backing = createInteractionController({
+    snapshot: packScene(sampleScene()),
+    defaultSelection: ['a'],
+  });
+  backing.setFocus('a');
+  // External wrapper absent from internal observers WeakMap.
+  const proxyController: InteractionController = {
+    get snapshot() {
+      return backing.snapshot;
+    },
+    get highlightRevision() {
+      return backing.highlightRevision;
+    },
+    get selection() {
+      return backing.selection;
+    },
+    get hoveredId() {
+      return backing.hoveredId;
+    },
+    get focusedId() {
+      return backing.focusedId;
+    },
+    get selectionControlled() {
+      return backing.selectionControlled;
+    },
+    get hoverControlled() {
+      return backing.hoverControlled;
+    },
+    subscribe: (listener) => backing.subscribe(listener),
+    getHighlights: () => backing.getHighlights(),
+    getTarget: (id) => backing.getTarget(id),
+    applyHoverHit: (hit) => backing.applyHoverHit(hit),
+    applyClickHit: (hit, mode) => backing.applyClickHit(hit, mode),
+    select: (id, mode) => backing.select(id, mode),
+    clearSelection: (source) => backing.clearSelection(source),
+    setHover: (id, source) => backing.setHover(id, source),
+    setFocus: (id, source) => backing.setFocus(id, source),
+    sync: (state) => backing.sync(state),
+    setScene: (snapshot) => backing.setScene(snapshot),
+  };
+  const element = new Element();
+  const surface = element as unknown as HTMLElement;
+  const handle = attachAccessibility(surface, { controller: proxyController, camera });
+  try {
+    const [tree] = element.children[0]!.children;
+    const activeItem = () =>
+      tree!.children.find((item) => item.id === surface.getAttribute('aria-activedescendant'));
+    // Initial attach with non-null focus and non-empty selection must not crash on observers lookup.
+    expect(activeItem()?.getAttribute('aria-selected')).toBe('true');
+    // Changing selection while focused on 'a' exercises the changed-selection fallback.
+    backing.select('b');
+    expect(activeItem()?.getAttribute('aria-selected')).toBe('false');
+    // Moving focus onto selected 'b' with unchanged selection exercises the selectedIds fallback.
+    backing.setFocus('b');
+    expect(activeItem()?.getAttribute('aria-selected')).toBe('true');
   } finally {
     handle.dispose();
   }

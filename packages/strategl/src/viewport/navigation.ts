@@ -28,6 +28,7 @@ interface PointerNavigation<Press> {
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
   readonly hoverToken: number;
+  readonly hoverSample: number;
   readonly active: boolean;
   readonly gestureToken: number;
   readonly keys: SurfaceKeys;
@@ -541,11 +542,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         if (event.defaultPrevented) {
           const hoverToken = pointer!.hoverToken;
           pointer!.clearPointer();
+          const hoverSample = pointer!.hoverSample;
           runBoth(
             () => pointer!.interrupt(),
             () => {
               if (contacts[0] === undefined) {
-                clearIfCurrent(hoverToken);
+                clearIfCurrent(hoverToken, hoverSample);
               }
             },
           );
@@ -696,11 +698,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         if (rejectHover && contacts[0] === undefined) {
           const hoverToken = pointer!.hoverToken;
           pointer!.clearPointer();
+          const hoverSample = pointer!.hoverSample;
           runBoth(
             () => pointer!.interrupt(),
             () => {
               if (contacts[0] === undefined) {
-                clearIfCurrent(hoverToken);
+                clearIfCurrent(hoverToken, hoverSample);
               }
             },
           );
@@ -746,8 +749,13 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     }
   }
 
-  function clearIfCurrent(hoverToken: number | undefined): void {
-    if (pointer && hoverToken !== undefined && pointer.hoverToken === hoverToken) {
+  function clearIfCurrent(hoverToken: number | undefined, hoverSample: number | undefined): void {
+    if (
+      pointer &&
+      hoverToken !== undefined &&
+      pointer.hoverToken === hoverToken &&
+      pointer.hoverSample === hoverSample
+    ) {
       pointer.clearHover();
     }
   }
@@ -761,9 +769,10 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (action) {
         const hoverToken = pointer!.hoverToken;
         pointer!.clearPointer();
+        const hoverSample = pointer!.hoverSample;
         runBoth(
           () => pointer!.interrupt(),
-          () => clearIfCurrent(hoverToken),
+          () => clearIfCurrent(hoverToken, hoverSample),
         );
       } else {
         pointer?.clearHover();
@@ -797,7 +806,8 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   function blur(): void {
     const hoverToken = pointer?.hoverToken;
     pointer?.clearPointer();
-    runBoth(reset, () => clearIfCurrent(hoverToken));
+    const hoverSample = pointer?.hoverSample;
+    runBoth(reset, () => clearIfCurrent(hoverToken, hoverSample));
   }
 
   function wheel(event: WheelEvent): void {
@@ -889,11 +899,12 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (contacts.length === 0 && event.pointerType !== 'touch') {
         pointer?.clearPointer();
       }
+      const hoverSample = pointer?.hoverSample;
       runBoth(
         () => interruptStart(event.pointerId),
         () => {
           if (contacts.length === 0 && event.pointerType !== 'touch') {
-            clearIfCurrent(hoverToken);
+            clearIfCurrent(hoverToken, hoverSample);
           }
         },
       );

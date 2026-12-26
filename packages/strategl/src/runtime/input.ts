@@ -475,7 +475,12 @@ export function attachRuntimeInput(
     }
   }
 
-  function exitHover(notifyPlacement: boolean, hoverToken: number, clearToken: number): void {
+  function exitHover(
+    notifyPlacement: boolean,
+    hoverToken: number,
+    clearToken: number,
+    sample: number,
+  ): void {
     hover.pending = true;
     let failed = false;
     let primary: unknown;
@@ -492,14 +497,16 @@ export function attachRuntimeInput(
       !disposed &&
       hoverToken === hover.revision - generation &&
       clearToken === pointerClears &&
+      sample === hoverSample &&
       (!hadPlacement ||
         (options.view() &&
           !disposed &&
           hoverToken === hover.revision - generation &&
-          clearToken === pointerClears))
+          clearToken === pointerClears &&
+          sample === hoverSample))
     ) {
       try {
-        publishHover(null, hoverSample);
+        publishHover(null, sample);
       } catch (error) {
         if (!failed) {
           failed = true;
@@ -589,6 +596,9 @@ export function attachRuntimeInput(
     get hoverToken() {
       return hover.revision - generation;
     },
+    get hoverSample() {
+      return hoverSample;
+    },
     keys,
     canNavigate: () => options.view() !== null,
     size: options.size,
@@ -621,6 +631,7 @@ export function attachRuntimeInput(
       } else {
         deferHover(x, y);
       }
+      const sample = hoverSample;
       if (!options.view()) {
         return;
       }
@@ -628,16 +639,21 @@ export function attachRuntimeInput(
         if (
           !disposed &&
           hoverToken === hover.revision - generation &&
-          clearToken === pointerClears
+          clearToken === pointerClears &&
+          sample === hoverSample
         ) {
-          exitHover(mouse, hoverToken, clearToken);
+          exitHover(mouse, hoverToken, clearToken, sample);
         }
         return;
       }
-      if (disposed || hoverToken !== hover.revision - generation || clearToken !== pointerClears) {
+      if (
+        disposed ||
+        hoverToken !== hover.revision - generation ||
+        clearToken !== pointerClears ||
+        sample !== hoverSample
+      ) {
         return;
       }
-      const sample = hoverSample;
       const afterView = hover.revision;
       const sampled = mouse ? placement.hover(x, y, true) : undefined;
       if (
@@ -667,11 +683,17 @@ export function attachRuntimeInput(
       const hoverToken = intent - generation;
       const clearToken = pointerClears;
       clearPointerLocation();
+      const sample = hoverSample;
       if (!options.view()) {
         return;
       }
-      if (!disposed && hoverToken === hover.revision - generation && clearToken === pointerClears) {
-        exitHover(true, hoverToken, clearToken);
+      if (
+        !disposed &&
+        hoverToken === hover.revision - generation &&
+        clearToken === pointerClears &&
+        sample === hoverSample
+      ) {
+        exitHover(true, hoverToken, clearToken, sample);
       }
     },
   });

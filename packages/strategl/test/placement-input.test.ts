@@ -2653,6 +2653,108 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
   } finally {
     extI.input.dispose();
   }
+
+  // 8c. exitHover must check sample === hoverSample so a reentrant input.remember() from a
+  //     primary pointerdown inside onPreview(OUTSIDE) that cancels during choice preview is not
+  //     overwritten and settled as null.
+  let armExitReentry = false;
+  let cancelChoiceJ = false;
+  let reenteredInExit = false;
+  let cancelledChoiceJ = false;
+  const hoverEventsJ: (string | null)[] = [];
+  const extJ = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsJ.push(id);
+    },
+    onPreview(preview) {
+      if (armExitReentry && preview?.reason === 'outside') {
+        armExitReentry = false;
+        reenteredInExit = true;
+        cancelChoiceJ = true;
+        const p2 = extJ.pt('n2');
+        extJ.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (cancelChoiceJ && preview?.reason === 'occupied') {
+        cancelChoiceJ = false;
+        cancelledChoiceJ = true;
+        extJ.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extJ.pt('n1');
+    expect(extJ.editor.begin('n0')).toEqual({ ok: true });
+    extJ.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsJ.length = 0;
+    armExitReentry = true;
+    extJ.dispatchPointer('pointerleave', { clientX: -10, clientY: -10 });
+    expect(reenteredInExit).toBe(true);
+    expect(cancelledChoiceJ).toBe(true);
+    expect(hoverEventsJ).toEqual([]);
+    expect(extJ.input.hoverPending).toBe(true);
+    const hitJ = extJ.input.prepareHover(extJ.camera, 'full', false);
+    expect(hitJ && hitJ.kind === 'node' ? hitJ.id : null).toBe('n2');
+    extJ.input.discardHover();
+  } finally {
+    extJ.input.dispose();
+  }
+
+  // 8d. navigation blur -> clearIfCurrent must check hoverSample so a reentrant input.remember()
+  //     after re-arming during cancellation preview is not wiped by the outer clearHover().
+  let armBlurReentry = false;
+  let cancelChoiceK = false;
+  let reenteredInBlur = false;
+  let cancelledChoiceK = false;
+  const hoverEventsK: (string | null)[] = [];
+  const extK = mountExtended({
+    controlled: true,
+    initialHover: 'n1',
+    onHover(id) {
+      hoverEventsK.push(id);
+    },
+    onPreview(preview) {
+      if (armBlurReentry && preview?.reason === 'cancelled') {
+        armBlurReentry = false;
+        reenteredInBlur = true;
+        expect(extK.editor.begin('n0')).toEqual({ ok: true });
+        cancelChoiceK = true;
+        const p2 = extK.pt('n2');
+        extK.dispatchPointer('pointerdown', {
+          pointerId: 2,
+          clientX: p2.x,
+          clientY: p2.y,
+          buttons: 1,
+        });
+      } else if (cancelChoiceK && preview?.reason === 'occupied') {
+        cancelChoiceK = false;
+        cancelledChoiceK = true;
+        extK.editor.cancel();
+      }
+    },
+  });
+  try {
+    const p1 = extK.pt('n1');
+    expect(extK.editor.begin('n0')).toEqual({ ok: true });
+    extK.dispatchPointer('pointermove', { clientX: p1.x, clientY: p1.y });
+    hoverEventsK.length = 0;
+    armBlurReentry = true;
+    extK.surface.dispatchEvent(new Event('blur'));
+    expect(reenteredInBlur).toBe(true);
+    expect(cancelledChoiceK).toBe(true);
+    expect(hoverEventsK).toEqual([]);
+    expect(extK.input.hoverPending).toBe(true);
+    const hitK = extK.input.prepareHover(extK.camera, 'full', false);
+    expect(hitK && hitK.kind === 'node' ? hitK.id : null).toBe('n2');
+    extK.input.discardHover();
+  } finally {
+    extK.input.dispose();
+  }
 });
 
 it('clamps exposedPixel to backing framebuffer bounds and probes clipped iso corners inside thin spans', () => {

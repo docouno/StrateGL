@@ -900,7 +900,10 @@ function createAccessibility(
       return selectionChanged;
     }
     const selected =
-      nextFocus !== null && nextSelection.length > 0 && isControllerSelected(controller, nextFocus);
+      nextFocus !== null &&
+      nextSelection.length > 0 &&
+      (isControllerSelected(controller, nextFocus) ??
+        (!isSelectionChanged() ? selectedIds.has(nextFocus) : nextSelection.includes(nextFocus)));
     if (
       notify &&
       !activeDomDirty &&

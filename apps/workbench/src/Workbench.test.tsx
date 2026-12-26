@@ -1145,6 +1145,7 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     expect(document.activeElement).toBe(controls);
 
     // 8. Deferred backend round-trip ('ready' -> 'lost' -> 'ready') inside layoutEffectDepth > 0
+    //    triggered by a non-[backendVersion, settings, sourceVersion] render (metricsOpen toggle)
     //    must still commit the focus-recovery effect and disarm restorePlacementFocus so a later
     //    blur + unrelated update does not steal focus to Controls.
     act(() => {
@@ -1155,11 +1156,10 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     projection8.focus();
     expect(document.activeElement).toBe(projection8);
     layoutApplyMode = 'backend-roundtrip';
-    act(() => {
-      specimenSource = { nodes: [], landmarks: [] };
-      emitSource!({ kind: 'placed', routes: [] });
-    });
+    specimenSource = { nodes: [], landmarks: [] };
+    fireEvent.click(screen.getByRole('button', { name: 'Performance and state' }));
     expect(layoutApplyMode).toBe('none');
+    expect(document.activeElement).toBe(projection8);
     projection8.blur();
     expect(document.activeElement).toBe(document.body);
     act(() => {
@@ -1167,8 +1167,25 @@ it('recovers focus across batched layout updates, clears armed recovery after fl
     });
     expect(document.activeElement).toBe(document.body);
 
-    // 9. Entering applyPending targeting drakon inside layoutEffectDepth > 0 must avoid
-    //    flushSync(() => setFitDrawer(...)) warnings.
+    // 9. Duplicate emitState('lost') (changed === false) in the same batch as a DefaultLane
+    //    source revocation must NOT prematurely clear restorePlacementFocus before unmount.
+    act(() => {
+      emitState!('lost');
+    });
+    projection8.focus();
+    expect(document.activeElement).toBe(projection8);
+    act(() => {
+      emitSource!({ kind: 'graph', state: { stage: 'revoked' } });
+      emitState!('lost');
+    });
+    expect(document.activeElement).toBe(controls);
+
+    // 10. Entering applyPending targeting drakon inside layoutEffectDepth > 0 must avoid
+    //     flushSync(() => setFitDrawer(...)) warnings.
+    act(() => {
+      emitSource!({ kind: 'placed', routes: [] });
+      emitState!('ready');
+    });
     layoutApplyMode = 'drakon';
     act(() => {
       specimenSource = { nodes: [], landmarks: [] };
