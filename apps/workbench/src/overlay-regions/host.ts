@@ -123,6 +123,28 @@ function validCount(count: HostRegionCount): boolean {
   );
 }
 
+// The host supplies the complete membership even when the displayed count
+// is capped. Cross-check totals once when loading, outside the draw loop.
+function consistentGroup({ ids, membership, groupId, regionCounts }: HostGroupData): boolean {
+  const counts = new Map<string, number>();
+  for (const id of ids) {
+    if (!isKey(id) || !Object.hasOwn(membership, id)) {
+      return false;
+    }
+    const { containerId, groups } = membership[id]!;
+    if (!groups.includes(groupId) || !Object.hasOwn(regionCounts, containerId)) {
+      return false;
+    }
+    counts.set(containerId, (counts.get(containerId) ?? 0) + 1);
+  }
+  return (
+    ids.length === Object.keys(membership).length &&
+    Object.entries(regionCounts).every(
+      ([id, count]) => isKey(id) && validCount(count) && count.total === (counts.get(id) ?? 0),
+    )
+  );
+}
+
 function sameVersion(a: unknown, b: PyramidVersion): boolean {
   if (!a || typeof a !== 'object') {
     return false;
@@ -140,10 +162,11 @@ function sameVersion(a: unknown, b: PyramidVersion): boolean {
 export function resolveContainerCounts(
   regionCounts: Readonly<Record<string, HostRegionCount>>,
   mode: CountMode,
+  opened: string | null = null,
 ): ReadonlyMap<string, ContainerCount> {
   const map = new Map<string, ContainerCount>();
   for (const [containerId, entry] of Object.entries(regionCounts)) {
-    if (mode === 'complete') {
+    if (mode === 'complete' || containerId === opened) {
       map.set(containerId, { containerId, count: entry.total, completeness: 'complete' });
     } else {
       map.set(containerId, {
@@ -188,6 +211,7 @@ export function createHostClient(
         reply.edition !== edition ||
         reply.access !== access ||
         !Array.isArray(reply.groups) ||
+        reply.groups.length !== groupIds.length ||
         !reply.groups.every(
           (group) =>
             isRecord(group) &&
@@ -195,7 +219,9 @@ export function createHostClient(
             typeof group.label === 'string' &&
             (group.kind === 'tag' || group.kind === 'hierarchy'),
         ) ||
+        new Set(reply.groups.map((group: HostGroupMeta) => group.id)).size !== groupIds.length ||
         !Array.isArray(reply.containerOrder) ||
+        new Set(reply.containerOrder).size !== reply.containerOrder.length ||
         !isRecord(reply.containerLabels) ||
         !reply.containerOrder.every(
           (id) => isKey(id) && typeof reply.containerLabels[id] === 'string',
@@ -215,15 +241,8 @@ export function createHostClient(
         !Array.isArray(reply.ids) ||
         new Set(reply.ids).size !== reply.ids.length ||
         !isRecord(reply.regionCounts) ||
-        !Object.values(reply.regionCounts).every(validCount) ||
         !validMembership(reply.membership) ||
-        !reply.ids.every(
-          (id) =>
-            isKey(id) &&
-            Object.hasOwn(reply.membership, id) &&
-            reply.membership[id]!.groups.includes(groupId) &&
-            Object.hasOwn(reply.regionCounts, reply.membership[id]!.containerId),
-        )
+        !consistentGroup(reply)
       ) {
         throw new Error('Malformed host overlay group');
       }

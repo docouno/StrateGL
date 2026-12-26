@@ -100,7 +100,8 @@ it('scrubs revoked fixedTargets from memory and storage while preserving warning
   });
   const savedDenied = deniedStore.save(saved);
   expect(savedDenied.warning).toBe('unavailable');
-  const scrubbed = deniedStore.scrubFixedTargets(() => false);
+  deniedStore.restrictFixedTargets('full');
+  const scrubbed = deniedStore.read();
   expect(scrubbed.question.fixedTargets).toEqual([]);
   expect(scrubbed.warning).toBe('unavailable');
 });
@@ -108,18 +109,38 @@ it('scrubs revoked fixedTargets from memory and storage while preserving warning
 it('withholds unverified IDs across edits and restores only the authorized selection', () => {
   const store = questionStore();
   store.save(saved);
-  store.suspendFixedTargets();
+  store.restrictFixedTargets('partial');
   expect(questionStore().read().question.fixedTargets).toEqual([]);
   store.save({ ...store.read().question, column: true });
   expect(questionStore().read().question).toEqual({ ...saved, column: true, fixedTargets: [] });
   store.scrubFixedTargets((id) => id === 'requests');
   const verified = { ...saved, column: true, fixedTargets: ['requests'] };
   expect(questionStore().read().question).toEqual(verified);
-  store.suspendFixedTargets();
+  store.restrictFixedTargets('partial');
   store.scrubFixedTargets(() => true);
   expect(questionStore().read().question).toEqual(verified);
-  store.suspendFixedTargets();
-  store.scrubFixedTargets(() => false);
+  store.restrictFixedTargets('partial');
+  store.restrictFixedTargets('full');
   expect(store.read().question.fixedTargets).toEqual([]);
   expect(questionStore().read().question.fixedTargets).toEqual([]);
 });
+
+for (const scope of ['partial', 'full'] as const) {
+  it(
+    'clears stale persisted IDs on ' + scope + ' revocation even after Clear failed to persist',
+    () => {
+      const store = questionStore();
+      store.save(saved);
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+        throw new Error('Write failed');
+      });
+      store.save({ ...saved, fixedTargets: [] });
+      expect(questionStore().read().question.fixedTargets).toEqual(saved.fixedTargets);
+      store.restrictFixedTargets(scope);
+      expect(questionStore().read().question.fixedTargets).toEqual([]);
+      questionStore().save(saved);
+      store.restrictFixedTargets(scope);
+      expect(questionStore().read().question.fixedTargets).toEqual([]);
+    },
+  );
+}

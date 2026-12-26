@@ -149,13 +149,19 @@ export function questionStore() {
     save(question: Question): RecordState {
       return persist(question);
     },
-    // A restricted root or index can fail before the question mounts.
-    // Keep candidates in memory only, even across intervening edits.
-    suspendFixedTargets() {
-      current ??= load();
-      if (current.question.fixedTargets.length) {
-        awaitingIndex = true;
-        persist(current.question, current.warning);
+    // A failed save or a write in another tab can leave IDs on disk even
+    // when the current selection is empty. Clear them before opening a map.
+    restrictFixedTargets(scope: 'partial' | 'full') {
+      const stored = load();
+      current ??= stored;
+      const { question, warning } = current;
+      awaitingIndex = scope === 'partial' && question.fixedTargets.length > 0;
+      if (
+        question.fixedTargets.length ||
+        stored.question.fixedTargets.length ||
+        stored.warning === 'unavailable'
+      ) {
+        persist(scope === 'full' ? { ...question, fixedTargets: [] } : question, warning);
       }
     },
     // Remove revoked IDs from fixedTargets without altering an existing storage warning.

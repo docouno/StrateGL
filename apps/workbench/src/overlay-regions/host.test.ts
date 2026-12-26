@@ -160,6 +160,8 @@ it('rejects malformed entries before they can reach the renderer or clear saved 
   };
   respond({ ...meta, groups: [null] });
   await expect(client.loadMeta(signal)).rejects.toThrow('Malformed host overlay metadata');
+  respond({ ...meta, groups: [{ id: 'tag-review', label: '#review', kind: 'tag' }] });
+  await expect(client.loadMeta(signal)).rejects.toThrow('Malformed host overlay metadata');
   const entries = { requests: { containerId: 'orders', groups: ['tag-urgent'] } };
   for (const invalid of [
     [],
@@ -182,6 +184,7 @@ it('rejects malformed entries before they can reach the renderer or clear saved 
     { ids: ['requests', 'requests'] },
     { membership: {} },
     { regionCounts: { orders: null } },
+    { regionCounts: { orders: { total: 0, capped: 0, completeness: 'complete' } } },
     { regionCounts: { orders: { total: 1, capped: 2, completeness: 'partial' } } },
   ]) {
     respond({ ...group, ...patch });

@@ -266,7 +266,7 @@ function QuestionView({
       return EMPTY_COUNTS;
     }
     if (source.kind === 'group') {
-      return resolveContainerCounts(loadedGroup!.regionCounts, countMode);
+      return resolveContainerCounts(loadedGroup!.regionCounts, countMode, activeRegionId);
     }
     const counts = new Map<string, number>();
     for (const cid of hostMeta.containerOrder) {
@@ -284,7 +284,16 @@ function QuestionView({
       result.set(containerId, { containerId, count, completeness: 'complete' });
     }
     return result;
-  }, [authorizedIds, countMode, hostFixedIndex, hostMeta, hostReady, loadedGroup, source.kind]);
+  }, [
+    activeRegionId,
+    authorizedIds,
+    countMode,
+    hostFixedIndex,
+    hostMeta,
+    hostReady,
+    loadedGroup,
+    source.kind,
+  ]);
 
   const membershipMap = useMemo<Readonly<Record<string, HostMembership>>>(
     () =>
@@ -401,8 +410,14 @@ function QuestionView({
     visit,
   ]);
 
-  // The status bar can reduce the scrollable height of an open drawer.
   useLayoutEffect(() => {
+    if (!footer && enabled) {
+      // A camera frame can itself change the floating message. Measure
+      // its new bounds after that frame's writes, never during the draw.
+      const id = requestAnimationFrame(() => commands.current?.refresh());
+      return () => cancelAnimationFrame(id);
+    }
+    // A longer status bar can reduce the scrollable height of the drawer.
     const active = document.activeElement;
     // Cancelling a reveal on pointerdown can change the message before
     // focus moves. Scrolling to the previous button would displace the click.
@@ -414,7 +429,7 @@ function QuestionView({
     ) {
       active.scrollIntoView({ block: 'nearest' });
     }
-  }, [hostError, message, warning, tools]);
+  }, [enabled, footer, hostError, message, warning, tools]);
 
   function change(patch: Partial<Question>) {
     const before = store.read().question;

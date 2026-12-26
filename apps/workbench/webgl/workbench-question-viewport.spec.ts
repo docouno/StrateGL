@@ -579,3 +579,25 @@ for (const duringRelease of [true, false]) {
     },
   );
 }
+
+test('keeps badge activation clear of the floating status message', async ({ page }) => {
+  await enable(page);
+  await button(page, 'Box select').click();
+  await page.keyboard.press('Escape');
+  await button(page, 'Close panel').click();
+  const status = page.locator('main > .question-message');
+  await expect(status).toHaveText('Cancelled.');
+  const orders = badge(page, 'orders');
+  const box = (await orders.boundingBox())!;
+  const message = (await status.boundingBox())!;
+  const from = { x: 260, y: 145 };
+  await drag(page, from, {
+    x: from.x + message.x + message.width / 2 - box.x - box.width / 2,
+    y: from.y + message.y + message.height / 2 - box.y - box.height / 2,
+  });
+  await waitIdle(page);
+  await expect(orders).toHaveCount(0);
+  await drag(page, { x: 1000, y: 620 }, { x: 260, y: 145 });
+  await waitIdle(page);
+  await expect(orders).toBeVisible();
+});

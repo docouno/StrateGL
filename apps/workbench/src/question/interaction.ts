@@ -618,6 +618,7 @@ export function connectQuestion(
     focusChanged: focus.focusChanged,
   });
   return {
+    refresh,
     display(next: OverlayDisplay) {
       overlay = next;
       assets = next.assetsOpen ? view.panel : null;

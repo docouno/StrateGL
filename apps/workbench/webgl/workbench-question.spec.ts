@@ -657,6 +657,13 @@ for (const mode of ['plan', 'isometric'] as const) {
     await expect(badge(page, 'warehouse')).toHaveCount(0);
     expect((await frame(page)).selection).toEqual([]);
 
+    await button(page, 'Controls').click();
+    const warehouse = page.locator('.question-tools [data-container-id="warehouse"]');
+    await expect(warehouse).toHaveText('Warehouse · 31');
+    await expect(warehouse).toHaveAccessibleName('Warehouse: 31 matches, open region');
+    await button(page, 'All regions').click();
+    await expect(warehouse).toHaveText('Warehouse · 20+');
+
     // --- A3: Clean reload -> cold focus of 1 match (bay-01) ---
     net.parts.length = 0;
     net.partBytes = 0;
@@ -998,3 +1005,57 @@ for (const path of ['/host/groups/tag-review.json', '/location/bay-01.json', '.b
     ).toEqual([null, [], null]);
   });
 }
+
+test('revocation inside the outgoing group abort prevents the next edition from loading', async ({
+  page,
+}) => {
+  await enable(page);
+  const started = await page.evaluateHandle(() => {
+    let ready!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const read = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.endsWith('/host/groups/tag-review.json')) {
+        return read(input, init);
+      }
+      window.fetch = read;
+      return new Promise<Response>((_, reject) => {
+        const signal = init!.signal!;
+        signal.addEventListener(
+          'abort',
+          () => {
+            const revoke = [...document.querySelectorAll('button')].find(
+              (button) => button.textContent === 'Revoke access',
+            )!;
+            revoke.click();
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+        ready();
+      });
+    };
+    return { pending };
+  });
+  await page.getByLabel('Target set').selectOption('group:tag-review');
+  await started.evaluate(({ pending }) => pending);
+  const requests: string[] = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/v2-all/')) {
+      requests.push(req.url());
+    }
+  });
+  await button(page, 'V2').click();
+  await expect(button(page, 'V2')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Performance and state' })).toContainText(
+    'MAP UNAVAILABLE',
+  );
+  await expect(button(page, 'Revoke access')).toBeDisabled();
+  await expect(show(page)).toHaveCount(0);
+  expect(requests).toEqual([]);
+  await button(page, 'Restore access').click();
+  await expect(page.locator('.question-summary')).toContainText('3 matches');
+});

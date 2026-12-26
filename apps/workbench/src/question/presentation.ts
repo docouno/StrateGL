@@ -282,17 +282,27 @@ export function presentation(
     return true;
   }
 
+  function floatingMessageBounds() {
+    return (
+      root
+        .querySelector<HTMLElement>(':scope > .question-message:not(:empty)')
+        ?.getBoundingClientRect() ?? null
+    );
+  }
+
   function coveredByChrome(
     point: ScreenPoint,
     panelRect: DOMRectReadOnly,
     hudRect: DOMRectReadOnly,
     noticeRect: DOMRectReadOnly | null,
+    messageRect: DOMRectReadOnly | null,
     brandRect?: DOMRectReadOnly,
   ) {
     return (
       within(panelRect, point) ||
       within(hudRect, point) ||
       (noticeRect !== null && within(noticeRect, point)) ||
+      (messageRect !== null && within(messageRect, point)) ||
       (brandRect !== undefined && within(brandRect, point))
     );
   }
@@ -345,6 +355,7 @@ export function presentation(
     const assetsRect = assets?.getBoundingClientRect() ?? null;
     const notice = root.querySelector<HTMLElement>(':scope > .workbench-error');
     const noticeRect = notice?.getBoundingClientRect() ?? null;
+    const messageRect = floatingMessageBounds();
     const metricsKey =
       question.size +
       ':' +
@@ -439,7 +450,7 @@ export function presentation(
     const actionInert =
       drag !== null ||
       !within(visibleScreen, actionCenter) ||
-      coveredByChrome(actionCenter, panelRect, hudRect, noticeRect);
+      coveredByChrome(actionCenter, panelRect, hudRect, noticeRect, messageRect);
 
     const colLeft = start + 16 * scaleX;
     const colTop = top + 70 * scaleY;
@@ -523,7 +534,7 @@ export function presentation(
           }
           const screenPt = clientAt(frame, surfaceRect, pt);
           if (
-            coveredByChrome(screenPt, panelRect, hudRect, noticeRect, brandRect) ||
+            coveredByChrome(screenPt, panelRect, hudRect, noticeRect, messageRect, brandRect) ||
             (pinInArea && within(cardBounds, screenPt)) ||
             (colScreenRect !== null && within(colScreenRect, screenPt))
           ) {
@@ -754,9 +765,11 @@ export function presentation(
       const hudRect = hud.getBoundingClientRect();
       const notice = root.querySelector<HTMLElement>(':scope > .workbench-error');
       const noticeRect = notice?.getBoundingClientRect() ?? null;
+      const messageRect = floatingMessageBounds();
       const openDrawer = panel.classList.contains('open');
       if (
         (noticeRect !== null && within(noticeRect, at)) ||
+        (messageRect !== null && within(messageRect, at)) ||
         within(brand.getBoundingClientRect(), at) ||
         !session.canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true })
       ) {

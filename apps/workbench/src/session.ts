@@ -141,7 +141,7 @@ export function openSession(
   questions?: QuestionStore,
 ) {
   if (initial.scene === 'overlay-regions' && initial.access === 'restricted') {
-    questions?.suspendFixedTargets();
+    questions?.restrictFixedTargets('partial');
   }
   let grant = 1;
   let hostEpoch = 1;
@@ -933,11 +933,15 @@ export function openSession(
     const edge = keep ? engine.highlightedEdgeId : null;
     const previousAbort = hostAbort;
     const previousVisit = currentVisit;
-    if ((wasOverlay && !deferPrecomputedTeardown) || isOverlay) {
-      hostEpoch++;
+    const changeHost = (wasOverlay && !deferPrecomputedTeardown) || isOverlay;
+    const epoch = changeHost ? ++hostEpoch : hostEpoch;
+    // Publishing the loading state and aborting the outgoing request can
+    // both invoke a listener that revokes the incoming map.
+    const ownsInstallation = () => live() && (!isOverlay || epoch === hostEpoch);
+    if (changeHost) {
       if (wasOverlay && !deferPrecomputedTeardown && live() && engine.highlightedTargetIds.length) {
         engine.setTargetHighlights([]);
-        if (!live()) {
+        if (!ownsInstallation()) {
           return;
         }
       }
@@ -962,14 +966,17 @@ export function openSession(
           : null,
       );
     }
-    if ((wasOverlay && !deferPrecomputedTeardown) || isOverlay) {
-      hostAbort?.abort();
-      hostAbort = isOverlay ? new AbortController() : undefined;
-      interactionWatch?.stop();
-      interactionWatch = undefined;
-    }
-    if (!live()) {
+    if (!ownsInstallation()) {
       return;
+    }
+    if (changeHost) {
+      hostAbort?.abort();
+      interactionWatch?.stop();
+      if (!ownsInstallation()) {
+        return;
+      }
+      hostAbort = isOverlay ? new AbortController() : undefined;
+      interactionWatch = undefined;
     }
     if (replace && (isPlan(applied.scene) || next.kind === 'diagram')) {
       // An abort listener can reopen a map or install a sheet. Cancel
@@ -981,13 +988,13 @@ export function openSession(
         } finally {
           cancellingSource = false;
         }
-        if (!live()) {
+        if (!ownsInstallation()) {
           return;
         }
       }
       prepared = null;
       engine.setScene(null);
-      if (!live()) {
+      if (!ownsInstallation()) {
         return;
       }
     }
@@ -1495,7 +1502,7 @@ export function openSession(
           settings.access === 'restricted' &&
           (changed || applied.access !== settings.access || applied.edition !== settings.edition)
         ) {
-          questions?.suspendFixedTargets();
+          questions?.restrictFixedTargets('partial');
         }
         installSource(settings, replace, restoreScene);
       } catch (error) {
@@ -1921,7 +1928,7 @@ export function openSession(
         return;
       }
       hostEpoch++;
-      questions?.scrubFixedTargets(() => false);
+      questions?.restrictFixedTargets('full');
       if (live() && engine.highlightedTargetIds.length) {
         engine.setTargetHighlights([]);
       }

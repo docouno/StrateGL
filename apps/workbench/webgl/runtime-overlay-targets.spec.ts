@@ -1233,6 +1233,30 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           engine.setTargetHighlights(targets);
           await waitReadyAndIdle(engine);
           const b1aWallMs = performance.now() - tB1aStart;
+          function verifyTargets(id?: string) {
+            const active = engine.highlightedTargetIds;
+            if (
+              active.length !== targets.length ||
+              targets.some((target, index) => active[index] !== target)
+            ) {
+              throw new Error(
+                `Expected ${targetCount} active target IDs, received ${active.length}`,
+              );
+            }
+            if (id) {
+              const frame = engine.getPresentedCamera()!;
+              const target = engine.getPresentedTarget(frame.frameId, id);
+              if (
+                !active.includes(id) ||
+                !target ||
+                target.kind === 'container' ||
+                target.representation !== 'exact'
+              ) {
+                throw new Error('Expected an exact highlighted target: ' + id);
+              }
+            }
+          }
+          verifyTargets();
           const b1aStats = engine.getStats();
           const b1aSelectionCount = engine.interaction.selection.length;
           const b1aOverviewParts = partIdsLoaded.slice();
@@ -1251,6 +1275,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           const b1aRevealRes = await engine.pyramid!.reveal(target0);
           await waitReadyAndIdle(engine);
           const b1aRevealWallMs = performance.now() - tB1aReveal;
+          verifyTargets(target0);
           const b1aRevealSplit = countPathVsNeighbor(partIdsLoaded.slice(beforeRevealB1a), path0);
 
           // --- B1b: distant overview (pitchCss(sector.extent) < 6 -> partCalls === 1) + cold 2-level reveal ---
@@ -1273,6 +1298,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           engine.setTargetHighlights(targets);
           await waitReadyAndIdle(engine);
           const b1bWallMs = performance.now() - tB1bStart;
+          verifyTargets();
           const b1bOverviewParts = partIdsLoaded.length;
           const b1bBytes = partBytes;
           const b1bOverviewLocates = locateCalls;
@@ -1286,6 +1312,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           const b1bRevealRes = await engine.pyramid!.reveal(target0);
           await waitReadyAndIdle(engine);
           const b1bRevealWallMs = performance.now() - tB1bReveal;
+          verifyTargets(target0);
           const b1bRevealSplit = countPathVsNeighbor(partIdsLoaded.slice(b1bBeforeParts), path0);
           const b1bRevealLocates = locateCalls - b1bBeforeLocates;
           const b1bFrame = engine.getPresentedCamera()!;
@@ -1308,6 +1335,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           const b3RevealRes = await engine.pyramid!.reveal(target0);
           await waitReadyAndIdle(engine);
           const b3WallMs = performance.now() - tB3Start;
+          verifyTargets(target0);
           const b3PartsDelta = partIdsLoaded.length - b3BeforeParts;
           const b3LocatesDelta = locateCalls - b3BeforeLocates;
 
@@ -1324,6 +1352,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           await waitReadyAndIdle(engine);
           engine.setTargetHighlights(targets);
           await waitReadyAndIdle(engine);
+          verifyTargets();
           const b4StartParts = partIdsLoaded.length;
 
           const tB4Start = performance.now();
@@ -1333,11 +1362,13 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
           await waitReadyAndIdle(engine);
           const r2 = await engine.pyramid!.reveal('n-6-0-0');
           await waitReadyAndIdle(engine);
+          verifyTargets('n-6-0-0');
           const b4MidStats = engine.getStats();
           const b4BeforeReturn = partIdsLoaded.length;
           const rReturn = await engine.pyramid!.reveal('n-0-0-0');
           await waitReadyAndIdle(engine);
           const b4WallMs = performance.now() - tB4Start;
+          verifyTargets(target0);
           const b4ReturnSplit = countPathVsNeighbor(partIdsLoaded.slice(b4BeforeReturn), path0);
           const b4TotalPartsLoaded = partIdsLoaded.length;
           const b4EndStats = engine.getStats();
@@ -1345,7 +1376,7 @@ for (const mode of ['plan', 'isometric'] as const satisfies readonly ViewMode[])
 
           return {
             mode,
-            targetCount,
+            targetCount: engine.highlightedTargetIds.length,
             buildMs,
             tightCache,
             b1a: {

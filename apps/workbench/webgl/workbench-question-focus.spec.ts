@@ -342,40 +342,72 @@ test('closes narrow drawer and collapses PerfHud metrics when focusing a target 
   await expect(page.getByRole('application')).toBeFocused();
 });
 
-test('rolls back safely when previousFocus was evicted under cache=tight before an obstructed jump', async ({
-  page,
-}) => {
-  await enable(page, query.replace('cache=default', 'cache=tight'));
-  // Focus requests (orders), then audit (finance), then bay-01 (warehouse -> evicts orders).
-  await matchSelect(page).selectOption('requests');
-  await button(page, 'Focus match ↗').click();
-  await expect(page.locator('.question-message')).toHaveText('Focused requests.');
-  await waitIdle(page);
-  await matchSelect(page).selectOption('audit');
-  await button(page, 'Focus match ↗').click();
-  await expect(page.locator('.question-message')).toHaveText('Focused audit.');
-  await waitIdle(page);
-  await matchSelect(page).selectOption('bay-01');
-  await button(page, 'Focus match ↗').click();
-  await expect(page.locator('.question-message')).toHaveText('Focused bay-01.');
-  await waitIdle(page);
-
-  // Obstruct surface and try to focus requests (evicting warehouse while previousFocus='bay-01' leaves cache!).
-  await page.locator('.graph-host').evaluate((host: HTMLElement) => {
-    Object.assign(host.style, { width: '128px', height: '64px', inset: '-10px auto auto 1096px' });
-  });
-  await expect
-    .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
-    .toBe(128);
-  await matchSelect(page).selectOption('requests');
-  const focusBtn = button(page, 'Focus match ↗');
-  await focusBtn.focus();
-  await focusBtn.press('Enter');
-  await waitIdle(page);
-  // Must fail cleanly with zero RangeError / pageerror even if previousFocus was evicted!
-  await expect(page.locator('.question-message')).toContainText('Cannot focus requests');
-  await expect(focusBtn).toBeFocused();
-});
+for (const missing of [false, true]) {
+  test(
+    'clears focus after an obstructed reveal when the previous target is ' +
+      (missing ? 'missing on lookup' : 'resident but offscreen'),
+    async ({ page }) => {
+      await enable(page, query.replace('cache=default', 'cache=tight'));
+      for (const id of ['requests', 'audit', 'bay-01']) {
+        await matchSelect(page).selectOption(id);
+        await button(page, 'Focus match ↗').click();
+        await expect(page.locator('.question-message')).toHaveText('Focused ' + id + '.');
+        await waitIdle(page);
+      }
+      // Keep the new target behind the drawer even after a successful map reveal.
+      await page.locator('.graph-host').evaluate((host: HTMLElement) => {
+        Object.assign(host.style, {
+          width: '128px',
+          height: '64px',
+          inset: '-10px auto auto 1096px',
+        });
+      });
+      await expect
+        .poll(() => page.evaluate(() => window.appTrace.engine!.getPresentedCamera()?.widthCss))
+        .toBe(128);
+      expect((await frame(page)).focusedId).toBe('bay-01');
+      // Tight cache evicts audit. Simulate a missing previous target only at rollback.
+      const rollback = await page.evaluateHandle((missing) => {
+        const interaction = window.appTrace.engine!.interaction;
+        const { getTarget, setFocus } = interaction;
+        const trace = { lookedUp: false, triedRestore: false };
+        interaction.getTarget = (id) => {
+          if (id === 'bay-01' && interaction.focusedId === 'requests') {
+            trace.lookedUp = true;
+            if (missing) {
+              return null;
+            }
+          }
+          return getTarget(id);
+        };
+        interaction.setFocus = (id, source) => {
+          if (id === 'bay-01') {
+            trace.triedRestore = true;
+          }
+          setFocus(id, source);
+        };
+        return trace;
+      }, missing);
+      await matchSelect(page).selectOption('requests');
+      const focusBtn = button(page, 'Focus match ↗');
+      await focusBtn.focus();
+      await focusBtn.press('Enter');
+      await waitIdle(page);
+      await expect(page.locator('.question-message')).toContainText('Cannot focus requests');
+      await expect(focusBtn).toBeFocused();
+      await expect
+        .poll(() => page.evaluate(() => window.appTrace.engine!.interaction.focusedId))
+        .toBeNull();
+      expect(await rollback.jsonValue()).toEqual({ lookedUp: true, triedRestore: !missing });
+      expect(
+        await page.evaluate(() => {
+          const { getTarget } = window.appTrace.engine!.interaction;
+          return [!!getTarget('audit'), !!getTarget('bay-01')];
+        }),
+      ).toEqual([false, true]);
+    },
+  );
+}
 
 test('ignores a focus button from the render before Clear', async ({ page }) => {
   await enableOrdersFixed(page);
