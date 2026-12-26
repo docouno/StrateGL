@@ -331,8 +331,8 @@ it('prices both arrows, preserves a displayed proposal by value and publishes ex
   ];
   expect(events).toEqual([{ nodeId: 'n0', from: a, target: b.slot, reason: null, swap: swapped }]);
   expect(policy).toHaveBeenCalledWith(swapped, 'swap');
-  expect(frame(12)).toBe(12);
-  expect(frame(12)).toBe(12);
+  expect(frame(16)).toBe(16);
+  expect(frame(16)).toBe(16);
   expect(policy).toHaveBeenCalledTimes(1);
   expect(chunks.size).toBe(2);
   expect(editor.revision).toBe(0);
@@ -358,15 +358,15 @@ it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as 
     const drag = press(210, 210)!;
     drag.move(330, 210, true);
     if (variant === 'budget') {
-      expect(frame(11)).toBe(0);
+      expect(frame(15)).toBe(0);
       expect(chunks.size).toBe(0);
       expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
     } else if (variant !== 'early' && variant !== 'during') {
-      expect(frame()).toBe(12);
+      expect(frame()).toBe(16);
     }
     const before = variant === 'missing' ? undefined : drag.captureRelease();
     if (variant === 'during') {
-      expect(frame()).toBe(12);
+      expect(frame()).toBe(16);
     }
     if (variant === 'nested') {
       drag.move(210, 330, true);
@@ -417,7 +417,7 @@ it.each(['neighbor', 'pair', 'throw', 'granted-late', 'covered'] as const)(
     const { editor, press, events, frame, input, host } = lab;
     const drag = press(210, 210)!;
     drag.move(330, 210, true);
-    expect(frame()).toBe(variant === 'granted-late' ? 10 : 12);
+    expect(frame()).toBe(variant === 'granted-late' ? 10 : 16);
     host.canMove = (id) => id !== 'n1' || variant !== 'neighbor';
     releasing = true;
     drag.release(330, 210, true, drag.captureRelease());
@@ -451,7 +451,7 @@ it.each(['drag', 'armed', 'choice'] as const)(
         expect(editor.begin('n0')).toEqual({ ok: true });
         input.hover(330, 210, true);
       }
-      expect(frame()).toBe(12);
+      expect(frame()).toBe(16);
       if (phase === 'choice') {
         action = start();
       }
@@ -556,7 +556,7 @@ it('withdraws a shown pair as soon as only its neighbor becomes a summary', () =
   expect(region).toBeGreaterThan(0);
   expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(450, 270, true);
-  expect(frame()).toBe(12);
+  expect(frame()).toBe(16);
   expect(frame(Infinity, region)).toBe(0);
   expect(input.active).toBe(false);
   expect(events.at(-2)).toMatchObject({ swap: null, reason: 'cancelled' });

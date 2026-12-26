@@ -109,7 +109,13 @@ export interface Previews {
   commit(): void;
   resetCommitted(): void;
   contains(x: number, y: number, candidate: boolean): boolean;
-  exposedPixel(x: number, y: number, candidate: boolean, out: ExposedPixel): ExposedPixel | null;
+  exposedPixel(
+    x: number,
+    y: number,
+    candidate: boolean,
+    out: ExposedPixel,
+    strokeCss?: number,
+  ): ExposedPixel | null;
 }
 
 function optionalBoolean(value: unknown, name: string): boolean | undefined {
@@ -507,13 +513,18 @@ export function createPreviews(backend: RenderBackend): Previews {
       }
       return false;
     },
-    exposedPixel(x, y, candidate, out) {
+    exposedPixel(x, y, candidate, out, strokeCss) {
       // Input and labels use CSS rectangles. For a visible placement
       // sample also require a pixel outside the rounded scissor edges.
       if (this.contains(x, y, candidate)) {
         return null;
       }
       const { masks, count, ratioX, ratioY, widthPx, heightPx } = candidate ? pending : committed;
+      // A direction mark needs at least one drawing-buffer pixel across
+      // its stroke. Keep the scene detail thresholds entirely in CSS units.
+      if (strokeCss !== undefined && strokeCss * Math.min(ratioX, ratioY) < 1) {
+        return null;
+      }
       const px = Math.floor(x * ratioX);
       const py = Math.floor(y * ratioY);
       if (!(px >= 0 && py >= 0 && px < widthPx && py < heightPx)) {

@@ -294,7 +294,7 @@ test('rejects the whole pair one segment below its cost and draws both at the li
   });
   const from = await point(page, 1.5, 1.5);
   const to = await point(page, 3.5, 1.5);
-  for (const extra of [11, 12]) {
+  for (const extra of [15, 16]) {
     await page.evaluate((maxInstances) => {
       const { engine, step } = window.runtimeLab;
       const { scene, options } = window.placementLab;
@@ -303,7 +303,7 @@ test('rejects the whole pair one segment below its cost and draws both at the li
     }, base + extra);
     await drag(page, from, to);
     const frame = await step(page);
-    if (extra === 12) {
+    if (extra === 16) {
       // The tips face away from one another. The gap between each pair
       // of arms must stay lighter than its tip at this small scale.
       const contrast = await page.evaluate(() => {
@@ -319,15 +319,87 @@ test('rejects the whole pair one segment below its cost and draws both at the li
     expect(frame.submittedInstances).toBeLessThanOrEqual(base + extra);
     expect(await snapshot(page)).toMatchObject({
       ...original,
-      preview: extra === 11 ? { swap: null, reason: 'unavailable' } : { swap: pair, reason: null },
+      preview: extra === 15 ? { swap: null, reason: 'unavailable' } : { swap: pair, reason: null },
     });
     await page.mouse.up();
     await step(page);
     expect(await snapshot(page)).toMatchObject(
-      extra === 11 ? { ...original, preview: null } : swapped,
+      extra === 15 ? { ...original, preview: null } : swapped,
     );
   }
 });
+
+test.describe('low drawing-buffer resolution', () => {
+  test.use({ deviceScaleFactor: 0.1 });
+  test('rejects a pair whose directions would each land on one pixel', async ({ page }) => {
+    await placementPage(page, { count: 4, swap: true });
+    await page.evaluate(() => {
+      const { engine, step } = window.runtimeLab;
+      engine.flyTo({ centerU: 2.5, centerV: 0.5, zoom: 5 }, 0);
+      step();
+    });
+    await drag(page, await point(page, 1.5, 1.5), await point(page, 3.5, 1.5));
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({
+      ...original,
+      preview: { target: b.slot, reason: 'unavailable', swap: null },
+    });
+    await page.mouse.up();
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+  });
+});
+
+for (const theme of ['dark', 'light'] as const) {
+  test('keeps both directions legible on uncovered ground in ' + theme, async ({ page }, info) => {
+    await placementPage(page, { count: 4, mode: 'isometric', swap: true });
+    await page.evaluate((theme) => {
+      const { engine, api, layout, step } = window.runtimeLab;
+      const pack = structuredClone(api.Prisms);
+      for (const stage of pack.assemblies[0]!.variants[0]!.stages) {
+        Object.assign(stage, {
+          boxes: [{ min: [0, 0, 0], max: [0.1, 0.1, 1], material: 'structure' }],
+        });
+      }
+      const graph = layout.layoutGraph({
+        containers: [{ id: 'root', parentId: null }],
+        nodes: ['n0', 'n1', 'n2', 'n3'].map((id) => ({
+          id,
+          containerId: 'root',
+          heightEnvelope: 1,
+        })),
+        edges: [],
+        landmarks: [],
+      });
+      engine.setScene(null);
+      engine.setWorldPack(pack);
+      engine.setTheme(theme);
+      engine.setScene(layout.packScene(graph), { placement: window.placementLab.options });
+      engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 100 }, 0);
+      step();
+    }, theme);
+    const before = await markers(page);
+    await drag(page, await point(page, 1.05, 1.05, 0.99), await point(page, 3.05, 1.05, 0.99));
+    await step(page);
+    expect((await snapshot(page)).preview?.swap).toEqual(pair);
+    for (const [i, mark] of (await markers(page)).entries()) {
+      expect(mark.tip).not.toEqual(before[i]!.tip);
+      expect(mark.back).toEqual(before[i]!.back);
+    }
+    const contrasts = await page.evaluate(() => {
+      const { engine, area } = window.runtimeLab;
+      return [1.5, 3.5].map((u) => {
+        const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+        const green = area(x - 10, y - 10, 20, 20).filter((_, i) => i % 4 === 1);
+        return Math.max(...green) - Math.min(...green);
+      });
+    });
+    expect(Math.min(...contrasts)).toBeGreaterThan(150);
+    await page.screenshot({ path: info.outputPath('offset-' + theme + '.png') });
+    await page.mouse.up();
+    expect(await snapshot(page)).toMatchObject(swapped);
+  });
+}
 
 test('keeps an exchange unavailable when the arrow strokes would be subpixel', async ({ page }) => {
   await placementPage(page, { count: 4, swap: true });

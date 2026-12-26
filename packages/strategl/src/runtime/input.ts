@@ -496,14 +496,14 @@ export function attachRuntimeInput(
     view: options.view,
     canPick: options.canPick,
     shapeRevision: options.shapeRevision,
-    exposed(camera, x, y, candidate, measured) {
+    exposed(camera, x, y, candidate, measured, strokeCss) {
       const { widthCss, heightCss } = camera;
       if (
         x < 0 ||
         y < 0 ||
         x >= widthCss ||
         y >= heightCss ||
-        !options.previews.exposedPixel(x, y, candidate, pixel)
+        !options.previews.exposedPixel(x, y, candidate, pixel, strokeCss)
       ) {
         return null;
       }

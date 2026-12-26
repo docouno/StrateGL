@@ -57,6 +57,7 @@ interface SurfaceInput {
     y: number,
     candidate: boolean,
     rect?: DOMRectReadOnly,
+    strokeCss?: number,
   ): ExposedPixel | null;
   sample(
     x: number,
@@ -282,11 +283,11 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       visibleMarker(
         s.camera,
         s.model.world(target),
-        (x, y) => {
+        (x, y, strokeCss) => {
           if (aborted) {
             return false;
           }
-          const ok = input.exposed(s.camera, x, y, candidate, rect) !== null;
+          const ok = input.exposed(s.camera, x, y, candidate, rect, strokeCss) !== null;
           if (!stillCurrent()) {
             aborted = true;
             return false;

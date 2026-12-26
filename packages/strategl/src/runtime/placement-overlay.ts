@@ -127,10 +127,14 @@ function markerPage(id: string) {
       ];
       count = segments.length / SEGMENT_STRIDE;
       if (other) {
-        // Contrast with the top and sides of a prism in both palettes.
+        // The middle of a footprint can show a roof, a side or bare
+        // ground. Give the direction its own contrast on any material.
         const chevron = direction(camera, next, other);
-        lines.push({ ...style, segments: chevron, color: 'field' });
-        count += chevron.length / SEGMENT_STRIDE;
+        lines.push(
+          { ...style, segments: chevron, width: width + 2, color: [1, 1, 1, 1] },
+          { ...style, segments: chevron, color: [0.06, 0.08, 0.11, 1] },
+        );
+        count += (2 * chevron.length) / SEGMENT_STRIDE;
       }
       renderer.setOverlay(id, { revision: ++serial, polylines: lines });
       kind = marker;
@@ -141,7 +145,7 @@ function markerPage(id: string) {
 
 export function markerCost(target: boolean, blocked: boolean, swap: boolean): number {
   if (swap) {
-    return 12;
+    return 16;
   }
   return 4 + (target ? (blocked ? 6 : 4) : 0);
 }
@@ -173,7 +177,7 @@ const projected = tile();
 export function visibleMarker(
   camera: CameraView,
   point: Point,
-  exposed: (x: number, y: number) => boolean,
+  exposed: (x: number, y: number, strokeCss?: number) => boolean,
   other?: Point,
 ): boolean {
   const { left, right, top, bottom } = projectTile(camera, point, projected);
@@ -181,14 +185,15 @@ export function visibleMarker(
 
   if (other) {
     // Subpixel strokes can collapse both arms into a single dot.
-    if (arrowWidth(camera) < 1) {
+    const width = arrowWidth(camera);
+    if (width < 1) {
       return false;
     }
     const [a, tip, b] = arrow(camera, point, other);
     const x = (left + right) / 2;
     const y = (top + bottom) / 2;
     if (
-      !exposed(x + tip.x, y + tip.y) ||
+      !exposed(x + tip.x, y + tip.y, width) ||
       !exposed(x + (a.x + tip.x) / 2, y + (a.y + tip.y) / 2) ||
       !exposed(x + (b.x + tip.x) / 2, y + (b.y + tip.y) / 2)
     ) {
