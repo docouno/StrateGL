@@ -105,6 +105,21 @@ async function drag(page: Page, start: ScreenPoint, end: ScreenPoint) {
   await page.mouse.move(end.x, end.y);
 }
 
+function holdFrames(page: Page) {
+  return page.evaluateHandle(() => {
+    const original = window.requestAnimationFrame.bind(window);
+    const pending: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = (callback) => -pending.push(callback);
+    return () => {
+      window.requestAnimationFrame = original;
+      for (const callback of pending) {
+        window.requestAnimationFrame(callback);
+      }
+      return pending.length;
+    };
+  });
+}
+
 async function moveAcross(page: Page) {
   const { roof, floor } = points(await frame(page));
   await drag(page, roof(1, 1), floor(5, 17));
@@ -799,6 +814,20 @@ async function pairLink(page: Page, places: ReturnType<typeof harbor>[]) {
   expect(await pixelDiff(page, clearEntry, await sample(page, entry))).toBeGreaterThan(0);
 }
 
+test('prompts a retry after releasing an exchange before the arrows appear', async ({ page }) => {
+  await openApp(page, plan);
+  const { floor } = points(await frame(page));
+  const resume = await holdFrames(page);
+  await drag(page, floor(1, 1), floor(3, 1));
+  await page.mouse.up();
+  expect(await resume.evaluate((release) => release())).toBeGreaterThan(0);
+  await pairAt(page, [harbor(1, 1, false), harbor(3, 1, false)]);
+  expect(await page.evaluate(() => window.appTrace.engine!.placement!.revision)).toBe(0);
+  expect(await raw(page)).toBeNull();
+  await expect(named(page, 'Cancel')).toBeDisabled();
+  await expect(status(page)).toContainText('Retry and wait for markers before releasing.');
+});
+
 test('swaps A and B in Harbor, follows Link and undoes both after reopening', async ({
   context,
 }, info) => {
@@ -970,26 +999,31 @@ test('shows both destinations with Controls closed and keeps protected targets a
   await position(page, 1, 1, false);
 });
 
-test('keeps the swap preview and a save conflict visible on a narrow screen', async ({
-  page,
-}, info) => {
-  await page.setViewportSize({ width: 360, height: 740 });
-  await openApp(page, plan);
-  const { floor } = points(await frame(page));
-  await page.evaluate((name) => localStorage.setItem(name, 'newer'), key);
-  await drag(page, floor(1, 1), floor(3, 1));
-  await expect(status(page)).toContainText('Swap · A → (3, 1) Pinned B → (1, 1) Automatic');
-  await expect(status(page)).toBeInViewport({ ratio: 1 });
-  await waitIdle(page);
-  await page.screenshot({ path: info.outputPath('swap-narrow-preview.png') });
-  await page.mouse.up();
-  await pairAt(page, [harbor(3, 1, true), harbor(1, 1, false)]);
-  await expect(status(page)).toContainText('Swapped · A → (3, 1) Pinned B → (1, 1) Automatic');
-  await expect(status(page)).toBeInViewport({ ratio: 1 });
-  await expect(actions(page).getByRole('alert')).toBeInViewport({ ratio: 1 });
-  expect(await raw(page)).toBe('newer');
-  await page.screenshot({ path: info.outputPath('swap-narrow.png') });
-});
+for (const height of [700, 740]) {
+  test(`keeps both swap targets clear and a save conflict visible at 360×${height}`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 360, height });
+    await openApp(page, plan);
+    const { floor } = points(await frame(page));
+    await page.evaluate((name) => localStorage.setItem(name, 'newer'), key);
+    const panel = page.locator('.placement-panel');
+    const before = await panel.boundingBox();
+    await drag(page, floor(1, 1), floor(3, 1));
+    await expect(status(page)).toContainText('Swap · A → (3, 1) Pinned B → (1, 1) Automatic');
+    await expect(status(page)).toBeInViewport({ ratio: 1 });
+    await waitIdle(page);
+    expect(await panel.boundingBox()).toEqual(before);
+    await page.screenshot({ path: info.outputPath('swap-narrow-preview.png') });
+    await page.mouse.up();
+    await pairAt(page, [harbor(3, 1, true), harbor(1, 1, false)]);
+    await expect(status(page)).toContainText('Swapped · A → (3, 1) Pinned B → (1, 1) Automatic');
+    await expect(status(page)).toBeInViewport({ ratio: 1 });
+    await expect(actions(page).getByRole('alert')).toBeInViewport({ ratio: 1 });
+    expect(await raw(page)).toBe('newer');
+    await page.screenshot({ path: info.outputPath('swap-narrow.png') });
+  });
+}
 
 test('skips placement actions covered by Assets in the tab order', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
@@ -1094,30 +1128,43 @@ for (const drawer of ['closed', 'controls'] as const) {
   });
 }
 
-test('keeps a focused Reset and its refusal visible in a short window', async ({ page }) => {
-  await openApp(page, plan);
-  await moveAcross(page);
-  await page.evaluate((name) => localStorage.setItem(name, 'another tab'), key);
-  const reset = named(page, 'Reset placement');
-  await reset.focus();
-  for (const [width, height] of [
-    [320, 150],
-    [600, 221],
-    [760, 150],
-  ] as const) {
-    await page.setViewportSize({ width, height });
-    await waitIdle(page);
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-    await page.keyboard.press('Enter');
-    const warning = actions(page).getByRole('alert');
-    await expect(warning).toContainText('Reload');
-    await expect(warning).toBeInViewport({ ratio: 1 });
-    await expect(reset).toBeFocused();
-    await expect(reset).toBeInViewport({ ratio: 1 });
-    expect(await raw(page)).toBe('another tab');
-  }
-});
+for (const operation of ['move', 'swap']) {
+  test(`keeps a focused Reset and its refusal visible after a ${operation} in a short window`, async ({
+    page,
+  }) => {
+    await openApp(page, plan);
+    if (operation === 'move') {
+      await moveAcross(page);
+    } else {
+      const { floor } = points(await frame(page));
+      await drag(page, floor(1, 1), floor(3, 1));
+      await waitIdle(page);
+      await page.mouse.up();
+      await pairAt(page, [harbor(3, 1, true), harbor(1, 1, false)]);
+    }
+    await page.evaluate((name) => localStorage.setItem(name, 'another tab'), key);
+    const reset = named(page, 'Reset placement');
+    await reset.focus();
+    for (const [width, height] of [
+      [320, 150],
+      [320, 240],
+      [600, 221],
+      [760, 150],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await waitIdle(page);
+      await expect(reset).toBeFocused();
+      await expect(reset).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press('Enter');
+      const warning = actions(page).getByRole('alert');
+      await expect(warning).toContainText('Reload');
+      await expect(warning).toBeInViewport({ ratio: 1 });
+      await expect(reset).toBeFocused();
+      await expect(reset).toBeInViewport({ ratio: 1 });
+      expect(await raw(page)).toBe('another tab');
+    }
+  });
+}
 
 for (const width of [320, 760]) {
   test(`keeps every line of the Undo warning above expanded metrics at ${width}×150`, async ({
@@ -1259,18 +1306,7 @@ test('cancels the preview or pending release before giving Escape to Controls', 
 
   // Release with no frame showing this destination, then cancel before the
   // browser submits the pending preview. Replay all requested callbacks.
-  const resume = await page.evaluateHandle(() => {
-    const original = window.requestAnimationFrame.bind(window);
-    const pending: FrameRequestCallback[] = [];
-    window.requestAnimationFrame = (callback) => -pending.push(callback);
-    return () => {
-      window.requestAnimationFrame = original;
-      for (const callback of pending) {
-        window.requestAnimationFrame(callback);
-      }
-      return pending.length;
-    };
-  });
+  const resume = await holdFrames(page);
   await drag(page, start, end);
   await page.mouse.up();
   expect(await status(page).textContent()).toContain('Free slot');

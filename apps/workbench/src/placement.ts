@@ -3,6 +3,7 @@ import {
   type Engine,
   type PlacementEditor,
   type PlacementOptions,
+  type PlacementPreview,
   type PlacementReason,
 } from 'strategl';
 import type { LayoutTransaction, NodeSlot, PlacementState, PlacementStep } from 'strategl/layout';
@@ -81,7 +82,7 @@ export function createPlacementDemo(
   let editor: PlacementEditor | null = null;
   let stored: string | null | undefined;
   let unsaved = false;
-  let active = false;
+  let active: PlacementPreview | null = null;
   let message = '';
   let error = '';
   let blocked = false;
@@ -141,7 +142,6 @@ export function createPlacementDemo(
       canSwap: () => editing,
       onInstall,
       onPreview(preview) {
-        active = !!preview;
         if (preview) {
           const { nodeId, target, reason, swap } = preview;
           const prefix = nodeId + (target ? ' → ' + describeSlot(target) : '') + ' · ';
@@ -153,7 +153,11 @@ export function createPlacementDemo(
             message = prefix + (reason ? reasonText[reason] : 'Free slot');
           }
           feedbackRevision++;
+        } else if (active?.target && active.reason === 'unavailable') {
+          message = active.nodeId + ' · Retry and wait for markers before releasing.';
+          feedbackRevision++;
         }
+        active = preview;
         refresh();
       },
       onChange({ kind, transaction }, activeEditor) {
@@ -257,7 +261,7 @@ export function createPlacementDemo(
       return {
         id,
         place: id && !blocked ? owner?.get(id) : null,
-        active,
+        active: !!active,
         message,
         error: unsaved ? 'Unsaved changes. ' + error : error,
         blocked,
