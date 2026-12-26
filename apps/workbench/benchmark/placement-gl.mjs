@@ -1,5 +1,10 @@
 import { check } from './placement-scene.mjs';
 
+// The fixture is orthogonal and all its coordinates are multiples of 0.5.
+function distance(a, b) {
+  return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);
+}
+
 // Loaded only in the untimed replay. A single main view draws ground, then
 // volumes, then overlay lines. Shared mesh buffers keep their identity on pan.
 export function observe() {
@@ -125,16 +130,21 @@ export function observe() {
         pageData.delete(item);
       }
     }
-    // Static overlay spans retain their oriented full endpoints even when
-    // clipped across pages. Only the section containing the start counts.
+    // Original endpoints and the prefix identify the directed leg. A
+    // clipped page also stores the endpoints it actually draws at word 24.
     if (item?.role === 'overlay' && !item.dynamic && width === 3) {
       const data = pageData.get(item);
       const [u, v] = origin.split(',').map(Number);
+      const point = (i) => [u + data[i] + data[i + 6], v + data[i + 1] + data[i + 7]];
       for (let i = 0; i < instances * item.stride; i += item.stride) {
-        if (data[i + 23] & 1) {
-          continue;
-        }
-        spans.push([u, v, data[i], data[i + 1], data[i + 3], data[i + 4], data[i + 21]]);
+        const flags = data[i + 23];
+        check(!(flags & 3) || item.stride === 36, 'Missing route cut coordinates');
+        const start = point(i),
+          end = point(i + 3);
+        const from = flags & 1 ? point(i + 24) : start;
+        const to = flags & 2 ? point(i + 27) : end;
+        const prefix = data[i + 21] + data[i + 22];
+        spans.push({ origin, start, end, from, to, prefix, offset: distance(start, from) });
       }
     }
   });
@@ -145,18 +155,34 @@ export function observe() {
     verifyRoute(points, anchors) {
       // Only the route uses three-pixel static overlays with aligned chunk anchors.
       // Hover is dynamic and marker pages use their own slot origins.
-      const segments = spans
-        .filter(([u, v]) => anchors.includes([u, v].join()))
-        .sort((a, b) => a[6] - b[6]);
-      check(segments.length === points.length - 1, 'Wrong route segment count: ' + segments.length);
-      segments.forEach(([u, v, x1, y1, x2, y2], i) => {
-        const start = points[i],
-          end = points[i + 1];
-        check(
-          u + x1 === start[0] && v + y1 === start[1] && u + x2 === end[0] && v + y2 === end[1],
-          'Wrong directed route: ' + JSON.stringify({ segments, points }),
-        );
-      });
+      const parts = spans
+        .filter((part) => anchors.includes(part.origin))
+        .sort((a, b) => a.prefix - b.prefix || a.offset - b.offset);
+      let section = 0;
+      let prefix = 0;
+      for (let i = 1; i < points.length; i++) {
+        const start = points[i - 1],
+          end = points[i];
+        let tail = start;
+        while (parts[section]?.prefix === prefix) {
+          const part = parts[section++];
+          const size = distance(part.from, part.to);
+          check(
+            distance(part.start, start) === 0 && distance(part.end, end) === 0,
+            'Wrong directed route',
+          );
+          check(
+            distance(tail, part.from) === 0 &&
+              size > 0 &&
+              size + distance(part.to, end) === distance(tail, end),
+            'Disconnected or reversed route section',
+          );
+          tail = part.to;
+        }
+        check(distance(tail, end) === 0, 'Incomplete route leg');
+        prefix += distance(start, end);
+      }
+      check(section === parts.length, 'Unexpected route sections');
     },
     pixel({ x, y }) {
       const color = new Uint8Array(4);

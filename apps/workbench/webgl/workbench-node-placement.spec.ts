@@ -780,16 +780,23 @@ async function pairAt(page: Page, expected: ReturnType<typeof harbor>[]) {
   );
 }
 
-async function pairLink(page: Page) {
-  await named(page, 'Link').click();
-  await waitIdle(page);
-  const active = await frame(page);
-  expect(active.stats.edgeHighlight).toEqual({ edgeId: 'Link', status: 'shown' });
-  const port = points(active).exit(3, 1);
-  const visible = await sample(page, port);
+async function pairLink(page: Page, places: ReturnType<typeof harbor>[]) {
+  // Request the route again on this editor. An existing highlight can be
+  // correct even if a later request still reads one old endpoint.
   await named(page, 'Off').click();
   await waitIdle(page);
-  expect(await pixelDiff(page, visible, await sample(page, port))).toBeGreaterThan(0);
+  const base = await frame(page);
+  const a = places[0]!.slot;
+  const b = places[1]!.slot;
+  const exit = points(base).exit(a.localU, a.localV);
+  const entry = projection(base).project(b.localU + 0.5, b.localV - 0.25);
+  const clearExit = await sample(page, exit);
+  const clearEntry = await sample(page, entry);
+  await named(page, 'Link').click();
+  await waitIdle(page);
+  expect((await frame(page)).stats.edgeHighlight).toEqual({ edgeId: 'Link', status: 'shown' });
+  expect(await pixelDiff(page, clearExit, await sample(page, exit))).toBeGreaterThan(0);
+  expect(await pixelDiff(page, clearEntry, await sample(page, entry))).toBeGreaterThan(0);
 }
 
 test('swaps A and B in Harbor, follows Link and undoes both after reopening', async ({
@@ -846,6 +853,7 @@ test('swaps A and B in Harbor, follows Link and undoes both after reopening', as
     expect((await frame(page)).selection).toEqual(['A']);
     expect((await frame(page)).stats.edgeHighlight?.status).toBe('shown');
     await page.screenshot({ path: info.outputPath('swapped-plan.png') });
+    await pairLink(page, after);
     await hover(page, floor(1, 1), 'B');
     await select(page, floor(1, 1), 'B');
     await expect(status(page)).toContainText('B · (1, 1) · Automatic');
@@ -862,13 +870,14 @@ test('swaps A and B in Harbor, follows Link and undoes both after reopening', as
   await tab(context, async (page) => {
     await openApp(page, plan + controls);
     await pairAt(page, after);
-    await pairLink(page);
+    await pairLink(page, after);
     await named(page, 'Undo').click();
     await pairAt(page, before);
     await expect(status(page)).toContainText(
       'Restored · A → (1, 1) Automatic B → (3, 1) Automatic',
     );
     await expect(page.getByRole('application')).toBeFocused();
+    await pairLink(page, before);
     expect(await saved(page)).toMatchObject({
       state: { revision: 2, patch: { nodePins: [] }, automaticSlots: [], undoOf: null },
       transaction: null,

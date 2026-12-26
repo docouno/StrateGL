@@ -107,14 +107,20 @@ export async function open(profile) {
   function pixels(place) {
     const a = placePoint(base, 0);
     const b = placePoint(place, 0);
-    const scale = 6 / Math.hypot(a.x - b.x, a.y - b.y);
-    const tip = (p, q) =>
-      probe.pixel({ x: p.x + (p.x - q.x) * scale, y: p.y + (p.y - q.y) * scale });
+    const length = Math.hypot(a.x - b.x, a.y - b.y);
+    const along = (p, q, offset) =>
+      probe.pixel({
+        x: p.x + Math.round(((p.x - q.x) * offset) / length),
+        y: p.y + Math.round(((p.y - q.y) * offset) / length),
+      });
+    // In plan, sample the lit indicator inside the open end of the arrow.
+    // In isometric the indicator projects above the ground marker.
+    const inset = swapping && mode === 'plan';
     return {
-      actor: probe.pixel(from()),
-      destination: probe.pixel(placePoint(place)),
+      actor: inset ? along(a, b, -2) : probe.pixel(from()),
+      destination: inset ? along(b, a, -2) : probe.pixel(placePoint(place)),
       ...(swapping
-        ? { tips: [tip(a, b), tip(b, a)] }
+        ? { tips: [along(a, b, 6), along(b, a, 6)] }
         : { outline: probe.pixel(project(place.localU + 0.5, place.localV + 1)) }),
     };
   }
@@ -232,8 +238,11 @@ export async function open(profile) {
       const original = report.base[lane];
       check(
         different(original.actor, original.destination) &&
-          different(sample.actor, original.actor) === moved &&
-          different(sample.destination, original.destination) === moved,
+          (swapping
+            ? !different(sample.actor, moved ? original.destination : original.actor, 10) &&
+              !different(sample.destination, moved ? original.actor : original.destination, 10)
+            : different(sample.actor, original.actor) === moved &&
+              different(sample.destination, original.destination) === moved),
         'Wrong occupied pixels: ' + JSON.stringify({ name: step.name, lane, original, sample }),
       );
       if (preview) {
