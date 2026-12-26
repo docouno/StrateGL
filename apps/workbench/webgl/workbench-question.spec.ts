@@ -1084,39 +1084,77 @@ for (const [path, action] of [
   });
 }
 
-async function revokeOnGroupAbort(page: Page) {
-  const started = await page.evaluateHandle(() => {
-    let ready!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      ready = resolve;
-    });
-    const read = window.fetch.bind(window);
-    window.fetch = (input, init) => {
-      const url = input instanceof Request ? input.url : String(input);
-      if (!url.endsWith('/host/groups/tag-review.json')) {
-        return read(input, init);
-      }
-      window.fetch = read;
-      return new Promise<Response>((_, reject) => {
-        const signal = init!.signal!;
-        signal.addEventListener(
-          'abort',
-          () => {
-            const revoke = [...document.querySelectorAll('button')].find(
-              (button) => button.textContent === 'Revoke access',
-            )!;
-            revoke.click();
-            reject(new DOMException('Aborted', 'AbortError'));
-          },
-          { once: true },
-        );
-        ready();
+async function clickOnAbort(
+  page: Page,
+  path: string,
+  command: string,
+  start: () => Promise<unknown>,
+) {
+  const started = await page.evaluateHandle(
+    ({ path, command }) => {
+      let ready!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        ready = resolve;
       });
-    };
-    return { pending };
-  });
-  await page.getByLabel('Target set').selectOption('group:tag-review');
+      const read = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.endsWith(path)) {
+          return read(input, init);
+        }
+        window.fetch = read;
+        return new Promise<Response>((_, reject) => {
+          const signal = init!.signal!;
+          signal.addEventListener(
+            'abort',
+            () => {
+              const control = [...document.querySelectorAll('button')].find(
+                (button) => button.textContent === command,
+              )!;
+              control.click();
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+          ready();
+        });
+      };
+      return { pending };
+    },
+    { path, command },
+  );
+  await start();
   await started.evaluate(({ pending }) => pending);
+}
+
+function revokeOnGroupAbort(page: Page) {
+  return clickOnAbort(page, '/host/groups/tag-review.json', 'Revoke access', () =>
+    page.getByLabel('Target set').selectOption('group:tag-review'),
+  );
+}
+
+for (const [command, count] of [
+  ['V2', 48],
+  ['Restricted', 34],
+] as const) {
+  test(`keeps ${command} opened during lookup cancellation when the old root aborts`, async ({
+    page,
+  }) => {
+    await enable(page);
+    await matchSelect(page).selectOption('bay-01');
+    await clickOnAbort(page, '/location/bay-01.json', command, () =>
+      button(page, 'Focus match ↗').click(),
+    );
+    // The lookup aborts before the outgoing root. Its listener opens a new map.
+    await page.evaluate(() => window.appTrace.engine!.setScene(null));
+    await expect(button(page, command)).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.question-summary')).toContainText(count + ' matches');
+    await waitIdle(page);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await page.evaluate(() => window.appTrace.engine!.highlightedTargetIds.length)).toBe(
+      count,
+    );
+  });
 }
 
 for (const [preset, target] of [

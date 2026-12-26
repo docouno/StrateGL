@@ -560,7 +560,10 @@ export function openSession(
       !active ||
       source?.kind !== 'precomputed' ||
       source.state === 'revoked' ||
-      (source.state === 'loading' && changing === 'source')
+      // Aborting a child lookup can synchronously open the next root before
+      // the old root aborts. Navigation stays null until that root is ready.
+      (source.state === 'loading' &&
+        (changing === 'source' || engine.getStats().pyramid?.state === 'loading'))
     ) {
       return;
     }
