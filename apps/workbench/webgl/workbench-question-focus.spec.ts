@@ -109,6 +109,89 @@ test('keeps focus flow intact across repeat jumps, dragging handle over destinat
   expect((await saved(page))!.fixedTargets).toEqual(['requests']);
 });
 
+for (const id of ['bay-01', 'warehouse']) {
+  test(`Escape after the focus commit rolls back ${id} before keyboard activation`, async ({
+    page,
+  }) => {
+    await enable(page, query.replace('motion=reduce', 'motion=allow'));
+    await matchSelect(page).selectOption('bay-01');
+    const action =
+      id === 'bay-01'
+        ? button(page, 'Focus match ↗')
+        : page.locator('.question-tools button[data-container-id="warehouse"]');
+    await action.focus();
+    await page.evaluate((id) => {
+      const { interaction } = window.appTrace.engine!;
+      const stop = interaction.subscribe(() => {
+        if (interaction.focusedId === id) {
+          stop();
+          // Cancel after the focus commit, before the next transition frame.
+          queueMicrotask(() => {
+            document.activeElement!.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+            );
+          });
+        }
+      });
+    }, id);
+    await action.press('Enter');
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+    await waitIdle(page);
+    await expect(action).toBeFocused();
+    expect((await frame(page)).focusedId).toBeNull();
+    await expect(lines(page)).not.toBeChecked();
+    const surface = page.getByRole('application');
+    await expect(surface).not.toHaveAttribute('aria-activedescendant');
+    await surface.press('Space');
+    await waitIdle(page);
+    expect((await frame(page)).selection).toEqual([]);
+  });
+}
+
+for (const timing of ['before', 'after'] as const) {
+  test(`Escape preserves map focus set ${timing} the region reveal while detail is pending`, async ({
+    page,
+  }) => {
+    await enable(page);
+    const focusRoot = () =>
+      page.evaluate(() => window.appTrace.engine!.interaction.setFocus('campus'));
+    if (timing === 'before') {
+      await focusRoot();
+      await waitIdle(page);
+    }
+    let release!: () => void;
+    const detail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route('**/v1-all/3.bin', async (route) => {
+      await detail;
+      await route.fallback();
+    });
+    const warehouse = page.locator('.question-tools button[data-container-id="warehouse"]');
+    await warehouse.press('Enter');
+    await page.waitForFunction(() => {
+      const engine = window.appTrace.engine!;
+      const map = engine.getStats().pyramid;
+      return (
+        engine.interaction.focusedId === 'warehouse' &&
+        map?.state === 'ready' &&
+        map.detail.pending === 1
+      );
+    });
+    if (timing === 'after') {
+      await focusRoot();
+    }
+    await page.keyboard.press('Escape');
+    release();
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+    await waitIdle(page);
+    await expect(warehouse).toHaveAttribute('aria-pressed', 'false');
+    expect((await frame(page)).focusedId).toBe('campus');
+    await page.getByRole('application').press('Space');
+    await expect.poll(async () => (await frame(page)).selection).toEqual(['campus']);
+  });
+}
+
 test('does not steal focus on blur veto or Escape, leaves Show lines off on failure, and restores prior focus safely when obstructed', async ({
   page,
 }) => {

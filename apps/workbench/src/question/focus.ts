@@ -8,31 +8,28 @@ interface Destination {
   readonly destination: CameraView;
 }
 
-interface MatchAttempt {
-  readonly kind: 'match';
+interface FocusAttempt {
   readonly id: string;
   readonly epoch: number;
   readonly initiator: Element | null;
   readonly previousFocus: string | null;
   readonly controller: AbortController;
   readonly unlinkAbort: () => void;
+  revealed: boolean;
+}
+
+interface MatchAttempt extends FocusAttempt {
+  readonly kind: 'match';
   waiting?: { from: string | null; movedTo?: string | null };
   revealing: boolean;
-  revealed: boolean;
   settledPose?: CameraView;
   item?: HTMLElement;
 }
 
-interface ContainerAttempt {
+interface ContainerAttempt extends FocusAttempt {
   readonly kind: 'container';
-  readonly id: string;
   readonly label: string;
-  readonly epoch: number;
-  readonly initiator: Element | null;
   readonly initiatedFromBadge: boolean;
-  readonly controller: AbortController;
-  readonly unlinkAbort: () => void;
-  revealed: boolean;
 }
 
 type Attempt = MatchAttempt | ContainerAttempt;
@@ -91,45 +88,41 @@ export function targetFocus(
     }
   }
 
-  function cancel(announce = true) {
-    const current = pending;
-    const hadItem = current?.kind === 'match' && current.item !== undefined;
-    const interrupted = current !== null;
-    pending = null;
-    if (current) {
-      releaseAttempt(current);
-    }
-    if (announce && visit.ownsScene()) {
-      if (hadItem) {
-        onPresentedFocus();
-      }
-      if (interrupted) {
-        notify('Focus cancelled.');
-      }
-    }
-    return interrupted;
-  }
-
-  function failMatch(attempt: MatchAttempt, message?: string) {
+  // Reveal commits engine focus before detail and the DOM handoff settle.
+  // Undo that change on interruption, unless a newer command owns focus.
+  function abandon(attempt: Attempt, message?: string) {
     if (pending !== attempt) {
       return;
     }
-    const stillOwned =
-      attempt.epoch === session.hostEpoch &&
-      !attempt.controller.signal.aborted &&
-      visit.ownsScene();
-    const hadItem = attempt.item !== undefined;
+    const live = isLive(attempt);
     pending = shown = null;
     releaseAttempt(attempt);
-    if (stillOwned && attempt.revealed && engine.interaction.focusedId === attempt.id) {
+    if (!live || pending || !visit.ownsScene()) {
+      return;
+    }
+    // A subscriber can cancel in the focus commit itself, before the
+    // reveal promise resolves. Check the actual change of focus here.
+    if (attempt.previousFocus !== attempt.id && engine.interaction.focusedId === attempt.id) {
       restorePreviousFocus(attempt.previousFocus);
     }
-    if (stillOwned) {
-      if (hadItem) {
+    if (message && !pending && visit.ownsScene()) {
+      if (attempt.kind === 'match' && attempt.item) {
         onPresentedFocus();
       }
-      notify(message ?? 'Cannot focus ' + attempt.id + ' here.');
+      notify(message);
     }
+  }
+
+  function cancel(announce = true) {
+    if (!pending) {
+      return false;
+    }
+    abandon(pending, announce ? 'Focus cancelled.' : undefined);
+    return true;
+  }
+
+  function failMatch(attempt: MatchAttempt, message?: string) {
+    abandon(attempt, message ?? 'Cannot focus ' + attempt.id + ' here.');
   }
 
   function waitingHere({ initiator, waiting }: MatchAttempt) {
@@ -177,14 +170,11 @@ export function targetFocus(
     if (!isLive(attempt)) {
       return;
     }
+    if (!opened || !visible()) {
+      return abandon(attempt, 'Cannot open ' + attempt.label + ' here.');
+    }
     pending = null;
     releaseAttempt(attempt);
-    if (!opened || !visible()) {
-      if (attempt.epoch === session.hostEpoch && visit.ownsScene()) {
-        notify('Cannot open ' + attempt.label + ' here.');
-      }
-      return;
-    }
     if (
       document.activeElement === attempt.initiator ||
       (attempt.initiatedFromBadge &&
@@ -328,6 +318,7 @@ export function targetFocus(
         label,
         epoch: visit.hostEpoch,
         initiator,
+        previousFocus: engine.interaction.focusedId,
         initiatedFromBadge,
         controller,
         unlinkAbort,
@@ -345,34 +336,25 @@ export function targetFocus(
             return;
           }
           if (result !== 'focused') {
-            pending = null;
-            releaseAttempt(attempt);
-            notify(
+            return abandon(
+              attempt,
               result === 'budget'
                 ? 'Budget limit reached.'
                 : result === 'cancelled'
                   ? 'Focus cancelled.'
                   : 'Region unavailable.',
             );
-            return;
           }
+          attempt.revealed = true;
           if (retry) {
             nav.retry();
             if (!isLive(attempt)) {
               return;
             }
           }
-          attempt.revealed = true;
           advanceContainer(attempt);
         },
-        () => {
-          if (!isLive(attempt)) {
-            return;
-          }
-          pending = null;
-          releaseAttempt(attempt);
-          notify('Region unavailable.');
-        },
+        () => abandon(attempt, 'Region unavailable.'),
       );
     },
     revealMatch(id: string) {

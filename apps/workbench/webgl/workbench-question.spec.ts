@@ -1096,7 +1096,7 @@ test('revocation inside the outgoing group abort prevents the next edition from 
   await expect(page.locator('.question-summary')).toContainText('3 matches');
 });
 
-for (const focus of ['kept', 'cleared']) {
+for (const focus of ['restored', 'cleared']) {
   test(`retries a failed leaf when opening its region again with focus ${focus}`, async ({
     page,
   }) => {
@@ -1110,13 +1110,14 @@ for (const focus of ['kept', 'cleared']) {
       return route.fallback();
     });
     const warehouse = badge(page, 'warehouse');
+    if (focus === 'restored') {
+      await page.evaluate(() => window.appTrace.engine!.interaction.setFocus('warehouse'));
+      await waitIdle(page);
+    }
     await warehouse.click();
     await expect(page.locator('.question-message')).toHaveText('Cannot open Warehouse here.');
-    if (focus === 'cleared') {
-      await page.evaluate(() => window.appTrace.engine!.interaction.setFocus(null));
-      await waitIdle(page);
-      expect((await frame(page)).focusedId).toBeNull();
-    }
+    await waitIdle(page);
+    expect((await frame(page)).focusedId).toBe(focus === 'restored' ? 'warehouse' : null);
     expect(reads).toBe(1);
     await warehouse.press('Enter');
     await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
