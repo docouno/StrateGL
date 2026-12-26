@@ -225,6 +225,9 @@ const live = mount(host, {
   },
 });
 const nextToken: GraphInstallation = live.setGraph(graph, options);
+const focusRevision: number = live.interaction.focusRevision;
+// @ts-expect-error Only the engine can advance the focus revision.
+live.interaction.focusRevision = focusRevision + 1;
 void nextToken;
 // @ts-expect-error Progressive graphs do not provide a complete routing layout.
 live.setGraph(graph, { ...options, routing: true });

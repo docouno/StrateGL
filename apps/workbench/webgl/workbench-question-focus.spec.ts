@@ -21,6 +21,7 @@ import {
   saved,
   setTargetSet,
   show,
+  targetSetSelect,
   waitHostReady,
 } from './question-fixture.js';
 
@@ -293,7 +294,78 @@ for (const move of ['map', 'item', 'both', 'clear']) {
   });
 }
 
-for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto', 'nested-clear']) {
+for (const move of ['focus', 'clear', 'button', 'escape', 'fixed']) {
+  test(`cancels the queued reveal when rollback triggers ${move}`, async ({ page }) => {
+    await enable(page);
+    await setTargetSet(page, 'group:tag-review');
+    const reads: string[] = [];
+    page.on('request', (request) => {
+      if (/\/(location\/audit\.json|2\.bin)$/.test(request.url())) {
+        reads.push(request.url());
+      }
+    });
+    const first = button(page, 'Focus returns');
+    await first.focus();
+    await first.evaluate((first: HTMLButtonElement, move) => {
+      const { interaction } = window.appTrace.engine!;
+      let issued = false;
+      const stop = interaction.subscribe(() => {
+        if (!issued && interaction.focusedId === 'returns') {
+          issued = true;
+          document.querySelector<HTMLButtonElement>('[aria-label="Focus audit"]')!.click();
+        } else if (issued && interaction.focusedId === null) {
+          stop();
+          if (move === 'button') {
+            document.querySelector<HTMLButtonElement>('[aria-label="Focus bay-01"]')!.focus();
+          } else if (move === 'escape') {
+            first.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+            );
+          } else if (move === 'fixed') {
+            const select = document.querySelector<HTMLSelectElement>('.question-tools select')!;
+            select.value = 'fixed';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+          } else {
+            interaction.setFocus('campus');
+            if (move === 'clear') {
+              interaction.setFocus(null);
+            }
+          }
+        }
+      });
+      first.click();
+    }, move);
+    if (move === 'fixed') {
+      await expect(targetSetSelect(page)).toHaveValue('fixed');
+      await waitHostReady(page);
+    } else {
+      await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+    }
+    await waitIdle(page);
+    expect(reads).toEqual([]);
+    await expect(page.locator('.question-message')).not.toContainText('audit');
+    await expect(page.getByRole('application')).not.toBeFocused();
+    expect((await frame(page)).focusedId).toBe(move === 'focus' ? 'campus' : null);
+    if (move === 'fixed') {
+      expect((await saved(page))!.source.kind).toBe('fixed');
+    } else {
+      await expect(move === 'button' ? button(page, 'Focus bay-01') : first).toBeFocused();
+    }
+  });
+}
+
+for (const phase of [
+  'measurement',
+  'subscriber',
+  'return',
+  'blur',
+  'veto',
+  'nested-clear',
+  'prior-clear',
+  'prior-return',
+  'nested-return',
+  'selection',
+]) {
   test(`honors nested focus commands during ${phase}`, async ({ page }) => {
     await enable(page);
     await setTargetSet(page, 'group:tag-review');
@@ -322,12 +394,19 @@ for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto', 'nes
               interaction.setFocus(null);
               return;
             }
+            if (phase === 'prior-clear' || phase === 'prior-return') {
+              interaction.setFocus('campus');
+              interaction.setFocus(phase === 'prior-return' ? 'returns' : null);
+            }
             next.click();
             if (phase === 'return') {
               first.click();
-            } else if (phase === 'nested-clear') {
+            } else if (phase === 'nested-clear' || phase === 'nested-return') {
               interaction.setFocus('campus');
-              interaction.setFocus(null);
+              interaction.setFocus(phase === 'nested-return' ? 'returns' : null);
+            } else if (phase === 'selection') {
+              interaction.setHover('campus');
+              interaction.select('campus');
             }
           }
         });
@@ -335,10 +414,10 @@ for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto', 'nes
       first.click();
     }, phase);
     const status = page.locator('.question-message');
-    if (phase === 'veto' || phase === 'nested-clear') {
+    if (phase === 'veto' || phase === 'nested-clear' || phase === 'nested-return') {
       await expect(status).toHaveText(/Focus cancelled|Cannot focus/);
       await waitIdle(page);
-      expect((await frame(page)).focusedId).toBeNull();
+      expect((await frame(page)).focusedId).toBe(phase === 'nested-return' ? 'returns' : null);
       await expect(first).toBeFocused();
       return;
     }

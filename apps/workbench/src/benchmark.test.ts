@@ -290,6 +290,7 @@ async function runSimulatedFrames(
       selection: [],
       hoveredId: null,
       focusedId: null,
+      focusRevision: 0,
       clearSelection: vi.fn(),
       setFocus: vi.fn(),
       setHover: vi.fn(),

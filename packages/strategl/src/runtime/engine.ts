@@ -224,6 +224,8 @@ export interface EngineInteraction {
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
+  /** Counts committed focusedId changes on this handle. Zero while detached. */
+  readonly focusRevision: number;
   getTarget(this: void, id: string): InteractionTarget | null;
   select(this: void, id: string, mode?: SelectionMode, source?: InteractionSource): void;
   clearSelection(this: void, source?: InteractionSource): void;

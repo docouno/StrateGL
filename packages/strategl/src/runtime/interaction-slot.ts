@@ -46,6 +46,9 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
     get focusedId() {
       return current?.focusedId ?? null;
     },
+    get focusRevision() {
+      return current?.focusRevision ?? 0;
+    },
     getTarget(id) {
       return current?.getTarget(id) ?? null;
     },

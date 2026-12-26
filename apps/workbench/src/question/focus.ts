@@ -34,6 +34,11 @@ interface ContainerAttempt extends FocusAttempt {
 
 type Attempt = MatchAttempt | ContainerAttempt;
 
+interface QueuedReveal {
+  readonly revision: number;
+  previous: Attempt | null;
+}
+
 export function targetFocus(
   session: WorkbenchSession,
   visit: QuestionVisit,
@@ -45,7 +50,7 @@ export function targetFocus(
   onMatchFocused: (id: string) => void,
 ) {
   const { engine, surface } = session;
-  let queued: { from: string | null; previous: Attempt | null } | null = null;
+  let queued: QueuedReveal | null = null;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -75,10 +80,15 @@ export function targetFocus(
 
   function restorePreviousFocus(previousFocus: string | null) {
     if (previousFocus !== null && engine.interaction.getTarget(previousFocus)) {
+      const { focusRevision } = engine.interaction;
       try {
         engine.interaction.setFocus(previousFocus);
         return;
       } catch {
+        // A subscriber can throw after committing a newer focus.
+        if (!visit.ownsScene() || engine.interaction.focusRevision !== focusRevision) {
+          return;
+        }
         // Previous target may be off-screen or summarized after reveal framed another target.
       }
     }
@@ -100,7 +110,9 @@ export function targetFocus(
       engine.interaction.focusedId === attempt.id
     ) {
       restorePreviousFocus(attempt.previousFocus);
+      return true;
     }
+    return false;
   }
 
   function abandon(attempt: Attempt, message?: string) {
@@ -124,9 +136,11 @@ export function targetFocus(
 
   function cancel(announce = true) {
     if (queued) {
-      const { previous } = queued;
+      const { previous, revision } = queued;
       queued = null;
-      rollback(previous);
+      if (engine.interaction.focusRevision === revision) {
+        rollback(previous);
+      }
       if (announce && !queued && visit.ownsScene()) {
         notify('Focus cancelled.');
       }
@@ -317,14 +331,14 @@ export function targetFocus(
   return {
     cancel,
     request(prepare: () => boolean, start: () => void) {
-      // Abort immediately, but let the controller drain outstanding focus
-      // events before rolling back. Otherwise our own rollback can mask a
-      // later setFocus followed by a clear in the same subscriber.
+      // Subscribers see committed focus before the corresponding events.
+      // Compare revisions so an intervening move and return still count.
       const initiator = document.activeElement;
       const previous = pending;
-      const request = {
-        from: engine.interaction.focusedId,
-        previous: previous ?? queued?.previous ?? null,
+      const revision = engine.interaction.focusRevision;
+      const request: QueuedReveal = {
+        revision,
+        previous: previous ?? (queued?.revision === revision ? queued.previous : null),
       };
       pending = shown = null;
       queued = request;
@@ -335,17 +349,29 @@ export function targetFocus(
         if (queued !== request) {
           return;
         }
-        const ready = prepare();
+        if (engine.interaction.focusRevision !== revision) {
+          cancel();
+          return;
+        }
+        // Keep ownership through rollback. Only the restoration itself
+        // may move focus before the new command starts.
+        const interrupted = request.previous;
+        request.previous = null;
+        const expected = rollback(interrupted) ? revision + 1 : revision;
+        const ready = queued === request && prepare();
         if (queued !== request) {
           return;
         }
-        if (document.activeElement !== initiator || engine.interaction.focusedId !== request.from) {
+        if (
+          !ready ||
+          document.activeElement !== initiator ||
+          engine.interaction.focusRevision !== expected
+        ) {
           cancel();
           return;
         }
         queued = null;
-        rollback(request.previous);
-        if (ready && !queued && visit.ownsScene()) {
+        if (visit.ownsScene()) {
           start();
         }
       });
@@ -474,19 +500,14 @@ export function targetFocus(
       }
     },
     focusChanged(this: void, { source, previous, next }: FocusChangeEvent) {
-      const from = previous?.id ?? null;
-      const to = next?.id ?? null;
-      if (queued && queued.from === from && to !== from) {
-        cancel();
-        return;
-      }
       if (pending?.kind !== 'match' || !pending.waiting) {
         return;
       }
       const { waiting } = pending;
-      if (waiting.from !== from) {
+      if (waiting.from !== (previous?.id ?? null)) {
         return;
       }
+      const to = next?.id ?? null;
       // Pyramid reveal sets programmatic focus on the target id before resolving.
       // Clear waiting.movedTo and record revealed=true instead of early-returning.
       if (pending.revealing && source === 'programmatic' && to === pending.id) {

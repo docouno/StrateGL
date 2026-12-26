@@ -196,6 +196,7 @@ export interface InteractionController {
 }
 
 export interface ActiveController extends BaseController {
+  readonly focusRevision: number;
   /** A snapshot has no installation token. */
   readonly installation: GraphInstallation | PyramidNavigation | null;
   sync(state: ControlledInteractionState): void;
@@ -595,6 +596,7 @@ export function createInteractionControllerWithLifetime(
   let selectionSet = parsed.selectionSet ?? new Set(selection);
   let hoveredId = parsed.hoveredId;
   let focusedId: string | null = null;
+  let focusRevision = 0;
 
   let generation = 0;
   let revision = 0;
@@ -946,6 +948,10 @@ export function createInteractionControllerWithLifetime(
       !highlightsChanged || highlightRevision < Number.MAX_SAFE_INTEGER,
       'Interaction highlight revision exhausted',
     );
+    check(
+      !focusChanged || focusRevision < Number.MAX_SAFE_INTEGER,
+      'Interaction focus revision exhausted',
+    );
 
     revision++;
     index = nextIndex;
@@ -973,6 +979,9 @@ export function createInteractionControllerWithLifetime(
     hoveredId = nextHover;
     displayedHover = nextDisplayedHover;
     focusedId = nextFocus;
+    if (focusChanged) {
+      focusRevision++;
+    }
     hoveredTarget = nextHoveredTarget;
     focusedTarget = nextFocusedTarget;
     if (highlightsChanged) {
@@ -1710,6 +1719,9 @@ export function createInteractionControllerWithLifetime(
     },
     get focusedId() {
       return focusedId;
+    },
+    get focusRevision() {
+      return focusRevision;
     },
     selectionControlled,
     hoverControlled,

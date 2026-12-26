@@ -206,4 +206,6 @@ Tree navigation visits each container, its direct entities and then its child co
 
 A subscriber can move focus again or replace a sheet before the callback runs. To frame a step with `engine.fitBounds(next.bounds)`, first check that `next` exists, the same sheet is still active and `engine.interaction.focusedId === next.id`.
 
+For deferred commands, capture `engine.interaction` and its read-only `focusRevision` when the user acts. Check that the handle, scene and revision are still current before moving focus. The counter starts at zero and advances once per committed `focusedId` change, before subscribers and focus callbacks run. A move away and back advances it twice. Hover, selection and setting the same ID leave it unchanged. A detached handle reads zero.
+
 `make test package=strategl` runs the deterministic pruning checks and warmed CPU benchmark on sparse and overlapping 10,000-node scenes. `make test-webgl` compares hits with Chromium's rendered pixels and checks the accessibility adapter with viewport navigation.
