@@ -362,6 +362,7 @@ export async function open(profile) {
   check(center.x === host.clientWidth / 2 && center.y === host.clientHeight / 2, 'Camera shift');
   const view = engine.getPresentedCamera();
   report.normalized = {
+    fieldSize: [metadata.field.spanU, metadata.field.spanV],
     fieldCenter: [view.centerU - metadata.field.u, view.centerV - metadata.field.v],
     zoom: view.zoom,
     mode: view.mode,

@@ -1,7 +1,9 @@
 import { createEdgeRouter, layoutGraph, packScene } from 'strategl/layout';
 
-// Keep both edited chunks identical across trials. Only the remote records,
-// their edges and the number of unrelated pins vary.
+// Editable summaries split the entire grid, including its reserve. Keep the
+// field sized for the largest trial and its local partitions free of remote rows.
+const fieldSide = 320;
+const localSide = 40;
 const local = [];
 for (let v = 1; v < 16; v += 2) {
   for (let u = 1; u < 32; u += 2) {
@@ -56,14 +58,14 @@ export function fixture({ shape, count, pins, automatic, seed, operation }) {
       attributes: { metric: (Math.imul(i + seed, 2654435761) >>> 0) / 2 ** 32 },
     });
   }
-  // An 8-slot multiple and a 15-unit gap put the second sibling on a
-  // chunk boundary, regardless of which sibling the packer places first.
+  // Keep the siblings chunk-aligned in either packing order. The gap also
+  // keeps their shared root in far detail even in the smallest trial.
   const side = Math.ceil(Math.sqrt(count) / 8) * 8;
   const layout = layoutGraph(
     { nodes, containers, landmarks: [], edges },
     {
-      minFreeSlots: 256 - local.length,
-      gap: 15,
+      minFreeSlots: branch ? 256 - local.length : fieldSide ** 2 - nodes.length,
+      gap: 127,
       padding: 16,
       reserveRatio: branch && count > 256 ? (side ** 2 - count - 0.5) / count : 0,
     },
@@ -71,7 +73,11 @@ export function fixture({ shape, count, pins, automatic, seed, operation }) {
   const { placements, fragments } = layout.scene;
   const field = fragments.find((f) => f.logicalContainerId === 'field');
   const grid = layout.leaves.find((l) => l.logicalContainerId === 'field').grid;
-  check(!(field.u % 16 || field.v % 16) && grid.columns >= 16 && grid.rows >= 8, 'Unaligned field');
+  const size = branch ? 16 : fieldSide;
+  check(
+    !(field.u % 16 || field.v % 16) && grid.columns === size && grid.rows === size,
+    'Unexpected field geometry',
+  );
   const world = (u, v) => ({ u: field.u + u, v: field.v + v });
   const point = (id) => placements[local.findIndex((a) => a.id === id)];
   for (const [rank, { u, v }] of local.entries()) {
@@ -80,7 +86,11 @@ export function fixture({ shape, count, pins, automatic, seed, operation }) {
   if (!branch) {
     let rank = local.length;
     for (let y = 0; y < grid.rows && rank < placements.length; y++) {
-      for (let x = y < 8 ? 16 : 0; x < grid.columns && rank < placements.length; x++) {
+      for (
+        let x = y < localSide ? localSide : 0;
+        x < grid.columns && rank < placements.length;
+        x++
+      ) {
         Object.assign(placements[rank++], world(1 + 2 * x, 1 + 2 * y));
       }
     }

@@ -183,8 +183,8 @@ function checkLocal(row, lane) {
   if (lane) {
     assert.deepEqual(gl.visible, origins, 'Unexpected visible chunk origins');
   }
-  if (name === 'preview' || name === 'pan') {
-    assert.equal(chunkUploads + gl.volumeBytes, 0, 'Rewrote geometry for preview or pan');
+  if (name === 'preview' || name === 'pan' || name === 'switch') {
+    assert.equal(chunkUploads + gl.volumeBytes, 0, 'Rewrote geometry during ' + name);
     if (name === 'preview') {
       assert(gl.overlayBytes > 0);
     }
@@ -258,7 +258,12 @@ function verify({ profile, latency, replay, disabled }) {
   series.set(key, latency.normalized);
   assert.deepEqual(replay.environment, latency.environment);
   compare(latency.mount, replay.mount);
-  latency.views.forEach((op, i) => compare(op, replay.views[i]));
+  assert.equal(latency.views.length, 4);
+  assert.equal(replay.views.length, latency.views.length);
+  latency.views.forEach((op, i) => {
+    compare(op, replay.views[i]);
+    checkLocal(replay.views[i]);
+  });
   assert.equal(replay.clicks.length, 4);
   const hit = ({ id, chunk, row }) => [id, chunk, row];
   assert.deepEqual(replay.clicks.map(hit), latency.clicks.map(hit));
@@ -283,7 +288,7 @@ function verify({ profile, latency, replay, disabled }) {
     };
   }
   // A larger unrelated population may change mount and save costs. It must
-  // not require any additional geometry pages in the measured operations.
+  // not require additional pages or bytes in the measured operations.
   const signature = Object.fromEntries(
     ['within', 'across'].map((lane) => {
       const { drags, commands } = summary[lane];
@@ -294,6 +299,7 @@ function verify({ profile, latency, replay, disabled }) {
             row.chunkUploads.max,
             row.volumePages.max,
             row.volumeBytes.max,
+            row.uploadBytes.max,
           ]),
         ),
       ];
