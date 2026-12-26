@@ -1581,16 +1581,8 @@ export function openSession(
             { paddingCss: 8, durationMs: 0 },
           );
         }
-      } else {
-        const presented = engine.getPresentedCamera();
-        const root =
-          presented &&
-          engine
-            .getPresentedContainers(presented.frameId)
-            ?.find((container) => container.parentId === null);
-        if (root) {
-          engine.fitBounds(root.bounds, { paddingCss: 8, durationMs: 0 });
-        }
+      } else if ('bounds' in prepared && currentVisit?.ownsScene()) {
+        engine.fitBounds(prepared.bounds, { paddingCss: 8, durationMs: 0 });
       }
     } else if (
       replace ||

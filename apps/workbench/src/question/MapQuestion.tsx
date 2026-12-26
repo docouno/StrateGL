@@ -232,11 +232,15 @@ function QuestionView({
     );
   }, [activeGroupId, loadedGroup, visit]);
 
+  // A late group can still contradict the index. Keep candidates until all
+  // required replies agree, regardless of the order in which they arrive.
+  const hostVerified =
+    hostMeta !== null && !inconsistent && (activeGroupId === null || loadedGroup !== null);
   useLayoutEffect(() => {
-    if (hostMeta && hostFixedIndex && !inconsistent && visit.ownsScene()) {
+    if (hostVerified && hostFixedIndex && visit.ownsScene()) {
       store.scrubFixedTargets((id) => Object.hasOwn(hostFixedIndex.entries, id));
     }
-  }, [hostMeta, hostFixedIndex, inconsistent, store, visit]);
+  }, [hostVerified, hostFixedIndex, store, visit]);
 
   const activeGroupError =
     activeGroupId !== null && loadedGroup === null && hostErrors.group?.groupId === activeGroupId
@@ -261,12 +265,7 @@ function QuestionView({
   }, [hostMeta]);
 
   // Fail-closed authorization: never display raw fixedTargets before host verification completes.
-  const hostReady =
-    enabled &&
-    !inconsistent &&
-    hostMeta !== null &&
-    (!needsFixedIndex || hostFixedIndex !== null) &&
-    (source.kind === 'fixed' || loadedGroup !== null);
+  const hostReady = enabled && hostVerified && (!needsFixedIndex || hostFixedIndex !== null);
 
   const authorizedIds = useMemo(() => {
     if (!hostReady) {

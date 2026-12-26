@@ -335,19 +335,10 @@ export function targetFocus(
       };
       pending = attempt;
       notify('Opening ' + label + '…');
-      // The region header can remain resident after its detail read failed.
-      // Repeating the same command should retry that visible leaf.
+      // Only retry a pre-existing failure, once the reveal establishes
+      // the new demand. A wheel gesture can load detail without focus.
       const map = engine.getStats().pyramid;
-      if (
-        map?.state === 'ready' &&
-        map.detail.failed &&
-        engine.interaction.focusedId === containerId
-      ) {
-        nav.retry();
-        if (!isLive(attempt)) {
-          return;
-        }
-      }
+      const retry = map?.state === 'ready' && map.detail.failed > 0;
       void nav.reveal(containerId, { signal: controller.signal }).then(
         (result) => {
           if (!isLive(attempt)) {
@@ -364,6 +355,12 @@ export function targetFocus(
                   : 'Region unavailable.',
             );
             return;
+          }
+          if (retry) {
+            nav.retry();
+            if (!isLive(attempt)) {
+              return;
+            }
           }
           attempt.revealed = true;
           advanceContainer(attempt);

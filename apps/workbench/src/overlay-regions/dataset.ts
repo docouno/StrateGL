@@ -1,9 +1,5 @@
-import type {
-  buildLayoutPyramid as BuildLayoutPyramid,
-  LayoutGraph,
-  PyramidLimits,
-  PyramidRef,
-} from 'strategl/layout';
+import type * as layout from 'strategl/layout';
+import type { LayoutGraph, PyramidLimits, PyramidRef } from 'strategl/layout';
 import type {
   HostFixedIndex,
   HostGroupData,
@@ -274,9 +270,10 @@ export interface BuiltOverlayRegions {
   >;
 }
 
-export function buildOverlayRegionsDataset(
-  buildLayoutPyramid: typeof BuildLayoutPyramid,
-): BuiltOverlayRegions {
+export function buildOverlayRegionsDataset({
+  buildLayoutPyramid,
+  openPyramidPart,
+}: Pick<typeof layout, 'buildLayoutPyramid' | 'openPyramidPart'>): BuiltOverlayRegions {
   const files = new Map<string, string | Uint8Array>();
   const variants = {} as Record<OverlayVariantKey, OverlayVariantDescriptor>;
   const stats = {} as BuiltOverlayRegions['stats'];
@@ -411,7 +408,16 @@ export function buildOverlayRegionsDataset(
     };
     files.set(prefix + '/host/fixed-index.json', JSON.stringify(fixedIndex));
 
-    variants[key] = { root, tightCache };
+    // History can return from a view with no visible containers. Keep the
+    // opening fit numeric so the descriptor carries no entity identities.
+    const rootBytesView = files.get(prefix + '/' + root.partId + '.bin') as Uint8Array;
+    const { summary } = openPyramidPart(
+      new Uint8Array(rootBytesView).buffer,
+      { kind: 'root', ref: root },
+      OVERLAY_LIMITS,
+    );
+    const bounds = { ...summary.bounds, maxHeightZ: summary.peak?.height ?? 0 };
+    variants[key] = { root, tightCache, bounds };
     stats[key] = {
       root,
       leaves,

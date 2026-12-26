@@ -151,16 +151,13 @@ function overlayRegionsMaps() {
   const base = OVERLAY_BASE;
   let dev;
   let dataset;
-  function build({ buildLayoutPyramid }) {
-    return buildOverlayRegionsDataset(buildLayoutPyramid);
-  }
   return {
     name: 'overlay-regions-maps',
     configureServer(server) {
       dev = server;
       server.middlewares.use(base, async (request, response, next) => {
         try {
-          dataset ??= build(await dev.ssrLoadModule('strategl/layout'));
+          dataset ??= buildOverlayRegionsDataset(await dev.ssrLoadModule('strategl/layout'));
           const file = dataset.files.get(request.url);
           if (!file) {
             response.writeHead(404).end();
@@ -178,7 +175,7 @@ function overlayRegionsMaps() {
     },
     buildStart() {
       if (!dev) {
-        dataset = build(createRequire(import.meta.url)('strategl/layout'));
+        dataset = buildOverlayRegionsDataset(createRequire(import.meta.url)('strategl/layout'));
         for (const [path, source] of dataset.files) {
           this.emitFile({ type: 'asset', fileName: base.slice(1) + path, source });
         }
@@ -186,7 +183,7 @@ function overlayRegionsMaps() {
     },
     async transformIndexHtml() {
       if (dev) {
-        dataset = build(await dev.ssrLoadModule('strategl/layout'));
+        dataset = buildOverlayRegionsDataset(await dev.ssrLoadModule('strategl/layout'));
       }
       return [
         {

@@ -28,7 +28,7 @@ const PRECOMPUTED_LABELS = new Set([
 ]);
 
 it('satisfies overview OPEN_PITCH < 6, leaf reveal isolation, and tightCache window across all 4 variants in plan and isometric', () => {
-  const built = buildOverlayRegionsDataset(buildLayoutPyramid);
+  const built = buildOverlayRegionsDataset({ buildLayoutPyramid, openPyramidPart });
 
   // Descriptor embedded in HTML must not leak region names or node IDs.
   const htmlJson = JSON.stringify(built.descriptor);
@@ -52,10 +52,15 @@ it('satisfies overview OPEN_PITCH < 6, leaf reveal isolation, and tightCache win
       OVERLAY_LIMITS,
     );
     expect(rootPart.children.length).toBe(access === 'all' ? 4 : 3);
+    const { bounds } = built.descriptor.variants[key];
+    expect(bounds).toEqual({
+      ...rootPart.summary.bounds,
+      maxHeightZ: rootPart.summary.peak?.height ?? 0,
+    });
 
     for (const mode of ['plan', 'isometric'] as const) {
       const camera = createViewportCamera({ mode, widthCss: 1280, heightCss: 720 });
-      camera.fitBounds(rootPart.summary.bounds, { paddingCss: 8, durationMs: 0 });
+      camera.fitBounds(bounds, { paddingCss: 8, durationMs: 0 });
       // Starting fitBounds overview opens campus root (extent >= 6) while keeping every leaf collapsed (SLOT_PITCH=2 < 6).
       expect(
         camera.cellPitchCss(rootPart.summary.extent),

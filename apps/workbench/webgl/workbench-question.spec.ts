@@ -557,6 +557,42 @@ test('production HTML and JS bundles leak zero dataset region or node names', as
 
 // Profile A: 2-level 256-node Workbench map measurements in plan and isometric (A1..A5).
 for (const mode of ['plan', 'isometric'] as const) {
+  test(`history restores the original ${mode} overlay framing from outside the map`, async ({
+    page,
+  }) => {
+    const network = countOverlayNetwork(page);
+    await enable(page, query.replace('mode=plan', 'mode=' + mode));
+    const pose = () =>
+      page.evaluate(() => {
+        const engine = window.appTrace.engine!;
+        const { centerU, centerV, zoom, mode, frameId } = engine.getPresentedCamera()!;
+        return {
+          centerU,
+          centerV,
+          zoom,
+          mode,
+          visible: engine.getPresentedContainers(frameId)!.length,
+        };
+      });
+    const initial = await pose();
+    expect(initial.visible).toBe(5);
+    expect(network.parts).toHaveLength(1);
+    await page.evaluate(() => history.pushState(null, '', location.href));
+    await page
+      .getByRole('group', { name: 'Projection', exact: true })
+      .getByRole('button', { name: mode === 'plan' ? 'Isometric' : 'Plan' })
+      .click();
+    await waitIdle(page);
+    await page.evaluate(() => window.appTrace.engine!.panBy(5000, 0));
+    await waitIdle(page);
+    expect((await pose()).visible).toBe(0);
+    await page.goBack();
+    await expect.poll(async () => (await frame(page)).stats.viewMode).toBe(mode);
+    await waitIdle(page);
+    expect(await pose()).toEqual(initial);
+    expect(network.parts).toHaveLength(1);
+  });
+
   test(`Profile A (256-node overlay-regions): ${mode} (A1..A5)`, async ({ page }, testInfo) => {
     test.setTimeout(90_000);
     const net = countOverlayNetwork(page);
@@ -1060,25 +1096,85 @@ test('revocation inside the outgoing group abort prevents the next edition from 
   await expect(page.locator('.question-summary')).toContainText('3 matches');
 });
 
-test('retries a failed leaf when opening its region again', async ({ page }) => {
-  allowAbortedOverlayRequests(page);
-  await enable(page);
-  let reads = 0;
-  await page.route('**/v1-all/3.bin', async (route) => {
-    if (++reads === 1) {
-      return route.fulfill({ body: 'incomplete detail' });
+for (const focus of ['kept', 'cleared']) {
+  test(`retries a failed leaf when opening its region again with focus ${focus}`, async ({
+    page,
+  }) => {
+    allowAbortedOverlayRequests(page);
+    await enable(page);
+    let reads = 0;
+    await page.route('**/v1-all/3.bin', async (route) => {
+      if (++reads === 1) {
+        return route.fulfill({ body: 'incomplete detail' });
+      }
+      return route.fallback();
+    });
+    const warehouse = badge(page, 'warehouse');
+    await warehouse.click();
+    await expect(page.locator('.question-message')).toHaveText('Cannot open Warehouse here.');
+    if (focus === 'cleared') {
+      await page.evaluate(() => window.appTrace.engine!.interaction.setFocus(null));
+      await waitIdle(page);
+      expect((await frame(page)).focusedId).toBeNull();
     }
-    return route.fallback();
+    expect(reads).toBe(1);
+    await warehouse.press('Enter');
+    await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
+    await waitIdle(page);
+    expect(reads).toBe(2);
+    await expect(warehouse).toHaveCount(0);
   });
-  const warehouse = badge(page, 'warehouse');
-  await warehouse.click();
-  await expect(page.locator('.question-message')).toHaveText('Cannot open Warehouse here.');
-  expect(reads).toBe(1);
-  await warehouse.press('Enter');
-  await expect(page.locator('.question-message')).toHaveText('Opened Warehouse.');
-  await waitIdle(page);
-  expect(reads).toBe(2);
-  await expect(warehouse).toHaveCount(0);
+}
+
+test('preserves fixed candidates when a late group contradicts the index', async ({ page }) => {
+  allowAbortedOverlayRequests(page);
+  await enable(page, query.replace('edition=v1', 'edition=v2'));
+  await reloadWithFixed(page, ['requests']);
+  await expect(page.locator('.question-summary')).toContainText('48 matches');
+  const indexPath = '**/v2-restricted/host/fixed-index.json';
+  await page.route(
+    indexPath,
+    async (route) => {
+      const index = JSON.parse(
+        await readFile('dist/assets/overlay-regions/v2-restricted/host/fixed-index.json', 'utf8'),
+      ) as { entries: Record<string, unknown> };
+      delete index.entries.requests;
+      await route.fulfill({ json: index });
+    },
+    { times: 1 },
+  );
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    '**/v2-restricted/host/groups/tag-urgent.json',
+    async (route) => {
+      await pending;
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  const responses = Promise.all([
+    page.waitForResponse('**/v2-restricted/host/meta.json'),
+    page.waitForResponse(indexPath),
+  ]);
+  await button(page, 'Restricted').click();
+  for (const response of await responses) {
+    await response.finished();
+  }
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await expect(page.locator('.question-tools')).toContainText('Loading targets…');
+  expect((await saved(page))!.fixedTargets).toEqual([]);
+  release();
+  await expect(page.getByRole('alert')).toHaveText('Inconsistent target data.');
+  expect((await saved(page))!.fixedTargets).toEqual([]);
+  await show(page).uncheck();
+  await show(page).check();
+  await expect(page.locator('.question-summary')).toContainText('33 matches');
+  expect((await saved(page))!.fixedTargets).toEqual(['requests']);
 });
 
 test('withholds inconsistent regions until the question reloads matching host data', async ({

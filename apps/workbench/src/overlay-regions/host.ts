@@ -1,3 +1,4 @@
+import type { Bounds } from 'strategl';
 import type {
   PyramidLimits,
   PyramidLocation,
@@ -63,6 +64,7 @@ export interface HostFixedIndex {
 
 export interface OverlayVariantDescriptor {
   readonly root: PyramidRef;
+  readonly bounds: Bounds;
   readonly tightCache: PyramidLimits;
 }
 
@@ -391,6 +393,7 @@ export function overlayRegionsScene(
   return {
     kind: 'precomputed' as const,
     preset: 'overlay-regions' as const,
+    bounds: variant.bounds,
     scene: { source, limits, cache },
     edition,
     access,

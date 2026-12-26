@@ -98,7 +98,7 @@ If a detail request fails, you can still use any visible ancestor. Restore conne
 
 ## Overlay regions
 
-Open `/?scene=overlay-regions&mode=plan&drawer=controls` or choose **Overlay regions · Reveal targets**. Vite builds a four-variant precomputed map (`edition=v1|v2` × `access=all|restricted`) at build time under `/assets/overlay-regions/`. The HTML carries only the technical root descriptors and cache budgets; region names, node IDs and group lists are fetched per variant. On the initial 1280 × 720 overview, only the root packet loads while all four regions (`Orders`, `Finance`, `Warehouse`, `Archive`) stay collapsed as summaries.
+Open `/?scene=overlay-regions&mode=plan&drawer=controls` or choose **Overlay regions · Reveal targets**. Vite builds a four-variant precomputed map (`edition=v1|v2` × `access=all|restricted`) at build time under `/assets/overlay-regions/`. The HTML carries the root descriptors, numeric bounds for restoring the overview from browser history and cache budgets. Workbench fetches region names, node IDs and group lists per variant. On the initial 1280 × 720 overview, only the root packet loads while all four regions (`Orders`, `Finance`, `Warehouse`, `Archive`) stay collapsed as summaries.
 
 Start with **V1**, **All** access and a fresh question. Turn on **Show question** in Controls.
 
