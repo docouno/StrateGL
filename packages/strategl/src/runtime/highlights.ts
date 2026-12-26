@@ -123,10 +123,7 @@ interface Piece {
   segments: ArrayLike<number>;
 }
 
-type Entry = (
-  | { readonly isTargetLayer: false; target: HighlightTarget }
-  | { readonly isTargetLayer: true; target: InteractionTarget }
-) & {
+interface Contours {
   frame?: number;
   debugFrame?: number;
   readonly source: PyramidObject | PackedFragment | undefined;
@@ -139,7 +136,10 @@ type Entry = (
   readonly decorations: Piece[];
   debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
-};
+}
+
+type TargetEntry = Contours & { readonly isTargetLayer: true; target: InteractionTarget };
+type Entry = TargetEntry | (Contours & { readonly isTargetLayer: false; target: HighlightTarget });
 
 interface IsoShape {
   readonly stage: string;
@@ -301,7 +301,7 @@ export function createHighlights(
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
   let targetIds: ReadonlySet<string> = EMPTY_TARGET_IDS;
-  const targetEntries = new Map<string, Entry>();
+  const targetEntries = new Map<string, TargetEntry>();
   const liveEntry = (id: string, entry: Entry, target: Entry['target']): boolean =>
     !disposed &&
     (entry.isTargetLayer ? targetEntries.get(id) : entries.get(id)) === entry &&
@@ -989,7 +989,7 @@ export function createHighlights(
     return entry;
   }
 
-  function upsertTarget(target: Entry['target']): Entry {
+  function upsertTarget(target: InteractionTarget): TargetEntry {
     let entry = targetEntries.get(target.id);
     if (entry) {
       entry.target = target;
