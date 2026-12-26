@@ -473,6 +473,26 @@ it.each(['drag', 'armed', 'choice'] as const)(
   },
 );
 
+it.each([true, false])(
+  'withholds release during an unfinished hit test, coalesced=%s',
+  (coalesced) => {
+    const { host, press, editor, input, frame, events } = exchangeInput();
+    const drag = press(210, 210)!;
+    drag.move(330, 210, true);
+    frame();
+    host.onSample = () => {
+      host.onSample = undefined;
+      drag.release(330, 210, true, drag.captureRelease());
+    };
+    const away = { clientX: 450, clientY: 210 } as PointerEvent;
+    drag.move(coalesced ? 330 : 450, 210, true, coalesced ? [away] : undefined);
+    expect(events.at(-1)).toBeNull();
+    expect(input.active).toBe(false);
+    expect(frame()).toBe(0);
+    expect(editor.revision).toBe(0);
+  },
+);
+
 it('withdraws a shown pair as soon as only its neighbor becomes a summary', () => {
   const { scene, editor, camera, input, frame, events } = mountInput(
     0,

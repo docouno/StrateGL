@@ -353,38 +353,46 @@ test('does not inherit a shown pair in a nested up or a new contact reusing the 
   await placementPage(page, { count: 4, swap: true });
   const from = await point(page, 1.5, 1.5);
   const to = await point(page, 3.5, 1.5);
-  await drag(page, from, to);
-  await step(page);
-  const nested = await page.evaluateHandle(() => {
-    const { canvas, engine } = window.runtimeLab;
-    const result = { ran: false, active: true };
-    window.addEventListener(
-      'pointerup',
-      (event) => {
-        canvas.parentElement!.dispatchEvent(
-          new PointerEvent('pointerup', {
-            pointerId: event.pointerId,
-            pointerType: 'mouse',
-            isPrimary: true,
-            bubbles: true,
-            clientX: event.clientX,
-            clientY: event.clientY,
-            button: 0,
-            buttons: 0,
-          }),
-        );
-        result.ran = true;
-        result.active = engine.placement!.cancel();
-      },
-      { capture: true, once: true },
-    );
-    return result;
-  });
-  await page.mouse.up();
-  expect(await nested.jsonValue()).toEqual({ ran: true, active: false });
-  await nested.dispose();
-  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
-  await step(page);
+  const free = await point(page, 3.5, 3.5);
+  for (const via of [null, free]) {
+    await drag(page, from, to);
+    await step(page);
+    const nested = await page.evaluateHandle((via) => {
+      const { canvas, engine } = window.runtimeLab;
+      const result = { ran: false, active: true };
+      window.addEventListener(
+        'pointerup',
+        (event) => {
+          const dispatch = (type: string, buttons: number) =>
+            canvas.parentElement!.dispatchEvent(
+              new PointerEvent(type, {
+                pointerId: event.pointerId,
+                pointerType: 'mouse',
+                isPrimary: true,
+                bubbles: true,
+                clientX: via?.x ?? event.clientX,
+                clientY: via?.y ?? event.clientY,
+                button: 0,
+                buttons,
+              }),
+            );
+          if (via) {
+            dispatch('pointermove', 1);
+          }
+          dispatch('pointerup', 0);
+          result.ran = true;
+          result.active = engine.placement!.cancel();
+        },
+        { capture: true, once: true },
+      );
+      return result;
+    }, via);
+    await page.mouse.up();
+    expect(await nested.jsonValue()).toEqual({ ran: true, active: false });
+    await nested.dispose();
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+  }
   await drag(page, from, to);
   await page.mouse.up();
   await step(page);

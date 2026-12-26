@@ -249,6 +249,7 @@ const OUTSIDE: Destination = { target: null, reason: 'outside' };
 
 export function createPlacementInput(host: PlacementHost, input: SurfaceInput): PlacementInput {
   let gesture: Gesture | undefined;
+  let moving: Gesture | undefined;
   let attempt = 0;
   let revision = 0;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
@@ -725,7 +726,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     y: number,
     dragging: boolean,
     releasing = false,
-    remember = true,
   ):
     | { readonly over: SurfaceSample | null; readonly notified: boolean; readonly step: number }
     | undefined {
@@ -734,10 +734,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const step = ++s.step;
     const stillStep = () => currentStep(s, step);
-    if (remember) {
-      s.moved = true;
-      input.remember(x, y);
-    }
     let initial: Destination | undefined;
     if (s.phase === 'pressed') {
       const original = sample(s, s.x!, s.y!);
@@ -819,6 +815,32 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     const notified = show(s, proposed, over);
     return stillStep() ? { over, notified, step } : undefined;
+  }
+
+  function motion(
+    s: Gesture,
+    x: number,
+    y: number,
+    dragging: boolean,
+    samples?: readonly PointerEvent[],
+  ) {
+    if (!current(s) || s.phase === 'released') {
+      return;
+    }
+    // A captured choice can end on an intermediate sample. Preserve the
+    // last position for hover even if we never reach the final hit test.
+    if (s.phase !== 'armed') {
+      s.moved = true;
+      input.remember(x, y);
+    }
+    // A nested release cannot assume an unfinished trip stayed on the pair.
+    const previous = moving;
+    moving = s;
+    try {
+      return probe(s, samples, x, y) ? travel(s, x, y, dragging) : undefined;
+    } finally {
+      moving = previous;
+    }
   }
 
   function probe(
@@ -936,16 +958,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return {
       blocksTap: s.phase === 'choice',
       move(x, y, dragging, samples) {
-        if (probe(s, samples, x, y)) {
-          travel(s, x, y, dragging);
-        }
+        motion(s, x, y, dragging, samples);
       },
       captureRelease() {
         return {
           token: s.token,
           step: s.step,
           revision,
-          shown: !!s.intent?.swap && s.shown === s.intent,
+          shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
       },
       release(x, y, dragging, admission) {
@@ -971,7 +991,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         const remembered = input.remember(x, y);
         let sampled: ReturnType<typeof travel>;
         try {
-          sampled = travel(s, x, y, dragging, true, false);
+          sampled = travel(s, x, y, dragging, true);
         } catch (error) {
           if (current(s)) {
             try {
@@ -1028,10 +1048,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       if (s?.phase === 'armed') {
         if (allowed) {
-          if (!probe(s, samples, x, y)) {
-            return;
-          }
-          const sampled = travel(s, x, y, false, false, false);
+          const sampled = motion(s, x, y, false, samples);
           if (sampled?.over && !sampled.notified && current(s)) {
             return sampled.over.hit;
           }

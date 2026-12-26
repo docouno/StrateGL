@@ -5687,9 +5687,8 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
       local.placement!.cancel();
       step();
 
-      // 7t. Coalesced pointermove cancelling an armed 'choice' gesture within TAP_RADIUS_CSS
-      // (4 px) across n3's boundary inside c1 enters navigation.ts's coalesced-cancel branch
-      // and updates hover to the final event target ('n3') instead of sticking on 'c1'.
+      // 7t. Leaving n3 within the tap radius cancels the choice on an
+      // intermediate sample. Hover still belongs to the final point in c1.
       local.interaction.sync({ hover: null });
       step();
       step();
@@ -5718,7 +5717,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
         pointerId: 116,
         pointerType: 'mouse',
         isPrimary: true,
-        clientX: edgeClient.x + 2,
+        clientX: edgeClient.x - 2,
         clientY: edgeClient.y,
       });
       Object.defineProperty(coalesced, 'getCoalescedEvents', {
@@ -6405,7 +6404,7 @@ test('preserves explicit hover overrides and handles reentrant hover, exposed pi
     },
     coalescedChoiceCancel: {
       cancelledAfter: true,
-      hover: 'n3',
+      hover: 'c1',
       idle: true,
     },
     publishingSampleEdge: {

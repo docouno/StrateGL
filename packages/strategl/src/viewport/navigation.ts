@@ -675,6 +675,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       if (captured.contact !== contact) {
         return;
       }
+    } else if (contact.releasing) {
+      // Only the first up owns this contact, even if a nested move has
+      // already replaced the original destination with a free slot.
+      pointer!.interrupt();
+      return;
     }
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
