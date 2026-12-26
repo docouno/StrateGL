@@ -130,6 +130,9 @@ async function trial(browser, profile, diagnostic, control) {
   try {
     await page.route('https://placement.test/**', serve);
     await page.goto('https://placement.test/');
+    // Park the default headless cursor in the outer margin so a delayed browser
+    // pointermove at (0, 0) cannot race with mount() and perturb hover parity.
+    await page.mouse.move(358, 230);
     const run = await page.evaluateHandle(
       async (config) => (await import('./placement-page.mjs')).open(config),
       { ...profile, warm, samples, diagnostic, control },
