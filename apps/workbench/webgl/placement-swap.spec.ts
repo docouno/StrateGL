@@ -423,25 +423,61 @@ test('rejects the whole pair one segment below its cost and draws both at the li
   }
 });
 
-test.describe('low drawing-buffer resolution', () => {
-  test.use({ deviceScaleFactor: 0.1 });
-  test('rejects a pair whose directions would each land on one pixel', async ({ page }) => {
-    await placementPage(page, { count: 4, swap: true });
-    await page.evaluate(() => {
-      const { engine, step } = window.runtimeLab;
-      engine.flyTo({ centerU: 2.5, centerV: 0.5, zoom: 5 }, 0);
-      step();
+for (const [dpr, transform, zoom, allowed] of [
+  [0.1, 'none', 5, false],
+  [1, 'scale(0.1)', 5, false],
+  [1, 'scale(1, 0.1)', 5, false],
+  [0.5, 'scale(0.5)', 32, false],
+  [1, 'scale(0.5)', 32, true],
+] as const) {
+  test.describe(`surface at DPR ${dpr} with ${transform}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+    test('requires enough resolution for both directions', async ({ page }) => {
+      await placementPage(page, { count: 4, swap: true });
+      await page.evaluate(
+        ({ transform, zoom }) => {
+          const { engine, host, step } = window.runtimeLab;
+          engine.flyTo({ centerU: 2.5, centerV: 0.5, zoom }, 0);
+          step();
+          Object.assign(host.style, { transform, transformOrigin: '0 0' });
+        },
+        { transform, zoom },
+      );
+      await drag(page, await point(page, 1.5, 1.5), await point(page, 3.5, 1.5));
+      await step(page);
+      expect(await snapshot(page)).toMatchObject({
+        ...original,
+        preview: {
+          target: b.slot,
+          reason: allowed ? null : 'unavailable',
+          swap: allowed ? pair : null,
+        },
+      });
+      await page.mouse.up();
+      await step(page);
+      expect(await snapshot(page)).toMatchObject(
+        allowed ? swapped : { ...original, preview: null },
+      );
     });
-    await drag(page, await point(page, 1.5, 1.5), await point(page, 3.5, 1.5));
-    await step(page);
-    expect(await snapshot(page)).toMatchObject({
-      ...original,
-      preview: { target: b.slot, reason: 'unavailable', swap: null },
-    });
-    await page.mouse.up();
-    await step(page);
-    expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
   });
+}
+
+test('rechecks arrow size when a CSS transform keeps the release point fixed', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const to = await point(page, 3.5, 1.5);
+  await drag(page, await point(page, 1.5, 1.5), to);
+  await step(page);
+  expect((await snapshot(page)).preview?.swap).toEqual(pair);
+  await page.evaluate(({ x, y }) => {
+    Object.assign(window.runtimeLab.host.style, {
+      transformOrigin: `${x}px ${y}px`,
+      transform: 'scale(0.125)',
+    });
+  }, to);
+  expect(await point(page, 3.5, 1.5)).toEqual(to);
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
 });
 
 for (const theme of ['dark', 'light'] as const) {

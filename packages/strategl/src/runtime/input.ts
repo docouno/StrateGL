@@ -509,6 +509,14 @@ export function attachRuntimeInput(
       }
       const { x: px, y: py, marginX, marginY } = pixel;
       const { left, top, width, height } = measured ?? surface.getBoundingClientRect();
+      if (strokeCss !== undefined) {
+        // CSS can shrink the rendered canvas along either axis without
+        // changing the camera or the drawing buffer.
+        const displayed = strokeCss * Math.min(width / widthCss, height / heightCss);
+        if (displayed < 1 || displayed * view.devicePixelRatio < 1) {
+          return null;
+        }
+      }
       if (
         width <= 0 ||
         height <= 0 ||
