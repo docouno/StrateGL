@@ -14,6 +14,10 @@ export function observe() {
   const bound = new Map();
   const meshes = new WeakMap();
   const origins = new WeakSet();
+  const widths = new WeakSet();
+  let width;
+  const spans = [];
+  const pageData = new WeakMap();
   const writes = [];
   const deleted = [];
   const visible = new Set();
@@ -53,6 +57,9 @@ export function observe() {
     const reserve = typeof data === 'number';
     item.capacity = reserve ? data : bytes(data, offset, length);
     item.dynamic = usage === GL.DYNAMIC_DRAW;
+    if (!item.dynamic && data instanceof Float32Array) {
+      pageData.set(item, data.subarray(offset ?? 0, length ? (offset ?? 0) + length : undefined));
+    }
     writes.push({ item, allocation: item.capacity, payload: reserve ? 0 : item.capacity });
   });
   watch('bufferSubData', (_, target, destination, data, offset, length) => {
@@ -64,6 +71,14 @@ export function observe() {
   watch('getUniformLocation', (location, program, name) => {
     if (name === 'u_origin' && location) {
       origins.add(location);
+    }
+    if (name === 'u_width' && location) {
+      widths.add(location);
+    }
+  });
+  watch('uniform1f', (_, location, value) => {
+    if (widths.has(location)) {
+      width = value;
     }
   });
   watch('uniform2f', (_, location, u, v) => {
@@ -80,14 +95,21 @@ export function observe() {
       item.role = 'ground';
     } else if (index === 0 && size === 3 && (stride === 96 || stride === 144)) {
       item.role = item.dynamic ? 'overlay' : 'line';
+      item.stride = stride / Float32Array.BYTES_PER_ELEMENT;
       item.dynamicLine = item.dynamic;
       dynamicLines += Number(item.dynamic);
     } else {
       return;
     }
+    if (item.role !== 'line') {
+      pageData.delete(item);
+    }
     meshes.set(vao, item);
   });
-  watch('clear', () => (afterVolumes = false));
+  watch('clear', () => {
+    afterVolumes = false;
+    spans.length = 0;
+  });
   watch('drawElementsInstanced', () => {
     const item = meshes.get(vao);
     check(item?.role === 'volume' && origin !== undefined, 'Unidentified volume page');
@@ -95,15 +117,46 @@ export function observe() {
     visible.add(origin);
     afterVolumes = true;
   });
-  watch('drawArraysInstanced', () => {
+  watch('drawArraysInstanced', (_, _mode, _first, _count, instances) => {
     const item = meshes.get(vao);
     if (item?.role === 'line') {
       item.role = afterVolumes ? 'overlay' : 'ground';
+      if (!afterVolumes) {
+        pageData.delete(item);
+      }
+    }
+    // Static overlay spans retain their oriented full endpoints even when
+    // clipped across pages. Only the section containing the start counts.
+    if (item?.role === 'overlay' && !item.dynamic && width === 3) {
+      const data = pageData.get(item);
+      const [u, v] = origin.split(',').map(Number);
+      for (let i = 0; i < instances * item.stride; i += item.stride) {
+        if (data[i + 23] & 1) {
+          continue;
+        }
+        spans.push([u, v, data[i], data[i + 1], data[i + 3], data[i + 4], data[i + 21]]);
+      }
     }
   });
   return {
     get requests() {
       return requests;
+    },
+    verifyRoute(points, anchors) {
+      // Only the route uses three-pixel static overlays with aligned chunk anchors.
+      // Hover is dynamic and marker pages use their own slot origins.
+      const segments = spans
+        .filter(([u, v]) => anchors.includes([u, v].join()))
+        .sort((a, b) => a[6] - b[6]);
+      check(segments.length === points.length - 1, 'Wrong route segment count: ' + segments.length);
+      segments.forEach(([u, v, x1, y1, x2, y2], i) => {
+        const start = points[i],
+          end = points[i + 1];
+        check(
+          u + x1 === start[0] && v + y1 === start[1] && u + x2 === end[0] && v + y2 === end[1],
+          'Wrong directed route: ' + JSON.stringify({ segments, points }),
+        );
+      });
     },
     pixel({ x, y }) {
       const color = new Uint8Array(4);
@@ -128,6 +181,7 @@ export function observe() {
         dynamicBytes: 0,
         groundBytes: 0,
         volumeBytes: 0,
+        volumePages: 0,
         unseenLineBytes: 0,
         writes: writes.length,
         deleted: deleted.length,
@@ -137,6 +191,7 @@ export function observe() {
         visible: [...visible].sort(),
       };
       const changed = new Set();
+      const volumes = new Set();
       for (const { item, allocation, payload } of writes) {
         out.allocBytes += allocation;
         out.uploadBytes += payload;
@@ -154,11 +209,13 @@ export function observe() {
         }
         if (item.role === 'volume') {
           out.volumeBytes += payload;
+          volumes.add(item);
           if (item.origin) {
             changed.add(item.origin);
           }
         }
       }
+      out.volumePages = volumes.size;
       out.changed = [...changed].sort();
       out.retiredGround = deleted.filter((item) => item.role === 'ground').length;
       writes.length = deleted.length = 0;

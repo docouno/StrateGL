@@ -6,10 +6,12 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const different = (a, b, delta = 50) => a.some((value, i) => Math.abs(value - b[i]) > delta);
 
 export async function open(profile) {
-  const { mode, adaptive, diagnostic, control, pins, warm, samples, budget } = profile;
+  const { mode, adaptive, diagnostic, control, operation, pins, automatic, warm, samples, budget } =
+    profile;
   const probe = diagnostic && (await import('./placement-gl.mjs')).observe();
   const prepared = now();
-  const { scene, initial, baseKey, world, point, destinations, slot, metadata } = fixture(profile);
+  const { scene, initial, baseKey, world, point, destinations, neighbors, base, slot, metadata } =
+    fixture(profile);
   const preparationMs = now() - prepared;
   const host = document.querySelector('main');
   const { u: centerU, v: centerV } = world(15.5, 8.5);
@@ -30,7 +32,18 @@ export async function open(profile) {
     armed,
     lane,
     action = 0;
-  let revision = pins;
+  let revision = initial.revision;
+  const swapping = operation === 'swap';
+  const cameraOffset = [centerU - metadata.field.u, centerV - metadata.field.v];
+  const anchors = metadata.owners.map(({ cellU, cellV }) =>
+    [cellU * 16 - centerU, cellV * 16 - centerV].join(),
+  );
+  const paths = Object.fromEntries(
+    Object.entries(metadata.path).map(([name, { points }]) => [
+      name,
+      points.map(([u, v]) => [u - cameraOffset[0], v - cameraOffset[1]]),
+    ]),
+  );
   let pressed, checkedFrame, edgeSample;
   const project = (u, v, z = 0) => {
     const p = world(u, v);
@@ -38,8 +51,9 @@ export async function open(profile) {
   };
   const destination = () => destinations[lane];
   const editor = () => engine.placement;
-  const from = () => project(15.5, 9.5, 0.18);
-  const to = () => project(destination().localU + 0.5, 9.5);
+  const placePoint = ({ localU, localV }, z = 0.18) => project(localU + 0.5, localV + 0.5, z);
+  const from = () => placePoint(base);
+  const to = () => placePoint(destination(), swapping ? 0.18 : 0);
   const interaction = {
     selection: [],
     onSelectionChange({ hit, target }) {
@@ -60,6 +74,7 @@ export async function open(profile) {
     baseKey,
     initial,
     canMove: () => true,
+    canSwap: () => swapping,
     onPreview(next) {
       marker = next;
       if (step?.name === 'preview' && next && !next.reason) {
@@ -89,12 +104,45 @@ export async function open(profile) {
     return result;
   }
 
-  function pixels(localU) {
+  function pixels(place) {
+    const a = placePoint(base, 0);
+    const b = placePoint(place, 0);
+    const scale = 6 / Math.hypot(a.x - b.x, a.y - b.y);
+    const tip = (p, q) =>
+      probe.pixel({ x: p.x + (p.x - q.x) * scale, y: p.y + (p.y - q.y) * scale });
     return {
       actor: probe.pixel(from()),
-      destination: probe.pixel(project(localU + 0.5, 9.5, 0.18)),
-      outline: probe.pixel(project(localU + 0.5, 10)),
+      destination: probe.pixel(placePoint(place)),
+      ...(swapping
+        ? { tips: [tip(a, b), tip(b, a)] }
+        : { outline: probe.pixel(project(place.localU + 0.5, place.localV + 1)) }),
     };
+  }
+  function checkPlace(frameId, id, place, pinned) {
+    const actual = editor().get(id);
+    const { bounds, address } = engine.interaction.getTarget(id);
+    const { u, v } = world(place.localU, place.localV);
+    check(
+      actual.pinned === pinned &&
+        actual.slot.localU === place.localU &&
+        actual.slot.localV === place.localV &&
+        actual.slot.explicitContainerId === 'field' &&
+        bounds.minU === u &&
+        bounds.minV === v,
+      'Wrong slot, bounds or mode for ' + id,
+    );
+    const { x, y } = placePoint(place);
+    const hit = engine.pickPresented(frameId, x, y);
+    const { chunk, row } = address;
+    check(
+      hit?.kind === 'node' &&
+        hit.id === id &&
+        hit.address.chunk === chunk &&
+        hit.address.row === row &&
+        scene.nodes[scene.chunks[chunk].nodes.entityIndex[row]].id === id,
+      'Wrong first-frame hit or address for ' + id,
+    );
+    return { id, chunk, row, slot: actual.slot, pinned: actual.pinned };
   }
   function frame(frameId) {
     const submitted = now();
@@ -131,19 +179,19 @@ export async function open(profile) {
       hover: engine.interaction.hoveredId,
     });
     if (step.name === 'mount' && probe) {
-      report.base = { within: pixels(13), across: pixels(17) };
+      report.base = { within: pixels(destinations.within), across: pixels(destinations.across) };
+      probe.verifyRoute(paths.base, anchors);
     }
     if (edgeSample) {
       first.edge = probe.pixel(edgeSample);
     }
-    if (!lane || !['preview', 'move', 'undo'].includes(step.name)) {
+    if (!lane || !['preview', operation, 'undo'].includes(step.name)) {
       return;
     }
     const preview = step.name === 'preview';
-    const moved = step.name === 'move';
-    const u = destination().localU;
-    const { pinned, slot: place } = editor().get('a');
-    const { bounds } = engine.interaction.getTarget('a');
+    const moved = step.name === operation;
+    const target = destination();
+    const neighbor = neighbors[lane];
     check(
       step.published !== undefined &&
         first.revision === revision &&
@@ -152,31 +200,49 @@ export async function open(profile) {
         mode === viewMode,
       'Unconfirmed first frame',
     );
-    check(
-      place.localU === (moved ? u : 15) && place.localV === 9 && pinned === moved,
-      'Wrong mode or slot',
-    );
-    check(bounds.minU === world(place.localU, 9).u && bounds.minV === point('a').v, 'Stale bounds');
-    check(
-      preview
-        ? marker?.nodeId === 'a' &&
-            marker.reason === null &&
-            marker.target.localU === u &&
-            marker.target.localV === 9
-        : !marker,
-      'Stale preview',
-    );
-    if (probe) {
-      const sample = (first.pixels = pixels(u));
-      const base = report.base[lane];
+    first.targets = [checkPlace(frameId, 'a', moved ? target : base, moved)];
+    if (swapping) {
+      first.targets.push(checkPlace(frameId, neighbor, moved ? base : target, false));
+    }
+    if (preview) {
       check(
-        different(base.actor, base.destination) &&
-          different(sample.actor, base.actor) === moved &&
-          different(sample.destination, base.destination) === moved,
-        'Wrong occupied pixels',
+        marker?.nodeId === 'a' &&
+          marker.reason === null &&
+          marker.target.localU === target.localU &&
+          marker.target.localV === target.localV &&
+          (swapping
+            ? marker.swap?.[0].nodeId === 'a' &&
+              marker.swap[1].nodeId === neighbor &&
+              marker.swap[0].to.pinned &&
+              !marker.swap[1].to.pinned
+            : marker.swap === null),
+        'Wrong preview',
+      );
+    } else {
+      check(
+        !marker &&
+          change.forward.length === first.targets.length &&
+          change.forward.every(({ nodeId }, i) => nodeId === first.targets[i].id),
+        'Wrong transaction owners',
+      );
+    }
+    if (probe) {
+      probe.verifyRoute(paths[moved ? lane : 'base'], anchors);
+      const sample = (first.pixels = pixels(target));
+      const original = report.base[lane];
+      check(
+        different(original.actor, original.destination) &&
+          different(sample.actor, original.actor) === moved &&
+          different(sample.destination, original.destination) === moved,
+        'Wrong occupied pixels: ' + JSON.stringify({ name: step.name, lane, original, sample }),
       );
       if (preview) {
-        check(different(sample.outline, base.outline), 'Missing destination outline');
+        check(
+          swapping
+            ? sample.tips.every((color, i) => different(color, original.tips[i]))
+            : different(sample.outline, original.outline),
+          'Missing marker: ' + JSON.stringify({ lane, original, sample }),
+        );
       }
     }
   }
@@ -242,14 +308,16 @@ export async function open(profile) {
     const at = now();
     const state = editor().save();
     const saved = now();
-    const value = JSON.stringify({ state, transaction: row.name === 'move' ? change : null });
+    const value = JSON.stringify({ state, transaction: row.name === 'undo' ? null : change });
     const serialized = now();
     localStorage.setItem('pair', value);
     const written = now();
     row.savedBytes = value.length;
     check(
       state.revision === revision &&
-        state.patch.nodePins.length === pins + Number(row.name === 'move'),
+        state.patch.nodePins.length === pins + Number(row.name === operation) &&
+        state.automaticSlots.length === automatic + Number(row.name === 'swap') &&
+        (state.undoOf === null) === (row.name === 'undo'),
       'Unexpected patch',
     );
     if (!probe) {
@@ -292,11 +360,35 @@ export async function open(profile) {
   );
   const center = project(15.5, 8.5);
   check(center.x === host.clientWidth / 2 && center.y === host.clientHeight / 2, 'Camera shift');
+  const view = engine.getPresentedCamera();
+  report.normalized = {
+    fieldCenter: [view.centerU - metadata.field.u, view.centerV - metadata.field.v],
+    zoom: view.zoom,
+    mode: view.mode,
+    css: report.environment.css,
+    dpr,
+    anchors,
+    paths,
+    local: metadata.local,
+    source: from(),
+    targets: Object.entries(destinations).map(([name, place]) => ({
+      name,
+      id: neighbors[name] ?? null,
+      place,
+      point: placePoint(place, swapping ? 0.18 : 0),
+    })),
+  };
+  if (!control) {
+    report.participants = [checkPlace(view.frameId, 'a', base, false)];
+    for (const [name, id] of Object.entries(neighbors)) {
+      report.participants.push(checkPlace(view.frameId, id, destinations[name], false));
+    }
+  }
   const surface = host.querySelector('canvas').parentElement;
   surface.addEventListener('pointerdown', () => (pressed = engine.getStats().frameId), true);
   for (const [type, name] of [
     ['pointermove', 'preview'],
-    ['pointerup', 'move'],
+    ['pointerup', operation],
   ]) {
     surface.addEventListener(
       type,
@@ -383,8 +475,8 @@ export async function open(profile) {
     },
     async moved(last) {
       armed = false;
-      const row = await accept('move');
-      lines().drags.at(-1).move = row;
+      const row = await accept(operation);
+      lines().drags.at(-1)[operation] = row;
       if (last) {
         await quiet('moved-' + lane);
         checkedFrame = row.first.frameId;
@@ -410,12 +502,16 @@ export async function open(profile) {
         probe.finish();
       }
       for (let i = 0; i < warm + samples; i++) {
-        command('move', () => editor().move('a', destination()));
-        const move = await accept('move');
+        command(operation, () =>
+          swapping
+            ? editor().swap('a', neighbors[lane], revision)
+            : editor().move('a', destination()),
+        );
+        const edit = await accept(operation);
         if (i === warm + samples - 1) {
           await turn();
         }
-        lines().commands.push({ move, undo: await undo() });
+        lines().commands.push({ [operation]: edit, undo: await undo() });
       }
       lane = undefined;
     },
