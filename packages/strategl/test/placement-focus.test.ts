@@ -1,8 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import {
-  attachAccessibility,
-  attachRuntimeAccessibility,
-} from '../src/interaction/accessibility.js';
+import { attachRuntimeAccessibility } from '../src/interaction/accessibility.js';
 import {
   createInteractionControllerWithLifetime,
   type InteractionPresentation,
@@ -617,7 +614,7 @@ it('refits both chunks for directional navigation attached between a swap and it
   controller.setFocus('n55');
   const attach = () => {
     const element = new Element();
-    const handle = attachAccessibility(element as unknown as HTMLElement, {
+    const handle = attachRuntimeAccessibility(element as unknown as HTMLElement, {
       controller,
       camera: plan,
     });
