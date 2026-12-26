@@ -761,6 +761,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
 
   function clearIfCurrent(hoverToken: number | undefined, hoverSample: number | undefined): void {
     if (
+      !disposed &&
       pointer &&
       hoverToken !== undefined &&
       pointer.hoverToken === hoverToken &&
@@ -784,7 +785,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
           () => pointer!.interrupt(),
           () => clearIfCurrent(hoverToken, hoverSample),
         );
-      } else {
+      } else if (!disposed) {
         pointer?.clearHover();
       }
     }

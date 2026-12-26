@@ -385,6 +385,9 @@ it('computes cold non-LOD focusTargetInfo across cross-chunk moves, pre-commit p
 
   // Stage and accept move without committing the frame yet (previousPlacement active).
   const draft = state.move('n0', farSlot!);
+  if (typeof draft === 'string') {
+    throw new Error(draft);
+  }
   const rank = accept(draft, presentation);
   expect(index.entityChunks[rank]!).toBeGreaterThan(baseMaxChunk);
   expect(index.fragmentMaxChunk[0]!).toBeGreaterThanOrEqual(index.entityChunks[rank]!);
@@ -430,4 +433,113 @@ it('computes cold non-LOD focusTargetInfo across cross-chunk moves, pre-commit p
     false,
   );
   expect(coldReopenedN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: count, setSize: count });
+
+  // Undo cross-chunk move and verify pre-commit and post-commit cold focusTargetInfo on restore.
+  const undoDraft = state.undo(draft.transaction);
+  accept(undoDraft, presentation);
+  const preRestoreN0 = focusTargetInfo(index, controller.getTarget('n0')!, false);
+  expect(preRestoreN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: count, setSize: count });
+  expect(presentation.prepare(undefined)).not.toBe(false);
+  presentation.commit();
+  const postRestoreN0 = focusTargetInfo(index, controller.getTarget('n0')!, false);
+  expect(postRestoreN0).toMatchObject({ kind: 'node', id: 'n0', posInSet: 1, setSize: count });
+});
+
+it('honors index.previousPlacement in buildFocusTraversal before commit and updates on move', () => {
+  const count = 100;
+  const graph = layoutGraph(
+    { containers: [root], nodes: units(count), landmarks: [], edges: [] },
+    { minFreeSlots: count },
+  );
+  const { geometry, state, accept } = install(graph);
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: geometry.snapshot, validatedTargets: geometry.targets, interaction: {} },
+    () => true,
+  );
+  const index = getControllerTargetIndex(controller)!;
+  if (index.storage !== 'snapshot') {
+    throw new Error('Expected snapshot target index');
+  }
+  const camera = { mode: 'plan' as const, centerU: 0, centerV: 0 };
+  const baseline = buildFocusTraversal(index);
+  const initialLast = baseline.byOrder(null, 'End');
+  const initialRightOfN0 = baseline.byDirection('n0', 'ArrowRight', camera);
+  expect(initialLast).not.toBe('n0');
+  expect(initialRightOfN0).not.toBeNull();
+  expect(initialRightOfN0).not.toBe('n0');
+
+  const bounds = controller.getTarget(root.id)!.bounds;
+  let farSlot: { explicitContainerId: string; localU: number; localV: number } | undefined;
+  for (let localV = Math.floor(bounds.maxV - bounds.minV) - 1; localV >= 1 && !farSlot; localV--) {
+    for (
+      let localU = Math.floor(bounds.maxU - bounds.minU) - 1;
+      localU >= 1 && !farSlot;
+      localU--
+    ) {
+      const candidate = { explicitContainerId: root.id, localU, localV };
+      if (typeof state.move('n0', candidate) !== 'string') {
+        farSlot = candidate;
+      }
+    }
+  }
+  expect(farSlot).toBeDefined();
+
+  // Stage and accept move without committing the frame (previousPlacement active).
+  const draft = state.move('n0', farSlot!);
+  if (typeof draft === 'string') {
+    throw new Error(draft);
+  }
+  const rank = accept(draft, presentation);
+  const preTraversal = buildFocusTraversal(index);
+  expect(preTraversal.info('n0', false)).toMatchObject({
+    kind: 'node',
+    id: 'n0',
+    posInSet: 1,
+    setSize: count,
+  });
+  expect(preTraversal.byOrder(root.id, ']')).toBe('n0');
+  expect(preTraversal.byOrder(null, 'End')).toBe(initialLast);
+  expect(preTraversal.byDirection('n0', 'ArrowRight', camera)).toBe(initialRightOfN0);
+
+  // Commit frame and advance the traversal built during previousPlacement via move(rank).
+  expect(presentation.prepare(undefined)).not.toBe(false);
+  presentation.commit();
+  preTraversal.move!(rank);
+  const freshPost = buildFocusTraversal(index);
+  expect(preTraversal.info('n0', false)).toMatchObject({
+    kind: 'node',
+    id: 'n0',
+    posInSet: count,
+    setSize: count,
+  });
+  expect(preTraversal.byOrder(null, 'End')).toBe('n0');
+  expect(preTraversal.byOrder(root.id, ']')).toBe(freshPost.byOrder(root.id, ']'));
+  expect(preTraversal.byDirection('n0', 'ArrowLeft', camera)).toBe(
+    freshPost.byDirection('n0', 'ArrowLeft', camera),
+  );
+  expect(preTraversal.byDirection('n0', 'ArrowUp', camera)).toBe(
+    freshPost.byDirection('n0', 'ArrowUp', camera),
+  );
+
+  // Undo and verify pre-commit buildFocusTraversal keeps farSlot until commit.
+  const undoDraft = state.undo(draft.transaction);
+  accept(undoDraft, presentation);
+  const preUndoTraversal = buildFocusTraversal(index);
+  expect(preUndoTraversal.info('n0', false)).toMatchObject({
+    kind: 'node',
+    id: 'n0',
+    posInSet: count,
+    setSize: count,
+  });
+  expect(preUndoTraversal.byOrder(null, 'End')).toBe('n0');
+  expect(presentation.prepare(undefined)).not.toBe(false);
+  presentation.commit();
+  preUndoTraversal.move!(rank);
+  expect(preUndoTraversal.info('n0', false)).toMatchObject({
+    kind: 'node',
+    id: 'n0',
+    posInSet: 1,
+    setSize: count,
+  });
+  expect(preUndoTraversal.byOrder(root.id, ']')).toBe('n0');
 });

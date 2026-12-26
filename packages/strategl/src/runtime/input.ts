@@ -666,6 +666,9 @@ export function attachRuntimeInput(
       }
     },
     clearHover() {
+      if (disposed) {
+        return;
+      }
       const intent = ++hover.revision;
       const hoverToken = intent - generation;
       const clearToken = pointerClears;
@@ -873,6 +876,7 @@ export function attachRuntimeInput(
       previewSample = -1;
       if (clearPointer) {
         pointerClears++;
+        hoverSample++;
         pointerKnown = false;
         settledHoverSample = hoverSample;
         hover.pending = false;

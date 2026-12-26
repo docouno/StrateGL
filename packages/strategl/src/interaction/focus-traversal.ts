@@ -681,6 +681,7 @@ interface SortedBranchMembers {
  */
 function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchMembers {
   const { snapshot, nodeCount } = index;
+  const previous = index.storage === 'snapshot' ? index.previousPlacement : undefined;
   const { count, containerCount } = slots;
   const objectCount = count - containerCount;
   const branchEntityStarts = new Uint32Array(containerCount + 1);
@@ -736,6 +737,13 @@ function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchM
     if (index.view && ci !== lastChunk) {
       assertChunkAttached(index, ci);
       lastChunk = ci;
+    }
+    if (previous !== undefined && rank === previous.rank) {
+      const u = previous.bounds.minU;
+      const v = previous.bounds.minV;
+      eU[i] = u === 0 ? 0 : u;
+      eV[i] = v === 0 ? 0 : v;
+      continue;
     }
     const chunk = snapshot.chunks[ci]!;
     const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
@@ -814,6 +822,7 @@ function buildFocusPreorder(
   const { roots, childContainerStarts, childContainers, branchEntityStarts, branchEntities } =
     sortBranchMembers(index, slots);
   const { snapshot, nodeCount } = index;
+  const previous = index.storage === 'snapshot' ? index.previousPlacement : undefined;
   const { count, containerCount } = slots;
   const objectCount = count - containerCount;
 
@@ -879,6 +888,16 @@ function buildFocusPreorder(
         continue;
       }
       const rank = slots.resident(containerCount + slot) - index.containerCount;
+      if (previous !== undefined && rank === previous.rank) {
+        const { minU, maxU, minV, maxV, minZ, maxHeightZ } = previous.bounds;
+        writeEntry(
+          containerCount + slot,
+          minU + (maxU - minU) * 0.5,
+          minV + (maxV - minV) * 0.5,
+          minZ + (maxHeightZ - minZ) * 0.5,
+        );
+        continue;
+      }
       const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
       const row = index.entityRows[rank]!;
       const cols = rank < nodeCount ? chunk.nodes : chunk.landmarks;

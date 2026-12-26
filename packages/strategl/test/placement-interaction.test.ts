@@ -818,14 +818,38 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     throw new Error('Expected node hit');
   }
 
+  const bgHit = pick({
+    world,
+    camera,
+    snapshot: geometry.snapshot,
+    index: geometry.index,
+    xCss: 1,
+    yCss: 1,
+  });
+  if (bgHit.kind !== 'background') {
+    throw new Error('Expected background hit');
+  }
+
+  function recordWithSettle(
+    getController: () => ReturnType<typeof createInteractionControllerWithLifetime>['controller'],
+    log: (readonly [string | null | undefined, string | undefined])[],
+  ) {
+    return (id: string | null | undefined, settle?: string): void => {
+      log.push([id, settle]);
+      if (settle === 'always' || settle === 'sync' || settle === 'ack') {
+        getNativeInput(getController()).hover.pending = false;
+      }
+    };
+  }
+
   // Case A: stale non-pointer controlled applyHoverHit hits recoverHover,
-  // decrementing queuedControlledHovers and clearing the recorded proposal.
+  // clearing recordedHoverProposal and resetting hover once.
   // Queue a second throwing onSelectionChange behind the stale hover in the SAME drain()
-  // so that missing `queuedControlledHovers--` in recoverHover leaks into drainFailed cleanup
+  // so missing recordedHoverProposal cleanup in recoverHover leaks into drainFailed
   // and triggers a spurious second recordHover(undefined).
   let hitCurrent = true;
   let selectionCallsA = 0;
-  const recordedA: (string | null | undefined)[] = [];
+  const recordedA: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsA: (string | null)[] = [];
   let queuedA = false;
   const a = createInteractionControllerWithLifetime(
@@ -849,7 +873,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     },
     () => true,
     () => hitCurrent,
-    (id) => recordedA.push(id),
+    recordWithSettle(() => a.controller, recordedA),
   );
   getNativeInput(a.controller).hover.pending = true;
   a.controller.subscribe(() => {
@@ -863,11 +887,14 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   expect(queuedA).toBe(true);
   expect(selectionCallsA).toBe(2);
   expect(hoverCallsA).toEqual([]);
-  expect(recordedA).toEqual(['0', undefined]);
+  expect(recordedA).toEqual([
+    ['0', 'always'],
+    [undefined, undefined],
+  ]);
 
   // Case B: a throwing earlier event in drain drops a queued non-pointer controlled hover
-  // and resets recorded hover via queuedControlledHovers > 0.
-  const recordedB: (string | null | undefined)[] = [];
+  // and resets recorded hover via recordedHoverProposal ownership.
+  const recordedB: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsB: (string | null)[] = [];
   let queuedB = false;
   const b = createInteractionControllerWithLifetime(
@@ -886,7 +913,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     },
     () => true,
     () => true,
-    (id) => recordedB.push(id),
+    recordWithSettle(() => b.controller, recordedB),
   );
   getNativeInput(b.controller).hover.pending = true;
   b.controller.subscribe(() => {
@@ -898,11 +925,14 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   expect(() => b.controller.select('0')).toThrow('selection boom');
   expect(queuedB).toBe(true);
   expect(hoverCallsB).toEqual([]);
-  expect(recordedB).toEqual(['1', undefined]);
+  expect(recordedB).toEqual([
+    ['1', 'always'],
+    [undefined, undefined],
+  ]);
 
   // Case C: an unrecorded programmatic hover (hoverInput.pending === false) dropped by a throwing
   // drain must NOT reset recordHover(undefined) and wipe an unrelated stationary proposed target.
-  const recordedC: (string | null | undefined)[] = [];
+  const recordedC: (readonly [string | null | undefined, string | undefined])[] = [];
   let queuedC = false;
   const c = createInteractionControllerWithLifetime(
     {
@@ -918,7 +948,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     },
     () => true,
     () => true,
-    (id) => recordedC.push(id),
+    recordWithSettle(() => c.controller, recordedC),
   );
   c.controller.subscribe(() => {
     if (!queuedC) {
@@ -932,7 +962,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
 
   // Case D: a recorded programmatic hover superseded by sync({ hover: '1' }) before a throwing
   // drain must NOT reset recordHover(undefined) and wipe the newly synced '1'.
-  const recordedD: (string | null | undefined)[] = [];
+  const recordedD: (readonly [string | null | undefined, string | undefined])[] = [];
   let queuedD = false;
   const d = createInteractionControllerWithLifetime(
     {
@@ -948,7 +978,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     },
     () => true,
     () => true,
-    (id) => recordedD.push(id),
+    recordWithSettle(() => d.controller, recordedD),
   );
   getNativeInput(d.controller).hover.pending = true;
   d.controller.subscribe(() => {
@@ -960,11 +990,14 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   });
   expect(() => d.controller.select('0')).toThrow('selection boom D');
   expect(queuedD).toBe(true);
-  expect(recordedD).toEqual(['0', '1']);
+  expect(recordedD).toEqual([
+    ['0', 'always'],
+    ['1', 'sync'],
+  ]);
 
   // Case E: a stale programmatic applyHoverHit superseded by a pointer setHover('1', 'pointer')
   // must NOT call recordHover(undefined) from recoverHover and clobber the newer pointer proposal.
-  const recordedE: (string | null | undefined)[] = [];
+  const recordedE: (readonly [string | null | undefined, string | undefined])[] = [];
   const hoverCallsE: (string | null)[] = [];
   let hitCurrentE = true;
   let queuedE = false;
@@ -982,7 +1015,7 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
     },
     () => true,
     () => hitCurrentE,
-    (id) => recordedE.push(id),
+    recordWithSettle(() => e.controller, recordedE),
   );
   getNativeInput(e.controller).hover.pending = true;
   e.controller.subscribe(() => {
@@ -995,6 +1028,245 @@ test('resets recorded hover when a queued non-pointer controlled hover recovers 
   });
   e.controller.select('0');
   expect(queuedE).toBe(true);
-  expect(recordedE).toEqual(['0', '1']);
+  expect(recordedE).toEqual([
+    ['0', 'always'],
+    ['1', 'always'],
+  ]);
   expect(hoverCallsE).toEqual(['1']);
+
+  // Case F: unchanged sync({ hover: null }) after a recorded programmatic hover (which already
+  // cleared hoverInput.pending = false via 'always') must still take ownership of
+  // recordedHoverProposal, call recordHover(null, 'ack'), and prevent drainFailed from resetting.
+  const recordedF: (readonly [string | null | undefined, string | undefined])[] = [];
+  let queuedF = false;
+  const f = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom F');
+        },
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => f.controller, recordedF),
+  );
+  getNativeInput(f.controller).hover.pending = true;
+  f.controller.subscribe(() => {
+    if (!queuedF) {
+      queuedF = true;
+      f.controller.setHover('0', 'programmatic');
+      expect(getNativeInput(f.controller).hover.pending).toBe(false);
+      f.controller.sync({ hover: null });
+    }
+  });
+  expect(() => f.controller.select('0')).toThrow('selection boom F');
+  expect(queuedF).toBe(true);
+  expect(recordedF).toEqual([
+    ['0', 'always'],
+    [null, 'ack'],
+  ]);
+
+  // Case G1: stale programmatic applyHoverHit superseded by a second programmatic setHover('1')
+  // after hover.pending became false must transfer recordedHoverProposal so recoverHover(event0)
+  // does not emit recordHover(undefined).
+  const recordedG1: (readonly [string | null | undefined, string | undefined])[] = [];
+  const hoverCallsG1: (string | null)[] = [];
+  let hitCurrentG1 = true;
+  let queuedG1 = false;
+  const g1 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {},
+        onHoverChange(event) {
+          hoverCallsG1.push(event.next?.id ?? null);
+        },
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => hitCurrentG1,
+    recordWithSettle(() => g1.controller, recordedG1),
+  );
+  getNativeInput(g1.controller).hover.pending = true;
+  g1.controller.subscribe(() => {
+    if (!queuedG1) {
+      queuedG1 = true;
+      g1.controller.applyHoverHit(hit0, 'programmatic');
+      expect(getNativeInput(g1.controller).hover.pending).toBe(false);
+      hitCurrentG1 = false;
+      g1.controller.setHover('1', 'programmatic');
+    }
+  });
+  g1.controller.select('0');
+  expect(queuedG1).toBe(true);
+  expect(recordedG1).toEqual([
+    ['0', 'always'],
+    ['1', 'always'],
+  ]);
+  expect(hoverCallsG1).toEqual(['1']);
+
+  // Case G2: recorded programmatic hover followed by no-op programmatic setHover(null) before
+  // a throwing drain must clear recordedHoverProposal and record [null, 'always'] without a
+  // trailing drainFailed reset.
+  const recordedG2: (readonly [string | null | undefined, string | undefined])[] = [];
+  let queuedG2 = false;
+  const g2 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom G2');
+        },
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => g2.controller, recordedG2),
+  );
+  getNativeInput(g2.controller).hover.pending = true;
+  g2.controller.subscribe(() => {
+    if (!queuedG2) {
+      queuedG2 = true;
+      g2.controller.setHover('0', 'programmatic');
+      expect(getNativeInput(g2.controller).hover.pending).toBe(false);
+      g2.controller.setHover(null, 'programmatic');
+    }
+  });
+  expect(() => g2.controller.select('0')).toThrow('selection boom G2');
+  expect(queuedG2).toBe(true);
+  expect(recordedG2).toEqual([
+    ['0', 'always'],
+    [null, 'always'],
+  ]);
+
+  // Case H: presentation.commit() with a confirming frame.hit matching current hoveredId (null)
+  // must clear pendingHoverProposal so a superseded queued pointer proposal is neither delivered
+  // nor reset by a subsequent throwing drain.
+  const recordedH1: (readonly [string | null | undefined, string | undefined])[] = [];
+  const hoverCallsH1: (string | null)[] = [];
+  let queuedH1 = false;
+  const h1 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {},
+        onHoverChange(event) {
+          hoverCallsH1.push(event.next?.id ?? null);
+        },
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => h1.controller, recordedH1),
+  );
+  h1.controller.subscribe(() => {
+    if (!queuedH1) {
+      queuedH1 = true;
+      h1.controller.setHover('1', 'pointer');
+      expect(h1.presentation.prepare(undefined, bgHit)).not.toBe(false);
+      h1.presentation.commit();
+    }
+  });
+  h1.controller.select('0');
+  expect(queuedH1).toBe(true);
+  expect(hoverCallsH1).toEqual([]);
+  expect(recordedH1).toEqual([
+    ['1', 'always'],
+    [null, 'frame'],
+  ]);
+
+  const recordedH2: (readonly [string | null | undefined, string | undefined])[] = [];
+  let queuedH2 = false;
+  const h2 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {
+          throw new Error('selection boom H2');
+        },
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => h2.controller, recordedH2),
+  );
+  h2.controller.subscribe(() => {
+    if (!queuedH2) {
+      queuedH2 = true;
+      h2.controller.setHover('1', 'pointer');
+      expect(h2.presentation.prepare(undefined, bgHit)).not.toBe(false);
+      h2.presentation.commit();
+    }
+  });
+  expect(() => h2.controller.select('0')).toThrow('selection boom H2');
+  expect(queuedH2).toBe(true);
+  expect(recordedH2).toEqual([
+    ['1', 'always'],
+    [null, 'frame'],
+  ]);
+
+  // Case I: resetEvents via clearListeners() leaves an unrecorded programmatic hover untouched
+  // while resetting a recorded programmatic hover once.
+  const recordedI1: (readonly [string | null | undefined, string | undefined])[] = [];
+  const i1 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {},
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => i1.controller, recordedI1),
+  );
+  i1.controller.subscribe(() => {
+    i1.controller.setHover('1', 'programmatic');
+    i1.clearListeners();
+  });
+  i1.controller.select('0');
+  expect(recordedI1).toEqual([]);
+
+  const recordedI2: (readonly [string | null | undefined, string | undefined])[] = [];
+  const i2 = createInteractionControllerWithLifetime(
+    {
+      snapshot: geometry.snapshot,
+      interaction: {
+        hover: null,
+        onSelectionChange() {},
+        onHoverChange() {},
+      },
+      validatedTargets: geometry.targets,
+    },
+    () => true,
+    () => true,
+    recordWithSettle(() => i2.controller, recordedI2),
+  );
+  getNativeInput(i2.controller).hover.pending = true;
+  i2.controller.subscribe(() => {
+    i2.controller.setHover('1', 'programmatic');
+    i2.clearListeners();
+  });
+  i2.controller.select('0');
+  expect(recordedI2).toEqual([
+    ['1', 'always'],
+    [undefined, undefined],
+  ]);
 });
