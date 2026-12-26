@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
-import { attachRuntimeAccessibility } from '../src/interaction/accessibility.js';
+import {
+  attachAccessibility,
+  attachRuntimeAccessibility,
+} from '../src/interaction/accessibility.js';
 import {
   createInteractionControllerWithLifetime,
   type InteractionPresentation,
@@ -597,3 +600,44 @@ it.each([false, true])(
     handle.dispose();
   },
 );
+
+it('refits both chunks for directional navigation attached between a swap and its frame', () => {
+  const graph = layoutGraph({ containers: [root], nodes: units(81), landmarks: [], edges: [] });
+  const { geometry, state, accept } = install(graph);
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: geometry.snapshot, validatedTargets: geometry.targets, interaction: {} },
+    () => true,
+  );
+  function frame() {
+    presentation.prepare(undefined);
+    presentation.commit();
+    presentation.flush();
+  }
+  frame();
+  controller.setFocus('n55');
+  const attach = () => {
+    const element = new Element();
+    const handle = attachAccessibility(element as unknown as HTMLElement, {
+      controller,
+      camera: plan,
+    });
+    return { element, handle };
+  };
+  const draft = state.swap('n80', 'n0', 0);
+  if (typeof draft === 'string') {
+    throw new Error(draft);
+  }
+  accept(draft, presentation);
+  const pending = attach();
+  frame();
+  pending.element.key('ArrowDown');
+  expect(controller.focusedId).toBe('n0');
+  pending.handle.dispose();
+  controller.setFocus('n55');
+  accept(state.undo(draft.transaction), presentation);
+  const undo = attach();
+  frame();
+  undo.element.key('ArrowDown');
+  expect(controller.focusedId).toBe('n80');
+  undo.handle.dispose();
+});

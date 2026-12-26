@@ -318,10 +318,12 @@ export function buildFocusSpatialTree(
     groups: groups.rows,
     position: editable.position,
     move(changes) {
-      // A swap uses exactly the same two chunk paths in reverse.
+      // A traversal built after acceptance can already group the old centers
+      // by the new chunks. Both participants still need a refit on presentation.
       const first = changes[0]!.entry;
+      const second = changes[1];
       let from = groups.leaves[first]!;
-      let to = groups.byChunk[editable.chunk(first)]!;
+      let to = second ? groups.leaves[second.entry]! : groups.byChunk[editable.chunk(first)]!;
       for (const { entry } of changes) {
         const source = groups.leaves[entry]!;
         const destination = groups.byChunk[editable.chunk(entry)]!;
