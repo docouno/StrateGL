@@ -353,7 +353,6 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       const owner = editor;
       const revision = model.revision;
       const invalid = () =>
-        current() &&
         host.ready() &&
         current() &&
         owner === editor &&

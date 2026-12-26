@@ -538,6 +538,72 @@ test('keeps the last undo on policy refusal and stops at the callback replacing 
   expect(result.after).toEqual(result.before);
 });
 
+test('does not clear a newer preview after the callback reopens a cleared scene', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options, previews } = window.placementLab;
+    let reopened = false;
+    const placement: typeof options = {
+      ...options,
+      onPreview(preview) {
+        previews.push(preview);
+        if (!reopened && preview?.reason === 'cancelled') {
+          reopened = true;
+          engine.setScene(null);
+          engine.setScene(scene, { placement });
+          step();
+          engine.placement!.begin('n1');
+        }
+      },
+    };
+    engine.setScene(scene, { placement });
+    step();
+  });
+  await begin(page);
+  const to = await point(page, 3.5, 1.5);
+  await page.mouse.move(to.x, to.y);
+  await step(page);
+  expect((await snapshot(page)).preview?.swap).toEqual(pair);
+  await page.evaluate(() => window.runtimeLab.engine.placement!.cancel());
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({
+    ...original,
+    last: { nodeId: 'n0', reason: 'cancelled' },
+    preview: { nodeId: 'n1', reason: 'outside' },
+  });
+  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.cancel())).toBe(true);
+  expect((await snapshot(page)).preview).toBeNull();
+});
+
+test('withholds both arrows in the first frame that covers only the pointer', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  const before = await markers(page);
+  await drag(page, from, { x: to.x + 15, y: to.y + 15 });
+  expect((await snapshot(page)).preview?.swap).toEqual(pair);
+  await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { x, y } = engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+    engine.setPreviews([
+      {
+        key: 'card',
+        specimenId: engine.specimens[0]!.id,
+        mode: 'plan',
+        rectCss: { x: x + 12, y: y + 12, width: 6, height: 6 },
+      },
+    ]);
+  });
+  await step(page);
+  expect(await markers(page)).toEqual(before);
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+});
+
 test('rejects a swap if the last callback swaps out the installation under the pointer', async ({
   page,
 }) => {

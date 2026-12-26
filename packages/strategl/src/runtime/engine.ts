@@ -724,6 +724,9 @@ export function installEngine(
   function explicitScene(): ExplicitSceneBinding | undefined {
     return scene?.kind === 'explicit' ? scene : undefined;
   }
+  // A clear and reopen replaces the input adapter. A deferred notification
+  // from that adapter must still observe any more recent preview.
+  const placementPreview = { revision: 0 };
   const placement = createPlacementRuntime({
     scene: explicitScene,
     // A draw can be interrupted between committing the moved row and updating
@@ -1508,7 +1511,7 @@ export function installEngine(
     frameCamera.heightCss = camera.heightCss;
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
-    frameGesture = input?.placement.revision ?? 0;
+    frameGesture = placementPreview.revision;
     frameCache = cache?.revision;
     frameDebug = debug;
     framePreviews = previewRevision;
@@ -1538,7 +1541,7 @@ export function installEngine(
       camera.heightCss === frameCamera.heightCss &&
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
-      frameGesture === (input?.placement.revision ?? 0) &&
+      frameGesture === placementPreview.revision &&
       cache?.revision === frameCache &&
       debug === frameDebug &&
       previewRevision === framePreviews &&
@@ -3275,6 +3278,7 @@ export function installEngine(
               return true;
             },
             allow: placement.allow,
+            preview: placementPreview,
             allowSwap: placement.allowSwap,
             swap: placement.swap,
             move: placement.move,

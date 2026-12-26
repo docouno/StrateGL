@@ -129,6 +129,7 @@ function mountInput(
       directDetail: () => 'full',
       previewsReady: () => true,
       allow: runtime.allow,
+      preview: { revision: 0 },
       allowSwap: runtime.allowSwap,
       swap: runtime.swap,
       move: runtime.move,
@@ -490,6 +491,46 @@ it.each([true, false])(
     expect(input.active).toBe(false);
     expect(frame()).toBe(0);
     expect(editor.revision).toBe(0);
+  },
+);
+
+it.each(['drag', 'armed', 'choice', 'release'] as const)(
+  'checks the hit between permission callbacks during %s',
+  (phase) => {
+    const policy = vi.fn(() => true);
+    const { host, press, editor, input, frame, events } = exchangeInput(policy);
+    const arm = phase === 'armed' || phase === 'choice';
+    const drag = arm ? undefined : press(210, 210)!;
+    if (arm) {
+      expect(editor.begin('n0')).toEqual({ ok: true });
+    }
+    if (phase === 'release') {
+      drag!.move(330, 210, true);
+      frame();
+      policy.mockClear();
+    }
+    host.canMove = (id) => {
+      if (id === 'n1') {
+        host.visible = false;
+      }
+      return true;
+    };
+    if (phase === 'armed') {
+      input.hover(330, 210, true);
+    } else if (phase === 'choice') {
+      press(330, 210);
+    } else if (phase === 'release') {
+      drag!.release(330, 210, true, drag!.captureRelease());
+    } else {
+      drag!.move(330, 210, true);
+    }
+    expect(policy).not.toHaveBeenCalled();
+    expect(input.active).toBe(false);
+    expect(frame()).toBe(0);
+    expect(editor.revision).toBe(0);
+    if (phase !== 'release') {
+      expect(events.some((p) => p && p !== 'change' && p.swap)).toBe(false);
+    }
   },
 );
 
@@ -1188,6 +1229,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
         directDetail: () => 'full',
         previewsReady: () => true,
         allow: runtime.allow,
+        preview: { revision: 0 },
         allowSwap: runtime.allowSwap,
         swap: runtime.swap,
         move: runtime.move,
@@ -1789,6 +1831,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
       directDetail: () => 'full',
       previewsReady: () => true,
       allow: pinnedRuntime.allow,
+      preview: { revision: 0 },
       allowSwap: pinnedRuntime.allowSwap,
       swap: pinnedRuntime.swap,
       move: pinnedRuntime.move,
@@ -1984,6 +2027,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           directDetail: () => 'full',
           previewsReady: () => true,
           allow: runtime.allow,
+          preview: { revision: 0 },
           allowSwap: runtime.allowSwap,
           swap: runtime.swap,
           move: runtime.move,
@@ -2222,6 +2266,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           directDetail: () => 'full',
           previewsReady: () => true,
           allow: runtime.allow,
+          preview: { revision: 0 },
           allowSwap: runtime.allowSwap,
           swap: runtime.swap,
           move: runtime.move,

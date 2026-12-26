@@ -32,6 +32,7 @@ import { visibleNode, visibleSummaryBlocks } from './visibility.js';
 type Notice = (() => void) | undefined;
 
 export interface PlacementHost extends PlacementCommands {
+  readonly preview: { revision: number };
   scene(): ExplicitSceneBinding | undefined;
   regions(): RegionView | undefined;
   directDetail(): AssemblyDetail;
@@ -57,7 +58,12 @@ interface SurfaceInput {
     candidate: boolean,
     rect?: DOMRectReadOnly,
   ): ExposedPixel | null;
-  sample(x: number, y: number): SurfaceSample | null;
+  sample(
+    x: number,
+    y: number,
+    candidate?: CameraView,
+    detail?: AssemblyDetail,
+  ): SurfaceSample | null;
   owns(x: number, y: number, sample: SurfaceSample): boolean;
   remember(x: number, y: number): number;
   preview(deliver: () => void): void;
@@ -74,7 +80,6 @@ type MousePress = Pick<
 interface PlacementInput {
   readonly active: boolean;
   readonly token: number;
-  readonly revision: number;
   begin(nodeId: string): PlacementReason | null;
   press(event: MousePress, hit: PickResult, x: number, y: number): PointerAction | undefined;
   cancel(this: void): boolean;
@@ -251,7 +256,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   let gesture: Gesture | undefined;
   let moving: Gesture | undefined;
   let attempt = 0;
-  let revision = 0;
+  const { preview } = host;
   let overlay: ReturnType<typeof createPlacementOverlay> | undefined;
   let available = Infinity;
   let preparedBudget = Infinity;
@@ -302,8 +307,15 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     candidate = false,
     over?: SurfaceSample,
   ): boolean {
+    // A specimen or a new detail cut may cover the pointer while leaving
+    // both silhouettes and their direction marks otherwise visible.
+    if (candidate) {
+      over = input.sample(s.x!, s.y!, s.camera, detail) ?? undefined;
+    }
     const target = pair[1].from.slot;
     return (
+      over?.hit.kind === 'node' &&
+      over.hit.id === pair[1].nodeId &&
       participantVisible(
         input,
         s,
@@ -315,8 +327,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         pair[1].nodeId,
         over,
       ) &&
-      targetVisible(s, target, stillCurrent, candidate, over?.rect, s.origin) &&
-      targetVisible(s, s.from.slot, stillCurrent, candidate, over?.rect, s.model.world(target))
+      targetVisible(s, target, stillCurrent, candidate, over.rect, s.origin) &&
+      targetVisible(s, s.from.slot, stillCurrent, candidate, over.rect, s.model.world(target))
     );
   }
 
@@ -415,11 +427,29 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
 
   // Physical checks are repeated for stationary pointers and on release.
   // Ask the host only for new input and at the final publication barrier.
-  function propose(s: Gesture, next: Destination, stillCurrent: () => boolean): Destination {
-    if (next.swap && !host.allowSwap(next.swap, stillCurrent)) {
-      return { target: next.target, reason: 'denied' };
+  function propose(
+    s: Gesture,
+    next: Destination,
+    over: SurfaceSample | null,
+    stillCurrent: () => boolean,
+  ): Destination {
+    if (!next.swap) {
+      return next;
     }
-    return next;
+    // A policy can move the host or cover the pointer without changing
+    // the installation. Do not ask the next policy about a stale hit.
+    let lost = false;
+    const permitted = host.allowSwap(next.swap, () => {
+      if (!stillCurrent()) {
+        return false;
+      }
+      lost = !input.owns(s.x!, s.y!, over!) || !host.previewsReady();
+      return !lost && stillCurrent();
+    });
+    if (lost && stillCurrent()) {
+      finish(s, 'cancelled');
+    }
+    return permitted ? next : { target: next.target, reason: 'denied' };
   }
 
   function matches(intent: Destination, hit: Destination) {
@@ -487,7 +517,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       reason: next.reason,
     });
     s.shown = undefined;
-    revision++;
+    preview.revision++;
     host.invalidate();
     return current(s) ? report(s) : false;
   }
@@ -502,7 +532,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     }
     gesture = prepared = invalid = undefined;
     preparedIntent = undefined;
-    const token = s.intent ? ++revision : revision;
+    const token = s.intent ? ++preview.revision : preview.revision;
     if (s.pointer !== undefined) {
       input.abandon(s.pointer);
     }
@@ -515,7 +545,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         ? Object.freeze({ ...s.intent, reason, swap: null })
         : undefined;
     return () => {
-      if (token !== revision) {
+      if (token !== preview.revision) {
         return;
       }
       let failed = false;
@@ -528,7 +558,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         failed = true;
         primary = error;
       }
-      if (token === revision) {
+      if (token === preview.revision) {
         try {
           input.preview(() => notify(null));
         } catch (error) {
@@ -674,11 +704,14 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const drop = {
         current(final: boolean) {
-          if (!final) {
+          if (!final && !intent.swap) {
             return stillShown();
           }
           if (!stillShown() || !input.owns(s.x!, s.y!, release)) {
             return false;
+          }
+          if (!final) {
+            return host.previewsReady() && stillShown();
           }
           const visible = intent.swap
             ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))
@@ -809,7 +842,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       return { over, notified: false, step };
     }
-    const proposed = propose(s, next, stillStep);
+    const proposed = propose(s, next, over, stillStep);
     if (!stillStep()) {
       return;
     }
@@ -868,7 +901,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (s.shown?.swap && !sameDestination(s.shown, hit)) {
         s.shown = s.evaluated = undefined;
-        revision++;
+        preview.revision++;
         host.invalidate();
         return stillStep();
       }
@@ -901,7 +934,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       s.pointer = event.pointerId;
       const step = ++s.step;
       const stillStep = () => currentStep(s, step);
-      const initial = locate(s, { x, y, hit }, stillStep);
+      const pressed = { x, y, hit };
+      const initial = locate(s, pressed, stillStep);
       if (!stillStep()) {
         return;
       }
@@ -912,7 +946,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       // Authorize the pair once, then resample after every host callback
       // has returned. A free or blocked slot still checks just the source.
-      const proposed = propose(s, initial, stillStep);
+      s.x = event.clientX;
+      s.y = event.clientY;
+      const proposed = propose(s, initial, pressed, stillStep);
       if (!stillStep()) {
         return;
       }
@@ -926,8 +962,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return;
       }
       input.remember(event.clientX, event.clientY);
-      s.x = event.clientX;
-      s.y = event.clientY;
       const over = sample(s, event.clientX, event.clientY);
       if (!stillStep()) {
         return;
@@ -964,7 +998,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         return {
           token: s.token,
           step: s.step,
-          revision,
+          revision: preview.revision,
           shown: moving !== s && !!s.intent?.swap && s.shown === s.intent,
         };
       },
@@ -977,7 +1011,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           admission &&
           (admission.token !== s.token ||
             admission.step !== s.step ||
-            admission.revision !== revision)
+            admission.revision !== preview.revision)
         ) {
           finish(s, 'cancelled');
           return;
@@ -1013,7 +1047,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           s.intent!.swap &&
           (!admission?.shown ||
             before !== s.intent ||
-            admission.revision !== revision ||
+            admission.revision !== preview.revision ||
             s.shown !== before)
         ) {
           finish(s, 'unavailable');
@@ -1032,9 +1066,6 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     },
     get token() {
       return gesture ? gesture.token : 0;
-    },
-    get revision() {
-      return revision;
     },
     begin,
     press,
@@ -1139,11 +1170,8 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
         const intent = s.intent;
         if (s.phase !== 'released' && s.x !== undefined && s.y !== undefined) {
           const step = s.step;
-          const hit = locate(
-            s,
-            sample(s, s.x, s.y),
-            () => currentStep(s, step) && s.intent === intent,
-          );
+          const over = sample(s, s.x, s.y);
+          const hit = locate(s, over, () => currentStep(s, step) && s.intent === intent);
           if (!current(s) || intent !== s.intent) {
             return;
           }
@@ -1153,7 +1181,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
                 finish(s, 'cancelled');
               } else {
                 s.resynced = true;
-                const proposed = propose(s, hit, () => currentStep(s, step) && s.intent === intent);
+                const proposed = propose(
+                  s,
+                  hit,
+                  over,
+                  () => currentStep(s, step) && s.intent === intent,
+                );
                 if (currentStep(s, step)) {
                   show(s, proposed);
                 }

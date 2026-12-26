@@ -522,17 +522,17 @@ export function attachRuntimeInput(
       pixel.marginY = marginY;
       return pixel;
     },
-    sample(clientX, clientY) {
+    sample(clientX, clientY, candidate, detail) {
       const owner = generation;
       const rect = surface.getBoundingClientRect();
-      if (!allowsPoint(clientX, clientY, rect)) {
+      if (!allowsPoint(clientX, clientY, rect, candidate)) {
         return null;
       }
       const { x, y } = local;
-      if (owner !== generation || !options.canResolve()) {
+      if (owner !== generation || (!candidate && !options.canResolve())) {
         return null;
       }
-      const hit = resolve('displayed', x, y);
+      const hit = resolve(candidate ? 'candidate' : 'displayed', x, y, undefined, detail);
       return hit && owner === generation ? { x, y, hit, rect } : null;
     },
     owns(x, y, sample) {
