@@ -169,9 +169,15 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
   }) => {
     await placementPage(page, { count: 4, swap: true });
     const from = await point(page, 1.5, 1.5);
-    const to = await point(page, 3.5, 1.5);
-    const third = await point(page, 5.5, 1.5);
-    for (const away of [true, false]) {
+    const edge = await point(page, 3, 1.5);
+    const to = { ...edge, x: edge.x + 1 };
+    // A two-pixel trip across the silhouette must cancel a pressed
+    // choice even though it never crosses the drag threshold.
+    for (const [via, accept] of [
+      [await point(page, 5.5, 1.5), false],
+      [{ ...edge, x: edge.x - 1 }, false],
+      [{ ...edge, x: edge.x + 2 }, true],
+    ] as const) {
       if (gesture === 'drag') {
         await drag(page, from, to);
       } else {
@@ -203,14 +209,16 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
           });
           canvas.parentElement!.dispatchEvent(event);
         },
-        { to, via: away ? third : { ...to, x: to.x + 1 }, held: gesture !== 'armed' },
+        { to, via, held: gesture !== 'armed' },
       );
       if (gesture === 'armed') {
         await page.mouse.down();
       }
       await page.mouse.up();
       await step(page);
-      expect(await snapshot(page)).toMatchObject(away ? { ...original, preview: null } : swapped);
+      expect(await snapshot(page), JSON.stringify(via)).toMatchObject(
+        accept ? swapped : { ...original, preview: null },
+      );
     }
   });
 }
