@@ -330,36 +330,33 @@ export function overlayRegionsScene(
   const cache = cacheMode === 'tight' ? tightCache : descriptor.cache;
   const variantBase = base + '/' + variantKey;
 
-  async function request<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T> {
-    signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      return await start();
-    } finally {
-      signal.removeEventListener('abort', onAbort);
-    }
-  }
-
   let loadCount = 0;
   const source: PyramidSource = {
     root,
-    loadPart(ref, signal) {
+    async loadPart(ref, signal) {
       loadCount++;
-      return request(signal, async () => {
-        const response = await fetch(variantBase + '/' + ref.partId + '.bin', {
-          signal,
-          cache: 'no-store',
-        });
-        const data = await readStreamBytes(response, signal, limits.maxBytes, ref.byteLength);
-        observe({ type: 'part', signal });
-        return data.buffer;
+      // The root signal spans the entire installation, including idle frames
+      // when no child reads or lookups can report that the map was cleared.
+      if (ref.partId === root.partId) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const response = await fetch(variantBase + '/' + ref.partId + '.bin', {
+        signal,
+        cache: 'no-store',
       });
+      const data = await readStreamBytes(response, signal, limits.maxBytes, ref.byteLength);
+      observe({ type: 'part', signal });
+      return data.buffer;
     },
     async locate(id, signal) {
       if (!ASSET_KEY.test(id)) {
         return null;
       }
-      const result = await request(signal, () =>
-        readStreamJson(variantBase + '/location/' + id + '.json', signal, limits.maxBytes, true),
+      const result = await readStreamJson(
+        variantBase + '/location/' + id + '.json',
+        signal,
+        limits.maxBytes,
+        true,
       );
       return result === undefined ? null : (result as PyramidLocation | null);
     },

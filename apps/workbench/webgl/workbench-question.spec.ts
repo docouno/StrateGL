@@ -489,15 +489,21 @@ test('persists card placement, orientation, size, external link action and colum
   await expect(lines(page)).not.toBeChecked();
   await expect(page.locator('.question-card a')).toHaveAttribute('rel', 'noopener noreferrer');
 
-  // Real benchmark launch suspends the question overlay once frames start, and Cancel restores it.
+  // The cancel control appears before the benchmark module has even loaded.
   const cancelBtn = page.getByRole('button', { name: 'Cancel' });
   await button(page, 'Run benchmark').click();
+  await page.waitForFunction(() => window.appTrace.frames.at(-1)?.stats.visibleInstances === 101);
+  await button(page, 'Performance and state').focus();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
   await expect(cancelBtn).toBeVisible();
   await expect(page.locator('.question-layer')).toHaveCount(0);
   await cancelBtn.click();
   await waitIdle(page);
   await waitHostReady(page);
   await expect(marker(page)).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.appTrace.engine!.highlightedTargetIds.length))
+    .toBe(48);
 });
 
 test('keeps live status mounted across drawer switches, supports denied storage, and suspends across benchmark', async ({
@@ -989,8 +995,29 @@ test('retries a failed index when linking the current selection from a group', a
   await waitHostReady(page);
 });
 
-for (const path of ['/host/groups/tag-review.json', '/location/bay-01.json', '.bin']) {
-  test('drops a late ' + path + ' response after full revocation', async ({ page }) => {
+for (const mode of ['plan', 'isometric']) {
+  test('retires open Details when an idle map is cleared in ' + mode, async ({ page }) => {
+    await enable(page, query.replace('mode=plan', 'mode=' + mode));
+    await button(page, 'Check deadlines · Details').click();
+    await expect(page.getByRole('dialog').locator('[data-target-id]')).toHaveCount(48);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    await page.waitForFunction(() => window.appTrace.engine!.getStats().idle);
+    await page.evaluate(() => window.appTrace.engine!.setScene(null));
+    await expect(page.locator('dialog,.question-layer,.question-tools,.question-live')).toHaveCount(
+      0,
+    );
+    await expect(button(page, 'Performance and state')).toContainText('MAP UNAVAILABLE');
+    await expect(button(page, 'Run benchmark')).toBeDisabled();
+  });
+}
+
+for (const [path, action] of [
+  ['/host/groups/tag-review.json', 'external clear'],
+  ['/host/groups/tag-review.json', 'full revocation'],
+  ['/location/bay-01.json', 'full revocation'],
+  ['.bin', 'full revocation'],
+] as const) {
+  test('drops a late ' + path + ' response after ' + action, async ({ page }) => {
     await enable(page);
     const held = await page.evaluateHandle((suffix) => {
       const read = window.fetch.bind(window);
@@ -1025,7 +1052,9 @@ for (const path of ['/host/groups/tag-review.json', '/location/bay-01.json', '.b
     }
     await held.evaluate((pending) => pending.received);
     const revoke = button(page, 'Revoke access');
-    if (path === '.bin') {
+    if (action === 'external clear') {
+      await page.evaluate(() => window.appTrace.engine!.setScene(null));
+    } else if (path === '.bin') {
       // Keep navigation pending through revocation, without a cancelling pointerdown.
       await revoke.evaluate((button: HTMLButtonElement) => button.click());
     } else {
