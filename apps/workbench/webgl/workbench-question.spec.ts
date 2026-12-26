@@ -1124,42 +1124,77 @@ for (const [preset, target] of [
   });
 }
 
-test('a rejected placement cannot restore a question revoked during installation', async ({
-  page,
-}) => {
-  await enable(page);
-  const reads = countOverlayNetwork(page);
-  await page.evaluate(() => {
-    const engine = window.appTrace.engine!;
-    const open = engine.setScene.bind(engine);
-    engine.setScene = () => {
-      engine.setScene = open;
-      const revoke = [...document.querySelectorAll('button')].find(
-        (button) => button.textContent === 'Revoke access',
-      )!;
-      revoke.click();
-      throw new Error('Rejected map');
-    };
+for (const failure of [
+  'placement',
+  'edition',
+  'descriptor',
+  'detachment',
+  'stale visit',
+] as const) {
+  test(`keeps access revoked after a failed ${failure}`, async ({ page }) => {
+    await enable(page);
+    const reads = countOverlayNetwork(page);
+    if (failure === 'placement' || failure === 'edition') {
+      await page.evaluate(() => {
+        const engine = window.appTrace.engine!;
+        const open = engine.setScene.bind(engine);
+        engine.setScene = () => {
+          engine.setScene = open;
+          const revoke = [...document.querySelectorAll('button')].find(
+            (button) => button.textContent === 'Revoke access',
+          )!;
+          revoke.click();
+          throw new Error('Rejected map');
+        };
+      });
+      if (failure === 'placement') {
+        await page.getByLabel('Scene preset').selectOption('placement');
+        await expect(page.getByRole('alert')).toContainText('Rejected map');
+      } else {
+        await button(page, 'V2').click();
+      }
+    } else {
+      await revokeOnGroupAbort(page);
+      if (failure === 'descriptor') {
+        await page.evaluate(() => {
+          const root = document.getElementById('overlay-regions-root')!;
+          const descriptor = JSON.parse(root.textContent) as { variants: Record<string, unknown> };
+          delete descriptor.variants['v2-all'];
+          root.textContent = JSON.stringify(descriptor);
+        });
+        await button(page, 'V2').click();
+      } else if (failure === 'stale visit') {
+        // Dispatch in the same task so focus cannot retire the old map first.
+        await button(page, 'V2').evaluate((next: HTMLButtonElement) => {
+          window.appTrace.engine!.setScene(null);
+          next.click();
+        });
+      } else {
+        await button(page, 'Center').evaluate((center: HTMLButtonElement) => {
+          window.appTrace.engine!.setScene(null);
+          // Check ownership on focus before the command can be removed.
+          center.focus();
+        });
+      }
+    }
+    await expect(page.getByLabel('Scene preset')).toHaveValue('overlay-regions');
+    await expect(button(page, 'Revoke access')).toBeDisabled();
+    await button(page, 'V1').click();
+    await button(page, 'Tight').click();
+    await expect(show(page)).toHaveCount(0);
+    await expect(button(page, 'Restore access')).toBeEnabled();
+    expect(
+      await page.evaluate(() => {
+        const engine = window.appTrace.engine!;
+        return [engine.getPresentedCamera(), engine.highlightedTargetIds, engine.pyramid];
+      }),
+    ).toEqual([null, [], null]);
+    expect(reads.parts).toEqual([]);
+    expect(reads.host).toEqual([]);
+    await button(page, 'Restore access').click();
+    await expect(marker(page)).toBeVisible();
   });
-  const preset = page.getByLabel('Scene preset');
-  await preset.selectOption('placement');
-  await expect(page.getByRole('alert')).toContainText('Rejected map');
-  await expect(preset).toHaveValue('overlay-regions');
-  await expect(button(page, 'Revoke access')).toBeDisabled();
-  await button(page, 'Tight').click();
-  await expect(show(page)).toHaveCount(0);
-  await expect(button(page, 'Restore access')).toBeEnabled();
-  expect(
-    await page.evaluate(() => {
-      const engine = window.appTrace.engine!;
-      return [engine.getPresentedCamera(), engine.highlightedTargetIds, engine.pyramid];
-    }),
-  ).toEqual([null, [], null]);
-  expect(reads.parts).toEqual([]);
-  expect(reads.host).toEqual([]);
-  await button(page, 'Restore access').click();
-  await expect(marker(page)).toBeVisible();
-});
+}
 
 test('revocation inside the outgoing group abort prevents the next edition from loading', async ({
   page,

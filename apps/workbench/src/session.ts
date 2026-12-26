@@ -508,30 +508,48 @@ export function openSession(
     watch?.stop();
   }
 
-  function withdrawOverlay() {
-    if (live() && engine.highlightedTargetIds.length) {
-      engine.setTargetHighlights([]);
-    }
-    if (!live()) {
+  function overlayRevoked() {
+    return source?.kind === 'precomputed' && source.state === 'revoked';
+  }
+
+  // Failure, external replacement and access revocation all release the
+  // same installation. A nested revocation owns the final state, even
+  // when both paths have already dropped their prepared source.
+  function releaseSource(outcome: 'revoked' | 'error' | 'unavailable', reason?: string) {
+    if (overlayRevoked()) {
       return;
     }
-    const { abort, watch } = detachOverlayHost(false);
+    const revoking = outcome === 'revoked';
+    if (revoking && live() && engine.highlightedTargetIds.length) {
+      engine.setTargetHighlights([]);
+    }
+    const { abort, watch } = detachOverlayHost(!!prepared && 'hostClient' in prepared);
     prepared = null;
-    publish({ kind: 'precomputed', state: 'revoked' });
+    const pendingState = revoking ? ({ kind: 'precomputed', state: 'revoked' } as const) : null;
+    const current = () => live() && !prepared && source === pendingState;
+    publish(pendingState);
     abort?.abort();
     watch?.stop();
-    if (live() && !prepared) {
-      cancellingSource = true;
-      try {
-        engine.setScene(null);
-      } catch {
-        // Still mark the HUD unavailable when an abort listener throws.
-      } finally {
-        cancellingSource = false;
-        if (live() && !prepared) {
-          hud.state('unavailable');
-        }
-      }
+    if (!current()) {
+      return;
+    }
+    const previous = cancellingSource;
+    cancellingSource ||= revoking;
+    try {
+      engine.setScene(null);
+    } catch (error) {
+      reason ??= errorMessage(error);
+    } finally {
+      cancellingSource = previous;
+    }
+    if (!current()) {
+      return;
+    }
+    hud.state('unavailable');
+    if (outcome === 'error') {
+      publish({ kind: 'precomputed', state: 'error' });
+    } else if (outcome === 'unavailable' && reason) {
+      publish({ kind: 'unavailable', error: 'Scene unavailable. ' + reason });
     }
   }
 
@@ -1058,7 +1076,12 @@ export function openSession(
     return notice;
   }
 
-  function installSource(settings: Settings, replace: boolean, restoring: boolean) {
+  function installSource(
+    settings: Settings,
+    replace: boolean,
+    restoring: boolean,
+    startEpoch: number,
+  ) {
     const wasPrecomputed = prepared?.kind === 'precomputed';
     const wasOverlay = prepared?.kind === 'precomputed' && 'hostClient' in prepared;
     let next = prepared;
@@ -1078,6 +1101,11 @@ export function openSession(
       return;
     }
     const isOverlay = next.kind === 'precomputed' && 'hostClient' in next;
+    // Checking a stale visit or preparing its replacement can synchronously
+    // revoke access before this installation claims its own epoch.
+    if (isOverlay && hostEpoch !== startEpoch && overlayRevoked()) {
+      return;
+    }
     const deferPrecomputedTeardown =
       wasPrecomputed && (next.kind === 'placed' || next.kind === 'graph');
     const keep =
@@ -1347,28 +1375,7 @@ export function openSession(
   }
 
   function unavailable(reason?: string) {
-    const wasOverlay = prepared?.kind === 'precomputed' && 'hostClient' in prepared;
-    const { abort, watch } = detachOverlayHost(wasOverlay);
-    prepared = null;
-    publish(null);
-    abort?.abort();
-    watch?.stop();
-    if (!live() || prepared) {
-      return;
-    }
-    // An unrecognized installation must not retain a selectable canvas or
-    // carry matching IDs into the next preset. Revocation can notify again.
-    try {
-      engine.setScene(null);
-    } catch (error) {
-      reason ??= errorMessage(error);
-    }
-    if (live() && !prepared) {
-      hud.state('unavailable');
-      if (reason) {
-        publish({ kind: 'unavailable', error: 'Scene unavailable. ' + reason });
-      }
-    }
+    releaseSource('unavailable', reason);
   }
 
   function verifyVisit(visit: QuestionVisit) {
@@ -1635,7 +1642,6 @@ export function openSession(
       applied.scene !== settings.scene ||
       (settings.scene === 'placement' && settings.lod !== applied.lod);
     const overlay = settings.scene === 'overlay-regions';
-    const revoked = source?.kind === 'precomputed' && source.state === 'revoked';
     // Changing the presentation or navigating history cannot grant access.
     // Only an explicit access choice or reopening the example can do that.
     const accessChoice = action === 'change' && applied.access !== settings.access;
@@ -1644,11 +1650,12 @@ export function openSession(
       (action === 'reopen' && !restoreSource) ||
       (settings.scene === 'placement-modes' && applied.placement !== settings.placement) ||
       (overlay &&
-        (!revoked || accessChoice) &&
+        (!overlayRevoked() || accessChoice) &&
         (applied.edition !== settings.edition ||
           applied.access !== settings.access ||
           applied.cache !== settings.cache));
     changing = replace || restoreScene ? 'source' : 'settings';
+    const startEpoch = hostEpoch;
     // A native listener can run another command before the replacement
     // notification reaches us. A benchmark restores its own installation.
     if (!restoreScene && source?.kind === 'precomputed' && source.question) {
@@ -1662,7 +1669,6 @@ export function openSession(
     if (replace || restoreSource) {
       const previous = source;
       const saved = prepared;
-      const savedEpoch = hostEpoch;
       // Leaving a sheet revokes its controller before a map can reuse
       // its IDs. Keep the reading position in case the map is rejected.
       const sheet =
@@ -1681,7 +1687,7 @@ export function openSession(
         ) {
           questions?.restrictFixedTargets('partial');
         }
-        installSource(settings, replace, restoreScene);
+        installSource(settings, replace, restoreScene, startEpoch);
       } catch (error) {
         if (!live()) {
           return;
@@ -1689,8 +1695,8 @@ export function openSession(
         if (!isPrecomputed(settings.scene)) {
           // A rejected handoff can leave the outgoing map mounted. Never
           // restore a visit retired by an intervening access decision.
-          if (saved && 'hostClient' in saved && savedEpoch !== hostEpoch) {
-            withdrawOverlay();
+          if (saved && 'hostClient' in saved && startEpoch !== hostEpoch) {
+            releaseSource('revoked');
             throw error;
           }
           prepared = saved;
@@ -1723,26 +1729,7 @@ export function openSession(
           }
           throw error;
         }
-        // A bad descriptor or budget can fail before the engine withdraws
-        // the previous scene. Leave only the option to reopen the map.
-        const { abort, watch } = detachOverlayHost(false);
-        prepared = null;
-        publish(null);
-        abort?.abort();
-        watch?.stop();
-        if (!live() || prepared) {
-          return;
-        }
-        try {
-          engine.setScene(null);
-        } catch {
-          // Keep the map unavailable when detaching the previous scene throws.
-        }
-        if (!live() || prepared) {
-          return;
-        }
-        hud.state('unavailable');
-        publish({ kind: 'precomputed', state: 'error' });
+        releaseSource('error');
       }
     } else if (prepared?.kind === 'placed' && !ownsPlaced()) {
       unavailable(placedReplacedMessage());
@@ -1917,16 +1904,7 @@ export function openSession(
         return true;
       }
       if (source.state === 'ready') {
-        prepared = null;
-        try {
-          engine.setScene(null);
-        } catch {
-          // Keep the error state visible even if revoking throws.
-        }
-        if (live() && !prepared) {
-          hud.state('unavailable');
-          publish({ kind: 'precomputed', state: 'error' });
-        }
+        releaseSource('error');
       }
       return false;
     },
@@ -2171,7 +2149,7 @@ export function openSession(
       if (prepared && !('hostClient' in prepared)) {
         return;
       }
-      withdrawOverlay();
+      releaseSource('revoked');
     },
     apply(settings: Settings, action: SettingsAction = 'change') {
       // History and the drawer own the incoming view. Changing colors
