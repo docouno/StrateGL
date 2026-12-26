@@ -108,11 +108,11 @@ interface PendingDrop {
 
 export interface PlacementCommands {
   allow(this: void, nodeId: string): boolean;
-  allowSwap(
+  checkSwap(
     this: void,
     steps: readonly [PlacementStep, PlacementStep],
     current: () => boolean,
-  ): boolean;
+  ): PlacementReason | undefined;
   swap(
     this: void,
     nodeId: string,
@@ -344,11 +344,11 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
       return editor;
     },
     allow,
-    allowSwap(steps, current) {
+    checkSwap(steps, current) {
       const scene = host.scene();
       const model = scene?.placement;
       if (checking || !model || !scene?.placementOptions) {
-        return false;
+        return 'unavailable';
       }
       const owner = editor;
       const revision = model.revision;
@@ -359,10 +359,10 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
         scene === host.scene() &&
         revision === model.revision
           ? undefined
-          : 'stale';
+          : 'unavailable';
       checking = true;
       try {
-        return !invalid() && !authorize(scene.placementOptions, steps, 'swap', invalid);
+        return invalid() ?? authorize(scene.placementOptions, steps, 'swap', invalid);
       } finally {
         checking = false;
       }

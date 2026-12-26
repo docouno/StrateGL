@@ -441,7 +441,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     // A policy can move the host or cover the pointer without changing
     // the installation. Do not ask the next policy about a stale hit.
     let lost = false;
-    const permitted = host.allowSwap(next.swap, () => {
+    const reason = host.checkSwap(next.swap, () => {
       if (!stillCurrent()) {
         return false;
       }
@@ -451,7 +451,7 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     if (lost && stillCurrent()) {
       finish(s, 'cancelled');
     }
-    return permitted ? next : { target: next.target, reason: 'denied' };
+    return reason ? { target: next.target, reason } : next;
   }
 
   function matches(intent: Destination, hit: Destination) {

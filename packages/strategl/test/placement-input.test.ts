@@ -43,6 +43,7 @@ function mountInput(
 ) {
   const events: (PlacementPreview | 'change' | null)[] = [];
   const host = {
+    ready: true,
     visible: true,
     allowed: true,
     canMove: undefined as ((id: string) => boolean) | undefined,
@@ -104,7 +105,7 @@ function mountInput(
   let regions: RegionView | undefined;
   const runtime = createPlacementRuntime({
     scene: () => scene,
-    ready: () => true,
+    ready: () => host.ready,
     active: () => input.active,
     begin: (id) => input.begin(id),
     cancel: () => input.cancel(),
@@ -130,7 +131,7 @@ function mountInput(
       previewsReady: () => true,
       allow: runtime.allow,
       preview: { revision: 0 },
-      allowSwap: runtime.allowSwap,
+      checkSwap: runtime.checkSwap,
       swap: runtime.swap,
       move: runtime.move,
       invalidate,
@@ -595,6 +596,35 @@ it.each(['drag', 'armed', 'choice', 'release'] as const)(
     if (phase !== 'release') {
       expect(events.some((p) => p && p !== 'change' && p.swap)).toBe(false);
     }
+  },
+);
+
+it.each(['before', 'during'])(
+  'distinguishes an unavailable frame %s a policy check from a denied swap',
+  (timing) => {
+    const policy = vi.fn(() => true);
+    const { host, press, editor, frame, events } = exchangeInput(policy);
+    const drag = press(210, 210)!;
+    drag.move(330, 330, true);
+    // A displayed hit can still be resolved while a frame is being prepared.
+    host.ready = timing !== 'before';
+    host.canMove = (id) => {
+      if (id === 'n1') {
+        host.ready = false;
+      }
+      return true;
+    };
+    drag.move(330, 210, true);
+    expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
+    expect(policy).not.toHaveBeenCalled();
+    expect(editor.revision).toBe(0);
+    host.ready = true;
+    host.canMove = undefined;
+    drag.move(330, 210, true);
+    expect(frame()).toBe(16);
+    drag.release(330, 210, true, drag.captureRelease());
+    expect(policy).toHaveBeenCalledTimes(2);
+    expect(editor.revision).toBe(1);
   },
 );
 
@@ -1294,7 +1324,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
         previewsReady: () => true,
         allow: runtime.allow,
         preview: { revision: 0 },
-        allowSwap: runtime.allowSwap,
+        checkSwap: runtime.checkSwap,
         swap: runtime.swap,
         move: runtime.move,
         invalidate: vi.fn(),
@@ -1896,7 +1926,7 @@ it('allows empty reserve slots in offscreen-only direct SUMMARY regions while re
       previewsReady: () => true,
       allow: pinnedRuntime.allow,
       preview: { revision: 0 },
-      allowSwap: pinnedRuntime.allowSwap,
+      checkSwap: pinnedRuntime.checkSwap,
       swap: pinnedRuntime.swap,
       move: pinnedRuntime.move,
       invalidate: vi.fn(),
@@ -2092,7 +2122,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           previewsReady: () => true,
           allow: runtime.allow,
           preview: { revision: 0 },
-          allowSwap: runtime.allowSwap,
+          checkSwap: runtime.checkSwap,
           swap: runtime.swap,
           move: runtime.move,
           invalidate: vi.fn(),
@@ -2331,7 +2361,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           previewsReady: () => true,
           allow: runtime.allow,
           preview: { revision: 0 },
-          allowSwap: runtime.allowSwap,
+          checkSwap: runtime.checkSwap,
           swap: runtime.swap,
           move: runtime.move,
           invalidate: vi.fn(),

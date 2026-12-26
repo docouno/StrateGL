@@ -3279,7 +3279,7 @@ export function installEngine(
             },
             allow: placement.allow,
             preview: placementPreview,
-            allowSwap: placement.allowSwap,
+            checkSwap: placement.checkSwap,
             swap: placement.swap,
             move: placement.move,
             invalidate,
