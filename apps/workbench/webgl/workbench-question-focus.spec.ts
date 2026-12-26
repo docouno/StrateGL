@@ -150,10 +150,8 @@ for (const id of ['bay-01', 'warehouse']) {
   });
 }
 
-for (const timing of ['before', 'after'] as const) {
-  test(`Escape preserves map focus set ${timing} the region reveal while detail is pending`, async ({
-    page,
-  }) => {
+for (const timing of ['before', 'after', 'after returning to Warehouse'] as const) {
+  test(`Escape preserves map focus while detail is pending (set ${timing})`, async ({ page }) => {
     await enable(page);
     const focusRoot = () =>
       page.evaluate(() => window.appTrace.engine!.interaction.setFocus('campus'));
@@ -180,17 +178,92 @@ for (const timing of ['before', 'after'] as const) {
         map.detail.pending === 1
       );
     });
-    if (timing === 'after') {
+    if (timing !== 'before') {
       await focusRoot();
+    }
+    if (timing === 'after returning to Warehouse') {
+      await page.evaluate(() => window.appTrace.engine!.interaction.setFocus('warehouse'));
     }
     await page.keyboard.press('Escape');
     release();
     await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
     await waitIdle(page);
     await expect(warehouse).toHaveAttribute('aria-pressed', 'false');
-    expect((await frame(page)).focusedId).toBe('campus');
+    const expected = timing === 'after returning to Warehouse' ? 'warehouse' : 'campus';
+    expect((await frame(page)).focusedId).toBe(expected);
     await page.getByRole('application').press('Space');
-    await expect.poll(async () => (await frame(page)).selection).toEqual(['campus']);
+    await expect.poll(async () => (await frame(page)).selection).toEqual([expected]);
+  });
+}
+
+for (const id of ['returns', 'orders']) {
+  test(`keeps a direct focus on ${id} when it interrupts a reveal of the same target`, async ({
+    page,
+  }) => {
+    await enable(page);
+    await setTargetSet(page, 'group:tag-review');
+    const action =
+      id === 'returns'
+        ? button(page, 'Focus returns')
+        : page.locator('.question-tools button[data-container-id="orders"]');
+    if (id === 'returns') {
+      await action.press('Enter');
+      await expect(page.locator('.question-message')).toHaveText('Focused returns.');
+      await page.evaluate(() => window.appTrace.engine!.interaction.setFocus(null));
+      await waitIdle(page);
+    }
+    await action.focus();
+    await action.evaluate((el: HTMLButtonElement, id) => {
+      el.click();
+      queueMicrotask(() => window.appTrace.engine!.interaction.setFocus(id));
+    }, id);
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+    await waitIdle(page);
+    await expect(action).toBeFocused();
+    expect((await frame(page)).focusedId).toBe(id);
+  });
+}
+
+for (const phase of ['subscriber', 'queued escape', 'blur']) {
+  test(`keeps a newer focus after moving away and back during ${phase}`, async ({ page }) => {
+    await enable(page);
+    await setTargetSet(page, 'group:tag-review');
+    const first = button(page, 'Focus returns');
+    await first.focus();
+    await first.evaluate((first: HTMLButtonElement, phase) => {
+      const { interaction } = window.appTrace.engine!;
+      function move() {
+        interaction.setFocus('campus');
+        interaction.setFocus('returns');
+      }
+      if (phase === 'blur') {
+        first.addEventListener('blur', move, { once: true });
+      } else {
+        const stop = interaction.subscribe(() => {
+          if (interaction.focusedId === 'returns') {
+            stop();
+            move();
+            if (phase === 'queued escape') {
+              document.querySelector<HTMLButtonElement>('[aria-label="Focus audit"]')!.click();
+              first.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+              );
+            }
+          }
+        });
+      }
+      first.click();
+    }, phase);
+    await expect(page.locator('.question-message')).toHaveText(
+      /Focus cancelled|Cannot focus|Focused returns/,
+    );
+    await waitIdle(page);
+    expect((await frame(page)).focusedId).toBe('returns');
+    const surface = page.getByRole('application');
+    await expect(surface).not.toBeFocused();
+    await expect(lines(page)).not.toBeChecked();
+    await surface.press('Space');
+    await expect.poll(async () => (await frame(page)).selection).toEqual(['returns']);
   });
 }
 

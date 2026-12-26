@@ -597,7 +597,6 @@ export function connectQuestion(
       focus.presented();
     },
     interaction() {
-      focus.interaction();
       const current = engine.interaction.hoveredId;
       const hoverChanged = hover !== current;
       if (hoverChanged) {
