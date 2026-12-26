@@ -163,15 +163,15 @@ engine.fitBounds(snapshot.fragments[0].bounds, { paddingCss: 24, durationMs: 0 }
 
 An explicit scene replacement keeps selections by ID and accessible focus. It cancels the current press and pending focus restoration. [Adaptive detail](spatial-summaries.md#shared-edges-in-local-scenes) may show an ancestor in place of a hidden target. Switching projection or theme on the installed scene uses the same geometry.
 
-The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached. Use `engine.patchAttribute` for attribute changes and the [placement editor](#move-and-restore-a-node) for positions. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
+The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. The engine borrows a snapshot exclusively from the start of `mount` or `setScene` until rejection, replacement or disposal. Supply stable data records. Reading a field or its descriptor must have no side effects. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached. Use `engine.patchAttribute` for attribute changes and the [placement editor](#move-swap-and-restore-nodes) for positions. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
 `setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
 
 Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setScene` to enable [adaptive detail](spatial-summaries.md) for a grid layout. Theme, projection and pack changes keep the limit. The limit covers each complete main view across all passes. An [interrupted transition](spatial-summaries.md#interrupting-a-transition) can submit two such views in a frame. Invalid limits and unsupported layouts throw before replacing the displayed scene.
 
-## Move and restore a node
+## Move, swap and restore nodes
 
-For an editable map, pack a complete [grid layout](graph-layout.md) and pass `placement` on `mount` or `setScene`. A 1×1 node can take a free slot in its own container. The node stays pinned there, its old slot becomes available and every neighbor keeps its place. The same commands work in plan and isometric views, with or without adaptive detail. Plan diagrams, progressive graphs, precomputed maps and scenes with authored paths do not accept this option.
+For an editable map, pack a complete [grid layout](graph-layout.md) and pass `placement` on `mount` or `setScene`. A 1×1 node can move to a free slot or exchange positions with another 1×1 node in the same container. The initiating node becomes pinned. A neighbor that moves as part of the exchange keeps its own pin status. Every other node stays in place. The same commands work in plan and isometric views, with or without adaptive detail. Plan diagrams, progressive graphs, precomputed maps and scenes with authored paths do not accept this option.
 
 ```ts
 import { mount } from 'strategl';
@@ -193,11 +193,16 @@ export function openGrid(host: HTMLElement, write: (data: Saved) => void, saved?
       baseKey: 'four-nodes',
       ...(saved && { initial: saved.state }),
       canMove: id => id !== 'd',
+      canSwap: ([first, second]) => first.nodeId !== 'c' && second.nodeId !== 'c',
       onPreview(preview) {
-        if (preview) console.info(preview.nodeId, preview.target, preview.reason);
+        if (preview?.swap) {
+          for (const { nodeId, to } of preview.swap) console.info(nodeId, to.slot, to.pinned);
+        } else if (preview) {
+          console.info(preview.nodeId, preview.target, preview.reason);
+        }
       },
       onChange({ kind, transaction }, editor) {
-        last = kind === 'move' ? transaction : null;
+        last = kind === 'undo' ? null : transaction;
         write({ state: editor.save(), transaction: last });
       },
     },
@@ -208,27 +213,39 @@ export function openGrid(host: HTMLElement, write: (data: Saved) => void, saved?
     choose: () => editor.begin('a'),
     cancel: () => editor.cancel(),
     move: () => editor.move('a', { explicitContainerId: 'root', localU: 1, localV: 3 }),
+    swap: (revision: number) => editor.swap('a', 'b', revision),
     undo: () => last && editor.undo(last),
   };
 }
 ```
 
-Wait for the first successful frame before calling a command. Drag a permitted node with the primary mouse button, or call `begin(id)` for a visible node and click a destination. A successful `begin` returns `{ ok: true }`. The [pointer guide](viewport.md#move-a-node-on-a-mounted-map) covers the preview, visibility and input rules. `cancel()` returns whether it stopped an attempt, including a release waiting for a frame. A host that knows the destination can use `move` even for an offscreen node.
+Wait for the first successful frame. Drag a permitted node, or call `begin(id)` for a visible node and click a destination. A successful `begin` returns `{ ok: true }`. For an exchange, **wait for both arrows before releasing**. The [pointer guide](viewport.md#move-or-swap-nodes-on-a-mounted-map) covers visibility, timing and cancellation. `cancel()` returns whether it stopped an attempt.
 
-`get(id)` returns the node's current slot and pin status regardless of move permission, or `null` for an unknown or unsupported ID. `canMove` must return exactly `true`. The engine checks permission again before committing, including on undo. Throwing denies access. To show a saved arrangement with dragging disabled, pass its state and return `false` for every ID. Omit `placement` for ordinary viewing of the base. In that case `engine.placement` is `null`. Passing `placement` to `engine.setScene` returns the new `PlacementEditor` handle for that installation (or `null` if the call was superseded or failed before installation). Supply `onInstall(editor)` to bind the new handle synchronously once it finishes installing and before interaction subscribers run, including during `mount` or when a subscriber throws.
+Use direct commands when the application knows the intended change. They also work with offscreen nodes.
 
-A successful `move` or `undo` returns `{ ok: true, kind, transaction }`. Each accepted command or gesture calls `onChange(change, editor)` once, before the final `onPreview(null)` and before the GPU upload. Save the accepted state in `onChange`, even if a later callback replaces the scene. The new `revision`, `get`, `save` and target bounds are available synchronously. Picking waits for the next successful draw. Calling `begin`, `move` or `undo` before that draw commits returns `{ ok: false, reason: 'unavailable' }`; wait for `onFrame` so keyboard navigation and the accessible tree reflect that draw. The camera, selection and requested edge ID stay in place. The engine updates the active route when an endpoint moves. Undo restores the previous slot **and** pin status, including a previous manual position.
+- `get(id)` returns the current `{ slot, pinned }` even for a locked node. It returns `null` for an unknown or unsupported ID.
+- `move(id, slot)` requires an empty destination. An occupied slot returns `occupied` even if the host permits swaps.
+- `swap(id, otherId, expectedRevision)` exchanges two named participants. Capture `editor.revision` when the user chooses the pair. Pass that same nonnegative safe integer when confirming. Any intervening edit makes the command stale.
+- `undo(transaction)` restores every prior slot and pin status in the last move or swap. An undo advances the revision and clears the undo opportunity.
 
-A refusal returns `{ ok: false, reason }` from `begin`, `move` or `undo`. During a gesture, `onPreview` reports the source, target when known and any reason. It receives `null` when the preview clears. If the editor shows a new preview before delivering a pending cancellation or `null`, it skips the outdated notification. The first preview can arrive inside `begin`. Keep its reason until the next preview or accepted move. The engine can skip repeated reports of the same destination and reason. A refusal leaves the arrangement and last accepted move intact.
+`canMove(id)` is required. An exchange also needs explicit `canSwap(steps, action)` permission. The engine asks `canMove` for the initiator and then the neighbor, followed by `canSwap` for the ordered pair. It stops at the first refusal. The frozen steps describe the proposed direction, including the restored modes for `action === 'undo'`. Normal exchanges use `'swap'`. Both policies are synchronous. Each must return exactly `true`. An exception denies permission. Keep the policies consistent and free of side effects. The engine checks new pair proposals and repeats authorization before committing, including on undo. In this example C can move alone and D stays fixed.
+
+`onPreview` reports the source, target when known, reason and `swap`. An allowed exchange supplies both steps in `swap`. All other previews use `swap: null`. The callback receives `null` on cleanup. The first preview can arrive inside `begin`. Repeated proposals can share one notification. A newer preview supersedes pending cancellation or cleanup. Only `onChange` reports an accepted change.
+
+A successful `move`, `swap` or `undo` returns `{ ok: true, kind, transaction }`. Each accepted command or gesture calls `onChange(change, editor)` once, before the final `onPreview(null)` and before the GPU upload. Save the state in this callback. The new revision, positions and target bounds are available together. Picking resumes on the next successful draw. Wait for `onFrame` before issuing another command so keyboard navigation and the accessible tree reflect that draw. The camera, selection and requested edge ID stay in place. The active route follows both endpoints.
+
+Omit `placement` to view the base with `engine.placement === null`. To show a saved arrangement with dragging disabled, pass its state and return `false` from `canMove`. Passing `placement` to `engine.setScene` returns the new `PlacementEditor` handle for that installation, or `null` if superseded or interrupted before installation. Use `onInstall(editor)` to bind that handle synchronously before interaction subscribers run, including during `mount` or when a subscriber throws.
+
+A refused `begin`, `move`, `swap` or `undo` returns `{ ok: false, reason }`. A refusal leaves the arrangement and last undo opportunity intact.
 
 | Reason | Meaning |
 | --- | --- |
 | `unknown`, `unsupported` | Missing ID or an object other than a unit node |
 | `denied` | Host permission failed |
 | `outside`, `occupied`, `same` | Outside the owner's grid slots, blocked by another object, or already there |
-| `stale`, `invalid` | Replaced editor or outdated transaction, malformed data or exhausted revision range |
+| `stale`, `invalid` | Replaced editor, stale revision or outdated transaction, malformed data or exhausted revision range |
 | `unavailable` | Another action is pending, the view is unavailable or the gesture cannot show both the source and a valid target |
-| `cancelled` | The gesture ended without a move |
+| `cancelled` | The gesture ended without a change |
 
 See [saving an arrangement](spatial-snapshots.md#save-an-arrangement) for base identity and validation. If a write fails, keep the accepted pair for retry and show an unsaved state. Exceptions from notifications cannot reverse a committed change. The host owns storage and the last transaction. The engine keeps no history stack.
 
@@ -339,7 +356,7 @@ The reduced-motion preference follows the window by default. Use `setReducedMoti
 
 Tap to select and Shift+tap to toggle. In viewing mode drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape cancels an active move, then on separate presses clears focus and selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
 
-When a requested frame is waiting for a resize measurement, the engine completes it after the browser finishes delivering the new border box. Picking follows the last successfully presented camera and detail. Eligible releases wait while a shape, size or pack update leaves hit geometry unavailable. During a press, movement follows the camera and geometry on screen even if a pending edit has changed the next frame. The press, movements within tap tolerance, intervening presented frames and release must all agree on the same target kind and ID or on background. A target change cancels the gesture permanently, even if the original object reappears. A press without a reliable displayed target cannot start a tap. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. Coplanar Assembly faces use the same depth at the pixel center and keep their stable submission order. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
+When a requested frame is waiting for a resize measurement, the engine completes it after the browser finishes delivering the new border box. Picking follows the last successfully presented camera and detail. Ordinary taps can wait while a shape, size or pack update leaves hit geometry unavailable. Placement exchanges require a confirmed preview at release. During a press, movement follows the camera and geometry on screen even if a pending edit has changed the next frame. The press, movements within tap tolerance, intervening presented frames and release must all agree on the same target kind and ID or on background. A target change cancels the gesture permanently, even if the original object reappears. A press without a reliable displayed target cannot start a tap. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. Coplanar Assembly faces use the same depth at the pixel center and keep their stable submission order. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
 
 ## Retained data and diagnostics
 

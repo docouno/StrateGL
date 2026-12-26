@@ -91,7 +91,7 @@ Reverse a zoom a quarter of the way through and the next frame still shows 25% B
 
 Both views follow the current camera. Under an open parent, a newly visible child enters at the selector's current level or as a summary if the destination has closed that parent. A closed parent already covers the incoming area. When only a primary's empty field remains visible it keeps its ground and address. A pan that leaves both cuts identical ends the blend. Level changes can still trigger a transition when all IDs stay the same.
 
-Installing a scene or pack, accepting a move or undo, changing projection, losing the graphics context or shrinking the surface to zero ends the pair. The next usable frame shows the latest choice immediately. A nonzero resize, a theme change or an attribute edit updates both sides together. With reduced motion all switches happen in one view. The frame loop stops once movement and pending changes finish.
+Installing a scene or pack, accepting a move, swap or undo, changing projection, losing the graphics context or shrinking the surface to zero ends the pair. The next usable frame shows the latest choice immediately. A nonzero resize, a theme change or an attribute edit updates both sides together. With reduced motion all switches happen in one view. The frame loop stops once movement and pending changes finish.
 
 ## Label ownership
 
@@ -136,7 +136,7 @@ Pass `placement` with `lod` on a resident grid packed with `packScene(layout)`. 
 
 The unit grid has fixed rectangular sections including its reserve. Splits follow a gap in the longer direction until a terminal owns at most 256 possible slots. Large objects stay on their shelves. A section spanning `c` columns and `r` rows covers the rectangle from the first slot's lower corner through the last one's far corner. At a pitch of two its area is `(2c - 1) × (2r - 1)`. Empty positions contribute no occupied area. An entirely empty section has no object supports, peak or detail cost. The primary ground remains available.
 
-A move or undo updates the source and destination terminals and their paths to the root. The current population and dimensions determine near or far coverage, including when a section crosses 256 objects. Counts, density, heights, clipped supports, CPU hits and the elected peak agree with the new arrangement in the first displayed frame. A selected object stays selected while hidden. Zoom in to reveal it at its accepted slot. To move it with the pointer, first expose its Coarse or Full geometry. A summary peak alone cannot start a move.
+A move, swap or undo updates both affected slots before reducing the touched terminals and their paths to the root. Shared ancestors see the final positions together. The current population and dimensions determine near or far coverage, including when a section crosses 256 objects. Counts, density, heights, clipped supports, CPU hits and the elected peak agree with the new arrangement in the first displayed frame. A selected object stays selected while hidden. Zoom in to reveal it at its accepted slot. To move it with the pointer, first expose its Coarse or Full geometry. A summary peak alone cannot start a move or serve as a swap target.
 
 ## Grid measurements
 
