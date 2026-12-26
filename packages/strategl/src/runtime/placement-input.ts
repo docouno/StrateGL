@@ -137,7 +137,9 @@ function sameDestination(a: Destination | undefined, b: Destination): boolean {
   ) {
     return false;
   }
-  if (!a.swap || !b.swap) return !a.swap && !b.swap;
+  if (!a.swap || !b.swap) {
+    return !a.swap && !b.swap;
+  }
   const pair = b.swap;
   return a.swap.every(({ nodeId, from, to }, i) => {
     const other = pair[i]!;
@@ -368,7 +370,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       if (hit.kind === 'node' && hit.id !== nodeId) {
         const swap = model.exchange(nodeId, hit.id);
-        if (typeof swap === 'string') return { target, reason: swap };
+        if (typeof swap === 'string') {
+          return { target, reason: swap };
+        }
         const detail = host.directDetail();
         if (
           !participantVisible(input, s, s.camera, view, detail, stillCurrent) ||
@@ -647,7 +651,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
   function accept(s: Gesture, fresh?: SurfaceSample | null): void {
     const intent = s.intent!;
     const target = intent.target;
-    if (s.phase !== 'released' || !target) return;
+    if (s.phase !== 'released' || !target) {
+      return;
+    }
     if (s.shown !== intent || !host.previewsReady()) {
       if (intent.swap || (s.evaluated === intent && !covers(intent, available))) {
         finish(s, 'unavailable');
@@ -667,8 +673,12 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       }
       const drop = {
         current(final: boolean) {
-          if (!final) return stillShown();
-          if (!stillShown() || !input.owns(s.x!, s.y!, release)) return false;
+          if (!final) {
+            return stillShown();
+          }
+          if (!stillShown() || !input.owns(s.x!, s.y!, release)) {
+            return false;
+          }
           const visible = intent.swap
             ? sameDestination(intent, locate(s, sample(s, s.x!, s.y!), stillShown))
             : participantVisible(
@@ -795,14 +805,18 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // Neither a new exchange nor a free move may replace the displayed
       // exchange during release. Preserve the refusal if permission was denied.
       if (!s.intent || !matches(s.intent, next)) {
-        if (!s.intent) show(s, { target: next.target, reason: 'unavailable' });
+        if (!s.intent) {
+          show(s, { target: next.target, reason: 'unavailable' });
+        }
         finish(s, next.reason ?? 'unavailable');
         return;
       }
       return { over, notified: false, step };
     }
     const proposed = propose(s, next, stillStep);
-    if (!stillStep()) return;
+    if (!stillStep()) {
+      return;
+    }
     const notified = show(s, proposed, over);
     return stillStep() ? { over, notified, step } : undefined;
   }
@@ -813,13 +827,19 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     x: number,
     y: number,
   ): boolean {
-    if (!samples || (!s.choice && !s.shown?.swap)) return true;
+    if (!samples || (!s.choice && !s.shown?.swap)) {
+      return true;
+    }
     const step = s.step;
     const stillStep = () => currentStep(s, step);
     for (const { clientX, clientY } of samples) {
-      if (clientX === x && clientY === y) continue;
+      if (clientX === x && clientY === y) {
+        continue;
+      }
       const hit = locate(s, sample(s, clientX, clientY), stillStep);
-      if (!stillStep()) return false;
+      if (!stillStep()) {
+        return false;
+      }
       if (s.choice && !matches(s.choice, hit)) {
         finish(s, 'cancelled');
         return false;
@@ -871,7 +891,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       // Authorize the pair once, then resample after every host callback
       // has returned. A free or blocked slot still checks just the source.
       const proposed = propose(s, initial, stillStep);
-      if (!stillStep()) return;
+      if (!stillStep()) {
+        return;
+      }
       if (!initial.swap && !host.allow(s.nodeId)) {
         if (current(s)) {
           finish(s, 'denied');
@@ -914,7 +936,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
     return {
       blocksTap: s.phase === 'choice',
       move(x, y, dragging, samples) {
-        if (probe(s, samples, x, y)) travel(s, x, y, dragging);
+        if (probe(s, samples, x, y)) {
+          travel(s, x, y, dragging);
+        }
       },
       captureRelease() {
         return {
@@ -1004,7 +1028,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
       const s = gesture;
       if (s?.phase === 'armed') {
         if (allowed) {
-          if (!probe(s, samples, x, y)) return;
+          if (!probe(s, samples, x, y)) {
+            return;
+          }
           const sampled = travel(s, x, y, false, false, false);
           if (sampled?.over && !sampled.notified && current(s)) {
             return sampled.over.hit;
@@ -1111,7 +1137,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
               } else {
                 s.resynced = true;
                 const proposed = propose(s, hit, () => currentStep(s, step) && s.intent === intent);
-                if (currentStep(s, step)) show(s, proposed);
+                if (currentStep(s, step)) {
+                  show(s, proposed);
+                }
               }
               return;
             }
@@ -1119,7 +1147,9 @@ export function createPlacementInput(host: PlacementHost, input: SurfaceInput): 
           }
         }
         report(s);
-        if (current(s) && !intent.swap) accept(s);
+        if (current(s) && !intent.swap) {
+          accept(s);
+        }
       }
     },
   };

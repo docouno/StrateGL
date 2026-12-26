@@ -602,7 +602,9 @@ it.each([false, true])(
           scene: {
             ...layout.scene,
             placements: layout.scene.placements.map((row, i) => {
-              if (i !== 0 && i !== rank) return row;
+              if (i !== 0 && i !== rank) {
+                return row;
+              }
               const { u, v } = layout.scene.placements[i ? 0 : rank]!;
               return { ...row, u, v };
             }),
@@ -626,5 +628,39 @@ it.each([false, true])(
       labelAt(scene, other, end);
       expect(scene.snapshot.nodes[rank]!.attributes.metric).toBe(0.8);
     }
+  },
+);
+
+it.each([false, true])(
+  'keeps the previous exchange undoable when staging either operation fails, adaptive=%s',
+  (adaptive) => {
+    const scene = sceneOf(fixture(), adaptive);
+    const model = scene.placement!;
+    const { apply, pages, uploaded } = display(scene);
+    const first = apply(model.swap('n0', 'n1', 0));
+    const saved = model.save();
+    const before = new Map(pages);
+    const chunks = scene.snapshot.chunks.slice();
+    uploaded.length = 0;
+    for (const draft of [model.swap('n0', 'n2', 1), model.undo(first)]) {
+      // Label ownership is staged after the chunk and overview replacements.
+      vi.spyOn(scene.labels!, 'prepareMove').mockImplementationOnce(() => {
+        throw new Error('Cannot stage labels');
+      });
+      expect(() => apply(draft)).toThrow('Cannot stage labels');
+      expect(model.save()).toEqual(saved);
+      expect(uploaded).toEqual([]);
+      expect(pages.size).toBe(before.size);
+      for (const [id, page] of before) {
+        expect(pages.get(id)).toBe(page);
+      }
+      chunks.forEach((chunk, index) => expect(scene.snapshot.chunks[index]).toBe(chunk));
+      labelAt(scene, 'n0', slot(5, 1));
+      labelAt(scene, 'n1', start);
+      labelAt(scene, 'n2', slot(33, 35));
+    }
+    apply(model.undo(first));
+    expect(model.save()).toMatchObject({ revision: 2, undoOf: null, automaticSlots: [] });
+    expectRows(scene, sceneOf(fixture(), adaptive));
   },
 );

@@ -154,12 +154,16 @@ function authorize(
   for (const { nodeId } of steps) {
     const permitted = allowed(() => canMove(nodeId));
     const reason = invalid(steps.length === 1);
-    if (reason || !permitted) return reason ?? 'denied';
+    if (reason || !permitted) {
+      return reason ?? 'denied';
+    }
   }
   if (steps.length === 2) {
     const permitted = !!canSwap && allowed(() => canSwap(steps, action));
     const reason = invalid(true);
-    if (reason || !permitted) return reason ?? 'denied';
+    if (reason || !permitted) {
+      return reason ?? 'denied';
+    }
   }
 }
 
@@ -343,7 +347,9 @@ export function createPlacementRuntime(host: PlacementRuntimeHost): PlacementRun
     allowSwap(steps, current) {
       const scene = host.scene();
       const model = scene?.placement;
-      if (checking || !model || !scene?.placementOptions) return false;
+      if (checking || !model || !scene?.placementOptions) {
+        return false;
+      }
       const owner = editor;
       const revision = model.revision;
       const invalid = () =>

@@ -364,13 +364,20 @@ it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as 
       expect(frame()).toBe(12);
     }
     const before = variant === 'missing' ? undefined : drag.captureRelease();
-    if (variant === 'during') expect(frame()).toBe(12);
-    if (variant === 'nested') drag.move(210, 330, true);
+    if (variant === 'during') {
+      expect(frame()).toBe(12);
+    }
+    if (variant === 'nested') {
+      drag.move(210, 330, true);
+    }
     const free = variant === 'free' || variant === 'nested';
     drag.release(free ? 210 : variant === 'change' ? 450 : 330, free ? 330 : 210, true, before);
     expect(input.active).toBe(false);
     expect(frame()).toBe(0);
-    expect(events.at(-2)).toMatchObject({ swap: null, reason: expect.any(String) });
+    expect(events.at(-2)).toMatchObject({
+      swap: null,
+      reason: variant === 'nested' ? 'cancelled' : 'unavailable',
+    });
     expect(events.at(-1)).toBeNull();
     expect(events).not.toContain('change');
     expect(editor.revision).toBe(0);
@@ -395,9 +402,15 @@ it.each(['neighbor', 'pair', 'throw', 'granted-late', 'covered'] as const)(
   (variant) => {
     let releasing = false;
     const lab = exchangeInput(() => {
-      if (!releasing) return variant !== 'granted-late';
-      if (variant === 'throw') throw Error('policy');
-      if (variant === 'covered') lab.host.visible = false;
+      if (!releasing) {
+        return variant !== 'granted-late';
+      }
+      if (variant === 'throw') {
+        throw Error('policy');
+      }
+      if (variant === 'covered') {
+        lab.host.visible = false;
+      }
       return variant !== 'pair';
     });
     const { editor, press, events, frame, input, host } = lab;
@@ -438,10 +451,17 @@ it.each(['drag', 'armed', 'choice'] as const)(
         input.hover(330, 210, true);
       }
       expect(frame()).toBe(12);
-      if (phase === 'choice') action = start();
-      if (action) action.move(330, 210, dragging, samples);
-      else input.hover(330, 210, true, samples);
-      if (visit === 'redraw') frame();
+      if (phase === 'choice') {
+        action = start();
+      }
+      if (action) {
+        action.move(330, 210, dragging, samples);
+      } else {
+        input.hover(330, 210, true, samples);
+      }
+      if (visit === 'redraw') {
+        frame();
+      }
       action ??= start();
       action.release(330, 210, dragging, action.captureRelease());
       expect(editor.revision).toBe(

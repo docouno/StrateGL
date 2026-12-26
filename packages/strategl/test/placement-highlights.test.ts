@@ -559,14 +559,18 @@ test.each([
       scene: {
         ...scene,
         placements: scene.placements.map((row, i) => {
-          if (i > 1) return row;
+          if (i > 1) {
+            return row;
+          }
           const { u, v } = scene.placements[1 - i]!;
           return { ...row, u, v };
         }),
       },
     });
     const fresh = createInteractionController({ snapshot: exchanged, ...interaction });
-    if (focused) fresh.setFocus('n0');
+    if (focused) {
+      fresh.setFocus('n0');
+    }
     const swapped = draw(exchanged, fresh.getHighlights(), lod);
     expect(current.strokes()).toEqual(swapped.strokes());
     swapped.highlights.dispose();

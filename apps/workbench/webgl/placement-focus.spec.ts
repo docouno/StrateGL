@@ -134,6 +134,60 @@ for (const adaptive of [false, true]) {
   });
 }
 
+for (const adaptive of [false, true]) {
+  test(`switches both siblings on the accepted swap frame, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { adaptive, swap: true });
+    await page.getByRole('application').focus();
+    const neighbor = await page.evaluate(() => {
+      const { interaction } = window.runtimeLab.engine;
+      const { entityId } = window.placementLab.graph.scene.placements.find(
+        ({ u, v }) => u === 17 && v === 1,
+      )!;
+      interaction.select('n0');
+      interaction.select(entityId, 'add');
+      interaction.setFocus(entityId);
+      return entityId;
+    });
+    await step(page);
+    const before = await active(page);
+    expect(before).toMatchObject({
+      id: neighbor,
+      selection: ['n0', neighbor],
+      position: 9,
+      selected: 'true',
+    });
+    const transaction = await page.evaluate((id) => {
+      const result = window.runtimeLab.engine.placement!.swap('n0', id, 0);
+      if (!result.ok) {
+        throw new Error(result.reason);
+      }
+      return result.transaction;
+    }, neighbor);
+    await page.keyboard.press(']');
+    expect(await active(page)).toEqual(before);
+    await step(page);
+    expect(await active(page)).toMatchObject({ ...before, position: 1 });
+    await page.keyboard.press('Shift+ArrowRight');
+    expect((await active(page)).id).toBe('n1');
+    await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+    expect(await active(page)).toMatchObject({ id: 'n0', position: 9, selected: 'true' });
+    expect(
+      await page.evaluate((tx) => window.runtimeLab.engine.placement!.undo(tx), transaction),
+    ).toMatchObject({ ok: true, kind: 'undo' });
+    expect((await active(page)).position).toBe(9);
+    await step(page);
+    expect(await active(page)).toMatchObject({
+      id: 'n0',
+      position: 1,
+      selection: before.selection,
+    });
+    await page.keyboard.press(']');
+    expect((await active(page)).id).toBe('n1');
+  });
+}
+
 for (const interrupt of ['undo', 'pack'] as const) {
   test('publishes the moved position before a second edit after ' + interrupt, async ({ page }) => {
     await placementPage(page);

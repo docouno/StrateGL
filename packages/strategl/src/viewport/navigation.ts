@@ -531,18 +531,24 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       sy = scaleY;
     if (contacts.length === 1) {
       const samples = !dragging || c.action ? event.getCoalescedEvents?.() : undefined;
-      if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) return;
+      if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) {
+        return;
+      }
       if (!dragging) {
         // A short trip across a target boundary and back still cancels a tap.
         if (samples) {
           for (const { clientX, clientY } of samples) {
             if (clientX !== c.x || clientY !== c.y) {
               trackTravel(clientX, clientY, rect);
-              if (dragging || contacts[0] !== c) break;
+              if (dragging || contacts[0] !== c) {
+                break;
+              }
             }
           }
         }
-        if (!dragging && contacts[0] === c) trackTravel(c.x, c.y, rect);
+        if (!dragging && contacts[0] === c) {
+          trackTravel(c.x, c.y, rect);
+        }
         if (
           contacts.length !== 1 ||
           contacts[0] !== c ||
@@ -666,7 +672,9 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const captured = releases?.get(event);
     if (captured) {
       releases!.delete(event);
-      if (captured.contact !== contact) return;
+      if (captured.contact !== contact) {
+        return;
+      }
     }
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;

@@ -144,10 +144,14 @@ export function createPlacementDemo(
         active = !!preview;
         if (preview) {
           const { nodeId, target, reason, swap } = preview;
-          const destination = target ? ' → ' + describeSlot(target) : '';
-          message = swap
-            ? describeSwap('Swap', swap)
-            : nodeId + destination + ' · ' + (reason ? reasonText[reason] : 'Free slot');
+          const prefix = nodeId + (target ? ' → ' + describeSlot(target) : '') + ' · ';
+          if (swap) {
+            message = describeSwap('Swap', swap);
+          } else if (target && reason === 'unavailable') {
+            message = prefix + 'Wait for markers. Zoom in if needed.';
+          } else {
+            message = prefix + (reason ? reasonText[reason] : 'Free slot');
+          }
           feedbackRevision++;
         }
         refresh();

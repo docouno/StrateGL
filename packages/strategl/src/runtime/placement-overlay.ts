@@ -1,5 +1,5 @@
 import type { Point } from '../layout/model.js';
-import type { RenderBackend } from '../render/backend.js';
+import type { PolylineBatch, RenderBackend } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { AssemblyPoint } from '../world/types.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -17,6 +17,15 @@ export interface PlacementOverlay {
   append(out: string[]): void;
 }
 
+function arrowRadius(camera: CameraView): number {
+  return Math.min(7, camera.zoom * (camera.mode === 'isometric' ? 0.15 : 0.3));
+}
+
+// Keep the gap between the arms open even in coarse detail.
+function arrowWidth(camera: CameraView): number {
+  return Math.min(WIDTH_CSS, (arrowRadius(camera) * 2) / 3);
+}
+
 // Build the same chevron in projected CSS pixels in either view. Its tip
 // points into this destination from the other node. The line page itself
 // stays local to the destination even when the two chunks are far apart.
@@ -26,7 +35,7 @@ function arrow(camera: CameraView, point: Point, other: Point) {
   const v = point.v - other.v;
   const x = iso ? (u - v) / 2 : u;
   const y = iso ? (u + v) / 4 : v;
-  const scale = Math.min(7, camera.zoom * (iso ? 0.13 : 0.23)) / Math.hypot(x, y);
+  const scale = arrowRadius(camera) / Math.hypot(x, y);
   const dx = x * scale;
   const dy = y * scale;
   return [
@@ -36,18 +45,21 @@ function arrow(camera: CameraView, point: Point, other: Point) {
   ] as const;
 }
 
-function stroke(marker: Marker, camera: CameraView, point: Point, other?: Point) {
+function direction(camera: CameraView, point: Point, other: Point) {
+  const vertices = arrow(camera, point, other).map(({ x, y }): AssemblyPoint => {
+    const u = camera.mode === 'isometric' ? x + 2 * y : x;
+    const v = camera.mode === 'isometric' ? 2 * y - x : y;
+    return [0.5 + u / camera.zoom, 0.5 + v / camera.zoom, 0];
+  });
   const rows: number[] = [];
-  // Every side spans one ground-axis pitch in either projection.
+  addPolyline(rows, vertices);
+  return new Float64Array(rows);
+}
+
+function outline(marker: Marker) {
+  const rows: number[] = [];
   addPolyline(rows, footprintPath(0, 0, 0, 1, 1), true, 'plan');
-  if (other) {
-    const vertices = arrow(camera, point, other).map(({ x, y }): AssemblyPoint => {
-      const u = camera.mode === 'isometric' ? x + 2 * y : x;
-      const v = camera.mode === 'isometric' ? 2 * y - x : y;
-      return [0.5 + u / camera.zoom, 0.5 + v / camera.zoom, 0];
-    });
-    addPolyline(rows, vertices);
-  } else if (marker === 'blocked') {
+  if (marker === 'blocked') {
     addPolyline(rows, [
       [0, 0, 0],
       [1, 1, 0],
@@ -102,21 +114,25 @@ function markerPage(id: string) {
       mode = camera.mode;
       zoom = camera.zoom;
       opposite = other;
-      const segments = stroke(marker, camera, next, other);
-      renderer.setOverlay(id, {
-        revision: ++serial,
-        polylines: [
-          {
-            segments,
-            width: WIDTH_CSS,
-            widthUnit: 'css',
-            // The top of a planar prism already uses the accent tint.
-            color: marker === 'blocked' || (other && camera.mode === 'plan') ? 'outline' : 'accent',
-            ...(marker === 'source' && { dash: { onCss: 6, offCss: 3 } }),
-          },
-        ],
-      });
+      const segments = outline(marker);
+      const width = other ? arrowWidth(camera) : WIDTH_CSS;
+      const style = { width, widthUnit: 'css' } as const;
+      const lines: PolylineBatch[] = [
+        {
+          ...style,
+          segments,
+          color: marker === 'blocked' || (other && camera.mode === 'plan') ? 'outline' : 'accent',
+          ...(marker === 'source' && { dash: { onCss: 6, offCss: 3 } }),
+        },
+      ];
       count = segments.length / SEGMENT_STRIDE;
+      if (other) {
+        // Contrast with the top and sides of a prism in both palettes.
+        const chevron = direction(camera, next, other);
+        lines.push({ ...style, segments: chevron, color: 'field' });
+        count += chevron.length / SEGMENT_STRIDE;
+      }
+      renderer.setOverlay(id, { revision: ++serial, polylines: lines });
       kind = marker;
     }
     return count;
@@ -124,7 +140,9 @@ function markerPage(id: string) {
 }
 
 export function markerCost(target: boolean, blocked: boolean, swap: boolean): number {
-  if (swap) return 12;
+  if (swap) {
+    return 12;
+  }
   return 4 + (target ? (blocked ? 6 : 4) : 0);
 }
 
@@ -162,6 +180,10 @@ export function visibleMarker(
   const { widthCss, heightCss, zoom } = camera;
 
   if (other) {
+    // Subpixel strokes can collapse both arms into a single dot.
+    if (arrowWidth(camera) < 1) {
+      return false;
+    }
     const [a, tip, b] = arrow(camera, point, other);
     const x = (left + right) / 2;
     const y = (top + bottom) / 2;

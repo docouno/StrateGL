@@ -725,7 +725,9 @@ it('matches a seeded placement oracle and freshly packed named ports after every
     if (last && i % 5 === 0) {
       const undo = accepted(model.undo(reload(last)));
       expect(undo.forward).toEqual(last.inverse);
-      for (const step of last.forward) expected.set(step.nodeId, step.from);
+      for (const step of last.forward) {
+        expected.set(step.nodeId, step.from);
+      }
       last = null;
       revision++;
       undos++;
@@ -958,7 +960,9 @@ it('checks current ordered permissions for a swap and its inverse, even after re
       expect(Object.isFrozen(steps)).toBe(true);
       expect(steps[0].to.pinned).toBe(action === 'swap');
       expect(steps[1].to.pinned).toBe(false);
-      if (veto === 'throw') throw new Error('Rejected');
+      if (veto === 'throw') {
+        throw new Error('Rejected');
+      }
       return action !== veto;
     },
     onChange,
@@ -1002,7 +1006,9 @@ it('checks current ordered permissions for a swap and its inverse, even after re
   const attempts: unknown[] = [];
   nested = () => attempts.push(active.swap('1', '0', 0));
   const result = active.swap('0', '1', 0);
-  if (!result.ok) throw new Error(result.reason);
+  if (!result.ok) {
+    throw new Error(result.reason);
+  }
   expect(attempts).toEqual(Array(2).fill({ ok: false, reason: 'unavailable' }));
   expect(calls.splice(0)).toEqual(['0', '1', 'swap']);
   expect(onChange).toHaveBeenCalledExactlyOnceWith(

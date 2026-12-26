@@ -555,7 +555,9 @@ it('rebuilds each affected section once for a swap and its inverse from JSON', (
     const snapshot = packScene(initial);
     const { placement, geometry } = open(snapshot);
     const pair = placement.swap('a', 'b', 0);
-    if (typeof pair === 'string') throw new Error(pair);
+    if (typeof pair === 'string') {
+      throw new Error(pair);
+    }
     const edit = geometry.prepare(pair.positions);
     expect(edit.moved.size).toBe(2);
     expect(edit.chunks.size).toBe(target.u === 3 ? 1 : 2);
@@ -568,7 +570,9 @@ it('rebuilds each affected section once for a swap and its inverse from JSON', (
     const reopened = open(snapshot, JSON.parse(JSON.stringify(placement.save())) as PlacementState);
     compare(reopened.geometry, swapped);
     const undo = reopened.placement.undo(pair.transaction);
-    if (typeof undo === 'string') throw new Error(undo);
+    if (typeof undo === 'string') {
+      throw new Error(undo);
+    }
     reopened.geometry.prepare(undo.positions).commit();
     undo.commit();
     compare(reopened.geometry, initial);

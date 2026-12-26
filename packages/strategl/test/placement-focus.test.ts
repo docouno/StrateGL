@@ -574,7 +574,9 @@ it.each([false, true])(
       });
     const initial = positions();
     const tx = state.swap('n0', 'n1', 0);
-    if (typeof tx === 'string') throw new Error(tx);
+    if (typeof tx === 'string') {
+      throw new Error(tx);
+    }
     const ranks = accept(tx, presentation);
     presentation.prepare(view);
     presentation.discard();

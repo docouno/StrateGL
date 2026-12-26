@@ -152,7 +152,9 @@ it.each([100, 10_000])(
     lookup.mockClear();
     end.mockClear();
     const pair = binding.placement!.swap('n0', 'n1', 0);
-    if (typeof pair === 'string') throw new Error(pair);
+    if (typeof pair === 'string') {
+      throw new Error(pair);
+    }
     prepareMovedHighlight(routing, targets, edge, pair.positions, Infinity);
     expect(lookup.mock.calls).toEqual([['out'], ['out']]);
     expect(end.mock.calls).toEqual([['n0'], ['n1']]);
@@ -281,13 +283,17 @@ it('reroutes once using both final ends, including loops, reverse edges and a st
   const binding = prepareScene(packScene(layout), world, 'current', { routing: true, placement });
   const routing = binding.routing!;
   const move = binding.placement!.swap('n0', 'n1', 0);
-  if (typeof move === 'string') throw new Error(move);
+  if (typeof move === 'string') {
+    throw new Error(move);
+  }
   const swapped = {
     ...layout,
     scene: {
       ...scene,
       placements: scene.placements.map((row, i) => {
-        if (i > 1) return row;
+        if (i > 1) {
+          return row;
+        }
         const { u, v } = scene.placements[1 - i]!;
         return { ...row, u, v };
       }),
@@ -301,7 +307,9 @@ it('reroutes once using both final ends, including loops, reverse edges and a st
       sections(prepareHighlight(reference.routing!, reference.targets, id, Infinity)),
     );
   }
-  for (const [id, p] of move.positions) moveRouteEnd(routing, id, p);
+  for (const [id, p] of move.positions) {
+    moveRouteEnd(routing, id, p);
+  }
   move.commit();
   const restored = prepareScene(packScene(layout), world, 'restore', {
     routing: true,

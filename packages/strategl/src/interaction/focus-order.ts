@@ -169,12 +169,16 @@ export function createFocusOrder(
     const first = changes[0]!.entry;
     const run = size[first] ? runs.get(parentEntry(first)) : undefined;
     if (run) {
-      for (const { entry } of changes) run.root = remove(run.root, entry);
+      for (const { entry } of changes) {
+        run.root = remove(run.root, entry);
+      }
     }
     for (const { entry, u, v } of changes) {
       centers[3 * entry] = u;
       centers[3 * entry + 1] = v;
-      if (run) run.root = insert(run.root, entry);
+      if (run) {
+        run.root = insert(run.root, entry);
+      }
     }
   }
 

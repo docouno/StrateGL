@@ -95,7 +95,9 @@ for (const mode of ['plan', 'isometric'] as const) {
         expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
         await page.mouse.move(to.x + 1, to.y);
         expect(await step(page)).toMatchObject({ idle: true, frameId: held.frameId });
-        if (adaptive) await page.mouse.down();
+        if (adaptive) {
+          await page.mouse.down();
+        }
         await page.mouse.up();
         expect(await snapshot(page)).toMatchObject(swapped);
         const first = await step(page);
@@ -121,7 +123,9 @@ for (const hook of [
     for (const shown of [false, true]) {
       await begin(page);
       await page.mouse.move(to.x, to.y);
-      if (shown) await step(page);
+      if (shown) {
+        await step(page);
+      }
       await page.mouse.down();
       expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
       const trace = await page.evaluateHandle((name) => {
@@ -145,7 +149,9 @@ for (const hook of [
       const effect = await trace.jsonValue();
       await trace.dispose();
       expect(effect.calls).toBe(1);
-      if (!shown) expect(effect.after).toBeGreaterThan(effect.before);
+      if (!shown) {
+        expect(effect.after).toBeGreaterThan(effect.before);
+      }
       await step(page);
       await step(page);
       expect(await snapshot(page)).toMatchObject(
@@ -166,14 +172,17 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
     const to = await point(page, 3.5, 1.5);
     const third = await point(page, 5.5, 1.5);
     for (const away of [true, false]) {
-      if (gesture === 'drag') await drag(page, from, to);
-      else {
+      if (gesture === 'drag') {
+        await drag(page, from, to);
+      } else {
         await begin(page);
         await page.mouse.move(to.x, to.y);
       }
       await step(page);
       expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
-      if (gesture === 'choice') await page.mouse.down();
+      if (gesture === 'choice') {
+        await page.mouse.down();
+      }
       await page.evaluate(
         ({ to, via, held }) => {
           const { canvas } = window.runtimeLab;
@@ -196,7 +205,9 @@ for (const gesture of ['drag', 'armed', 'choice'] as const) {
         },
         { to, via: away ? third : { ...to, x: to.x + 1 }, held: gesture !== 'armed' },
       );
-      if (gesture === 'armed') await page.mouse.down();
+      if (gesture === 'armed') {
+        await page.mouse.down();
+      }
       await page.mouse.up();
       await step(page);
       expect(await snapshot(page)).toMatchObject(away ? { ...original, preview: null } : swapped);
@@ -243,6 +254,35 @@ test('rejects a covered arrow even when both nodes and the release pixel stay ex
   }
 });
 
+test('refuses to swap when an upload interrupts the preview before drawing', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  await drag(page, from, to);
+  const interrupted = await page.evaluate(() => {
+    const { engine, gl, step } = window.runtimeLab;
+    const before = engine.getStats().frameId;
+    const create = gl.createBuffer.bind(gl);
+    let ran = false;
+    gl.createBuffer = () => {
+      gl.createBuffer = create;
+      ran = true;
+      engine.setTheme('light');
+      return create();
+    };
+    return step().frameId === before && ran;
+  });
+  expect(interrupted).toBe(true);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({
+    ...original,
+    preview: null,
+    last: { swap: null, reason: 'unavailable' },
+  });
+});
+
 test('rejects the whole pair one segment below its cost and draws both at the limit', async ({
   page,
 }) => {
@@ -263,6 +303,19 @@ test('rejects the whole pair one segment below its cost and draws both at the li
     }, base + extra);
     await drag(page, from, to);
     const frame = await step(page);
+    if (extra === 12) {
+      // The tips face away from one another. The gap between each pair
+      // of arms must stay lighter than its tip at this small scale.
+      const contrast = await page.evaluate(() => {
+        const { engine, pixel } = window.runtimeLab;
+        return [1.5, 3.5].map((u, i) => {
+          const { x, y } = engine.project(u, 1.5, 0, { x: 0, y: 0 });
+          const sign = i ? 1 : -1;
+          return pixel(x - sign * 1.5, y)[1]! - pixel(x + sign * 0.5, y)[1]!;
+        });
+      });
+      expect(Math.min(...contrast)).toBeGreaterThan(70);
+    }
     expect(frame.submittedInstances).toBeLessThanOrEqual(base + extra);
     expect(await snapshot(page)).toMatchObject({
       ...original,
@@ -274,6 +327,24 @@ test('rejects the whole pair one segment below its cost and draws both at the li
       extra === 11 ? { ...original, preview: null } : swapped,
     );
   }
+});
+
+test('keeps an exchange unavailable when the arrow strokes would be subpixel', async ({ page }) => {
+  await placementPage(page, { count: 4, swap: true });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 4 }, 0);
+    step();
+  });
+  await drag(page, await point(page, 1.5, 1.5), await point(page, 3.5, 1.5));
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({
+    ...original,
+    preview: { reason: 'unavailable', swap: null },
+  });
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
 });
 
 test('does not inherit a shown pair in a nested up or a new contact reusing the pointer ID', async ({
@@ -378,13 +449,16 @@ test('keeps the last undo on policy refusal and stops at the callback replacing 
         ...options,
         canMove(id) {
           calls.push(id);
-          if (veto === 'replace') engine.setScene(scene, { placement: options });
+          if (veto === 'replace') {
+            engine.setScene(scene, { placement: options });
+          }
           return id !== veto;
         },
         canSwap(steps, action) {
           calls.push(action);
-          if (!steps.every((s) => Object.isFrozen(s) && Object.isFrozen(s.to)))
+          if (!steps.every((s) => Object.isFrozen(s) && Object.isFrozen(s.to))) {
             throw Error('Mutable proposal');
+          }
           return action !== veto;
         },
         onChange(change, editor) {
@@ -397,14 +471,18 @@ test('keeps the last undo on policy refusal and stops at the callback replacing 
     const editor = engine.placement!;
     const to = { explicitContainerId: 'root', localU: 1, localV: 3 };
     const move = editor.move('n0', to);
-    if (!move.ok) throw Error(move.reason);
+    if (!move.ok) {
+      throw Error(move.reason);
+    }
     step();
     const denied = editor.swap('n0', 'n1', 1);
     const undoMove = editor.undo(move.transaction);
     step();
     veto = '';
     const swap = editor.swap('n0', 'n1', 2);
-    if (!swap.ok) throw Error(swap.reason);
+    if (!swap.ok) {
+      throw Error(swap.reason);
+    }
     step();
     const before = editor.save();
     veto = 'n1';
@@ -463,7 +541,9 @@ test('rejects a swap if the last callback swaps out the installation under the p
       placement: {
         ...options,
         canSwap() {
-          if (previews.at(-1)?.swap) engine.setScene(scene, { placement: options });
+          if (previews.at(-1)?.swap) {
+            engine.setScene(scene, { placement: options });
+          }
           return true;
         },
       },
@@ -496,7 +576,9 @@ test('preserves automatic displacements across a command chain and a fresh edito
     const first = owner.swap('n0', 'n1', 0);
     step();
     const second = owner.swap('n0', 'n3', 1);
-    if (!second.ok) throw Error(second.reason);
+    if (!second.ok) {
+      throw Error(second.reason);
+    }
     step();
     const initial = JSON.parse(JSON.stringify(owner.save())) as ReturnType<typeof owner.save>;
     engine.setScene(scene, { placement: { ...options, initial } });
@@ -545,7 +627,9 @@ for (const adaptive of [false, true]) {
         // Track the atlas coordinates of each glyph, regardless of draw order.
         for (const { rows } of trace.labelDraws) {
           for (let i = 0; i < rows.length; i += 11) {
-            if (rows[i + 10] === 1 || rows[i + 10] === 2) continue;
+            if (rows[i + 10] === 1 || rows[i + 10] === 2) {
+              continue;
+            }
             glyphs[rows.slice(i + 6, i + 10).join(',')] = rows[i]!;
           }
         }
@@ -553,7 +637,9 @@ for (const adaptive of [false, true]) {
       }
       const before = draw();
       const change = editor.swap('n0', 'n1', 0);
-      if (!change.ok) throw Error(change.reason);
+      if (!change.ok) {
+        throw Error(change.reason);
+      }
       const after = draw();
       editor.undo(change.transaction);
       const restored = draw();

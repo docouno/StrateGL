@@ -240,7 +240,9 @@ export function editFieldGrid(
   for (const [key, group] of groups) {
     visited += group.length;
     const cell = cellAt(field, key % stride);
-    if (!replacement) group.sort(position);
+    if (!replacement) {
+      group.sort(position);
+    }
     leaves.set(
       key,
       group.length ? measure(cell, group, replacement && removed[0], replacement) : null,

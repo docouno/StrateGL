@@ -662,10 +662,16 @@ export function moveNearGrid(
       edits.push(edit);
     }
     edit.delta += delta;
-    if (delta > 0) edit.added.push(member);
+    if (delta > 0) {
+      edit.added.push(member);
+    }
   }
-  for (const member of removed) include(member, -1);
-  for (const member of added) include(member, 1);
+  for (const member of removed) {
+    include(member, -1);
+  }
+  for (const member of added) {
+    include(member, 1);
+  }
   for (const { u, v, delta, added: incoming } of edits) {
     const at = cellIndex(cells, u, v);
     const found = cells[at]?.u === u && cells[at].v === v;
@@ -699,8 +705,9 @@ export function moveNearGrid(
         !leader ||
         removed.some((row) => row.peak.id === leader.id) ||
         added.some((row) => row.peak.id === leader.id)
-      )
+      ) {
         continue;
+      }
       const index = memberCell(cells, fragment, leader);
       const cell = cells[index]!;
       if (!edits.some(({ u, v }) => cell.u === u && cell.v === v)) {

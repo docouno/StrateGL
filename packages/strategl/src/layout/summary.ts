@@ -590,15 +590,21 @@ function prepareMoves(
       const added: Leaf[] = [];
       for (const [rank, to] of terminals) {
         const from = regionByRank[rank]!;
-        if (i <= from && from < end) removed.push(leaves[rank]!);
-        if (i <= to && to < end) added.push(moved.get(rank)!);
+        if (i <= from && from < end) {
+          removed.push(leaves[rank]!);
+        }
+        if (i <= to && to < end) {
+          added.push(moved.get(rank)!);
+        }
       }
       const part = parts[i]!;
       let rows = current.rows;
       if (!children.length) {
         const sorted = rows.filter((entry) => !moved.has(entry));
         if (added.length) {
-          for (const leaf of added) sorted.push(leaf.peak.rank);
+          for (const leaf of added) {
+            sorted.push(leaf.peak.rank);
+          }
           sorted.sort((a, b) => {
             const x = member(a).peak;
             const y = member(b).peak;
