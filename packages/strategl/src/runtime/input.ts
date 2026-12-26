@@ -600,7 +600,7 @@ export function attachRuntimeInput(
       taps.push({ press, x, y, toggle });
       drain();
     },
-    hover(x, y, accepted, mouse) {
+    hover(x, y, accepted, mouse, samples) {
       if (disposed) {
         return;
       }
@@ -620,7 +620,7 @@ export function attachRuntimeInput(
         return;
       }
       const afterView = hover.revision;
-      const sampled = mouse ? placement.hover(x, y, true) : undefined;
+      const sampled = mouse ? placement.hover(x, y, true, samples) : undefined;
       if (disposed || afterView !== hover.revision || sample !== hoverSample) {
         return;
       }

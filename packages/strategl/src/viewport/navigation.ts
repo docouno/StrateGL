@@ -14,14 +14,23 @@ interface Contact {
   valid: boolean;
   readonly action: PointerAction | undefined;
   readonly pendingCapture: AbortController | undefined;
+  releasing?: boolean;
+}
+
+interface ReleaseSnapshot {
+  readonly token: number;
+  readonly step: number;
+  readonly revision: number;
+  readonly shown: boolean;
 }
 
 /** A surface action may claim the whole contact or just its drag.
  * The tap can expire over a different face before travel reaches the threshold. */
 export interface PointerAction {
   readonly blocksTap: boolean;
-  move(x: number, y: number, dragging: boolean, remember?: boolean): void;
-  release(x: number, y: number, dragging: boolean): number | undefined;
+  move(x: number, y: number, dragging: boolean, samples?: readonly PointerEvent[]): void;
+  captureRelease(): ReleaseSnapshot;
+  release(x: number, y: number, dragging: boolean, admission?: ReleaseSnapshot): number | undefined;
 }
 
 interface PointerNavigation<Press> {
@@ -42,7 +51,13 @@ interface PointerNavigation<Press> {
   interrupt(): void;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
-  hover(x: number, y: number, accepted: boolean, mouse: boolean): void;
+  hover(
+    x: number,
+    y: number,
+    accepted: boolean,
+    mouse: boolean,
+    samples?: readonly PointerEvent[],
+  ): void;
   clearPointer(): void;
   clearHover(): void;
 }
@@ -104,6 +119,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
   let startingId: number | undefined;
   let secondaryDown: WeakSet<PointerEvent> | undefined;
   let armedDown: WeakMap<PointerEvent, number> | undefined;
+  let releases: WeakMap<PointerEvent, { contact: Contact; admission: ReleaseSnapshot }> | undefined;
   let press: Press | null = null;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
@@ -437,11 +453,17 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       (held || (contacts.length === 0 && event.buttons === 0)) &&
       event.pointerType !== 'touch'
     ) {
+      const mouse = event.pointerType === 'mouse';
+      const samples =
+        mouse && !held && pointer?.active && event.type === 'pointermove'
+          ? event.getCoalescedEvents?.()
+          : undefined;
       pointer?.hover(
         event.clientX,
         event.clientY,
         !event.defaultPrevented && !pathHasControl(event.composedPath(), view),
-        event.pointerType === 'mouse',
+        mouse,
+        samples,
       );
     }
   }
@@ -508,28 +530,19 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
     const sx = scaleX,
       sy = scaleY;
     if (contacts.length === 1) {
+      const samples = !dragging || c.action ? event.getCoalescedEvents?.() : undefined;
+      if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) return;
       if (!dragging) {
-        trackTravel(c.x, c.y, rect);
         // A short trip across a target boundary and back still cancels a tap.
-        const samples = !dragging && contacts[0] === c && event.getCoalescedEvents?.();
         if (samples) {
           for (const { clientX, clientY } of samples) {
             if (clientX !== c.x || clientY !== c.y) {
               trackTravel(clientX, clientY, rect);
-              if (
-                !dragging &&
-                !event.defaultPrevented &&
-                c.action?.blocksTap &&
-                contacts[0] === c
-              ) {
-                c.action.move(clientX, clientY, false, false);
-              }
-              if (dragging || contacts[0] !== c) {
-                break;
-              }
+              if (dragging || contacts[0] !== c) break;
             }
           }
         }
+        if (!dragging && contacts[0] === c) trackTravel(c.x, c.y, rect);
         if (
           contacts.length !== 1 ||
           contacts[0] !== c ||
@@ -556,7 +569,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
             },
           );
         } else {
-          c.action.move(c.x, c.y, dragging);
+          c.action.move(c.x, c.y, dragging, samples);
         }
         return;
       }
@@ -650,6 +663,11 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       return;
     }
     const contact = contacts[index]!;
+    const captured = releases?.get(event);
+    if (captured) {
+      releases!.delete(event);
+      if (captured.contact !== contact) return;
+    }
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     const usablePoint = usable(rect);
@@ -721,7 +739,7 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
         }
         pointer!.interrupt();
       } else {
-        const releasedSample = contact.action.release(x, y, travel);
+        const releasedSample = contact.action.release(x, y, travel, captured?.admission);
         if (releasedSample !== undefined) {
           sample = releasedSample;
         }
@@ -943,6 +961,20 @@ export function attachNavigation<Press extends { readonly action: PointerAction 
       options,
     );
     surface.addEventListener('keyup', pointer.keys.release, { ...options, capture: true });
+    // Record a negative result too. Even the pending-capture check can run
+    // host code and submit a new frame before the surface receives this up.
+    view.addEventListener(
+      'pointerup',
+      (event) => {
+        const contact = contacts[contactIndex(event.pointerId)];
+        if (contact?.action && !contact.releasing) {
+          contact.releasing = true;
+          const admission = contact.action.captureRelease();
+          (releases ??= new WeakMap()).set(event, { contact, admission });
+        }
+      },
+      { ...options, capture: true, passive: true },
+    );
     view.addEventListener(
       'pointerdown',
       (event) => {

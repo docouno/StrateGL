@@ -629,7 +629,14 @@ test(
     });
     const visible = queryFrustumChunks(geometry.index, camera);
     expect(visible).toEqual([0]);
+    // Keep the number of selected rows on the two edited chunks fixed.
+    // The remaining selected nodes only exercise the offscreen index.
+    const exchangeChunk = snapshot.chunks.find(
+      (item) => item.cellU > 0 && item.nodes.entityIndex.length,
+    )!;
+    const counterpart = snapshot.nodes[exchangeChunk.nodes.entityIndex[0]!]!.id;
     const remote = snapshot.chunks.flatMap((chunk) =>
+      chunk !== exchangeChunk &&
       (chunk.cellU > 0 || chunk.cellV > 0) &&
       (chunk.cellU !== Math.floor(end.localU / 16) || chunk.cellV !== Math.floor(end.localV / 16))
         ? Array.from(chunk.nodes.entityIndex, (rank) => snapshot.nodes[rank]!.id)
@@ -688,7 +695,7 @@ test(
       }
     }
     for (const size of [1, 100, 10_000, 99_000]) {
-      const chosen = ['0', ...remote.slice(0, size - 1)];
+      const chosen = size === 1 ? ['0'] : ['0', counterpart, ...remote.slice(0, size - 2)];
       expect(chosen).toHaveLength(size);
       let overlay: ReturnType<typeof createHighlights>;
       vi.stubGlobal('Map', SelectionIndex);
@@ -765,13 +772,24 @@ test(
       overlay.apply(undo.changes!);
       hover(at(1, 1));
       const edits = sample();
+      // Both selected endpoints cross chunk boundaries. Refresh their roles
+      // and pick the new occupant without walking the unrelated selection.
+      const exchange = publish(placement.swap('0', counterpart, placement.revision));
+      overlay.apply(exchange.changes!);
+      hover(at(1, 1));
+      const restore = publish(placement.undo(exchange.transaction));
+      overlay.apply(restore.changes!);
+      hover(at(1, 1));
+      const swaps = sample();
       attached.mockRestore();
+      expect(exchange.changes).toHaveLength(size === 1 ? 1 : 2);
+      expect(restore.changes).toHaveLength(2);
       expect(move.changes).toHaveLength(1);
       expect(undo.changes).toHaveLength(1);
       expect(controller.selection).toBe(ids);
       expect(controller.hoveredId).toBe('0');
       expect(onSelectionChange).not.toHaveBeenCalled();
-      for (const step of [rollback, roles, edits]) {
+      for (const step of [rollback, roles, edits, swaps]) {
         expect(step.snapshots).toBe(0);
         expect(step.walked).toBeLessThan(12);
         expect(step.reads).toBeLessThan(64);
@@ -785,7 +803,7 @@ test(
       overlay.sync(all);
       expect(walked).toBeGreaterThanOrEqual(size);
       snapshots.mockClear();
-      console.info('Placement selection', JSON.stringify({ size, rollback, roles, edits }));
+      console.info('Placement selection', JSON.stringify({ size, rollback, roles, edits, swaps }));
       overlay.dispose();
     }
     snapshots.mockRestore();

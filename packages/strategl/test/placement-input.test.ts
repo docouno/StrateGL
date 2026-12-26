@@ -11,7 +11,11 @@ import { placementRegion } from '../src/layout/summary.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { INSTANCE_STRIDE, SEGMENT_STRIDE } from '../src/render/descriptors.js';
 import { attachRuntimeInput } from '../src/runtime/input.js';
-import { createPlacementRuntime, type PlacementPreview } from '../src/runtime/placement.js';
+import {
+  createPlacementRuntime,
+  type PlacementOptions,
+  type PlacementPreview,
+} from '../src/runtime/placement.js';
 import { createPlacementInput } from '../src/runtime/placement-input.js';
 import { visibleMarker } from '../src/runtime/placement-overlay.js';
 import { createPreviews } from '../src/runtime/previews.js';
@@ -35,6 +39,7 @@ function mountInput(
   layout?: GraphLayout,
   withPreview = true,
   initial?: PlacementState,
+  canSwap?: PlacementOptions['canSwap'],
 ) {
   const events: (PlacementPreview | 'change' | null)[] = [];
   const host = {
@@ -65,6 +70,7 @@ function mountInput(
     placement: {
       baseKey: 'fixture',
       ...(initial && { initial }),
+      ...(canSwap && { canSwap }),
       canMove: (id) => (host.canMove ? host.canMove(id) : host.allowed),
       ...(withPreview && { onPreview: (p: PlacementPreview | null) => host.onPreview(p) }),
       onChange: () => events.push('change'),
@@ -271,7 +277,7 @@ it('gives both indicators their full price or refuses the whole hint', () => {
   const { press, editor, frame, events, chunks } = mountInput();
   const drag = press(210, 210)!;
   drag.move(330, 210, true);
-  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(events.at(-1)).toMatchObject({ reason: 'denied' });
   expect(frame(10)).toBe(10);
   drag.move(210, 330, true);
   expect(frame(7)).toBe(0);
@@ -280,6 +286,201 @@ it('gives both indicators their full price or refuses the whole hint', () => {
   drag.release(210, 330, true);
   expect(events.at(-1)).toBeNull();
   expect(editor.revision).toBe(0);
+});
+
+function exchangeInput(canSwap: PlacementOptions['canSwap'] = () => true) {
+  return mountInput(0, true, 1, undefined, true, undefined, canSwap);
+}
+
+it('keeps a landmark occupied without offering the host a pair', () => {
+  const graph = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [{ id: 'fixed', kind: 'anchor', containerId: 'root' }],
+    edges: [],
+  });
+  const permission = vi.fn(() => true);
+  const { scene, editor, input, events, frame } = mountInput(
+    0,
+    false,
+    1,
+    graph,
+    true,
+    undefined,
+    permission,
+  );
+  const target = scene.placement!.slotFor('fixed')!;
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(150 + 60 * target.localU, 150 + 60 * target.localV, true);
+  expect(frame()).toBe(10);
+  expect(events.at(-1)).toMatchObject({ reason: 'occupied', target, swap: null });
+  expect(permission).not.toHaveBeenCalled();
+});
+
+it('prices both arrows, preserves a displayed proposal by value and publishes exactly once', () => {
+  const policy = vi.fn(() => true);
+  const { press, frame, events, editor, renderer, chunks, input } = exchangeInput(policy);
+  const a = editor.get('n0')!;
+  const b = editor.get('n1')!;
+  const drag = press(210, 210)!;
+  drag.move(330, 210, true);
+  const swapped = [
+    { nodeId: 'n0', from: a, to: { slot: b.slot, pinned: true } },
+    { nodeId: 'n1', from: b, to: a },
+  ];
+  expect(events).toEqual([{ nodeId: 'n0', from: a, target: b.slot, reason: null, swap: swapped }]);
+  expect(policy).toHaveBeenCalledWith(swapped, 'swap');
+  expect(frame(12)).toBe(12);
+  expect(frame(12)).toBe(12);
+  expect(policy).toHaveBeenCalledTimes(1);
+  expect(chunks.size).toBe(2);
+  expect(editor.revision).toBe(0);
+  drag.move(332, 210, true);
+  expect(events).toHaveLength(1);
+  expect(renderer.setOverlay).toHaveBeenCalledTimes(2);
+  const capture = drag.captureRelease();
+  drag.release(331, 210, true, capture);
+  drag.release(331, 210, true, capture);
+  expect(events.slice(1)).toEqual(['change', null]);
+  expect(editor.revision).toBe(1);
+  expect(editor.get('n0')).toEqual(swapped[0]!.to);
+  expect(editor.get('n1')).toEqual(a);
+  expect(input.active).toBe(false);
+  expect(frame()).toBe(0);
+  expect(chunks.size).toBe(0);
+});
+
+it.each(['early', 'during', 'missing', 'budget', 'change', 'free', 'nested'] as const)(
+  'never defers or replaces an exchange on release (%s)',
+  (variant) => {
+    const { press, frame, events, editor, input, chunks } = exchangeInput();
+    const drag = press(210, 210)!;
+    drag.move(330, 210, true);
+    if (variant === 'budget') {
+      expect(frame(11)).toBe(0);
+      expect(chunks.size).toBe(0);
+      expect(events.at(-1)).toMatchObject({ reason: 'unavailable', swap: null });
+    } else if (variant !== 'early' && variant !== 'during') {
+      expect(frame()).toBe(12);
+    }
+    const before = variant === 'missing' ? undefined : drag.captureRelease();
+    if (variant === 'during') expect(frame()).toBe(12);
+    if (variant === 'nested') drag.move(210, 330, true);
+    const free = variant === 'free' || variant === 'nested';
+    drag.release(free ? 210 : variant === 'change' ? 450 : 330, free ? 330 : 210, true, before);
+    expect(input.active).toBe(false);
+    expect(frame()).toBe(0);
+    expect(events.at(-2)).toMatchObject({ swap: null, reason: expect.any(String) });
+    expect(events.at(-1)).toBeNull();
+    expect(events).not.toContain('change');
+    expect(editor.revision).toBe(0);
+    expect(editor.begin('n0')).toEqual({ ok: true });
+  },
+);
+
+it('does not convert a free move into an exchange at release or on a later frame', () => {
+  const { press, frame, editor, events, input } = exchangeInput();
+  const drag = press(210, 210)!;
+  drag.move(210, 330, true);
+  expect(frame()).toBe(8);
+  drag.release(330, 210, true, drag.captureRelease());
+  expect(frame()).toBe(0);
+  expect(input.active).toBe(false);
+  expect(events).not.toContain('change');
+  expect(editor.revision).toBe(0);
+});
+
+it.each(['neighbor', 'pair', 'throw', 'granted-late', 'covered'] as const)(
+  'checks the presented pair and current policy at release (%s)',
+  (variant) => {
+    let releasing = false;
+    const lab = exchangeInput(() => {
+      if (!releasing) return variant !== 'granted-late';
+      if (variant === 'throw') throw Error('policy');
+      if (variant === 'covered') lab.host.visible = false;
+      return variant !== 'pair';
+    });
+    const { editor, press, events, frame, input, host } = lab;
+    const drag = press(210, 210)!;
+    drag.move(330, 210, true);
+    expect(frame()).toBe(variant === 'granted-late' ? 10 : 12);
+    host.canMove = (id) => id !== 'n1' || variant !== 'neighbor';
+    releasing = true;
+    drag.release(330, 210, true, drag.captureRelease());
+    expect(events.at(-2)).toMatchObject({
+      reason: variant === 'covered' ? 'unavailable' : 'denied',
+      swap: null,
+    });
+    expect(input.active).toBe(false);
+    expect(events.at(-1)).toBeNull();
+    expect(events).not.toContain('change');
+    expect(editor.revision).toBe(0);
+  },
+);
+
+it.each(['drag', 'armed', 'choice'] as const)(
+  'revokes the displayed pair when a coalesced %s sample visits another node',
+  (phase) => {
+    for (const visit of ['same', 'away', 'redraw']) {
+      const { editor, events, press, frame, input } = exchangeInput();
+      const dragging = phase === 'drag';
+      const samples = [
+        { clientX: visit === 'same' ? 331 : 450, clientY: 210 },
+        { clientX: 330, clientY: 210 },
+      ] as PointerEvent[];
+      const start = () => press(330, 210)!;
+      let action;
+      if (dragging) {
+        action = press(210, 210)!;
+        action.move(330, 210, true);
+      } else {
+        expect(editor.begin('n0')).toEqual({ ok: true });
+        input.hover(330, 210, true);
+      }
+      expect(frame()).toBe(12);
+      if (phase === 'choice') action = start();
+      if (action) action.move(330, 210, dragging, samples);
+      else input.hover(330, 210, true, samples);
+      if (visit === 'redraw') frame();
+      action ??= start();
+      action.release(330, 210, dragging, action.captureRelease());
+      expect(editor.revision).toBe(
+        visit === 'same' || (phase !== 'choice' && visit === 'redraw') ? 1 : 0,
+      );
+      expect(input.active).toBe(false);
+      expect(events.filter((p) => p && p !== 'change' && p.swap)).toHaveLength(1);
+    }
+  },
+);
+
+it('withdraws a shown pair as soon as only its neighbor becomes a summary', () => {
+  const { scene, editor, camera, input, frame, events } = mountInput(
+    0,
+    true,
+    256,
+    undefined,
+    true,
+    {
+      baseKey: 'fixture',
+      revision: 1,
+      patch: { nodePins: [{ nodeId: 'n1', ...first, localU: 17, localV: 1 }] },
+      automaticSlots: [],
+      undoOf: null,
+    },
+    () => true,
+  );
+  camera.flyTo({ centerU: 10, centerV: 3, zoom: 20 }, 0);
+  frame();
+  const region = placementRegion(scene.overview!.model, 0, 17, 1);
+  expect(region).toBeGreaterThan(0);
+  expect(editor.begin('n0')).toEqual({ ok: true });
+  input.hover(450, 270, true);
+  expect(frame()).toBe(12);
+  expect(frame(Infinity, region)).toBe(0);
+  expect(input.active).toBe(false);
+  expect(events.at(-2)).toMatchObject({ swap: null, reason: 'cancelled' });
+  expect(events.at(-1)).toBeNull();
+  expect(editor.revision).toBe(1);
 });
 
 it('reuses the same-slot hover hit and samples a displayed destination once on release', () => {
@@ -738,7 +939,7 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   expect(editor.begin('n0')).toEqual({ ok: true });
   input.hover(330, 210, true);
   expect(frame()).toBe(10);
-  expect(events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(events.at(-1)).toMatchObject({ reason: 'denied' });
   host.visible = false;
   frame();
   expect(events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
@@ -780,12 +981,12 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   expect(split.editor.begin('n0')).toEqual({ ok: true });
   split.input.hover(450, 270, true);
   expect(split.frame()).toBe(10);
-  expect(split.events.at(-1)).toMatchObject({ reason: 'occupied' });
+  expect(split.events.at(-1)).toMatchObject({ reason: 'denied' });
   expect(split.frame(Infinity, rightRegion)).toBe(4);
   expect(split.events.at(-1)).toMatchObject({ target: null, reason: 'unavailable' });
   expect(split.editor.cancel()).toBe(true);
 
-  // Oscillating onPreview coverage (e.g. a panel growing on occupied and shrinking on unavailable) cancels in <= 2 frames.
+  // Oscillating onPreview coverage (e.g. a panel growing on denial and shrinking on unavailable) cancels in <= 2 frames.
   const osc = mountInput();
   let oscillating = false;
   osc.host.onPreview = (p) => {
@@ -793,7 +994,7 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
     if (!oscillating || !p) {
       return;
     }
-    if (p.reason === 'occupied') {
+    if (p.reason === 'denied') {
       osc.host.visible = false;
     } else if (p.reason === 'unavailable') {
       osc.host.visible = true;
@@ -814,7 +1015,7 @@ it('abandons armed press on Shift or non-primary mouse and resyncs blocked previ
   expect(osc.frame()).toBe(0);
   expect(osc.invalidate).not.toHaveBeenCalled();
 
-  // Tight LOD budget keeps 'unavailable' on blocked release instead of flipping to raw 'occupied'.
+  // Tight LOD budget keeps 'unavailable' on blocked release instead of flipping to raw 'denied'.
   const tight = mountInput();
   const tightDrag = tight.press(210, 210)!;
   tightDrag.move(330, 210, true);
@@ -2694,7 +2895,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           clientY: p2.y,
           buttons: 1,
         });
-      } else if (cancelChoiceJ && preview?.reason === 'occupied') {
+      } else if (cancelChoiceJ && preview?.reason === 'denied') {
         cancelChoiceJ = false;
         cancelledChoiceJ = true;
         extJ.editor.cancel();
@@ -2745,7 +2946,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           clientY: p2.y,
           buttons: 1,
         });
-      } else if (cancelChoiceK && preview?.reason === 'occupied') {
+      } else if (cancelChoiceK && preview?.reason === 'denied') {
         cancelChoiceK = false;
         cancelledChoiceK = true;
         extK.editor.cancel();
@@ -2784,7 +2985,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       hoverEventsL.push(id);
     },
     onPreview(preview) {
-      if (!nestedUpFired && preview?.reason === 'occupied') {
+      if (!nestedUpFired && preview?.reason === 'denied') {
         nestedUpFired = true;
         const p1 = extL.pt('n1');
         extL.dispatchPointer('pointerup', {
@@ -2803,7 +3004,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           clientY: p2.y,
           buttons: 1,
         });
-      } else if (rearmedOnCancelL && !cancelledChoiceL && preview?.reason === 'occupied') {
+      } else if (rearmedOnCancelL && !cancelledChoiceL && preview?.reason === 'denied') {
         cancelledChoiceL = true;
         extL.editor.cancel();
       }
@@ -2843,7 +3044,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       hoverEventsL2.push(id);
     },
     onPreview(preview) {
-      if (!nestedMoveFired && preview?.reason === 'occupied') {
+      if (!nestedMoveFired && preview?.reason === 'denied') {
         nestedMoveFired = true;
         const p1 = extL2.pt('n1');
         extL2.dispatchPointer('pointermove', {
@@ -2862,7 +3063,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           clientY: p2.y,
           buttons: 1,
         });
-      } else if (rearmedOnCancelL2 && !cancelledChoiceL2 && preview?.reason === 'occupied') {
+      } else if (rearmedOnCancelL2 && !cancelledChoiceL2 && preview?.reason === 'denied') {
         cancelledChoiceL2 = true;
         extL2.editor.cancel();
       }
@@ -2905,7 +3106,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
       hoverEventsM.push(id);
     },
     onPreview(preview) {
-      if (rearmedOnReleaseM && !cancelledChoiceM && preview?.reason === 'occupied') {
+      if (rearmedOnReleaseM && !cancelledChoiceM && preview?.reason === 'denied') {
         cancelledChoiceM = true;
         extM.editor.cancel();
       } else if (releasePendingM && !rearmedOnReleaseM && preview === null) {
@@ -2918,7 +3119,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
           clientY: p2.y,
           buttons: 1,
         });
-      } else if (tapReenteredM && !cancelledTapChoiceM && preview?.reason === 'occupied') {
+      } else if (tapReenteredM && !cancelledTapChoiceM && preview?.reason === 'denied') {
         cancelledTapChoiceM = true;
         extM.editor.cancel();
       }
@@ -3016,7 +3217,7 @@ it('clears publishingSample on commitMove and isolates frame recordHover commits
   const extN = mountExtended({
     controlled: true,
     onPreview(preview) {
-      if (rectRememberedN && !cancelledChoiceN && preview?.reason === 'occupied') {
+      if (rectRememberedN && !cancelledChoiceN && preview?.reason === 'denied') {
         cancelledChoiceN = true;
         extN.editor.cancel();
       }

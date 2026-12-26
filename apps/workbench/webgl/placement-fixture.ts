@@ -41,6 +41,7 @@ export async function placementPage(
     controlled?: boolean;
     controlledHover?: boolean;
     enabled?: boolean;
+    swap?: boolean;
   } = {},
 ): Promise<void> {
   await runtimePage(page, { manual: true });
@@ -74,6 +75,7 @@ export async function placementPage(
     const scene = layout.packScene(graph, { geometryRevision: 17 });
     const placement: PlacementOptions = {
       baseKey: 'fixture-' + count,
+      ...(params.swap && { canSwap: () => true }),
       canMove: (id) => window.placementLab.allowed && id !== 'n2',
       onPreview: (value) => window.placementLab.previews.push(value),
       onChange: (value) => window.placementLab.changes.push(value),

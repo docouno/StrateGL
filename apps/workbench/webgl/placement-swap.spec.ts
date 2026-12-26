@@ -1,0 +1,570 @@
+import { expect, test, type Page } from '@playwright/test';
+import { checkErrors, drag, placementPage, point, slot, step } from './placement-fixture.js';
+import { startFrames } from './runtime-fixture.js';
+
+test.afterEach(checkErrors);
+
+const a = { slot: slot(1, 1), pinned: false };
+const b = { slot: slot(3, 1), pinned: false };
+const pair = [
+  { nodeId: 'n0', from: a, to: { ...b, pinned: true } },
+  { nodeId: 'n1', from: b, to: a },
+];
+const original = { places: [a, b], changes: [], revision: 0, selections: 0 };
+const swapped = {
+  places: [{ ...b, pinned: true }, a],
+  changes: ['swap'],
+  revision: 1,
+  selections: 0,
+  preview: null,
+};
+
+async function snapshot(page: Page) {
+  return page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { changes, previews, selections } = window.placementLab;
+    const editor = engine.placement!;
+    return {
+      places: [editor.get('n0'), editor.get('n1')],
+      revision: editor.revision,
+      changes: changes.map((c) => c.kind),
+      preview: previews.at(-1),
+      last: previews.at(-2),
+      selections: selections.length,
+    };
+  });
+}
+
+async function begin(page: Page) {
+  expect(await page.evaluate(() => window.runtimeLab.engine.placement!.begin('n0'))).toEqual({
+    ok: true,
+  });
+}
+
+async function markers(page: Page) {
+  return page.evaluate(() => {
+    const { engine, area } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    const left = engine.project(1.5, 1.5, 0, { x: 0, y: 0 });
+    const right = engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+    return [left, right].map((p, i) => {
+      const other = i === 0 ? right : left;
+      const scale = 7 / Math.hypot(p.x - other.x, p.y - other.y);
+      const dx = (p.x - other.x) * scale;
+      const dy = (p.y - other.y) * scale;
+      const hit = engine.pickPresented(frameId, p.x, p.y);
+      return {
+        id: hit?.kind === 'node' ? hit.id : null,
+        // Probe the expected arrow tip and the empty space behind it.
+        tip: area(p.x + dx - 2, p.y + dy - 2, 4, 4),
+        back: area(p.x - dx - 1, p.y - dy - 1, 2, 2),
+      };
+    });
+  });
+}
+
+for (const mode of ['plan', 'isometric'] as const) {
+  for (const adaptive of [false, true]) {
+    test.describe(`swap in ${mode}, adaptive=${adaptive}`, () => {
+      test.use({ deviceScaleFactor: adaptive ? 2 : 1 });
+      test('keeps both hits under opposite arrows and exchanges them on the first frame', async ({
+        page,
+      }) => {
+        await placementPage(page, { count: 4, mode, adaptive, swap: true });
+        const from = await point(page, 1.5, 1.5, 1.64175);
+        const to = await point(page, 3.5, 1.5, 0.36);
+        const base = await markers(page);
+        expect(base.map((v) => v.id)).toEqual(['n0', 'n1']);
+        if (adaptive) {
+          await begin(page);
+          await page.mouse.move(to.x, to.y);
+        } else {
+          await drag(page, from, to);
+        }
+        expect(await snapshot(page)).toMatchObject({
+          ...original,
+          preview: { swap: pair, reason: null },
+        });
+        const held = await step(page);
+        const shown = await markers(page);
+        for (const [i, mark] of shown.entries()) {
+          expect(mark.id).toBe(base[i]!.id);
+          expect(mark.tip).not.toEqual(base[i]!.tip);
+          expect(mark.back).toEqual(base[i]!.back);
+        }
+        expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+        await page.mouse.move(to.x + 1, to.y);
+        expect(await step(page)).toMatchObject({ idle: true, frameId: held.frameId });
+        if (adaptive) await page.mouse.down();
+        await page.mouse.up();
+        expect(await snapshot(page)).toMatchObject(swapped);
+        const first = await step(page);
+        expect(first.frameId).toBe(held.frameId + 1);
+        expect((await markers(page)).map((v) => v.id)).toEqual(['n1', 'n0']);
+        expect(await step(page)).toMatchObject({ idle: true, frameId: first.frameId });
+        expect(await snapshot(page)).toMatchObject(swapped);
+      });
+    });
+  }
+}
+
+for (const hook of [
+  'hasPointerCapture',
+  'getBoundingClientRect',
+  'releasePointerCapture',
+] as const) {
+  test(`only a pair drawn before pointerup can pass a nested frame in ${hook}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, swap: true });
+    const to = await point(page, 3.5, 1.5);
+    for (const shown of [false, true]) {
+      await begin(page);
+      await page.mouse.move(to.x, to.y);
+      if (shown) await step(page);
+      await page.mouse.down();
+      expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+      const trace = await page.evaluateHandle((name) => {
+        const { engine, canvas, step } = window.runtimeLab;
+        const surface = canvas.parentElement!;
+        const result = { calls: 0, before: engine.getStats().frameId, after: -1 };
+        const original = surface[name].bind(surface);
+        // Restore before stepping. The frame itself may measure the same surface.
+        Object.defineProperty(surface, name, {
+          configurable: true,
+          value: (id: number) => {
+            Reflect.deleteProperty(surface, name);
+            result.calls++;
+            result.after = step().frameId;
+            return original(id);
+          },
+        });
+        return result;
+      }, hook);
+      await page.mouse.up();
+      const effect = await trace.jsonValue();
+      await trace.dispose();
+      expect(effect.calls).toBe(1);
+      if (!shown) expect(effect.after).toBeGreaterThan(effect.before);
+      await step(page);
+      await step(page);
+      expect(await snapshot(page)).toMatchObject(
+        shown
+          ? swapped
+          : { ...original, preview: null, last: { reason: 'unavailable', swap: null } },
+      );
+    }
+  });
+}
+
+for (const gesture of ['drag', 'armed', 'choice'] as const) {
+  test(`processes intermediate samples in one ${gesture} pointermove before release`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, swap: true });
+    const from = await point(page, 1.5, 1.5);
+    const to = await point(page, 3.5, 1.5);
+    const third = await point(page, 5.5, 1.5);
+    for (const away of [true, false]) {
+      if (gesture === 'drag') await drag(page, from, to);
+      else {
+        await begin(page);
+        await page.mouse.move(to.x, to.y);
+      }
+      await step(page);
+      expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+      if (gesture === 'choice') await page.mouse.down();
+      await page.evaluate(
+        ({ to, via, held }) => {
+          const { canvas } = window.runtimeLab;
+          const sample = ({ x, y }: typeof to) =>
+            new PointerEvent('pointermove', {
+              clientX: x,
+              clientY: y,
+              bubbles: true,
+              composed: true,
+              pointerType: 'mouse',
+              isPrimary: true,
+              pointerId: 1,
+              buttons: held ? 1 : 0,
+            });
+          const event = sample(to);
+          Object.defineProperty(event, 'getCoalescedEvents', {
+            value: () => [sample(via), sample(to)],
+          });
+          canvas.parentElement!.dispatchEvent(event);
+        },
+        { to, via: away ? third : { ...to, x: to.x + 1 }, held: gesture !== 'armed' },
+      );
+      if (gesture === 'armed') await page.mouse.down();
+      await page.mouse.up();
+      await step(page);
+      expect(await snapshot(page)).toMatchObject(away ? { ...original, preview: null } : swapped);
+    }
+  });
+}
+
+test('rejects a covered arrow even when both nodes and the release pixel stay exposed', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  for (const x of [from.x - 7, to.x + 7]) {
+    await drag(page, from, to);
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+    const cover = await page.evaluateHandle(
+      ({ x, y }) => {
+        const control = document.createElement('div');
+        Object.assign(control.style, {
+          position: 'fixed',
+          left: x - 2 + 'px',
+          top: y - 2 + 'px',
+          width: '4px',
+          height: '4px',
+          background: 'white',
+          zIndex: '99',
+        });
+        document.body.append(control);
+        return control;
+      },
+      { x, y: to.y },
+    );
+    await page.mouse.up();
+    await step(page);
+    expect(await snapshot(page)).toMatchObject({
+      ...original,
+      preview: null,
+      last: { swap: null },
+    });
+    await cover.evaluate((node) => node.remove());
+    await cover.dispose();
+  }
+});
+
+test('rejects the whole pair one segment below its cost and draws both at the limit', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, adaptive: true, swap: true });
+  const base = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 6 }, 0);
+    return step().submittedInstances;
+  });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  for (const extra of [11, 12]) {
+    await page.evaluate((maxInstances) => {
+      const { engine, step } = window.runtimeLab;
+      const { scene, options } = window.placementLab;
+      engine.setScene(scene, { lod: { maxInstances }, placement: options });
+      step();
+    }, base + extra);
+    await drag(page, from, to);
+    const frame = await step(page);
+    expect(frame.submittedInstances).toBeLessThanOrEqual(base + extra);
+    expect(await snapshot(page)).toMatchObject({
+      ...original,
+      preview: extra === 11 ? { swap: null, reason: 'unavailable' } : { swap: pair, reason: null },
+    });
+    await page.mouse.up();
+    await step(page);
+    expect(await snapshot(page)).toMatchObject(
+      extra === 11 ? { ...original, preview: null } : swapped,
+    );
+  }
+});
+
+test('does not inherit a shown pair in a nested up or a new contact reusing the pointer ID', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  await drag(page, from, to);
+  await step(page);
+  const nested = await page.evaluateHandle(() => {
+    const { canvas, engine } = window.runtimeLab;
+    const result = { ran: false, active: true };
+    window.addEventListener(
+      'pointerup',
+      (event) => {
+        canvas.parentElement!.dispatchEvent(
+          new PointerEvent('pointerup', {
+            pointerId: event.pointerId,
+            pointerType: 'mouse',
+            isPrimary: true,
+            bubbles: true,
+            clientX: event.clientX,
+            clientY: event.clientY,
+            button: 0,
+            buttons: 0,
+          }),
+        );
+        result.ran = true;
+        result.active = engine.placement!.cancel();
+      },
+      { capture: true, once: true },
+    );
+    return result;
+  });
+  await page.mouse.up();
+  expect(await nested.jsonValue()).toEqual({ ran: true, active: false });
+  await nested.dispose();
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+  await step(page);
+  await drag(page, from, to);
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+  await drag(page, from, to);
+  await step(page);
+  await page.mouse.up();
+  expect(await snapshot(page)).toMatchObject(swapped);
+});
+
+test('restores only the accepted exchange after losing the context during the reverse gesture', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true, adaptive: true });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  await drag(page, from, to);
+  await step(page);
+  await page.mouse.up();
+  await step(page);
+  await drag(page, to, from);
+  await step(page);
+  expect((await snapshot(page)).preview?.swap?.map((s) => s.nodeId)).toEqual(['n0', 'n1']);
+  const before = await page.evaluate(async () => {
+    const { engine, gl, canvas, ticks } = window.runtimeLab;
+    const frame = engine.getStats().frameId;
+    const lost = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    ext.loseContext();
+    await lost;
+    await ticks(2);
+    ext.restoreContext();
+    return frame;
+  });
+  await page.mouse.up();
+  await startFrames(page, before);
+  expect(await snapshot(page)).toMatchObject(swapped);
+  expect((await markers(page)).map((v) => v.id)).toEqual(['n1', 'n0']);
+  expect(
+    await page.evaluate(() =>
+      window.runtimeLab.engine.placement!.undo(window.placementLab.changes[0]!.transaction),
+    ),
+  ).toMatchObject({ ok: true });
+  await step(page);
+  expect((await markers(page)).map((v) => v.id)).toEqual(['n0', 'n1']);
+});
+
+test('keeps the last undo on policy refusal and stops at the callback replacing the scene', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const result = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options, changes } = window.placementLab;
+    let veto = 'swap';
+    const calls: string[] = [];
+    const saves: unknown[] = [];
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canMove(id) {
+          calls.push(id);
+          if (veto === 'replace') engine.setScene(scene, { placement: options });
+          return id !== veto;
+        },
+        canSwap(steps, action) {
+          calls.push(action);
+          if (!steps.every((s) => Object.isFrozen(s) && Object.isFrozen(s.to)))
+            throw Error('Mutable proposal');
+          return action !== veto;
+        },
+        onChange(change, editor) {
+          saves.push([editor.revision, editor.get('n0'), editor.get('n1')]);
+          changes.push(change);
+        },
+      },
+    });
+    step();
+    const editor = engine.placement!;
+    const to = { explicitContainerId: 'root', localU: 1, localV: 3 };
+    const move = editor.move('n0', to);
+    if (!move.ok) throw Error(move.reason);
+    step();
+    const denied = editor.swap('n0', 'n1', 1);
+    const undoMove = editor.undo(move.transaction);
+    step();
+    veto = '';
+    const swap = editor.swap('n0', 'n1', 2);
+    if (!swap.ok) throw Error(swap.reason);
+    step();
+    const before = editor.save();
+    veto = 'n1';
+    const refused = editor.undo(swap.transaction);
+    const after = editor.save();
+    veto = '';
+    const undoSwap = editor.undo(swap.transaction);
+    step();
+    calls.length = 0;
+    veto = 'replace';
+    const replaced = editor.swap('n0', 'n1', 4);
+    step();
+    return {
+      denied,
+      undoMove,
+      refused,
+      undoSwap,
+      before,
+      after,
+      saves,
+      calls,
+      replaced,
+      stale: editor.swap('n0', 'n1', 4),
+      current: engine.placement!.revision,
+    };
+  });
+  const denied = { ok: false, reason: 'denied' };
+  const stale = { ok: false, reason: 'stale' };
+  expect(result).toMatchObject({
+    denied,
+    refused: denied,
+    undoMove: { ok: true },
+    undoSwap: { ok: true },
+    replaced: stale,
+    stale,
+    current: 0,
+    calls: ['n0'],
+    saves: [
+      [1, { slot: slot(1, 3), pinned: true }, b],
+      [2, a, b],
+      [3, ...swapped.places],
+      [4, a, b],
+    ],
+  });
+  expect(result.after).toEqual(result.before);
+});
+
+test('rejects a swap if the last callback swaps out the installation under the pointer', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options, previews } = window.placementLab;
+    engine.setScene(scene, {
+      placement: {
+        ...options,
+        canSwap() {
+          if (previews.at(-1)?.swap) engine.setScene(scene, { placement: options });
+          return true;
+        },
+      },
+    });
+    step();
+  });
+  const from = await point(page, 1.5, 1.5);
+  const to = await point(page, 3.5, 1.5);
+  await drag(page, from, to);
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: { swap: pair } });
+  await page.mouse.up();
+  await step(page);
+  expect(await snapshot(page)).toMatchObject({ ...original, preview: null });
+  await drag(page, from, to);
+  await step(page);
+  await page.mouse.up();
+  expect(await snapshot(page)).toMatchObject(swapped);
+});
+
+test('preserves automatic displacements across a command chain and a fresh editor', async ({
+  page,
+}) => {
+  await placementPage(page, { count: 4, swap: true });
+  const history = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { scene, options } = window.placementLab;
+    const owner = engine.placement!;
+    const previous = owner.get('n3')!;
+    const first = owner.swap('n0', 'n1', 0);
+    step();
+    const second = owner.swap('n0', 'n3', 1);
+    if (!second.ok) throw Error(second.reason);
+    step();
+    const initial = JSON.parse(JSON.stringify(owner.save())) as ReturnType<typeof owner.save>;
+    engine.setScene(scene, { placement: { ...options, initial } });
+    step();
+    const editor = engine.placement!;
+    const places = () => ['n0', 'n1', 'n3'].map((id) => editor.get(id));
+    const reopened = places();
+    const undo = editor.undo(second.transaction);
+    step();
+    return {
+      previous,
+      first,
+      reopened,
+      undo,
+      after: places(),
+      saved: editor.save(),
+      stale: owner.undo(second.transaction),
+    };
+  });
+  expect(history).toMatchObject({
+    first: { ok: true },
+    reopened: [{ ...history.previous, pinned: true }, a, b],
+    undo: { ok: true },
+    after: [...swapped.places, history.previous],
+    saved: { revision: 3, automaticSlots: [{ nodeId: 'n1', ...a.slot }], undoOf: null },
+    stale: { ok: false, reason: 'stale' },
+  });
+});
+
+for (const adaptive of [false, true]) {
+  test(`moves both glyphs with their owners on the first frame, adaptive=${adaptive}`, async ({
+    page,
+  }) => {
+    await placementPage(page, { count: 4, adaptive, swap: true });
+    const result = await page.evaluate(() => {
+      const { engine, trace, step, resetTrace } = window.runtimeLab;
+      const editor = engine.placement!;
+      engine.setLabels([
+        { kind: 'node', id: 'n0', text: 'A', priority: 2 },
+        { kind: 'node', id: 'n1', text: 'B', priority: 1 },
+      ]);
+      function draw() {
+        resetTrace();
+        step();
+        const glyphs: Record<string, number> = {};
+        // Track the atlas coordinates of each glyph, regardless of draw order.
+        for (const { rows } of trace.labelDraws) {
+          for (let i = 0; i < rows.length; i += 11) {
+            if (rows[i + 10] === 1 || rows[i + 10] === 2) continue;
+            glyphs[rows.slice(i + 6, i + 10).join(',')] = rows[i]!;
+          }
+        }
+        return glyphs;
+      }
+      const before = draw();
+      const change = editor.swap('n0', 'n1', 0);
+      if (!change.ok) throw Error(change.reason);
+      const after = draw();
+      editor.undo(change.transaction);
+      const restored = draw();
+      const shifts = Object.keys(before)
+        .map((g) => after[g]! - before[g]!)
+        .sort((a, b) => a - b);
+      return { before, restored, shifts };
+    });
+    expect(result.shifts).toHaveLength(2);
+    expect(result.shifts[0]).toBeCloseTo(-96);
+    expect(result.shifts[1]).toBeCloseTo(96);
+    expect(result.restored).toEqual(result.before);
+  });
+}

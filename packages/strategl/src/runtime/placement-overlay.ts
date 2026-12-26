@@ -1,11 +1,12 @@
 import type { Point } from '../layout/model.js';
 import type { RenderBackend } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
+import type { AssemblyPoint } from '../world/types.js';
 import type { CameraView } from '../viewport/camera.js';
 import { addPolyline, footprintPath } from './lines.js';
 import type { PreviewMask } from './previews.js';
 
-type Marker = 'source' | 'free' | 'blocked';
+type Marker = 'source' | 'free' | 'blocked' | 'swap';
 const WIDTH_CSS = 3;
 export type MarkerBackend = Pick<RenderBackend, 'setChunk' | 'setOverlay'>;
 
@@ -16,11 +17,37 @@ export interface PlacementOverlay {
   append(out: string[]): void;
 }
 
-function stroke(marker: Marker) {
+// Build the same chevron in projected CSS pixels in either view. Its tip
+// points into this destination from the other node. The line page itself
+// stays local to the destination even when the two chunks are far apart.
+function arrow(camera: CameraView, point: Point, other: Point) {
+  const iso = camera.mode === 'isometric';
+  const u = point.u - other.u;
+  const v = point.v - other.v;
+  const x = iso ? (u - v) / 2 : u;
+  const y = iso ? (u + v) / 4 : v;
+  const scale = Math.min(7, camera.zoom * (iso ? 0.13 : 0.23)) / Math.hypot(x, y);
+  const dx = x * scale;
+  const dy = y * scale;
+  return [
+    { x: -dx - dy, y: -dy + dx },
+    { x: dx, y: dy },
+    { x: -dx + dy, y: -dy - dx },
+  ] as const;
+}
+
+function stroke(marker: Marker, camera: CameraView, point: Point, other?: Point) {
   const rows: number[] = [];
   // Every side spans one ground-axis pitch in either projection.
   addPolyline(rows, footprintPath(0, 0, 0, 1, 1), true, 'plan');
-  if (marker === 'blocked') {
+  if (other) {
+    const vertices = arrow(camera, point, other).map(({ x, y }): AssemblyPoint => {
+      const u = camera.mode === 'isometric' ? x + 2 * y : x;
+      const v = camera.mode === 'isometric' ? 2 * y - x : y;
+      return [0.5 + u / camera.zoom, 0.5 + v / camera.zoom, 0];
+    });
+    addPolyline(rows, vertices);
+  } else if (marker === 'blocked') {
     addPolyline(rows, [
       [0, 0, 0],
       [1, 1, 0],
@@ -40,8 +67,17 @@ function markerPage(id: string) {
   let anchor: Point | undefined;
   let kind: Marker | undefined;
   let count = 0;
-  return (renderer: MarkerBackend, next?: Point, marker?: Marker) => {
-    if (!next || !marker) {
+  let opposite: Point | undefined;
+  let mode: CameraView['mode'] | undefined;
+  let zoom = 0;
+  return (
+    renderer: MarkerBackend,
+    camera?: CameraView,
+    next?: Point,
+    marker?: Marker,
+    other?: Point,
+  ) => {
+    if (!next || !marker || !camera) {
       if (anchor) {
         anchor = kind = undefined;
         count = 0;
@@ -49,12 +85,24 @@ function markerPage(id: string) {
       }
       return 0;
     }
-    if (!anchor || anchor.u !== next.u || anchor.v !== next.v) {
+    const moved = !anchor || anchor.u !== next.u || anchor.v !== next.v;
+    if (moved) {
       renderer.setChunk(id, { originU: next.u, originV: next.v, geometryRevision: ++serial });
       anchor = next;
     }
-    if (kind !== marker) {
-      const segments = stroke(marker);
+    if (
+      kind !== marker ||
+      (other &&
+        (moved ||
+          opposite?.u !== other.u ||
+          opposite.v !== other.v ||
+          mode !== camera.mode ||
+          zoom !== camera.zoom))
+    ) {
+      mode = camera.mode;
+      zoom = camera.zoom;
+      opposite = other;
+      const segments = stroke(marker, camera, next, other);
       renderer.setOverlay(id, {
         revision: ++serial,
         polylines: [
@@ -62,7 +110,8 @@ function markerPage(id: string) {
             segments,
             width: WIDTH_CSS,
             widthUnit: 'css',
-            color: marker === 'blocked' ? 'outline' : 'accent',
+            // The top of a planar prism already uses the accent tint.
+            color: marker === 'blocked' || (other && camera.mode === 'plan') ? 'outline' : 'accent',
             ...(marker === 'source' && { dash: { onCss: 6, offCss: 3 } }),
           },
         ],
@@ -74,7 +123,8 @@ function markerPage(id: string) {
   };
 }
 
-export function markerCost(target: boolean, blocked: boolean): number {
+export function markerCost(target: boolean, blocked: boolean, swap: boolean): number {
+  if (swap) return 12;
   return 4 + (target ? (blocked ? 6 : 4) : 0);
 }
 
@@ -106,9 +156,23 @@ export function visibleMarker(
   camera: CameraView,
   point: Point,
   exposed: (x: number, y: number) => boolean,
+  other?: Point,
 ): boolean {
   const { left, right, top, bottom } = projectTile(camera, point, projected);
   const { widthCss, heightCss, zoom } = camera;
+
+  if (other) {
+    const [a, tip, b] = arrow(camera, point, other);
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
+    if (
+      !exposed(x + tip.x, y + tip.y) ||
+      !exposed(x + (a.x + tip.x) / 2, y + (a.y + tip.y) / 2) ||
+      !exposed(x + (b.x + tip.x) / 2, y + (b.y + tip.y) / 2)
+    ) {
+      return false;
+    }
+  }
 
   function edge(x: number, y: number, dx: number, dy: number): boolean {
     if ((!dx && (x < 0 || x >= widthCss)) || (!dy && (y < 0 || y >= heightCss))) {
@@ -158,6 +222,7 @@ export function createPlacementOverlay(): (
   from?: Point,
   to?: Point,
   blocked?: boolean,
+  swap?: boolean,
 ) => PlacementOverlay | undefined {
   const sourceId = 'placement:source';
   const targetId = 'placement:target';
@@ -180,7 +245,7 @@ export function createPlacementOverlay(): (
       }
     },
   };
-  return (renderer, camera, from, to, blocked) => {
+  return (renderer, camera, from, to, blocked, swap) => {
     hint.maskCount = 0;
     if (from && camera) {
       reserve(hint.maskCount++, camera, from);
@@ -188,10 +253,16 @@ export function createPlacementOverlay(): (
         reserve(hint.maskCount++, camera, to);
       }
     }
-    hint.cost = source(renderer, from, 'source');
+    hint.cost = source(renderer, camera, from, swap ? 'swap' : 'source', swap ? to : undefined);
     // Crossing a lane hides the target but keeps its line buffer for the next slot.
     if (!from || to) {
-      hint.cost += target(renderer, to, blocked ? 'blocked' : 'free');
+      hint.cost += target(
+        renderer,
+        camera,
+        to,
+        swap ? 'swap' : blocked ? 'blocked' : 'free',
+        swap ? from : undefined,
+      );
     }
     return from ? hint : undefined;
   };

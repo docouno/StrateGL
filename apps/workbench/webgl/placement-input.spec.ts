@@ -83,6 +83,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         from: moved,
         target: slot(3, 19),
         reason: null,
+        swap: null,
       });
       await page.mouse.click(next.x, next.y);
       await step(page);
@@ -495,7 +496,7 @@ test('waits for the last visible destination and consumes Escape on both sides o
   expect(await point(page, 1.5, 1.5)).toEqual(start);
 });
 
-test('rejects occupied, unchanged and uncovered lane destinations without click or pan', async ({
+test('rejects unapproved, unchanged and uncovered lane destinations without click or pan', async ({
   page,
 }) => {
   await placementPage(page);
@@ -514,7 +515,7 @@ test('rejects occupied, unchanged and uncovered lane destinations without click 
   const clear = await marks();
   await drag(page, start, end);
   for (const [u, v, reason, target] of [
-    [3.5, 1.5, 'occupied', slot(3, 1)],
+    [3.5, 1.5, 'denied', slot(3, 1)],
     [2.5, 19.5, 'outside', null],
     [1.5, 1.5, 'same', slot(1, 1)],
   ] as const) {
@@ -522,7 +523,7 @@ test('rejects occupied, unchanged and uncovered lane destinations without click 
     await page.mouse.move(cursor.x, cursor.y);
     await step(page);
     expect((await state(page)).preview).toMatchObject({ reason, target });
-    if (reason === 'occupied') {
+    if (reason === 'denied') {
       // The origin gets an outline. A cross reaches inside the blocked target.
       const blocked = await marks();
       expect(blocked.edge).not.toEqual(clear.edge);
@@ -891,13 +892,12 @@ test('cancels an armed click if canMove translates the surface without resizing'
   await placementPage(page, { count: 4 });
   await page.evaluate(() => {
     const { host, engine, step } = window.runtimeLab;
-    const { scene, options } = window.placementLab;
-    let calls = 0;
+    const { scene, options, previews } = window.placementLab;
     engine.setScene(scene, {
       placement: {
         ...options,
         canMove() {
-          if (++calls === 2) {
+          if (previews.at(-1)?.reason === 'denied') {
             host.style.transform = 'translateY(-96px)';
           }
           return true;
@@ -913,7 +913,7 @@ test('cancels an armed click if canMove translates the surface without resizing'
   const occupied = await point(page, 1.5, 1.5);
   await page.mouse.move(occupied.x, occupied.y);
   await step(page);
-  expect((await state(page)).preview).toMatchObject({ target: slot(1, 1), reason: 'occupied' });
+  expect((await state(page)).preview).toMatchObject({ target: slot(1, 1), reason: 'denied' });
   await page.mouse.click(occupied.x, occupied.y);
   await step(page);
   expect(await state(page)).toMatchObject({
