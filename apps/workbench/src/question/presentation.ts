@@ -365,9 +365,7 @@ export function presentation(
       ':' +
       question.action;
     const needsCardMeasure =
-      !layer.hidden &&
-      !pin.hidden &&
-      (cardMetricsDirty || cardMetrics.key !== metricsKey || !cardMetrics.width);
+      !layer.hidden && (cardMetricsDirty || cardMetrics.key !== metricsKey || !cardMetrics.width);
     if (needsCardMeasure) {
       const w = card.offsetWidth;
       const h = card.offsetHeight;
@@ -571,9 +569,9 @@ export function presentation(
     }
 
     // Phase 3: WRITE batched DOM updates, skipping unchanged values.
-    const wasHidden = layer.hidden || pin.hidden;
     if (layer.hidden) {
       layer.hidden = false;
+      cardMetricsDirty = true;
     }
     if (field.hidden !== !armed) {
       field.hidden = !armed;
@@ -597,7 +595,12 @@ export function presentation(
       lastClipPath = nextClip;
     }
     const nextScale = scaleX === 1 && scaleY === 1 ? '' : scaleX + ' ' + scaleY;
-    pin.hidden = !pinInArea;
+    // Keep the measured box when the pin crosses the viewport edge.
+    // Removing it from layout would trigger a second draw on every crossing.
+    const pinVisibility = pinInArea ? '' : 'hidden';
+    if (pin.style.visibility !== pinVisibility) {
+      pin.style.visibility = pinVisibility;
+    }
     if (pinInArea) {
       if (nextScale !== lastPinScale) {
         pin.style.scale = nextScale;
@@ -745,11 +748,6 @@ export function presentation(
       }
     }
 
-    // If the card just became visible for the first time, mark metrics dirty
-    // so the observer / next draw captures its true measured box.
-    if (wasHidden && pinInArea) {
-      cardMetricsDirty = true;
-    }
     return true;
   }
 
@@ -882,6 +880,7 @@ export function presentation(
       reusableCamera = null;
       layer.style.visibility = '';
       layer.style.clipPath = '';
+      pin.style.visibility = '';
       pin.style.scale = '';
       pin.style.left = '';
       pin.style.top = '';

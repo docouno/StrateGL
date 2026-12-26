@@ -220,7 +220,9 @@ test('keeps card behind previews until cleared, clips Assets, and keeps keyboard
     const engine = window.appTrace.engine!;
     return {
       hit: engine.pickPresented(engine.getStats().frameId, 1001, 303),
-      hidden: document.querySelector<HTMLElement>('.question-pin')!.hidden,
+      hidden: !document
+        .querySelector<HTMLElement>('.question-pin')!
+        .checkVisibility({ visibilityProperty: true }),
     };
   });
   await release.evaluate((resume) => resume());
@@ -360,7 +362,7 @@ test('keeps specimen windows clear of cards, columns, badges, messages and lines
 test('avoids layout reads after DOM writes during pan and zoom frames in overview (with badges) and detail (with lines)', async ({
   page,
 }) => {
-  const runThrashCheck = async (setup: () => Promise<void>) => {
+  const runThrashCheck = async (setup: () => Promise<void>, anchored = false) => {
     await setup();
     await page.getByRole('application').focus();
     await page.mouse.move(380, 380);
@@ -483,6 +485,16 @@ test('avoids layout reads after DOM writes during pan and zoom frames in overvie
       await page.mouse.up();
       await waitIdle(page);
       expect(await centerU()).not.toBe(before);
+      if (anchored) {
+        // A map pin can leave the viewport and return at its original size.
+        await page.evaluate(() => window.appTrace.engine!.panBy(720, 0));
+        await waitIdle(page);
+        await expect(page.locator('.question-marker')).toBeHidden();
+        await expect(details(page)).toHaveCount(0);
+        await page.evaluate(() => window.appTrace.engine!.panBy(-720, 0));
+        await waitIdle(page);
+        await expect(details(page)).toBeVisible();
+      }
     } finally {
       result = await probe.evaluate((p) => p.finish());
       await probe.dispose();
@@ -497,8 +509,9 @@ test('avoids layout reads after DOM writes during pan and zoom frames in overvie
   await runThrashCheck(async () => {
     await enable(page);
     await expect(badge(page, 'orders')).toBeVisible();
+    await button(page, 'Center').click();
     await button(page, 'Close panel').click();
-  });
+  }, true);
 
   // Phase 2: detail mode with active exact SVG lines (and also test pan invalidating armed Box select).
   await runThrashCheck(async () => {

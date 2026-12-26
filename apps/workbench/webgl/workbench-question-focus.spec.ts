@@ -264,7 +264,36 @@ test('does not steal focus on blur veto or Escape, leaves Show lines off on fail
   expect((await frame(page)).focusedId).not.toBe('requests');
 });
 
-for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto']) {
+for (const move of ['map', 'item', 'both', 'clear']) {
+  test(`respects a later focus command in the same task (${move})`, async ({ page }) => {
+    await enable(page);
+    await setTargetSet(page, 'group:tag-review');
+    const first = button(page, 'Focus returns');
+    const surface = page.getByRole('application');
+    await first.focus();
+    await first.evaluate((target: HTMLButtonElement, move) => {
+      const { interaction } = window.appTrace.engine!;
+      target.click();
+      if (move === 'map' || move === 'both') {
+        document.querySelector<HTMLElement>('[role=application]')!.focus();
+      }
+      if (move !== 'map') {
+        interaction.setFocus('campus');
+        if (move === 'clear') {
+          interaction.setFocus(null);
+        }
+      }
+    }, move);
+    await waitIdle(page);
+    expect((await frame(page)).focusedId).toBe(
+      move === 'map' || move === 'clear' ? null : 'campus',
+    );
+    await expect(move === 'map' || move === 'both' ? surface : first).toBeFocused();
+    await expect(page.locator('.question-message')).toHaveText('Focus cancelled.');
+  });
+}
+
+for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto', 'nested-clear']) {
   test(`honors nested focus commands during ${phase}`, async ({ page }) => {
     await enable(page);
     await setTargetSet(page, 'group:tag-review');
@@ -296,6 +325,9 @@ for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto']) {
             next.click();
             if (phase === 'return') {
               first.click();
+            } else if (phase === 'nested-clear') {
+              interaction.setFocus('campus');
+              interaction.setFocus(null);
             }
           }
         });
@@ -303,7 +335,7 @@ for (const phase of ['measurement', 'subscriber', 'return', 'blur', 'veto']) {
       first.click();
     }, phase);
     const status = page.locator('.question-message');
-    if (phase === 'veto') {
+    if (phase === 'veto' || phase === 'nested-clear') {
       await expect(status).toHaveText(/Focus cancelled|Cannot focus/);
       await waitIdle(page);
       expect((await frame(page)).focusedId).toBeNull();

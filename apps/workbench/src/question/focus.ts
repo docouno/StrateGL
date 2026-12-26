@@ -45,7 +45,7 @@ export function targetFocus(
   onMatchFocused: (id: string) => void,
 ) {
   const { engine, surface } = session;
-  let queued: (() => void) | null = null;
+  let queued: { from: string | null; previous: Attempt | null } | null = null;
   let pending: Attempt | null = null;
   let shown: Destination | null = null;
 
@@ -89,8 +89,20 @@ export function targetFocus(
     }
   }
 
-  // Reveal commits engine focus before detail and the DOM handoff settle.
-  // Undo that change on interruption, unless a newer command owns focus.
+  // Reveal can publish focus before the promise resolves. Only undo
+  // the change while this visit still owns the target.
+  function rollback(attempt: Attempt | null) {
+    if (
+      attempt &&
+      attempt.epoch === session.hostEpoch &&
+      visit.ownsScene() &&
+      attempt.previousFocus !== attempt.id &&
+      engine.interaction.focusedId === attempt.id
+    ) {
+      restorePreviousFocus(attempt.previousFocus);
+    }
+  }
+
   function abandon(attempt: Attempt, message?: string) {
     if (pending !== attempt) {
       return;
@@ -98,15 +110,11 @@ export function targetFocus(
     const live = isLive(attempt);
     pending = shown = null;
     releaseAttempt(attempt);
-    if (!live || pending || !visit.ownsScene()) {
+    if (!live || queued || pending) {
       return;
     }
-    // A subscriber can cancel in the focus commit itself, before the
-    // reveal promise resolves. Check the actual change of focus here.
-    if (attempt.previousFocus !== attempt.id && engine.interaction.focusedId === attempt.id) {
-      restorePreviousFocus(attempt.previousFocus);
-    }
-    if (message && !pending && visit.ownsScene()) {
+    rollback(attempt);
+    if (message && !queued && !pending && visit.ownsScene()) {
       if (attempt.kind === 'match' && attempt.item) {
         onPresentedFocus();
       }
@@ -116,8 +124,10 @@ export function targetFocus(
 
   function cancel(announce = true) {
     if (queued) {
+      const { previous } = queued;
       queued = null;
-      if (announce && visit.ownsScene()) {
+      rollback(previous);
+      if (announce && !queued && visit.ownsScene()) {
         notify('Focus cancelled.');
       }
       return true;
@@ -307,25 +317,35 @@ export function targetFocus(
   return {
     cancel,
     request(prepare: () => boolean, start: () => void) {
-      // Claim the command before rollback or measurement can issue another.
-      // Let the controller drain the previous focus events before listening
-      // for changes on behalf of this command.
+      // Abort immediately, but let the controller drain outstanding focus
+      // events before rolling back. Otherwise our own rollback can mask a
+      // later setFocus followed by a clear in the same subscriber.
       const initiator = document.activeElement;
-      queued = start;
-      if (pending) {
-        abandon(pending);
+      const previous = pending;
+      const request = {
+        from: engine.interaction.focusedId,
+        previous: previous ?? queued?.previous ?? null,
+      };
+      pending = shown = null;
+      queued = request;
+      if (previous) {
+        releaseAttempt(previous);
       }
-      shown = null;
       queueMicrotask(() => {
-        if (queued !== start) {
+        if (queued !== request) {
           return;
         }
         const ready = prepare();
-        if (queued !== start) {
+        if (queued !== request) {
+          return;
+        }
+        if (document.activeElement !== initiator || engine.interaction.focusedId !== request.from) {
+          cancel();
           return;
         }
         queued = null;
-        if (ready && visit.ownsScene() && document.activeElement === initiator) {
+        rollback(request.previous);
+        if (ready && !queued && visit.ownsScene()) {
           start();
         }
       });
@@ -454,14 +474,19 @@ export function targetFocus(
       }
     },
     focusChanged(this: void, { source, previous, next }: FocusChangeEvent) {
+      const from = previous?.id ?? null;
+      const to = next?.id ?? null;
+      if (queued && queued.from === from && to !== from) {
+        cancel();
+        return;
+      }
       if (pending?.kind !== 'match' || !pending.waiting) {
         return;
       }
       const { waiting } = pending;
-      if (waiting.from !== (previous?.id ?? null)) {
+      if (waiting.from !== from) {
         return;
       }
-      const to = next?.id ?? null;
       // Pyramid reveal sets programmatic focus on the target id before resolving.
       // Clear waiting.movedTo and record revealed=true instead of early-returning.
       if (pending.revealing && source === 'programmatic' && to === pending.id) {
