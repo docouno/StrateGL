@@ -82,6 +82,7 @@ interface RetainedContour {
 // it has acquired and checks their immutable source before reusing them.
 interface PyramidContours {
   readonly ids: { readonly namespace: string; next: number };
+  targetVisitPass: number;
   readonly entries: ReadonlyMap<string, Entry>;
   readonly targetEntries: ReadonlyMap<string, Entry>;
   debug: DebugFlags;
@@ -216,7 +217,7 @@ export function createHighlights(
   let nextPageId = 0;
   let revision = 0;
   let debugRevision = 0;
-  let targetVisitPass = 0;
+  let targetVisitPass = previous?.targetVisitPass ?? 0;
   let targetBudgetLeft = 0;
   let visibleTargetCount = 0;
   let coldIsoRejects = 0;
@@ -240,7 +241,13 @@ export function createHighlights(
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const retained: PyramidContours | undefined = pyramid
-    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries, targetEntries, debug }
+    ? {
+        ids: previous?.ids ?? { namespace, next: 0 },
+        targetVisitPass,
+        entries,
+        targetEntries,
+        debug,
+      }
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
@@ -717,25 +724,42 @@ export function createHighlights(
     return entry;
   }
 
+  // Coincident wrappers share one perimeter. Resolve the chain once per
+  // interaction revision or LOD pass, even if every wrapper is a target.
+  const representatives = new Map<
+    readonly string[],
+    { revision: number; pass: number; id: string | undefined }
+  >();
   function isDockedTargetRepresentative(id: string, view?: LodView): boolean {
     const group = docked?.get(id);
     if (!group) {
       return true;
     }
-    let firstTarget: string | undefined;
+    let representative = representatives.get(group);
+    if (representative?.revision === revision && representative.pass === targetVisitPass) {
+      return representative.id === id;
+    }
+    if (!representative) {
+      representative = { revision, pass: targetVisitPass, id: undefined };
+      representatives.set(group, representative);
+    }
+    representative.revision = revision;
+    representative.pass = targetVisitPass;
+    representative.id = undefined;
     for (let i = 0; i < group.length; i++) {
       const member = group[i]!;
       if (view && !view.targets.visible(member)) {
         continue;
       }
       if (entries.has(member) || targets?.has(member)) {
-        return false;
+        representative.id = undefined;
+        break;
       }
-      if (firstTarget === undefined && targetIds.has(member)) {
-        firstTarget = member;
+      if (representative.id === undefined && targetIds.has(member)) {
+        representative.id = member;
       }
     }
-    return firstTarget === undefined || firstTarget === id;
+    return representative.id === id;
   }
 
   function hasContourVariant(entry: Entry, variant: Variant): boolean {
@@ -802,6 +826,8 @@ export function createHighlights(
       return;
     }
     const entry = upsertTarget(target);
+    // Installing a new leaf is not a visit to every retained contour.
+    entry.lastSeenPass = old.lastSeenPass;
     retainPieces(old.contours, entry.contours);
     for (const [detail, shape] of old.isoShapes) {
       if (shape.piece.page.revision) {
@@ -1493,6 +1519,9 @@ export function createHighlights(
       }
       const before = revision;
       targetVisitPass++;
+      if (retained) {
+        retained.targetVisitPass = targetVisitPass;
+      }
       visibleTargetCount = 0;
       coldIsoRejects = 0;
       targetBudgetLeft = remaining;
@@ -1800,6 +1829,7 @@ export function createHighlights(
       }
       targets?.clear();
       wrappers.clear();
+      representatives.clear();
       estimates.coarse.clear();
       estimates.full.clear();
       flush();

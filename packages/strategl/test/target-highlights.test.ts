@@ -1246,3 +1246,140 @@ test('LOD isometric tight budget caps cold silhouette probes and reuses warm pie
   highlights.dispose();
   expect(overlays.size).toBe(0);
 });
+
+test('resolves a coincident wrapper chain once per target pass', () => {
+  const wrappers = Array.from({ length: 64 }, (_, i) => ({
+    id: 'w' + i,
+    parentId: i ? 'w' + (i - 1) : 'root',
+  }));
+  const snapshot = packScene(
+    layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          ...wrappers,
+          { id: 'other', parentId: 'root' },
+        ],
+        nodes: [
+          { id: 'a', containerId: wrappers.at(-1)!.id, footprint: [1, 1] },
+          { id: 'b', containerId: 'other', footprint: [1, 1] },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { placementMode: () => 'docked' },
+    ),
+  );
+  const binding = prepareScene(snapshot, world, 'chain', { lod: { maxInstances: 8192 } });
+  const index = buildTargetIndex(binding.snapshot, binding.targets);
+  const highlights = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    binding.snapshot,
+    world,
+    'chain/',
+    {},
+    true,
+    undefined,
+    binding,
+    index,
+  );
+  const ids = wrappers.map((w) => w.id);
+  expect(binding.docked?.get(ids[0]!)).toEqual(ids);
+  highlights.syncTargetHighlights(ids.reverse());
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  camera.fitBounds(binding.bounds!, { durationMs: 0 });
+  const { regions } = binding.overview!.model;
+  const view = createRegionView(index, binding.overview!).prepare(camera, {
+    active: regions.map((_, i) => i),
+    level: Uint8Array.from(regions, (r) => (r.children.length ? OPEN : FULL)),
+    requiredInstances: null,
+  });
+  let calls = 0;
+  const targets = {
+    ...view.targets,
+    visible(id: string) {
+      calls++;
+      return view.targets.visible(id);
+    },
+  };
+  const ground = () => [{ originU: 0, originV: 0, perimeter: new Float64Array(60) }];
+  const out: string[] = [];
+  highlights.appendLod({ ...view, targets }, 'plan', ground, 'target', out, 0);
+  expect(out).toHaveLength(1);
+  expect(calls).toBeLessThanOrEqual(2 * wrappers.length);
+  highlights.dispose();
+});
+
+test('ages offscreen contours across consecutive pyramid installations of new leaves', () => {
+  const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  const leaves = Array.from({ length: 5 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
+  const graph = {
+    containers: [{ id: 'root', parentId: null }, ...leaves],
+    nodes: leaves.flatMap(({ id }) =>
+      Array.from({ length: 150 }, (_, i) => ({
+        id: id + '-' + i,
+        containerId: id,
+        footprint: [1, 1] as const,
+      })),
+    ),
+    landmarks: [],
+    edges: [],
+  };
+  const buffers = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid(graph, { limits, version }, (r, data) => {
+    buffers.set(r.partId, data);
+  });
+  const root = openPyramidPart(buffers.get(ref.partId)!, { kind: 'root', ref }, limits);
+  const live = new Set<string>();
+  const backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'> = {
+    setChunk(id, chunk) {
+      if (!chunk) {
+        live.delete(id);
+      }
+    },
+    setOverlay(id) {
+      live.add(id);
+    },
+  };
+  let binding = preparePyramidScene(root, world, 'age', { maxInstances: 32_000 });
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  const ids = graph.nodes.map((node) => node.id);
+  const parts = new Map<number, ReturnType<typeof openPyramidPart>>();
+  let previous: ReturnType<typeof createHighlights> | undefined;
+  for (const entry of root.children) {
+    const id = entry.ref.partId;
+    parts.set(id, openPyramidPart(buffers.get(id)!, { kind: 'child', entry }, limits));
+    binding = binding.stage(parts);
+    const index = buildPyramidTargetIndex(binding.snapshot);
+    const highlights = createHighlights(
+      backend,
+      binding.snapshot,
+      world,
+      'age/',
+      {},
+      true,
+      previous?.retained,
+      undefined,
+      index,
+    );
+    highlights.syncTargetHighlights(ids);
+    camera.fitBounds(entry.summary.bounds, { durationMs: 0 });
+    const regions = binding.snapshot.model.regions;
+    const part = regions.findIndex((r) => r.id === entry.summary.id);
+    const view = createRegionView(index, binding.overview).prepare(camera, {
+      active: [part],
+      level: new Uint8Array(regions.length).fill(FULL),
+      requiredInstances: null,
+    });
+    const out: string[] = [];
+    highlights.appendLod(view, 'plan', () => [], 'target', out, 0);
+    previous?.dispose();
+    previous = highlights;
+    expect(out).toHaveLength(150);
+    expect(live.size).toBeLessThanOrEqual(512);
+  }
+  expect(live.size).toBe(512);
+  previous?.dispose();
+  expect(live.size).toBe(0);
+});
